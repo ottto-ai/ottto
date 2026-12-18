@@ -382,6 +382,10 @@ fn group_read_through_a_selected_non_final_member_is_first_read_progress() {
     let (_, scan) = sampled(&root, ScanIndex::default(), 1, &cache);
     assert!(!scan.snapshots.is_empty(), "{:?}", counters(&cache));
     assert!(scan.first_read_progress, "{:?}", counters(&cache));
+    assert!(scan
+        .snapshots
+        .iter()
+        .all(|item| item.context_size_counts.is_none()));
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -254,9 +254,11 @@ pub(super) fn fold_local_evidence(
         } else {
             0
         };
-        if crate::snapshots::claude_request_identity::item_bytes(item).saturating_add(reserve)
-            > env.identity_item_cap
-        {
+        let fits = |item: &crate::snapshots::SnapshotItem| {
+            crate::snapshots::claude_request_identity::item_bytes(item).saturating_add(reserve)
+                <= env.identity_item_cap
+        };
+        if !fits(item) && (item.context_size_counts.take().is_none() || !fits(item)) {
             item.host_dispatch = None;
             item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
         }

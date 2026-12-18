@@ -5,9 +5,10 @@ use super::{
     model_usage_from_row, BucketRowAccumulator, CodexOwnershipBoundary, RowKey,
     SnapshotAccumulator,
 };
+use crate::snapshots::sources::codex::context_size;
 use crate::snapshots::{
-    bounded_compaction_timestamps, bounded_tool_usage_counts, cache_wire,
-    claude_compaction_summary, claude_subagent_identity, claude_transcript_excluded_from_snapshots,
+    bounded_compaction_timestamps, bounded_tool_usage_counts, claude_compaction_summary,
+    claude_subagent_identity, claude_transcript_excluded_from_snapshots,
     codex_session_id_from_path, codex_tool_usage_rows, creator_time_precedes_start,
     read_claude_agent_meta, session_start, snapshot_fingerprint, snapshot_source_session_id,
     ClaudeTitleMetadata, CompactionMetrics, SnapshotItem, SnapshotModelUsage, SnapshotProvenance,
@@ -112,6 +113,9 @@ impl SnapshotAccumulator {
         }
         let codex_usage_accounting_proven =
             self.source == SnapshotSource::Codex && self.codex_session_meta_seen;
+        let native_count = codex_usage_accounting_proven
+            .then(|| context_size::native_count(&self))
+            .flatten();
         let expected_path_id = self
             .codex_resolved_path_identity
             .as_deref()
@@ -449,14 +453,20 @@ impl SnapshotAccumulator {
         } else {
             Vec::new()
         };
+        let mut context_size_counts = None;
         if self.source == SnapshotSource::Codex && codex_usage_accounting_proven {
             // An incomplete physical read report cannot certify an exact
             // omitted count.
-            self.cache_observations = Some(cache_wire(
+            let (observations, sizes) = context_size::cache_and_sizes(
                 &source_session_id,
                 self.cache_requests.iter(),
                 self.cache_requests_complete,
-            ));
+                native_count,
+                compaction_count,
+                &usage_buckets,
+            );
+            self.cache_observations = Some(observations);
+            context_size_counts = sizes;
         }
         // Codex counts while it reads the owned prefix. Claude's total comes
         // from the ownership fold, which must match this tentative count for
@@ -531,6 +541,7 @@ impl SnapshotAccumulator {
             cache_observations: self.cache_observations,
             // Set at the cache site of the ownership fold, never here.
             cache_pause_counts: None,
+            context_size_counts,
             claude_subagent_builtin: claude_agent_meta.built_in,
             cache_observations_state: None,
             cache_base_head_etag: None,

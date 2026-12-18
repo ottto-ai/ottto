@@ -1166,7 +1166,7 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                 assert!(differences.is_empty(), "{}", differences.join("\n"));
 
                 // The retry now carries admitted context posture. Only cache
-                // observations and cache pause counts remain a pinned gap behind
+                // observations, pauses and sizes remain a pinned gap behind
                 // the strict money gate; every other field and every sibling
                 // must equal the cold body.
                 let (entity, _, _) = retried.as_ref().expect("refused entity retried");
@@ -1179,6 +1179,7 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                 let omitted = [
                     "/cache_observations",
                     "/cache_pause_counts",
+                    "/context_size_counts",
                     "/compaction_count",
                     "/first_own_request_at",
                     "/first_turn_context_tokens",
@@ -1201,7 +1202,11 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                 .collect::<Vec<_>>();
                 assert_eq!(
                     omitted,
-                    ["/cache_observations", "/cache_pause_counts"],
+                    [
+                        "/cache_observations",
+                        "/cache_pause_counts",
+                        "/context_size_counts"
+                    ],
                     "remaining retry omissions"
                 );
                 for key in ["cache_observations", "cache_pause_counts"] {

@@ -1324,13 +1324,15 @@ fn bounded_rfc3339_millis(ms: i64) -> Option<String> {
 fn activity_bucket_from_timestamp(value: &str) -> Option<(String, String)> {
     let parsed = OffsetDateTime::parse(value, &Rfc3339).ok()?;
     let utc = parsed.to_offset(time::UtcOffset::UTC);
-    let bucket_seconds = utc.unix_timestamp().div_euclid(3600) * 3600;
-    let bucket_start = OffsetDateTime::from_unix_timestamp(bucket_seconds)
+    Some((activity_hour(utc)?, utc.format(&Rfc3339).ok()?))
+}
+
+fn activity_hour(at: OffsetDateTime) -> Option<String> {
+    let bucket_seconds = at.unix_timestamp().div_euclid(3600) * 3600;
+    OffsetDateTime::from_unix_timestamp(bucket_seconds)
         .ok()?
         .format(&Rfc3339)
-        .ok()?;
-    let normalized_timestamp = utc.format(&Rfc3339).ok()?;
-    Some((bucket_start, normalized_timestamp))
+        .ok()
 }
 
 fn usd_picos_string(value: u128) -> String {

@@ -654,6 +654,12 @@ impl OwnedSourceScan {
                 }
             }
             let parsed_file = match parsed_file.and_then(|mut parsed| {
+                // A continuous group shares one parser across several files.
+                if group.is_some() {
+                    for item in &mut parsed.snapshots {
+                        item.context_size_counts = None;
+                    }
+                }
                 if !independent_contributions.is_empty() {
                     codex_file_join::fold_independent(
                         &mut parsed.snapshots,

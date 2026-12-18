@@ -315,6 +315,23 @@ Nothing is stored. The list sits outside the session fingerprint and the body wi
 travels with the session's next upload that changes usage. Coverage is complete or partial, never
 silent, and the schema version changes with any counting rule.
 
+**Context size counts.** The optional session member `context_size_counts` uses the same
+owned Claude Code requests as the pause list. It requires complete coverage of billed
+transcript replies. Each reply contributes once at its largest single prompt, with its
+billed prefix, reads, writes by lifetime and output summed by hour, model, price bucket
+and 100K-token band. Unknown sizes have no band. Codex requires a single file with
+one unique timed slot per fully admitted native request, no pending or published UI
+fallback, one emitted model and price bucket per hour and exact agreement with each
+hour's usage. Its prompt includes cached tokens and the billing column implies no
+cache lifetime. Joined files omit the member.
+
+The optional session bust count compares consecutive requests across hours and models.
+A read below 90 percent of the previous read plus writes, down at least 2,000 tokens,
+counts once. The first request and the first after a compaction start new comparisons.
+Uncertain order, inconsistent or missing counters and unpositioned compactions omit
+the count. Both lists rebuild from the existing saved reductions and travel outside
+the fingerprint and body witness. Under size pressure the whole size list goes first.
+
 Stale-older refusals from current servers mean the server already holds the
 newer usage. Earlier refusals stay counted as owed, with their dispositions
 unchanged. Owed entities never grant an automatic rebuild or re-offer. For
@@ -415,7 +432,7 @@ matches inside the band, drift beyond it and restored binding mismatches
 without logging tool definitions. A Full re-read whose meter fails and that
 re-sends the stored group sends no row tokens: they come only from a count of
 the block on that read. Under item-size pressure an oversize item
-sheds the roster first, then chart positions, and is held if it is still
+sheds context sizes, the roster, then chart positions, and is held if it is still
 too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and
 skip this page keeps collecting. When it next writes a file's checkpoint, it
