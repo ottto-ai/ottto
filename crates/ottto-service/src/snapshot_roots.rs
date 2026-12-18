@@ -43,15 +43,22 @@ pub(crate) fn registered_scan_roots(source: SnapshotSource, home: &Path) -> Resu
 fn registered_codex_homes(
     store: &FileCodexAccountSlotSettingsStore,
 ) -> Result<impl Iterator<Item = Result<PathBuf>> + '_> {
+    Ok(registered_codex_slots(store)?.map(|slot| slot.map(|(_, dir)| dir)))
+}
+
+fn registered_codex_slots(
+    store: &FileCodexAccountSlotSettingsStore,
+) -> Result<impl Iterator<Item = Result<(String, PathBuf)>> + '_> {
     Ok(store
         .registered_bindings()
         .context("read registered Codex transcript homes")?
         .into_iter()
         .filter(|binding| binding.accepted)
         .map(|binding| {
-            store
+            let dir = store
                 .slot_home(&binding.slot_id)
-                .context("resolve registered Codex transcript home")
+                .context("resolve registered Codex transcript home")?;
+            Ok((binding.slot_id, dir))
         }))
 }
 

@@ -65,6 +65,30 @@ fn codex<'a>(
     home: &Path,
     store: &'a FileCodexAccountSlotSettingsStore,
 ) -> Result<impl Iterator<Item = Result<Folder>> + use<'a>> {
+    let slots = store
+        .registered_transcript_homes()
+        .context("read registered Codex transcript homes")?
+        .map(|entry| entry.context("resolve registered Codex transcript home"));
+    Ok(codex_folders(home, slots))
+}
+
+/// Keep the collector's per-slot validation, retaining the id already read.
+pub(crate) fn footprint_roots(home: &Path) -> Result<(Vec<PathBuf>, Vec<Folder>)> {
+    let store = FileCodexAccountSlotSettingsStore::default();
+    let folders =
+        codex_folders(home, registered_codex_slots(&store)?).collect::<Result<Vec<_>>>()?;
+    let homes = folders
+        .iter()
+        .skip(1)
+        .map(|f| f.dir.clone())
+        .collect::<Vec<_>>();
+    Ok((scan_roots(SnapshotSource::Codex, home, &homes)?, folders))
+}
+
+pub(crate) fn codex_folders<I: Iterator<Item = Result<(String, PathBuf)>>>(
+    home: &Path,
+    slots: I,
+) -> impl Iterator<Item = Result<Folder>> + use<I> {
     let source = SnapshotSource::Codex;
     let default = Folder {
         source,
@@ -72,19 +96,16 @@ fn codex<'a>(
         kind: Kind::Default,
         id: "default".into(),
     };
-    let slots = store
-        .registered_transcript_homes()
-        .context("read registered Codex transcript homes")?
-        .map(move |entry| {
-            let (id, dir) = entry.context("resolve registered Codex transcript home")?;
-            Ok(Folder {
-                source,
-                dir,
-                kind: Kind::OtttoSlot,
-                id,
-            })
-        });
-    Ok(std::iter::once(Ok(default)).chain(slots))
+    let slots = slots.map(move |entry| {
+        let (id, dir) = entry?;
+        Ok(Folder {
+            source,
+            dir,
+            kind: Kind::OtttoSlot,
+            id,
+        })
+    });
+    std::iter::once(Ok(default)).chain(slots)
 }
 
 /// Discovery keeps the configured spelling except for a relocated leaf.

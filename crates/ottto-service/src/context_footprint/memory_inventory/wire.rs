@@ -75,6 +75,18 @@ pub(super) struct RootRow {
     /// an approximate last session start (resuming does not move it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) last_session_day: Option<String>,
+    #[serde(flatten)]
+    pub(super) facts: FolderFacts,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub(super) struct FolderFacts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) claude_mode: Option<crate::instruction_inventory::ClaudeInstructionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) personal_skills: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) personal_agents: Option<usize>,
 }
 
 /// Nulls are sent: a null window means Claude Code's default applies.

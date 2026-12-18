@@ -446,6 +446,14 @@ and skill text never leave the Mac. The context-footprint opt-outs (including
 `<support>/context_footprint/disabled`) apply, and
 `OTTTO_CODEX_SESSION_START_HARVEST_DISABLED=1` turns off this collector alone.
 
+When requested, a Codex footprint also identifies the registered config folder,
+reports whether its fallback list includes CLAUDE.md and gives the byte sizes
+of CLAUDE.md, CLAUDE.local.md and .claude/CLAUDE.md at the project root. This
+uses file metadata only. Missing files count as zero bytes. The group is
+omitted without a parsed configuration or complete measurements. Only with
+Readable labels on can it include the home-relative config folder and the
+verified account and workspace hashes.
+
 MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
 and Readable labels are on, the daemon starts each enabled stdio
 MCP server configured for Claude Code and Codex (including servers from
@@ -624,6 +632,11 @@ regardless of the Readable labels setting.
   means no Fast setting was saved. Claude Code defaults to off, which agent
   status reports as `false` when it can read a settings file.
 - The UTC day a folder under its `projects/` last changed.
+- When requested separately, the project instruction mode and counts of
+  personal skills and agents. The daemon checks file metadata, following
+  links, for `skills/*/SKILL.md` and `agents/*.md`. It counts regular files
+  without reading their contents or sending names. Missing or incomplete
+  listings omit the count.
 
 The folder inventory reads up to 256 KiB per settings file. Agent status reads
 up to 1 MiB per file. If any settings file exceeds the inventory limit or cannot
