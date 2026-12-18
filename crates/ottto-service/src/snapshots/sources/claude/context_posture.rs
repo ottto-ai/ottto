@@ -120,17 +120,29 @@ fn claude_compaction_summary_paired(
     matched_legacy: &BTreeSet<usize>,
 ) -> (u64, Vec<String>, CompactionMetrics) {
     let mut metrics = CompactionMetrics::default();
+    let mut count = observations.len() - matched_legacy.len();
+    let mut seen = BTreeSet::new();
 
     for current in observations
         .iter()
         .filter(|observation| observation.kind == ClaudeCompactionKind::CurrentBoundary)
     {
-        if current
-            .timestamp
-            .as_deref()
-            .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
-            .is_none()
-        {
+        let Some(timestamp) = current.timestamp.as_deref() else {
+            continue;
+        };
+        // Claude can append an earlier boundary again. Compare only fields
+        // retained across Tail reads, after pairing so its summary stays paired.
+        if !seen.insert((
+            timestamp,
+            current.pre_tokens,
+            current.post_tokens,
+            current.cumulative_dropped_tokens,
+            current.duration_ms,
+        )) {
+            count -= 1;
+            continue;
+        }
+        if OffsetDateTime::parse(timestamp, &Rfc3339).is_err() {
             continue;
         }
         if let Some(pre_tokens) = current.pre_tokens {
@@ -166,7 +178,7 @@ fn claude_compaction_summary_paired(
         .filter_map(|(_, observation)| observation.timestamp.clone())
         .collect();
     (
-        observations.len() as u64 - matched_legacy.len() as u64,
+        count as u64,
         bounded_compaction_timestamps(timestamps),
         metrics,
     )

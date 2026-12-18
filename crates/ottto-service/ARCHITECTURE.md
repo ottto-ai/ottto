@@ -301,6 +301,13 @@ the saved ACK head etag; an owed conflict challenge replaces that base in the
 semantic envelope after the ordinary evidence chunk rebuilds the telemetry body.
 Normal source requests retain their existing batch classes and ACK contracts.
 
+**Claude Code compactions.** After pairing legacy summaries, the provisional and
+owned counts and totals use the first boundary in each file with a given exact
+timestamp string, pre and post token counts, cumulative dropped tokens and
+duration. These fields survive Tail reads. Two genuine boundaries with identical
+values count once. Untimed boundaries count separately. Pairing, event positions
+and cache observations still use every marker.
+
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
 time the item is built, from the requests the cache detector already reads, less those the money
