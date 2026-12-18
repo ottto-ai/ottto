@@ -46,6 +46,7 @@ fn labels_flip_with_paused_pass_never_sends_name() {
         .payloads
         .iter()
         .all(|payload| !payload.to_string().contains("masked_name")));
+    window_upload::tests::check_paused_post();
     env.cleanup();
 }
 

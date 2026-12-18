@@ -1,23 +1,26 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
+use super::checkpoint::write_packed;
 use super::checkpoint::{install_path, read_json, write_json, Index, InstallRecord, ParseState};
 use super::file::{LineSink, Source};
 use super::harvest::{disk_scopes, state_dir, Mode, Run};
-use super::scope::{scope_path, StoredScope};
+use super::scope::{scope_path, ScopeInfo, StoredScope};
 use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
 use crate::context_counter::{DaySums, Window};
+use crate::snapshot_client::{gzip, relay_sent, relay_token_upload_response, SnapshotApiClient};
 use crate::upload_policy::withheld_window_tool;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs::File, path::Path};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Hint {
     destination: String,
     labels: bool,
     changed: Option<String>,
     at: i64,
-    exact: bool,
     folders: bool,
 }
 
@@ -38,7 +41,6 @@ impl Hint {
             labels: crate::upload_policy::SnapshotUploadPolicy::from_hint(&h).names(),
             changed: h.window_counts_changed_at,
             at: at.unix_timestamp_nanos().try_into().ok()?,
-            exact: h.window_exact_tokens,
             folders: h.config_root_enabled,
         })
     }
@@ -299,6 +301,8 @@ pub(super) struct Receipt {
     withheld: bool,
     exact: bool,
     folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    frozen: Vec<Box<RawValue>>,
 }
 
 pub(super) fn receipts(run: &Run, source: Source, id: &str) -> UploadAck {
@@ -336,12 +340,7 @@ impl Receipt {
         }
         if results.contains(&"invalid") {
             self.invalid_build = Some(build.to_owned());
-        } else if results.iter().all(|word| {
-            matches!(
-                *word,
-                "stored" | "replaced" | "duplicate" | "stale" | "expired"
-            )
-        }) {
+        } else if results.iter().all(|word| FINAL.contains(word)) {
             self.answered = true;
             self.invalid_build = None;
         }
@@ -383,5 +382,202 @@ impl Receipt {
         (projected, hidden)
     }
 }
+
+pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Result<Value> {
+    let encoded = gzip(body).ok_or_else(|| anyhow!("window compression failed"))?;
+    let request = client
+        .relay_token_post("/api/v1/context-composition/session-days", token)
+        .set("Content-Type", "application/json")
+        .set("Content-Encoding", "gzip");
+    let sent = relay_sent(token, request.send_bytes(&encoded));
+    relay_token_upload_response(sent, "session days")
+}
+const FINAL: [&str; 5] = ["stored", "replaced", "duplicate", "expired", "stale"];
+const LIMIT: usize = 640 * 1024;
+impl Receipt {
+    fn freeze(&mut self, r: &Record, s: &DaySums, key: &str, info: &ScopeInfo) -> Result<usize> {
+        let (s, hidden) = self.project(s);
+        let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
+        let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
+        let mut base = json!({
+            "session_id": r.session, "day":date.to_string(), "file_key": &file[..32],
+            "generation":r.generation, "start_offset":r.start, "revision":self.revision,
+            "workspace_hash":info.workspace_hash, "agent_thread":r.agent,
+            "names_withheld": self.withheld, "rows":[], "piece":0
+        });
+        if let Some(hash) = &info.identity.repository_hash {
+            base["repository_hash"] = json!(hash);
+        }
+        if let Some(id) = &self.folder {
+            base["config_root_id"] = json!(id);
+        }
+        let rows = s.wire_rows();
+        let h = s.head;
+        let values = json!({
+            "requests":h[0],"unmeasured_requests":h[1],"windows_started":h[2],"start_input_sum":h[3],
+            "compactions":h[4],"compaction_input_sum":h[5],"unplaced_tokens":h[6],
+            "removed_tokens":h[7],"suspect_requests":h[8],"pieces":rows.len()+1
+        });
+        let mut piece = base.clone();
+        for (name, value) in values.as_object().unwrap() {
+            piece[name] = value.clone();
+        }
+        if !s.tools.is_empty() {
+            piece["tools"] = json!(s.tools);
+        }
+        let mut pieces = vec![piece];
+        let mut size = pieces[0].to_string().len();
+        anyhow::ensure!(size <= LIMIT);
+        for row in rows {
+            let row = json!(row);
+            let bytes = row.to_string().len() + 1;
+            let mut rows = pieces.last_mut().unwrap()["rows"].as_array_mut().unwrap();
+            if size + bytes > LIMIT || rows.len() == 5000 {
+                base["piece"] = json!(pieces.len());
+                size = base.to_string().len();
+                anyhow::ensure!(size + bytes <= LIMIT);
+                pieces.push(base.clone());
+                rows = pieces.last_mut().unwrap()["rows"].as_array_mut().unwrap();
+            }
+            size += bytes;
+            rows.push(row);
+        }
+        pieces[0]["pieces"] = json!(pieces.len());
+        self.frozen = pieces.iter().map(to_raw_value).collect::<Result<_, _>>()?;
+        Ok(hidden)
+    }
+}
+
+pub(super) fn send(
+    run: &Run,
+    source: Source,
+    index: &Index,
+    target: &mut UploadTarget,
+    stats: &mut super::harvest::SourceStats,
+) -> Option<()> {
+    let gate = &index.gate;
+    let mut h = gate.current.clone();
+    (gate.active() && !stats.cut).then_some(())?;
+    let build =
+        ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
+    let product = crate::snapshots::SnapshotSource::from_api_slug(source.label())?;
+    let folders = if h.folders {
+        let home = crate::snapshot_sync::home_dir().ok()?;
+        crate::snapshot_roots::folders::Page::capture(product, &home, &[]).ok()
+    } else {
+        None
+    };
+    let mut count = |key: &str, n| *stats.windows.entry(key.to_owned()).or_default() += n;
+    let mut body = json!({
+       "contract":"context_composition_session_days:v2", "agent_source":source.label(),
+       "machine_id":target.machine_id, "collector_version":super::COLLECTOR_VERSION,
+       "counting_version":1, "captured_at":run.now.format(&Rfc3339).ok()?, "units":[]
+    });
+    let overhead = body.to_string().len();
+    for id in index.scope_generations.keys() {
+        if index.quarantined_scopes.contains_key(id) {
+            continue;
+        }
+        let path = scope_path(&run.state_dir, source, id);
+        let Ok(Some(mut scope)) = super::scope::load_scope(&path, source, id) else {
+            continue;
+        };
+        let file = ack_path(&run.state_dir, source, id);
+        let mut ack = read_json::<UploadAck>(&file).ok()?.unwrap_or_default();
+        let mut old = std::mem::take(&mut ack.windows);
+        let mut pending = Vec::new();
+        for shard in scope.shards.keys().copied().collect::<Vec<_>>() {
+            scope.load_shard(&path, shard).ok()?;
+            for (key, cp) in &mut scope.files {
+                gate.erase(id, &mut cp.parse.counts);
+                for r in &cp.parse.counts {
+                    for (&day, &(rev, ref sums)) in &r.units {
+                        let k = format!("{}/{}/{day}", r.destination, r.generation);
+                        let a = old.remove(&k).unwrap_or_default();
+                        let a = ack.windows.entry(k.clone()).or_insert(a);
+                        if r.destination != h.destination
+                            || day > gate.day(&r.destination)
+                            || !a.owed(rev, &build)
+                        {
+                            continue;
+                        }
+                        if a.revision != rev || a.frozen.is_empty() {
+                            a.revision = rev;
+                            a.answered = false;
+                            a.withheld = r.withheld || !h.labels;
+                            let path = cp.path.as_ref();
+                            a.folder = folders.as_ref().and_then(|p| p.transcript_id(path));
+                            a.frozen.clear();
+                            match a.freeze(r, sums, key, &scope.info) {
+                                Ok(n) => count("nulled", n),
+                                Err(_) => count("oversize", 1),
+                            }
+                        }
+                        if (a.withheld || h.labels) && (a.folder.is_none() || h.folders) {
+                            pending.extend((0..a.frozen.len()).map(|i| (k.clone(), i)));
+                        }
+                    }
+                }
+            }
+        }
+        if pending.is_empty() && old.is_empty() {
+            continue;
+        }
+        stats.state_bytes += write_packed(&file, &ack).ok()?;
+        let mut queue = pending.as_slice();
+        let mut answers = BTreeMap::<_, Vec<String>>::new();
+        while !queue.is_empty() {
+            let mut size = overhead;
+            let mut units = Vec::new();
+            for (k, i) in queue.iter().take(2000) {
+                let v = &ack.windows[k].frozen[*i];
+                size += v.get().len() + 1;
+                if size > 1024 * 1024 {
+                    break;
+                }
+                units.push(v);
+            }
+            (!units.is_empty()).then_some(())?;
+            let (keys, rest) = queue.split_at(units.len());
+            queue = rest;
+            body["units"] = json!(units);
+            let bytes = serde_json::to_vec(&body).ok()?;
+            #[cfg(test)]
+            tests::body_prepared(run);
+            let fence = Gate::refresh(run, source, Some(target));
+            if !fence.as_ref().is_some_and(|(g, _)| {
+                h.at = h.at.max(g.current.at);
+                g.epoch == gate.epoch && g.current == h
+            }) {
+                count("fenced", 1);
+                return None;
+            }
+            count("units", keys.iter().filter(|(_, i)| *i == 0).count());
+            count("pieces", keys.len());
+            count("bytes", bytes.len());
+            let reply = target.uploader.post_windows(&bytes).unwrap_or_default();
+            drop(fence);
+            let words = Vec::<String>::deserialize(&reply["results"]).unwrap_or_default();
+            let valid = |w: &String| w == "invalid" || FINAL.contains(&w.as_str());
+            if reply["accepted"] != true || words.len() != keys.len() || !words.iter().all(valid) {
+                continue;
+            }
+            for ((k, _), word) in keys.iter().zip(words) {
+                count(&word, 1);
+                answers.entry(k).or_default().push(word);
+            }
+        }
+        for (k, words) in answers {
+            let a = ack.windows.get_mut(k)?;
+            let results = words.iter().map(String::as_str).collect::<Vec<_>>();
+            a.answer(&results, a.frozen.len(), &build);
+            if a.answered {
+                a.frozen.clear();
+            }
+        }
+        stats.state_bytes += write_packed(&file, &ack).ok()?;
+    }
+    Some(())
+}
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

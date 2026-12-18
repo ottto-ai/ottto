@@ -616,6 +616,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
         let mut uploader = relay_token.map(|token| ClientUploader {
+            source,
             first: Some(fetched),
             device: Some(&device),
             client: &client,
@@ -716,6 +717,7 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
 }
 
 struct ClientUploader<'a> {
+    source: Source,
     device: Option<&'a ottto_core::LocalDeviceBinding>,
     first: Option<Option<crate::snapshot_client::ActivityHintResponse>>,
     client: &'a SnapshotApiClient,
@@ -723,6 +725,9 @@ struct ClientUploader<'a> {
 }
 
 impl Uploader for ClientUploader<'_> {
+    fn post_windows(&mut self, body: &[u8]) -> Result<Value> {
+        window_upload::post(self.client, &self.relay_token, body)
+    }
     fn window_hint(&mut self) -> Option<window_upload::Hint> {
         let h = self
             .first
@@ -730,6 +735,7 @@ impl Uploader for ClientUploader<'_> {
             .unwrap_or_else(|| self.client.get_activity_hint(&self.relay_token).ok())?;
         (ottto_core::FileDeviceStore::default().load().ok()?.as_ref() == self.device)
             .then_some(())?;
+        (h.source == self.source.label()).then_some(())?;
         window_upload::Hint::live(h)
     }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
@@ -749,6 +755,7 @@ impl Uploader for ClientUploader<'_> {
 fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
+    eprintln!("session_days source={source:?} counts={:?}", stats.windows);
     eprintln!(
         "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
         source.label(),
@@ -974,6 +981,7 @@ pub(super) struct Run<'a> {
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(test, derive(Serialize, Deserialize))]
 pub(super) struct SourceStats {
+    pub(super) windows: BTreeMap<String, usize>,
     pub(super) bytes_new: u64,
     pub(super) bytes_repair: u64,
     /// Head reads: scoping new files, fixing a new checkpoint's identity,
@@ -1942,6 +1950,7 @@ fn run_source_inner(
         upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
+        window_upload::send(run, source, &index, target, &mut stats);
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
@@ -2917,6 +2926,7 @@ pub(super) mod tests {
         let state = crate::test_scratch::private_dir("composition-upload-reply");
         let (client, server) = crate::snapshot_client::config_upload_backend(body);
         let mut uploader = super::ClientUploader {
+            source: Source::Claude,
             client: &client,
             first: None,
             device: None,
