@@ -160,18 +160,53 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
     assert!(seen >= 5);
 }
 
+/// Paths in `source` (comments skipped) that start outside std, serde and
+/// the module itself: imports, re-exports and fully written paths.
+fn outside_paths(source: &str) -> Vec<String> {
+    const ROOTS: [&str; 12] = [
+        "std", "serde", "u8", "u16", "u32", "u64", "u128", "usize", "i32", "i64", "str", "bool",
+    ];
+    let mut found = Vec::new();
+    for line in source.lines().map(str::trim_start) {
+        if line.starts_with("//") {
+            continue;
+        }
+        let words = line
+            .trim_start_matches("pub(crate) ")
+            .trim_start_matches("pub ");
+        if let Some(path) = words.strip_prefix("use ") {
+            if !path.starts_with("std::") && !path.starts_with("serde::") {
+                found.push(line.to_string());
+            }
+        }
+        for (at, _) in line.match_indices("::") {
+            let head = &line[..at];
+            let root = head
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or_default();
+            let before = head[..head.len() - root.len()].chars().last();
+            let lower = root.starts_with(|c: char| c.is_ascii_lowercase());
+            if lower && before != Some(':') && !ROOTS.contains(&root) {
+                found.push(line.to_string());
+            }
+        }
+    }
+    found
+}
+
 #[test]
 fn only_std_and_serde() {
     let source = include_str!("../context_counter.rs");
-    for line in source.lines().map(str::trim_start) {
-        if line.starts_with("use ") {
-            assert!(
-                line.starts_with("use std::") || line.starts_with("use serde::"),
-                "{line}"
-            );
-        }
+    assert_eq!(outside_paths(source), Vec::<String>::new());
+    for outside in [
+        "use crate::upload_policy;",
+        "pub(crate) use serde_json::Value;",
+        "    let v: serde_json::Value = x;",
+        "    super::names::first(x);",
+    ] {
+        assert_eq!(outside_paths(outside).len(), 1, "{outside}");
     }
-    assert!(!source.contains("crate::") && !source.contains("super::"));
 }
 
 #[test]
@@ -246,16 +281,17 @@ fn idle_form_keeps_last_measured_input() {
     });
     w.idle();
     let mut w: Window = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
-    w.reply_starts(None, None);
     w.entered(Key::part("file"), 10);
+    w.reply_starts(None, None);
     w.measured(Usage {
         input: Some(1_200),
         ..Usage::default()
     });
-    let rows = w.drain().remove(0);
-    let rows = rows.wire_rows();
+    let day = w.drain().remove(0);
+    assert_eq!(day.head[UNPLACED], 0);
+    let rows = day.wire_rows();
     let file = rows.iter().find(|row| &*row.1 .0 == "file").unwrap();
-    assert_eq!(file.3[1], 200);
+    assert_eq!(file.3[TOKENS], 200);
 }
 
 #[test]
@@ -270,4 +306,104 @@ fn a_future_dated_request_never_moves_the_day_past_the_limit() {
     let days = w.drain();
     assert_eq!(days.iter().map(|d| d.day).collect::<Vec<_>>(), [day + 1]);
     assert_eq!((days[0].head[REQUESTS], days[0].head[SUSPECT]), (2, 1));
+}
+
+#[test]
+fn a_drop_in_input_gives_no_key_length() {
+    let mut w = Window::default();
+    w.reply_starts(Some(86_400_000 * 20_000), Some("model-a"));
+    w.measured(Usage {
+        input: Some(200),
+        ..Usage::default()
+    });
+    w.entered(Key::part("file"), 40);
+    w.reply_starts(None, None);
+    w.measured(Usage {
+        input: Some(150),
+        ..Usage::default()
+    });
+    let day = w.drain().remove(0);
+    assert_eq!(day.head[REMOVED], 50);
+    let rows = day.wire_rows();
+    assert!(rows.iter().all(|row| row.3[LENGTH] == 0));
+}
+
+#[test]
+fn a_whole_cell_stays_exact_across_an_unmeasured_request() {
+    let mut w = Window::default();
+    w.reply_starts(Some(86_400_000 * 20_000), Some("model-a"));
+    w.measured(Usage {
+        input: Some(100),
+        ..Usage::default()
+    });
+    let share = |name: &str| Key("tool_result".into(), Some(name.into()), None);
+    w.tool_result(
+        [(share("a"), 30), (share("b"), 70)],
+        CallStatus::Ok,
+        None,
+        true,
+    );
+    w.reply_starts(None, None);
+    w.reply_starts(None, None);
+    w.measured(Usage {
+        input: Some(150),
+        ..Usage::default()
+    });
+    let day = w.drain().remove(0);
+    let rows = day.wire_rows();
+    let cells = |name: &str| {
+        rows.iter()
+            .find(|r| r.1 .1.as_deref() == Some(name))
+            .unwrap()
+            .3
+    };
+    assert_eq!((cells("a")[TOKENS], cells("a")[EXACT]), (15, 15));
+    assert_eq!((cells("b")[TOKENS], cells("b")[EXACT]), (35, 35));
+}
+
+#[test]
+fn zero_length_shares_of_two_keys_go_to_the_first_and_are_not_exact() {
+    let mut w = Window::default();
+    w.reply_starts(Some(86_400_000 * 20_000), Some("model-a"));
+    w.measured(Usage {
+        input: Some(100),
+        ..Usage::default()
+    });
+    let share = |name: &str| Key("tool_result".into(), Some(name.into()), None);
+    // `b` is an older key of the window; `a` enters first in this result.
+    w.entered(share("b"), 5);
+    w.reply_starts(None, None);
+    w.measured(Usage {
+        input: Some(105),
+        ..Usage::default()
+    });
+    w.tool_result(
+        [(share("a"), 0), (share("b"), 0)],
+        CallStatus::Ok,
+        None,
+        false,
+    );
+    w.reply_starts(None, None);
+    w.measured(Usage {
+        input: Some(117),
+        ..Usage::default()
+    });
+    let day = w.drain().remove(0);
+    let rows = day.wire_rows();
+    let a = rows
+        .iter()
+        .find(|r| r.1 .1.as_deref() == Some("a"))
+        .unwrap()
+        .3;
+    assert_eq!((a[TOKENS], a[EXACT]), (12, 0));
+}
+
+#[test]
+fn a_far_future_time_lands_on_the_limit_day() {
+    let mut w = Window::default();
+    w.limit_day(20_001);
+    w.limit_day(20_000);
+    w.reply_starts(Some(i64::MAX), Some("model-a"));
+    w.close();
+    assert_eq!(w.drain()[0].day, 20_001);
 }

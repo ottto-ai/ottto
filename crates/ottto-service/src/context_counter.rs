@@ -297,6 +297,8 @@ pub(crate) struct Window {
     /// there is a cell whose inner outputs were all found whole.
     items: [u64; 4],
     whole: [bool; 4],
+    /// The first key held in each `Row::split` slot this step.
+    first: [Option<usize>; 4],
     /// The latest day a request may be credited to (the server's day plus
     /// one). Set by the reader on every read; never saved.
     #[serde(skip)]
@@ -352,7 +354,8 @@ impl Window {
         }
         // Time never runs backwards inside a file's count, and never runs
         // past the day limit.
-        let day = Day::try_from(at.div_euclid(DAY_MS)).unwrap_or(0);
+        let day = at.div_euclid(DAY_MS).clamp(0, i64::from(Day::MAX));
+        let day = Day::try_from(day).unwrap_or(Day::MAX);
         let day = self
             .day_limit
             .map_or(day, |last| day.min(last))
@@ -373,8 +376,13 @@ impl Window {
         }
         self.credit_items(true);
         for (to, from) in [(INCOMING, WAITING), (PREVIOUS_REPLY, REPLY)] {
-            self.items[to] += take(&mut self.items[from]);
-            self.whole[to] = take(&mut self.whole[from]);
+            // An empty slot moves nothing: a whole cell already waiting stays whole.
+            let moved = take(&mut self.items[from]);
+            if moved > 0 {
+                self.whole[to] = take(&mut self.whole[from]);
+            }
+            self.items[to] += moved;
+            self.first[to] = self.first[to].or(take(&mut self.first[from]));
         }
         for row in &mut self.rows {
             row.split[INCOMING] = add(row.split[INCOMING], row.split[WAITING].take());
@@ -386,8 +394,9 @@ impl Window {
         self.latest = self.latest.max(ts_ms);
     }
 
+    /// The limit only rises: a lower one later never undoes a day credited.
     pub(crate) fn limit_day(&mut self, last: Day) {
-        self.day_limit = Some(last);
+        self.day_limit = Some(self.day_limit.map_or(last, |known| known.max(last)));
     }
 
     /// The current request may repeat an earlier one (the shared replay
@@ -411,10 +420,11 @@ impl Window {
             return;
         };
         self.measured = true;
-        // A key's length on this step is never above what the step grew.
+        // A key's length on this step is never above what the step grew;
+        // when input went down, no key gains length.
         let cap = match self.last_input {
             None => input,
-            Some(last) => input.checked_sub(last).unwrap_or(u64::MAX),
+            Some(last) => input.saturating_sub(last),
         };
         match self.last_input.replace(input) {
             None => {
@@ -427,13 +437,14 @@ impl Window {
         self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING]);
     }
 
-    /// Lengths land on the request that measured them; at the window's end,
-    /// on its last request. When input went down nothing is capped.
+    /// Lengths land on the request that measured them, capped at `cap`; at
+    /// the window's end, on its last request, uncapped.
     fn credit_lengths(&mut self, cap: u64, slots: &[usize]) {
         let today = day_sums(&mut self.out, self.day);
         for &slot in slots {
             self.items[slot] = 0;
             self.whole[slot] = false;
+            self.first[slot] = None;
         }
         for row in &mut self.rows {
             let length = slots.iter().filter_map(|&slot| row.split[slot].take());
@@ -481,8 +492,9 @@ impl Window {
     }
 
     /// Shares `total` over the rows by the lengths in `slots`. When every
-    /// length is zero the first item that entered takes it all. Exact when
-    /// one key had length, or the step's one item was a cell read off whole.
+    /// length is zero the first key that entered this step takes it all.
+    /// Exact when one key entered (length 0 included), or the step's one
+    /// item was a cell read off whole.
     fn split(&mut self, total: u64, slots: &[usize], reply: bool) {
         if total == 0 {
             return;
@@ -496,18 +508,18 @@ impl Window {
         let weights: Vec<u64> = self.rows.iter().map(weight).collect();
         let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
         let whole = items == 1 && slots.iter().any(|&slot| self.whole[slot]);
-        let keys = weights.iter().filter(|&&weight| weight > 0).count();
-        if keys == 0 {
-            let entered = |row: &Row| slots.iter().any(|&slot| row.split[slot].is_some());
-            match self.rows.iter().position(entered) {
-                Some(index) => self.place(index, total, items == 1),
+        let entered = |row: &&Row| slots.iter().any(|&slot| row.split[slot].is_some());
+        let exact = self.rows.iter().filter(entered).count() == 1 || whole;
+        if weights.iter().all(|&weight| weight == 0) {
+            match slots.iter().find_map(|&slot| self.first[slot]) {
+                Some(index) => self.place(index, total, exact),
                 None if reply => self.place_part("reply_text", total),
                 None => self.head(UNPLACED, total),
             }
             return;
         }
         for (index, tokens) in split_tokens(total, &weights).into_iter().enumerate() {
-            self.place(index, tokens, keys == 1 || whole);
+            self.place(index, tokens, exact);
         }
     }
 
@@ -526,6 +538,7 @@ impl Window {
     fn hold(&mut self, key: Key, length: u64, slot: usize) -> &mut Row {
         self.whole[slot] = false;
         let index = self.index(key);
+        self.first[slot].get_or_insert(index);
         let row = &mut self.rows[index];
         row.split[slot] = add(row.split[slot], Some(length));
         row
