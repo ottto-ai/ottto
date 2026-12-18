@@ -45,6 +45,9 @@ pub(super) fn details_enabled(contract: Option<&str>) -> bool {
 }
 
 pub(super) trait Uploader {
+    fn post_windows(&mut self, _body: &[u8]) -> Result<Value> {
+        anyhow::bail!("session days unavailable")
+    }
     fn window_hint(&mut self) -> Option<super::window_upload::Hint> {
         None
     }
