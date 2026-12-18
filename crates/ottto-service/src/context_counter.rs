@@ -78,6 +78,9 @@ impl Serialize for WireRow<'_> {
     }
 }
 
+/// One window's rows: key, model and cells.
+pub(crate) type WindowRows = Vec<(Key, Model, Cells)>;
+
 /// What one UTC day was credited with: its own numbers, the rows of each
 /// window (by the window's start, unix milliseconds) and the listed tools
 /// (name, latest definition size, windows that first listed it this day).
@@ -85,7 +88,7 @@ impl Serialize for WireRow<'_> {
 pub(crate) struct DaySums {
     pub(crate) day: Day,
     pub(crate) head: [u64; 9],
-    pub(crate) windows: Vec<(i64, Vec<(Key, Model, Cells)>)>,
+    pub(crate) windows: Vec<(i64, WindowRows)>,
     pub(crate) tools: Vec<(Box<str>, u64, u64)>,
 }
 
@@ -188,7 +191,7 @@ impl DaySums {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        let mut bytes = self.windows.capacity() * size_of::<(i64, Vec<(Key, Model, Cells)>)>()
+        let mut bytes = self.windows.capacity() * size_of::<(i64, WindowRows)>()
             + self.tools.capacity() * size_of::<(Box<str>, u64, u64)>()
             + self
                 .tools
