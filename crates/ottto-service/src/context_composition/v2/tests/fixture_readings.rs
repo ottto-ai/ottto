@@ -151,6 +151,7 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
             fallback_day: day_of(fallback_date()),
             stats: &mut reading.stats,
             names: Names::Raw,
+            replay: Default::default(),
         };
         let read = read_lines(
             File::open(path).unwrap(),

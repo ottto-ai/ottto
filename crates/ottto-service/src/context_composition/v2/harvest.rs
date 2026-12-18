@@ -49,6 +49,7 @@ use super::file::{
     Source,
 };
 use super::health::{HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
+use super::replay::ReplayWatch;
 use super::scope::{
     checkpoint_members, highest_generation, linked_worktrees, load_scope, resolved_missing,
     save_scope, scope_file_stem, scope_files, scope_path, set_aside, shard_id, update_members,
@@ -735,7 +736,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
     eprintln!(
-        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
+        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
         source.label(),
         stats.bytes_new,
         stats.bytes_repair,
@@ -757,6 +758,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         lines.unnamed_files,
         stats.name_lookups_skipped,
         lines.web_search_in_call,
+        lines.replay_suspect_requests,
         stats.scan_errors,
         stats.repair_waiting,
         stats.repair_waiting_bytes,
@@ -793,6 +795,15 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.peak_accounted_bytes,
         stats.state_bytes,
     );
+    // The alarm: any run, so any day, above zero. Claude Code history written
+    // into its transcript again counts its requests twice (`replay`).
+    if lines.replay_suspect_requests > 0 {
+        eprintln!(
+            "context_composition_v2_alarm at={at} source={} replay_suspect_requests={}",
+            source.label(),
+            lines.replay_suspect_requests,
+        );
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -2597,6 +2608,16 @@ fn read_file(
         .into_share()
         .unwrap_or_default();
     let mut delta = Aggregate::default();
+    // The newest time already read, from the tail-fingerprint bytes before
+    // the offset: only when new Claude bytes are read after earlier ones.
+    let replay = if source == Source::Claude && checkpoint.offset > 0 && end_at > checkpoint.offset
+    {
+        let (replay, bytes) = ReplayWatch::before(&file, checkpoint.offset);
+        stats.bytes_head += bytes;
+        replay
+    } else {
+        ReplayWatch::default()
+    };
     let mut out = LineSink {
         sink: super::aggregate::Sink {
             base: &scope.agg,
@@ -2613,6 +2634,7 @@ fn read_file(
             workspace: Path::new(&scope.info.workspace_path),
             repository_hash: scope.info.identity.repository_hash.as_deref(),
         },
+        replay,
     };
     let end = match read_lines(
         reader_file,

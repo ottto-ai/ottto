@@ -19,6 +19,7 @@ use super::decode::{claude_never_counted, codex_never_counted, content_chars_and
 use super::file::{new_parse_state, read_lines, LineSink, LineStats, Names, Source};
 use super::harvest::{begin_run, run_source, Run, SourceStats};
 use super::reader::{LineEvent, LineReader};
+use super::replay::ReplayWatch;
 use super::scope::{load_scope, scope_path, ScopeInfo, ScopeResolver};
 use super::upload::{UploadReceipt, UploadTarget, Uploader};
 use super::*;
@@ -123,6 +124,10 @@ impl Reading {
                         repository_hash: None,
                     },
                     None => Names::Raw,
+                },
+                replay: match source {
+                    Source::Claude => ReplayWatch::before(&File::open(path).unwrap(), offset).0,
+                    Source::Codex => ReplayWatch::default(),
                 },
             };
             let file = File::open(path).unwrap();
@@ -4469,6 +4474,7 @@ fn shard_checkpoint_and_scope_hashes_keep_their_stored_values() {
 mod session_ids_and_openings;
 
 mod claude_copies;
+mod claude_replays;
 mod codex_compaction;
 mod details;
 mod fixture_readings;
