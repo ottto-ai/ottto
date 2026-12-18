@@ -443,6 +443,7 @@ fn an_old_id_replay_after_a_staged_successor_crash_counts_once() {
     let (parser, mode, start) = read(&route, &path, Some(taken));
     assert!(matches!(mode, ReadMode::Tail) && start == sealed);
     let (tail, native) = route.finish(&path, parser, base, |_| {});
+    assert!(tail.staged_for_test().is_some(), "the successor is staged");
     assert!(tail.publish(&native));
     drop(BaselineRelease::new(&route.path, &route.index));
     route.index = ScanIndex::load(&route.path).unwrap();
@@ -452,6 +453,7 @@ fn an_old_id_replay_after_a_staged_successor_crash_counts_once() {
     };
     let (parser, mode, start) = read(&route, &path, Some(taken));
     assert!(matches!(mode, ReadMode::Tail) && start == sealed);
+    assert_eq!(parser.reader.consumed_bytes(), len(&path) - sealed);
     let (_, native) = route.finish(&path, parser, base, |_| {});
     let warm = emitted(Mode::Restart, &native.as_ref().unwrap().snapshots);
     let cold = full(&route, &path);
@@ -468,6 +470,7 @@ fn an_old_id_replay_after_a_staged_successor_crash_counts_once() {
 fn an_id_less_replay_counts_the_same_in_full_and_tail() {
     let mut route = route();
     let (path, key) = committed(&mut route, "a.jsonl", 3);
+    let sealed = len(&path);
     route.index = ScanIndex::load(&route.path).unwrap();
     let mut replay: serde_json::Value = serde_json::from_str(&earlier_response()).unwrap();
     replay.as_object_mut().unwrap().remove("requestId");
@@ -475,9 +478,17 @@ fn an_id_less_replay_counts_the_same_in_full_and_tail() {
     append_lines(&path, &[replay.to_string()]);
     append(&path, 3);
     let cold = full(&route, &path);
-    let (_, warm, mode, _) = stored(&route, &path, &key);
+    let (_, warm, mode, end) = stored(&route, &path, &key);
     assert!(matches!(mode, ReadMode::Tail));
+    assert_eq!(end, len(&path) - sealed);
     money_oracle::assert_equivalent(&cold, &warm);
-    assert_eq!(totals(&cold), totals(&warm));
-    assert_eq!(totals(&cold)[0], 5, "an id-less line is its own response");
+    // The id-less copy repeats the second response: 11 input, 5 output.
+    let expected =
+        [5u64, (0..4u64).map(|i| 10 + i).sum::<u64>() + 11, 5 * 5].map(serde_json::Value::from);
+    assert_eq!(
+        totals(&cold),
+        expected,
+        "an id-less line is its own response"
+    );
+    assert_eq!(totals(&warm), expected);
 }
