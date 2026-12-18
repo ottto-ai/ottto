@@ -11,8 +11,8 @@ use crate::snapshot_client::{gzip, relay_sent, relay_token_upload_response, Snap
 use crate::upload_policy::withheld_window_tool;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use serde_json::value::{to_raw_value, RawValue};
-use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs::File, path::Path};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
