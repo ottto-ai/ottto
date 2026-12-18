@@ -460,7 +460,8 @@ pub(super) fn send(
     (gate.active() && !stats.cut).then_some(())?;
     let build =
         ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
-    let product = crate::snapshots::SnapshotSource::from_api_slug(source.label())?;
+    let products = super::harvest::source_order(0);
+    let (product, _) = products.into_iter().find(|p| p.1 == source)?;
     let folders = if h.folders {
         let home = crate::snapshot_sync::home_dir().ok()?;
         crate::snapshot_roots::folders::Page::capture(product, &home, &[]).ok()
