@@ -31,6 +31,18 @@ fn destination() -> Result<Option<String>> {
         .map(|(o, u)| crate::context_footprint::sha256_hex(&[&o.id, &u.id, &api])))
 }
 
+pub(super) fn binding_current(
+    device: Option<&ottto_core::LocalDeviceBinding>,
+    expected: &str,
+) -> bool {
+    let same_account =
+        expected.is_empty() || destination().ok().flatten().as_deref() == Some(expected);
+    same_account
+        && ottto_core::FileDeviceStore::default()
+            .load()
+            .is_ok_and(|current| current.as_ref() == device && current.is_some())
+}
+
 impl Hint {
     fn same_counting(&self, other: &Self) -> bool {
         self.destination == other.destination
@@ -39,7 +51,7 @@ impl Hint {
     }
 
     pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Option<Self> {
-        if !h.session_days || !h.context_footprint_harvest_enabled {
+        if !h.context_footprint_harvest_enabled || !h.session_days? {
             return Some(Self::default());
         }
         let at = OffsetDateTime::parse(&h.server_time, &Rfc3339).ok()?;
@@ -62,7 +74,7 @@ pub(super) struct Gate {
     // Only the current destination can be confirmed. Changing it starts a new epoch.
     #[serde(default)]
     confirmed: bool,
-    since: i64,
+    since_nanos: i64,
     latest: BTreeMap<String, i64>,
     erased_through: BTreeMap<String, u64>,
     erased_all_through: u64,
@@ -104,7 +116,11 @@ fn credential_change(
         eprintln!("session_days credential_fence_failed=1");
         return None;
     };
-    let dest = erase.then(destination).and_then(Result::ok).flatten();
+    let dest = if erase {
+        destination().ok().flatten()
+    } else {
+        None
+    };
     for source in [Source::Claude, Source::Codex] {
         let path = install_path(dir, source.label());
         let mut epoch = 0;
@@ -152,6 +168,7 @@ fn recovered_install(epoch: u64) -> InstallRecord {
 }
 
 pub(super) fn install(dir: &Path, source: Source, cutoff: i64, reset: bool) -> Result<u64> {
+    super::checkpoint::create_dir_durable(dir)?;
     let _guard = lock(dir)?;
     let path = install_path(dir, source.label());
     let mut saved = match read_json::<InstallRecord>(&path) {
@@ -225,12 +242,11 @@ impl Gate {
         self.current = Hint::default();
     }
 
-    fn observe(&mut self, hint: Option<Hint>, now: i64) {
-        let h = hint.unwrap_or_default();
+    fn observe(&mut self, h: Hint, now: i64) {
         if !h.same_counting(&self.current) {
             self.confirmed = false;
             self.epoch = self.epoch.saturating_add(1);
-            self.since = now;
+            self.since_nanos = now;
         }
         if !h.destination.is_empty() {
             let latest = self.latest.entry(h.destination.clone()).or_default();
@@ -240,13 +256,13 @@ impl Gate {
             *latest = (*latest).max(h.at);
         }
         self.current = h;
-        self.checked_at = now;
+        self.checked_at = now / 1_000_000_000;
         self.fresh_hint = true;
     }
 
     // The index is saved at pass end anyway. Keep the newest successful
     // observation there without rewriting the install file on every GET.
-    pub(super) fn restore_check(&mut self, check: &mut Option<(u64, i64)>) {
+    fn restore_check(&mut self, check: &mut Option<(u64, i64)>) {
         if self.counting() {
             if !self.fresh_hint
                 && let Some((epoch, at)) = *check
@@ -262,12 +278,15 @@ impl Gate {
         run: &Run,
         source: Source,
         mut target: Option<&mut UploadTarget>,
+        check: &mut Option<(u64, i64)>,
         stats: &mut SourceStats,
     ) -> Self {
         let hint = target.as_mut().and_then(|t| t.uploader.window_hint());
-        let Some(gate) = Self::refresh(run, source, hint, target.as_deref(), None, stats) else {
+        let Some(mut gate) = Self::refresh(run, source, hint, target.as_deref(), None, stats)
+        else {
             return Self::default();
         };
+        gate.restore_check(check);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
         }
@@ -285,7 +304,7 @@ impl Gate {
     }
 
     // None means the GET failed. Only a decoded hint can withdraw consent.
-    pub(super) fn refresh(
+    fn refresh(
         run: &Run,
         source: Source,
         hint: Option<Hint>,
@@ -295,8 +314,9 @@ impl Gate {
     ) -> Option<Self> {
         let (mut saved, _guard) = Self::locked(run, source)?;
         let gate = &mut saved.gate;
+        let expected = hint.as_ref().unwrap_or(&gate.current);
         if pass.is_some_and(|p| !gate.same_pass(p))
-            || target.is_some_and(|t| !t.uploader.binding_current())
+            || target.is_some_and(|t| !t.uploader.binding_current(&expected.destination))
         {
             return None;
         }
@@ -308,7 +328,13 @@ impl Gate {
                 gate.current.folders,
                 gate.active(),
             );
-            gate.observe(Some(hint), OffsetDateTime::now_utc().unix_timestamp());
+            gate.observe(
+                hint,
+                OffsetDateTime::now_utc()
+                    .unix_timestamp_nanos()
+                    .try_into()
+                    .ok()?,
+            );
             if before
                 != (
                     gate.epoch,
@@ -413,6 +439,17 @@ impl Record {
     }
 }
 
+pub(super) fn birth_nanos(metadata: &std::fs::Metadata) -> Option<i64> {
+    metadata
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
 impl Index {
     #[expect(
         clippy::too_many_arguments,
@@ -431,7 +468,10 @@ impl Index {
         let gate = &self.gate;
         let records = &mut s.counts;
         let forward = mode == Mode::Forward && gate.counting();
-        let fresh = records.is_empty() && offset == 0 && born.is_some_and(|b| b > gate.since);
+        let fresh = records.is_empty()
+            && offset == 0
+            && gate.since_nanos > 0
+            && born.is_some_and(|b| b >= gate.since_nanos);
         if !forward
             || !records.last().is_some_and(|r| {
                 r.epoch == gate.epoch
@@ -844,6 +884,78 @@ struct Delivery {
     dirty: bool,
 }
 
+struct Projections {
+    prior: BTreeMap<String, Receipt>,
+    sequence: u64,
+    frozen: bool,
+    delivery: Delivery,
+}
+
+impl Projections {
+    fn stage(
+        &mut self,
+        sender: &Sender<'_>,
+        record: &Record,
+        file: &Path,
+        key: &str,
+        info: &ScopeInfo,
+        stats: &mut SourceStats,
+    ) -> Result<(), ()> {
+        let gate = sender.gate;
+        let withheld = record.withheld || !gate.current.labels;
+        for (&day, &(revision, ref sums)) in &record.units {
+            let id = format!("{}/{}/{day}", record.destination, record.generation);
+            let prior = self.prior.remove(&id).unwrap_or_default();
+            let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
+            if receipt.answered && receipt.revision == revision {
+                continue;
+            }
+            if record.destination != gate.current.destination
+                || day > gate.day(&record.destination)
+                || !receipt.owed(revision, sender.build)
+            {
+                self.delivery.held = true;
+                continue;
+            }
+            let folder = sender.folders.as_ref().and_then(|p| p.transcript_id(file));
+            if receipt.revision != revision
+                || receipt.frozen.is_empty()
+                || receipt.withheld != withheld
+                || receipt.folder != folder
+            {
+                if !gate.fresh_hint {
+                    self.delivery.held = true;
+                    continue;
+                }
+                let last = receipt.wire_revision.unwrap_or(receipt.revision);
+                self.sequence = self
+                    .sequence
+                    .max(revision)
+                    .max(last.checked_add(1).ok_or(())?);
+                let mut next = Receipt {
+                    revision,
+                    wire_revision: Some(self.sequence),
+                    withheld,
+                    folder,
+                    ..Default::default()
+                };
+                let Ok(hidden) = next.freeze(record, sums, key, info) else {
+                    stats.count("oversize", 1);
+                    self.delivery.held = true;
+                    continue;
+                };
+                stats.count("nulled", hidden);
+                self.frozen = true;
+                *receipt = next;
+            }
+            self.delivery
+                .queue
+                .extend((0..receipt.frozen.len()).map(|i| (id.clone(), i)));
+        }
+        Ok(())
+    }
+}
+
 struct Sender<'a> {
     gate: &'a Gate,
     build: &'a str,
@@ -863,108 +975,45 @@ impl Sender<'_> {
         let path = scope_path(&run.state_dir, source, id);
         let mut scope = super::scope::load_scope(&path, source, id)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
-        let mut ack = match read_json::<UploadAck>(&file) {
-            Ok(saved) => saved.unwrap_or_default(),
-            Err(()) => {
-                // Lost serialized receipts can be regenerated. An inaccessible
-                // file is a scope I/O failure and must not be overwritten.
-                let input = File::open(&file).map_err(|_| ())?;
-                if !input.metadata().map_err(|_| ())?.is_file() {
-                    return Err(());
-                }
-                stats.count("ack_lost", 1);
-                UploadAck::default()
-            }
-        };
-        let mut old = std::mem::take(&mut ack.windows);
-        let mut queue = Vec::new();
-        let mut held = false;
+        let mut ack = UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default();
         // The existing committed marker is a scope-local sequence independent
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
         let marker = path.with_extension("committed");
         let previous = read_json::<u64>(&marker)?.unwrap_or_default();
-        let mut sequence = previous.checked_add(1).ok_or(())?.max(scope.generation);
-        let mut frozen = false;
-        let h = &self.gate.current;
+        let mut staged = Projections {
+            prior: std::mem::take(&mut ack.windows),
+            sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
+            frozen: false,
+            delivery: Delivery {
+                ack,
+                queue: Vec::new(),
+                held: false,
+                dirty: false,
+            },
+        };
         for shard in scope.shards.keys().copied().collect::<Vec<_>>() {
             scope.load_shard(&path, shard)?;
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
             for (key, cp) in &mut scope.files {
                 self.gate.erase(&mut cp.parse.counts);
-                for r in &cp.parse.counts {
-                    for (&day, &(rev, ref sums)) in &r.units {
-                        let k = format!("{}/{}/{day}", r.destination, r.generation);
-                        let mut a = old.remove(&k).unwrap_or_default();
-                        if a.answered && a.revision == rev {
-                            ack.windows.insert(k, a);
-                            continue;
-                        }
-                        if r.destination != h.destination
-                            || day > self.gate.day(&r.destination)
-                            || !a.owed(rev, self.build)
-                        {
-                            held = true;
-                        } else {
-                            let withheld = r.withheld || !h.labels;
-                            let folder = self
-                                .folders
-                                .as_ref()
-                                .and_then(|p| p.transcript_id(cp.path.as_ref()));
-                            if a.revision != rev
-                                || a.frozen.is_empty()
-                                || a.withheld != withheld
-                                || a.folder != folder
-                            {
-                                if !self.gate.fresh_hint {
-                                    held = true;
-                                    ack.windows.insert(k, a);
-                                    continue;
-                                }
-                                sequence = sequence.max(rev).max(
-                                    a.wire_revision
-                                        .unwrap_or(a.revision)
-                                        .checked_add(1)
-                                        .ok_or(())?,
-                                );
-                                let mut next = Receipt {
-                                    revision: rev,
-                                    wire_revision: Some(sequence),
-                                    withheld,
-                                    folder,
-                                    ..Default::default()
-                                };
-                                match next.freeze(r, sums, key, &scope.info) {
-                                    Ok(n) => stats.count("nulled", n),
-                                    Err(_) => {
-                                        stats.count("oversize", 1);
-                                        held = true;
-                                        ack.windows.insert(k, a);
-                                        continue;
-                                    }
-                                }
-                                frozen = true;
-                                a = next;
-                            }
-                            queue.extend((0..a.frozen.len()).map(|i| (k.clone(), i)));
-                        }
-                        if a.revision != 0 {
-                            ack.windows.insert(k, a);
-                        }
-                    }
+                for record in &cp.parse.counts {
+                    staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats)?;
                 }
             }
         }
-        if frozen {
-            stats.state_bytes += write_json(&marker, &sequence).map_err(|_| ())?;
-            stats.state_bytes += ack.save(&file).map_err(|_| ())?;
+        let mut delivery = staged.delivery;
+        delivery
+            .ack
+            .windows
+            .retain(|_, receipt| receipt.revision != 0);
+        if staged.frozen {
+            stats.state_bytes += write_json(&marker, &staged.sequence).map_err(|_| ())?;
+            stats.state_bytes += delivery.ack.save(&file).map_err(|_| ())?;
+        } else {
+            delivery.dirty = !staged.prior.is_empty();
         }
-        Ok(Delivery {
-            ack,
-            queue,
-            held,
-            dirty: !frozen && !old.is_empty(),
-        })
+        Ok(delivery)
     }
 
     fn fence(
@@ -978,7 +1027,9 @@ impl Sender<'_> {
                 && saved.gate.active()
                 && saved.gate.current.folders == self.gate.current.folders
                 && self.gate.recent()
-                && target.uploader.binding_current()
+                && target
+                    .uploader
+                    .binding_current(&self.gate.current.destination)
         })
     }
 }

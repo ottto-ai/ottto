@@ -847,6 +847,26 @@ reads no bodies or parser bytes and sends no historical bodies; identity samples
 follow uninterrupted census behavior. Server cutoffs still exclude pre-cutoff debt.
 Deleted custody selects fresh, under existing first-read/cutoff gates, with no ACKs.
 
+### Session-day counts
+
+Each product keeps the last confirmed counting settings in its composition
+install record. Logout advances a destination-wide erase boundary through
+the current epoch. Both logout and account switch advance the epoch before
+replacing credentials. A reset preserves the gate under the state directory
+lock. Hint requests and uploads run outside that lock. A changed local epoch
+at commit restores only the previous counts from immutable shards. The sender
+checks the epoch and binding before each POST and before recording its answer.
+
+The discovery index tracks scopes with outstanding units, including absent
+files. A manifest ahead of the index rebuilds this obligation. Only a proven
+first read from byte zero after consent can replace lower generations. Other
+generations start at a positive boundary and join at an owned compaction.
+Each scope's committed marker also reserves the highest wire revision used
+by a pass before the upload receipt freezes projected pieces. A lost receipt
+or a change in masking or folder proof gets a higher revision. Receipts settle
+only when every piece has a final answer. Seven-day detail lists stop on the
+next pass after a complete accepted revision.
+
 ## Hot and cold state
 
 Resident state stays small: what is needed to decide what to do with a file (identity, offset,

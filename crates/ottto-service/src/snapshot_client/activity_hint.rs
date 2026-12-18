@@ -30,12 +30,19 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .get("codex_footprint_login_contract")
         .and_then(Value::as_str)
         == Some("codex_footprint_login.v1");
-    hint.session_days = text("context_composition_session_days_contract").as_deref()
-        == Some("context_composition_session_days:v2")
-        && matches!(
-            value.get("window_counts_changed_at"),
-            Some(Value::String(_) | Value::Null)
-        );
+    // A malformed v2 hint cannot authorize a projection or withdraw an
+    // already confirmed counting decision. Absence is an explicit stop.
+    hint.session_days = match value.get("context_composition_session_days_contract") {
+        Some(Value::String(contract)) if contract == "context_composition_session_days:v2" => {
+            matches!(
+                value.get("window_counts_changed_at"),
+                Some(Value::String(_) | Value::Null)
+            )
+            .then_some(true)
+        }
+        None | Some(Value::Null | Value::String(_)) => Some(false),
+        _ => None,
+    };
     hint.window_counts_changed_at = text("window_counts_changed_at");
     hint.config_root_enabled = value
         .get("config_root_sources")
@@ -77,5 +84,31 @@ mod tests {
             assert!(cached.get("config_root_sources").is_none());
             assert!(cached.get("config_root_enabled").is_none());
         }
+    }
+
+    #[test]
+    fn window_hint_distinguishes_disabled_from_undecodable() {
+        let mut value = json!({
+            "source":"codex", "server_time":"2026-01-01T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"2026-01-01T00:05:00Z"
+        });
+        assert_eq!(
+            decode_activity_hint(value.clone()).unwrap().session_days,
+            Some(false)
+        );
+        value["context_composition_session_days_contract"] =
+            json!("context_composition_session_days:v2");
+        value["window_counts_changed_at"] = json!(42);
+        assert_eq!(
+            decode_activity_hint(value.clone()).unwrap().session_days,
+            None
+        );
+        value["window_counts_changed_at"] = Value::Null;
+        assert_eq!(
+            decode_activity_hint(value).unwrap().session_days,
+            Some(true)
+        );
     }
 }

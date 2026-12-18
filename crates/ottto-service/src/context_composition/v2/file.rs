@@ -100,6 +100,8 @@ pub(super) struct LineSink<'a> {
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
     pub(super) replay: ReplayWatch,
+    /// Defer the overlap read until a complete new Claude line exists.
+    pub(super) replay_seed: Option<(&'a File, &'a mut u64)>,
 }
 
 /// A standalone tool list or all the lists installed by a compaction.
@@ -440,7 +442,14 @@ pub(super) fn read_lines(
         match event {
             None => break,
             Some(LineEvent::Line(line)) => match source {
-                Source::Claude => claude::handle_line(out, state, line),
+                Source::Claude => {
+                    if let Some((file, bytes)) = out.replay_seed.take() {
+                        let (watch, read) = ReplayWatch::before(file, offset);
+                        out.replay = watch;
+                        *bytes += read;
+                    }
+                    claude::handle_line(out, state, line);
+                }
                 Source::Codex => codex::handle_line(out, state, line),
             },
         }

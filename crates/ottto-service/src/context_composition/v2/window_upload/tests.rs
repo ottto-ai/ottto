@@ -21,7 +21,7 @@ fn hint(name: &str, day: i64) -> Hint {
 
 fn enabled() -> (Index, ParseState) {
     let mut index = Index::new(0);
-    index.gate.observe(Some(hint("a", 12)), 1);
+    index.gate.observe(hint("a", 12), 1);
     let mut state = ParseState {
         session: "session".into(),
         ..Default::default()
@@ -33,6 +33,7 @@ fn enabled() -> (Index, ParseState) {
 fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
     f(&mut LineSink {
         replay: Default::default(),
+        replay_seed: None,
         sink: Sink {
             base: &Default::default(),
             agg: &mut Default::default(),
@@ -110,7 +111,7 @@ fn day_limit_survives_restore_and_older_hint() {
     request(&mut s, 400);
     let s = save(&mut s, 1, 30);
     let mut gate: Gate = serde_json::from_slice(&serde_json::to_vec(&index.gate).unwrap()).unwrap();
-    gate.observe(Some(hint("a", 9)), 2);
+    gate.observe(hint("a", 9), 2);
     assert_eq!(gate.day("a"), 12);
     assert!(!gate.active());
     index.gate = gate;
@@ -138,8 +139,8 @@ fn future_line_then_dated_requests_across_restore() {
 
 fn gap(middle: Option<Hint>, last: Hint) {
     let (mut index, mut s) = counted();
-    index.gate.observe(middle, 2);
-    index.gate.observe(Some(last), 3);
+    index.gate.observe(middle.unwrap_or_default(), 2);
+    index.gate.observe(last, 3);
     index.begin_counts(&mut s, Mode::Forward, 30, 70, None, 2, 101);
     with_sink(|out| {
         out.compacted(&mut s, false, None, None);
@@ -231,13 +232,13 @@ fn unknown_ids_restart_keeps_sums() {
 #[test]
 fn switch_keeps_b_debt() {
     let (mut index, mut s) = counted();
-    index.gate.observe(Some(hint("b", 12)), 2);
+    index.gate.observe(hint("b", 12), 2);
     index.begin_counts(&mut s, Mode::Forward, 30, 50, None, 2, 101);
     index.begin_counts(&mut s, Mode::Forward, 50, 60, None, 3, 102);
     with_sink(|out| out.compacted(&mut s, false, None, None));
     request(&mut s, 12);
     let mut s = save(&mut s, 3, 60);
-    index.gate.observe(Some(hint("a", 12)), 4);
+    index.gate.observe(hint("a", 12), 4);
     index.begin_counts(&mut s, Mode::Forward, 60, 90, None, 4, 103);
     assert_eq!(s.counts[1].destination, "b");
     assert_eq!(s.counts[1].units[&12].1.head[0], 1);
@@ -429,10 +430,10 @@ pub(super) fn before_commit(run: &Run, source: Source) {
     if CHANGE_AT_COMMIT.replace(false) {
         let (mut saved, _guard) = Gate::locked(run, source).unwrap();
         saved.gate.observe(
-            Some(Hint {
+            Hint {
                 changed: Some("after".into()),
                 ..saved.gate.current.clone()
-            }),
+            },
             2,
         );
         write_json(&install_path(&run.state_dir, source.label()), &saved).unwrap();
@@ -601,8 +602,13 @@ impl Example {
         };
         if let Some(advertised) = advertised {
             target.details_enabled = advertised;
-            self.index.gate = Gate::begin_pass(&run, SOURCE, Some(&mut target), &mut stats);
-            self.index.gate.restore_check(&mut self.index.window_check);
+            self.index.gate = Gate::begin_pass(
+                &run,
+                SOURCE,
+                Some(&mut target),
+                &mut self.index.window_check,
+                &mut stats,
+            );
             let path = scope_path(&self.dir, SOURCE, SCOPE);
             let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
                 .unwrap()
@@ -1130,10 +1136,10 @@ fn file_born_before_changed_hint_starts_at_end() {
     let pass_start = 10;
     let born = pass_start + 1;
     index.gate.observe(
-        Some(Hint {
+        Hint {
             changed: Some("second-write".into()),
             ..hint("a", 12)
-        }),
+        },
         born + 1,
     );
     let mut state = ParseState {
@@ -1143,6 +1149,13 @@ fn file_born_before_changed_hint_starts_at_end() {
     index.begin_counts(&mut state, Mode::Forward, 0, 42, Some(born), 1, 100);
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
+    let mut fresh = ParseState {
+        session: "new".into(),
+        ..Default::default()
+    };
+    index.begin_counts(&mut fresh, Mode::Forward, 0, 42, Some(born + 1), 1, 101);
+    assert_eq!(fresh.counts[0].start, 0);
+    assert!(fresh.counts[0].window.is_some());
 }
 
 #[test]
@@ -1337,4 +1350,82 @@ fn fresh_worker_retries_owed_scope_without_source() {
         .unwrap()
         .owed_windows
         .is_empty());
+}
+
+#[test]
+fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
+    let e = Example::new(|_| {});
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let id = shard_id(KEY);
+    let mut scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    let prior = scope.shards.clone();
+    scope.load_shard(&path, id).unwrap();
+    let cp = scope.files.get_mut(KEY).unwrap();
+    let mut second = cp.parse.counts[0].clone();
+    second.destination = "b".into();
+    cp.parse.counts.push(second);
+    scope.save_shard(&path, id, 2).unwrap();
+    let original = scope.shards.clone();
+    let cp = scope.files.get_mut(KEY).unwrap();
+    cp.offset = 120;
+    cp.parse.counts[1].units.get_mut(&10).unwrap().1.head[0] = 4;
+    scope.save_shard(&path, id, 3).unwrap();
+    logout(&e.dir);
+    let run = Run {
+        state_dir: e.dir.to_path_buf(),
+        now: e.now,
+        deadline: Instant::now() + Duration::from_secs(60),
+        resolver: &mut GitScopeResolver,
+        repair_left: 0,
+        repair_budget: 0,
+        large_turn: None,
+        large_set_aside: None,
+        start_verdicts: crate::snapshots::start_verdict_store::load(&e.dir, "synthetic", 0),
+    };
+    let mut stats = SourceStats::default();
+    let guard = e
+        .index
+        .gate
+        .fence_commit(
+            &run,
+            SOURCE,
+            &mut scope,
+            &path,
+            3,
+            Some(original),
+            &mut stats,
+        )
+        .unwrap()
+        .unwrap();
+    scope.load_shard(&path, id).unwrap();
+    let cp = &scope.files[KEY];
+    assert_eq!(cp.offset, 120);
+    assert_eq!(cp.parse.counts.len(), 1);
+    assert_eq!(cp.parse.counts[0].destination, "b");
+    assert_eq!(cp.parse.counts[0].units[&10].1.head[0], 1);
+    assert!(stats.state_bytes > 0);
+    drop(guard);
+    std::fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();
+    assert!(e
+        .index
+        .gate
+        .fence_commit(&run, SOURCE, &mut scope, &path, 3, Some(prior), &mut stats)
+        .is_none());
+}
+
+#[test]
+fn inaccessible_ack_isolated_from_next_scope() {
+    let mut e = Example::new(|_| {});
+    let (_, state) = counted();
+    rewrite_scope(&mut e, "blocked", &state);
+    let file = ack_path(&e.dir, SOURCE, "blocked");
+    std::fs::create_dir(&file).unwrap();
+    let stats = e.run(false);
+    assert_eq!(stats.windows["scope_failed"], 1);
+    assert!(file.is_dir());
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert_eq!(e.index.owed_windows.len(), 1);
+    assert!(e.index.owed_windows.contains("blocked"));
 }

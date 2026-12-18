@@ -48,7 +48,7 @@ pub(super) trait Uploader {
     fn post_windows(&mut self, _body: &[u8]) -> Result<super::window_upload::Reply> {
         anyhow::bail!("session days unavailable")
     }
-    fn binding_current(&self) -> bool {
+    fn binding_current(&self, _destination: &str) -> bool {
         true
     }
     fn window_hint(&mut self) -> Option<super::window_upload::Hint> {
@@ -104,6 +104,20 @@ pub(super) struct UploadAck {
 }
 
 impl UploadAck {
+    // A lost serialization can be rebuilt under a higher sequence. If
+    // reading the file itself fails, leave the whole scope for another pass.
+    pub(super) fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        match read_json(path) {
+            Ok(saved) => Ok(saved),
+            Err(()) => {
+                let mut file = std::fs::File::open(path)?;
+                std::io::copy(&mut file, &mut std::io::sink())?;
+                eprintln!("session_days ack_lost=1");
+                Ok(None)
+            }
+        }
+    }
+
     pub(super) fn save(&self, path: &Path) -> std::io::Result<u64> {
         if self.windows.is_empty() {
             write_json(path, self)
@@ -176,7 +190,9 @@ pub(super) fn upload_scope(
     window: Window,
 ) -> UploadResult {
     let path = ack_path(state_dir, source, &scope.scope_id);
-    let prior = read_json::<UploadAck>(&path).ok().flatten();
+    let Ok(prior) = UploadAck::load(&path) else {
+        return UploadResult::only(UploadOutcome::Failed);
+    };
     let ack = prior
         .as_ref()
         .filter(|ack| ack.destination == target.destination);

@@ -78,3 +78,30 @@ fn receipts_keyed_by_destination_survive_another_accounts_upload() {
     assert_eq!(saved["windows"], ack["windows"]);
     env.cleanup();
 }
+
+#[test]
+fn unchanged_partial_tail_never_repeats_replay_probe() {
+    let env = Env::new("partial-replay");
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    let mut uploader = Flip {
+        hints: 2,
+        payloads: Vec::new(),
+        session_days: Vec::new(),
+    };
+    env.run(Source::Claude, now, Some(&mut uploader));
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b"{").unwrap();
+    for _ in 0..2 {
+        let stats = env.run(Source::Claude, now, Some(&mut uploader));
+        assert_eq!(stats.files_read, 1);
+        assert_eq!(stats.bytes_head, 0);
+        assert_eq!(stats.bytes_new, 0);
+    }
+    file.write_all(b"}\n").unwrap();
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
+    assert!(stats.bytes_head > 0);
+    assert_eq!(stats.bytes_new, 3);
+    env.cleanup();
+}

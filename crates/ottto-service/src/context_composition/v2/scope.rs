@@ -151,7 +151,7 @@ pub(super) struct StoredScope {
     agent: String,
     scope_id: String,
     info: ScopeInfo,
-    pub(super) generation: u64,
+    generation: u64,
     #[serde(default)]
     shards: BTreeMap<u16, ShardRef>,
     totals: ShardRef,

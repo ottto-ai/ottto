@@ -431,8 +431,14 @@ lists require a fresh response that asks for them. Hourly linked-worktree
 mapping uses the saved setting, which composition refreshes during each scan,
 about every eight hours.
 
-With fresh server permission, the daemon also uploads daily context counts
-per session. The upload includes the agent, machine ID, session ID, UTC day,
+When enabled by the server, the daemon also counts daily context use per
+session. If a settings request fails, local counting continues under the last
+confirmed settings. Preparing a new upload requires a successful settings
+request during that pass. Previously prepared uploads can be retried for up to
+six hours after the last successful check. Logout discards the account's
+pending counts from future uploads.
+
+The upload includes the agent, machine ID, session ID, UTC day,
 window start time, workspace and optional repository hashes, a hashed file key,
 and a subagent flag. It includes `config_root_id` only for a uniquely matched
 registered folder when the server requests it. Delivery metadata includes

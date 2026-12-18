@@ -730,10 +730,8 @@ impl Uploader for ClientUploader<'_> {
     fn post_windows(&mut self, body: &[u8]) -> Result<window_upload::Reply> {
         window_upload::post(self.client, &self.relay_token, body)
     }
-    fn binding_current(&self) -> bool {
-        ottto_core::FileDeviceStore::default()
-            .load()
-            .is_ok_and(|current| current.as_ref() == self.device && current.is_some())
+    fn binding_current(&self, destination: &str) -> bool {
+        window_upload::binding_current(self.device, destination)
     }
     fn window_hint(&mut self) -> Option<window_upload::Hint> {
         let h = self
@@ -1663,8 +1661,13 @@ fn run_source_inner(
             }
         }
     }
-    index.gate = Gate::begin_pass(run, source, target.as_mut(), &mut stats);
-    index.gate.restore_check(&mut index.window_check);
+    index.gate = Gate::begin_pass(
+        run,
+        source,
+        target.as_mut(),
+        &mut index.window_check,
+        &mut stats,
+    );
     for key in &archived {
         if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
             continue;
@@ -2608,7 +2611,7 @@ fn read_file(
     let cold = existing
         .as_ref()
         .and_then(|checkpoint| checkpoint.cold.clone());
-    let first_read = existing.is_none();
+    let first_birth = window_upload::birth_nanos(&metadata).filter(|_| existing.is_none());
     let (mut checkpoint, mut state) = match (mode, existing) {
         (Mode::Forward, Some(checkpoint)) => {
             // Checked above: a checkpoint whose state does not load is
@@ -2673,7 +2676,7 @@ fn read_file(
         mode,
         checkpoint.offset,
         end_at,
-        item.found.born.filter(|_| first_read),
+        first_birth,
         generation,
         (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
     );
@@ -2687,17 +2690,9 @@ fn read_file(
     let mut delta = Aggregate::default();
     let replays_before = stats.lines.replay_suspect_requests;
     let mut out = LineSink {
-        replay: if source == Source::Claude
-            && end_at > checkpoint.offset
-            && index.gate.counting()
-            && !state.counts.is_empty()
-        {
-            let (watch, bytes) = super::replay::ReplayWatch::before(&file, checkpoint.offset);
-            stats.bytes_head += bytes;
-            watch
-        } else {
-            Default::default()
-        },
+        replay: Default::default(),
+        replay_seed: (index.gate.counting() && !state.counts.is_empty())
+            .then_some((&file, &mut stats.bytes_head)),
         sink: super::aggregate::Sink {
             base: &scope.agg,
             agg: &mut delta,

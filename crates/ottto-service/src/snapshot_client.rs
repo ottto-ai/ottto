@@ -804,7 +804,7 @@ pub struct ActivityHintResponse {
     #[serde(skip)]
     pub config_root_enabled: bool,
     #[serde(skip)]
-    pub(crate) session_days: bool,
+    pub(crate) session_days: Option<bool>,
     #[serde(skip)]
     pub(crate) window_counts_changed_at: Option<String>,
     #[serde(skip)]
