@@ -47,8 +47,8 @@ pub(crate) use mcp_roster::McpServerRow;
 pub(crate) use mcp_roster::{CatalogList, CatalogSkip};
 use mcp_roster::{LocalRosterRows, McpRoster};
 pub(super) use mcp_roster::{
-    McpRosterFact, MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_OPEN_TOKENS_VERSION,
-    MCP_SERVER_TOKENS_VERSION,
+    McpRosterFact, MCP_SERVER_FULL_TOKENS_VERSION, MCP_SERVER_NOTICES_VERSION,
+    MCP_SERVER_OPEN_TOKENS_VERSION, MCP_SERVER_TOKENS_VERSION,
 };
 
 pub(crate) const MAX_OPENING_FILES: usize = 64;
@@ -1243,12 +1243,18 @@ impl SessionStartState {
         {
             match (str_at(item, "type"), str_at(item, "text")) {
                 (Some("text"), Some(text)) if role == "system" => {
+                    if let Some(roster) = &mut self.mcp_roster {
+                        roster.measure_notice(key, text);
+                    }
                     split_claude_system_text(text, &mut blob)
                 }
                 (Some("text"), Some(text)) => {
                     let part = if text.starts_with(CLAUDE_INSTRUCTIONS_PREFIX) {
                         Part::Instructions
                     } else if text.starts_with("<system-reminder>") {
+                        if let Some(roster) = &mut self.mcp_roster {
+                            roster.measure_notice(key, text);
+                        }
                         Part::Other
                     } else {
                         Part::Prompt
@@ -1310,6 +1316,9 @@ impl SessionStartState {
         {
             self.parts_unmeasurable = true;
             return shape_proven;
+        }
+        if shape_proven && let Some(roster) = &mut self.mcp_roster {
+            roster.select_notices(tail);
         }
         self.parts[Part::System as usize] += system;
         self.parts[Part::Tools as usize] += tools;
