@@ -45,9 +45,17 @@ struct Corpus {
     base: PathBuf,
     root: PathBuf,
     support: PathBuf,
+    additional_roots: Vec<PathBuf>,
     births: BTreeMap<PathBuf, i128>,
 }
 impl Corpus {
+    fn roots(&self) -> Vec<PathBuf> {
+        std::iter::once(&self.root)
+            .chain(&self.additional_roots)
+            .cloned()
+            .collect()
+    }
+
     fn new(name: &str) -> Self {
         let base = test_dir(name);
         let root = base.join("projects");
@@ -66,6 +74,7 @@ impl Corpus {
             base,
             root,
             support,
+            additional_roots: Vec::new(),
             births: BTreeMap::new(),
         }
     }
@@ -154,7 +163,7 @@ impl Corpus {
             crate::backfill::load_backfill_state(&self.support).backfill_cutoff_nanos();
         let committed = index.clone();
         let (index, scan, modes) = scanner.scan(
-            std::slice::from_ref(&self.root),
+            &self.roots(),
             &self.support,
             index,
             limit,

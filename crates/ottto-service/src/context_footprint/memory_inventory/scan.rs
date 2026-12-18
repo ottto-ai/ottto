@@ -14,8 +14,8 @@
 //! non-blocking and must be a regular, downloaded file.
 
 use super::wire::{
-    AutoCompactRow, AutoMemory, AutoMemorySource, IndexRow, NoteRow, NoteType, RootKind,
-    RuntimeDefaultsRow, SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
+    AutoCompactRow, AutoMemory, AutoMemorySource, FolderFacts, IndexRow, NoteRow, NoteType,
+    RootKind, RuntimeDefaultsRow, SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
 };
 use crate::context_file_counts::{measure_bytes, MAX_FILE_BYTES};
 use crate::context_footprint::safe_text;
@@ -80,6 +80,7 @@ pub(super) struct ScannedRoot {
     pub(super) auto_compact: Option<AutoCompactRow>,
     pub(super) runtime_defaults: Option<RuntimeDefaultsRow>,
     pub(super) last_session_day: Option<String>,
+    pub(super) facts: FolderFacts,
     /// None when every populated store of the root was read.
     pub(super) skipped: Option<SkipReason>,
 }
@@ -124,6 +125,7 @@ pub(super) fn scan(
     managed_settings: &Path,
     names_on: bool,
     auto_compact_on: bool,
+    folders_on: bool,
 ) -> Scan {
     let managed = settings_document(managed_settings);
     let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
@@ -139,6 +141,7 @@ pub(super) fn scan(
             auto_compact: None,
             runtime_defaults: None,
             last_session_day: None,
+            facts: FolderFacts::default(),
             skipped: None,
         };
         match open_root(&spec.dir, &home) {
@@ -179,6 +182,33 @@ pub(super) fn scan(
                                 managed_settings,
                             )
                             .unzip();
+                        }
+                        if folders_on {
+                            let dir = &opened.canonical;
+                            root.facts = FolderFacts {
+                                claude_mode: read_settings.get().map(|user| {
+                                    let docs = [&managed, user].map(|doc| {
+                                        doc.as_ref().map(Option::as_ref).map_err(|_| ())
+                                    });
+                                    crate::instruction_inventory::mode_from_documents(docs)
+                                }),
+                                personal_skills: personal_count(
+                                    &dir.join("skills"),
+                                    limits,
+                                    |entry| Some(entry.path().join("SKILL.md")),
+                                ),
+                                personal_agents: personal_count(
+                                    &dir.join("agents"),
+                                    limits,
+                                    |entry| {
+                                        entry
+                                            .file_name()
+                                            .as_encoded_bytes()
+                                            .ends_with(b".md")
+                                            .then(|| entry.path())
+                                    },
+                                ),
+                            };
                         }
                         for store in found {
                             match store {
@@ -252,6 +282,14 @@ fn open_root(dir: &Path, home: &Path) -> Result<OpenedRoot, (SkipReason, bool)> 
 /// of the path looks like an email address or a credential; Err for a path
 /// the receiver cannot take (not UTF-8, not printable, too long).
 fn home_relative(path: &Path, home: &Path) -> Result<Option<String>, ()> {
+    checked_home_label(path, home, slot_folder)
+}
+
+pub(crate) fn checked_home_label(
+    path: &Path,
+    home: &Path,
+    is_slot: impl Fn(&str) -> bool,
+) -> Result<Option<String>, ()> {
     let Ok(relative) = path.strip_prefix(home) else {
         return Ok(None);
     };
@@ -271,9 +309,7 @@ fn home_relative(path: &Path, home: &Path) -> Result<Option<String>, ()> {
     let named = relative.components().any(|part| {
         let part = part.as_os_str().to_str().unwrap_or_default();
         part.split(' ').any(|word| {
-            email_shaped(word)
-                || credential_prefix(word)
-                || (opaque_token(word) && !slot_folder(word))
+            email_shaped(word) || credential_prefix(word) || (opaque_token(word) && !is_slot(word))
         })
     }) || safe_text(&path, PATH_CHARS).as_deref() != Some(path.as_str());
     Ok((!named).then_some(path))
@@ -288,6 +324,36 @@ fn slot_folder(word: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+/// The guard counts every directory entry, including ignored ones. Never
+/// open a child or return the count of a prefix.
+fn personal_count(
+    path: &Path,
+    limits: &Limits,
+    candidate: impl Fn(fs::DirEntry) -> Option<PathBuf>,
+) -> Option<usize> {
+    if !fs::symlink_metadata(path).ok()?.is_dir() {
+        return None;
+    }
+    let id = local_dir(path).ok()?;
+    let mut count = 0;
+    for (index, entry) in fs::read_dir(path).ok()?.enumerate() {
+        if index >= limits.entries_per_folder {
+            return None;
+        }
+        let Some(file) = candidate(entry.ok()?) else {
+            continue;
+        };
+        // Follow linked entries, including linked skill folders, without
+        // opening the target or retaining its name.
+        match fs::metadata(file) {
+            Ok(meta) => count += usize::from(meta.is_file()),
+            Err(error) if vanished(&error) => continue,
+            Err(_) => return None,
+        }
+    }
+    same_dir(path, id).then_some(count)
 }
 
 fn io_reason(error: &std::io::Error) -> SkipReason {

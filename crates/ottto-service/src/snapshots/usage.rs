@@ -75,6 +75,7 @@ pub(super) const PROVIDER_PRICE_LINES: &[(&str, u64, ProviderPriceLineKind)] = &
     ("gpt-6-1-terra", 272_000, ProviderPriceLineKind::Tiered),
     ("gpt-6-2-sol", 272_000, ProviderPriceLineKind::Tiered),
     ("gpt-6-2-astra", 272_000, ProviderPriceLineKind::Tiered),
+    ("gpt-6-3-astra", 272_000, ProviderPriceLineKind::Tiered),
     ("gpt-6-rosalind", 272_000, ProviderPriceLineKind::Tiered),
     // Anthropic: every Haiku 5.5 rate 5x above 100K.
     ("claude-haiku-5-5", 100_000, ProviderPriceLineKind::Tiered),
@@ -86,6 +87,11 @@ pub(super) const PROVIDER_PRICE_LINES: &[(&str, u64, ProviderPriceLineKind)] = &
     ),
     (
         "claude-fable-5-1",
+        CLAUDE_CONTEXT_BUCKET_LONG_THRESHOLD_TOKENS,
+        ProviderPriceLineKind::Analysis,
+    ),
+    (
+        "claude-fable-5-2",
         CLAUDE_CONTEXT_BUCKET_LONG_THRESHOLD_TOKENS,
         ProviderPriceLineKind::Analysis,
     ),

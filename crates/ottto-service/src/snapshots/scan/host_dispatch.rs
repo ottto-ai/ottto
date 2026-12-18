@@ -1,4 +1,4 @@
-//! T3 Code's sender evidence. Only closed sender classes leave this reader.
+//! Host sender evidence. Only closed app and sender classes leave these readers.
 //! The map is attached after file selection and never participates in a Tail.
 use crate::agent_configs::t3_userdata_dir;
 use crate::owned_heap::OwnedVec;
@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(in crate::snapshots) mod conductor;
 #[cfg(test)]
 pub(in crate::snapshots) mod tests;
 
@@ -31,7 +32,17 @@ enum Sender {
 }
 
 #[derive(Clone, Copy, Default)]
+enum App {
+    #[default]
+    T3Code,
+    Conductor {
+        fresh: bool,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct HostDispatch {
+    app: App,
     opening: Option<Sender>,
     followups: [bool; 3],
 }
@@ -49,7 +60,11 @@ impl Serialize for HostDispatch {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("app", "t3_code")?;
+        let name = match self.app {
+            App::T3Code => "t3_code",
+            App::Conductor { .. } => "conductor",
+        };
+        map.serialize_entry("app", name)?;
         map.serialize_entry("version", &1)?;
         if let Some(opening) = self.opening {
             map.serialize_entry("opening_sender", &opening)?;
@@ -58,7 +73,9 @@ impl Serialize for HostDispatch {
             .into_iter()
             .filter(|sender| self.followups[*sender as usize])
             .collect::<Vec<_>>();
-        map.serialize_entry("followup_senders", &senders)?;
+        if !senders.is_empty() || matches!(self.app, App::T3Code) {
+            map.serialize_entry("followup_senders", &senders)?;
+        }
         map.end()
     }
 }
@@ -79,7 +96,7 @@ pub(in crate::snapshots) struct T3Dispatch {
     sessions: PerSource<OwnedVec<(Box<str>, Session)>>,
     threads: usize,
 }
-crate::heap_layout_bound::no_heap!(true; HostDispatch { opening, followups }, Session {dispatch, executed, incomplete});
+crate::heap_layout_bound::no_heap!(true; HostDispatch { app, opening, followups }, Session {dispatch, executed, incomplete});
 crate::heap_layout_bound::fields!(T3Dispatch; sessions; inline threads);
 
 impl fmt::Debug for T3Dispatch {
@@ -136,12 +153,25 @@ impl T3Dispatch {
 pub(in crate::snapshots) type Facts = StampedFacts<PathBuf, Arc<T3Dispatch>>;
 
 impl OwnedSourceScan {
+    // Continuations use the same hint and cache without reopening a host store.
+    pub(crate) fn with_conductor(mut self, home: &Path, hint: &ActivityHintResponse) -> Self {
+        if let Some(context) = &mut self.sampling {
+            context.conductor_root = (!self.walk_idle
+                && self.source.supports_conductor()
+                && hint.session_attribution_enabled
+                && hint.host_dispatch_supported)
+                .then(|| Arc::new(home.join("conductor/workspaces")));
+        }
+        self
+    }
+
     pub(crate) fn with_host_dispatch(
         mut self,
         home: &Path,
         cache: &SharedCache,
         hint: &ActivityHintResponse,
     ) -> Self {
+        self = self.with_conductor(home, hint);
         if !self.walk_idle && hint.session_attribution_enabled && hint.host_dispatch_supported {
             let target = match self.source {
                 SnapshotSource::ClaudeCode => &mut self.claude_title_metadata.t3_dispatch,

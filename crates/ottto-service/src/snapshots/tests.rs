@@ -1,5 +1,6 @@
 mod job_template;
 mod source_registration;
+mod title_sources;
 mod claude_file_cap_tests {
     include!("tests/claude_file_cap_tests.rs");
 }
@@ -4812,6 +4813,8 @@ fn codex_parser_extracts_current_jsonl_shape_without_prompts() {
         item.session_display_name.as_deref(),
         Some("Improve sessions UI")
     );
+    let wire = serde_json::to_value(&item).unwrap();
+    assert_eq!(wire["session_display_name_source"], "transcript_title");
     assert_eq!(item.input_tokens, 100);
     assert_eq!(item.cache_read_tokens, 40);
     assert_eq!(item.output_tokens, 25);
@@ -6376,6 +6379,10 @@ fn upload_policy_strips_titles_and_workspace_labels_before_upload() {
     .into_iter()
     .next()
     .expect("snapshot");
+    assert_eq!(
+        item.session_display_name_source.as_deref(),
+        Some("transcript_title")
+    );
     item.workspace_display_label = Some("Checkout service".to_string());
     item.workspace_label_source = Some("user_approved".to_string());
     item.repository_label = Some("private-repository".to_string());
@@ -9706,7 +9713,13 @@ fn claude_subagent_title_precedence() {
         };
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("agent-{agent}.jsonl"));
-        fs::write(&path,json!({"timestamp":"2026-07-24T13:00:00Z","type":"assistant","sessionId":parent,"isSidechain":true,"requestId":"req_T","message":{"id":"msg_T","model":"claude-opus-4-8","usage":{"input_tokens":6,"output_tokens":2}}}).to_string()).unwrap();
+        let rename = json!({"type":"custom-title","sessionId":parent,"customTitle":"Child name"});
+        let response = json!({
+            "timestamp":"2026-07-24T13:00:00Z","type":"assistant","sessionId":parent,
+            "isSidechain":true,"requestId":"req_T",
+            "message":{"id":"msg_T","model":"claude-opus-4-8","usage":{"input_tokens":6,"output_tokens":2}}
+        });
+        fs::write(&path, format!("{rename}\n{response}\n")).unwrap();
         if let Some(body) = sidecar {
             fs::write(dir.join(format!("agent-{agent}.meta.json")), body).unwrap();
         }
@@ -9737,12 +9750,9 @@ fn claude_subagent_title_precedence() {
                 item.session_display_name.as_deref(),
                 Some("Parent orchestrator session")
             );
-            if let Some(title) = title {
-                assert_eq!(item.session_display_name.as_deref(), Some(title));
-                assert_eq!(
-                    item.session_display_name_source.as_deref(),
-                    Some("agent_label")
-                );
+            match title {
+                Some(label) => title_sources::assert_title(&item, label, "agent_label"),
+                None => title_sources::assert_title(&item, "Child name", "custom_title"),
             }
         }
         let _ = fs::remove_dir_all(root);
@@ -12437,7 +12447,7 @@ fn body_witness_finalizer_quarantine_uses_effective_projection() {
 }
 
 #[test]
-fn claude_desktop_user_title_overrides_transcript_title() {
+fn claude_desktop_user_title_overrides_summary() {
     let (home, transcript_path, projects_root) = claude_desktop_fixture(
         "claude-desktop-user-override",
         "s-2",
@@ -12460,14 +12470,7 @@ fn claude_desktop_user_title_overrides_transcript_title() {
     .next()
     .expect("snapshot");
 
-    assert_eq!(
-        item.session_display_name.as_deref(),
-        Some("My renamed session")
-    );
-    assert_eq!(
-        item.session_display_name_source.as_deref(),
-        Some("desktop_title")
-    );
+    title_sources::assert_title(&item, "My renamed session", "desktop_title");
 
     let _ = fs::remove_dir_all(home);
 }
@@ -14876,11 +14879,7 @@ fn claude_custom_title_keeps_dated_word_slugs() {
         .expect("parse synthetic custom-title fixture");
     fs::remove_file(path).expect("remove synthetic custom-title fixture");
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].session_display_name.as_deref(), Some(title));
-    assert_eq!(
-        items[0].session_display_name_source.as_deref(),
-        Some("transcript_title")
-    );
+    title_sources::assert_title(&items[0], title, "custom_title");
     let title = "codex-completeness-owner-oct18";
     let source = "first_prompt";
     assert_eq!(normalize_display_title(title.to_string(), source), None);
@@ -15949,6 +15948,7 @@ const PROVIDER_PRICE_LINE_ALIAS_CASES: &[&str] = &[
     "gpt-6.1-sol-2026-09-30",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "openai/gpt-6.2-sol-2026-11-17",
     "gpt-5.4-mini",
     "gpt-5.4-nano",
@@ -15963,6 +15963,7 @@ const PROVIDER_PRICE_LINE_ALIAS_CASES: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-4-6",
     "claude-fable-5-1",
+    "claude-fable-5-2",
     "claude-opus-4-5-20251101",
     "claude-sonnet-4-5",
     "claude-haiku-4-5-20251001",
@@ -16060,6 +16061,7 @@ fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
         "gpt-6-rosalind",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
+        "gpt-6.3-astra",
     ] {
         for (prompt, bucket) in [(0, None), (272_000, Some("short")), (272_001, Some("long"))] {
             assert_eq!(
@@ -16073,6 +16075,9 @@ fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
         provider_context_bucket("claude-opus-4-8", 250_000),
         Some("long")
     );
+
+    let fable = "claude-fable-5-2";
+    assert_eq!(provider_context_bucket(fable, 0), Some("short"));
 
     // The bounded revisit still selects by rollout modification time.
     let from = CODEX_CONTEXT_BUCKET_REVISIT_FROM_UNIX_NANOS;

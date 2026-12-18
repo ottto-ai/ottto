@@ -15,11 +15,21 @@ const AGENTS_BYTES: usize = 128 * 1024;
 const SKILLS_BYTES: usize = 96 * 1024;
 const OBSERVER_BYTES: usize =
     crate::snapshots::line_delivery::checked_observer_heap_bytes(256 * 1024);
+
+/// In increasing order of restriction. Tails keep the strongest observation
+/// for this start. A shared root affects only the optional login fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StartStatus {
+    Ready,
+    SharedRoot,
+    Capped,
+}
+
 pub(super) type Start = (
     FileObject,
     CodexPrelude,
     PathBuf,
-    bool,
+    StartStatus,
     SystemTime,
     SkillTokenCounts,
 );
@@ -53,7 +63,7 @@ struct Entry {
 }
 enum State {
     Pending(Box<Observation>),
-    Done(Box<CodexPrelude>, bool, SkillTokenCounts),
+    Done(Box<CodexPrelude>, StartStatus, SkillTokenCounts),
     Unseen,
 }
 struct Observation {
@@ -61,7 +71,7 @@ struct Observation {
     rows: usize,
     next: u64,
     terminal: bool,
-    capped: bool,
+    status: StartStatus,
     skill_tokens: SkillTokenCounts,
 }
 impl Entry {
@@ -197,11 +207,11 @@ impl CodexPreludeFeed {
                 f.files
                     .iter()
                     .filter_map(|(i, e)| match &e.state {
-                        State::Done(p, capped, tokens) => Some((
+                        State::Done(p, status, tokens) => Some((
                             *i,
                             (**p).clone(),
                             e.home.clone(),
-                            *capped,
+                            *status,
                             e.mtime,
                             tokens.clone(),
                         )),
@@ -256,6 +266,27 @@ struct Observer {
     roots: Arc<[(PathBuf, PathBuf)]>,
     active: Option<(PathBuf, Observation)>,
 }
+
+impl Observer {
+    fn start_home(&self, index: usize) -> Option<(&Path, StartStatus)> {
+        let (configured, resolved) = self.roots.get(index)?;
+        let home = configured
+            .parent()
+            .filter(|h| h.as_os_str().len() <= 4096)?;
+        // Preserve the first configured parent for all existing measurements.
+        let status = if self
+            .roots
+            .iter()
+            .any(|(path, target)| target == resolved && path.parent() != Some(home))
+        {
+            StartStatus::SharedRoot
+        } else {
+            StartStatus::Ready
+        };
+        Some((home, status))
+    }
+}
+
 impl LineObserver for Observer {
     fn declared_heap_bytes(&self) -> usize {
         OBSERVER_BYTES
@@ -271,18 +302,19 @@ impl LineObserver for Observer {
         if file.source != SnapshotSource::Codex {
             return Want::Skip;
         }
+        let home = file.root.and_then(|i| self.start_home(usize::from(i)));
         let mut f = self.feed.lock();
-        let old = f.take(file.object).map(|entry| entry.state);
-        let home = file
-            .root
-            .and_then(|i| self.roots.get(usize::from(i)))
-            .and_then(|r| r.0.parent())
-            .filter(|h| h.as_os_str().len() <= 4096);
-        let Some(home) = home else {
+        let mut old = f.take(file.object).map(|entry| entry.state);
+        let Some((home, status)) = home else {
             f.root_missing += 1;
             f.put(file, PathBuf::new(), State::Unseen);
             return Want::Skip;
         };
+        match &mut old {
+            Some(State::Pending(o)) => o.status = o.status.max(status),
+            Some(State::Done(_, previous, _)) => *previous = (*previous).max(status),
+            _ => {}
+        }
         let home = home.to_path_buf();
         let observation = match (file.mode, old) {
             (DeliveryMode::Full, _) => Observation {
@@ -293,7 +325,7 @@ impl LineObserver for Observer {
                 rows: 0,
                 next: file.start,
                 terminal: false,
-                capped: false,
+                status,
                 skill_tokens: SkillTokenCounts::default(),
             },
             (DeliveryMode::Tail, Some(State::Pending(o))) if file.start == o.next => *o,
@@ -333,11 +365,13 @@ impl LineObserver for Observer {
             .parser
             .observe_bounded(line.value.unwrap_or(&Value::Null), SKILLS_BYTES);
         let prelude = o.parser.prelude();
-        o.capped |= capped || prelude.agents_md_capped;
+        if capped || prelude.agents_md_capped {
+            o.status = StartStatus::Capped;
+        }
         o.terminal = step == PreludeStep::Done || o.rows == MAX_PRELUDE_LINES;
         // Only line delivery is guaranteed to run inside the scan's lend.
         if o.terminal
-            && !o.capped
+            && o.status != StartStatus::Capped
             && is_fresh(prelude, file)
             && let Some(body) = prelude.skills_body.as_deref()
         {
@@ -348,14 +382,14 @@ impl LineObserver for Observer {
         let Some((home, o)) = self.active.take() else {
             return;
         };
-        let capped = o.terminal && o.capped;
+        let capped = o.terminal && o.status == StartStatus::Capped;
         let (state, notify) = if o.terminal {
             let mut p = o.parser.finish();
-            if o.capped {
+            if capped {
                 (p.agents_md, p.skills_body) = (None, None);
             }
             let fresh = is_fresh(&p, file);
-            (State::Done(Box::new(p), o.capped, o.skill_tokens), fresh)
+            (State::Done(Box::new(p), o.status, o.skill_tokens), fresh)
         } else if *end == DeliveryEnd::Complete {
             (State::Pending(Box::new(o)), false)
         } else {

@@ -1484,6 +1484,12 @@ impl SessionStartState {
         }
     }
 
+    pub(in crate::snapshots) fn codex_header(
+        &self,
+    ) -> Option<&crate::codex_prelude_footprint::CodexPrelude> {
+        Some(self.codex_prelude.as_ref()?.prelude())
+    }
+
     fn codex_input_closed(&self) -> bool {
         self.codex_prelude
             .as_ref()
