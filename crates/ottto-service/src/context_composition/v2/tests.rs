@@ -4481,3 +4481,5 @@ mod fixture_readings;
 mod full_reads;
 mod runs;
 mod upload_policy_tests;
+
+mod counting;

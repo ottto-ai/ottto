@@ -45,6 +45,9 @@ pub(super) fn details_enabled(contract: Option<&str>) -> bool {
 }
 
 pub(super) trait Uploader {
+    fn window_hint(&mut self) -> Option<super::window_upload::Hint> {
+        None
+    }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt>;
 }
 
@@ -77,8 +80,10 @@ impl UploadTarget<'_> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct UploadAck {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) windows: BTreeMap<String, super::window_upload::Receipt>,
     #[serde(default)]
     pub(super) details_enabled: bool,
     /// `None` on an ack from before this field: treated as matching, so an
@@ -155,15 +160,15 @@ pub(super) fn upload_scope(
     window: Window,
 ) -> UploadResult {
     let path = ack_path(state_dir, source, &scope.scope_id);
-    let ack = read_json::<UploadAck>(&path)
-        .ok()
-        .flatten()
+    let prior = read_json::<UploadAck>(&path).ok().flatten();
+    let ack = prior
+        .as_ref()
         .filter(|ack| ack.destination == target.destination);
     let now_secs = now.unix_timestamp();
-    let stale = ack.as_ref().map_or(true, |ack| {
+    let stale = ack.map_or(true, |ack| {
         now_secs - ack.posted_at >= UPLOAD_STALENESS_SECS
     });
-    let acked_generation = ack.as_ref().map_or(0, |ack| ack.generation);
+    let acked_generation = ack.map_or(0, |ack| ack.generation);
     let changed = scope
         .agg
         .day_generation
@@ -181,10 +186,7 @@ pub(super) fn upload_scope(
         target.details_enabled,
         target.sends_files_withheld(),
     );
-    if let Some(ack) = ack
-        .as_ref()
-        .filter(|ack| !stale && ack.state_sha == state_sha)
-    {
+    if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         // Same content as acknowledged (a re-read that changed nothing):
         // move the acknowledgment forward instead of uploading.
         let _ = write_json(
@@ -215,6 +217,7 @@ pub(super) fn upload_scope(
         ..failed
     };
     let ack = UploadAck {
+        windows: prior.unwrap_or_default().windows,
         details_enabled: target.details_enabled,
         names_enabled: Some(target.policy.names()),
         generation: scope.generation,
@@ -1023,6 +1026,15 @@ fn count_file_sessions(scope: &Scope, window: Window, rows: &mut [FileRow]) {
     }
 }
 
+pub(super) fn plain_session_id(id: &str) -> bool {
+    id.len() <= 255
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+        && !id.contains("..")
+}
+
 /// The top sessions of each period (their union), with the period counts.
 /// Only kinds_version 2 tokens count; a session with none is left out.
 fn build_sessions(
@@ -1041,14 +1053,7 @@ fn build_sessions(
     }
     let mut rows: Vec<Row> = Vec::new();
     for (id, totals) in &scope.agg.sessions {
-        // Keep plain ids verbatim, never truncate or turn a path into an id.
-        if id.len() > 255
-            || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            || !id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-            || id.contains("..")
-        {
+        if !plain_session_id(id) {
             dropped.unsafe_text += 1;
             continue;
         }

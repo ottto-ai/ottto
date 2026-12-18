@@ -621,7 +621,7 @@ use redaction::json_u64;
 use redaction::json_u8;
 use redaction::looks_like_local_json_file;
 use redaction::looks_like_model_name;
-use redaction::looks_like_safe_model_id;
+pub(crate) use redaction::looks_like_safe_model_id;
 use redaction::nested_json_string;
 use redaction::parse_yes_no;
 use redaction::percent_quota_status;

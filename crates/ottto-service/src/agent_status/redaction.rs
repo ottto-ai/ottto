@@ -235,7 +235,7 @@ pub(super) fn is_codex_automatic_review_model_label(value: &str) -> bool {
         && tokens.contains(&"codex")
 }
 
-pub(super) fn looks_like_safe_model_id(value: &str) -> bool {
+pub(crate) fn looks_like_safe_model_id(value: &str) -> bool {
     let value = value.trim();
     if value.len() < 2 || value.len() > 128 || value.contains('\\') {
         return false;

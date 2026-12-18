@@ -50,6 +50,29 @@ const PROVIDER_AGENT_KINDS: [&str; 10] = [
 ];
 /// Codex's built-in subagent roles.
 const PROVIDER_AGENT_ROLES: [&str; 3] = ["default", "explorer", "worker"];
+/// Fixed product tool names that may be sent without readable labels.
+pub(crate) const WINDOW_BUILTINS: &str =
+    "Agent Artifact ArtifactCheck ArtifactComments ArtifactData AskUserQuestion Bash BashOutput \
+    CronCreate CronDelete CronList DesignSync Edit EnterPlanMode EnterWorktree ExitPlanMode \
+    ExitWorktree FetchInboxMessage Glob Grep KillShell LS LSP ListAgents ListMcpResourcesTool \
+    ListPlugins ListSkills McpTaskCheck Mermaid Monitor MultiEdit NotebookEdit NotebookRead \
+    PublishPlugin PushNotification Read ReadMcpResourceTool ReadNotifications RemoteTrigger \
+    ReportFindings ScheduleWakeup SearchPlugins SearchSkills SendMessage SendUserFile \
+    ShareOnboardingGuide Skill SlashCommand SubagentHandback SuggestPluginInstall SuggestSkills \
+    Task TaskCreate TaskGet TaskList TaskOutput TaskStop TaskUpdate TodoWrite ToolSearch WebFetch \
+    WebSearch Workflow Write apply_patch bash close_agent computer container.exec exec_command \
+    fetch followup_task image_query interrupt_agent kill kill_command list_agents local_shell \
+    read read_file read_stdout resume_agent run_command search_query send_input send_message \
+    shell shell_command spawn_agent update_plan view view_image wait wait_agent web.run \
+    web.search web_fetch web_search write_stdin";
+
+pub(crate) fn withheld_window_tool(name: &str) -> &'static str {
+    WINDOW_BUILTINS
+        .split_ascii_whitespace()
+        .find(|&tool| tool == name)
+        .unwrap_or("other")
+}
+
 /// `names_withheld_contract` from a server that accepts the withheld totals. Its
 /// request schemas refuse unknown fields, so nothing else may send them.
 const NAMES_WITHHELD_CONTRACT: &str = "v1";

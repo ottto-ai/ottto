@@ -30,6 +30,14 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .get("codex_footprint_login_contract")
         .and_then(Value::as_str)
         == Some("codex_footprint_login.v1");
+    hint.session_days = text("context_composition_session_days_contract").as_deref()
+        == Some("context_composition_session_days:v1")
+        && matches!(
+            value.get("window_counts_changed_at"),
+            Some(Value::String(_) | Value::Null)
+        );
+    hint.window_counts_changed_at = text("window_counts_changed_at");
+    hint.window_exact_tokens = flag("context_composition_session_days_exact_tokens") == Some(true);
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
