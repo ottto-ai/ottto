@@ -11,6 +11,7 @@ use super::{claude, codex};
 use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Request1,
 };
+use crate::context_counter::Key;
 use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
@@ -100,6 +101,54 @@ pub(super) struct LineSink<'a> {
     pub(super) replay: ReplayWatch,
 }
 
+const FILE_TYPES: &str = "rs py ts tsx js jsx mjs json md mdx yml yaml toml go java kt swift sh zsh sql html css scss txt csv xml lock cfg ini env rb php c h cc cpp hpp m mm proto graphql tf ipynb log";
+
+pub(super) fn result_key(
+    class: &CallClass,
+    labels: bool,
+    command: Option<Box<str>>,
+    images: u64,
+) -> Key {
+    let tool = class.tool.as_str();
+    let mut key = Key::part(class.part.as_str());
+    if let Some((server, name)) = tool.split_once('/')
+        && crate::hex::is_uuid(server)
+    {
+        key.0 = "connector".into();
+        key.1 = Some(kinds::names::visible(
+            &kinds::names::connector_name(name, name),
+            labels,
+        ));
+    } else if !tool.is_empty() {
+        key.1 = Some(kinds::names::visible(tool, labels));
+    }
+    if command.is_some() && !class.shares.is_empty() {
+        key.0 = kinds::names::combined(
+            class.shares.iter().map(|s| s.part.as_str()),
+            "several kinds",
+        );
+    } else if images > 0 && class.kind == Kind::ComputerUse {
+        key.0 = "screenshots".into();
+    } else if class.part == kinds::Part::FileTool {
+        let ext = class
+            .file
+            .as_deref()
+            .and_then(|path| Path::new(path).extension()?.to_str())
+            .unwrap_or_default();
+        let kind = if ext.is_empty() {
+            "none"
+        } else {
+            FILE_TYPES
+                .split_ascii_whitespace()
+                .find(|e| e.eq_ignore_ascii_case(ext))
+                .unwrap_or("other")
+        };
+        key.3 = Some(kind.into());
+    }
+    key.2 = command;
+    key
+}
+
 impl LineSink<'_> {
     /// The classifier's context for one line.
     pub(super) fn ctx<'p>(
@@ -144,7 +193,7 @@ impl LineSink<'_> {
                 .as_ref()
                 .map_or(call.tool.as_str(), |tool| tool.as_str());
             let slot = Slot::new(cell.kind, cell.part, tool);
-            self.record(
+            self.composition(
                 state,
                 day,
                 slot,
@@ -184,6 +233,25 @@ impl LineSink<'_> {
     /// session's own requests: it adds residency, nothing else.
     #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
     pub(super) fn record(
+        &mut self,
+        state: &mut ParseState,
+        day: Day,
+        slot: Slot,
+        tokens: u64,
+        images: u64,
+        file: Option<&str>,
+        ts: Option<i64>,
+        copied: bool,
+    ) {
+        if let Some(w) = self.counter(state, copied) {
+            w.entered(Key::part(slot.part.as_str()), tokens);
+        }
+        self.composition(state, day, slot, tokens, images, file, ts, copied);
+    }
+
+    /// Results and their images have already entered the counter together.
+    #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
+    pub(super) fn composition(
         &mut self,
         state: &mut ParseState,
         day: Day,

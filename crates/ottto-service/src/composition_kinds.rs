@@ -17,6 +17,7 @@
 //! `shell` holds the lexical shell-command parser shared with the
 //! session-start facts, so there is one parser for both.
 
+pub(crate) mod names;
 pub(crate) mod shell;
 mod v2;
 
@@ -586,13 +587,7 @@ pub(crate) fn codex_cell(
     if items.is_empty() {
         add(call.share_list(), output_tokens);
     } else {
-        let lengths: Vec<u64> = items.iter().map(InnerItem::output_chars).collect();
-        let weights = if lengths.iter().all(|length| *length == 0) {
-            vec![1; items.len()]
-        } else {
-            lengths
-        };
-        for (item, tokens) in items.iter().zip(split_tokens(output_tokens, &weights)) {
+        for (item, tokens) in items.iter().zip(codex_item_tokens(items, output_tokens)) {
             add(v2::item_shares(item), tokens);
         }
     }
@@ -604,7 +599,25 @@ pub(crate) fn codex_cell(
     cells
 }
 
+/// Allocate the output across inner calls, evenly when none has a length.
+pub(crate) fn codex_item_tokens(items: &[InnerItem], total: u64) -> Vec<u64> {
+    let mut weights: Vec<_> = items.iter().map(InnerItem::output_chars).collect();
+    if weights.iter().all(|&weight| weight == 0) {
+        weights.fill(1);
+    }
+    split_tokens(total, &weights)
+}
+
 impl InnerItem<'_> {
+    pub(crate) fn class(&self, outer: &CallClass) -> CallClass {
+        let shares = v2::item_shares(self);
+        let tool = shares
+            .first()
+            .and_then(|s| s.tool.as_ref())
+            .unwrap_or(&outer.tool);
+        CallClass::from_shares(tool.clone(), shares)
+    }
+
     fn output_chars(&self) -> u64 {
         match *self {
             InnerItem::Command { output_chars, .. }

@@ -17,6 +17,7 @@ use super::aggregate::{stable_hash, Day, Slot, StoredContribution};
 use super::scope::ScopeInfo;
 use super::STATE_SCHEMA;
 use crate::composition_kinds::{CallClass, CallShare, ToolKey};
+use crate::context_counter::CallStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -515,11 +516,21 @@ pub(super) enum LastAssistant {
 pub(super) enum SavedItem {
     Command {
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "status_unknown")]
+        status: CallStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<super::codex::Fingerprint>,
         command: String,
         parsed: Vec<(String, Option<String>)>,
         output_chars: u64,
     },
     Mcp {
+        #[serde(default, skip_serializing_if = "status_unknown")]
+        status: CallStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<super::codex::Fingerprint>,
         server: String,
         tool: String,
         output_chars: u64,
@@ -533,8 +544,13 @@ pub(super) enum SavedItem {
     },
 }
 
+fn status_unknown(status: &CallStatus) -> bool {
+    *status == CallStatus::Unknown
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct OpenCall {
+    pub(super) command: Option<Box<str>>,
     pub(super) class: CallClass,
     pub(super) items: Vec<SavedItem>,
     /// Order of arrival (kept in the stored form).
@@ -598,6 +614,7 @@ impl ParseState {
         self.open_calls.insert(
             id,
             OpenCall {
+                command: None,
                 class,
                 items: Vec::new(),
                 seq,
@@ -622,7 +639,11 @@ impl ParseState {
 
     pub(super) fn accounted_bytes(&self) -> usize {
         64 + self.open.len() * 48
-            + self.open_calls.len() * 160
+            + self
+                .open_calls
+                .values()
+                .map(|c| 176 + c.command.as_deref().map_or(0, str::len) + c.items.len() * 192)
+                .sum::<usize>()
             + self.compactions.accounted_bytes()
             + super::window_upload::heap(&self.counts)
     }
@@ -637,6 +658,8 @@ type StoredShare = (String, String, u32, Option<String>, Option<String>);
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct StoredCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<Box<str>>,
     id: String,
     kind: String,
     part: String,
@@ -717,7 +740,11 @@ impl StoredParse {
             + self
                 .open_calls
                 .iter()
-                .map(|call| 192 + call.shares.len() * 96 + call.items.len() * 128)
+                .map(|call| {
+                    208 + call.shares.len() * 96
+                        + call.items.len() * 192
+                        + call.command.as_deref().map_or(0, str::len)
+                })
                 .sum::<usize>()
     }
 
@@ -757,6 +784,7 @@ impl StoredParse {
                 .open_calls
                 .iter()
                 .map(|(id, call)| StoredCall {
+                    command: call.command.clone(),
                     id: id.to_string(),
                     kind: call.class.kind.as_str().to_string(),
                     part: call.class.part.as_str().to_string(),
@@ -832,6 +860,7 @@ impl StoredParse {
             open_calls.insert(
                 call.id.into(),
                 OpenCall {
+                    command: call.command,
                     class,
                     items: call.items,
                     seq: call.seq,

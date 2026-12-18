@@ -424,7 +424,7 @@ const CODEX_AGENT_TOOLS: [&str; 9] = [
 ];
 const CODEX_COMMAND_POLLS: [&str; 5] =
     ["write_stdin", "wait", "read_stdout", "kill", "kill_command"];
-const CODEX_SHELLS: [&str; 6] = [
+pub(super) const CODEX_SHELLS: [&str; 6] = [
     "shell",
     "local_shell",
     "shell_command",

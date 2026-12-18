@@ -21,14 +21,16 @@
       [
        "shell_read",
        "Bash",
-       "cat"
+       "cat",
+       null
       ],
       0
      ]
     ],
     "ok",
     null,
-    false
+    false,
+    0
    ]
   },
   {
@@ -64,6 +66,7 @@
       "opening",
       null,
       null,
+      null,
       "model-a",
       0,
       100,
@@ -81,6 +84,7 @@
       "shell_read",
       "Bash",
       "cat",
+      null,
       "model-a",
       1,
       12,

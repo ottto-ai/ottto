@@ -18,7 +18,7 @@ enum Event {
     Measured(Option<u64>, Option<u64>, Option<u64>),
     Entered(Key, u64),
     ReplyItem(Key, u64),
-    ToolResult(Vec<(Key, u64)>, Status, Option<u64>, bool),
+    ToolResult(Vec<(Key, u64)>, Status, Option<u64>, bool, u64),
     Compacted(Option<u64>, Option<i64>),
     Close,
 }
@@ -34,7 +34,7 @@ fn apply(w: &mut Window, event: &Event) {
         }),
         Event::Entered(key, length) => w.entered(key.clone(), *length),
         Event::ReplyItem(key, length) => w.reply_item(key.clone(), *length),
-        Event::ToolResult(shares, status, hidden, whole) => w.tool_result(
+        Event::ToolResult(shares, status, hidden, whole, images) => w.tool_result(
             shares.iter().cloned(),
             match status {
                 Status::Unknown => CallStatus::Unknown,
@@ -43,6 +43,7 @@ fn apply(w: &mut Window, event: &Event) {
             },
             *hidden,
             *whole,
+            *images,
         ),
         Event::Compacted(input, ts) => w.compacted(*input, *ts),
         Event::Close => w.close(),
@@ -246,17 +247,17 @@ fn midnight_window_has_rows_on_both_days_with_one_start_time() {
 
 #[test]
 fn renaming_adds_rows_and_tools_that_become_one_key() {
-    let key = |tool: &str| Key("addon".into(), Some(tool.into()), None);
+    let key = |tool: &str| Key("addon".into(), Some(tool.into()), None, None);
     let mut day = DaySums::default();
     day.cells(7, &key("a/x"), &None)
-        .copy_from_slice(&[1, 10, 4, 0, 0, 0, 0, 0, 5, 10]);
+        .copy_from_slice(&[1, 10, 4, 0, 0, 0, 0, 0, 5, 10, 0]);
     day.cells(7, &key("b/y"), &None)
-        .copy_from_slice(&[2, 20, 6, 3, 1, 0, 0, 0, 2, 0]);
+        .copy_from_slice(&[2, 20, 6, 3, 1, 0, 0, 0, 2, 0, 0]);
     day.tools = vec![("a/x".into(), 100, 1), ("b/y".into(), 50, 1)];
     let masked = day.renamed(|_| key("other"), |_| "other".into());
     assert_eq!(
         serde_json::to_value(masked.wire_rows()).unwrap(),
-        json!([["addon", "other", null, null, 3, 30, 10, 3, 1, 0, 0, 0, 2, 7, 10]])
+        json!([["addon", "other", null, null, null, 3, 30, 10, 3, 1, 0, 0, 0, 2, 7, 10]])
     );
     assert_eq!(masked.tools, vec![(Box::<str>::from("other"), 150, 2)]);
 }
@@ -339,12 +340,13 @@ fn a_whole_cell_stays_exact_across_an_unmeasured_request() {
         input: Some(100),
         ..Usage::default()
     });
-    let share = |name: &str| Key("tool_result".into(), Some(name.into()), None);
+    let share = |name: &str| Key("tool_result".into(), Some(name.into()), None, None);
     w.tool_result(
         [(share("a"), 30), (share("b"), 70)],
         CallStatus::Ok,
         None,
         true,
+        0,
     );
     w.reply_starts(None, None);
     w.reply_starts(None, None);
@@ -372,7 +374,7 @@ fn zero_length_shares_of_two_keys_go_to_the_first_and_are_not_exact() {
         input: Some(100),
         ..Usage::default()
     });
-    let share = |name: &str| Key("tool_result".into(), Some(name.into()), None);
+    let share = |name: &str| Key("tool_result".into(), Some(name.into()), None, None);
     // `b` is an older key of the window; `a` enters first in this result.
     w.entered(share("b"), 5);
     w.reply_starts(None, None);
@@ -385,6 +387,7 @@ fn zero_length_shares_of_two_keys_go_to_the_first_and_are_not_exact() {
         CallStatus::Ok,
         None,
         false,
+        0,
     );
     w.reply_starts(None, None);
     w.measured(Usage {

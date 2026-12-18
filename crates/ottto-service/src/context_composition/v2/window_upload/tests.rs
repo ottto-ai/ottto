@@ -297,7 +297,7 @@ fn unsafe_model_id_sent_as_null_and_counted() {
     let (projected, n) = Receipt::default().project(&s.counts[0].units[&10].1);
     assert!(n > 0);
     let rows = serde_json::to_value(projected.wire_rows()).unwrap();
-    assert!(rows[0][3].is_null());
+    assert!(rows[0][4].is_null());
     assert!(!rows.to_string().contains("unsafe"));
 }
 
@@ -361,11 +361,15 @@ fn withheld_tools_merge_after_masking() {
     with_sink(|out| assert!(!out.counter_labels(&state)));
     let mut sums = DaySums::default();
     for name in ["alpha", "beta"] {
-        let mut cells = [0; 10];
+        let mut cells = [0; 11];
         cells[0] = 1;
         sums.windows.push((
             123,
-            vec![(Key("addon".into(), Some(name.into()), None), None, cells)],
+            vec![(
+                Key("addon".into(), Some(name.into()), None, None),
+                None,
+                cells,
+            )],
         ));
         sums.tools.push((name.into(), 20, 1));
     }
@@ -379,3 +383,5 @@ fn withheld_tools_merge_after_masking() {
     assert_eq!(masked.wire_rows().len(), 1);
     assert_eq!(masked.windows[0].1[0].2[0], 2);
 }
+
+mod readers;

@@ -146,6 +146,8 @@ pub(super) struct Record {
     session: Box<str>,
     agent: bool,
     withheld: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) next_model: Option<Box<str>>,
     window: Option<Box<Window>>,
     units: BTreeMap<i32, (u64, DaySums)>,
     floor: i32,
@@ -156,6 +158,7 @@ pub(super) struct Record {
 pub(super) fn heap(records: &[Record]) -> usize {
     let mut bytes = std::mem::size_of_val(records);
     for r in records {
+        bytes += r.next_model.as_deref().map_or(0, str::len);
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
     }
@@ -237,6 +240,7 @@ impl Index {
                 session: s.session.clone(),
                 agent: s.agent_author,
                 withheld: !gate.current.labels,
+                next_model: None,
                 window: (start == 0 && forward && fresh).then(Box::default),
                 units: BTreeMap::new(),
                 floor: 0,

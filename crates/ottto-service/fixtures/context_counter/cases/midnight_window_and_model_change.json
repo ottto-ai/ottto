@@ -33,14 +33,16 @@
       [
        "shell_read",
        "Bash",
-       "cat"
+       "cat",
+       null
       ],
       80
      ]
     ],
     "unknown",
     null,
-    false
+    false,
+    0
    ]
   },
   {
@@ -63,14 +65,16 @@
       [
        "shell_read",
        "Bash",
-       "cat"
+       "cat",
+       null
       ],
       40
      ]
     ],
     "failed",
     500,
-    false
+    false,
+    0
    ]
   },
   {
@@ -109,6 +113,7 @@
     "rows": [
      [
       "opening",
+      null,
       null,
       null,
       "model-a",
@@ -154,6 +159,7 @@
       "opening",
       null,
       null,
+      null,
       "model-b",
       0,
       0,
@@ -171,6 +177,7 @@
       "shell_read",
       "Bash",
       "cat",
+      null,
       "model-b",
       2,
       150,
