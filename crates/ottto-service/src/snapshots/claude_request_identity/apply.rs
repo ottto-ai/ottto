@@ -295,12 +295,6 @@ pub(super) fn apply_grouped_with_accepted(
     // below must satisfy the same wire bounds and reconciliation rules.
     install(item, &evidence, top_identities, bucket_identities, refusals);
     let mut attempted_bytes = grouping.item_bytes(item);
-    // Optional sizes must never displace existing display or account evidence.
-    if (attempted_bytes > max_item_bytes || !over_cap.is_empty())
-        && item.context_size_counts.take().is_some()
-    {
-        attempted_bytes = grouping.item_bytes(item);
-    }
     // The dispatch contributes to the fingerprint. Drop it before the
     // identity decision and the fold's final fingerprint refresh.
     if attempted_bytes > max_item_bytes && item.host_dispatch.take().is_some() {

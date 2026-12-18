@@ -1279,9 +1279,10 @@ pub(crate) fn snapshot_packing_json_length<T: Serialize + ?Sized>(
 }
 
 /// Size preflight before each POST. A body the preflight refuses sheds, in
-/// this order and only while still refused: context sizes, the MCP roster,
-/// then counted request positions. All three are outside every digest.
-/// A body still refused is held. The session-start token group or reason is
+/// this order and only while still refused: its MCP roster, then its counted
+/// request positions. Both are display leaves outside every digest and every
+/// other byte stays, so neither refuses a body that fit before it existed. A
+/// body still refused is held. The session-start token group or reason is
 /// never shed: start cost relies on it. A request that passes adds no
 /// serialization.
 pub(crate) fn preflight_snapshot_request<R>(
@@ -1297,19 +1298,6 @@ pub(crate) fn preflight_snapshot_request<R>(
         return send(request, 0);
     };
 
-    let sizes = shed_refused_items(
-        request,
-        item_cap,
-        |item| item.context_size_counts.is_some(),
-        |item| item.context_size_counts = None,
-    );
-    let request = &request_with_replacements(request, &sizes);
-    if !sizes.is_empty() {
-        refused = match preflight(request) {
-            Ok(()) => return send(request, 0),
-            Err(refused) => refused,
-        };
-    }
     let rosters = shed_refused_items(
         request,
         item_cap,
