@@ -15,10 +15,9 @@ use super::checkpoint::{CopiedMode, ParseState, SavedItem};
 use super::decode::{
     codex_never_counted, codex_usage_record, content_chars_and_images, decode_view, line_timestamp,
     line_timestamp_ms, output_chars_and_images, tokens_for_chars, BlockView, CodexLine,
-    CodexPayload, CodexWindowView, ItemView, ItemWindowView, Joined, Raw, SessionMetaView,
-    ToolView,
+    CodexPayload, ItemView, ItemWindowView, Joined, Raw, SessionMetaView,
 };
-use super::file::{result_key, LineSink};
+use super::file::{result_key, tool_list, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
@@ -287,9 +286,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
         if compacted {
             let history = payload.replacement_history.elements().unwrap_or_default();
-            tool_list(w, history, labels);
+            tool_list(w, history, labels, Source::Codex);
         } else if payload_type == "additional_tools" {
-            tool_list(w, [view.payload], labels);
+            tool_list(w, [view.payload], labels, Source::Codex);
         }
     }
     let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());
@@ -325,11 +324,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let mut command = None;
                 if reply_line && let Some(w) = out.counter(state, copied) {
                     // An add-on call names its server apart from its tool.
-                    let named = view.payload.text().and_then(|text| {
-                        let owned;
-                        let extra = decode_view!(text, owned, CodexWindowView)?;
-                        mcp_name(extra.namespace.str().as_deref(), name.as_deref()?)
-                    });
+                    let named = view
+                        .payload
+                        .value()
+                        .and_then(|v| mcp_name(v["namespace"].as_str(), name.as_deref()?));
                     let tool = named.as_deref().unwrap_or(class.tool.as_str());
                     command = kinds::names::codex_command(tool, &input);
                     let key = Key(
@@ -396,11 +394,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if call_id.is_some() && state.last_call.as_deref() == call_id.as_deref() {
                 state.last_call = None;
             }
-            let (class, items, command) = match call {
-                Some(call) => (call.class, call.items, call.command),
+            let (class, items, command, view_type) = match call {
+                Some(call) => (call.class, call.items, call.command, call.view_type),
                 // A result whose call is not in the file: the classifier's
                 // class for a call with no name.
-                None => (kinds::codex_call(&ctx, None, ""), Vec::new(), None),
+                None => (kinds::codex_call(&ctx, None, ""), Vec::new(), None, None),
             };
             let (chars, images) = output_chars_and_images(payload.output);
             let tokens = tokens_for_chars(chars);
@@ -449,13 +447,26 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         let name = kinds::names::connector_name(app, connector_tool(app, tool));
                         key.1 = Some(kinds::names::visible(&name, labels));
                     }
-                    if shares.is_empty()
+                    let screen = images > 0 && &*key.0 == "screenshots";
+                    if (shares.is_empty() || screen)
                         && let SavedItem::Mcp { status: s, .. }
                         | SavedItem::Command { status: s, .. } = item
                     {
                         status = *s;
                     }
-                    shares.push((key, length));
+                    if screen {
+                        shares.insert(0, (key, length));
+                    } else {
+                        shares.push((key, length));
+                    }
+                }
+                if let Some(ext) = view_type.filter(|_| images > 0) {
+                    let mut key = Key::part("file_tool");
+                    key.1 = Some("view_image".into());
+                    key.3 = Some(ext);
+                    let length = if shares.is_empty() { tokens } else { 0 };
+                    shares.insert(0, (key, length));
+                    status = CallStatus::Unknown;
                 }
                 if shares.is_empty() {
                     let mut key = result_key(&class, labels, command, images);
@@ -541,18 +552,22 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             message(out, state, &ctx, &payload, day, ts_secs, copied);
         }
         "item_completed" => {
-            if let Some(item) = saved_item(payload.item, counting, labels) {
-                match state
-                    .last_call
-                    .as_deref()
-                    .and_then(|id| state.open_calls.get_mut(id))
-                {
-                    Some(call) => call.items.push(item),
-                    None => out.stats.dropped_items += 1,
+            let mut view_type = None;
+            let item = saved_item(payload.item, counting, labels, &mut view_type);
+            if let Some(call) = state
+                .last_call
+                .as_deref()
+                .and_then(|id| state.open_calls.get_mut(id))
+            {
+                call.items.extend(item);
+                if view_type.is_some() {
+                    call.view_type = view_type;
                 }
+            } else if item.is_some() {
+                out.stats.dropped_items += 1;
             }
         }
-        "session_meta" | "compacted" | "additional_tools" | "" => {}
+        "session_meta" | "compacted" | "" => {}
         // A search run inside an open call is in that call's output (an
         // in-cell `web.search` item): count it once, there.
         "web_search_end"
@@ -616,13 +631,12 @@ fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
 }
 
 fn usage(payload: Raw) -> Option<Usage> {
-    let owned;
-    let raw = decode_view!(payload.text()?, owned, CodexWindowView)?.usage;
-    let usage = raw.value().filter(Value::is_object)?;
+    let value = payload.value()?;
+    let usage = value.get("usage")?.as_object()?;
     Some(Usage {
-        input: usage["input_tokens"].as_u64(),
-        output: usage["output_tokens"].as_u64(),
-        thinking: usage["reasoning_output_tokens"].as_u64(),
+        input: usage.get("input_tokens").and_then(Value::as_u64),
+        output: usage.get("output_tokens").and_then(Value::as_u64),
+        thinking: usage.get("reasoning_output_tokens").and_then(Value::as_u64),
     })
 }
 
@@ -646,52 +660,6 @@ fn reply_text(w: &mut Window, content: Raw, ts_ms: Option<i64>, model: Option<&s
 fn mcp_name(space: Option<&str>, name: &str) -> Option<String> {
     let space = space.filter(|s| s.starts_with("mcp__"))?;
     Some(format!("{space}/{name}"))
-}
-
-/// A standalone tool list or all the lists installed by a compaction.
-fn tool_list<'a>(w: &mut Window, records: impl IntoIterator<Item = Raw<'a>>, labels: bool) {
-    let mut list = Vec::new();
-    for record in records {
-        let owned;
-        let Some(text) = record.text() else { continue };
-        let Some(view) = decode_view!(text, owned, ToolView) else {
-            continue;
-        };
-        if view.kind.str().as_deref() == Some("additional_tools") {
-            for entry in view.tools.elements().unwrap_or_default() {
-                definition(entry, None, &mut list);
-            }
-        }
-    }
-    if !list.is_empty() {
-        w.tool_list(
-            list.into_iter()
-                .map(|(name, size)| (kinds::names::visible(&name, labels), size)),
-        );
-    }
-}
-
-/// Groups nest one level. Measure each loaded definition in its original bytes.
-fn definition(entry: Raw, parent: Option<&str>, list: &mut Vec<(Box<str>, u64)>) {
-    let owned;
-    let Some(text) = entry.text() else { return };
-    let Some(view) = decode_view!(text, owned, ToolView) else {
-        return;
-    };
-    if view.defer_loading.bool() == Some(true) {
-        return;
-    }
-    let Some(name) = view.name.str() else { return };
-    if parent.is_none()
-        && let Some(tools) = view.tools.elements()
-    {
-        for tool in tools {
-            definition(tool, Some(&name), list);
-        }
-    } else {
-        let name = mcp_name(parent, &name).unwrap_or_else(|| name.into_owned());
-        list.push((name.into(), tokens_for_chars(entry.raw_len())));
-    }
 }
 
 /// How Codex marks an output it cut short: a line of its own near the start
@@ -803,23 +771,15 @@ impl Fingerprint {
     }
 }
 
-/// A connector tool without its product's name in front (Codex writes
-/// `<product>_<tool>`), so only the fixed product name is kept.
 fn connector_tool<'a>(app: &str, tool: &'a str) -> &'a str {
-    let mut rest = tool;
-    for word in app.split([' ', '_', '-']).filter(|word| !word.is_empty()) {
-        let matches = rest
-            .get(..word.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(word));
-        if !matches {
-            return tool;
+    let prefix = app.replace([' ', '-'], "_");
+    match tool.split_at_checked(prefix.len()) {
+        Some((head, tail))
+            if head.eq_ignore_ascii_case(&prefix) && tail.starts_with(['_', '.', '-']) =>
+        {
+            tail.trim_start_matches(['_', '.', '-'])
         }
-        rest = rest[word.len()..].trim_start_matches(['_', '.', '-']);
-    }
-    if rest.is_empty() {
-        tool
-    } else {
-        rest
+        _ => tool,
     }
 }
 
@@ -1106,7 +1066,12 @@ fn item_status(text: &str) -> (CallStatus, Option<String>) {
 }
 
 /// Keep status and product only when counting this item's call.
-fn saved_item(raw: Raw, counting: bool, labels: bool) -> Option<SavedItem> {
+fn saved_item(
+    raw: Raw,
+    counting: bool,
+    labels: bool,
+    view_type: &mut Option<Box<str>>,
+) -> Option<SavedItem> {
     let text = raw.text()?;
     if !raw.is_object() {
         return None;
@@ -1130,6 +1095,10 @@ fn saved_item(raw: Raw, counting: bool, labels: bool) -> Option<SavedItem> {
     } else {
         (CallStatus::Unknown, None)
     };
+    if counting && kind.as_deref() == Some("ImageView") {
+        let value = raw.value()?;
+        *view_type = Some(super::file::file_type(value["path"].as_str()));
+    }
     let output = item.aggregated_output.str();
     let saved = match kind.as_deref()? {
         "CommandExecution" => SavedItem::Command {

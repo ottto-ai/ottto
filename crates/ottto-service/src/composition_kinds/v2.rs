@@ -590,7 +590,7 @@ fn codex_code_cell(input: &str, cwd: Option<&Path>) -> Vec<CallShare> {
 }
 
 /// The first `tools.<name>(` in a code cell: the name and the text after `(`.
-fn first_tool_call(code: &str) -> Option<(&str, &str)> {
+pub(super) fn first_tool_call(code: &str) -> Option<(&str, &str)> {
     let mut rest = code;
     while let Some(at) = rest.find("tools.") {
         let after = &rest[at + "tools.".len()..];
@@ -615,7 +615,7 @@ fn first_tool_call(code: &str) -> Option<(&str, &str)> {
 
 /// The string value of `key` in a JavaScript object literal's text
 /// (`key: "..."`, `"key": '...'` or a template string without `${`).
-fn js_string_field(args: &str, key: &str) -> Option<String> {
+pub(super) fn js_string_field(args: &str, key: &str) -> Option<String> {
     let mut rest = args;
     loop {
         let at = rest.find(key)?;

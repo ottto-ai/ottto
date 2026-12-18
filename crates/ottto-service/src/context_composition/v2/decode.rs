@@ -280,17 +280,6 @@ pub(super) struct CodexPayload<'a> {
     pub(super) recipient: Raw<'a>,
 }
 
-/// The counter borrows only the fields of each record type. A duplicate
-/// key in a known field triggers reserialization, which can change raw sizes.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, bound(deserialize = "'de: 'a"))]
-pub(super) struct CodexWindowView<'a> {
-    /// A function call's add-on server (`mcp__<server>`) or built-in group.
-    pub(super) namespace: Raw<'a>,
-    /// The measured numbers of a `token_usage_record`.
-    pub(super) usage: Raw<'a>,
-}
-
 /// What only the window counter reads of an inner item.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, bound(deserialize = "'de: 'a"))]

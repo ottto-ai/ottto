@@ -15,9 +15,9 @@ use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
     claude_never_counted, claude_never_counted_type, content_chars_and_images, decode_view,
     line_timestamp, line_timestamp_ms, tokens_for_chars, BlockView, ClaudeLine, Joined,
-    MessageView, Raw, ToolView,
+    MessageView, Raw,
 };
-use super::file::{result_key, LineSink};
+use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
@@ -80,34 +80,6 @@ fn usage(raw: Raw) -> Option<Usage> {
         output: number("output_tokens"),
         thinking: value["output_tokens_details"]["thinking_tokens"].as_u64(),
     })
-}
-
-fn tool_list(raw: Raw, labels: bool) -> Option<Vec<(Box<str>, u64)>> {
-    let owned;
-    let shape = decode_view!(raw.text()?, owned, ToolView)?;
-    let mut list = Vec::new();
-    for element in shape.tools.elements()? {
-        let text = element.text()?;
-        let tool_owned;
-        let Some(tool) = decode_view!(text, tool_owned, ToolView) else {
-            continue;
-        };
-        if tool.defer_loading.bool() == Some(true) {
-            continue;
-        }
-        let name = tool.name.str().unwrap_or_default();
-        let name: Box<str> = match kinds::split_mcp_name(&name) {
-            Some((server, tool)) if crate::hex::is_uuid(server) => {
-                kinds::names::connector_name(tool, tool)
-            }
-            _ => name.as_ref().into(),
-        };
-        list.push((
-            kinds::names::visible(&name, labels),
-            tokens_for_chars(text.chars().count()),
-        ));
-    }
-    Some(list)
 }
 
 /// Claude puts a size notice near the start of a saved result preview.
@@ -215,10 +187,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let ts_ms = ts.and_then(line_timestamp_ms);
     if window && let Some(w) = out.counter(state, copied) {
         w.note_time(ts_ms);
-        if line_type == "api-request-shape"
-            && let Some(list) = tool_list(view.shape, labels)
-        {
-            w.tool_list(list);
+        if line_type == "api-request-shape" {
+            super::file::tool_list(w, [view.shape], labels, Source::Claude);
         }
     }
     if let Some(cwd) = view.cwd.str() {

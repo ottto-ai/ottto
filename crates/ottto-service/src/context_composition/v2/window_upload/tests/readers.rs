@@ -585,3 +585,91 @@ fn saved_items_without_a_status_load_as_unknown() {
     let written = serde_json::to_string(&items).unwrap();
     assert!(!written.contains("status") && !written.contains("app"));
 }
+
+#[test]
+fn codex_image_view_keeps_images_after_an_inner_command() {
+    let r = codex_days([
+        cell(1, "c1"),
+        usage(2, 1, 100, 10, 0),
+        inner(3, command("rg needle", "yes")),
+        inner(3, json!({"type":"ImageView","path":"/work/hidden.png"})),
+        item(
+            4,
+            json!({"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"yes"},{"type":"input_image"}]}),
+        ),
+        usage(5, 2, 2000, 0, 0),
+    ]);
+    let (key, _, cells) = row(&r, "file_tool");
+    assert_eq!(key.1.as_deref(), Some("view_image"));
+    assert_eq!(key.3.as_deref(), Some("other"));
+    assert_eq!((cells[0], cells[10]), (1, 1));
+    assert_eq!(row(&r, "search").2[10], 0);
+    assert!(!json!(r.wire_rows()).to_string().contains("hidden"));
+}
+
+#[test]
+fn codex_no_inner_items_keeps_combined_names_across_resume() {
+    let script = "git status --short && rg private_pattern";
+    for payload in [
+        json!({"type":"function_call","name":"exec_command","call_id":"id","arguments":json!({"cmd":script}).to_string()}),
+        json!({"type":"custom_tool_call","name":"exec","call_id":"id","input":format!("await tools.exec_command({{cmd:'{script}'}})")}),
+    ] {
+        let r = codex_days([
+            item(1, payload),
+            usage(2, 1, 100, 10, 0),
+            cell_output(3, "id", &["matches"]),
+            usage(4, 2, 220, 0, 0),
+        ]);
+        let (key, _, cells) = row(&r, "git + search");
+        assert_eq!(key.2.as_deref(), Some("git status + rg"));
+        assert_eq!((cells[0], cells[1], cells[9]), (1, 110, 110));
+        assert!(!json!(r.wire_rows()).to_string().contains("private_pattern"));
+    }
+}
+
+#[test]
+fn codex_screen_capture_is_kept_by_the_computer_tool() {
+    let r = codex_days([
+        cell(1, "c1"),
+        usage(2, 1, 100, 10, 0),
+        inner(3, command("rg needle", "yes")),
+        inner(
+            3,
+            json!({"type":"McpToolCall","server":"computer_use","tool":"screenshot","status":"completed"}),
+        ),
+        item(
+            4,
+            json!({"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"yes"},{"type":"input_image"}]}),
+        ),
+        usage(5, 2, 2000, 0, 0),
+    ]);
+    let (key, _, cells) = row(&r, "screenshots");
+    assert_eq!(key.1.as_deref(), Some("computer_use/screenshot"));
+    assert_eq!((cells[0], cells[10]), (1, 1));
+}
+
+#[test]
+fn codex_model_is_checked_after_checkpoint_restore() {
+    let r = codex_days([
+        json!({"type":"turn_context","payload":{"model":"unsafe\nmodel"}}).to_string(),
+        usage(1, 1, 100, 10, 0),
+    ]);
+    let (sums, hidden) = Receipt::default().project(&r);
+    assert_eq!(hidden, 1);
+    assert_eq!(row(&sums, "opening").1, None);
+}
+
+#[test]
+fn waiting_counter_opens_only_for_an_owned_compaction() {
+    let (_, mut state) = enabled();
+    state.counts[0].window = None;
+    with_sink(|out| {
+        let mut boundary = json!({"type":"system","subtype":"compact_boundary","uuid":"first","forkedFrom":{"sessionId":"parent","messageUuid":"copy"}});
+        claude::handle_line(out, &mut state, boundary.to_string().as_bytes());
+        assert!(state.counts[0].window.is_none());
+        boundary.as_object_mut().unwrap().remove("forkedFrom");
+        boundary["uuid"] = json!("second");
+        claude::handle_line(out, &mut state, boundary.to_string().as_bytes());
+        assert!(state.counts[0].window.is_some());
+    });
+}

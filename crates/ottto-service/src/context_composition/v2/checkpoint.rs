@@ -551,6 +551,7 @@ fn status_unknown(status: &CallStatus) -> bool {
 #[derive(Debug, Clone)]
 pub(super) struct OpenCall {
     pub(super) command: Option<Box<str>>,
+    pub(super) view_type: Option<Box<str>>,
     pub(super) class: CallClass,
     pub(super) items: Vec<SavedItem>,
     /// Order of arrival (kept in the stored form).
@@ -615,6 +616,7 @@ impl ParseState {
             id,
             OpenCall {
                 command: None,
+                view_type: None,
                 class,
                 items: Vec::new(),
                 seq,
@@ -642,7 +644,7 @@ impl ParseState {
             + self
                 .open_calls
                 .values()
-                .map(|c| 176 + c.command.as_deref().map_or(0, str::len) + c.items.len() * 192)
+                .map(|c| 200 + c.command.as_deref().map_or(0, str::len) + c.items.len() * 192)
                 .sum::<usize>()
             + self.compactions.accounted_bytes()
             + super::window_upload::heap(&self.counts)
@@ -660,6 +662,8 @@ type StoredShare = (String, String, u32, Option<String>, Option<String>);
 pub(super) struct StoredCall {
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view_type: Option<Box<str>>,
     id: String,
     kind: String,
     part: String,
@@ -741,7 +745,7 @@ impl StoredParse {
                 .open_calls
                 .iter()
                 .map(|call| {
-                    208 + call.shares.len() * 96
+                    232 + call.shares.len() * 96
                         + call.items.len() * 192
                         + call.command.as_deref().map_or(0, str::len)
                 })
@@ -785,6 +789,7 @@ impl StoredParse {
                 .iter()
                 .map(|(id, call)| StoredCall {
                     command: call.command.clone(),
+                    view_type: call.view_type.clone(),
                     id: id.to_string(),
                     kind: call.class.kind.as_str().to_string(),
                     part: call.class.part.as_str().to_string(),
@@ -861,6 +866,7 @@ impl StoredParse {
                 call.id.into(),
                 OpenCall {
                     command: call.command,
+                    view_type: call.view_type,
                     class,
                     items: call.items,
                     seq: call.seq,

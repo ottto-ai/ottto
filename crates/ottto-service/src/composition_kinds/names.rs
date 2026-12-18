@@ -19,6 +19,11 @@ pub(crate) fn command_name(script: &str) -> Box<str> {
 
 pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
     use super::v2;
+    if name == "exec" {
+        let (tool, args) = v2::first_tool_call(input)?;
+        return (tool == "exec_command")
+            .then(|| command_name(&v2::js_string_field(args, "cmd").unwrap_or_default()));
+    }
     (name == "exec_command" || v2::CODEX_SHELLS.contains(&name)).then(|| {
         let value = serde_json::from_str::<serde_json::Value>(input).unwrap_or_default();
         let raw = value.get("cmd").or_else(|| value.get("command"));
