@@ -78,7 +78,7 @@ fn a_replayed_block_is_counted_once_in_any_split() {
     let (whole, pieces) = counts("composition-replay-block", &records);
     assert_eq!(whole.stats.replay_suspect_requests, 3);
     // A read that starts inside or after the block finds the newest time in
-    // the bytes before it, with nothing saved.
+    // the bytes before it (here all within the tail read), nothing saved.
     assert!(pieces.iter().all(|count| *count == 3), "{pieces:?}");
 
     // The composition totals are those of the same lines read as they are:
@@ -88,6 +88,31 @@ fn a_replayed_block_is_counted_once_in_any_split() {
     every_line.read(Source::Claude, &path, 1, &cut_points(&path));
     assert_eq!(every_line.agg, whole.agg);
     assert_eq!(every_line.stats.replay_suspect_requests, 3);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_read_starting_inside_a_long_block_counts_a_lower_bound() {
+    // Replayed turns of about 2 KB each: a read that starts after the second
+    // of them sees only replayed times in the tail before it, so the third is
+    // not counted there. The first two already were.
+    let big = |n: u32, minutes: i64| -> Vec<Value> {
+        let mut reply = reply(n, minutes);
+        reply["message"]["content"][0]["text"] = json!("x".repeat(2000));
+        vec![user(n, minutes), reply]
+    };
+    let mut records: Vec<Value> = (1..=3).flat_map(|n| big(n, i64::from(n))).collect();
+    records.extend(turns(4, 4, 180));
+    let replayed_from = body(&records).len() as u64;
+    records.extend((1..=3).flat_map(|n| big(n, i64::from(n))));
+    let (dir, path) = write("composition-replay-long-block", &records);
+    let whole = read_whole(Source::Claude, &[&path]);
+    assert_eq!(whole.stats.replay_suspect_requests, 3);
+    let cut = replayed_from + body(&big(1, 1)).len() as u64 + body(&big(2, 2)).len() as u64;
+    let mut split = Reading::default();
+    split.read(Source::Claude, &path, 1, &[cut]);
+    assert_eq!(split.agg, whole.agg);
+    assert_eq!(split.stats.replay_suspect_requests, 2);
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -116,7 +141,7 @@ fn late_lines_that_are_not_new_requests_are_not_counted() {
 }
 
 #[test]
-fn copied_history_is_not_counted_and_does_not_move_the_newest_time() {
+fn copied_history_is_not_counted() {
     // Lines copied from an earlier transcript keep their old times; then the
     // session's own turns.
     let mut records = turns(1, 3, 0);
@@ -163,6 +188,7 @@ fn a_run_counts_a_block_written_again_after_its_checkpoint() {
     assert_eq!(stats.lines.replay_suspect_requests, 0);
 
     // A later run: turns 1 and 2 written again with their 00:00 times.
+    let checkpoint = fs::metadata(&path).unwrap().len();
     append_records(&path, &claude_turn(&cwd, day, 1));
     append_records(&path, &claude_turn(&cwd, day, 2));
     let before = env.scope(Source::Claude).agg;
@@ -176,7 +202,7 @@ fn a_run_counts_a_block_written_again_after_its_checkpoint() {
     );
     // The newest time came from the checkpoint's tail bytes, counted as
     // head bytes read.
-    assert!(stats.bytes_head > 0);
+    assert_eq!(stats.bytes_head, checkpoint.min(4096));
     assert_ne!(env.scope(Source::Claude).agg, before);
 
     // A real new turn: nothing counted.

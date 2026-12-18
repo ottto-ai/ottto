@@ -9,24 +9,39 @@
 //! no earlier bytes are scanned, so the reader's totals are unchanged.
 //!
 //! "Newest time already read" needs no saved field. At the start of a read
-//! it is the newest time stamp in the `FINGERPRINT_BYTES` before the read's
-//! offset, the bytes the checkpoint's tail fingerprint covers; within the
-//! read it is the newest time of every line that is not copied history. A
-//! restart or a run cut between two reads therefore starts from the same
-//! value. Real lines that arrive late (queued prompts, hook output) are not
-//! requests and are never counted; a session resumed after days has newer
-//! times and is never counted.
+//! it is the newest top-level time stamp of the complete lines in the
+//! `FINGERPRINT_BYTES` before the read's offset, the bytes the checkpoint's
+//! tail fingerprint covers; within the read it is the newest time of every
+//! line that is not copied history. Real lines that arrive late (queued
+//! prompts, hook output) are not requests and are never counted; a session
+//! resumed after days has newer times and is never counted.
+//!
+//! The count is a lower bound. When the newest time is not in those bytes
+//! (a read that starts inside a replayed block longer than them, or after
+//! one very large line), the watch starts from an older time or none, and
+//! the rest of that block is not counted. Its first part already was.
 
 use super::checkpoint::FINGERPRINT_BYTES;
+use super::decode::claude_never_counted;
+use serde::de::IgnoredAny;
+use std::borrow::Cow;
 use std::fs::File;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// A request line this much older than the newest time read is counted.
 pub(super) const REPLAY_AGE_SECS: i64 = 60 * 60;
 
-const TIMESTAMP_KEY: &[u8] = br#""timestamp":""#;
-/// Longer than any RFC 3339 time stamp a transcript writes.
-const MAX_TIMESTAMP_CHARS: usize = 64;
+/// A transcript line's own time, as the reader takes it.
+#[derive(serde::Deserialize)]
+struct Dated<'a> {
+    #[serde(borrow, default)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    ts: Option<Cow<'a, str>>,
+    /// Copied by a branch or fork: history, never a newest time.
+    #[serde(rename = "forkedFrom", default)]
+    forked_from: Option<IgnoredAny>,
+}
 
 /// The newest time read in one transcript, for one read of it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +50,7 @@ pub(super) struct ReplayWatch {
 }
 
 impl ReplayWatch {
-    /// A read that starts at `offset` of `file`: the newest time stamp in the
+    /// A read that starts at `offset` of `file`: the newest time in the
     /// bytes before it, and how many bytes that read (0 at the start of a
     /// file or when the bytes cannot be read; the watch then starts empty).
     pub(super) fn before(file: &File, offset: u64) -> (Self, u64) {
@@ -46,24 +61,35 @@ impl ReplayWatch {
         let mut bytes = vec![0u8; len as usize];
         let read = read_tail(file, offset - len, &mut bytes);
         bytes.truncate(read);
-        (Self::from_tail(&bytes), read as u64)
+        (Self::from_tail(&bytes, offset == len), read as u64)
     }
 
-    /// The newest parsable time stamp in `tail` (bytes that may start inside
-    /// a line).
-    pub(super) fn from_tail(tail: &[u8]) -> Self {
+    /// The newest top-level `timestamp` (else `ts`) of the complete Claude
+    /// lines in `tail`, the bytes just before a read. Unless `at_start` (the
+    /// bytes begin the file), the first piece is part of a line and is
+    /// skipped; so is a line the reader never counts, a copied (`forkedFrom`)
+    /// line and one that does not parse.
+    pub(super) fn from_tail(tail: &[u8], at_start: bool) -> Self {
         let mut watch = Self::default();
-        let mut rest = tail;
-        while let Some(at) = find(rest, TIMESTAMP_KEY) {
-            rest = &rest[at + TIMESTAMP_KEY.len()..];
-            let value = &rest[..rest.len().min(MAX_TIMESTAMP_CHARS)];
-            let Some(end) = value.iter().position(|byte| *byte == b'"') else {
+        let mut lines = tail.split(|byte| *byte == b'\n');
+        if !at_start {
+            lines.next();
+        }
+        for line in lines {
+            if line.is_empty() || claude_never_counted(line) {
+                continue;
+            }
+            let Ok(dated) = serde_json::from_slice::<Dated>(line) else {
                 continue;
             };
-            let parsed = std::str::from_utf8(&value[..end])
-                .ok()
-                .and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok());
-            if let Some(time) = parsed {
+            if dated.forked_from.is_some() {
+                continue;
+            }
+            let time = dated
+                .timestamp
+                .or(dated.ts)
+                .and_then(|text| OffsetDateTime::parse(&text, &Rfc3339).ok());
+            if let Some(time) = time {
                 watch.note(time.unix_timestamp());
             }
         }
@@ -72,9 +98,11 @@ impl ReplayWatch {
 
     /// One line, in file order. `ts` is the line's time in unix seconds, or
     /// `None` when it has none or is copied history (copies keep their old
-    /// times on purpose). `request` is true when the line starts a counted
-    /// request. Returns true when that request is an hour or more older than
-    /// the newest time read before it.
+    /// times on purpose). `request` is true when the line starts a request
+    /// the reader counts: an assistant line, not copied, whose message id
+    /// differs from the previous assistant line's (`claude::handle_line`).
+    /// Returns true when that request is an hour or more older than the
+    /// newest time read before it.
     pub(super) fn line(&mut self, ts: Option<i64>, request: bool) -> bool {
         let Some(ts) = ts else {
             return false;
@@ -90,12 +118,6 @@ impl ReplayWatch {
     fn note(&mut self, ts: i64) {
         self.latest = Some(self.latest.map_or(ts, |latest| latest.max(ts)));
     }
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 /// Read up to `buf.len()` bytes at `at`; the count read (0 on error).
@@ -138,21 +160,34 @@ mod tests {
     }
 
     #[test]
-    fn tail_takes_the_newest_parsable_time_stamp() {
+    fn tail_takes_the_newest_own_time_of_complete_lines() {
         let tail = concat!(
-            r#"amp":"2026-10-01T10:00:00.000Z"}"#,
+            // The end of a line cut by the window: skipped.
+            r#"amp":"2026-10-01T23:00:00.000Z"}"#,
             "\n",
             r#"{"type":"user","timestamp":"2026-10-01T12:00:00.000Z"}"#,
             "\n",
-            r#"{"type":"assistant","timestamp":"2026-10-01T11:00:00.000Z"}"#,
+            // A newer time nested in tool output is not the line's own.
+            r#"{"type":"user","timestamp":"2026-10-01T11:00:00.000Z","toolUseResult":{"timestamp":"2026-10-01T22:00:00.000Z"}}"#,
+            "\n",
+            // Copied history is never the newest time.
+            r#"{"type":"user","timestamp":"2026-10-01T21:00:00.000Z","forkedFrom":{"sessionId":"s0"}}"#,
             "\n",
             r#"{"type":"system","timestamp":"not a time"}"#,
             "\n",
-            r#"{"type":"user","timestamp":"2026-10-01T13:"#,
         );
-        let watch = ReplayWatch::from_tail(tail.as_bytes());
+        let watch = ReplayWatch::from_tail(tail.as_bytes(), false);
         assert_eq!(watch.latest, Some(secs("2026-10-01T12:00:00Z")));
-        assert_eq!(ReplayWatch::from_tail(b"no times here").latest, None);
+        // At the start of the file the first line is whole.
+        let watch = ReplayWatch::from_tail(tail.as_bytes(), true);
+        assert_eq!(watch.latest, Some(secs("2026-10-01T12:00:00Z")));
+        let whole = concat!(r#"{"type":"user","ts":"2026-10-01T09:00:00Z"}"#, "\n");
+        let watch = ReplayWatch::from_tail(whole.as_bytes(), true);
+        assert_eq!(watch.latest, Some(secs("2026-10-01T09:00:00Z")));
+        assert_eq!(
+            ReplayWatch::from_tail(b"no times here\n", false).latest,
+            None
+        );
     }
 
     #[test]

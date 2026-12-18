@@ -962,7 +962,8 @@ pub(super) struct Run<'a> {
 pub(super) struct SourceStats {
     pub(super) bytes_new: u64,
     pub(super) bytes_repair: u64,
-    /// Head reads: scoping new files and fixing a new checkpoint's identity.
+    /// Head reads: scoping new files, fixing a new checkpoint's identity,
+    /// and the tail before a forward Claude read (`replay`).
     pub(super) bytes_head: u64,
     /// Bytes read by reads that then failed (their lines did not count).
     pub(super) bytes_failed: u64,
@@ -2440,8 +2441,6 @@ enum Outcome {
 /// checkpoint.
 struct ReadFailed;
 
-/// A new checkpoint's `created`: the file's birth, or its first sight when
-/// earlier (or its birth is unknown).
 /// Replay suspects a full re-read found move to `replay_suspect_reread`:
 /// only suspects in newly appended bytes are new events.
 fn settle_replays(stats: &mut SourceStats, mode: Mode, before: u64) {
@@ -2452,6 +2451,8 @@ fn settle_replays(stats: &mut SourceStats, mode: Mode, before: u64) {
     }
 }
 
+/// A new checkpoint's `created`: the file's birth, or its first sight when
+/// earlier (or its birth is unknown).
 fn created_at(born: Option<i64>, first_seen: i64) -> i64 {
     match (born, first_seen) {
         (Some(born), first_seen) if first_seen > 0 => born.min(first_seen),
@@ -2664,7 +2665,8 @@ fn read_file(
     ) {
         Ok(end) => end,
         Err(failed) => {
-            settle_replays(stats, mode, replays_before);
+            // The retry reads these lines again and counts them then.
+            stats.lines.replay_suspect_requests = replays_before;
             stats.scan_errors += 1;
             stats.bytes_failed += failed.bytes;
             return Err(ReadFailed);
