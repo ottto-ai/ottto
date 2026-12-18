@@ -280,17 +280,6 @@ pub(super) struct CodexPayload<'a> {
     pub(super) recipient: Raw<'a>,
 }
 
-/// What only the window counter reads of an inner item.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, bound(deserialize = "'de: 'a"))]
-pub(super) struct ItemWindowView<'a> {
-    /// How the item says it ended (`completed`, `failed`, `declined`, ..).
-    pub(super) status: Raw<'a>,
-    /// A connector call's product name.
-    #[serde(rename = "appName")]
-    pub(super) app_name: Raw<'a>,
-}
-
 /// An `additional_tools` record, or one entry of its list: a group with its
 /// tools, or a tool.
 #[derive(Debug, Default, Deserialize)]
@@ -333,6 +322,12 @@ pub(super) struct SessionMetaView<'a> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ItemView<'a> {
+    #[serde(borrow)]
+    pub(super) status: Raw<'a>,
+    #[serde(rename = "appName", borrow)]
+    pub(super) app_name: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) path: Raw<'a>,
     #[serde(rename = "type", borrow)]
     pub(super) kind: Raw<'a>,
     #[serde(borrow)]

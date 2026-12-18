@@ -243,6 +243,10 @@ impl LineSink<'_> {
     /// `codex_cell`). Each share counts under its own kind, part and file;
     /// the tool totals count it under the add-on tool behind it, else the
     /// call's own tool, once per call for each tool.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call and image shares of the same result"
+    )]
     pub(super) fn result(
         &mut self,
         state: &mut ParseState,
@@ -251,6 +255,8 @@ impl LineSink<'_> {
         cells: Vec<CellShare>,
         ts: Option<i64>,
         copied: bool,
+        ctx: &LineCtx<'_>,
+        images: u64,
     ) {
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
@@ -281,11 +287,29 @@ impl LineSink<'_> {
                 None => tools.push((tool, cell.tokens, cell.kind, cell.tokens)),
             }
         }
+        let mut image_tokens = 0;
+        if images > 0
+            && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
+        {
+            image_tokens = images * super::super::IMAGE_NOMINAL_TOKENS;
+            let slot = Slot::new(kind, part, call.tool.as_str());
+            self.composition(state, day, slot, image_tokens, images, None, ts, copied);
+        }
         if copied {
             return;
         }
         for (tool, tokens, kind, _) in tools {
             self.tool(day, tool, kind, &state.session, tokens, true);
+        }
+        if image_tokens > 0 {
+            self.tool(
+                day,
+                call.tool.as_str(),
+                call.kind,
+                &state.session,
+                image_tokens,
+                false,
+            );
         }
     }
 

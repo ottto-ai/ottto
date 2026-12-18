@@ -48,6 +48,9 @@ pub(super) trait Uploader {
     fn post_windows(&mut self, _body: &[u8]) -> Result<super::window_upload::Reply> {
         anyhow::bail!("session days unavailable")
     }
+    fn binding_current(&self) -> bool {
+        true
+    }
     fn window_hint(&mut self) -> Option<super::window_upload::Hint> {
         None
     }
@@ -101,6 +104,14 @@ pub(super) struct UploadAck {
 }
 
 impl UploadAck {
+    pub(super) fn save(&self, path: &Path) -> std::io::Result<u64> {
+        if self.windows.is_empty() {
+            write_json(path, self)
+        } else {
+            super::checkpoint::write_packed(path, self)
+        }
+    }
+
     /// Whether the same totals would now upload differently.
     pub(super) fn upload_shape_changed(&self, target: &UploadTarget) -> bool {
         self.details_enabled != target.details_enabled
@@ -121,6 +132,7 @@ pub(super) enum UploadOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct UploadResult {
     pub(super) outcome: UploadOutcome,
+    pub(super) state_bytes: u64,
     /// Rows naming a kind or part outside kinds_version 2.
     pub(super) dropped_non_v2: u64,
     /// Rows or labels the server's text rules would refuse.
@@ -133,6 +145,7 @@ impl UploadResult {
     fn only(outcome: UploadOutcome) -> Self {
         Self {
             outcome,
+            state_bytes: 0,
             dropped_non_v2: 0,
             dropped_unsafe: 0,
             receipt: None,
@@ -192,18 +205,19 @@ pub(super) fn upload_scope(
     if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         // Same content as acknowledged (a re-read that changed nothing):
         // move the acknowledgment forward instead of uploading.
-        let _ = write_json(
-            &path,
-            &UploadAck {
-                generation: scope.generation,
-                ..ack.clone()
-            },
-        );
-        return UploadResult::only(UploadOutcome::Unchanged);
+        let advanced = UploadAck {
+            generation: scope.generation,
+            ..ack.clone()
+        };
+        return UploadResult {
+            state_bytes: advanced.save(&path).unwrap_or_default(),
+            ..UploadResult::only(UploadOutcome::Unchanged)
+        };
     }
     let (request, dropped) = build_request(scope, source, target, now, window, acked_generation);
     let failed = UploadResult {
         outcome: UploadOutcome::Failed,
+        state_bytes: 0,
         dropped_non_v2: dropped.non_v2,
         dropped_unsafe: dropped.unsafe_text,
         receipt: None,
@@ -230,8 +244,10 @@ pub(super) fn upload_scope(
     };
     // If this write fails the upload still landed; the next run sends the
     // same days again, which replaces them with the same values.
-    let _ = write_json(&path, &ack);
-    uploaded
+    UploadResult {
+        state_bytes: ack.save(&path).unwrap_or_default(),
+        ..uploaded
+    }
 }
 
 /// Hash of everything an upload is built from (not the commit generations),

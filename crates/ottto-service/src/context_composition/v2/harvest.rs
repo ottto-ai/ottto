@@ -41,15 +41,14 @@ use super::super::harvest::{
 use super::aggregate::{day_of, Aggregate, Day, StoredContribution, Window};
 use super::checkpoint::{
     birth_secs, born_secs, file_identity, fingerprints, fingerprints_match, install_path,
-    prefix_matches, read_json, stamp, write_json, write_packed, Checkpoint, Index, InstallRecord,
-    Pin, RunRecord, Stamp, Status, StoredParse, COLD_AFTER_SECS,
+    prefix_matches, read_json, stamp, write_json, Checkpoint, Index, Pin, RunRecord, Stamp, Status,
+    StoredParse, COLD_AFTER_SECS,
 };
 use super::file::{
     head_cwds, new_parse_state, new_parse_state_before, read_lines, LineSink, LineStats, Names,
     Source,
 };
 use super::health::{HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
-use super::replay::ReplayWatch;
 use super::scope::{
     checkpoint_members, highest_generation, linked_worktrees, load_scope, resolved_missing,
     save_scope, scope_file_stem, scope_files, scope_path, set_aside, shard_id, update_members,
@@ -608,7 +607,9 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
                 .as_ref()
                 .map(|hint| hint.context_footprint_harvest_enabled),
         ) {
-            Gate::refresh(&run, source, None);
+            if fetched.is_some() {
+                Gate::disable(&run, source);
+            }
             health.remove(agent_source_label(snapshot_source));
             continue;
         }
@@ -729,13 +730,16 @@ impl Uploader for ClientUploader<'_> {
     fn post_windows(&mut self, body: &[u8]) -> Result<window_upload::Reply> {
         window_upload::post(self.client, &self.relay_token, body)
     }
+    fn binding_current(&self) -> bool {
+        ottto_core::FileDeviceStore::default()
+            .load()
+            .is_ok_and(|current| current.as_ref() == self.device && current.is_some())
+    }
     fn window_hint(&mut self) -> Option<window_upload::Hint> {
         let h = self
             .first
             .take()
             .unwrap_or_else(|| self.client.get_activity_hint(&self.relay_token).ok())?;
-        (ottto_core::FileDeviceStore::default().load().ok()?.as_ref() == self.device)
-            .then_some(())?;
         (h.source == self.source.api_slug()).then_some(())?;
         window_upload::Hint::live(h)
     }
@@ -1296,6 +1300,14 @@ fn reconcile_pins(
             continue;
         }
         for (key, checkpoint) in scope.files {
+            if checkpoint
+                .parse
+                .counts
+                .iter()
+                .any(window_upload::Record::has_units)
+            {
+                index.owed_windows.insert(scope_id.clone());
+            }
             let Some(pin) = index.files.get_mut(&key) else {
                 // Committed by a run that stopped before saving its pins:
                 // reading goes on from the checkpoint, in this scope.
@@ -1385,7 +1397,7 @@ fn retire_install_backlog(
     }
 }
 
-pub(super) fn disk_scopes(state_dir: &Path, source: Source) -> BTreeSet<String> {
+fn disk_scopes(state_dir: &Path, source: Source) -> BTreeSet<String> {
     let prefix = format!("{}-", source.label());
     fs::read_dir(state_dir.join("scopes"))
         .into_iter()
@@ -1454,18 +1466,12 @@ fn run_source_inner(
         stats.agent_resets += 1;
         // Persist the reset before any state moves. A crash cannot turn a
         // missing index into an installation with permission to read history.
-        if write_json(
-            &install_file,
-            &InstallRecord {
-                gate: Default::default(),
-                schema: STATE_SCHEMA,
-                cutoff: now_secs,
-            },
-        )
-        .is_err()
-        {
-            stats.scopes_failed += 1;
-            return stats;
+        match window_upload::install(&run.state_dir, source, now_secs, true) {
+            Ok(bytes) => stats.state_bytes += bytes,
+            Err(_) => {
+                stats.scopes_failed += 1;
+                return stats;
+            }
         }
     } else if valid {
         stats.pins_rebuilt = reconcile_pins(run, source, &mut index, today, &mut stats);
@@ -1647,23 +1653,18 @@ fn run_source_inner(
         }
     }
     if first_run {
-        // Saved before any scope can commit. Only its presence is used: a
-        // crash before this run saves its pins becomes an agent reset, never
-        // a second installation.
-        let record = InstallRecord {
-            gate: Default::default(),
-            schema: STATE_SCHEMA,
-            cutoff: now_secs,
-        };
-        if write_packed(&install_file, &record).is_err() {
-            // Nothing is read without it; the first run starts again on a
-            // later run.
-            stats.scan_errors += 1;
-            finish(&mut stats, started, cpu_started);
-            return stats;
+        // A crash before saving pins must become a reset on the next run.
+        match window_upload::install(&run.state_dir, source, now_secs, false) {
+            Ok(bytes) => stats.state_bytes += bytes,
+            Err(_) => {
+                stats.scan_errors += 1;
+                finish(&mut stats, started, cpu_started);
+                return stats;
+            }
         }
     }
-    index.gate = Gate::begin_pass(run, source, target.as_mut());
+    index.gate = Gate::begin_pass(run, source, target.as_mut(), &mut stats);
+    index.gate.restore_check(&mut index.window_check);
     for key in &archived {
         if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
             continue;
@@ -1909,15 +1910,7 @@ fn run_source_inner(
         }
         let items = by_scope.remove(&scope_id).unwrap_or_default();
         let Some(scope) = process_scope(
-            run,
-            source,
-            &scope_id,
-            items,
-            &mut index,
-            window,
-            &mut names,
-            &mut stats,
-            target.as_mut(),
+            run, source, &scope_id, items, &mut index, window, &mut names, &mut stats,
         ) else {
             continue;
         };
@@ -1949,7 +1942,7 @@ fn run_source_inner(
         upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
-        window_upload::send(run, source, &index, target, &mut stats);
+        window_upload::send(run, source, &mut index, target, &mut stats);
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
@@ -2162,7 +2155,6 @@ fn process_scope(
     window: Window,
     names: &mut GitRootCache,
     stats: &mut SourceStats,
-    target: Option<&mut UploadTarget>,
 ) -> Option<Scope> {
     let today = window.today;
     let path = scope_path(&run.state_dir, source, scope_id);
@@ -2229,8 +2221,9 @@ fn process_scope(
     let mut removed = Vec::new();
     let mut added = Vec::new();
     let mut updates = Vec::new();
-    let mut prior = BTreeMap::new();
-    let ack = window_upload::receipts(run, source, scope_id);
+    let prior = index.gate.counting().then(|| scope.shards.clone());
+    let mut changed = false;
+    let mut ack = None;
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
         if stats.cut || Instant::now() >= run.deadline {
@@ -2243,9 +2236,8 @@ fn process_scope(
             quarantine_scope(run, source, scope_id, &path, index, today, stats);
             return None;
         }
-        for (key, cp) in &mut scope.files {
-            index.gate.erase(scope_id, &mut cp.parse.counts);
-            prior.insert(key.clone(), cp.parse.counts.clone());
+        for cp in scope.files.values_mut() {
+            index.gate.erase(&mut cp.parse.counts);
         }
         let held = scope.accounted_bytes();
         stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held);
@@ -2334,9 +2326,13 @@ fn process_scope(
             }
             checkpoint.prune(window.floor);
             let caught_up = read_now.contains(key.as_str()) && checkpoint.offset == checkpoint.size;
-            index
-                .gate
-                .clear(&mut checkpoint.parse.counts, &ack, caught_up);
+            if !checkpoint.parse.counts.is_empty() {
+                let receipts =
+                    ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
+                index
+                    .gate
+                    .clear(&mut checkpoint.parse.counts, receipts, caught_up);
+            }
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
@@ -2344,6 +2340,11 @@ fn process_scope(
             {
                 compacted += 1;
             }
+            changed |= checkpoint
+                .parse
+                .counts
+                .iter()
+                .any(|r| r.changed(generation));
             true
         });
         stats.cold_compacted += compacted;
@@ -2390,9 +2391,9 @@ fn process_scope(
         return None;
     }
     // Held until the scope is published, so a logout or switch waits for it.
-    let _fence = index.gate.fence_commit(
-        run, source, target, &mut scope, &path, generation, prior, stats,
-    )?;
+    let _fence = index
+        .gate
+        .fence_commit(run, source, &mut scope, &path, generation, prior, stats)?;
     match save_scope(&path, source, &scope) {
         Ok(bytes) => {
             stats.state_bytes += bytes;
@@ -2409,18 +2410,11 @@ fn process_scope(
         stats.scopes_failed += 1;
         return None;
     }
-    // A first committed scope remains distinguishable from uncommitted
-    // shard writes if both its manifest and index are later lost. Write this
-    // receipt once, after verification; partial first scopes stay pending.
-    let committed = path.with_extension("committed");
-    if !committed.is_file() {
-        match write_json(&committed, &scope.generation) {
-            Ok(bytes) => stats.state_bytes += bytes,
-            Err(_) => {
-                stats.scopes_failed += 1;
-                return None;
-            }
-        }
+    if !window_upload::mark_committed(&path, generation, stats) {
+        return None;
+    }
+    if changed {
+        index.owed_windows.insert(scope_id.to_owned());
     }
     stats.scopes_committed += 1;
     scope.clean_shards(&path);
@@ -2473,6 +2467,7 @@ fn quarantine_scope(
         .count() as u64;
     index.quarantined_scopes.insert(scope_id.to_string(), today);
     index.scope_generations.remove(scope_id);
+    index.owed_windows.remove(scope_id);
     stats.scopes_quarantined += 1;
 }
 
@@ -2613,6 +2608,7 @@ fn read_file(
     let cold = existing
         .as_ref()
         .and_then(|checkpoint| checkpoint.cold.clone());
+    let first_read = existing.is_none();
     let (mut checkpoint, mut state) = match (mode, existing) {
         (Mode::Forward, Some(checkpoint)) => {
             // Checked above: a checkpoint whose state does not load is
@@ -2677,7 +2673,7 @@ fn read_file(
         mode,
         checkpoint.offset,
         end_at,
-        item.found.born,
+        item.found.born.filter(|_| first_read),
         generation,
         (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
     );
@@ -2689,18 +2685,19 @@ fn read_file(
         .into_share()
         .unwrap_or_default();
     let mut delta = Aggregate::default();
-    // The newest time already read, from the tail-fingerprint bytes before
-    // the offset: only when new Claude bytes are read after earlier ones.
-    let replay = if source == Source::Claude && checkpoint.offset > 0 && end_at > checkpoint.offset
-    {
-        let (replay, bytes) = ReplayWatch::before(&file, checkpoint.offset);
-        stats.bytes_head += bytes;
-        replay
-    } else {
-        ReplayWatch::default()
-    };
     let replays_before = stats.lines.replay_suspect_requests;
     let mut out = LineSink {
+        replay: if source == Source::Claude
+            && end_at > checkpoint.offset
+            && index.gate.counting()
+            && !state.counts.is_empty()
+        {
+            let (watch, bytes) = super::replay::ReplayWatch::before(&file, checkpoint.offset);
+            stats.bytes_head += bytes;
+            watch
+        } else {
+            Default::default()
+        },
         sink: super::aggregate::Sink {
             base: &scope.agg,
             agg: &mut delta,
@@ -2716,7 +2713,6 @@ fn read_file(
             workspace: Path::new(&scope.info.workspace_path),
             repository_hash: scope.info.identity.repository_hash.as_deref(),
         },
-        replay,
     };
     let end = match read_lines(
         reader_file,
@@ -2797,6 +2793,7 @@ fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) {
 }
 
 fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
+    stats.state_bytes += result.state_bytes;
     match result.outcome {
         UploadOutcome::Uploaded => {
             stats.uploaded += 1;

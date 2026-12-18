@@ -14,7 +14,7 @@ impl Uploader for Flip {
         Some(
             serde_json::from_value(json!({
                 "destination":"a", "labels":true, "at":1_700_000_000_000_000_000_i64,
-                "changed":stamp, "exact":false,"folders":false
+                "changed":stamp, "folders":false
             }))
             .unwrap(),
         )
@@ -42,8 +42,9 @@ fn labels_flip_with_paused_pass_never_sends_name() {
     let mut records = claude_turn(&env.cwd(), now.date(), 1);
     records[1]["message"]["content"][0]["name"] = json!("masked_name");
     write_records(&path, &records);
+    window_upload::tests::change_at_commit();
     env.run(Source::Claude, now, Some(&mut uploader));
-    assert!(uploader.hints >= 2);
+    assert_eq!(uploader.hints, 2);
     let scope = env.scope(Source::Claude);
     let cp = &scope.files["session.jsonl"];
     assert_eq!(cp.offset, fs::metadata(path).unwrap().len());
@@ -69,7 +70,7 @@ fn receipts_keyed_by_destination_survive_another_accounts_upload() {
     let mut ack = checkpoint::read_json::<Value>(&path).unwrap().unwrap();
     ack["destination"] = json!("another-account");
     ack["windows"] = json!({"another/1/12":{"revision":3,"answered":true,"invalid_build":null,
-        "withheld":true,"exact":false,"folder":null}});
+        "withheld":true,"folder":null}});
     checkpoint::write_json(&path, &ack).unwrap();
     env.run(source, now + time::Duration::days(1), Some(&mut capture));
     let saved = checkpoint::read_json::<Value>(&path).unwrap().unwrap();

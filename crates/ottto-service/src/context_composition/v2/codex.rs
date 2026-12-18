@@ -15,7 +15,7 @@ use super::checkpoint::{CopiedMode, ParseState, SavedItem};
 use super::decode::{
     codex_never_counted, codex_usage_record, content_chars_and_images, decode_view, line_timestamp,
     line_timestamp_ms, output_chars_and_images, tokens_for_chars, BlockView, CodexLine,
-    CodexPayload, ItemView, ItemWindowView, Joined, Raw, SessionMetaView,
+    CodexPayload, ItemView, Joined, Raw, SessionMetaView,
 };
 use super::file::{result_key, tool_list, LineSink, Source};
 use crate::composition_kinds::{
@@ -487,24 +487,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             // calls and searches), else the call's own shares; an add-on
             // call inside a cell counts under its own tool.
             let cells = kinds::codex_cell(&class, &inner, tokens);
-            out.result(state, day, &class, cells, ts_secs, copied);
-            if images > 0 {
-                if let Verdict::Count { kind, part } = kinds::image(&ctx, Some(&class)) {
-                    let tokens = images * IMAGE_NOMINAL_TOKENS;
-                    let slot = Slot::new(kind, part, class.tool.as_str());
-                    out.composition(state, day, slot, tokens, images, None, ts_secs, copied);
-                    if !copied {
-                        out.tool(
-                            day,
-                            class.tool.as_str(),
-                            class.kind,
-                            &state.session,
-                            tokens,
-                            false,
-                        );
-                    }
-                }
-            }
+            out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
         }
         "mcp_tool_call_end" => {
             let invocation = payload.invocation.value();
@@ -523,24 +506,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     images,
                 );
             }
-            out.result(state, day, &class, cells, ts_secs, copied);
-            if images > 0 {
-                if let Verdict::Count { kind, part } = kinds::image(&ctx, Some(&class)) {
-                    let tokens = images * IMAGE_NOMINAL_TOKENS;
-                    let slot = Slot::new(kind, part, class.tool.as_str());
-                    out.composition(state, day, slot, tokens, images, None, ts_secs, copied);
-                    if !copied {
-                        out.tool(
-                            day,
-                            class.tool.as_str(),
-                            class.kind,
-                            &state.session,
-                            tokens,
-                            false,
-                        );
-                    }
-                }
-            }
+            out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
         }
         "message" => {
             if reply_line
@@ -1048,21 +1014,14 @@ fn call_input<'a>(payload_type: &str, payload: &CodexPayload<'a>) -> Cow<'a, str
     }
 }
 
-/// The window counter's part of an inner item: how the item says it ended,
-/// and a connector call's product name.
-fn item_status(text: &str) -> (CallStatus, Option<String>) {
-    let owned: Option<String>;
-    let Some(view) = decode_view!(text, owned, ItemWindowView) else {
-        return (CallStatus::Unknown, None);
-    };
+fn item_status(view: &ItemView<'_>) -> CallStatus {
     // Failed only when the item says so. A declined call did not fail. No
     // status, or one not known here, is no statement either way.
-    let status = match view.status.str().as_deref() {
+    match view.status.str().as_deref() {
         Some("completed" | "declined") => CallStatus::Ok,
         Some("failed") => CallStatus::Failed,
         _ => CallStatus::Unknown,
-    };
-    (status, view.app_name.str().map(Cow::into_owned))
+    }
 }
 
 /// Keep status and product only when counting this item's call.
@@ -1090,14 +1049,13 @@ fn saved_item(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let (status, app) = if counting {
-        item_status(text)
+    let status = if counting {
+        item_status(&item)
     } else {
-        (CallStatus::Unknown, None)
+        CallStatus::Unknown
     };
     if counting && kind.as_deref() == Some("ImageView") {
-        let value = raw.value()?;
-        *view_type = Some(super::file::file_type(value["path"].as_str()));
+        *view_type = Some(super::file::file_type(item.path.str().as_deref()));
     }
     let output = item.aggregated_output.str();
     let saved = match kind.as_deref()? {
@@ -1136,7 +1094,9 @@ fn saved_item(
             SavedItem::Mcp {
                 fingerprint: (counting && !output.is_empty()).then(|| Fingerprint::new(&output)),
                 status,
-                app: app.filter(|_| labels),
+                app: (counting && labels)
+                    .then(|| item.app_name.str().map(Cow::into_owned))
+                    .flatten(),
                 server: item.server.str().map(Cow::into_owned).unwrap_or_default(),
                 tool: item.tool.str().map(Cow::into_owned).unwrap_or_default(),
                 output_chars: output.chars().count() as u64,

@@ -382,24 +382,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         images,
                     );
                 }
-                out.result(state, day, &call, cells, ts_secs, copied);
-                if images > 0 {
-                    if let Verdict::Count { kind, part } = kinds::image(&ctx, Some(&call)) {
-                        let tokens = images * IMAGE_NOMINAL_TOKENS;
-                        let slot = Slot::new(kind, part, call.tool.as_str());
-                        out.composition(state, day, slot, tokens, images, None, ts_secs, copied);
-                        if !copied {
-                            out.tool(
-                                day,
-                                call.tool.as_str(),
-                                call.kind,
-                                &state.session,
-                                tokens,
-                                false,
-                            );
-                        }
-                    }
-                }
+                out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
             }
             "image" => {
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {

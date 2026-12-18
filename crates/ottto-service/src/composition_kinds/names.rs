@@ -25,13 +25,8 @@ pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
             .then(|| command_name(&v2::js_string_field(args, "cmd").unwrap_or_default()));
     }
     (name == "exec_command" || v2::CODEX_SHELLS.contains(&name)).then(|| {
-        let value = serde_json::from_str::<serde_json::Value>(input).unwrap_or_default();
-        let raw = value.get("cmd").or_else(|| value.get("command"));
-        if let Some(words) = raw.and_then(|v| v.as_array()) {
-            command_name(&v2::command_words_script(words))
-        } else {
-            command_name(raw.and_then(|v| v.as_str()).unwrap_or(input))
-        }
+        let arguments = serde_json::from_str(input).ok();
+        command_name(&v2::shell_script(input, arguments.as_ref()))
     })
 }
 

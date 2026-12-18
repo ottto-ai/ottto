@@ -673,3 +673,52 @@ fn waiting_counter_opens_only_for_an_owned_compaction() {
         assert!(state.counts[0].window.is_some());
     });
 }
+
+#[test]
+fn checkpointed_partial_line_resumes_once() {
+    use crate::context_composition::v2::file::read_lines;
+    let dir = ScratchDir::new("resume-counted-line");
+    let path = dir.join(KEY);
+    let first = format!("{}\n", reply("first", 10));
+    let text = format!("{first}{}\n", reply("second", 20));
+    std::fs::write(&path, &text).unwrap();
+    let (mut index, mut state) = enabled();
+    state.copied = CopiedMode::Own;
+    let mut offset = 0;
+    let partial = text.len() as u64 - 3;
+    for (n, end) in [partial, partial, text.len() as u64]
+        .into_iter()
+        .enumerate()
+    {
+        if n > 0 {
+            index.begin_counts(
+                &mut state,
+                Mode::Forward,
+                offset,
+                end,
+                None,
+                n as u64 + 1,
+                100,
+            );
+        }
+        offset = with_sink(|out| {
+            read_lines(
+                File::open(&path).unwrap(),
+                offset,
+                end,
+                Source::Claude,
+                &mut state,
+                out,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+            .offset
+        });
+        state = save(&mut state, n as u64 + 1, offset);
+        assert_eq!(offset, if n == 2 { text.len() } else { first.len() } as u64);
+        assert_eq!(
+            state.counts[0].units.values().next().unwrap().1.head[0],
+            if n == 2 { 2 } else { 1 }
+        );
+    }
+}

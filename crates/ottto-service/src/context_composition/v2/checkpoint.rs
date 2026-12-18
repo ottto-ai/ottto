@@ -299,6 +299,10 @@ pub(super) struct Index {
     #[serde(skip)]
     pub(super) gate: super::window_upload::Gate,
     pub(super) last_window_ms: u64,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(super) owed_windows: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) window_check: Option<(u64, i64)>,
     pub(super) schema: u32,
     /// When this agent's state started (the install run), unix seconds.
     pub(super) created: i64,
@@ -325,7 +329,7 @@ pub(super) struct Index {
 }
 
 /// Witness that the first run happened, saved before any scope commits.
-/// Only its presence is read: with it, missing pins are an agent reset
+/// Its presence makes missing pins an agent reset
 /// (forward-only, counted), never another installation. Fields written by
 /// earlier builds are ignored.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

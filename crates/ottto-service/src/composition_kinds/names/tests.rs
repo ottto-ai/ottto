@@ -41,3 +41,17 @@ fn labels_are_checked_before_joining() {
         "Google Drive/list"
     );
 }
+
+#[test]
+fn command_names_use_the_same_bounded_cell_and_shell_arguments() {
+    let cell = format!("{}tools.exec_command({{cmd:'cat'}})", " ".repeat(65536));
+    assert_eq!(codex_command("exec", &cell), None);
+    assert_eq!(
+        codex_command("exec_command", r#"{"other":"cat"}"#).as_deref(),
+        Some("other")
+    );
+    assert_eq!(
+        codex_command("shell", r#"{"command":["bash","-lc","rtk cat f"]}"#).as_deref(),
+        Some("cat")
+    );
+}
