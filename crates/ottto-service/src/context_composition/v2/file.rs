@@ -167,7 +167,7 @@ fn definition(entry: Raw, parent: Option<&str>, list: &mut Vec<(Box<str>, u64)>,
     }
 }
 
-const FILE_TYPES: &str = "rs py ts tsx js jsx mjs json md mdx yml yaml toml go java kt swift sh zsh sql html css scss txt csv xml lock cfg ini env rb php c h cc cpp hpp m mm proto graphql tf ipynb log";
+pub(super) const FILE_TYPES: &str = "rs py ts tsx js jsx mjs json md mdx yml yaml toml go java kt swift sh zsh sql html css scss txt csv xml lock cfg ini env rb php c h cc cpp hpp m mm proto graphql tf ipynb log";
 
 pub(super) fn file_type(path: Option<&str>) -> Box<str> {
     let Some(ext) = path

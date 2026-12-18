@@ -37,7 +37,6 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
             Some(Value::String(_) | Value::Null)
         );
     hint.window_counts_changed_at = text("window_counts_changed_at");
-    hint.window_exact_tokens = hint.session_days;
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)

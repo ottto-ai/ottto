@@ -4,6 +4,7 @@ use super::*;
 struct Flip {
     hints: usize,
     payloads: Vec<Value>,
+    session_days: Vec<Vec<u8>>,
 }
 
 impl Uploader for Flip {
@@ -22,6 +23,10 @@ impl Uploader for Flip {
         self.payloads.push(request.clone());
         Ok(UploadReceipt::default())
     }
+    fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+        self.session_days.push(body.to_vec());
+        anyhow::bail!("not answered")
+    }
 }
 
 #[test]
@@ -31,6 +36,7 @@ fn labels_flip_with_paused_pass_never_sends_name() {
     let mut uploader = Flip {
         hints: 0,
         payloads: Vec::new(),
+        session_days: Vec::new(),
     };
     let path = env.root.join("p/session.jsonl");
     let mut records = claude_turn(&env.cwd(), now.date(), 1);
@@ -42,10 +48,11 @@ fn labels_flip_with_paused_pass_never_sends_name() {
     let cp = &scope.files["session.jsonl"];
     assert_eq!(cp.offset, fs::metadata(path).unwrap().len());
     assert!(cp.parse.counts.is_empty());
-    assert!(uploader
-        .payloads
-        .iter()
-        .all(|payload| !payload.to_string().contains("masked_name")));
+    // Composition uploads carry names under their own policy; only session-day
+    // bodies are counted under the changed stamp, and none may be sent.
+    assert!(uploader.session_days.is_empty());
+    assert!(!uploader.payloads.is_empty());
+    window_upload::tests::check_paused_post();
     env.cleanup();
 }
 

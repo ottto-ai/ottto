@@ -431,6 +431,27 @@ lists require a fresh response that asks for them. Hourly linked-worktree
 mapping uses the saved setting, which composition refreshes during each scan,
 about every eight hours.
 
+With fresh server permission, the daemon also uploads daily context counts
+per session. The upload includes the agent, machine ID, session ID, UTC day,
+window start time, workspace and optional repository hashes, a hashed file key,
+and a subagent flag. It includes `config_root_id` only for a uniquely matched
+registered folder when the server requests it. Delivery metadata includes
+capture time, contract and software versions, generation, starting byte offset,
+revision, piece numbers and whether names were withheld.
+
+Rows identify the context part, checked model ID, tool and approved command
+names, and a file extension from a closed list, `none` or `other`. With readable
+labels off, non-built-in tools become `other`. Unapproved command names always
+become `other`. Measurements are counts of requests (including suspected repeats),
+windows, compactions, tokens, images, calls and their outcomes, first-call
+request numbers, tool definition lengths and windows that loaded each tool.
+These uploads exclude file names, command arguments and transcript text.
+
+After the server confirms daily counts for an agent and account, the next
+composition pass omits the separate seven-day detail lists. When counting
+stops or restarts, or the server refuses an entire upload, the daemon resumes
+those lists if the server still requests them.
+
 Codex session-start footprint: for each new Codex session (in `~/.codex` and
 in Ottto-managed Codex account folders) the daemon reads only the rows before
 its first model request, once, and uploads per repository the sizes of what

@@ -5,6 +5,7 @@ use super::super::file::Names;
 use super::super::reader::{LineEvent, LineReader};
 use super::*;
 use crate::context_counter::Key;
+use serde_json::Value;
 use std::io::Write;
 
 const DAY: i64 = 86_400_000;
@@ -31,6 +32,7 @@ fn enabled() -> (Index, ParseState) {
 
 fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
     f(&mut LineSink {
+        replay: Default::default(),
         sink: Sink {
             base: &Default::default(),
             agg: &mut Default::default(),
@@ -382,6 +384,609 @@ fn withheld_tools_merge_after_masking() {
     assert_eq!(masked.tools, vec![("other".into(), 40, 2)]);
     assert_eq!(masked.wire_rows().len(), 1);
     assert_eq!(masked.windows[0].1[0].2[0], 2);
+}
+
+use super::super::harvest::SourceStats;
+use super::super::scope::{save_scope, shard_id, GitScopeResolver, Scope};
+use super::super::upload::{UploadReceipt, Uploader};
+use crate::test_scratch::ScratchDir;
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
+use std::time::{Duration, Instant};
+
+const SOURCE: Source = Source::Claude;
+const SCOPE: &str = "example";
+const KEY: &str = "sample.jsonl";
+
+thread_local! {
+    static LOGOUT: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn body_prepared(run: &Run) {
+    if LOGOUT.replace(false) {
+        let ack = receipts(run, SOURCE, SCOPE);
+        assert!(!ack.windows.values().next().unwrap().frozen.is_empty());
+        logout(&run.state_dir);
+    }
+}
+
+// Apply the durable logout transition without touching any real account.
+fn logout(dir: &Path) {
+    let _guard = lock(dir).unwrap();
+    let path = install_path(dir, SOURCE.label());
+    let mut record = read_json::<InstallRecord>(&path).unwrap().unwrap();
+    record.gate.credential_change();
+    record.gate.erased.insert(format!("a/{SCOPE}"), 1);
+    write_json(&path, &record).unwrap();
+}
+
+struct Relay {
+    live: Option<Hint>,
+    replies: VecDeque<Value>,
+    bodies: Vec<Value>,
+    compositions: Vec<Value>,
+    status: u16,
+}
+
+impl Uploader for Relay {
+    fn window_hint(&mut self) -> Option<Hint> {
+        self.live.clone()
+    }
+
+    fn upload(&mut self, body: &Value) -> Result<UploadReceipt> {
+        self.compositions.push(body.clone());
+        Ok(UploadReceipt::default())
+    }
+
+    fn post_windows(&mut self, body: &[u8]) -> Result<Reply> {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let scripted = self.replies.pop_front();
+        let status = self.status;
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.starts_with("POST /api/v1/context-composition/session-days "));
+            assert!(headers
+                .to_ascii_lowercase()
+                .contains("content-encoding: gzip"));
+            let len = headers
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut data = vec![0; len];
+            reader.read_exact(&mut data).unwrap();
+            let bytes: Value =
+                serde_json::from_reader(flate2::read::GzDecoder::new(&data[..])).unwrap();
+            let units = bytes["units"].as_array().unwrap();
+            assert!(!units.is_empty() && units.len() <= 2000);
+            let reply = scripted
+                .unwrap_or_else(|| json!({"accepted":true,"results":vec!["stored";units.len()]}))
+                .to_string();
+            write!(reader.get_mut(), "HTTP/1.1 {status} Synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
+            bytes
+        });
+        if body.len() > POST_BYTES {
+            let value: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(value["units"].as_array().unwrap().len(), 1);
+        }
+        let result = post(&client, "synthetic-relay", body);
+        self.bodies.push(server.join().unwrap());
+        result
+    }
+}
+
+struct Example {
+    dir: ScratchDir,
+    index: Index,
+    relay: Relay,
+}
+
+fn info() -> ScopeInfo {
+    ScopeInfo {
+        workspace_hash: "a".repeat(64),
+        workspace_path: String::new(),
+        identity: Default::default(),
+        common_dir: None,
+    }
+}
+
+impl Example {
+    fn new(edit: impl FnOnce(&mut Record)) -> Self {
+        let (mut index, mut state) = counted();
+        edit(&mut state.counts[0]);
+        let dir = ScratchDir::new("window-sender");
+        let path = scope_path(&dir, SOURCE, SCOPE);
+        let mut scope = Scope::new(SCOPE, info());
+        scope.generation = 1;
+        let mut cp = checkpoint(&state);
+        cp.path = dir.join(KEY).to_string_lossy().into_owned();
+        scope.files.insert(KEY.into(), cp);
+        scope.save_shard(&path, shard_id(KEY), 1).unwrap();
+        save_scope(&path, SOURCE, &scope).unwrap();
+        index.scope_generations.insert(SCOPE.into(), 1);
+        let relay = Relay {
+            live: Some(index.gate.current.clone()),
+            replies: Default::default(),
+            bodies: Vec::new(),
+            compositions: Vec::new(),
+            status: 200,
+        };
+        let record = InstallRecord {
+            gate: index.gate.clone(),
+            ..Default::default()
+        };
+        write_json(&install_path(&dir, SOURCE.label()), &record).unwrap();
+        Self { dir, index, relay }
+    }
+
+    // Exercise the sender directly when a test needs to pause a pass.
+    fn run(&mut self, cut: bool) -> SourceStats {
+        self.execute(cut, None).0
+    }
+
+    fn pass(&mut self, advertised: bool) -> bool {
+        self.execute(false, Some(advertised)).1
+    }
+
+    fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
+        let run = Run {
+            state_dir: self.dir.to_path_buf(),
+            now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            resolver: &mut GitScopeResolver,
+            repair_left: 0,
+            repair_budget: 0,
+            large_turn: None,
+            large_set_aside: None,
+            start_verdicts: crate::snapshots::start_verdict_store::load(&self.dir, "synthetic", 0),
+        };
+        let mut target = UploadTarget {
+            uploader: &mut self.relay,
+            machine_id: "test-machine",
+            destination: "test-device",
+            policy: Default::default(),
+            details_enabled: false,
+            names_withheld: false,
+        };
+        let mut stats = SourceStats {
+            cut,
+            ..Default::default()
+        };
+        if let Some(advertised) = advertised {
+            target.details_enabled = advertised;
+            self.index.gate = Gate::begin_pass(&run, SOURCE, Some(&mut target));
+            let path = scope_path(&self.dir, SOURCE, SCOPE);
+            let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+                .unwrap()
+                .unwrap();
+            super::super::upload::upload_scope(
+                &self.dir,
+                SOURCE,
+                &scope,
+                &mut target,
+                run.now,
+                aggregate::Window::ending(aggregate::day_of(run.now.date())),
+            );
+        }
+        send(&run, SOURCE, &self.index, &mut target, &mut stats);
+        (stats, target.details_enabled)
+    }
+
+    fn ack(&self) -> UploadAck {
+        read_json(&ack_path(&self.dir, SOURCE, SCOPE))
+            .unwrap()
+            .unwrap_or_default()
+    }
+}
+
+fn rows(n: usize, width: usize) -> DaySums {
+    let mut sums = DaySums {
+        day: 10,
+        ..Default::default()
+    };
+    for i in 0..n {
+        if i % 100 == 0 {
+            sums.windows.push(((i as i64) + 1000, Vec::new()));
+        }
+        let mut key = Key::part("addon");
+        key.1 = Some(format!("tool_{i:0width$}").into());
+        let mut cells = crate::context_counter::Cells::default();
+        cells[0] = 1;
+        sums.windows.last_mut().unwrap().1.push((key, None, cells));
+    }
+    sums
+}
+
+#[test]
+fn logout_after_commit_sends_nothing_for_a() {
+    let mut e = Example::new(|_| {});
+    logout(&e.dir);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["fenced"], 1);
+    assert!(e.relay.bodies.is_empty());
+}
+
+#[test]
+fn logout_after_body_prepared_sends_nothing_for_a() {
+    let mut e = Example::new(|_| {});
+    LOGOUT.set(true);
+    assert_eq!(e.run(false).windows["fenced"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(!LOGOUT.get());
+}
+
+pub(in super::super) fn check_paused_post() {
+    let mut e = Example::new(|r| {
+        for name in ["masked_name", "another"] {
+            r.units
+                .get_mut(&10)
+                .unwrap()
+                .1
+                .tools
+                .push((name.into(), 1, 2));
+        }
+    });
+    let live = e.relay.live.as_mut().unwrap();
+    live.changed = Some("after".into());
+    assert_eq!(e.run(false).windows["fenced"], 1);
+    assert!(e.relay.bodies.is_empty());
+    let mut masked = Example::new(|r| {
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("masked_name".into(), 1, 2));
+    });
+    masked.index.gate.current.labels = false;
+    masked.relay.live = Some(masked.index.gate.current.clone());
+    masked.index.gate.epoch += 1;
+    masked.run(false);
+    let body = &masked.relay.bodies[0];
+    assert!(!body.to_string().contains("masked_name"));
+    assert_eq!(body["units"][0]["tools"][0][0], "other");
+}
+
+#[test]
+fn retry_resends_identical_pieces() {
+    let mut e = Example::new(|r| {
+        let mut s = rows(3, 5);
+        s.windows[0].1[0].1 = Some("bad\nmodel".into());
+        r.units.insert(10, (1, s));
+    });
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":[]}));
+    assert_eq!(e.run(false).windows["nulled"], 1);
+    let ack = e.ack();
+    assert!(!ack.windows.values().next().unwrap().answered);
+    assert!(!e.run(false).windows.contains_key("nulled"));
+    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    assert!(!e.relay.bodies[1].to_string().contains("bad"));
+    assert!(e.ack().windows.values().next().unwrap().frozen.is_empty());
+}
+
+#[test]
+fn owed_unit_retries_with_file_absent() {
+    let mut e = Example::new(|_| {});
+    let file = e.dir.join(KEY);
+    std::fs::write(&file, b"synthetic").unwrap();
+    e.relay.replies.push_back(json!({"accepted":false}));
+    e.run(false);
+    std::fs::remove_file(file).unwrap();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 2);
+    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    assert_eq!(
+        e.relay.bodies[1]["contract"],
+        "context_composition_session_days:v2"
+    );
+}
+
+fn pieces(s: DaySums) -> Vec<Value> {
+    let (_, state) = counted();
+    let mut a = Receipt {
+        revision: 27,
+        ..Default::default()
+    };
+    a.freeze(&state.counts[0], &s, KEY, &info()).unwrap();
+    a.frozen
+        .iter()
+        .map(|v| {
+            assert!(v.get().len() <= PIECE_BYTES);
+            serde_json::from_str(v.get()).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn piece_zero_with_many_tools_stays_under_the_limit() {
+    let mut s = rows(2500, 50);
+    s.tools = (0..8000)
+        .map(|i| (format!("tool_{i:055}").into(), 1, 1))
+        .collect();
+    let p = pieces(s);
+    assert!(p.len() > 1);
+    assert_eq!(p[0]["tools"].as_array().unwrap().len(), 8000);
+    assert!(p[1].get("tools").is_none());
+    assert!(p[1].get("suspect_requests").is_none());
+}
+
+#[test]
+fn piece_bytes_include_their_header() {
+    let mut s = rows(5000, 58);
+    for (_, rows) in &mut s.windows {
+        for (_, model, _) in rows {
+            *model = Some("model-name-version-12345".into());
+        }
+    }
+    let p = pieces(s);
+    assert!(p.len() > 1);
+    assert!(p[0]["rows"].as_array().unwrap().len() < 5000);
+    assert_eq!(
+        p.iter()
+            .map(|v| v["rows"].as_array().unwrap().len())
+            .sum::<usize>(),
+        5000
+    );
+}
+
+#[test]
+fn unsent_changed_file_stays_owed_after_cut_pass() {
+    let mut e = Example::new(|r| r.units.get_mut(&10).unwrap().0 = 2);
+    let generation = e.index.last_window_ms;
+    assert!(generation > 0);
+    e.run(true);
+    assert!(e.relay.bodies.is_empty());
+    e.run(false);
+    assert_eq!(e.relay.bodies[0]["units"][0]["revision"], 2);
+}
+
+#[test]
+fn split_pieces_share_revision_and_resend_whole() {
+    let mut e = Example::new(|r| {
+        r.units.insert(10, (7, rows(11000, 56)));
+    });
+    e.relay.replies.extend([
+        json!({"accepted":true,"results":["stored"]}),
+        json!({"accepted":true,"results":["unknown"]}),
+    ]);
+    e.run(false);
+    let first = std::mem::take(&mut e.relay.bodies);
+    assert!(first.len() >= 2);
+    let units = first
+        .iter()
+        .flat_map(|v| v["units"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(units[0]["pieces"], units.len());
+    assert_eq!(units[0]["rows"].as_array().unwrap().len(), 5000);
+    for (i, u) in units.iter().enumerate() {
+        assert_eq!(u["revision"], 7);
+        assert_eq!(u["piece"], i);
+        assert_eq!(u.get("pieces").is_some(), i == 0);
+    }
+    assert!(!e.ack().windows.values().next().unwrap().answered);
+    e.run(false);
+    assert_eq!(e.relay.bodies, first);
+    e.run(false);
+    assert_eq!(e.relay.bodies, first);
+}
+
+fn days(r: &mut Record) {
+    for day in 11..=13 {
+        r.units.insert(
+            day,
+            (
+                1,
+                DaySums {
+                    day,
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+}
+
+#[test]
+fn answers_map_in_body_order() {
+    let mut e = Example::new(days);
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":["stored","invalid","replaced"]}));
+    let stats = e.run(false);
+    assert_eq!(stats.windows["invalid"], 1);
+    let ack = e.ack();
+    for u in e.relay.bodies[0]["units"].as_array().unwrap() {
+        let day = u["day"].as_str().unwrap()[8..].parse::<i32>().unwrap() - 1;
+        let a = &ack.windows[&format!("a/{}/{day}", u["generation"])];
+        assert_eq!(a.answered, day != 11);
+        assert_eq!(a.invalid_build.is_some(), day == 11);
+    }
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
+fn stale_and_expired_are_final() {
+    let mut e = Example::new(days);
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":["stale","expired","duplicate"]}));
+    let stats = e.run(false);
+    assert_eq!(stats.windows["expired"], 1);
+    assert_eq!(stats.windows["stale"], 1);
+    assert_eq!(stats.windows["duplicate"], 1);
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
+fn detail_lists_stop_after_first_confirmed_v2() {
+    for word in ["stored", "replaced", "duplicate"] {
+        let mut example = Example::new(|_| {});
+        example
+            .relay
+            .replies
+            .push_back(json!({"accepted":true, "results":[word]}));
+        assert!(example.pass(true));
+        assert!(!example.pass(true));
+        assert!(!example.pass(true));
+        let uploads = &example.relay.compositions;
+        assert_eq!(uploads.len(), 2);
+        assert!(uploads[0].get("sessions_7d").is_some());
+        assert!(uploads[1].get("sessions_7d").is_none());
+        assert_eq!(example.relay.bodies.len(), 1);
+    }
+}
+
+#[test]
+fn detail_lists_resume_when_sending_off() {
+    for erase in [false, true] {
+        let mut example = Example::new(|_| {});
+        assert!(example.pass(true));
+        assert!(!example.pass(true));
+        if erase {
+            logout(&example.dir);
+        } else {
+            example.relay.live = None;
+        }
+        assert!(example.pass(true));
+        let uploads = &example.relay.compositions;
+        assert_eq!(uploads.len(), 3);
+        assert!(uploads[2].get("sessions_7d").is_some());
+        example.relay.live = Some(hint("a", 12));
+        assert!(example.pass(true));
+        assert_eq!(example.relay.bodies.len(), 1);
+    }
+}
+
+#[test]
+fn detail_lists_stay_on_until_confirmed() {
+    for response in [
+        json!({"accepted":false, "reason":"receiver_disabled"}),
+        json!({"accepted":true, "results":["invalid"]}),
+        json!({"accepted":true, "results":["expired"]}),
+        json!({"accepted":true, "results":["stale"]}),
+        json!({"accepted":true, "results":["stored", "invalid"]}),
+        json!({"accepted":true, "results":["unknown"]}),
+    ] {
+        let mut example = Example::new(|_| {});
+        example.relay.replies.push_back(response);
+        assert!(example.pass(true));
+        assert!(example.pass(true));
+    }
+    let mut example = Example::new(|_| {});
+    example.relay.status = 500;
+    assert!(example.pass(true));
+    assert!(example.pass(true));
+    assert!(!example.pass(false));
+}
+
+#[test]
+fn detail_lists_resume_only_on_whole_refusal_after_confirmation() {
+    for status in [400, 403, 413, 500, 200] {
+        let mut example = Example::new(days);
+        assert!(example.pass(true));
+        example.relay.status = status;
+        example.relay.live = Some(hint("a", 13));
+        example
+            .relay
+            .replies
+            .push_back(json!({"accepted":true, "results":["invalid"]}));
+        assert!(!example.pass(true));
+        assert_eq!(example.relay.bodies.len(), 2);
+        assert_eq!(example.pass(true), matches!(status, 400 | 403 | 413));
+    }
+}
+
+#[test]
+fn detail_lists_resume_on_new_counting_epoch() {
+    for next in [
+        hint("b", 12),
+        Hint {
+            labels: false,
+            ..hint("a", 12)
+        },
+        Hint {
+            changed: Some("changed".into()),
+            ..hint("a", 12)
+        },
+        hint("a", 11),
+    ] {
+        let mut example = Example::new(|_| {});
+        assert!(example.pass(true));
+        assert!(!example.pass(true));
+        example.relay.live = Some(next);
+        assert!(example.pass(true));
+        example.relay.live = Some(hint("a", 12));
+        assert!(example.pass(true));
+    }
+}
+
+#[test]
+fn piece_over_post_bound_goes_alone() {
+    let mut example = Example::new(|record| {
+        days(record);
+        record.units.insert(10, (7, rows(5000, 56)));
+    });
+    example.run(false);
+    let bodies = &example.relay.bodies;
+    assert_eq!(bodies.len(), 2);
+    let first = bodies[0]["units"].as_array().unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].to_string().len() > POST_BYTES);
+    assert!(first[0].to_string().len() <= PIECE_BYTES);
+    assert_eq!(bodies[1]["units"].as_array().unwrap().len(), 2);
+    example.run(false);
+    assert_eq!(example.relay.bodies.len(), 2);
+}
+
+#[test]
+fn batch_respects_envelope_commas_and_unit_count() {
+    let mut ack = UploadAck::default();
+    let key = "unit".to_owned();
+    let piece = to_raw_value(&json!({"piece": 0})).unwrap();
+    let pair_bytes = 2 * piece.get().len() + 1;
+    ack.windows.insert(
+        key.clone(),
+        Receipt {
+            frozen: vec![piece],
+            ..Default::default()
+        },
+    );
+    let queue = vec![(key, 0); 2001];
+    assert_eq!(batch(&ack, &queue, 100).len(), 2000);
+    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes).len(), 2);
+    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes + 1).len(), 1);
+}
+
+#[test]
+fn model_ids_follow_the_shared_list() {
+    let list: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/context_counter/model_ids.json"
+    )))
+    .unwrap();
+    for (key, expected) in [("pass", true), ("refuse", false)] {
+        for id in list[key].as_array().unwrap() {
+            let id = id.as_str().unwrap();
+            assert_eq!(model_id_ok(id), expected, "{key}: {id}");
+        }
+    }
 }
 
 mod readers;
