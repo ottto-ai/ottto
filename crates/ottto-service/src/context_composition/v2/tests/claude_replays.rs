@@ -167,7 +167,13 @@ fn a_run_counts_a_block_written_again_after_its_checkpoint() {
     append_records(&path, &claude_turn(&cwd, day, 2));
     let before = env.scope(Source::Claude).agg;
     let stats = env.run(Source::Claude, now + time::Duration::hours(1), None);
-    assert_eq!(stats.lines.replay_suspect_requests, 2);
+    assert_eq!(
+        (
+            stats.lines.replay_suspect_requests,
+            stats.replay_suspect_reread
+        ),
+        (2, 0)
+    );
     // The newest time came from the checkpoint's tail bytes, counted as
     // head bytes read.
     assert!(stats.bytes_head > 0);
@@ -177,5 +183,52 @@ fn a_run_counts_a_block_written_again_after_its_checkpoint() {
     append_records(&path, &late(4));
     let stats = env.run(Source::Claude, now + time::Duration::hours(2), None);
     assert_eq!(stats.lines.replay_suspect_requests, 0);
+    env.cleanup();
+}
+
+#[test]
+fn a_full_re_read_counts_old_replays_apart_from_new_ones() {
+    // A re-read of old history is not a new event: what a full read finds
+    // goes to `replay_suspect_reread`, never to the alarmed count.
+    let env = Env::new("composition-v2-replay-reread");
+    let now = base_now();
+    let day = now.date();
+    let cwd = env.cwd();
+    let path = env.root.join("p/s.jsonl");
+    let late = |n: u32| -> Vec<Value> {
+        claude_turn(&cwd, day, n)
+            .into_iter()
+            .map(|mut record| {
+                record["timestamp"] = json!(format!(
+                    "{}T03:00:{:02}Z",
+                    super::super::super::measure::date_ymd(day),
+                    n
+                ));
+                record
+            })
+            .collect()
+    };
+    write_records(&path, &claude_turn(&cwd, day, 1));
+    env.run(Source::Claude, now, None);
+
+    // The file rewritten in place (a new inode), holding a replayed block.
+    // Other first bytes, so the checkpoint's fingerprints no longer match.
+    let mut records = claude_turn(&cwd, day, 7);
+    records.extend(claude_turn(&cwd, day, 8));
+    records.extend(late(3));
+    records.extend(claude_turn(&cwd, day, 7));
+    records.extend(claude_turn(&cwd, day, 8));
+    let replacement = env.root.join("p/s.tmp");
+    write_records(&replacement, &records);
+    fs::rename(&replacement, &path).unwrap();
+    let stats = env.run(Source::Claude, now + time::Duration::hours(1), None);
+    assert_eq!(stats.bytes_repair, fs::metadata(&path).unwrap().len());
+    assert_eq!(
+        (
+            stats.lines.replay_suspect_requests,
+            stats.replay_suspect_reread
+        ),
+        (0, 2)
+    );
     env.cleanup();
 }

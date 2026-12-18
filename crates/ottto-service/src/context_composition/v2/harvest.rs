@@ -736,7 +736,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
     eprintln!(
-        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
+        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
         source.label(),
         stats.bytes_new,
         stats.bytes_repair,
@@ -759,6 +759,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.name_lookups_skipped,
         lines.web_search_in_call,
         lines.replay_suspect_requests,
+        stats.replay_suspect_reread,
         stats.scan_errors,
         stats.repair_waiting,
         stats.repair_waiting_bytes,
@@ -796,7 +797,8 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.state_bytes,
     );
     // The alarm: any run, so any day, above zero. Claude Code history written
-    // into its transcript again counts its requests twice (`replay`).
+    // into its transcript again counts its requests twice (`replay`). Full
+    // re-reads of old history (`replay_suspect_reread`) never raise it.
     if lines.replay_suspect_requests > 0 {
         eprintln!(
             "context_composition_v2_alarm at={at} source={} replay_suspect_requests={}",
@@ -1026,6 +1028,10 @@ pub(super) struct SourceStats {
     /// (those files keep their basename).
     pub(super) name_lookups_skipped: u64,
     pub(super) lines: LineStats,
+    /// Replay suspects found by full re-reads (repair reads): old history
+    /// read again, not a new event, so kept out of
+    /// `lines.replay_suspect_requests` and of the alarm.
+    pub(super) replay_suspect_reread: u64,
     pub(super) cut: bool,
     pub(super) cpu_micros: u64,
     pub(super) wall_micros: u64,
@@ -2436,6 +2442,16 @@ struct ReadFailed;
 
 /// A new checkpoint's `created`: the file's birth, or its first sight when
 /// earlier (or its birth is unknown).
+/// Replay suspects a full re-read found move to `replay_suspect_reread`:
+/// only suspects in newly appended bytes are new events.
+fn settle_replays(stats: &mut SourceStats, mode: Mode, before: u64) {
+    if mode == Mode::Full {
+        let found = stats.lines.replay_suspect_requests - before;
+        stats.lines.replay_suspect_requests = before;
+        stats.replay_suspect_reread += found;
+    }
+}
+
 fn created_at(born: Option<i64>, first_seen: i64) -> i64 {
     match (born, first_seen) {
         (Some(born), first_seen) if first_seen > 0 => born.min(first_seen),
@@ -2618,6 +2634,7 @@ fn read_file(
     } else {
         ReplayWatch::default()
     };
+    let replays_before = stats.lines.replay_suspect_requests;
     let mut out = LineSink {
         sink: super::aggregate::Sink {
             base: &scope.agg,
@@ -2647,12 +2664,14 @@ fn read_file(
     ) {
         Ok(end) => end,
         Err(failed) => {
+            settle_replays(stats, mode, replays_before);
             stats.scan_errors += 1;
             stats.bytes_failed += failed.bytes;
             return Err(ReadFailed);
         }
     };
     out.sink.session_start(&state.session, state.min_ts);
+    settle_replays(stats, mode, replays_before);
     #[cfg(test)]
     if tests::fail_read(&item.found.path) {
         stats.bytes_failed += end.bytes;
