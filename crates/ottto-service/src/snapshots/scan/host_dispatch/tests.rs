@@ -406,6 +406,7 @@ fn sender_classes_are_authenticated_only_in_attribution() {
         r#"{"facts":[],"origin":null}"#
     );
     item.host_dispatch = Some(HostDispatch {
+        app: App::T3Code,
         opening: Some(Sender::Schedule),
         followups: [true, true, false],
     });
