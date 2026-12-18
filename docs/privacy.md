@@ -447,6 +447,11 @@ windows, compactions, tokens, images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
 These uploads exclude file names, command arguments and transcript text.
 
+After the server confirms daily counts for an agent and account, the next
+composition pass omits the separate seven-day detail lists. When counting
+stops or restarts, or the server refuses an entire upload, the daemon resumes
+those lists if the server still requests them.
+
 Codex session-start footprint: for each new Codex session (in `~/.codex` and
 in Ottto-managed Codex account folders) the daemon reads only the rows before
 its first model request, once, and uploads per repository the sizes of what

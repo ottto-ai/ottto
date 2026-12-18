@@ -608,6 +608,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
                 .as_ref()
                 .map(|hint| hint.context_footprint_harvest_enabled),
         ) {
+            Gate::refresh(&run, source, None);
             health.remove(agent_source_label(snapshot_source));
             continue;
         }
@@ -725,7 +726,7 @@ struct ClientUploader<'a> {
 }
 
 impl Uploader for ClientUploader<'_> {
-    fn post_windows(&mut self, body: &[u8]) -> Result<Value> {
+    fn post_windows(&mut self, body: &[u8]) -> Result<window_upload::Reply> {
         window_upload::post(self.client, &self.relay_token, body)
     }
     fn window_hint(&mut self) -> Option<window_upload::Hint> {
@@ -1662,9 +1663,7 @@ fn run_source_inner(
             return stats;
         }
     }
-    if let Some((gate, _)) = Gate::refresh(run, source, target.as_mut()) {
-        index.gate = gate;
-    }
+    index.gate = Gate::begin_pass(run, source, target.as_mut());
     for key in &archived {
         if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
             continue;
@@ -2394,7 +2393,7 @@ fn process_scope(
     if index.gate.active()
         && !fence
             .as_ref()
-            .is_some_and(|(g, _)| g.epoch == index.gate.epoch)
+            .is_some_and(|(saved, _)| saved.gate.epoch == index.gate.epoch)
     {
         for id in scope.shards.keys().copied().collect::<Vec<_>>() {
             if scope.shards[&id].generation == generation {

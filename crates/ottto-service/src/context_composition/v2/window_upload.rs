@@ -1,6 +1,7 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
-use super::checkpoint::write_packed;
-use super::checkpoint::{install_path, read_json, write_json, Index, InstallRecord, ParseState};
+use super::checkpoint::{
+    install_path, read_json, write_json, write_packed, Index, InstallRecord, ParseState,
+};
 use super::file::{LineSink, Source};
 use super::harvest::{disk_scopes, state_dir, Mode, Run};
 use super::scope::{scope_path, ScopeInfo, StoredScope};
@@ -33,6 +34,12 @@ fn destination() -> Result<Option<String>> {
 }
 
 impl Hint {
+    fn same_counting(&self, other: &Self) -> bool {
+        self.destination == other.destination
+            && self.labels == other.labels
+            && self.changed == other.changed
+    }
+
     pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Option<Self> {
         (h.session_days && h.context_footprint_harvest_enabled).then_some(())?;
         let at = OffsetDateTime::parse(&h.server_time, &Rfc3339).ok()?;
@@ -51,6 +58,9 @@ impl Hint {
 pub(super) struct Gate {
     pub(super) epoch: u64,
     current: Hint,
+    // Only the current destination can be confirmed. Changing it starts a new epoch.
+    #[serde(default)]
+    confirmed: bool,
     since: i64,
     latest: BTreeMap<String, i64>,
     erased: BTreeMap<String, u64>,
@@ -74,8 +84,7 @@ pub(crate) fn window_credential_change(erase: bool) -> Result<File> {
             continue;
         };
         let gate = &mut saved.gate;
-        gate.epoch += 1;
-        gate.current = Hint::default();
+        gate.credential_change();
         if let Some(dest) = erase.then(destination).transpose()?.flatten() {
             for id in disk_scopes(&dir, source) {
                 let manifest = scope_path(&dir, source, &id);
@@ -93,23 +102,55 @@ impl Gate {
     pub(super) fn active(&self) -> bool {
         !self.current.destination.is_empty()
     }
+
+    fn credential_change(&mut self) {
+        self.epoch += 1;
+        self.confirmed = false;
+        self.current = Hint::default();
+    }
+
     fn observe(&mut self, hint: Option<Hint>, now: i64) {
         let h = hint
             .filter(|h| h.at >= *self.latest.get(&h.destination).unwrap_or(&0))
             .unwrap_or_default();
-        let old = &self.current;
-        if h.destination != old.destination || h.labels != old.labels || h.changed != old.changed {
+        if !h.same_counting(&self.current) {
+            self.confirmed = false;
             self.epoch += 1;
             self.since = now;
         }
         self.latest.insert(h.destination.clone(), h.at);
         self.current = h;
     }
+
+    // Decide once for all composition uploads in this pass. A confirmation
+    // received later in the pass only changes the next one.
+    pub(super) fn begin_pass(
+        run: &Run,
+        source: Source,
+        mut target: Option<&mut UploadTarget>,
+    ) -> Self {
+        let Some((saved, _guard)) = Self::refresh(run, source, target.as_deref_mut()) else {
+            return Self::default();
+        };
+        let gate = saved.gate;
+        if let Some(target) = target {
+            target.details_enabled &= !(gate.active() && gate.confirmed);
+        }
+        gate
+    }
+
+    fn permits_post(&self, pass: &Self) -> bool {
+        self.epoch == pass.epoch
+            && self.current.same_counting(&pass.current)
+            && self.current.folders == pass.current.folders
+            && self.current.at >= pass.current.at
+    }
+
     pub(super) fn refresh(
         run: &Run,
         source: Source,
         target: Option<&mut UploadTarget>,
-    ) -> Option<(Self, File)> {
+    ) -> Option<(InstallRecord, File)> {
         let path = install_path(&run.state_dir, source.label());
         let guard = lock(&run.state_dir).ok()?;
         let hint = target.and_then(|t| t.uploader.window_hint());
@@ -119,7 +160,7 @@ impl Gate {
         if before != (saved.gate.epoch, saved.gate.current.at) {
             write_json(&path, &saved).ok()?;
         }
-        Some((saved.gate, guard))
+        Some((saved, guard))
     }
 
     pub(super) fn erase(&self, scope: &str, records: &mut Vec<Record>) {
@@ -340,7 +381,7 @@ impl Receipt {
         }
         if results.contains(&"invalid") {
             self.invalid_build = Some(build.to_owned());
-        } else if results.iter().all(|word| FINAL.contains(word)) {
+        } else if results.iter().all(|word| final_answer(word)) {
             self.answered = true;
             self.invalid_build = None;
         }
@@ -383,27 +424,60 @@ impl Receipt {
     }
 }
 
-pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Result<Value> {
+const CONFIRMING: [&str; 3] = ["stored", "replaced", "duplicate"];
+const PIECE_BYTES: usize = 640 * 1024;
+const POST_BYTES: usize = 512_000;
+const POST_UNITS: usize = 2_000;
+
+fn final_answer(word: &str) -> bool {
+    CONFIRMING.contains(&word) || matches!(word, "expired" | "stale")
+}
+
+pub(super) enum Reply {
+    Refused,
+    Answers(Vec<String>),
+}
+
+pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Result<Reply> {
     let encoded = gzip(body).ok_or_else(|| anyhow!("window compression failed"))?;
     let request = client
         .relay_token_post("/api/v1/context-composition/session-days", token)
         .set("Content-Type", "application/json")
         .set("Content-Encoding", "gzip");
     let sent = relay_sent(token, request.send_bytes(&encoded));
-    relay_token_upload_response(sent, "session days")
+    if matches!(sent, Err(ureq::Error::Status(400 | 403 | 413, _))) {
+        return Ok(Reply::Refused);
+    }
+    let reply = match relay_token_upload_response(sent, "session days") {
+        Err(error) if error.is::<crate::snapshot_client::UploadRefused>() => {
+            return Ok(Reply::Refused)
+        }
+        other => other?,
+    };
+    match reply["accepted"].as_bool() {
+        Some(false) => Ok(Reply::Refused),
+        Some(true) => Ok(Reply::Answers(Vec::deserialize(&reply["results"])?)),
+        None => Err(anyhow!("missing session-day acceptance")),
+    }
 }
-const FINAL: [&str; 5] = ["stored", "replaced", "duplicate", "expired", "stale"];
-const LIMIT: usize = 640 * 1024;
+
 impl Receipt {
     fn freeze(&mut self, r: &Record, s: &DaySums, key: &str, info: &ScopeInfo) -> Result<usize> {
         let (s, hidden) = self.project(s);
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
-            "session_id": r.session, "day":date.to_string(), "file_key": &file[..32],
-            "generation":r.generation, "start_offset":r.start, "revision":self.revision,
-            "workspace_hash":info.workspace_hash, "agent_thread":r.agent,
-            "names_withheld": self.withheld, "rows":[], "piece":0
+            "session_id": r.session,
+            "day": date.to_string(),
+            "file_key": &file[..32],
+            "generation": r.generation,
+            "start_offset": r.start,
+            "revision": self.revision,
+            "workspace_hash": info.workspace_hash,
+            "agent_thread": r.agent,
+            "names_withheld": self.withheld,
+            "rows": [],
+            "piece": 0
         });
         if let Some(hash) = &info.identity.repository_hash {
             base["repository_hash"] = json!(hash);
@@ -414,9 +488,16 @@ impl Receipt {
         let rows = s.wire_rows();
         let h = s.head;
         let values = json!({
-            "requests":h[0],"unmeasured_requests":h[1],"windows_started":h[2],"start_input_sum":h[3],
-            "compactions":h[4],"compaction_input_sum":h[5],"unplaced_tokens":h[6],
-            "removed_tokens":h[7],"suspect_requests":h[8],"pieces":rows.len()+1
+            "requests": h[0],
+            "unmeasured_requests": h[1],
+            "windows_started": h[2],
+            "start_input_sum": h[3],
+            "compactions": h[4],
+            "compaction_input_sum": h[5],
+            "unplaced_tokens": h[6],
+            "removed_tokens": h[7],
+            "suspect_requests": h[8],
+            "pieces": rows.len() + 1
         });
         let mut piece = base.clone();
         for (name, value) in values.as_object().unwrap() {
@@ -427,15 +508,15 @@ impl Receipt {
         }
         let mut pieces = vec![piece];
         let mut size = pieces[0].to_string().len();
-        anyhow::ensure!(size <= LIMIT);
+        anyhow::ensure!(size <= PIECE_BYTES);
         for row in rows {
             let row = json!(row);
             let bytes = row.to_string().len() + 1;
             let mut rows = pieces.last_mut().unwrap()["rows"].as_array_mut().unwrap();
-            if size + bytes > LIMIT || rows.len() == 5000 {
+            if size + bytes > PIECE_BYTES || rows.len() == 5000 {
                 base["piece"] = json!(pieces.len());
                 size = base.to_string().len();
-                anyhow::ensure!(size + bytes <= LIMIT);
+                anyhow::ensure!(size + bytes <= PIECE_BYTES);
                 pieces.push(base.clone());
                 rows = pieces.last_mut().unwrap()["rows"].as_array_mut().unwrap();
             }
@@ -448,6 +529,35 @@ impl Receipt {
     }
 }
 
+// Count the envelope once and commas only between units. A single large
+// piece travels alone, so taking a batch always advances a nonempty queue.
+fn batch<'a>(ack: &'a UploadAck, queue: &[(String, usize)], overhead: usize) -> Vec<&'a RawValue> {
+    let mut size = overhead;
+    let mut units = Vec::new();
+    for (key, index) in queue.iter().take(POST_UNITS) {
+        let piece = &ack.windows[key].frozen[*index];
+        size += piece.get().len() + usize::from(!units.is_empty());
+        if !units.is_empty() && size > POST_BYTES {
+            break;
+        }
+        units.push(piece.as_ref());
+    }
+    units
+}
+
+impl Reply {
+    // A malformed array confirms nothing, even if its first word is valid.
+    fn confirmation(&self, expected: usize, previous: bool) -> Option<bool> {
+        let Self::Answers(words) = self else {
+            return Some(false);
+        };
+        if words.len() != expected || words.iter().any(|w| w != "invalid" && !final_answer(w)) {
+            return None;
+        }
+        Some(previous || words.iter().any(|w| CONFIRMING.contains(&w.as_str())))
+    }
+}
+
 pub(super) fn send(
     run: &Run,
     source: Source,
@@ -456,7 +566,7 @@ pub(super) fn send(
     stats: &mut super::harvest::SourceStats,
 ) -> Option<()> {
     let gate = &index.gate;
-    let mut h = gate.current.clone();
+    let h = &gate.current;
     (gate.active() && !stats.cut).then_some(())?;
     let build =
         ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
@@ -470,9 +580,13 @@ pub(super) fn send(
     };
     let mut count = |key: &str, n| *stats.windows.entry(key.to_owned()).or_default() += n;
     let mut body = json!({
-       "contract":"context_composition_session_days:v2", "agent_source":source.label(),
-       "machine_id":target.machine_id, "collector_version":super::COLLECTOR_VERSION,
-       "counting_version":1, "captured_at":run.now.format(&Rfc3339).ok()?, "units":[]
+        "contract": "context_composition_session_days:v2",
+        "agent_source": source.label(),
+        "machine_id": target.machine_id,
+        "collector_version": super::COLLECTOR_VERSION,
+        "counting_version": 1,
+        "captured_at": run.now.format(&Rfc3339).ok()?,
+        "units": []
     });
     let overhead = body.to_string().len();
     for id in index.scope_generations.keys() {
@@ -528,41 +642,38 @@ pub(super) fn send(
         let mut queue = pending.as_slice();
         let mut answers = BTreeMap::<_, Vec<String>>::new();
         while !queue.is_empty() {
-            let mut size = overhead;
-            let mut units = Vec::new();
-            for (k, i) in queue.iter().take(2000) {
-                let v = &ack.windows[k].frozen[*i];
-                size += v.get().len() + 1;
-                if size > 1024 * 1024 {
-                    break;
-                }
-                units.push(v);
-            }
-            (!units.is_empty()).then_some(())?;
+            let units = batch(&ack, queue, overhead);
             let (keys, rest) = queue.split_at(units.len());
             queue = rest;
             body["units"] = json!(units);
             let bytes = serde_json::to_vec(&body).ok()?;
             #[cfg(test)]
             tests::body_prepared(run);
-            let fence = Gate::refresh(run, source, Some(target));
-            if !fence.as_ref().is_some_and(|(g, _)| {
-                h.at = h.at.max(g.current.at);
-                g.epoch == gate.epoch && g.current == h
-            }) {
+            let Some((mut saved, guard)) = Gate::refresh(run, source, Some(target))
+                .filter(|(saved, _)| saved.gate.permits_post(gate))
+            else {
                 count("fenced", 1);
                 return None;
-            }
+            };
             count("units", keys.iter().filter(|(_, i)| *i == 0).count());
             count("pieces", keys.len());
             count("bytes", bytes.len());
-            let reply = target.uploader.post_windows(&bytes).unwrap_or_default();
-            drop(fence);
-            let words = Vec::<String>::deserialize(&reply["results"]).unwrap_or_default();
-            let valid = |w: &String| w == "invalid" || FINAL.contains(&w.as_str());
-            if reply["accepted"] != true || words.len() != keys.len() || !words.iter().all(valid) {
+            let Ok(reply) = target.uploader.post_windows(&bytes) else {
                 continue;
+            };
+            let Some(confirmed) = reply.confirmation(keys.len(), saved.gate.confirmed) else {
+                continue;
+            };
+            if confirmed != saved.gate.confirmed {
+                saved.gate.confirmed = confirmed;
+                let path = install_path(&run.state_dir, source.label());
+                stats.state_bytes += write_json(&path, &saved).ok()?;
             }
+            drop(guard);
+            let Reply::Answers(words) = reply else {
+                count("refused", 1);
+                continue;
+            };
             for ((k, _), word) in keys.iter().zip(words) {
                 count(&word, 1);
                 answers.entry(k).or_default().push(word);
