@@ -1,4 +1,4 @@
-//! Forward-only session-day accounting, consent fences and delivery.
+//! Forward-only session-day accounting, consent fences and receipt decisions.
 use super::checkpoint::{install_path, read_json, write_json, Index, InstallRecord, ParseState};
 use super::file::{LineSink, Source};
 use super::harvest::{disk_scopes, state_dir, Mode, Run};
@@ -32,15 +32,12 @@ fn destination() -> Result<Option<String>> {
 impl Hint {
     pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Option<Self> {
         (h.session_days && h.context_footprint_harvest_enabled).then_some(())?;
+        let at = OffsetDateTime::parse(&h.server_time, &Rfc3339).ok()?;
         Some(Self {
             destination: destination().ok()??,
             labels: crate::upload_policy::SnapshotUploadPolicy::from_hint(&h).names(),
             changed: h.window_counts_changed_at,
-            at: OffsetDateTime::parse(&h.server_time, &Rfc3339)
-                .ok()?
-                .unix_timestamp_nanos()
-                .try_into()
-                .ok()?,
+            at: at.unix_timestamp_nanos().try_into().ok()?,
             exact: h.window_exact_tokens,
             folders: h.config_root_enabled,
         })
@@ -74,16 +71,14 @@ pub(crate) fn window_credential_change(erase: bool) -> Result<File> {
         else {
             continue;
         };
-        saved.gate.epoch += 1;
-        saved.gate.current = Hint::default();
+        let gate = &mut saved.gate;
+        gate.epoch += 1;
+        gate.current = Hint::default();
         if let Some(dest) = erase.then(destination).transpose()?.flatten() {
             for id in disk_scopes(&dir, source) {
                 let manifest = scope_path(&dir, source, &id);
                 if let Ok(Some(scope)) = read_json::<StoredScope>(&manifest) {
-                    saved
-                        .gate
-                        .erased
-                        .insert(format!("{dest}/{id}"), scope.generation);
+                    gate.erased.insert(format!("{dest}/{id}"), scope.generation);
                 }
             }
         }
@@ -156,6 +151,15 @@ pub(super) struct Record {
     floor: i32,
     #[serde(skip)]
     limit: Option<i32>,
+}
+
+pub(super) fn heap(records: &[Record]) -> usize {
+    let mut bytes = std::mem::size_of_val(records);
+    for r in records {
+        bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
+        bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
+    }
+    bytes
 }
 
 fn generation(last: &mut u64, now: u64) -> Option<u64> {
@@ -253,10 +257,8 @@ impl Index {
 
 impl LineSink<'_> {
     pub(super) fn counter_labels(&self, state: &ParseState) -> bool {
-        state
-            .counts
-            .last()
-            .is_some_and(|r| r.limit.is_some() && !r.withheld)
+        let current = state.counts.last();
+        current.is_some_and(|r| r.limit.is_some() && !r.withheld)
     }
     pub(super) fn counter<'a>(
         &mut self,
@@ -364,21 +366,20 @@ impl Receipt {
                 }
             }
         }
-        let tool = |t: &str| {
+        let tool = |t: &str| -> Box<str> {
             if self.withheld {
-                withheld_window_tool(t).into()
+                withheld_window_tool(t)
             } else {
-                t.into()
+                t
             }
+            .into()
         };
-        let projected = sums.renamed(
-            |k| {
-                let mut key = k.clone();
-                key.1 = key.1.as_deref().map(tool);
-                key
-            },
-            tool,
-        );
+        let rename = |k: &crate::context_counter::Key| {
+            let mut key = k.clone();
+            key.1 = key.1.as_deref().map(tool);
+            key
+        };
+        let projected = sums.renamed(rename, tool);
         (projected, hidden)
     }
 }
