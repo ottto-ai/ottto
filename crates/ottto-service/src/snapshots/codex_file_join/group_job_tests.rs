@@ -2147,3 +2147,32 @@ mod independent {
     use super::*;
     include!("independent_tests.rs");
 }
+
+/// [money] A job can publish usage from its frozen extent even after
+/// growth. Only a complete file certifies the native size cells.
+#[test]
+fn native_context_counts_require_a_whole_cursor_read() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let root = temp_root("native-sizes");
+    let path = root.join("sessions").join(rollout(OWNER));
+    let mut rows = vec![meta(OWNER, "2026-10-01T10:00:00Z", json!({})), turn("t")];
+    rows.extend((1..=40).map(|n| native(OWNER, &format!("r-{n}"), 100, n * 100)));
+    write_rows(&path, &rows);
+    for grow in [false, true] {
+        let cache = Arc::new(SharedCache::default());
+        with_test_limits(2048, 1024, 64, || {
+            let (index, first) = sampled(&root, ScanIndex::default(), 10, &cache);
+            assert!(first.snapshots.is_empty());
+            assert_eq!(counters(&cache).jobs_started, 1);
+            if grow {
+                append_rows(&path, &[turn("next")]);
+            }
+            let (_, done, _) = pages(&root, index, &cache, || completions(&cache) == 1);
+            assert_eq!(done.snapshots[0].request_count, 40);
+            assert_eq!(done.snapshots[0].context_size_counts.is_some(), !grow);
+        });
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -1209,7 +1209,8 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                     ],
                     "remaining retry omissions"
                 );
-                for key in ["cache_observations", "cache_pause_counts"] {
+                for path in omitted {
+                    let key = path.strip_prefix('/').unwrap();
                     assert!(body.as_object_mut().unwrap().remove(key).is_some());
                 }
                 assert_eq!(expected, final_route.snapshots, "only the pinned omissions");

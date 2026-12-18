@@ -1280,7 +1280,7 @@ pub(crate) fn snapshot_packing_json_length<T: Serialize + ?Sized>(
 
 /// Size preflight before each POST. A body the preflight refuses sheds, in
 /// this order and only while still refused: context sizes, the MCP roster,
-/// then counted request positions. All three are outside every digest. A
+/// then counted request positions. All three are outside every digest.
 /// A body still refused is held. The session-start token group or reason is
 /// never shed: start cost relies on it. A request that passes adds no
 /// serialization.
