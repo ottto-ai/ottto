@@ -6,7 +6,8 @@
 //! counts those requests a second time. This module only detects them: a
 //! request line an hour or more older than the newest time already read in
 //! its file is counted in `replay_suspect_requests`. No line is skipped and
-//! no earlier bytes are scanned, so the reader's totals are unchanged.
+//! none is counted again, so the reader's totals are unchanged. The only
+//! extra read is the tail before each forward read, described below.
 //!
 //! "Newest time already read" needs no saved field. At the start of a read
 //! it is the newest top-level time stamp of the complete lines in the
