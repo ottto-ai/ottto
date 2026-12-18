@@ -425,6 +425,7 @@ struct Relay {
     live: Option<Hint>,
     replies: VecDeque<Value>,
     bodies: Vec<Value>,
+    last_body: Vec<u8>,
     compositions: Vec<Value>,
     status: u16,
 }
@@ -483,6 +484,7 @@ impl Uploader for Relay {
             let value: Value = serde_json::from_slice(body).unwrap();
             assert_eq!(value["units"].as_array().unwrap().len(), 1);
         }
+        self.last_body = body.to_vec();
         let result = post(&client, "synthetic-relay", body);
         self.bodies.push(server.join().unwrap());
         result
@@ -493,6 +495,7 @@ struct Example {
     dir: ScratchDir,
     index: Index,
     relay: Relay,
+    now: OffsetDateTime,
 }
 
 fn info() -> ScopeInfo {
@@ -522,6 +525,7 @@ impl Example {
             live: Some(index.gate.current.clone()),
             replies: Default::default(),
             bodies: Vec::new(),
+            last_body: Vec::new(),
             compositions: Vec::new(),
             status: 200,
         };
@@ -530,7 +534,12 @@ impl Example {
             ..Default::default()
         };
         write_json(&install_path(&dir, SOURCE.label()), &record).unwrap();
-        Self { dir, index, relay }
+        Self {
+            dir,
+            index,
+            relay,
+            now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+        }
     }
 
     // Exercise the sender directly when a test needs to pause a pass.
@@ -545,7 +554,7 @@ impl Example {
     fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
         let run = Run {
             state_dir: self.dir.to_path_buf(),
-            now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+            now: self.now,
             deadline: Instant::now() + Duration::from_secs(60),
             resolver: &mut GitScopeResolver,
             repair_left: 0,
@@ -990,3 +999,4 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod readers;
+mod vectors;
