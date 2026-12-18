@@ -1233,6 +1233,7 @@ pub(super) fn prepare_sync_source_inner(
         walk_idle,
     )
     .with_sampled_acquisition(daemon.transcript_cache.clone(), sampled_scope.clone())
+    .with_folders(home, &roots, &activity_hint)
     .with_host_dispatch(home, &daemon.transcript_cache, &activity_hint)
     .with_launch_events(home)
     .with_codex_versions(daemon.codex_versions.clone());

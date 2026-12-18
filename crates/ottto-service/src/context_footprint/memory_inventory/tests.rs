@@ -281,6 +281,39 @@ fn body_of(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
     .unwrap()
 }
 
+/// [behaviour] Reading the registered roots produces exactly the inventory
+/// of the explicit default, managed and external folders, in either labels mode.
+#[test]
+fn registered_inventory_bytes() {
+    let tree = Tree::new("registered-roots");
+    populated(&tree);
+    let dir = tree.home.join("extra");
+    tree.store(&dir, "-second");
+    let store = FileClaudeConfigSlotSettingsStore::new(tree.base.join("slots.json"));
+    store
+        .register_path(1, dir.to_string_lossy().into_owned())
+        .unwrap();
+    let managed = tree.home.join("managed");
+    tree.store(&managed, "-third");
+    let status = store
+        .register_managed_path(1, managed.to_string_lossy().into_owned())
+        .unwrap();
+    let expected = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(
+            &status.managed_slots[0].slot_id,
+            RootKind::OtttoSlot,
+            &managed,
+        ),
+        spec(&status.external_slots[0].slot_id, RootKind::CustomEnv, &dir),
+    ];
+    let actual = roots_at(&tree.home, &store).unwrap();
+    for names in [true, false] {
+        let bytes = |roots: &[RootSpec]| serde_json::to_vec(&body_of(&tree, roots, names)).unwrap();
+        assert_eq!(bytes(&actual), bytes(&expected));
+    }
+}
+
 /// A store with an index, safe and unsafe notes, and an empty project folder.
 fn populated(tree: &Tree) -> PathBuf {
     let memory = tree.store(&tree.default_root(), "-home-me-repo");

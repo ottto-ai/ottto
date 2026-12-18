@@ -1,4 +1,5 @@
 //! Transcript roots are registration metadata, never account evidence.
+pub(crate) mod folders;
 use crate::snapshots::SnapshotSource;
 use anyhow::{Context, Result};
 use ottto_core::{FileClaudeConfigSlotSettingsStore, FileCodexAccountSlotSettingsStore};
@@ -9,7 +10,7 @@ pub(crate) fn scan_roots(
     home: &Path,
     codex_homes: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
-    let claude_homes = if source == SnapshotSource::ClaudeCode {
+    let claude_homes = if source.claude_prepare().is_some() {
         FileClaudeConfigSlotSettingsStore::default()
             .registered_config_dirs()
             .context("read registered Claude transcript roots")?
@@ -54,6 +55,15 @@ fn registered_codex_homes(
         }))
 }
 
+fn folder_roots(source: SnapshotSource, dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let trees: &[&str] = match source {
+        SnapshotSource::Codex => &["sessions", "archived_sessions"],
+        SnapshotSource::ClaudeCode => &["projects"],
+        SnapshotSource::Pi => &[],
+    };
+    trees.iter().map(move |tree| dir.join(tree))
+}
+
 fn compose_roots(
     source: SnapshotSource,
     home: &Path,
@@ -61,17 +71,12 @@ fn compose_roots(
     claude_homes: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut roots = source.default_roots(home);
-    let extras = match source {
-        SnapshotSource::Codex => codex_homes
-            .iter()
-            .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")])
-            .collect::<Vec<_>>(),
-        SnapshotSource::ClaudeCode => claude_homes
-            .iter()
-            .map(|home| home.join("projects"))
-            .collect(),
-        SnapshotSource::Pi => Vec::new(),
+    let homes = if source.claude_prepare().is_some() {
+        claude_homes
+    } else {
+        codex_homes
     };
+    let extras = homes.iter().flat_map(|dir| folder_roots(source, dir));
     for root in extras {
         if !roots.contains(&root) {
             roots.push(root);
@@ -79,7 +84,7 @@ fn compose_roots(
     }
     // Registration order is not collection authority. A reordered registry
     // with the same paths must not restart a traversal or replace the watcher.
-    if source == SnapshotSource::ClaudeCode {
+    if source.claude_prepare().is_some() {
         roots.sort();
     }
     roots
@@ -197,7 +202,22 @@ mod tests {
 
     #[test]
     fn registered_claude_folders_include_default_once_without_account_inputs() {
+        let scratch = ScratchDir::new("registered-spelling");
         let home = Path::new("/synthetic/user");
+        let store = FileClaudeConfigSlotSettingsStore::new(scratch.join("slots.json"));
+        let external = home.join("./slot");
+        store
+            .register_path(1, external.to_string_lossy().into_owned())
+            .unwrap();
+        store
+            .register_managed_path(1, home.join("slot").to_string_lossy().into_owned())
+            .unwrap();
+        let retained = registered_roots(&store, home);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(
+            retained[1].as_os_str(),
+            external.join("projects").as_os_str()
+        );
         let slots = [
             home.join(".claude"),
             home.join("slot-a"),

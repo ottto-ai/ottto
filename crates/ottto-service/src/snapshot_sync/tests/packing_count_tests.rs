@@ -768,10 +768,7 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
 
     // A recorded-empty roster (the method beside `[]`) sheds the same way.
     let mut item = body(true, no_roster, cap);
-    item.session_start
-        .as_deref_mut()
-        .unwrap()
-        .start_mcp_servers = Some(Vec::new());
+    item.session_start.as_deref_mut().unwrap().start_mcp_servers = Some(Vec::new());
     assert!(size(&item) > cap, "the empty pair crosses the cap");
     let (sent, rosters) = shed(&item);
     let (sent, positions) = sent.unwrap();
@@ -810,7 +807,10 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
     let mut bare = item.clone();
     no_roster_or_positions(&mut bare);
     clear_start_tokens(&mut bare);
-    assert!(size(&bare) <= cap, "only the token reason stays over the cap");
+    assert!(
+        size(&bare) <= cap,
+        "only the token reason stays over the cap"
+    );
     let (sent, _) = shed(&item);
     assert!(sent
         .unwrap_err()
@@ -946,7 +946,7 @@ fn item_cap_shedding_preserves_upload_and_refusal_boundaries() {
                     refusal.is_none(),
                     "{label}: refused batch reached the client"
                 );
-                client.upload_batch_with_item_cap("synthetic", sent, false, cap, count)
+                client.upload_batch_with_item_cap("synthetic", sent, false, cap, count, || None)
             })
         };
         let witnesses = final_request

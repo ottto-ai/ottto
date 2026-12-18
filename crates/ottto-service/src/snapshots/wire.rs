@@ -23,6 +23,7 @@ use super::{
     PI_SNAPSHOT_PARSER_VERSION, SNAPSHOT_ENTITY_ACK_CONTRACT, SNAPSHOT_HEAD_CAS_CONTRACT,
     USAGE_DECREASE_HOLD_ACK_CONTRACT,
 };
+use crate::snapshot_roots::folders::Page as FolderPage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -227,15 +228,40 @@ pub(super) struct SnapshotItemWire<'a> {
 
 impl Serialize for SnapshotItemWire<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_with_folder(None, serializer)
+    }
+}
+
+struct ProjectedItem<'a> {
+    wire: SnapshotItemWire<'a>,
+    config_root_id: Option<&'a str>,
+}
+
+impl Serialize for ProjectedItem<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.wire
+            .serialize_with_folder(self.config_root_id, serializer)
+    }
+}
+
+impl SnapshotItemWire<'_> {
+    fn serialize_with_folder<S: Serializer>(
+        &self,
+        id: Option<&str>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Wire<'a> {
             #[serde(flatten)]
             snapshot: &'a SnapshotItem,
             semantic_envelope: &'a SnapshotSemanticEnvelope,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            config_root_id: Option<&'a str>,
         }
         let wire = Wire {
             snapshot: self.snapshot,
             semantic_envelope: &self.semantic_envelope,
+            config_root_id: id,
         };
         if self.snapshot.evidence_basis != Some("otel_only") {
             return wire.serialize(serializer);
@@ -293,6 +319,7 @@ const TELEMETRY_ONLY_FIELDS: &[&str] = &[
 pub(crate) struct SnapshotBatchWireRequest<'a, T> {
     request: &'a SnapshotBatchRequest<T>,
     enforce_head_cas: bool,
+    projection: Option<(&'a FolderPage, usize, &'a std::cell::Cell<bool>)>,
 }
 
 impl<T: Borrow<SnapshotItem>> SnapshotBatchRequest<T> {
@@ -304,7 +331,36 @@ impl<T: Borrow<SnapshotItem>> SnapshotBatchRequest<T> {
         SnapshotBatchWireRequest {
             request: self,
             enforce_head_cas: true,
+            projection: None,
         }
+    }
+
+    /// Called only after chunking and ordinary preflight. The original
+    /// request remains the sole input to ACKs, witnesses and receipts.
+    pub(crate) fn upload_bytes(
+        &self,
+        enforce_head_cas: bool,
+        folders: Option<&FolderPage>,
+        item_cap: usize,
+    ) -> serde_json::Result<(Vec<u8>, bool)> {
+        if let Some(page) = folders {
+            let projected = std::cell::Cell::new(false);
+            let wire = SnapshotBatchWireRequest {
+                request: self,
+                enforce_head_cas,
+                projection: Some((page, item_cap, &projected)),
+            };
+            let body = serde_json::to_vec(&wire)?;
+            if body.len() <= MAX_SNAPSHOT_BATCH_WIRE_BYTES {
+                return Ok((body, projected.get()));
+            }
+        }
+        let body = if enforce_head_cas {
+            serde_json::to_vec(&self.wire_with_head_cas())
+        } else {
+            serde_json::to_vec(self)
+        }?;
+        Ok((body, false))
     }
 }
 
@@ -322,6 +378,7 @@ pub(crate) fn declares_usage_decrease_hold_ack(
 fn serialize_snapshot_batch<S: Serializer>(
     request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
     enforce_head_cas: bool,
+    projection: Option<(&FolderPage, usize, &std::cell::Cell<bool>)>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     let source = SnapshotSource::from_api_slug(&request.source)
@@ -338,10 +395,25 @@ fn serialize_snapshot_batch<S: Serializer>(
                     "semantic_envelope exceeds {MAX_SEMANTIC_ENVELOPE_BYTES} bytes"
                 )));
             }
-            Ok(SnapshotItemWire {
-                snapshot,
-                semantic_envelope,
-            })
+            let mut item = ProjectedItem {
+                wire: SnapshotItemWire {
+                    snapshot,
+                    semantic_envelope,
+                },
+                config_root_id: projection.and_then(|(page, ..)| page.id(snapshot)),
+            };
+            if let Some((_, cap, projected)) = projection.filter(|_| item.config_root_id.is_some())
+            {
+                if crate::snapshot_sync::snapshot_packing_json_length(&item)
+                    .map_err(serde::ser::Error::custom)?
+                    > cap
+                {
+                    item.config_root_id = None;
+                } else {
+                    projected.set(true);
+                }
+            }
+            Ok(item)
         })
         .collect::<Result<Vec<_>, S::Error>>()?;
     let mut state = serializer.serialize_struct("SnapshotBatchRequest", 9)?;
@@ -381,6 +453,7 @@ impl<T: Borrow<SnapshotItem>> Serialize for SnapshotBatchRequest<T> {
         serialize_snapshot_batch(
             self,
             self.items().any(crate::snapshot_client::declares_head_cas),
+            None,
             serializer,
         )
     }
@@ -388,7 +461,12 @@ impl<T: Borrow<SnapshotItem>> Serialize for SnapshotBatchRequest<T> {
 
 impl<T: Borrow<SnapshotItem>> Serialize for SnapshotBatchWireRequest<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_snapshot_batch(self.request, self.enforce_head_cas, serializer)
+        serialize_snapshot_batch(
+            self.request,
+            self.enforce_head_cas,
+            self.projection,
+            serializer,
+        )
     }
 }
 
