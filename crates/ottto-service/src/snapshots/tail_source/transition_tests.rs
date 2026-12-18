@@ -767,7 +767,7 @@ fn evidence(route: &RouteResult, session: &str) -> Value {
 /// [money] Codex cold Full == Tail restart == upgrade, totals AND placement,
 /// over two accounts, a mid-session creator switch, an evidence gap and tagged
 /// sessions; a swapped placement fails the oracle (positive control). The
-/// upgrade includes a mixed short/long GPT-6.2 hour.
+/// upgrade includes a mixed short/long hour for Sol and Astra.
 #[test]
 fn codex_cold_full_equals_tail_restart_and_upgrade_in_totals_and_placement() {
     let mut route = route_for(Source::Codex);
@@ -833,19 +833,22 @@ fn codex_cold_full_equals_tail_restart_and_upgrade_in_totals_and_placement() {
     drop(completions);
     append(&paths[1], 3, 4);
     let requests = [
-        ("short", 272_000_u64, 270_000_u64, 50_u64),
-        ("long", 272_001, 271_000, 100),
+        ("gpt-6.2-sol", "short", 272_000_u64, 270_000_u64, 50_u64),
+        ("gpt-6.2-sol", "long", 272_001, 271_000, 100),
+        ("gpt-6.3-astra", "short", 272_000, 220_000, 60),
+        ("gpt-6.3-astra", "long", 272_001, 250_000, 110),
     ];
     // Continue the four earlier turns' cumulative counters.
     let (mut total_input, mut total_cache, mut total_output) = (400, 0, 40);
-    for (minute, (turn, input, cache, output)) in requests.into_iter().enumerate() {
+    for (minute, (model, bucket, input, cache, output)) in requests.into_iter().enumerate() {
+        let turn = format!("{model}-{bucket}");
         let timestamp = format!("2026-12-07T00:0{}:00Z", minute + 1);
         total_input += input;
         total_cache += cache;
         total_output += output;
         for payload in [
             json!({"type":"task_started","turn_id":turn}),
-            json!({"type":"token_count","info":{"model":"gpt-6.2-sol",
+            json!({"type":"token_count","info":{"model":model,
                 "last_token_usage":{"input_tokens":input,"cached_input_tokens":cache,"output_tokens":output},
                 "total_token_usage":{"input_tokens":total_input,"cached_input_tokens":total_cache,"output_tokens":total_output}}}),
             json!({"type":"task_complete","turn_id":turn}),
@@ -864,15 +867,16 @@ fn codex_cold_full_equals_tail_restart_and_upgrade_in_totals_and_placement() {
         .unwrap()
         .iter()
         .find(|hour| hour["bucket_start"] == "2026-12-07T00:00:00Z")
-        .expect("the GPT-6.2 requests share one hour");
+        .expect("the requests share one hour");
     let rows = hour["model_usage"].as_array().unwrap();
     assert_eq!(rows.len(), requests.len());
-    for (bucket, input, cache, output) in requests {
+    for (model, bucket, input, cache, output) in requests {
         let row = rows
             .iter()
-            .find(|row| row["selector_context"]["context_bucket"] == bucket)
-            .expect("the request reaches its own context bucket");
-        assert_eq!(row["model"], "gpt-6.2-sol");
+            .find(|row| {
+                row["model"] == model && row["selector_context"]["context_bucket"] == bucket
+            })
+            .expect("the request reaches its own model and context bucket");
         assert_eq!(row["request_count"], 1);
         assert_eq!(row["input_tokens"], input);
         assert_eq!(row["cache_read_tokens"], cache);
