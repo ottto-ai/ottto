@@ -103,9 +103,7 @@ fn sent(name: &str, labels: bool, fill: fn(&mut Window)) -> Relay {
 
 #[test]
 fn session_day_post_bytes_match_shared_bodies() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/context_counter/bodies");
-    let mut missing = Vec::new();
     for (name, labels, fill) in [
         ("whole", true, whole as fn(&mut Window)),
         ("split", true, split),
@@ -113,14 +111,67 @@ fn session_day_post_bytes_match_shared_bodies() {
         ("two_units", true, two_units),
     ] {
         let relay = sent(name, labels, fill);
-        if let Ok(expected) = std::fs::read(dir.join(format!("{name}.json"))) {
-            assert!(relay.last_body == expected, "{name}");
-            continue;
-        }
-        missing.push(name);
-        for (n, bytes) in gzip(&relay.last_body).unwrap().chunks(1500).enumerate() {
-            eprintln!("fixture/{name}/{n}/{}", STANDARD.encode(bytes));
+        let expected = std::fs::read(dir.join(format!("{name}.json"))).unwrap();
+        // Keep diagnostics bounded for the 5,001-row fixture.
+        let actual = &relay.last_body;
+        assert_eq!(actual.len(), expected.len(), "{name} byte length");
+        if let Some(index) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+            panic!("{name} differs at byte {index}");
         }
     }
-    assert!(missing.is_empty(), "missing POST fixtures {missing:?}");
+}
+
+// The command tables are local to fixed_command. Read their string literals
+// so additions are detected too, without exposing a production test API.
+fn command_table(declaration: &str) -> String {
+    let source = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/composition_kinds/names.rs"
+    ));
+    let (_, table) = source.split_once(declaration).unwrap();
+    table
+        .split('"')
+        .nth(1)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim_start().trim_end_matches('\\'))
+        .collect()
+}
+
+#[test]
+fn session_day_lists_match_sender() {
+    use crate::composition_kinds::names::command_name;
+    use crate::context_composition::v2::file::{file_type, FILE_TYPES};
+    use crate::upload_policy::WINDOW_BUILTINS;
+
+    let lists: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/context_counter/lists.json"
+    )))
+    .unwrap();
+    let mut file_types: Vec<Box<str>> = FILE_TYPES
+        .split_ascii_whitespace()
+        .map(Into::into)
+        .collect();
+    file_types.extend([file_type(Some("sample.unlisted")), file_type(None)]);
+    let mut commands: Vec<Box<str>> = command_table("const COMMANDS:")
+        .split_ascii_whitespace()
+        .map(Into::into)
+        .collect();
+    commands.extend(
+        command_table("const SUBCOMMANDS:")
+            .split('|')
+            .map(Box::<str>::from),
+    );
+    commands.extend([command_name("git unlisted"), command_name("gh unlisted")]);
+    let relay = sent("whole", true, whole);
+    assert_eq!(
+        lists,
+        json!({
+            "contract": relay.bodies[0]["contract"],
+            "file_types": file_types,
+            "commands": commands,
+            "builtin_tools": WINDOW_BUILTINS.split_ascii_whitespace().collect::<Vec<_>>(),
+        })
+    );
 }
