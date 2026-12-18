@@ -26,8 +26,8 @@ pub(crate) mod command_env;
 mod composition_kinds;
 pub mod context_composition;
 // The window counter is wired to the readers in the next change; until then
-// only `split_tokens` is used outside its tests.
-#[cfg_attr(not(test), allow(dead_code))]
+// only `split_tokens` is used outside the module.
+#[allow(dead_code)]
 mod context_counter;
 mod context_file_counts;
 pub mod context_footprint;
