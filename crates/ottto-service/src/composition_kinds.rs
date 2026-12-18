@@ -615,36 +615,8 @@ impl InnerItem<'_> {
     }
 }
 
-/// `total` split in proportion to `weights`, summing to `total` exactly
-/// (largest remainders first, earlier shares on ties). All weights zero: the
-/// first share takes everything.
-pub(crate) fn split_tokens(total: u64, weights: &[u64]) -> Vec<u64> {
-    let sum: u128 = weights.iter().map(|weight| u128::from(*weight)).sum();
-    if sum == 0 {
-        let mut even = vec![0; weights.len()];
-        if let Some(first) = even.first_mut() {
-            *first = total;
-        }
-        return even;
-    }
-    let mut shares: Vec<u64> = Vec::with_capacity(weights.len());
-    let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(weights.len());
-    for (index, weight) in weights.iter().enumerate() {
-        let exact = u128::from(total) * u128::from(*weight);
-        shares.push((exact / sum) as u64);
-        remainders.push((exact % sum, index));
-    }
-    let mut left = total - shares.iter().sum::<u64>();
-    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    for (_, index) in remainders {
-        if left == 0 {
-            break;
-        }
-        shares[index] += 1;
-        left -= 1;
-    }
-    shares
-}
+/// One proportional split, shared with the window counter.
+pub(crate) use crate::context_counter::split_tokens;
 
 /// An event's payload type, or `compacted` for a rollout checkpoint.
 pub(crate) fn codex_event(ctx: &LineCtx, event_type: &str) -> Verdict {
