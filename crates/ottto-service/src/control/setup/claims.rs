@@ -878,9 +878,11 @@ fn install_staged_account_switch(
     } else {
         None
     };
+    let _binding_lock = lock_setup_run_binding();
+    identity_reservation.validate_locked()?;
+    let _windows =
+        crate::context_composition::window_credential_change(false).or_state_poisoned()?;
     if let Some((pending, candidate_secret)) = modern_credential.as_ref() {
-        let _binding_lock = lock_setup_run_binding();
-        identity_reservation.validate_locked()?;
         let claim = pending
             .claim_commit
             .as_ref()
@@ -922,8 +924,6 @@ fn install_staged_account_switch(
         request_snapshot_sync_after_device_registration(daemon);
         return Ok(response);
     }
-    let _binding_lock = lock_setup_run_binding();
-    identity_reservation.validate_locked()?;
     // The MCP tool-name catalog's consent ends with the old account, before
     // any credential is reset.
     let _ =
@@ -2017,6 +2017,8 @@ pub(in crate::control) fn auth_reset(
             forget_installation,
         )
         .or_state_poisoned()?;
+        let _windows =
+            crate::context_composition::window_credential_change(true).or_state_poisoned()?;
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
             retain_prior_device_credential_for_logout()?;

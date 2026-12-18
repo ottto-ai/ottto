@@ -122,7 +122,7 @@ impl ScopeResolver for GitScopeResolver {
 /// Immutable generation files keep the previous manifest valid until commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ShardRef {
-    generation: u64,
+    pub(super) generation: u64,
     sha: String,
 }
 
@@ -151,7 +151,7 @@ pub(super) struct StoredScope {
     agent: String,
     scope_id: String,
     info: ScopeInfo,
-    generation: u64,
+    pub(super) generation: u64,
     #[serde(default)]
     shards: BTreeMap<u16, ShardRef>,
     totals: ShardRef,

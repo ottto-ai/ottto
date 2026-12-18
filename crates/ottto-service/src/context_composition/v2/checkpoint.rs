@@ -295,6 +295,9 @@ pub(super) struct Pin {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Index {
+    #[serde(skip)]
+    pub(super) gate: super::window_upload::Gate,
+    pub(super) last_window_ms: u64,
     pub(super) schema: u32,
     /// When this agent's state started (the install run), unix seconds.
     pub(super) created: i64,
@@ -327,6 +330,7 @@ pub(super) struct Index {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct InstallRecord {
+    pub(super) gate: super::window_upload::Gate,
     pub(super) schema: u32,
     /// The run's start (unix seconds).
     pub(super) cutoff: i64,
@@ -443,7 +447,7 @@ impl Checkpoint {
     /// file was read. A cold file is never read again in full, since its
     /// share could not be replaced: a rewrite restarts it at its end.
     /// Returns whether anything was dropped.
-    pub(super) fn compact(&mut self) -> bool {
+    pub(super) fn compact(&mut self, revision: u64) -> bool {
         let was_cold = self.cold.is_some();
         let cold = self.cold.get_or_insert_with(Cold::default);
         let mut last: BTreeMap<u32, Day> = cold.files().collect();
@@ -458,7 +462,8 @@ impl Checkpoint {
         cold.files = by_day.into_iter().collect();
         let dropped = self.contribution.keep_session_only();
         let folded = self.parse.fold_open_by_kind();
-        !was_cold || dropped || folded
+        let closed = super::window_upload::finish(&mut self.parse.counts, revision, true);
+        !was_cold || dropped || folded || closed
     }
 
     /// Every stored kind and part id is known to this build: the parse
@@ -539,6 +544,7 @@ pub(super) struct OpenCall {
 /// The parse state at a checkpoint's offset.
 #[derive(Debug, Default, Clone)]
 pub(super) struct ParseState {
+    pub(super) counts: Vec<super::window_upload::Record>,
     /// Session id, fixed when the checkpoint is created.
     pub(super) session: Box<str>,
     /// The transcript is written by an agent (sidechain, subagent thread).
@@ -644,6 +650,8 @@ pub(super) struct StoredCall {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct StoredParse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) counts: Vec<super::window_upload::Record>,
     session: String,
     agent_author: bool,
     /// Absent before any assistant message; `Some(None)` after one with no id.
@@ -671,6 +679,7 @@ impl StoredParse {
     /// identity and earlier totals without reading its prefix again.
     pub(super) fn restart_state(&self) -> ParseState {
         ParseState {
+            counts: self.counts.clone(),
             session: self.session.as_str().into(),
             agent_author: self.agent_author,
             request1_closed: true,
@@ -733,6 +742,7 @@ impl StoredParse {
 
     pub(super) fn from_state(state: &ParseState) -> Self {
         Self {
+            counts: state.counts.clone(),
             session: state.session.to_string(),
             agent_author: state.agent_author,
             last_assistant: match &state.last_assistant {
@@ -842,6 +852,7 @@ impl StoredParse {
         let request1_closed =
             self.request1_closed || self.last_assistant.is_some() || self.call_seq > 0;
         Some(ParseState {
+            counts: self.counts,
             session: self.session.into(),
             agent_author: self.agent_author,
             last_assistant: match self.last_assistant {

@@ -21,7 +21,7 @@ mod discovery;
 mod harvest;
 mod measure;
 mod v2;
-pub(crate) use v2::recent_scopes;
+pub(crate) use v2::{recent_scopes, window_credential_change};
 #[cfg(test)]
 pub(crate) use v2::source_labels_for_test;
 

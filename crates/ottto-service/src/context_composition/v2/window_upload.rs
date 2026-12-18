@@ -1,0 +1,386 @@
+//! Forward-only session-day accounting, consent fences and delivery.
+use super::checkpoint::{install_path, read_json, write_json, Index, InstallRecord, ParseState};
+use super::file::{LineSink, Source};
+use super::harvest::{disk_scopes, state_dir, Mode, Run};
+use super::scope::{scope_path, StoredScope};
+use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
+use crate::context_counter::{DaySums, Window};
+use crate::upload_policy::withheld_window_tool;
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs::File, path::Path};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Hint {
+    destination: String,
+    labels: bool,
+    changed: Option<String>,
+    at: i64,
+    exact: bool,
+    folders: bool,
+}
+
+fn destination() -> Result<Option<String>> {
+    let a = ottto_core::FileAccountStore::default().load()?;
+    let api = crate::snapshot_sync::snapshot_api_base_url()?;
+    Ok(a.organization
+        .zip(a.user)
+        .map(|(o, u)| crate::context_footprint::sha256_hex(&[&o.id, &u.id, &api])))
+}
+
+impl Hint {
+    pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Option<Self> {
+        (h.session_days && h.context_footprint_harvest_enabled).then_some(())?;
+        Some(Self {
+            destination: destination().ok()??,
+            labels: crate::upload_policy::SnapshotUploadPolicy::from_hint(&h).names(),
+            changed: h.window_counts_changed_at,
+            at: OffsetDateTime::parse(&h.server_time, &Rfc3339)
+                .ok()?
+                .unix_timestamp_nanos()
+                .try_into()
+                .ok()?,
+            exact: h.window_exact_tokens,
+            folders: h.config_root_enabled,
+        })
+    }
+}
+
+// The small installation index is independent of the worker's pending pin writes.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Gate {
+    pub(super) epoch: u64,
+    current: Hint,
+    since: i64,
+    latest: BTreeMap<String, i64>,
+    erased: BTreeMap<String, u64>,
+}
+
+fn lock(dir: &Path) -> Result<File> {
+    let file = File::open(dir)?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn window_credential_change(erase: bool) -> Result<File> {
+    let dir = state_dir(&ottto_core::default_support_dir());
+    super::checkpoint::create_dir_durable(&dir)?;
+    let guard = lock(&dir)?;
+    for source in [Source::Claude, Source::Codex] {
+        let path = install_path(&dir, source.label());
+        let Some(mut saved) =
+            read_json::<InstallRecord>(&path).map_err(|_| anyhow!("invalid installation"))?
+        else {
+            continue;
+        };
+        saved.gate.epoch += 1;
+        saved.gate.current = Hint::default();
+        if let Some(dest) = erase.then(destination).transpose()?.flatten() {
+            for id in disk_scopes(&dir, source) {
+                let manifest = scope_path(&dir, source, &id);
+                if let Ok(Some(scope)) = read_json::<StoredScope>(&manifest) {
+                    saved
+                        .gate
+                        .erased
+                        .insert(format!("{dest}/{id}"), scope.generation);
+                }
+            }
+        }
+        write_json(&path, &saved)?;
+    }
+    Ok(guard)
+}
+
+impl Gate {
+    pub(super) fn active(&self) -> bool {
+        !self.current.destination.is_empty()
+    }
+    fn observe(&mut self, hint: Option<Hint>, now: i64) {
+        let h = hint
+            .filter(|h| h.at >= *self.latest.get(&h.destination).unwrap_or(&0))
+            .unwrap_or_default();
+        let old = &self.current;
+        if h.destination != old.destination || h.labels != old.labels || h.changed != old.changed {
+            self.epoch += 1;
+            self.since = now;
+        }
+        self.latest.insert(h.destination.clone(), h.at);
+        self.current = h;
+    }
+    pub(super) fn refresh(
+        run: &Run,
+        source: Source,
+        target: Option<&mut UploadTarget>,
+    ) -> Option<(Self, File)> {
+        let path = install_path(&run.state_dir, source.label());
+        let guard = lock(&run.state_dir).ok()?;
+        let hint = target.and_then(|t| t.uploader.window_hint());
+        let mut saved = read_json::<InstallRecord>(&path).ok()??;
+        let before = (saved.gate.epoch, saved.gate.current.at);
+        saved.gate.observe(hint, run.now.unix_timestamp());
+        if before != (saved.gate.epoch, saved.gate.current.at) {
+            write_json(&path, &saved).ok()?;
+        }
+        Some((saved.gate, guard))
+    }
+
+    pub(super) fn erase(&self, scope: &str, records: &mut Vec<Record>) {
+        let before = records.len();
+        records.retain(|r| {
+            let key = format!("{}/{scope}", r.destination);
+            self.erased.get(&key).is_none_or(|n| r.created > *n)
+        });
+        if before > records.len() {
+            eprintln!("session_days erased={}", before - records.len());
+        }
+    }
+    fn day(&self, dest: &str) -> i32 {
+        (self.latest.get(dest).copied().unwrap_or_default() / 86_400_000_000_000) as i32
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Record {
+    destination: String,
+    epoch: u64,
+    pub(super) through: u64,
+    created: u64,
+    generation: u64,
+    start: u64,
+    session: Box<str>,
+    agent: bool,
+    withheld: bool,
+    window: Option<Box<Window>>,
+    units: BTreeMap<i32, (u64, DaySums)>,
+    floor: i32,
+    #[serde(skip)]
+    limit: Option<i32>,
+}
+
+fn generation(last: &mut u64, now: u64) -> Option<u64> {
+    *last = now.max(last.checked_add(1)?);
+    let random = getrandom::u64().ok()? >> 43;
+    (*last < 1 << 42).then_some((*last << 21) | random)
+}
+
+pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool {
+    let Some(r) = records.last_mut() else {
+        return false;
+    };
+    let Some(w) = &mut r.window else { return false };
+    if close {
+        w.close();
+    } else {
+        w.idle();
+    }
+    for mut sums in w.drain() {
+        sums.day = sums.day.max(r.floor);
+        let unit = r.units.entry(sums.day).or_default();
+        unit.0 = revision;
+        unit.1.day = sums.day;
+        unit.1.merge(&sums);
+    }
+    if close {
+        r.limit = None;
+        r.window = None;
+    }
+    true
+}
+
+impl Index {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checkpoint bounds and pass identity"
+    )]
+    pub(super) fn begin_counts(
+        &mut self,
+        s: &mut ParseState,
+        mode: Mode,
+        offset: u64,
+        end: u64,
+        born: Option<i64>,
+        revision: u64,
+        now: u64,
+    ) {
+        let gate = &self.gate;
+        let records = &mut s.counts;
+        let forward = mode == Mode::Forward && gate.active();
+        let fresh = records.is_empty() && offset == 0 && born.is_some_and(|b| b > gate.since);
+        if !forward
+            || !records.last().is_some_and(|r| {
+                r.epoch == gate.epoch
+                    && r.destination == gate.current.destination
+                    && r.through == offset
+            })
+        {
+            finish(records, revision, true);
+            records.retain(|r| !r.units.is_empty());
+            if !gate.active() || !plain_session_id(&s.session) {
+                return;
+            }
+            let Some(id) = generation(&mut self.last_window_ms, now) else {
+                return;
+            };
+            let start = if forward && fresh { 0 } else { end };
+            records.push(Record {
+                destination: gate.current.destination.clone(),
+                epoch: gate.epoch,
+                through: start,
+                created: revision,
+                generation: id,
+                start,
+                session: s.session.clone(),
+                agent: s.agent_author,
+                withheld: !gate.current.labels,
+                window: (start == 0 && forward && fresh).then(Box::default),
+                units: BTreeMap::new(),
+                floor: 0,
+                limit: None,
+            });
+            if !forward || !fresh {
+                return;
+            }
+        }
+        let r = records.last_mut().unwrap();
+        let limit = gate.day(&r.destination) + 1;
+        r.limit = Some(limit);
+        if let Some(w) = &mut r.window {
+            w.limit_day(limit);
+        }
+    }
+}
+
+impl LineSink<'_> {
+    pub(super) fn counter_labels(&self, state: &ParseState) -> bool {
+        state
+            .counts
+            .last()
+            .is_some_and(|r| r.limit.is_some() && !r.withheld)
+    }
+    pub(super) fn counter<'a>(
+        &mut self,
+        state: &'a mut ParseState,
+        copied: bool,
+    ) -> Option<&'a mut Window> {
+        let r = state.counts.last_mut()?;
+        (!copied && r.limit.is_some()).then_some(())?;
+        r.window.as_deref_mut()
+    }
+    pub(super) fn compacted(
+        &mut self,
+        state: &mut ParseState,
+        copied: bool,
+        input: Option<u64>,
+        at: Option<i64>,
+    ) {
+        if let Some(w) = self.counter(state, copied) {
+            w.compacted(input, at);
+        } else if let Some(r) = state.counts.last_mut().filter(|_| !copied) {
+            if let Some(limit) = r.limit {
+                r.window.get_or_insert_with(Box::default).limit_day(limit);
+            }
+        }
+    }
+    pub(super) fn suspect_request(&mut self, state: &mut ParseState, copied: bool) {
+        if let Some(w) = self.counter(state, copied) {
+            w.suspect_request();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct Receipt {
+    revision: u64,
+    answered: bool,
+    invalid_build: Option<String>,
+    withheld: bool,
+    exact: bool,
+    folder: Option<String>,
+}
+
+pub(super) fn receipts(run: &Run, source: Source, id: &str) -> UploadAck {
+    read_json(&ack_path(&run.state_dir, source, id))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+impl Gate {
+    pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) {
+        for r in records {
+            let latest = r.units.keys().next_back().copied();
+            let today = self.day(&r.destination);
+            r.units.retain(|&day, (revision, _)| {
+                let key = format!("{}/{}/{day}", r.destination, r.generation);
+                let confirmed = ack
+                    .windows
+                    .get(&key)
+                    .is_some_and(|a| a.answered && a.revision == *revision);
+                if confirmed && day < today && (caught_up || latest > Some(day)) {
+                    r.floor = r.floor.max(day + 1);
+                    return false;
+                }
+                true
+            });
+        }
+    }
+}
+
+impl Receipt {
+    fn answer(&mut self, results: &[&str], pieces: usize, build: &str) {
+        if results.len() != pieces || pieces == 0 {
+            return;
+        }
+        if results.contains(&"invalid") {
+            self.invalid_build = Some(build.to_owned());
+        } else if results.iter().all(|word| {
+            matches!(
+                *word,
+                "stored" | "replaced" | "duplicate" | "stale" | "expired"
+            )
+        }) {
+            self.answered = true;
+            self.invalid_build = None;
+        }
+    }
+
+    fn owed(&self, revision: u64, build: &str) -> bool {
+        self.invalid_build.as_deref() != Some(build) && (!self.answered || revision > self.revision)
+    }
+
+    fn project(&self, sums: &DaySums) -> (DaySums, usize) {
+        let mut sums = sums.clone();
+        let mut hidden = 0;
+        for (_, rows) in &mut sums.windows {
+            for (_, model, _) in rows {
+                if model.as_deref().is_some_and(|m| {
+                    m.len() > 128
+                        || m.contains(char::is_control)
+                        || !crate::agent_status::looks_like_safe_model_id(m)
+                }) {
+                    *model = None;
+                    hidden += 1;
+                }
+            }
+        }
+        let tool = |t: &str| {
+            if self.withheld {
+                withheld_window_tool(t).into()
+            } else {
+                t.into()
+            }
+        };
+        let projected = sums.renamed(
+            |k| {
+                let mut key = k.clone();
+                key.1 = key.1.as_deref().map(tool);
+                key
+            },
+            tool,
+        );
+        (projected, hidden)
+    }
+}
+#[cfg(test)]
+mod tests;
