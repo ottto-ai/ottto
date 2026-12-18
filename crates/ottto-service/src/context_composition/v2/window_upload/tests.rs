@@ -410,8 +410,7 @@ fn logout(dir: &Path) {
     let _guard = lock(dir).unwrap();
     let path = install_path(dir, SOURCE.label());
     let mut record = read_json::<InstallRecord>(&path).unwrap().unwrap();
-    record.gate.epoch += 1;
-    record.gate.current = Hint::default();
+    record.gate.credential_change();
     record.gate.erased.insert(format!("a/{SCOPE}"), 1);
     write_json(&path, &record).unwrap();
 }
@@ -420,6 +419,8 @@ struct Relay {
     live: Option<Hint>,
     replies: VecDeque<Value>,
     bodies: Vec<Value>,
+    compositions: Vec<Value>,
+    status: u16,
 }
 
 impl Uploader for Relay {
@@ -427,15 +428,17 @@ impl Uploader for Relay {
         self.live.clone()
     }
 
-    fn upload(&mut self, _: &Value) -> Result<UploadReceipt> {
-        panic!("unexpected composition request")
+    fn upload(&mut self, body: &Value) -> Result<UploadReceipt> {
+        self.compositions.push(body.clone());
+        Ok(UploadReceipt::default())
     }
 
-    fn post_windows(&mut self, body: &[u8]) -> Result<Value> {
+    fn post_windows(&mut self, body: &[u8]) -> Result<Reply> {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let scripted = self.replies.pop_front();
+        let status = self.status;
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream
@@ -467,10 +470,13 @@ impl Uploader for Relay {
             let reply = scripted
                 .unwrap_or_else(|| json!({"accepted":true,"results":vec!["stored";units.len()]}))
                 .to_string();
-            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
+            write!(reader.get_mut(), "HTTP/1.1 {status} Synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
             bytes
         });
-        assert!(body.len() <= 1024 * 1024);
+        if body.len() > POST_BYTES {
+            let value: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(value["units"].as_array().unwrap().len(), 1);
+        }
         let result = post(&client, "synthetic-relay", body);
         self.bodies.push(server.join().unwrap());
         result
@@ -510,6 +516,8 @@ impl Example {
             live: Some(index.gate.current.clone()),
             replies: Default::default(),
             bodies: Vec::new(),
+            compositions: Vec::new(),
+            status: 200,
         };
         let record = InstallRecord {
             gate: index.gate.clone(),
@@ -519,7 +527,16 @@ impl Example {
         Self { dir, index, relay }
     }
 
+    // Exercise the sender directly when a test needs to pause a pass.
     fn run(&mut self, cut: bool) -> SourceStats {
+        self.execute(cut, None).0
+    }
+
+    fn pass(&mut self, advertised: bool) -> bool {
+        self.execute(false, Some(advertised)).1
+    }
+
+    fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
         let run = Run {
             state_dir: self.dir.to_path_buf(),
             now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
@@ -543,8 +560,24 @@ impl Example {
             cut,
             ..Default::default()
         };
+        if let Some(advertised) = advertised {
+            target.details_enabled = advertised;
+            self.index.gate = Gate::begin_pass(&run, SOURCE, Some(&mut target));
+            let path = scope_path(&self.dir, SOURCE, SCOPE);
+            let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+                .unwrap()
+                .unwrap();
+            super::super::upload::upload_scope(
+                &self.dir,
+                SOURCE,
+                &scope,
+                &mut target,
+                run.now,
+                aggregate::Window::ending(aggregate::day_of(run.now.date())),
+            );
+        }
         send(&run, SOURCE, &self.index, &mut target, &mut stats);
-        stats
+        (stats, target.details_enabled)
     }
 
     fn ack(&self) -> UploadAck {
@@ -668,7 +701,7 @@ fn pieces(s: DaySums) -> Vec<Value> {
     a.frozen
         .iter()
         .map(|v| {
-            assert!(v.get().len() <= LIMIT);
+            assert!(v.get().len() <= PIECE_BYTES);
             serde_json::from_str(v.get()).unwrap()
         })
         .collect()
@@ -793,4 +826,144 @@ fn stale_and_expired_are_final() {
     assert_eq!(stats.windows["duplicate"], 1);
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
+fn detail_lists_stop_after_first_confirmed_v2() {
+    for word in ["stored", "replaced", "duplicate"] {
+        let mut example = Example::new(|_| {});
+        example
+            .relay
+            .replies
+            .push_back(json!({"accepted":true, "results":[word]}));
+        assert!(example.pass(true));
+        assert!(!example.pass(true));
+        assert!(!example.pass(true));
+        let uploads = &example.relay.compositions;
+        assert_eq!(uploads.len(), 2);
+        assert!(uploads[0].get("sessions_7d").is_some());
+        assert!(uploads[1].get("sessions_7d").is_none());
+        assert_eq!(example.relay.bodies.len(), 1);
+    }
+}
+
+#[test]
+fn detail_lists_resume_when_sending_off() {
+    for erase in [false, true] {
+        let mut example = Example::new(|_| {});
+        assert!(example.pass(true));
+        assert!(!example.pass(true));
+        if erase {
+            logout(&example.dir);
+        } else {
+            example.relay.live = None;
+        }
+        assert!(example.pass(true));
+        let uploads = &example.relay.compositions;
+        assert_eq!(uploads.len(), 3);
+        assert!(uploads[2].get("sessions_7d").is_some());
+        example.relay.live = Some(hint("a", 12));
+        assert!(example.pass(true));
+        assert_eq!(example.relay.bodies.len(), 1);
+    }
+}
+
+#[test]
+fn detail_lists_stay_on_until_confirmed() {
+    for response in [
+        json!({"accepted":false, "reason":"receiver_disabled"}),
+        json!({"accepted":true, "results":["invalid"]}),
+        json!({"accepted":true, "results":["expired"]}),
+        json!({"accepted":true, "results":["stale"]}),
+        json!({"accepted":true, "results":["stored", "invalid"]}),
+        json!({"accepted":true, "results":["unknown"]}),
+    ] {
+        let mut example = Example::new(|_| {});
+        example.relay.replies.push_back(response);
+        assert!(example.pass(true));
+        assert!(example.pass(true));
+    }
+    let mut example = Example::new(|_| {});
+    example.relay.status = 500;
+    assert!(example.pass(true));
+    assert!(example.pass(true));
+    assert!(!example.pass(false));
+}
+
+#[test]
+fn detail_lists_resume_only_on_whole_refusal_after_confirmation() {
+    for status in [400, 403, 413, 500, 200] {
+        let mut example = Example::new(days);
+        assert!(example.pass(true));
+        example.relay.status = status;
+        example.relay.live = Some(hint("a", 13));
+        example
+            .relay
+            .replies
+            .push_back(json!({"accepted":true, "results":["invalid"]}));
+        assert!(!example.pass(true));
+        assert_eq!(example.relay.bodies.len(), 2);
+        assert_eq!(example.pass(true), matches!(status, 400 | 403 | 413));
+    }
+}
+
+#[test]
+fn detail_lists_resume_on_new_counting_epoch() {
+    for next in [
+        hint("b", 12),
+        Hint {
+            labels: false,
+            ..hint("a", 12)
+        },
+        Hint {
+            changed: Some("changed".into()),
+            ..hint("a", 12)
+        },
+        hint("a", 11),
+    ] {
+        let mut example = Example::new(|_| {});
+        assert!(example.pass(true));
+        assert!(!example.pass(true));
+        example.relay.live = Some(next);
+        assert!(example.pass(true));
+        example.relay.live = Some(hint("a", 12));
+        assert!(example.pass(true));
+    }
+}
+
+#[test]
+fn piece_over_post_bound_goes_alone() {
+    let mut example = Example::new(|record| {
+        days(record);
+        record.units.insert(10, (7, rows(5000, 56)));
+    });
+    example.run(false);
+    let bodies = &example.relay.bodies;
+    assert_eq!(bodies.len(), 2);
+    let first = bodies[0]["units"].as_array().unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].to_string().len() > POST_BYTES);
+    assert!(first[0].to_string().len() <= PIECE_BYTES);
+    assert_eq!(bodies[1]["units"].as_array().unwrap().len(), 2);
+    example.run(false);
+    assert_eq!(example.relay.bodies.len(), 2);
+}
+
+#[test]
+fn batch_respects_envelope_commas_and_unit_count() {
+    let mut ack = UploadAck::default();
+    let key = "unit".to_owned();
+    let piece = to_raw_value(&json!({"piece": 0})).unwrap();
+    let pair_bytes = 2 * piece.get().len() + 1;
+    ack.windows.insert(
+        key.clone(),
+        Receipt {
+            frozen: vec![piece],
+            ..Default::default()
+        },
+    );
+    let queue = vec![(key, 0); 2001];
+    assert_eq!(batch(&ack, &queue, 100).len(), 2000);
+    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes).len(), 2);
+    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes + 1).len(), 1);
 }
