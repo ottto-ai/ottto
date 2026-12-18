@@ -156,6 +156,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
         _ => None,
     };
+    let mut new_request = false;
     if line_type == "assistant" {
         state.request1_closed = true;
         let id: Option<Box<str>> = message
@@ -169,8 +170,13 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         // Copied turns were requests of the session that wrote them.
         if counted && !copied {
             out.request(state);
+            new_request = true;
         }
         state.last_assistant = LastAssistant::Id(id);
+    }
+    // Detection only (`replay`): nothing below changes for a counted line.
+    if out.replay.line(ts_secs.filter(|_| !copied), new_request) {
+        out.stats.replay_suspect_requests += 1;
     }
 
     let author = if state.agent_author || view.is_sidechain.bool() == Some(true) {

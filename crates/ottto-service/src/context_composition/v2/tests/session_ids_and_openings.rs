@@ -272,6 +272,7 @@ fn far_apart_compaction_pair_clears_residency_once_across_checkpoint() {
         fallback_day: day_of(fallback_date()),
         stats: &mut stats,
         names: Names::Raw,
+        replay: Default::default(),
     };
     let slot = Slot::plain(Kind::YourPrompts, Part::ByYou);
     state.add_open(day_of(fallback_date()), &slot, 100);

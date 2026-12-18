@@ -5,6 +5,7 @@
 use super::aggregate::{Day, Entered, Sink, Slot};
 use super::checkpoint::ParseState;
 use super::reader::{LineEvent, LineReader};
+use super::replay::ReplayWatch;
 use super::upload::safe_file_name;
 use super::{claude, codex};
 use crate::composition_kinds::{
@@ -50,6 +51,9 @@ pub(super) struct LineStats {
     /// Codex `web_search_end` events inside an open call: the call's output
     /// holds the search, so it counts once, there.
     pub(super) web_search_in_call: u64,
+    /// Claude requests an hour or more older than the newest time read in
+    /// their file: history written into it again (`replay`). Counted only.
+    pub(super) replay_suspect_requests: u64,
 }
 
 /// How the file paths a transcript names become the names kept in state:
@@ -92,6 +96,8 @@ pub(super) struct LineSink<'a> {
     pub(super) fallback_day: Day,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
+    /// The newest time read in this file (Claude only).
+    pub(super) replay: ReplayWatch,
 }
 
 impl LineSink<'_> {
