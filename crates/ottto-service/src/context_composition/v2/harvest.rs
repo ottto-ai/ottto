@@ -615,7 +615,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
         let mut uploader = relay_token.map(|token| ClientUploader {
-            source,
+            source: snapshot_source,
             first: Some(fetched),
             device: Some(&device),
             client: &client,
@@ -716,7 +716,7 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
 }
 
 struct ClientUploader<'a> {
-    source: Source,
+    source: SnapshotSource,
     device: Option<&'a ottto_core::LocalDeviceBinding>,
     first: Option<Option<crate::snapshot_client::ActivityHintResponse>>,
     client: &'a SnapshotApiClient,
@@ -734,7 +734,7 @@ impl Uploader for ClientUploader<'_> {
             .unwrap_or_else(|| self.client.get_activity_hint(&self.relay_token).ok())?;
         (ottto_core::FileDeviceStore::default().load().ok()?.as_ref() == self.device)
             .then_some(())?;
-        (h.source == self.source.label()).then_some(())?;
+        (h.source == self.source.api_slug()).then_some(())?;
         window_upload::Hint::live(h)
     }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
@@ -2883,7 +2883,7 @@ pub(super) mod tests {
         let state = crate::test_scratch::private_dir("composition-upload-reply");
         let (client, server) = crate::snapshot_client::config_upload_backend(body);
         let mut uploader = super::ClientUploader {
-            source: Source::Claude,
+            source: super::SnapshotSource::ClaudeCode,
             client: &client,
             first: None,
             device: None,
