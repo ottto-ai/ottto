@@ -621,7 +621,10 @@ impl ParseState {
     }
 
     pub(super) fn accounted_bytes(&self) -> usize {
-        64 + self.open.len() * 48 + self.open_calls.len() * 160 + self.compactions.accounted_bytes()
+        64 + self.open.len() * 48
+            + self.open_calls.len() * 160
+            + self.compactions.accounted_bytes()
+            + super::window_upload::heap(&self.counts)
     }
 }
 
@@ -706,6 +709,7 @@ impl StoredParse {
     /// Bytes held in memory, approximately.
     pub(super) fn accounted_bytes(&self) -> usize {
         160 + self.compactions.accounted_bytes()
+            + super::window_upload::heap(&self.counts)
             + self.session.len()
             + self.cwd.as_ref().map_or(0, String::len)
             + self.agent_path.as_ref().map_or(0, String::len)
