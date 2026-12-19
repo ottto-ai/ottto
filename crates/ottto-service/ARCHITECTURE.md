@@ -876,6 +876,8 @@ in accumulated counts and open windows. Counting continues
 at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
+Before staging replacements under the worker lease, it removes unpublished
+shards newer than every generation referenced by the current manifest.
 
 The discovery index tracks scopes with outstanding units, including absent
 files. A manifest ahead of the index rebuilds this obligation. Only a proven

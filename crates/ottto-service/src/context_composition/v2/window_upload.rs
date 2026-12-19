@@ -1244,17 +1244,7 @@ impl Sender<'_> {
                 let generation = match replacement {
                     Some(n) => n,
                     None => {
-                        let highest = scope
-                            .shards
-                            .values()
-                            .map(|r| r.generation)
-                            .max()
-                            .unwrap_or_default()
-                            .max(scope.generation);
-                        let next = super::scope::highest_generation(&path)
-                            .max(highest)
-                            .checked_add(1)
-                            .ok_or(())?;
+                        let next = scope.begin_masks(&path)?;
                         replacement = Some(next);
                         next
                     }

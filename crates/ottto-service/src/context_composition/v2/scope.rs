@@ -471,6 +471,31 @@ impl Scope {
         Ok(bytes)
     }
 
+    /// Called under the worker lease before staging the first replacement.
+    /// Only canonical shards newer than every manifest reference can be
+    /// abandoned writes. Keep totals and older generations until verification.
+    pub(super) fn begin_masks(&self, path: &Path) -> Result<u64, ()> {
+        let dir = path.parent().ok_or(())?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).ok_or(())?;
+        let published = self
+            .shards
+            .values()
+            .map(|r| r.generation)
+            .fold(self.generation, u64::max);
+        let mut highest = published;
+        for (file, id, generation) in generation_files(dir, stem) {
+            highest = highest.max(generation);
+            if generation > published
+                && let Some(id) = id
+                && self.shards.contains_key(&id)
+                && file == shard_path(path, id, generation)
+            {
+                std::fs::remove_file(file).map_err(|_| ())?;
+            }
+        }
+        highest.checked_add(1).ok_or(())
+    }
+
     /// Only the checkpoint names changed. Keep the composition generation,
     /// pins and totals untouched. The worker holds its exclusive scan lease.
     pub(super) fn publish_masks(
