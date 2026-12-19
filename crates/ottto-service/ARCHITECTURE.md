@@ -1477,8 +1477,10 @@ never sees a key.
   service tests and the Mac app's tests both read it. Every connection sends `signer_hello`
   first; its result names this Mac's `binding` (device, generation, organization) and the
   server's `agent_connect` status, each null when unknown. The service refuses anything else on
-  a connection without a hello. The
-  commands (`cloud_sign_poll`, `cloud_sign_result`, `cloud_keys_claim_start`,
+  a connection without a hello. An empty hello supports AWS. The app advertises
+  `approval_kinds` containing `aws_account` and `gcp_billing_export` to enable Vertex too.
+  Only a verified connection advertising the Google kind receives a Vertex approval.
+  Its capability disappears on disconnect. The commands (`cloud_sign_poll`, `cloud_sign_result`, `cloud_keys_claim_start`,
   `cloud_keys_claim_status`, `cloud_keys_enroll_prepare`, `cloud_keys_enroll`,
   `cloud_keys_revoke`) exist only here, never on the control channel.
 - **Signed writes.** A prepare builds the body once, hashes
@@ -1523,13 +1525,29 @@ never sees a key.
   digest for attempt-specific routes. One lost reply or invalid proof can retry with
   a fresh challenge and the same request body. The native approval queue offers at most
   four new approvals per minute, and a retained answer allows an identical approval
-  retry after readback. The daemon checks the approval's attempt, revision and AWS
-  account before it reaches the app.
+  retry after readback. The daemon checks the approval's audience, organization,
+  attempt, revision and source before it reaches the app. For Bedrock it checks
+  the AWS account. For Vertex it verifies canonical bytes, device and generation,
+  billing account, export project, table, location and the view, pool and provider
+  derived from the setup code. Monitoring grants must be a sorted, unique subset
+  of the requested projects. Only Touch ID can approve Vertex.
 - **AWS.** The CLI checks the same compiled template pin as the daemon and uses a
   single exported AWS credential session for identity and CloudFormation. Setup
   state lives on the server. A resume re-reads the attempt and reconciles the verified
   stack ARN before submission. Cancellation can return a separate delete command for
   an ARN verified in the relevant account.
+- **Vertex.** The CLI runs the embedded script once for read-only discovery.
+  A device-signed ensure can wake an idle app before the CLI checks its live
+  capability. Before applying, the CLI compares the server script version and
+  SHA-256 with the compiled pin, checks the signer capability and re-reads the
+  attempt. Apply requires the discovered account and bound location. CLI and
+  service both validate the result against the expected target and setup code.
+  The service stores no setup state. Only an explicit undo after a settled
+  cancel can remove resources.
+- **Local serialization.** Apply and undo take an exclusive lock on the same
+  per-code file under the OS user's `Library/Application Support/Ottto` directory.
+  The CLI closes the file to release the lock and leaves the empty file in place
+  so two processes cannot lock different files for the same code.
 
 ## Local health diagnostics
 

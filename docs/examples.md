@@ -37,13 +37,16 @@ accepts backend source slugs for local, API, and cloud-provider data.
 
 ```bash
 ottto cloud connect --source bedrock --json --watch
+ottto cloud connect --source vertex --json --watch
 ottto cloud status --source vertex --json
 ottto cloud status --attempt <id> --json
 ottto cloud cancel --attempt <id> --json
 ```
 
-Approve Bedrock setup with Touch ID or a browser passkey. Use the
-[Ottto web app](https://app.ottto.net/connections) for Vertex AI setup.
+Approve Bedrock setup with Touch ID or a browser passkey. Vertex AI setup
+on a paired Mac requires Touch ID. Before running the Vertex command, review
+[the Google Cloud changes and confirmation steps](cloud-connectors.md#connect-vertex-ai-from-the-cli).
+Both connectors also support [web setup](https://app.ottto.net/connections).
 
 ## Headless Setup
 

@@ -236,7 +236,7 @@ impl SignQueue {
     }
 
     /// Hands every live request no other connection holds to `connection`.
-    pub(super) fn poll(&self, connection: u64) -> Vec<PolledSignRequest> {
+    pub(super) fn poll(&self, connection: u64, vertex: bool) -> Vec<PolledSignRequest> {
         let mut state = self.lock();
         state.settle(unix_now());
         state
@@ -244,6 +244,10 @@ impl SignQueue {
             .iter_mut()
             .filter(|request| {
                 request.outcome.is_none()
+                    && (vertex
+                        || !matches!(request.kind, SignKind::Approval { .. })
+                        || !serde_json::from_slice::<serde_json::Value>(&request.payload)
+                            .is_ok_and(|facts| facts["source"] == "vertex"))
                     && request.taken_by.is_none_or(|taken| taken == connection)
             })
             .map(|request| {
@@ -349,6 +353,7 @@ pub(super) fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    mod vertex;
     use super::{
         unix_now, QueueState, SignKind, SignQueue, APPROVAL_TAKE_TIMEOUT, HELLO_FRESH_FOR,
         MIN_WAKE_INTERVAL,
@@ -386,9 +391,9 @@ mod tests {
             )
             .unwrap();
         queue.lock().requests[0].queued_at = Instant::now() - APPROVAL_TAKE_TIMEOUT;
-        assert_eq!(queue.poll(1)[0].request_id, request.request_id);
+        assert_eq!(queue.poll(1, false)[0].request_id, request.request_id);
         queue.release(1);
         assert!(queue.approval_outcome(&request.request_id).is_none());
-        assert_eq!(queue.poll(2)[0].request_id, request.request_id);
+        assert_eq!(queue.poll(2, false)[0].request_id, request.request_id);
     }
 }

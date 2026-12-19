@@ -1169,7 +1169,7 @@ fn queue_replaces_an_approval_only_after_admission() {
         Err(SignQueueError::AlreadyExpired)
     );
     assert_eq!(queue.wait(&old.request_id, Duration::ZERO), None);
-    assert_eq!(queue.poll(1)[0].request_id, old.request_id);
+    assert_eq!(queue.poll(1, false)[0].request_id, old.request_id);
 
     let replacement = queue
         .enqueue(approval("attempt", "new"), vec![], unix_now() + 60)
@@ -1178,7 +1178,7 @@ fn queue_replaces_an_approval_only_after_admission() {
         queue.wait(&old.request_id, Duration::ZERO),
         Some(SignOutcome::Superseded)
     );
-    let live = queue.poll(1);
+    let live = queue.poll(1, false);
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].request_id, replacement.request_id);
 }
@@ -1434,7 +1434,8 @@ fn approval_payload_is_signed_unchanged_and_posted_as_the_approval_body() {
             audience,
             organization_id: ORG_ID,
             attempt_id,
-            account,
+            expect: &ottto_protocol::Expect::AwsAccount(account.into()),
+            device: None,
         };
         checked_approval(&approval(payload), &attempt, &scope)
     };
@@ -1527,7 +1528,8 @@ fn approval_signing_vector_reaches_the_approval_body_unchanged() {
         audience: "app.ottto.net",
         organization_id: text(&facts, "org_id"),
         attempt_id,
-        account,
+        expect: &ottto_protocol::Expect::AwsAccount(account.into()),
+        device: None,
     };
     let checked = checked_approval(&approval, &attempt, &scope).unwrap();
     assert_eq!(checked.payload, payload);
@@ -1541,4 +1543,235 @@ fn approval_signing_vector_reaches_the_approval_body_unchanged() {
         String::from_utf8(body).unwrap(),
         format!(r#"{{"approval_id":"{approval_id}","signature":"{signature}"}}"#)
     );
+}
+
+/// [regress] A fresh service can request the device proof before any signer hello.
+#[test]
+fn vertex_ensure_can_wake_an_idle_app() {
+    let channel = Channel::new(FakeServer::default());
+    let body = ottto_protocol::CloudConnectEnsure {
+        source: "vertex".into(),
+        observed_aws_account_id: None,
+        metrics: false,
+        reconnect: false,
+        restart: false,
+        client_request_id: "cold-start".into(),
+        gcp_target: Some(ottto_protocol::GcpTarget {
+            export_table: "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC".into(),
+            location: "EU".into(),
+            metrics_projects: vec![],
+        }),
+    };
+    assert!(!channel.connections.supports_vertex());
+    super::agent::ensure(&body, |wire| {
+        assert_eq!(wire, serde_json::to_vec(&body).unwrap());
+        let proof = channel
+            .queue
+            .enqueue(
+                SignKind::DeviceProof,
+                b"challenge".to_vec(),
+                unix_now() + 60,
+            )
+            .unwrap();
+        assert!(proof.wake_app);
+        channel.hello(1);
+        let poll = channel.send(1, "cloud_sign_poll", json!({}));
+        assert_eq!(
+            poll["result"]["requests"][0]["request_id"],
+            proof.request_id
+        );
+        Ok(json!({"source":"vertex","state":"cli_pending"}))
+    })
+    .unwrap();
+}
+
+/// [behaviour] Only a live signer advertising the Google approval can take it.
+#[test]
+fn vertex_signer_capability() {
+    let channel = Channel::new(FakeServer::default());
+    channel.hello(1);
+    assert!(!channel.connections.supports_vertex());
+    assert_eq!(
+        channel.send(
+            2,
+            "signer_hello",
+            json!({"approval_kinds":["aws_account", "gcp_billing_export"]})
+        )["ok"],
+        true
+    );
+    assert!(channel.connections.supports_vertex());
+    channel
+        .queue
+        .enqueue(
+            SignKind::Approval {
+                attempt_id: "attempt".into(),
+                approval_id: "approval".into(),
+            },
+            br#"{"source":"vertex"}"#.to_vec(),
+            unix_now() + 60,
+        )
+        .unwrap();
+    assert_eq!(
+        channel.send(1, "cloud_sign_poll", json!({}))["result"]["requests"],
+        json!([])
+    );
+    assert_eq!(
+        channel.send(2, "cloud_sign_poll", json!({}))["result"]["requests"][0]["kind"],
+        "approval"
+    );
+    channel.close(2);
+    assert!(!channel.connections.supports_vertex());
+
+    // The older app's empty hello still allows it to receive Bedrock approvals.
+    let vector = fixture(APPROVAL_SIGNATURE);
+    let bedrock = text(&vector, "payload_b64");
+    channel
+        .queue
+        .enqueue(
+            SignKind::Approval {
+                attempt_id: "aws-attempt".into(),
+                approval_id: "aws-approval".into(),
+            },
+            wire::decode_base64url(bedrock).unwrap(),
+            unix_now() + 60,
+        )
+        .unwrap();
+    let poll = channel.send(1, "cloud_sign_poll", json!({}));
+    let requests = poll["result"]["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["payload_b64"], bedrock);
+}
+
+/// [behaviour] The signed Google grant may narrow requested metrics, never change the target.
+#[test]
+fn vertex_approval_is_bound() {
+    use super::agent::{checked_approval, ApprovalScope};
+    let id = "44444444-4444-4444-8444-444444444444";
+    let approval_id = "55555555-5555-4555-8555-555555555555";
+    let table = "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC";
+    let scope = ApprovalScope {
+        audience: "app.ottto.net",
+        organization_id: ORG_ID,
+        attempt_id: id,
+        device: Some(("device".into(), 1)),
+        expect: &ottto_protocol::Expect::Gcp {
+            target: ottto_protocol::GcpTarget {
+                export_table: table.into(),
+                location: "EU".into(),
+                metrics_projects: vec!["my-test".into()],
+            },
+            setup_code: "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz".into(),
+        },
+    };
+    let facts = json!({
+        "v":"ottto.cloud_connect.approval.v4","aud":scope.audience,"approval_id":approval_id,"attempt_id":id,"org_id":ORG_ID,
+        "source":"vertex","operation":"connect","replaces":null,"input_revision":1,"device_id":"device","device_generation":1,"sign_by":4102444800_i64,
+        "target":{"kind":"gcp_billing_export","project_id":"my-test","billing_account_id":"AAAAAA-BBBBBB-CCCCCC","location":"EU","export_table":table,"view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","pool":"ottto-abcdefgh","provider":"ottto-aws-abcdefgh"},
+        "grant":{"variant":"gcp_v3","metrics":[]}
+    });
+    let check = |payload: &str| {
+        checked_approval(&json!({"approval_id":approval_id,"payload_b64":wire::encode_base64url(payload.as_bytes()),"sign_by":"2100-01-01T00:00:00Z"}),&json!({"input_revision":1}),&scope).is_ok()
+    };
+    assert!(check(&facts.to_string()));
+    assert!(!check(&facts.to_string().replacen(
+        '{',
+        "{\"source\":\"vertex\",",
+        1
+    )));
+    for key in [
+        "view",
+        "pool",
+        "provider",
+        "export_table",
+        "project_id",
+        "billing_account_id",
+        "location",
+        "kind",
+    ] {
+        let mut bad = facts.clone();
+        bad["target"][key] = json!("other");
+        assert!(!check(&bad.to_string()), "{key}");
+    }
+    let mut bad = facts;
+    bad["grant"]["metrics"] = json!(["my-test", "other-project"]);
+    assert!(!check(&bad.to_string()));
+}
+
+/// [behaviour] The Mac app signs these exact bytes. Check them against the
+/// local setup choices, then change just one resource or grant at a time.
+#[test]
+fn vertex_approval_vectors_match_the_local_setup() {
+    use super::agent::{checked_approval, ApprovalScope};
+    use ottto_protocol::{Expect, GcpTarget};
+
+    let vectors = fixture(APPROVAL_SIGNATURE);
+    let attempt_id = "00000000-0000-4000-8000-000000000002";
+    let attempt = json!({"source":"vertex", "attempt_id":attempt_id, "input_revision":1});
+    for (case, metrics_projects) in [
+        ("connect", vec![]),
+        (
+            "connect_with_monitoring",
+            vec!["demo-east".into(), "demo-west".into()],
+        ),
+        ("replace_website", vec![]),
+    ] {
+        let scope = ApprovalScope {
+            audience: "app.ottto.net",
+            organization_id: "00000000-0000-4000-8000-000000000003",
+            attempt_id,
+            device: Some(("00000000-0000-4000-8000-000000000004".into(), 1)),
+            expect: &Expect::Gcp {
+                target: GcpTarget {
+                    export_table: "demo-billing.exports.gcp_billing_export_v1_ABC123_456DEF_789ABC"
+                        .into(),
+                    location: "US".into(),
+                    metrics_projects,
+                },
+                setup_code: "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz".into(),
+            },
+        };
+        let check = |payload_b64: &str| {
+            let approval = json!({
+                "approval_id": "00000000-0000-4000-8000-000000000001",
+                "payload_b64": payload_b64,
+                "sign_by": "2025-11-24T16:10:00Z",
+                "next_actions": ["approve_on_mac"],
+            });
+            checked_approval(&approval, &attempt, &scope)
+        };
+        let original = text(&vectors["vertex"][case], "payload_b64");
+        let checked = check(original).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_eq!(
+            checked.payload,
+            wire::decode_base64url(original).unwrap(),
+            "{case}"
+        );
+
+        let facts: Value = serde_json::from_slice(&checked.payload).unwrap();
+        for (field, replacement) in [
+            (
+                "view",
+                "demo-billing.ottto_ai_billing_us.vertex_rows_abcdefgi",
+            ),
+            ("pool", "ottto-abcdefgi"),
+            ("provider", "ottto-aws-abcdefgi"),
+            (
+                "export_table",
+                "demo-billing.other.gcp_billing_export_v1_ABC123_456DEF_789ABC",
+            ),
+        ] {
+            let mut changed = facts.clone();
+            changed["target"][field] = json!(replacement);
+            let payload = wire::encode_base64url(&serde_json::to_vec(&changed).unwrap());
+            assert!(check(&payload).is_err(), "{case}: {field}");
+        }
+        // Keep the list sorted so only the extra project makes the grant invalid.
+        let mut changed = facts;
+        changed["grant"]["metrics"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("demo-zone"));
+        let payload = wire::encode_base64url(&serde_json::to_vec(&changed).unwrap());
+        assert!(check(&payload).is_err(), "{case}: metrics");
+    }
 }

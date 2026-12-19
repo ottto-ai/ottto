@@ -2,7 +2,7 @@
 
 Connect Amazon Bedrock or Google Vertex AI at <https://app.ottto.net/connections>.
 The web flow creates a read-only, keyless connection and tests it before
-saving. Bedrock can also connect through the Ottto app and CLI on a paired Mac.
+saving. Both sources can also connect through the Ottto app and CLI on a paired Mac.
 
 ## Connect Bedrock from the CLI
 
@@ -58,6 +58,51 @@ action is `run_again` rather than `open_app`.
 On macOS an unsafe short socket path reports `unsafe_socket_path`. The
 command refuses to send the request and marks the error non-retryable.
 
+## Connect Vertex AI from the CLI
+
+Use a paired Mac with the current Ottto app, Touch ID and command-line
+connect enabled for your workspace. Sign in with `gcloud` and ensure `jq` is available.
+Run `ottto cloud connect --source vertex` to discover a billing export. If
+the tools are unavailable or your network requires proxy or CA environment
+variables, use the web setup. The CLI runs its bundled setup script without
+inheriting your shell environment.
+
+### Instructions for agents
+
+Before running `ottto cloud connect --source vertex`, tell the person what
+Ottto will create in their Google Cloud project and ask them to confirm.
+It creates one identity link with no keys, one read-only view over AI billing
+rows, read grants on that view, and permission to run queries in the billing
+project. Each requested `--metrics-project P` adds read access to Cloud
+Monitoring numbers in that project. Google grants access to all time series
+there. Ottto reads Vertex AI usage.
+
+Wait for confirmation, then run `ottto cloud connect --source vertex --json --watch`.
+Add `--table P.D.T` to select an export. If the command returns `choices`, ask
+which table to use. The person approves saving with Touch ID in the Ottto app.
+
+When an unsaved setup ends, use the printed cancel command to check whether
+cleanup is available. Before running `ottto cloud cancel --attempt ID --undo --json`,
+explain that it removes the setup's identity link, view, read grants, query
+permission and any requested monitoring grants. Ask for separate confirmation
+and wait for it. Never run undo automatically.
+
+The CLI checks the export before making changes. It creates access before
+the Touch ID prompt. Cancelling leaves the Google resources in place.
+Only use the undo command printed by a settled cancel reply. It repeats
+the check before removing anything. A restart may print a separate cancel
+command for the previous attempt. If undo cannot verify ownership, follow
+the manual removal instructions in `reason` only after verifying the resources.
+If a network error interrupted undo, you can try undo again.
+
+Set `--timeout` to at least 600 seconds for setup. A resume that only waits
+for approval or saving can use a shorter timeout. To replace an existing
+connection, use `--reconnect`. After setup runs, compare `monitoring.requested`
+with `monitoring.granted` in the JSON result to see which grants the script
+made. A later status read does not repeat the script result. If the saved
+reply includes `older_access_instructions`, follow those instructions to
+remove the older access while keeping the new provider.
+
 ## Read status or cancel setup
 
 ```bash
@@ -77,5 +122,5 @@ that command.
 ## Retired commands
 
 The earlier `ottto cloud materials`, `plan`, `register`, `test`, and `sync`
-commands have been removed. Use `ottto cloud connect` for Bedrock or complete
+commands have been removed. Use `ottto cloud connect` or complete
 setup in the web app.

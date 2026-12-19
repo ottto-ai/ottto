@@ -6,9 +6,11 @@ use zeroize::Zeroize;
 mod cloud_connect;
 pub use cloud_connect::{
     cloud_account_id, cloud_stack_id, cloud_stack_name, cloud_stack_name_from_id, cloud_uuid,
-    CloudConnectEnsure, CloudConnectFailure, CloudConnectSubmit, CloudTemplatePin, TemplatePin,
-    TemplatePinId, CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION,
-    CLOUD_CONNECT_MAX_TIMEOUT_MS, CLOUD_CONNECT_REGION, CLOUD_CONNECT_WEB_URL, TEMPLATE_ORIGIN,
+    gcp_export_table, gcp_project, CloudConnectEnsure, CloudConnectFailure, CloudConnectSubmit,
+    CloudTemplatePin, Expect, GcpSetupResult, GcpTarget, TemplatePin, TemplatePinId,
+    CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION,
+    CLOUD_CONNECT_MAX_TIMEOUT_MS, CLOUD_CONNECT_REGION, CLOUD_CONNECT_WEB_URL, GCP_SCRIPT_PIN,
+    TEMPLATE_ORIGIN,
 };
 
 mod credit_amount;
@@ -2950,6 +2952,11 @@ pub fn expected_local_control_protocol_version(command: &LocalControlCommand) ->
         | LocalControlCommand::SessionLaunchRecentFolders { .. }
         | LocalControlCommand::AccountNicknames
         | LocalControlCommand::AccountNicknameSet { .. } => SESSION_LAUNCH_CONTROL_PROTOCOL_VERSION,
+        // Vertex status carries the local signer's approval capability. Check the
+        // version before discovery so an old service cannot start a new setup.
+        LocalControlCommand::CloudStatus {
+            source: Some(source),
+        } if source == "vertex" => CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION,
         LocalControlCommand::CloudConnectStatus { .. }
         | LocalControlCommand::CloudConnectEnsure { .. }
         | LocalControlCommand::CloudConnectSubmit { .. }
@@ -4314,7 +4321,7 @@ pub enum LocalControlCommand {
     },
     CloudConnectPoll {
         attempt_id: String,
-        observed_aws_account_id: String,
+        expect: Expect,
         timeout_ms: u64,
     },
     CloudConnectCancel {
