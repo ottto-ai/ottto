@@ -250,14 +250,15 @@ fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
         .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
         .unwrap();
     with_sink(|out| {
-        for (name, at) in [
-            ("before_tool", Some("1970-01-11T00:00:01Z")),
-            ("boundary_tool", Some(since)),
-            ("undated_tool", None),
-            ("after_tool", Some("1970-01-11T00:00:02Z")),
+        // Each subsequent request must grow to credit the preceding call.
+        for (name, at, input) in [
+            ("before_tool", Some("1970-01-11T00:00:01Z"), 100),
+            ("boundary_tool", Some(since), 200),
+            ("undated_tool", None, 300),
+            ("after_tool", Some("1970-01-11T00:00:02Z"), 400),
         ] {
             let mut line = json!({"type":"assistant","message":{"id":name,
-                "usage":{"input_tokens":100}, "content":[{"type":"tool_use","id":name,"name":name,"input":{}}]}});
+                "usage":{"input_tokens":input}, "content":[{"type":"tool_use","id":name,"name":name,"input":{}}]}});
             if let Some(at) = at {
                 line["timestamp"] = json!(at);
             }
