@@ -14297,13 +14297,10 @@ fn claude_desktop_all_profiles_identity_preserves_money_and_refuses_conflicts() 
             usage_totals_from_item(&item),
             usage_totals_from_item(&untagged)
         );
+        let entity =
+            |it: &SnapshotItem| format!("{:?}", it.claude_money.as_ref().expect("fold").entity);
         // Finalize money first so the desktop login cannot set the fold's account.
-        let fold = item.claude_money.as_deref().expect("money fold");
-        let untagged_fold = untagged.claude_money.as_deref().expect("money fold");
-        assert_eq!(
-            format!("{:?}", fold.entity),
-            format!("{:?}", untagged_fold.entity)
-        );
+        assert_eq!(entity(&item), entity(&untagged));
         assert!(!item.model_usage.is_empty());
         assert!(item
             .model_usage
