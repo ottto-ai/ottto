@@ -452,81 +452,84 @@ fn interrupted_worker_keeps_high_across_slots_and_products() {
 }
 
 #[test]
-fn first_install_uses_later_clock_and_keeps_new_names() {
-    let on = Hint {
-        at: server_nanos("1970-01-11T08:02:00Z").unwrap(),
-        ..hint("a", 10)
-    };
-    for skew in [-3_000_000_000, 0, 600_000_000_000] {
+fn first_install_uses_local_time_even_far_ahead_or_behind() {
+    let now = server_nanos("1970-01-11T12:00:00Z").unwrap();
+    let six_hours = 6 * 60 * 60 * 1_000_000_000_i64;
+    for skew in [-six_hours, -3_000_000_000, 0, six_hours] {
         let dir = ScratchDir::new("first-clock");
         install(&dir, SOURCE, 0, false).unwrap();
         if skew == 0 {
             install(&dir, Source::Codex, 0, false).unwrap();
         }
-        let now = on.at + skew;
-        let mark = now.max(on.at);
-        let waiting = refresh_at(&dir, SOURCE, now, FetchedHint::default());
-        assert_eq!(waiting.labels_confirmed_at, None);
-        assert!(!dir.join(CLOCK_FILE).exists());
-
+        let on = Hint {
+            at: now - skew,
+            ..hint("a", 10)
+        };
         let mut stats = SourceStats::default();
-        let gate = refresh_with_stats(&dir, SOURCE, now, on.clone(), &mut stats);
+        let gate = refresh_with_stats(&dir, SOURCE, now, on, &mut stats);
         assert_eq!(stats.windows["clock_first_install"], 1);
         assert!(!stats.windows.contains_key("clock_recovered"));
-        assert_eq!(saved_mark(&dir), mark);
-        assert_eq!(gate.labels_confirmed_at, Some(mark));
+        assert_eq!(saved_mark(&dir), now);
+        assert_eq!(gate.labels_confirmed_at, Some(now));
         assert_eq!(gate.since_nanos, now);
         assert_deferred_names(
             gate,
             now + 1,
-            "1970-01-11T08:01:59Z",
-            "1970-01-11T08:12:01Z",
-            "1970-01-11T08:12:02Z",
+            "1970-01-11T11:59:59Z",
+            "1970-01-11T12:00:01Z",
+            "1970-01-11T12:00:02Z",
         );
     }
 }
 
 #[test]
-fn first_install_keeps_fast_pre_fetch_sample_across_clock_correction() {
-    let now = server_nanos("1970-01-11T12:00:00Z").unwrap();
-    let minute = 60_000_000_000;
-    let born = now + 4 * minute;
-    for (fast, expected, counter, after, last) in [
-        (
-            now + 5 * minute + 1,
-            now + 5 * minute + 1,
-            "clock_first_install",
-            "1970-01-11T12:05:30Z",
-            "1970-01-11T12:06:00Z",
-        ),
-        (
-            now + 11 * minute,
-            clock_limit(now),
-            "clock_recovered",
-            "1970-01-12T12:00:01Z",
-            "1970-01-12T12:00:02Z",
-        ),
-    ] {
+fn first_install_keeps_fast_sample_even_after_pass_without_server_time() {
+    use super::super::harvest::begin_run;
+    let start = server_nanos("1970-01-11T07:58:00Z").unwrap();
+    let corrected = server_nanos("1970-01-11T08:02:00Z").unwrap();
+    let born = server_nanos("1970-01-11T08:04:00Z").unwrap();
+    let fast = server_nanos("1970-01-11T08:30:00.000000001Z").unwrap();
+    for next_pass in [false, true] {
         let dir = ScratchDir::new("first-correction");
         // Ordinary composition already ran. Discovery can read the new file from zero.
-        let scan = instant(now).unix_timestamp() - 60;
+        let scan = instant(start).unix_timestamp() - 60;
         install(&dir, SOURCE, scan, false).unwrap();
         let mut index = Index::new(scan);
         index.last_scan_started = Some(scan);
         write_json(&index_path(&dir, SOURCE), &index).unwrap();
 
-        let clock = PassClock::default();
+        let mut clock = PassClock::default();
+        let record = begin_run(&dir, instant(start), &clock).unwrap().unwrap();
+        assert_eq!(saved_mark(&dir), start);
         clock.sample_clock(&dir, instant(fast));
-        clock.sample_clock(&dir, instant(now));
-        assert!(!dir.join(CLOCK_FILE).exists());
+        assert_eq!(saved_mark(&dir), fast);
         let mut stats = SourceStats::default();
+        if next_pass {
+            let gate = Gate::refresh(
+                (&dir, &clock),
+                || instant(fast),
+                SOURCE,
+                FetchedHint::default(),
+                None,
+                None,
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!(gate.labels_confirmed_at, None);
+            write_json(&dir.join("run.json"), &record).unwrap();
+            clock = PassClock::default();
+            assert!(begin_run(&dir, instant(corrected), &clock)
+                .unwrap()
+                .is_some());
+        }
+        clock.sample_clock(&dir, instant(corrected));
         let on = Hint {
-            at: now,
+            at: corrected,
             ..hint("a", 10)
         };
         let gate = Gate::refresh(
             (&dir, &clock),
-            || instant(now),
+            || instant(corrected),
             SOURCE,
             on.into(),
             None,
@@ -534,33 +537,38 @@ fn first_install_keeps_fast_pre_fetch_sample_across_clock_correction() {
             &mut stats,
         )
         .unwrap();
-        assert_eq!(stats.windows[counter], 1);
-        assert_eq!(saved_mark(&dir), expected);
-        assert_eq!(gate.labels_confirmed_at, Some(expected));
+        assert!(!stats.windows.contains_key("clock_recovered"));
+        assert_eq!(saved_mark(&dir), fast);
+        assert_eq!(gate.labels_confirmed_at, Some(fast));
         assert!(born > gate.since_nanos);
-        // The file and its 12:05 line predate confirmation on the fast clock.
-        assert_deferred_names(gate, born, "1970-01-11T12:05:00Z", after, last);
+        // The file and its 08:30 line predate confirmation on the fast clock.
+        assert_deferred_names(
+            gate,
+            born,
+            "1970-01-11T08:30:00Z",
+            "1970-01-11T08:30:01Z",
+            "1970-01-11T08:30:02Z",
+        );
     }
 }
 
 #[test]
-fn first_install_recovers_with_large_skew_or_leftover_mark() {
+fn leftover_without_mark_waits_for_server_then_recovers() {
     let on = hint("a", 10);
-    for skew in [-600_000_000_001, 0, 600_000_000_001] {
-        let dir = ScratchDir::new("first-recovery");
-        install(&dir, SOURCE, 0, true).unwrap();
-        let temp = dir.join("wall-clock.json.123.4.tmp");
-        if skew == 0 {
-            fs::write(&temp, b"{").unwrap();
-        }
-        let mut stats = SourceStats::default();
-        let gate = refresh_with_stats(&dir, SOURCE, on.at + skew, on.clone(), &mut stats);
-        assert_eq!(stats.windows["clock_recovered"], 1);
-        assert!(!stats.windows.contains_key("clock_first_install"));
-        assert_eq!(saved_mark(&dir), clock_limit(on.at));
-        assert_eq!(gate.labels_confirmed_at, Some(clock_limit(on.at)));
-        assert!(!temp.exists());
-    }
+    let dir = ScratchDir::new("first-recovery");
+    install(&dir, SOURCE, 0, true).unwrap();
+    let temp = dir.join("wall-clock.json.123.4.tmp");
+    fs::write(&temp, b"{").unwrap();
+    PassClock::default().sample_clock(&dir, instant(on.at));
+    assert!(!dir.join(CLOCK_FILE).exists());
+    assert!(temp.exists());
+    let mut stats = SourceStats::default();
+    let gate = refresh_with_stats(&dir, SOURCE, on.at, on.clone(), &mut stats);
+    assert_eq!(stats.windows["clock_recovered"], 1);
+    assert!(!stats.windows.contains_key("clock_first_install"));
+    assert_eq!(saved_mark(&dir), clock_limit(on.at));
+    assert_eq!(gate.labels_confirmed_at, Some(clock_limit(on.at)));
+    assert!(!temp.exists());
 }
 
 #[test]
@@ -597,6 +605,8 @@ fn missing_install_recovers_from_counting_index_without_any_scopes() {
         write_json(&index_path(&dir, SOURCE), &index).unwrap();
         fs::remove_file(install_path(&dir, SOURCE.label())).unwrap();
         fs::remove_file(dir.join(CLOCK_FILE)).unwrap();
+        PassClock::default().sample_clock(&dir, instant(on.at));
+        assert!(!dir.join(CLOCK_FILE).exists());
         install(&dir, next, 0, false).unwrap();
         let mut stats = SourceStats::default();
         let gate = refresh_with_stats(&dir, next, on.at, on.clone(), &mut stats);
@@ -1006,13 +1016,13 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
 fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
     use super::super::checkpoint::{IO_BYTES, SYNCED_DIRS};
     let now = 1_800_000_000_000_000_000;
-    let dir = clock_state(now);
-    assert_eq!(fs::metadata(dir.join(CLOCK_FILE)).unwrap().len(), 29);
-    for next in [now + 1, now + 600_000_000_000, now + 600_000_000_001] {
+    let dir = ScratchDir::new("clock-sync");
+    for next in [now, now + 1, now + 600_000_000_000, now + 600_000_000_001] {
         SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
         let before = IO_BYTES.with(|io| io.get().1);
         PassClock::default().sample_clock(&dir, instant(next));
         assert_eq!(saved_mark(&dir), next);
+        assert_eq!(fs::metadata(dir.join(CLOCK_FILE)).unwrap().len(), 29);
         // write_atomic credits bytes only after the temporary file sync.
         assert_eq!(
             IO_BYTES.with(|io| io.get().1) - before,

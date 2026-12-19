@@ -464,7 +464,6 @@ pub(super) fn mark_committed(path: &Path, generation: u64, stats: &mut SourceSta
 }
 
 const CLOCK_LEAD_LIMIT_NS: i64 = 24 * 60 * 60 * 1_000_000_000;
-const FIRST_INSTALL_SKEW_NS: u64 = 10 * 60 * 1_000_000_000;
 const CLOCK_FILE: &str = "wall-clock.json";
 
 #[derive(Serialize, Deserialize)]
@@ -482,7 +481,6 @@ enum ClockSample {
 // Continue sampling so later rises still reach the next worker.
 #[derive(Default)]
 pub(super) struct PassClock {
-    high: Cell<Option<i64>>,
     unreadable: Cell<bool>,
     #[cfg(test)]
     pub(super) write_path: Option<PathBuf>,
@@ -564,13 +562,10 @@ impl PassClock {
         &self,
         dir: &Path,
         now: i128,
-        hint: Option<(i64, Source, &Gate)>,
+        server: Option<i64>,
         stats: &mut SourceStats,
     ) -> Result<ClockSample> {
         let now = i64::try_from(now)?;
-        // A pre-fetch sample can precede both the first server time and a clock correction.
-        let high = now.max(self.high.get().unwrap_or(now));
-        self.high.set(Some(high));
         let path = dir.join(CLOCK_FILE);
         let (previous, missing) = read_clock(&path)?;
         let mut leftovers = Vec::new();
@@ -582,22 +577,17 @@ impl PassClock {
         }
         let mark = match previous {
             Some(old) if leftovers.is_empty() => old.max(now),
+            // The first pass may end without a hint. Persist its high like any later rise.
+            None if missing && leftovers.is_empty() && first_install(dir) => {
+                stats.count("clock_first_install", 1);
+                now
+            }
             _ => {
-                let Some((server, source, gate)) = hint else {
+                let Some(server) = server else {
                     return Ok(ClockSample::Unknown);
                 };
-                if missing
-                    && leftovers.is_empty()
-                    && now.abs_diff(server) <= FIRST_INSTALL_SKEW_NS
-                    && high.abs_diff(server) <= FIRST_INSTALL_SKEW_NS
-                    && gate.first_install(dir, source)
-                {
-                    stats.count("clock_first_install", 1);
-                    high.max(server)
-                } else {
-                    stats.count("clock_recovered", 1);
-                    clock_limit(server).max(previous.unwrap_or(i64::MIN))
-                }
+                stats.count("clock_recovered", 1);
+                clock_limit(server).max(previous.unwrap_or(i64::MIN))
             }
         };
         if previous != Some(mark) {
@@ -661,30 +651,26 @@ fn unused_index(dir: &Path, source: Source, installed: bool) -> bool {
     })
 }
 
-impl Gate {
-    fn first_install(&self, dir: &Path, source: Source) -> bool {
-        // observe_at records every destination in latest, even with labels off.
-        // Logout and account switches keep that history.
-        let unused = |gate: &Gate| {
-            gate.latest.is_empty()
-                && gate.labels_confirmed_at.is_none()
-                && !gate.counting()
-                && !gate.confirmed
-        };
-        if !unused(self) {
-            return false;
-        }
-        let other = match source {
-            Source::Claude => Source::Codex,
-            Source::Codex => Source::Claude,
-        };
-        let path = install_path(dir, other.label());
+fn first_install(dir: &Path) -> bool {
+    [Source::Claude, Source::Codex].into_iter().all(|source| {
+        let path = install_path(dir, source.label());
         let installed = match read_json::<InstallRecord>(&path) {
-            Ok(Some(saved)) if unused(&saved.gate) => true,
+            Ok(Some(saved)) if saved.gate.unused() => true,
             Ok(None) if absent(&path) => false,
             _ => return false,
         };
-        unused_index(dir, source, true) && unused_index(dir, other, installed)
+        unused_index(dir, source, installed)
+    })
+}
+
+impl Gate {
+    fn unused(&self) -> bool {
+        // observe_at records every destination in latest, even with labels off.
+        // Logout and account switches keep that history.
+        self.latest.is_empty()
+            && self.labels_confirmed_at.is_none()
+            && !self.counting()
+            && !self.confirmed
     }
 
     // Existing installations from before session-day counting only have a
@@ -853,7 +839,7 @@ impl Gate {
         });
         let mut dirty = gate.ensure_era().ok()?;
         let now = clock().unix_timestamp_nanos();
-        let result = samples.sample_locked(dir, now, server.map(|at| (at, source, &*gate)), stats);
+        let result = samples.sample_locked(dir, now, server, stats);
         let sample = samples.record(result, stats);
         // An out-of-range sample still has to apply settings such as opt-out.
         let now = now.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
