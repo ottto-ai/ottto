@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::{to_raw_value, RawValue};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs::{self, File},
     io::{self, ErrorKind},
@@ -125,7 +126,7 @@ pub(super) struct Gate {
     checked_at: i64,
     #[serde(skip)]
     fresh_hint: bool,
-    // Local to this read or send. A failed clock read is not a consent change.
+    // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
 }
@@ -476,22 +477,41 @@ enum ClockSample {
     Unreadable,
 }
 
-pub(super) fn sample_clock(dir: &Path, now: OffsetDateTime) -> Result<()> {
-    let _guard = lock(dir)?;
-    let mut stats = SourceStats::default();
-    sample_locked(
-        dir,
-        now.unix_timestamp_nanos().try_into()?,
-        None,
-        &mut stats,
-    )?;
-    if stats.state_bytes > 0 || !stats.windows.is_empty() {
-        eprintln!(
-            "session_days clock_bytes={} counts={:?}",
-            stats.state_bytes, stats.windows
-        );
+// One failure masks labels for the rest of this run, across both products.
+// Continue sampling so later rises still reach the next worker.
+#[derive(Default)]
+pub(super) struct PassClock {
+    unreadable: Cell<bool>,
+    #[cfg(test)]
+    pub(super) write_path: Option<PathBuf>,
+}
+
+impl PassClock {
+    fn record(&self, result: Result<ClockSample>, stats: &mut SourceStats) -> ClockSample {
+        match result {
+            Ok(sample) if !self.unreadable.get() => return sample,
+            Ok(_) => {}
+            Err(_) => {
+                stats.count("clock_unreadable", 1);
+                self.unreadable.set(true);
+            }
+        }
+        ClockSample::Unreadable
     }
-    Ok(())
+
+    pub(super) fn sample_clock(&self, dir: &Path, now: OffsetDateTime) {
+        let mut stats = SourceStats::default();
+        let result = lock(dir).and_then(|_guard| {
+            self.sample_locked(dir, now.unix_timestamp_nanos(), None, &mut stats)
+        });
+        self.record(result, &mut stats);
+        if stats.state_bytes > 0 || !stats.windows.is_empty() {
+            eprintln!(
+                "session_days clock_bytes={} counts={:?}",
+                stats.state_bytes, stats.windows
+            );
+        }
+    }
 }
 
 fn clock_limit(server: i64) -> i64 {
@@ -516,7 +536,13 @@ fn clock_temp(name: &str) -> bool {
 fn read_clock(path: &Path) -> io::Result<Option<i64>> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // A dangling link is an unreadable mark, not an absent one.
+            return match fs::symlink_metadata(path) {
+                Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(None),
+                _ => Err(e),
+            };
+        }
         Err(e) => return Err(e),
     };
     match serde_json::from_reader::<_, ClockMark>(io::BufReader::new(file)) {
@@ -526,50 +552,53 @@ fn read_clock(path: &Path) -> io::Result<Option<i64>> {
     }
 }
 
-// Both products hold the directory lock through sampling and durable cleanup.
-// A backward correction after a line is written but before the next
-// sample can still expose that one pre-opt-in name on a deferred first read.
-// A crash or storage failure between sampling and durable save followed by
-// a backward clock step can expose that line's tool name on a deferred first read.
-// A line over a day fast can also become readable beyond the confirmation cap.
-fn sample_locked(
-    dir: &Path,
-    now: i64,
-    server: Option<i64>,
-    stats: &mut SourceStats,
-) -> io::Result<ClockSample> {
-    let path = dir.join(CLOCK_FILE);
-    let Ok(previous) = read_clock(&path) else {
-        stats.count("clock_unreadable", 1);
-        return Ok(ClockSample::Unreadable);
-    };
-    let mut leftovers = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name().to_str().is_some_and(clock_temp) {
-            leftovers.push(entry.path());
+impl PassClock {
+    // Both products hold the directory lock through sampling and durable cleanup.
+    // A backward correction after a line is written but before the next
+    // sample can still expose that one pre-opt-in name on a deferred first read.
+    // A crash or storage failure between sampling and durable save followed by
+    // a backward clock step can expose that line's tool name on a deferred first read.
+    // A line over a day fast can also become readable beyond the confirmation cap.
+    fn sample_locked(
+        &self,
+        dir: &Path,
+        now: i128,
+        server: Option<i64>,
+        stats: &mut SourceStats,
+    ) -> Result<ClockSample> {
+        let now = i64::try_from(now)?;
+        let path = dir.join(CLOCK_FILE);
+        let previous = read_clock(&path)?;
+        let mut leftovers = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(clock_temp) {
+                leftovers.push(entry.path());
+            }
         }
-    }
-    let mark = match previous {
-        Some(old) if leftovers.is_empty() => old.max(now),
-        _ => {
-            let Some(server) = server else {
-                return Ok(ClockSample::Unknown);
-            };
-            stats.count("clock_recovered", 1);
-            clock_limit(server).max(previous.unwrap_or(i64::MIN))
+        let mark = match previous {
+            Some(old) if leftovers.is_empty() => old.max(now),
+            _ => {
+                let Some(server) = server else {
+                    return Ok(ClockSample::Unknown);
+                };
+                stats.count("clock_recovered", 1);
+                clock_limit(server).max(previous.unwrap_or(i64::MIN))
+            }
+        };
+        if previous != Some(mark) {
+            #[cfg(test)]
+            let path = self.write_path.clone().unwrap_or(path);
+            stats.state_bytes += write_json(&path, &ClockMark { nanos: mark })?;
         }
-    };
-    if previous != Some(mark) {
-        stats.state_bytes += write_json(&path, &ClockMark { nanos: mark })?;
-    }
-    if !leftovers.is_empty() {
-        for leftover in leftovers {
-            fs::remove_file(leftover)?;
+        if !leftovers.is_empty() {
+            for leftover in leftovers {
+                fs::remove_file(leftover)?;
+            }
+            super::checkpoint::sync_dir(dir)?;
         }
-        super::checkpoint::sync_dir(dir)?;
+        Ok(ClockSample::Known(mark))
     }
-    Ok(ClockSample::Known(mark))
 }
 
 impl Gate {
@@ -587,7 +616,7 @@ impl Gate {
     pub(super) fn disable(run: &Run, source: Source, server_time: &str) {
         let mut stats = SourceStats::default();
         Gate::refresh(
-            &run.state_dir,
+            (&run.state_dir, run.clock),
             OffsetDateTime::now_utc,
             source,
             FetchedHint {
@@ -683,7 +712,7 @@ impl Gate {
             None => FetchedHint::default(),
         };
         let mut gate = Self::refresh(
-            &run.state_dir,
+            (&run.state_dir, run.clock),
             OffsetDateTime::now_utc,
             source,
             hint,
@@ -712,7 +741,7 @@ impl Gate {
 
     // Only a decoded setting can withdraw consent.
     fn refresh(
-        dir: &Path,
+        (dir, samples): (&Path, &PassClock),
         clock: impl FnOnce() -> OffsetDateTime,
         source: Source,
         hint: FetchedHint,
@@ -738,8 +767,11 @@ impl Gate {
                 .is_none_or(|latest| at >= latest)
         });
         let mut dirty = gate.ensure_era().ok()?;
-        let now = clock().unix_timestamp_nanos().try_into().ok()?;
-        let sample = sample_locked(dir, now, server, stats).ok()?;
+        let now = clock().unix_timestamp_nanos();
+        let result = samples.sample_locked(dir, now, server, stats);
+        let sample = samples.record(result, stats);
+        // An out-of-range sample still has to apply settings such as opt-out.
+        let now = now.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
         dirty |= gate.update(hint, sample, now);
         if dirty {
             stats.state_bytes += write_json(&path, &saved).ok()?;
@@ -1655,7 +1687,7 @@ pub(super) fn send(
     (pass.counting() && !stats.cut).then_some(())?;
     let hint = target.uploader.window_hint().ok()?;
     let Some(mut gate) = Gate::refresh(
-        &run.state_dir,
+        (&run.state_dir, run.clock),
         OffsetDateTime::now_utc,
         source,
         hint,

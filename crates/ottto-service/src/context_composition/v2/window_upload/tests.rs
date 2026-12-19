@@ -367,7 +367,7 @@ fn clock_state(nanos: i64) -> ScratchDir {
 
 fn refresh_at(dir: &Path, source: Source, now: i64, fetched: impl Into<FetchedHint>) -> Gate {
     Gate::refresh(
-        dir,
+        (dir, &PassClock::default()),
         || instant(now),
         source,
         fetched.into(),
@@ -396,7 +396,9 @@ fn interrupted_worker_keeps_high_across_slots_and_products() {
         old["gate"]["wall_clock"] = json!(fast + 1);
         write_json(&legacy, &old).unwrap();
         let run_path = dir.join("run.json");
-        assert!(begin_run(&dir, instant(start)).unwrap().is_some());
+        assert!(begin_run(&dir, instant(start), &PassClock::default())
+            .unwrap()
+            .is_some());
         assert_eq!(saved_mark(&dir), start);
         let off = Hint {
             labels_on_since: None,
@@ -417,7 +419,9 @@ fn interrupted_worker_keeps_high_across_slots_and_products() {
             "corrupt" => fs::write(&run_path, b"{").unwrap(),
             _ => {}
         }
-        assert!(begin_run(&dir, instant(corrected)).unwrap().is_some());
+        assert!(begin_run(&dir, instant(corrected), &PassClock::default())
+            .unwrap()
+            .is_some());
         let on = Hint {
             at: corrected,
             labels_on_since: Some(i128::from(corrected - 60_000_000_000)),
@@ -449,14 +453,14 @@ fn missing_or_corrupt_mark_waits_for_server_and_masks_off_period() {
         } else {
             fs::remove_file(&path).unwrap();
         }
-        sample_clock(&dir, instant(now - 1)).unwrap();
+        PassClock::default().sample_clock(&dir, instant(now - 1));
         let on = Hint {
             at: now,
             ..hint("a", 10)
         };
         let mut stats = SourceStats::default();
         let gate = Gate::refresh(
-            &dir,
+            (&dir, &PassClock::default()),
             || instant(now),
             SOURCE,
             on.into(),
@@ -489,14 +493,14 @@ fn interrupted_clock_write_waits_for_recovery_and_preserves_a_higher_mark() {
         let unrelated = dir.join("wall-clock.json.backup.tmp");
         fs::write(&temp, b"{").unwrap();
         fs::write(&unrelated, b"keep").unwrap();
-        sample_clock(&dir, instant(now + 1)).unwrap();
+        PassClock::default().sample_clock(&dir, instant(now + 1));
         assert!(temp.exists());
         assert_eq!(saved_mark(&dir), previous);
 
         let mut stats = SourceStats::default();
         SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
         let gate = Gate::refresh(
-            &dir,
+            (&dir, &PassClock::default()),
             || instant(now),
             SOURCE,
             Hint {
@@ -570,6 +574,78 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
             assert_eq!(out.counter_labels(&state, Some(instant(now + 2))), readable);
         });
     }
+}
+
+#[test]
+fn dangling_mark_and_failed_leftover_removal_defer_confirmation() {
+    let on = hint("a", 10);
+    let dir = clock_state(on.at);
+    let path = dir.join(CLOCK_FILE);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    let gate = refresh_at(&dir, SOURCE, on.at, on.clone());
+    assert!(gate.clock_unreadable);
+    assert_eq!(gate.labels_confirmed_at, None);
+    assert_eq!(fs::read_link(&path).unwrap(), Path::new("missing"));
+
+    fs::remove_file(&path).unwrap();
+    let leftover = dir.join("wall-clock.json.1.2.tmp");
+    fs::create_dir(&leftover).unwrap();
+    let gate = refresh_at(&dir, SOURCE, on.at, on);
+    assert!(gate.clock_unreadable);
+    assert_eq!(gate.labels_confirmed_at, None);
+    assert!(leftover.is_dir());
+}
+
+#[test]
+fn failed_clock_write_masks_both_products_even_after_a_successful_sample() {
+    let on = hint("a", 10);
+    let now = on.at;
+    let dir = clock_state(now);
+    install(&dir, Source::Codex, 0, true).unwrap();
+    let confirmed = refresh_at(&dir, SOURCE, now, on.clone());
+    assert_eq!(confirmed.labels_confirmed_at, Some(now));
+
+    let mut clock = PassClock {
+        write_path: Some(dir.join(CLOCK_FILE).join("blocked")),
+        ..Default::default()
+    };
+    clock.sample_clock(&dir, instant(now + 1));
+    assert!(clock.unreadable.get());
+    assert_eq!(saved_mark(&dir), now);
+    clock.write_path = None;
+
+    for source in [SOURCE, Source::Codex] {
+        let mut index = Index::new(0);
+        index.gate = Gate::refresh(
+            (&dir, &clock),
+            || instant(now + 2),
+            source,
+            on.clone().into(),
+            None,
+            None,
+            &mut SourceStats::default(),
+        )
+        .unwrap();
+        assert_eq!(saved_mark(&dir), now + 2);
+        assert_eq!(
+            index.gate.labels_confirmed_at,
+            (source == SOURCE).then_some(now)
+        );
+        let mut state = ParseState {
+            session: "session".into(),
+            ..Default::default()
+        };
+        index
+            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now + 2), 1, 100)
+            .unwrap();
+        with_sink(|out| {
+            assert!(out.counter(&mut state, false).is_some());
+            assert!(!out.counter_labels(&state, Some(instant(now + 3))));
+        });
+    }
+    let next = refresh_at(&dir, Source::Codex, now + 4, on);
+    assert_eq!(next.labels_confirmed_at, Some(now + 4));
 }
 
 #[test]
@@ -714,8 +790,8 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
     let tomorrow = now + 86_400_000_000_000;
     let ahead = now + 365 * 86_400_000_000_000;
     let dir = clock_state(now);
-    sample_clock(&dir, instant(ahead)).unwrap();
-    sample_clock(&dir, instant(now)).unwrap();
+    PassClock::default().sample_clock(&dir, instant(ahead));
+    PassClock::default().sample_clock(&dir, instant(now));
     assert_eq!(saved_mark(&dir), ahead);
     let bytes = fs::read(dir.join(CLOCK_FILE)).unwrap();
     *gate = refresh_at(&dir, SOURCE, now, live.clone());
@@ -754,12 +830,13 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
 #[test]
 fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
     use super::super::checkpoint::{IO_BYTES, SYNCED_DIRS};
-    let now = 1_000_000_000;
+    let now = 1_800_000_000_000_000_000;
     let dir = clock_state(now);
+    assert_eq!(fs::metadata(dir.join(CLOCK_FILE)).unwrap().len(), 29);
     for next in [now + 1, now + 600_000_000_000, now + 600_000_000_001] {
         SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
         let before = IO_BYTES.with(|io| io.get().1);
-        sample_clock(&dir, instant(next)).unwrap();
+        PassClock::default().sample_clock(&dir, instant(next));
         assert_eq!(saved_mark(&dir), next);
         // write_atomic credits bytes only after the temporary file sync.
         assert_eq!(
@@ -1272,6 +1349,7 @@ impl Example {
 
     fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
         let run = Run {
+            clock: &Default::default(),
             state_dir: self.dir.to_path_buf(),
             now: self.now,
             deadline: Instant::now() + Duration::from_secs(60),
@@ -2279,6 +2357,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     write_json(&path, &e.index).unwrap();
     e.relay.status = 200;
     let mut run = Run {
+        clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
         now: e.now,
         deadline: Instant::now() + Duration::from_secs(60),
@@ -2331,6 +2410,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     scope.save_shard(&path, id, 3).unwrap();
     logout(&e.dir);
     let run = Run {
+        clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
         now: e.now,
         deadline: Instant::now() + Duration::from_secs(60),

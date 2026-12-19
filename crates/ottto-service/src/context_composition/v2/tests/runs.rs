@@ -1,8 +1,12 @@
 //! The run gate, the run record, run health and upload metrics.
 
-use super::super::checkpoint::Backlog;
+use super::super::checkpoint::{Backlog, RunRecord};
 use super::super::health::{self, HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
 use super::*;
+
+fn begin_run(dir: &Path, now: OffsetDateTime) -> anyhow::Result<Option<RunRecord>> {
+    harvest::begin_run(dir, now, &Default::default())
+}
 
 /// A file created after the install, so its first run reads it whole as
 /// new bytes.

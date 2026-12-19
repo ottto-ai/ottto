@@ -112,6 +112,15 @@ fn receipts_keyed_by_destination_survive_another_accounts_upload() {
 
 #[test]
 fn unreadable_clock_allows_due_composition_uploads_with_counting_off() {
+    composition_with_failed_clock(false);
+}
+
+#[test]
+fn failed_clock_writes_allow_due_composition_uploads_with_counting_off() {
+    composition_with_failed_clock(true);
+}
+
+fn composition_with_failed_clock(fail_write: bool) {
     struct Off(Capture);
     impl Uploader for Off {
         fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
@@ -125,11 +134,19 @@ fn unreadable_clock_allows_due_composition_uploads_with_counting_off() {
 
     let now = base_now();
     for source in [Source::Claude, Source::Codex] {
-        let env = Env::new(&format!("unreadable-clock-{}", source.label()));
+        let mut env = Env::new(&format!("clock-{fail_write}-{}", source.label()));
         let path = env.state.join("wall-clock.json");
-        // A self-link fails on open even under a privileged test runner.
-        std::os::unix::fs::symlink("wall-clock.json", &path).unwrap();
-        assert!(begin_run(&env.state, now).unwrap().is_some());
+        if fail_write {
+            // Read a real mark but force every atomic replacement to rename
+            // onto a directory, even under a privileged test runner.
+            fs::write(&path, br#"{"nanos":1}"#).unwrap();
+            let blocked = env.state.join("blocked");
+            fs::create_dir(&blocked).unwrap();
+            env.clock.write_path = Some(blocked);
+        } else {
+            std::os::unix::fs::symlink("wall-clock.json", &path).unwrap();
+        }
+        assert!(begin_run(&env.state, now, &env.clock).unwrap().is_some());
         write_session(&env, source, "a", now.date());
         let mut off = Off(Capture::default());
         let stats = env.run(source, now, Some(&mut off));
@@ -148,7 +165,11 @@ fn unreadable_clock_allows_due_composition_uploads_with_counting_off() {
             .files
             .values()
             .all(|cp| cp.parse.counts.is_empty()));
-        assert_eq!(fs::read_link(&path).unwrap(), Path::new("wall-clock.json"));
+        if fail_write {
+            assert_eq!(fs::read(&path).unwrap(), br#"{"nanos":1}"#);
+        } else {
+            assert_eq!(fs::read_link(&path).unwrap(), Path::new("wall-clock.json"));
+        }
         env.cleanup();
     }
 }

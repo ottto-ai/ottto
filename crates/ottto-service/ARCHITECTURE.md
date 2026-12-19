@@ -892,13 +892,14 @@ mark file makes the clock bound unknown. The worker waits for usable server
 time, counts `clock_recovered` and raises the mark to at least that time plus
 24 hours before removing leftover files and syncing the directory.
 
-If an I/O error prevents reading the mark, the worker counts
-`clock_unreadable` and leaves the file untouched. Ordinary composition
-continues. Until the mark is readable again, the worker defers new label
-confirmations and masks custom names on session-day reads and uploads.
+Each failed clock sample counts `clock_unreadable`, including lock, scan,
+read, write, cleanup and sync errors. An unreadable mark stays untouched.
+Ordinary composition and sampling continue. For the rest of the run, even
+if a later sample succeeds, both products defer new label confirmations
+and mask custom names on session-day reads and uploads.
 If an earlier attempt froze readable names, the sender waits for a fresh
 hint and freezes a higher revision with those names masked. Existing
-confirmation times survive the read error.
+confirmation times survive the sampling error.
 
 At first confirmation, the worker caps the mark in memory at the confirming
 hint's server time plus 24 hours after checking the source, binding and gate.

@@ -524,7 +524,8 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let record = begin_run(&dir, now)?;
+    let clock = window_upload::PassClock::default();
+    let record = begin_run(&dir, now, &clock)?;
     // Read only the non-secret destination metadata needed to fence health.
     // Keychain access and all scanning setup follow the durable attempts.
     let device = ottto_core::FileDeviceStore::default()
@@ -556,6 +557,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         &machine_id,
     );
     let mut run = Run {
+        clock: &clock,
         start_verdicts: crate::snapshots::start_verdict_store::load(
             support_dir,
             &start_destination,
@@ -596,11 +598,11 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             .ok();
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
         let fetched = match relay_token.as_deref() {
-            Some(token) => client_uploader::fetch_hint(&dir, || {
+            Some(token) => client_uploader::fetch_hint(&dir, &clock, || {
                 crate::snapshot_sync::small_source_upload(snapshot_source, || {
                     client.get_activity_hint(token)
                 })
-            })?,
+            }),
             None => None,
         };
         if !harvest_allowed(
@@ -621,6 +623,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
         let mut uploader = relay_token.map(|token| ClientUploader {
+            clock: &clock,
             state_dir: &dir,
             source: snapshot_source,
             first: Some(fetched),
@@ -685,7 +688,11 @@ pub(super) fn begin_run_health(
 /// the run starts fresh; a record that does not read or has another schema
 /// counts the day's budget as spent. `last_run_day` is still written, so a
 /// build with the once-a-day gate runs no more that day.
-pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRecord>> {
+pub(super) fn begin_run(
+    dir: &Path,
+    now: OffsetDateTime,
+    clock: &window_upload::PassClock,
+) -> Result<Option<RunRecord>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
     let mut record = match read_json::<RunRecord>(&path) {
@@ -710,7 +717,7 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
     record.last_run_day = Some(today);
     record.last_run_started = Some(now.unix_timestamp());
     super::checkpoint::create_dir_durable(dir)?;
-    window_upload::sample_clock(dir, now)?;
+    clock.sample_clock(dir, now);
     if record.repair_day != today {
         record.repair_day = today;
         record.repair_used = 0;
@@ -932,6 +939,7 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // -------------------------------------------------------------------------
 
 pub(super) struct Run<'a> {
+    pub(super) clock: &'a window_upload::PassClock,
     pub(super) state_dir: PathBuf,
     pub(super) now: OffsetDateTime,
     pub(super) deadline: Instant,

@@ -459,9 +459,10 @@ each advance immediately. If the file is missing, damaged or accompanied
 by a temporary file from an interrupted save, the Mac waits for server
 time and raises the saved time to at least 24 hours after it. This can
 hide up to a day of names. If the Mac cannot read the file, it leaves
-the file untouched. Ordinary composition continues. Until the file is
-readable again, the Mac defers new label confirmations and masks custom
-tool names in session-day counts and uploads, including retries.
+the file untouched. If any clock sample fails, including a failed save,
+ordinary composition continues. Both products defer new label confirmations
+and mask custom tool names in session-day counts and uploads, including
+retries, for the rest of that pass.
 
 When the Mac first confirms the setting, it limits the saved time for
 that decision to 24 hours after the server time in the same response.

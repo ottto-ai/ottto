@@ -11,6 +11,7 @@ fn composition_reply(body: &'static str) -> (UploadResult, bool) {
     let state = crate::test_scratch::private_dir("composition-upload-reply");
     let (client, server) = crate::snapshot_client::config_upload_backend(body);
     let mut uploader = super::ClientUploader {
+        clock: &Default::default(),
         state_dir: &state,
         source: super::SnapshotSource::ClaudeCode,
         client: &client,
@@ -66,4 +67,21 @@ fn composition_newer_capture_reply_still_acks() {
     assert_eq!(result.outcome, UploadOutcome::Uploaded);
     assert_eq!(result.receipt.unwrap().rows_written, Some(0));
     assert!(acked);
+}
+
+#[test]
+fn failed_clock_locks_do_not_discard_a_hint() {
+    let dir = crate::test_scratch::private_dir("hint-clock");
+    let missing = dir.join("missing");
+    let hint = super::fetch_hint(&missing, &Default::default(), || {
+        crate::snapshot_client::decode_activity_hint(serde_json::json!({
+            "source":"claude_code", "server_time":"1970-01-13T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"1970-01-13T00:05:00Z"
+        }))
+    })
+    .unwrap();
+    assert_eq!(hint.source, "claude_code");
+    std::fs::remove_dir_all(dir).unwrap();
 }

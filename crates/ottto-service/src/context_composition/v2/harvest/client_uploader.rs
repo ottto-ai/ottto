@@ -14,15 +14,17 @@ use time::OffsetDateTime;
 // brackets a period in which the Mac clock may have moved.
 pub(super) fn fetch_hint(
     dir: &Path,
+    clock: &window_upload::PassClock,
     fetch: impl FnOnce() -> Result<ActivityHintResponse>,
-) -> Result<Option<ActivityHintResponse>> {
-    window_upload::sample_clock(dir, OffsetDateTime::now_utc())?;
+) -> Option<ActivityHintResponse> {
+    clock.sample_clock(dir, OffsetDateTime::now_utc());
     let hint = fetch().ok();
-    window_upload::sample_clock(dir, OffsetDateTime::now_utc())?;
-    Ok(hint)
+    clock.sample_clock(dir, OffsetDateTime::now_utc());
+    hint
 }
 
 pub(super) struct ClientUploader<'a> {
+    pub(super) clock: &'a window_upload::PassClock,
     pub(super) state_dir: &'a Path,
     pub(super) source: SnapshotSource,
     pub(super) device: Option<&'a ottto_core::LocalDeviceBinding>,
@@ -41,9 +43,9 @@ impl Uploader for ClientUploader<'_> {
     fn window_hint(&mut self) -> Result<window_upload::FetchedHint> {
         let hint = match self.first.take() {
             Some(first) => first,
-            None => fetch_hint(self.state_dir, || {
+            None => fetch_hint(self.state_dir, self.clock, || {
                 self.client.get_activity_hint(&self.relay_token)
-            })?,
+            }),
         };
         let Some(h) = hint.filter(|h| h.source == self.source.api_slug()) else {
             return Ok(Default::default());
