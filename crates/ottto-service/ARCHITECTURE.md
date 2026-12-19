@@ -888,10 +888,15 @@ worker samples the Mac's clock. Under the composition directory lock, it
 saves each rise immediately by syncing a temporary file, renaming it
 and syncing the directory. The stored mark never decreases. Legacy install
 and run marks are ignored. A missing or corrupt mark or a leftover temporary
-mark file makes the clock bound unknown. The worker waits for usable server
-time. If no mark or temporary file exists, neither product has a destination
-or label history and the clocks agree within ten minutes, it saves the later
-time and counts `clock_first_install`. Otherwise it counts `clock_recovered`
+mark file makes the clock bound unknown. While waiting for usable server
+time, the worker keeps the highest local sample of the pass in memory.
+With no mark or temporary file, it checks both products' install records
+and indexes for counting history under the same lock. A counting era in
+either index rules out first use. If an index or install record is missing,
+any remaining scope files for that product also rule it out.
+On first use, if both the current local time and the pass high are within
+ten minutes of server time, the worker saves the later of the pass high
+and server time and counts `clock_first_install`. Otherwise it counts `clock_recovered`
 and raises the mark to at least server time plus 24 hours before removing
 leftover files and syncing the directory.
 

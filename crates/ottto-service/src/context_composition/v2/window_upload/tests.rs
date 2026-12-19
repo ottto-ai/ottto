@@ -487,6 +487,63 @@ fn first_install_uses_later_clock_and_keeps_new_names() {
 }
 
 #[test]
+fn first_install_keeps_fast_pre_fetch_sample_across_clock_correction() {
+    let now = server_nanos("1970-01-11T12:00:00Z").unwrap();
+    let minute = 60_000_000_000;
+    let born = now + 4 * minute;
+    for (fast, expected, counter, after, last) in [
+        (
+            now + 5 * minute + 1,
+            now + 5 * minute + 1,
+            "clock_first_install",
+            "1970-01-11T12:05:30Z",
+            "1970-01-11T12:06:00Z",
+        ),
+        (
+            now + 11 * minute,
+            clock_limit(now),
+            "clock_recovered",
+            "1970-01-12T12:00:01Z",
+            "1970-01-12T12:00:02Z",
+        ),
+    ] {
+        let dir = ScratchDir::new("first-correction");
+        // Ordinary composition already ran. Discovery can read the new file from zero.
+        let scan = instant(now).unix_timestamp() - 60;
+        install(&dir, SOURCE, scan, false).unwrap();
+        let mut index = Index::new(scan);
+        index.last_scan_started = Some(scan);
+        write_json(&index_path(&dir, SOURCE), &index).unwrap();
+
+        let clock = PassClock::default();
+        clock.sample_clock(&dir, instant(fast));
+        clock.sample_clock(&dir, instant(now));
+        assert!(!dir.join(CLOCK_FILE).exists());
+        let mut stats = SourceStats::default();
+        let on = Hint {
+            at: now,
+            ..hint("a", 10)
+        };
+        let gate = Gate::refresh(
+            (&dir, &clock),
+            || instant(now),
+            SOURCE,
+            on.into(),
+            None,
+            None,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(stats.windows[counter], 1);
+        assert_eq!(saved_mark(&dir), expected);
+        assert_eq!(gate.labels_confirmed_at, Some(expected));
+        assert!(born > gate.since_nanos);
+        // The file and its 12:05 line predate confirmation on the fast clock.
+        assert_deferred_names(gate, born, "1970-01-11T12:05:00Z", after, last);
+    }
+}
+
+#[test]
 fn first_install_recovers_with_large_skew_or_leftover_mark() {
     let on = hint("a", 10);
     for skew in [-600_000_000_001, 0, 600_000_000_001] {
@@ -526,6 +583,43 @@ fn lost_mark_recovers_after_other_product_confirmed_even_after_logout() {
         assert_eq!(stats.windows["clock_recovered"], 1);
         assert_eq!(saved_mark(&e.dir), clock_limit(on.at));
     }
+}
+
+#[test]
+fn missing_install_recovers_from_counting_index_without_any_scopes() {
+    let on = hint("b", 12);
+    for next in [Source::Codex, SOURCE] {
+        let dir = clock_state(on.at);
+        let gate = refresh_at(&dir, SOURCE, on.at, hint("a", 12));
+        let mut index = Index::new(0);
+        gate.restore_check(&mut index);
+        assert!(index.window_check_era.is_some());
+        write_json(&index_path(&dir, SOURCE), &index).unwrap();
+        fs::remove_file(install_path(&dir, SOURCE.label())).unwrap();
+        fs::remove_file(dir.join(CLOCK_FILE)).unwrap();
+        install(&dir, next, 0, false).unwrap();
+        let mut stats = SourceStats::default();
+        let gate = refresh_with_stats(&dir, next, on.at, on.clone(), &mut stats);
+        assert_eq!(stats.windows["clock_recovered"], 1);
+        assert!(!stats.windows.contains_key("clock_first_install"));
+        assert_eq!(saved_mark(&dir), clock_limit(on.at));
+        assert_eq!(gate.labels_confirmed_at, Some(clock_limit(on.at)));
+    }
+}
+
+#[test]
+fn missing_install_and_index_recover_when_peer_checkpoints_survive() {
+    let mut e = Example::new(|_| {});
+    assert!(e.pass(true));
+    assert!(!index_path(&e.dir, SOURCE).exists());
+    fs::remove_file(install_path(&e.dir, SOURCE.label())).unwrap();
+    fs::remove_file(e.dir.join(CLOCK_FILE)).unwrap();
+    install(&e.dir, Source::Codex, 0, false).unwrap();
+    let on = hint("b", 12);
+    let mut stats = SourceStats::default();
+    refresh_with_stats(&e.dir, Source::Codex, on.at, on.clone(), &mut stats);
+    assert_eq!(stats.windows["clock_recovered"], 1);
+    assert_eq!(saved_mark(&e.dir), clock_limit(on.at));
 }
 
 #[test]

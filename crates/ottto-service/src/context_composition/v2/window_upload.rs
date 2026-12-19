@@ -3,8 +3,8 @@ use super::checkpoint::{
     file_identity, install_path, read_json, write_json, Index, InstallRecord, ParseState,
 };
 use super::file::{LineSink, Source};
-use super::harvest::{state_dir, Mode, Run, SourceStats};
-use super::scope::{scope_path, Scope, ScopeInfo, ShardRef};
+use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
+use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
 use crate::context_counter::{DaySums, Window};
 use crate::snapshot_client::{
@@ -482,6 +482,7 @@ enum ClockSample {
 // Continue sampling so later rises still reach the next worker.
 #[derive(Default)]
 pub(super) struct PassClock {
+    high: Cell<Option<i64>>,
     unreadable: Cell<bool>,
     #[cfg(test)]
     pub(super) write_path: Option<PathBuf>,
@@ -567,6 +568,9 @@ impl PassClock {
         stats: &mut SourceStats,
     ) -> Result<ClockSample> {
         let now = i64::try_from(now)?;
+        // A pre-fetch sample can precede both the first server time and a clock correction.
+        let high = now.max(self.high.get().unwrap_or(now));
+        self.high.set(Some(high));
         let path = dir.join(CLOCK_FILE);
         let (previous, missing) = read_clock(&path)?;
         let mut leftovers = Vec::new();
@@ -585,10 +589,11 @@ impl PassClock {
                 if missing
                     && leftovers.is_empty()
                     && now.abs_diff(server) <= FIRST_INSTALL_SKEW_NS
+                    && high.abs_diff(server) <= FIRST_INSTALL_SKEW_NS
                     && gate.first_install(dir, source)
                 {
                     stats.count("clock_first_install", 1);
-                    now.max(server)
+                    high.max(server)
                 } else {
                     stats.count("clock_recovered", 1);
                     clock_limit(server).max(previous.unwrap_or(i64::MIN))
@@ -610,6 +615,52 @@ impl PassClock {
     }
 }
 
+// Read only the counting fields into memory, even for a large ordinary pin index.
+fn unused_index(dir: &Path, source: Source, installed: bool) -> bool {
+    #[derive(Deserialize)]
+    struct History {
+        schema: u32,
+        window_check_era: Option<u64>,
+        window_check: Option<(u64, i64)>,
+        #[serde(default)]
+        last_window_ms: u64,
+        owed_windows: Option<serde::de::IgnoredAny>,
+    }
+    let path = index_path(dir, source);
+    match read_json::<History>(&path) {
+        // restore_check records the era whenever counting starts, even with labels off.
+        Ok(Some(index)) => {
+            if index.schema != super::STATE_SCHEMA
+                || index.window_check_era.is_some()
+                || index.window_check.is_some()
+                || index.last_window_ms != 0
+                || index.owed_windows.is_some()
+            {
+                return false;
+            }
+            if installed {
+                return true;
+            }
+        }
+        Ok(None) if absent(&path) => {}
+        _ => return false,
+    }
+    // A scope can commit before the index. With either witness missing,
+    // reject orphaned state by filename without opening any shards.
+    let scopes = dir.join("scopes");
+    let Ok(mut entries) = fs::read_dir(&scopes) else {
+        return absent(&scopes);
+    };
+    let prefix = scope_file_stem(source, "");
+    entries.all(|entry| {
+        entry.is_ok_and(|e| {
+            !e.file_name()
+                .as_encoded_bytes()
+                .starts_with(prefix.as_bytes())
+        })
+    })
+}
+
 impl Gate {
     fn first_install(&self, dir: &Path, source: Source) -> bool {
         // observe_at records every destination in latest, even with labels off.
@@ -620,17 +671,20 @@ impl Gate {
                 && !gate.counting()
                 && !gate.confirmed
         };
+        if !unused(self) {
+            return false;
+        }
         let other = match source {
             Source::Claude => Source::Codex,
             Source::Codex => Source::Claude,
         };
         let path = install_path(dir, other.label());
-        unused(self)
-            && match read_json::<InstallRecord>(&path) {
-                Ok(Some(saved)) => unused(&saved.gate),
-                Ok(None) => absent(&path),
-                Err(()) => false,
-            }
+        let installed = match read_json::<InstallRecord>(&path) {
+            Ok(Some(saved)) if unused(&saved.gate) => true,
+            Ok(None) if absent(&path) => false,
+            _ => return false,
+        };
+        unused_index(dir, source, true) && unused_index(dir, other, installed)
     }
 
     // Existing installations from before session-day counting only have a
