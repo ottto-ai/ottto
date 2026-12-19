@@ -425,6 +425,11 @@ fn shard_path(path: &Path, id: u16, generation: u64) -> PathBuf {
     path.with_extension(format!("s{id:03}.{generation}.zst"))
 }
 
+pub(super) struct ShardWrite {
+    pub(super) packed: u64,
+    pub(super) counts: u64,
+}
+
 impl Scope {
     /// Only the shard selected by changed bytes is read.
     pub(super) fn load_shard(&mut self, path: &Path, id: u16) -> Result<(), ()> {
@@ -450,7 +455,7 @@ impl Scope {
         path: &Path,
         id: u16,
         generation: u64,
-    ) -> std::io::Result<u64> {
+    ) -> std::io::Result<ShardWrite> {
         let file = shard_path(path, id, generation);
         #[derive(Serialize)]
         struct ShardRef<'a> {
@@ -468,7 +473,17 @@ impl Scope {
         )?;
         let sha = file_sha(&file)?;
         self.shards.insert(id, self::ShardRef { generation, sha });
-        Ok(bytes)
+        let counts = self
+            .files
+            .values()
+            .map(|cp| &cp.parse.counts)
+            .filter(|records| !records.is_empty())
+            .map(super::checkpoint::json_bytes)
+            .sum();
+        Ok(ShardWrite {
+            packed: bytes,
+            counts,
+        })
     }
 
     /// Called under the worker lease before staging the first replacement.

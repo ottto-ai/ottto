@@ -1566,15 +1566,17 @@ impl Example {
             let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
                 .unwrap()
                 .unwrap();
-            stats.state_bytes += super::super::upload::upload_scope(
-                &self.dir,
-                SOURCE,
-                &scope,
-                &mut target,
-                run.now,
-                aggregate::Window::ending(aggregate::day_of(run.now.date())),
-            )
-            .state_bytes;
+            stats.record_ack(
+                super::super::upload::upload_scope(
+                    &self.dir,
+                    SOURCE,
+                    &scope,
+                    &mut target,
+                    run.now,
+                    aggregate::Window::ending(aggregate::day_of(run.now.date())),
+                )
+                .ack,
+            );
         }
         send(&run, SOURCE, &mut self.index, &mut target, &mut stats);
         (stats, target.details_enabled)
@@ -1803,7 +1805,24 @@ fn changed_stamp_masks_before_freezing() {
     });
     let live = e.relay.live.as_mut().unwrap();
     live.labels_on_since = Some(1);
-    e.run(false);
+    let stats = e.run(false);
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    let id = shard_id(KEY);
+    let shard = path.with_extension(format!("s{id:03}.{}.zst", scope.shards[&id].generation));
+    assert_eq!(
+        stats.session_writes.session_shards,
+        fs::metadata(shard).unwrap().len()
+    );
+    scope.load_shard(&path, id).unwrap();
+    assert_eq!(
+        stats.session_writes.counts_uncompressed,
+        serde_json::to_vec(&scope.files[KEY].parse.counts)
+            .unwrap()
+            .len() as u64
+    );
     assert_eq!(e.relay.bodies.len(), 1);
     assert!(!e.relay.bodies[0].to_string().contains("masked_name"));
     assert_eq!(
@@ -2524,7 +2543,14 @@ fn counted_writes_match_atomic_bytes_on_retry_and_refresh() {
         let stats = e.execute(false, Some(true)).0;
         let after = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         assert_eq!(stats.state_bytes, after - before);
+        if pass == 2 {
+            // The ordinary stale upload rewrites an existing frozen ack.
+            assert_eq!(stats.session_writes.ack_packed, stats.state_bytes);
+            assert!(stats.session_writes.frozen > 0);
+            assert!(stats.session_writes.receipts > 0);
+        }
         if pass == 1 {
+            assert!(stats.session_days(SOURCE).contains(" feature_bytes=0 "));
             assert_eq!(stats.state_bytes, 0);
         } else {
             assert!(stats.state_bytes > 0);
