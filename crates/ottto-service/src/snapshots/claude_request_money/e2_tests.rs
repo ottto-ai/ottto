@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 
+mod e2_advisor_move_tests;
+
 pub(super) const ROOT: &str = "a0000000-0000-4000-8000-00000000000a";
 /// Birth of the first file; `complete_api_row` reports this hour.
 const T0: &str = "2026-08-02T07:00:00Z";

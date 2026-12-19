@@ -4767,6 +4767,7 @@ mod state_v2_money_tests {
     include!("state_v2_money_tests.rs");
 }
 
+mod e2_pipeline_advisor_twin_tests;
 mod evidence_chunk_tests;
 
 #[cfg(unix)]
