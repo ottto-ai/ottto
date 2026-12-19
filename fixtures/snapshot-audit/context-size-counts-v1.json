@@ -1,0 +1,164 @@
+{
+  "schema": "context-size-counts-v1",
+  "contract": "Synthetic session item member and expected SESSION event values in key order. Optional fields are omitted; an explicit null is read as absent. Each equivalent_wire case patches its named base and must yield the same stored body. Missing row values are SQL NULL. For each off_contract case, apply member_set or replace the named fields of the indexed cell. Admission clears the whole member and records reason.",
+  "member": {
+    "schema_version": 1,
+    "bust_requests": 0,
+    "cells": [
+      {
+        "bucket_start": "2026-10-01T00:00:00Z",
+        "model": "gpt-5",
+        "requests": 1,
+        "prefix_tokens": 1024,
+        "cache_read_tokens": 0,
+        "write_5m_tokens": 0,
+        "write_1h_tokens": 1024,
+        "output_tokens": 250
+      },
+      {
+        "bucket_start": "2026-09-30T23:00:00Z",
+        "model": "claude-opus-4-5",
+        "context_bucket": "long",
+        "size_band": "200_300k",
+        "requests": 2,
+        "prefix_tokens": 480000,
+        "cache_read_tokens": 420000,
+        "write_5m_tokens": 56000,
+        "write_1h_tokens": 0,
+        "output_tokens": 3500
+      }
+    ]
+  },
+  "stored_rows": [
+    {
+      "event_type": "context_size",
+      "event_key": "2026-09-30T23:00:00Z|long|200_300k|claude-opus-4-5",
+      "occurred_at": "2026-09-30T23:00:00Z",
+      "request_count": 2,
+      "model": "claude-opus-4-5",
+      "context_bucket": "long",
+      "size_band": "200_300k",
+      "prefix_tokens": 480000,
+      "cache_read_tokens": 420000,
+      "write_5m_tokens": 56000,
+      "write_1h_tokens": 0,
+      "output_tokens": 3500
+    },
+    {
+      "event_type": "context_size",
+      "event_key": "2026-10-01T00:00:00Z|-|-|gpt-5",
+      "occurred_at": "2026-10-01T00:00:00Z",
+      "request_count": 1,
+      "model": "gpt-5",
+      "prefix_tokens": 1024,
+      "cache_read_tokens": 0,
+      "write_5m_tokens": 0,
+      "write_1h_tokens": 1024,
+      "output_tokens": 250
+    },
+    {
+      "event_type": "context_size",
+      "event_key": "cover",
+      "occurred_at": "2026-09-30T23:00:00Z",
+      "source_version": "context_size_counts:v1",
+      "bust_requests": 0
+    }
+  ],
+  "without_bust_requests": {
+    "schema_version": 1,
+    "cells": [
+      {
+        "bucket_start": "2026-09-30T23:00:00Z",
+        "model": "claude-opus-4-5",
+        "context_bucket": "long",
+        "size_band": "200_300k",
+        "requests": 2,
+        "prefix_tokens": 480000,
+        "cache_read_tokens": 420000,
+        "write_5m_tokens": 56000,
+        "write_1h_tokens": 0,
+        "output_tokens": 3500
+      }
+    ]
+  },
+  "size_bands": [
+    "lt_100k",
+    "100_200k",
+    "200_300k",
+    "300_400k",
+    "400_500k",
+    "500_600k",
+    "600_700k",
+    "700_800k",
+    "800_900k",
+    "900k_plus"
+  ],
+  "equivalent_wire": [
+    {
+      "base": "member",
+      "cell": 0,
+      "set": {
+        "context_bucket": null
+      }
+    },
+    {
+      "base": "member",
+      "cell": 0,
+      "set": {
+        "size_band": null
+      }
+    },
+    {
+      "base": "without_bust_requests",
+      "member_set": {
+        "bust_requests": null
+      }
+    },
+    {
+      "base": "member",
+      "cell": 0,
+      "set": {
+        "bucket_start": "2026-10-01T02:00:00+02:00"
+      }
+    }
+  ],
+  "off_contract": [
+    {
+      "member_set": {
+        "schema_version": 2
+      },
+      "reason": "unknown_schema_version"
+    },
+    {
+      "cell": 0,
+      "set": {
+        "bucket_start": "2026-09-30T23:00:00Z",
+        "model": "claude-opus-4-5",
+        "context_bucket": "long",
+        "size_band": "200_300k"
+      },
+      "reason": "duplicate_key"
+    },
+    {
+      "cell": 1,
+      "set": {
+        "write_1h_tokens": 4001
+      },
+      "reason": "over_prefix"
+    },
+    {
+      "cell": 0,
+      "set": {
+        "requests": 0
+      },
+      "reason": "invalid_count"
+    },
+    {
+      "cell": 0,
+      "set": {
+        "model": "a|b"
+      },
+      "reason": "invalid_hour_or_model"
+    }
+  ]
+}
