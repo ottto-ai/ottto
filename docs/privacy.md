@@ -455,10 +455,13 @@ time the server says readable labels were last enabled and the time this
 Mac first confirmed that setting. To account for clock corrections, both
 products share one local file that remembers the latest time the Mac
 has seen at the start of a pass or when fetching settings. The Mac saves
-each advance immediately. If the file is missing, damaged or accompanied
-by a temporary file from an interrupted save, the Mac waits for server
-time and raises the saved time to at least 24 hours after it. This can
-hide up to a day of names. If the Mac cannot read the file, it leaves
+each advance immediately. When neither product has a history of session-day
+counting or label confirmation and no clock file or temporary copy exists,
+the Mac starts with the later of local and server time if the clocks agree
+within ten minutes. In all other cases of a missing file, damage or an
+interrupted save, the Mac waits for server time and sets the clock file
+to at least 24 hours after it. This can hide up to a day of names.
+If the Mac cannot read the file, it leaves
 the file untouched. If any clock sample fails, including a failed save,
 ordinary composition continues. Both products defer new label confirmations
 and mask custom tool names in session-day counts and uploads, including

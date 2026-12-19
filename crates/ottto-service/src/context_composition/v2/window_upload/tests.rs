@@ -453,10 +453,16 @@ fn interrupted_worker_keeps_high_across_slots_and_products() {
 
 #[test]
 fn first_install_uses_later_clock_and_keeps_new_names() {
-    let on = hint("a", 10);
+    let on = Hint {
+        at: server_nanos("1970-01-11T08:02:00Z").unwrap(),
+        ..hint("a", 10)
+    };
     for skew in [-3_000_000_000, 0, 600_000_000_000] {
         let dir = ScratchDir::new("first-clock");
         install(&dir, SOURCE, 0, false).unwrap();
+        if skew == 0 {
+            install(&dir, Source::Codex, 0, false).unwrap();
+        }
         let now = on.at + skew;
         let mark = now.max(on.at);
         let waiting = refresh_at(&dir, SOURCE, now, FetchedHint::default());
@@ -473,9 +479,9 @@ fn first_install_uses_later_clock_and_keeps_new_names() {
         assert_deferred_names(
             gate,
             now + 1,
-            "1970-01-10T23:59:59Z",
-            "1970-01-11T00:10:01Z",
-            "1970-01-11T00:10:02Z",
+            "1970-01-11T08:01:59Z",
+            "1970-01-11T08:12:01Z",
+            "1970-01-11T08:12:02Z",
         );
     }
 }
@@ -2196,6 +2202,8 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
         .unwrap();
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
+    // Even a timestamp ahead of confirmation cannot make the skipped bytes eligible.
+    with_sink(|out| assert!(!out.counter_labels(&state, Some(instant(born + 2)))));
     let mut fresh = ParseState {
         session: "new".into(),
         ..Default::default()
