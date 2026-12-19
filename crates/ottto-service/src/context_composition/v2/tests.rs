@@ -739,7 +739,7 @@ impl Env {
     /// No state yet: the test's first run is the install.
     fn uninstalled(name: &str) -> Self {
         let root = scratch(name);
-        let state = root.join("state");
+        let state = harvest::state_dir(&root);
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         Self {

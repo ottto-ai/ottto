@@ -710,7 +710,8 @@ impl Uploader for Relay {
 }
 
 struct Example {
-    dir: ScratchDir,
+    _support: ScratchDir,
+    dir: PathBuf,
     index: Index,
     relay: Relay,
     now: OffsetDateTime,
@@ -729,7 +730,8 @@ impl Example {
     fn new(edit: impl FnOnce(&mut Record)) -> Self {
         let (mut index, mut state) = counted();
         edit(&mut state.counts[0]);
-        let dir = ScratchDir::new("window-sender");
+        let support = ScratchDir::new("window-sender");
+        let dir = state_dir(&support);
         let path = scope_path(&dir, SOURCE, SCOPE);
         let mut scope = Scope::new(SCOPE, info());
         scope.generation = 1;
@@ -757,6 +759,7 @@ impl Example {
         };
         write_json(&install_path(&dir, SOURCE.label()), &record).unwrap();
         Self {
+            _support: support,
             dir,
             index,
             relay,
@@ -858,8 +861,9 @@ fn logout_after_commit_sends_nothing_for_a() {
 fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
     let mut e = Example::new(|_| {});
     // A separate open file description simulates another process.
-    let _handle = admission(&e.dir).unwrap();
-    let busy = File::open(e.dir.join("window-send.lock")).unwrap();
+    let path = admission_path(&e.dir).unwrap();
+    let _handle = admission(&path).unwrap();
+    let busy = File::open(path).unwrap();
     busy.lock_shared().unwrap();
     let before = ADMISSION_FAILED.load(Ordering::Relaxed);
     let limit = Duration::from_millis(50);
@@ -879,8 +883,57 @@ fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
 }
 
 #[test]
+fn logout_drains_both_the_replacement_and_the_displaced_lock() {
+    for hold_replacement in [true, false] {
+        let e = Example::new(|_| {});
+        let path = admission_path(&e.dir).unwrap();
+        let (cached, _) = admission(&path).unwrap();
+        let old = File::open(&path).unwrap();
+        old.lock_shared().unwrap();
+        fs::remove_file(&path).unwrap();
+        let replacement = File::create(&path).unwrap();
+        if hold_replacement {
+            old.unlock().unwrap();
+            replacement.lock_shared().unwrap();
+        }
+        let before = ADMISSION_FAILED.load(Ordering::Relaxed);
+        let limit = Duration::from_millis(50);
+        let start = Instant::now();
+        drop(credential_change(&e.dir, true, false, || Ok(Some("a".into())), limit).unwrap());
+        assert!(start.elapsed() >= limit);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(ADMISSION_FAILED.load(Ordering::Relaxed) > before);
+        let (current, previous) = admission(&path).unwrap();
+        assert!(previous.is_none());
+        assert!(!Arc::ptr_eq(&cached, &current));
+        assert_eq!(
+            current.identity,
+            file_identity(&replacement.metadata().unwrap())
+        );
+    }
+}
+
+#[test]
+fn replaced_admission_fences_one_upload_and_refreshes_the_handle() {
+    let mut e = Example::new(|_| {});
+    let path = admission_path(&e.dir).unwrap();
+    let (old, _) = admission(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    File::create(&path).unwrap();
+    assert_eq!(e.run(false).windows["fenced"], 1);
+    assert!(e.relay.bodies.is_empty());
+    let (current, previous) = admission(&path).unwrap();
+    assert!(previous.is_none());
+    assert!(!Arc::ptr_eq(&old, &current));
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
 fn logout_waits_at_transport_entry_on_both_attempts() {
-    for attempt in 1..=POST_ATTEMPTS {
+    assert_eq!(POST_ATTEMPTS, 2);
+    assert_eq!(ADMISSION_LIMIT, Duration::from_secs(31));
+    for attempt in 1..=2 {
         paused_logout(attempt);
     }
 }
@@ -910,13 +963,13 @@ fn paused_logout(attempt: u32) {
             // A POST owns only the shared admission lock. Wait for logout's
             // epoch write so a slow thread cannot look like a blocked logout.
             File::open(&dir).unwrap().try_lock().unwrap();
-            let path = dir.join("window-send.lock");
+            let path = admission_path(&dir).unwrap();
             assert!(File::open(&path).unwrap().try_lock().is_err());
-            let handle = admission(&dir).unwrap();
+            let (handle, _) = admission(&path).unwrap();
             let mut permissions = std::fs::metadata(&path).unwrap().permissions();
             permissions.set_readonly(true);
-            std::fs::set_permissions(path, permissions).unwrap();
-            assert!(Arc::ptr_eq(&handle, &admission(&dir).unwrap()));
+            std::fs::set_permissions(&path, permissions).unwrap();
+            assert!(Arc::ptr_eq(&handle, &admission(&path).unwrap().0));
             resume.send(()).unwrap();
             let until = Instant::now() + Duration::from_secs(10);
             loop {

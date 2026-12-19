@@ -1,5 +1,7 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
-use super::checkpoint::{install_path, read_json, write_json, Index, InstallRecord, ParseState};
+use super::checkpoint::{
+    file_identity, install_path, read_json, write_json, Index, InstallRecord, ParseState,
+};
 use super::file::{LineSink, Source};
 use super::harvest::{state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_path, Scope, ScopeInfo, ShardRef};
@@ -15,7 +17,7 @@ use serde_json::json;
 use serde_json::value::{to_raw_value, RawValue};
 use std::{
     collections::BTreeMap,
-    fs::File,
+    fs::{self, File},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -122,26 +124,61 @@ fn lock(dir: &Path) -> Result<File> {
 // state directory in each process, even if permissions change. flock belongs
 // to the open file description, so a local caller must never convert a lock
 // still held by another thread on the same handle.
-type Admission = Arc<Mutex<File>>;
+struct Admission {
+    file: Mutex<File>,
+    identity: (u64, u64),
+}
 
-fn admission(dir: &Path) -> io::Result<Admission> {
-    static FILES: Mutex<BTreeMap<PathBuf, Admission>> = Mutex::new(BTreeMap::new());
+fn admission_path(dir: &Path) -> io::Result<PathBuf> {
+    // Uninstall preserves the locks at the support root, outside the scan tree.
+    let support = dir
+        .ancestors()
+        .nth(2)
+        .filter(|root| state_dir(root) == dir)
+        .ok_or(ErrorKind::InvalidInput)?;
+    Ok(support.join(ottto_core::state_dir_lock::WINDOW_SEND_LOCK_FILE_NAME))
+}
+
+fn admission_current(path: &Path, handle: &Admission) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && file_identity(&meta) == handle.identity),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// Resolve under the directory lock. Return the displaced handle so a
+// credential change also waits for any lease on the unlinked file.
+fn admission(path: &Path) -> io::Result<(Arc<Admission>, Option<Arc<Admission>>)> {
+    static FILES: Mutex<BTreeMap<PathBuf, Arc<Admission>>> = Mutex::new(BTreeMap::new());
     let mut files = FILES
         .lock()
         .map_err(|_| io::Error::other("admission unavailable"))?;
-    if let Some(file) = files.get(dir) {
-        return Ok(file.clone());
+    if let Some(handle) = files.get(path)
+        && admission_current(path, handle)?
+    {
+        return Ok((handle.clone(), None));
     }
-    let path = dir.join("window-send.lock");
-    let file = match File::open(&path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            crate::locked_state_dir::open_private_lock_file(&path)
+            crate::locked_state_dir::open_private_lock_file(path)
         }
         existing => existing,
     }?;
-    let handle = Arc::new(Mutex::new(file));
-    files.insert(dir.to_owned(), handle.clone());
-    Ok(handle)
+    let handle = Arc::new(Admission {
+        identity: file_identity(&file.metadata()?),
+        file: Mutex::new(file),
+    });
+    if !admission_current(path, &handle)? {
+        return Err(io::Error::other("admission file changed"));
+    }
+    let previous = files.insert(path.to_owned(), handle.clone());
+    Ok((handle, previous))
 }
 
 struct UploadLease<'a>(MutexGuard<'a, File>);
@@ -163,9 +200,24 @@ const ADMISSION_LIMIT: Duration = SNAPSHOT_HTTP_READ_TIMEOUT
 // the current upload. Any lock error other than interruption ends the wait.
 fn wait_for_upload(dir: &Path, limit: Duration) -> io::Result<()> {
     let deadline = Instant::now() + limit;
-    let handle = admission(dir)?;
+    let path = admission_path(dir)?;
+    let (handle, previous) = admission(&path)?;
+    drain(&handle, deadline)?;
+    if let Some(old) = previous {
+        drain(&old, deadline)?;
+    }
+    if !admission_current(&path, &handle)? {
+        return Err(io::Error::other("admission file changed"));
+    }
+    if Instant::now() >= deadline {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn drain(handle: &Admission, deadline: Instant) -> io::Result<()> {
     loop {
-        match handle.try_lock() {
+        match handle.file.try_lock() {
             Ok(file) => match file.try_lock().map_err(io::Error::from) {
                 Ok(()) => return uninterrupted(|| file.unlock()),
                 Err(e) if e.kind() == ErrorKind::Interrupted && Instant::now() < deadline => {
@@ -1328,18 +1380,26 @@ impl Sender<'_> {
         Ok(delivery)
     }
 
-    fn admit<'a>(
+    fn admitted<T>(
         &self,
         run: &Run,
         source: Source,
-        target: &UploadTarget,
-        handle: &'a Admission,
-    ) -> Option<UploadLease<'a>> {
-        let (saved, _guard) = Gate::locked(run, source)?;
-        let file = handle.try_lock().ok()?;
+        target: &mut UploadTarget,
+        post: impl FnOnce(&mut UploadTarget) -> T,
+    ) -> Option<T> {
+        let (saved, guard) = Gate::locked(run, source)?;
+        let path = admission_path(&run.state_dir).ok()?;
+        let (handle, None) = admission(&path).ok()? else {
+            return None;
+        };
+        let file = handle.file.try_lock().ok()?;
         uninterrupted(|| file.lock_shared()).ok()?;
-        let lease = UploadLease(file);
-        self.permitted(&saved, target).then_some(lease)
+        let _lease = UploadLease(file);
+        if !admission_current(&path, &handle).ok()? || !self.permitted(&saved, target) {
+            return None;
+        }
+        drop(guard);
+        Some(post(target))
     }
 
     fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {
@@ -1424,19 +1484,15 @@ pub(super) fn send(
             let bytes = serde_json::to_vec(&body).ok()?;
             #[cfg(test)]
             tests::body_prepared(run);
-            let handle = admission(&run.state_dir).ok();
-            let Some(lease) = handle
-                .as_ref()
-                .and_then(|h| sender.admit(run, source, target, h))
-            else {
+            let Some(reply) = sender.admitted(run, source, target, |target| {
+                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
+                stats.count("pieces", keys.len());
+                stats.count("bytes", bytes.len());
+                target.uploader.post_windows(&bytes)
+            }) else {
                 stats.count("fenced", 1);
                 return None;
             };
-            stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
-            stats.count("pieces", keys.len());
-            stats.count("bytes", bytes.len());
-            let reply = target.uploader.post_windows(&bytes);
-            drop(lease);
             let Ok(reply) = reply else {
                 stop = true;
                 delivery.held = true;

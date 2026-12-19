@@ -852,8 +852,13 @@ Deleted custody selects fresh, under existing first-read/cutoff gates, with no A
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
 the current epoch. Both logout and account switch advance the epoch before
-replacing credentials. Each process reuses one admission file handle per
-state directory. The sender takes a shared lock under the directory lock
+replacing credentials. The daemon and its composition child process cache
+handles to `window-send.lock` at the support root. Uninstall keeps this
+empty lock file alongside the service lock. Under the composition directory
+lock, each process checks the handle's device and inode against the path.
+Replacement fences that upload and refreshes the handle. Logout and switch
+drain the current and displaced files within the same deadline.
+The sender takes a shared lock under the directory lock
 before checking the epoch and account. It releases the directory lock
 before the network call and holds admission through the final response.
 A transport failure permits one retry of the same compressed bytes.

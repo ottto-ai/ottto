@@ -419,7 +419,7 @@ fn remove_cleanup_targets(
             }
             continue;
         }
-        remove_cleanup_target(target, report);
+        remove_cleanup_target(target, support_dir, report);
     }
 }
 
@@ -812,19 +812,27 @@ fn claim_support_dir(
     SupportDirClaim::HeldByThisDaemon
 }
 
-/// Removes `dir`. A support directory's lock file stays, with the directory
-/// that holds it: unlinking it would let a restarted daemon create and take
-/// a fresh lock while a daemon holding the old inode still runs. `Ok(true)`
-/// when the lock file was kept.
-fn remove_dir_keeping_state_lock(dir: &Path) -> std::io::Result<bool> {
+/// Keep the daemon and composition worker lock inodes across cleanup. A
+/// restarted process must contend with a previous holder on the same file.
+/// Returns true when the directory was kept for a lock.
+fn remove_dir_keeping_state_lock(dir: &Path, support_dir: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
-        use crate::state_dir_lock::STATE_DIR_LOCK_FILE_NAME;
-        let lock = dir.join(STATE_DIR_LOCK_FILE_NAME);
-        if fs::symlink_metadata(&lock).is_ok_and(|meta| meta.is_file()) {
+        use crate::state_dir_lock::{STATE_DIR_LOCK_FILE_NAME, WINDOW_SEND_LOCK_FILE_NAME};
+        let locks: &[&str] = if dir == support_dir {
+            &[STATE_DIR_LOCK_FILE_NAME, WINDOW_SEND_LOCK_FILE_NAME]
+        } else {
+            &[STATE_DIR_LOCK_FILE_NAME]
+        };
+        if locks
+            .iter()
+            .any(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()))
+        {
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
-                if entry.file_name() == STATE_DIR_LOCK_FILE_NAME {
+                if locks.iter().any(|name| entry.file_name() == *name)
+                    && entry.file_type()?.is_file()
+                {
                     continue;
                 }
                 let path = entry.path();
@@ -845,19 +853,18 @@ fn remove_dir_keeping_state_lock(dir: &Path) -> std::io::Result<bool> {
     fs::remove_dir_all(dir).map(|()| false)
 }
 
-fn remove_cleanup_target(target: CleanupTarget, report: &mut CleanupReport) {
+fn remove_cleanup_target(target: CleanupTarget, support_dir: &Path, report: &mut CleanupReport) {
     let result = match target.kind {
         CleanupTargetKind::File => fs::remove_file(&target.path),
-        CleanupTargetKind::Directory => {
-            remove_dir_keeping_state_lock(&target.path).map(|kept_lock| {
+        CleanupTargetKind::Directory => remove_dir_keeping_state_lock(&target.path, support_dir)
+            .map(|kept_lock| {
                 if kept_lock {
                     report.warn(format!(
                         "kept the service lock file in {}",
                         target.path.display()
                     ));
                 }
-            })
-        }
+            }),
     };
 
     match result {
@@ -1066,6 +1073,27 @@ identifier:                 net.ottto.Companion
         assert!(result.cloud_credentials_untouched);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_keeps_the_worker_admission_lock_across_state_removal() {
+        use crate::state_dir_lock::{scratch, StateDirLock, WINDOW_SEND_LOCK_FILE_NAME};
+        let root = scratch("uninstall-worker-lock");
+        let support = root.join("Ottto");
+        let _daemon = StateDirLock::acquire(&support).unwrap();
+        let path = support.join(WINDOW_SEND_LOCK_FILE_NAME);
+        let worker = fs::File::create(&path).unwrap();
+        worker.lock_shared().unwrap();
+        let state = support.join("context_composition/v2");
+        fs::create_dir_all(&state).unwrap();
+        assert!(remove_dir_keeping_state_lock(&support, &support).unwrap());
+        assert!(!state.exists());
+        assert!(matches!(
+            fs::File::open(path).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Uninstall racing a restart: cleanup removes the old daemon's state but
     /// keeps the inode it holds, so a restarted daemon is refused for as long
     /// as the old one runs, even while it keeps writing recreated paths.
@@ -1097,6 +1125,7 @@ identifier:                 net.ottto.Companion
                 path: support.clone(),
                 kind: CleanupTargetKind::Directory,
             },
+            &support,
             &mut report,
         );
         assert!(report.failed_operations.is_empty(), "{report:?}");
