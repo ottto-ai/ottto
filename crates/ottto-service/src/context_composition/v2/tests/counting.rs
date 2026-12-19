@@ -1,10 +1,18 @@
 //! Pass-level consent and upload receipt isolation.
 use super::*;
 
+#[derive(Default)]
 struct Flip {
     hints: usize,
     payloads: Vec<Value>,
     session_days: Vec<Vec<u8>>,
+}
+
+pub(super) fn enabled() -> impl Uploader {
+    Flip {
+        hints: 4,
+        ..Default::default()
+    }
 }
 
 impl Uploader for Flip {
@@ -38,11 +46,7 @@ impl Uploader for Flip {
 fn labels_flip_with_paused_pass_never_sends_name() {
     let env = Env::new("counting-label-change");
     let now = base_now();
-    let mut uploader = Flip {
-        hints: 0,
-        payloads: Vec::new(),
-        session_days: Vec::new(),
-    };
+    let mut uploader = Flip::default();
     let path = env.root.join("p/session.jsonl");
     write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
     env.run(Source::Claude, now, Some(&mut uploader));
@@ -107,6 +111,20 @@ fn receipts_keyed_by_destination_survive_another_accounts_upload() {
     let saved = checkpoint::read_json::<Value>(&path).unwrap().unwrap();
     assert_ne!(saved["destination"], ack["destination"]);
     assert_eq!(saved["windows"], ack["windows"]);
+    env.cleanup();
+}
+
+#[test]
+fn counting_off_skips_replay_overlap_on_complete_append() {
+    let env = Env::new("no-replay-overlap");
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(Source::Claude, now, None);
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    let stats = env.run(Source::Claude, now, None);
+    assert!(stats.bytes_new > 0);
+    assert_eq!(stats.bytes_head, 0);
     env.cleanup();
 }
 
