@@ -16,13 +16,9 @@ pub(super) fn fetch_hint(
     dir: &Path,
     fetch: impl FnOnce() -> Result<ActivityHintResponse>,
 ) -> Result<Option<ActivityHintResponse>> {
-    window_upload::sample_clock(dir, OffsetDateTime::now_utc(), None)?;
+    window_upload::sample_clock(dir, OffsetDateTime::now_utc())?;
     let hint = fetch().ok();
-    window_upload::sample_clock(
-        dir,
-        OffsetDateTime::now_utc(),
-        hint.as_ref().map(|h| h.server_time.as_str()),
-    )?;
+    window_upload::sample_clock(dir, OffsetDateTime::now_utc())?;
     Ok(hint)
 }
 

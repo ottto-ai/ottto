@@ -54,7 +54,7 @@ pub(super) fn binding_current(
             .is_ok_and(|current| current.as_ref() == device && current.is_some())
 }
 
-// Server time can still bound the clock when the contract is absent or malformed.
+// Server time can still recover a lost mark when the contract is absent or malformed.
 #[derive(Default)]
 pub(super) struct FetchedHint {
     settings: Option<Hint>,
@@ -467,31 +467,60 @@ struct ClockMark {
     nanos: i64,
 }
 
-pub(super) fn sample_clock(dir: &Path, now: OffsetDateTime, server: Option<&str>) -> Result<()> {
+pub(super) fn sample_clock(dir: &Path, now: OffsetDateTime) -> Result<()> {
     let _guard = lock(dir)?;
     let mut stats = SourceStats::default();
     sample_locked(
         dir,
         now.unix_timestamp_nanos().try_into()?,
-        server.and_then(server_nanos),
+        None,
         &mut stats,
     )?;
     if stats.state_bytes > 0 {
-        eprintln!(
-            "session_days clock_bytes={} counts={:?}",
-            stats.state_bytes, stats.windows
-        );
+        eprintln!("session_days clock_bytes={}", stats.state_bytes);
     }
     Ok(())
 }
 
-// Both products hold the composition directory lock through read, file
-// sync, rename and directory sync. Ignore old product and run fields.
-// Without server time, leave a lost mark unknown until a hint can bound it.
+fn clock_limit(server: i64) -> i64 {
+    server.saturating_add(CLOCK_LEAD_LIMIT_NS)
+}
+
+// Only checkpoint::write_atomic's wall-clock.json.<pid>.<sequence>.tmp files.
+fn clock_temp(name: &str) -> bool {
+    let Some(suffix) = name
+        .strip_prefix(CLOCK_FILE)
+        .and_then(|s| s.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let Some((pid, sequence)) = suffix.strip_suffix(".tmp").and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
+}
+
+// Invalid JSON has no mark. Propagate I/O failures so a transient read error
+// cannot replace a valid higher mark with a lower recovery time.
+fn read_clock(path: &Path) -> io::Result<Option<i64>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_reader::<_, ClockMark>(io::BufReader::new(file)) {
+        Ok(mark) => Ok(Some(mark.nanos)),
+        Err(e) if e.is_io() => Err(e.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+// Both products hold the directory lock through sampling and durable cleanup.
 // A backward correction after a line is written but before the next
 // sample can still expose that one pre-opt-in name on a deferred first read.
-// With a clock over a day fast, a line dated beyond the 24-hour cap can
-// also become readable after correction because the cap drops that excess.
+// A crash or storage failure between sampling and durable save followed by
+// a backward clock step can expose that line's tool name on a deferred first read.
+// A line over a day fast can also become readable beyond the confirmation cap.
 fn sample_locked(
     dir: &Path,
     now: i64,
@@ -499,26 +528,32 @@ fn sample_locked(
     stats: &mut SourceStats,
 ) -> io::Result<Option<i64>> {
     let path = dir.join(CLOCK_FILE);
-    let previous = read_json::<ClockMark>(&path)
-        .ok()
-        .flatten()
-        .map(|m| m.nanos);
-    let cap = server.map(|at| at.saturating_add(CLOCK_LEAD_LIMIT_NS));
-    let mark = match (previous, cap) {
-        (Some(old), limit) => old.max(now).min(limit.unwrap_or(i64::MAX)),
-        (None, Some(limit)) => {
-            stats.count("clock_recovered", 1);
-            limit
+    let previous = read_clock(&path)?;
+    let mut leftovers = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(clock_temp) {
+            leftovers.push(entry.path());
         }
-        (None, None) => return Ok(None),
+    }
+    let mark = match previous {
+        Some(old) if leftovers.is_empty() => old.max(now),
+        _ => {
+            let Some(server) = server else {
+                return Ok(None);
+            };
+            stats.count("clock_recovered", 1);
+            clock_limit(server).max(previous.unwrap_or(i64::MIN))
+        }
     };
     if previous != Some(mark) {
-        stats.state_bytes += write_json(&path, &ClockMark { nanos: mark }).inspect_err(|_| {
-            // A later worker must not mistake a stale file for a saved rise.
-            if fs::remove_file(&path).is_ok() {
-                let _ = super::checkpoint::sync_dir(dir);
-            }
-        })?;
+        stats.state_bytes += write_json(&path, &ClockMark { nanos: mark })?;
+    }
+    if !leftovers.is_empty() {
+        for leftover in leftovers {
+            fs::remove_file(leftover)?;
+        }
+        super::checkpoint::sync_dir(dir)?;
     }
     Ok(Some(mark))
 }
@@ -549,8 +584,11 @@ impl Gate {
             None,
             &mut stats,
         );
-        if stats.state_bytes > 0 {
-            eprintln!("session_days disabled=1 state_bytes={}", stats.state_bytes);
+        if stats.state_bytes > 0 || !stats.windows.is_empty() {
+            eprintln!(
+                "session_days disabled=1 state_bytes={} counts={:?}",
+                stats.state_bytes, stats.windows
+            );
         }
     }
 
@@ -580,12 +618,12 @@ impl Gate {
         self.labels_confirmed_at = None;
     }
 
-    fn observe_at(&mut self, h: Hint, now: i64, confirmed_at: Option<i64>) {
+    fn observe_at(&mut self, h: Hint, now: i64) {
         if h.destination != self.current.destination
             || h.labels_on_since != self.current.labels_on_since
         {
             self.confirmed = false;
-            self.labels_confirmed_at = h.labels_on_since.and(confirmed_at);
+            self.labels_confirmed_at = None;
         }
         if h.destination != self.current.destination {
             self.epoch = self.epoch.saturating_add(1);
@@ -680,9 +718,14 @@ impl Gate {
         {
             return None;
         }
+        let server = hint.server_time.filter(|at| {
+            gate.latest
+                .get(&expected.destination)
+                .is_none_or(|latest| at >= latest)
+        });
         let mut dirty = gate.ensure_era().ok()?;
         let now = clock().unix_timestamp_nanos().try_into().ok()?;
-        let mark = sample_locked(dir, now, hint.server_time, stats).ok()?;
+        let mark = sample_locked(dir, now, server, stats).ok()?;
         dirty |= gate.update(hint, mark, now);
         if dirty {
             stats.state_bytes += write_json(&path, &saved).ok()?;
@@ -691,13 +734,8 @@ impl Gate {
     }
 
     fn update(&mut self, fetched: FetchedHint, mark: Option<i64>, now: i64) -> bool {
-        let confirmed_at = mark.map(|at| at.max(now));
         let mut dirty = false;
-        // A legacy gate can confirm on load only with a known lower bound.
-        if self.current.labels_on_since.is_some() && self.labels_confirmed_at.is_none() {
-            self.labels_confirmed_at = confirmed_at;
-            dirty = confirmed_at.is_some();
-        }
+        let fresh = fetched.settings.is_some();
         if let Some(hint) = fetched.settings {
             let persisted = |gate: &Self, destination: &str| {
                 (
@@ -710,8 +748,23 @@ impl Gate {
                 )
             };
             let before = persisted(self, &hint.destination);
-            self.observe_at(hint, now, confirmed_at);
+            self.observe_at(hint, now);
             dirty |= before != persisted(self, &self.current.destination);
+        }
+        if self.active()
+            && self.current.labels_on_since.is_some()
+            && self.labels_confirmed_at.is_none()
+            && let Some(mark) = mark
+        {
+            // Only the confirming hint can cap the mark. A legacy gate
+            // loaded without a fresh hint keeps the full known bound.
+            let bound = if fresh {
+                mark.min(clock_limit(self.current.at))
+            } else {
+                mark
+            };
+            self.labels_confirmed_at = Some(now.max(bound));
+            dirty = true;
         }
         dirty
     }

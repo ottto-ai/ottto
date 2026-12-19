@@ -455,16 +455,23 @@ time the server says readable labels were last enabled and the time this
 Mac first confirmed that setting. To account for clock corrections, both
 products share one local file that remembers the latest time the Mac
 has seen at the start of a pass or when fetching settings. The Mac saves
-each change immediately. It caps that time at 24 hours after the server
-time when available. If the file is missing or unreadable, the Mac starts
-at that cap, which can hide up to a day of names. First confirmation uses
-the later of that time and the Mac's current time.
+each advance immediately. If the file is missing, damaged or accompanied
+by a temporary file from an interrupted save, the Mac waits for server
+time and raises the saved time to at least 24 hours after it. This can
+hide up to a day of names.
+
+When the Mac first confirms the setting, it limits the saved time for
+that decision to 24 hours after the server time in the same response.
+It uses the later of that capped time and the Mac's current time.
+The saved time itself never goes backwards.
 
 If the clock moves backward after a line is written but before the next
 sample, a delayed first read can still send that one line's readable tool
-name from before labels were on. If the clock was more than a day fast,
-a line dated over 24 hours ahead can also become readable after correction.
-The cap discards the part of the saved time above server time plus 24 hours.
+name from before labels were on. A crash or storage failure between a
+clock sample and its durable save, followed by a backward clock step,
+can also expose that one line's tool name on a deferred first read.
+If the clock was more than a day fast, a line dated beyond the 24-hour
+limit can also become readable after correction.
 
 Future dates according to the Mac at read time, missing or invalid times
 and disabled labels also mask those names. A result can use a name only

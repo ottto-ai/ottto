@@ -710,7 +710,7 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
     record.last_run_day = Some(today);
     record.last_run_started = Some(now.unix_timestamp());
     super::checkpoint::create_dir_durable(dir)?;
-    window_upload::sample_clock(dir, now, None)?;
+    window_upload::sample_clock(dir, now)?;
     if record.repair_day != today {
         record.repair_day = today;
         record.repair_used = 0;

@@ -885,18 +885,24 @@ confirmation of that value for the destination in UTC nanoseconds.
 Both products share one wall-clock high-water mark in `v2/wall-clock.json`.
 At each due pass start, around each hint fetch and before confirmation, the
 worker samples the Mac's clock. Under the composition directory lock, it
-saves each change immediately by syncing a temporary file, renaming it
-and syncing the directory. Legacy install and run marks are ignored.
-A usable hint caps the mark at server time plus 24 hours. If the file is
-missing or unreadable, the worker waits for server time to initialize it
-at that cap and counts `clock_recovered`. This can mask up to a day of detail.
-First confirmation uses the later of the current Mac time and the capped
-mark. A subsequent clamp never lowers a saved confirmation.
+saves each rise immediately by syncing a temporary file, renaming it
+and syncing the directory. The stored mark never decreases. Legacy install
+and run marks are ignored. A missing or corrupt mark or a leftover temporary
+mark file makes the clock bound unknown. The worker waits for usable server
+time, counts `clock_recovered` and raises the mark to at least that time plus
+24 hours before removing leftover files and syncing the directory. An I/O
+error reading the mark stops the operation to preserve any higher value.
+
+At first confirmation, the worker caps the mark in memory at the confirming
+hint's server time plus 24 hours after checking the source, binding and gate.
+It saves the later of that bound and the Mac's current time as the confirmation.
+A legacy gate loaded without a fresh hint uses the full known mark.
 A backward clock correction between a line's write and the next sample
-can still expose that one line's tool name from before labels were enabled
-if its first read is deferred. With the clock more than a day fast, a line
-dated over 24 hours ahead can also become readable after correction.
-The cap discards the part of the mark above server time plus 24 hours.
+can still expose that line's tool name on a deferred first read.
+A crash or storage failure between a clock sample and its durable save,
+followed by a backward clock step, can also expose that one line's tool
+name on a deferred first read. With the clock more than a day fast, a line
+dated beyond the confirmation cap can become readable after correction.
 
 A line may contribute custom tool names only if dated at or after both
 the server timestamp and the saved confirmation, and no later than the

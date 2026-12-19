@@ -30,7 +30,7 @@ fn hint(name: &str, day: i64) -> Hint {
 
 impl Gate {
     fn observe(&mut self, h: Hint, now: i64) {
-        self.observe_at(h, now, Some(now));
+        self.update(h.into(), Some(now), now);
     }
 }
 
@@ -449,7 +449,7 @@ fn missing_or_corrupt_mark_waits_for_server_and_masks_off_period() {
         } else {
             fs::remove_file(&path).unwrap();
         }
-        sample_clock(&dir, instant(now - 1), None).unwrap();
+        sample_clock(&dir, instant(now - 1)).unwrap();
         let on = Hint {
             at: now,
             ..hint("a", 10)
@@ -476,6 +476,96 @@ fn missing_or_corrupt_mark_waits_for_server_and_masks_off_period() {
             "1970-01-12T08:02:02Z",
         );
     }
+}
+
+#[test]
+fn interrupted_clock_write_waits_for_recovery_and_preserves_a_higher_mark() {
+    use super::super::checkpoint::SYNCED_DIRS;
+    let now = server_nanos("1970-01-11T08:02:00Z").unwrap();
+    let tomorrow = now + CLOCK_LEAD_LIMIT_NS;
+    for previous in [now, tomorrow + 1] {
+        let dir = clock_state(previous);
+        let temp = dir.join("wall-clock.json.123.4.tmp");
+        let unrelated = dir.join("wall-clock.json.backup.tmp");
+        fs::write(&temp, b"{").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+        sample_clock(&dir, instant(now + 1)).unwrap();
+        assert!(temp.exists());
+        assert_eq!(saved_mark(&dir), previous);
+
+        let mut stats = SourceStats::default();
+        SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
+        let gate = Gate::refresh(
+            &dir,
+            || instant(now),
+            SOURCE,
+            Hint {
+                at: now,
+                ..hint("a", 10)
+            }
+            .into(),
+            None,
+            None,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(stats.windows["clock_recovered"], 1);
+        assert_eq!(saved_mark(&dir), previous.max(tomorrow));
+        assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
+        assert!(!temp.exists());
+        assert!(unrelated.exists());
+        // One directory sync for cleanup, one for the gate, one per mark rise.
+        let syncs = 2 + usize::from(previous < tomorrow);
+        assert_eq!(
+            SYNCED_DIRS.with(|dirs| dirs.take()),
+            vec![dir.to_path_buf(); syncs]
+        );
+        assert_deferred_names(
+            gate,
+            now,
+            "1970-01-11T08:04:00Z",
+            "1970-01-12T08:02:01Z",
+            "1970-01-12T08:02:02Z",
+        );
+    }
+}
+
+#[test]
+fn stale_hint_cannot_lower_the_other_products_confirmation() {
+    let now = server_nanos("1970-01-11T08:02:00Z").unwrap();
+    let minute = 60_000_000_000;
+    let fast = now + CLOCK_LEAD_LIMIT_NS - minute;
+    let dir = clock_state(now);
+    install(&dir, Source::Codex, 0, true).unwrap();
+    let off = Hint {
+        at: now,
+        labels_on_since: None,
+        ..hint("a", 10)
+    };
+    refresh_at(&dir, SOURCE, fast, off);
+    assert_eq!(saved_mark(&dir), fast);
+    let stale = Hint {
+        at: now - 5 * minute,
+        ..hint("a", 10)
+    };
+    let rejected = refresh_at(&dir, SOURCE, now, stale);
+    assert_eq!(rejected.labels_confirmed_at, None);
+    assert_eq!(saved_mark(&dir), fast);
+
+    let on = Hint {
+        at: now,
+        ..hint("a", 10)
+    };
+    let gate = refresh_at(&dir, Source::Codex, now, on);
+    assert_eq!(gate.labels_confirmed_at, Some(fast));
+    assert_eq!(saved_mark(&dir), fast);
+    assert_deferred_names(
+        gate,
+        now,
+        "1970-01-12T08:00:00Z",
+        "1970-01-12T08:01:30Z",
+        "1970-01-12T08:02:00Z",
+    );
 }
 
 #[test]
@@ -541,7 +631,7 @@ fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last:
 }
 
 #[test]
-fn corrected_clock_caps_a_year_ahead_before_confirmation() {
+fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
     let mut index = Index::new(0);
     let gate = &mut index.gate;
     let live = response("1970-01-12T12:00:00Z", json!("1970-01-12T12:00:00Z"));
@@ -549,21 +639,24 @@ fn corrected_clock_caps_a_year_ahead_before_confirmation() {
     let tomorrow = now + 86_400_000_000_000;
     let ahead = now + 365 * 86_400_000_000_000;
     let dir = clock_state(now);
-    sample_clock(&dir, instant(ahead), None).unwrap();
-    sample_clock(&dir, instant(now), None).unwrap();
+    sample_clock(&dir, instant(ahead)).unwrap();
+    sample_clock(&dir, instant(now)).unwrap();
     assert_eq!(saved_mark(&dir), ahead);
+    let bytes = fs::read(dir.join(CLOCK_FILE)).unwrap();
     *gate = refresh_at(&dir, SOURCE, now, live.clone());
-    assert_eq!(saved_mark(&dir), tomorrow);
+    assert_eq!(fs::read(dir.join(CLOCK_FILE)).unwrap(), bytes);
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     let earlier = Hint {
         at: now - 1,
         ..live.clone()
     };
     *gate = refresh_at(&dir, SOURCE, now, earlier);
-    assert_eq!(saved_mark(&dir), tomorrow - 1);
+    assert_eq!(fs::read(dir.join(CLOCK_FILE)).unwrap(), bytes);
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     let later = tomorrow + 1;
     *gate = refresh_at(&dir, SOURCE, later, Hint { at: later, ..live });
+    assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
+    assert_eq!(fs::read(dir.join(CLOCK_FILE)).unwrap(), bytes);
     let mut state = ParseState {
         session: "session".into(),
         ..Default::default()
@@ -591,7 +684,7 @@ fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
     for next in [now + 1, now + 600_000_000_000, now + 600_000_000_001] {
         SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
         let before = IO_BYTES.with(|io| io.get().1);
-        sample_clock(&dir, instant(next), None).unwrap();
+        sample_clock(&dir, instant(next)).unwrap();
         assert_eq!(saved_mark(&dir), next);
         // write_atomic credits bytes only after the temporary file sync.
         assert_eq!(
@@ -600,8 +693,8 @@ fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
         );
         assert_eq!(SYNCED_DIRS.with(|dirs| dirs.take()), [dir.to_path_buf()]);
     }
-    // The synthetic server keeps the observed mark fixed at its one-day cap.
     let mut e = Example::new(|_| {});
+    hold_clock_above_passes(&e.dir);
     e.relay.status = 500;
     e.pass(true);
     let mark = saved_mark(&e.dir);
@@ -2063,9 +2156,22 @@ fn damaged_scope_does_not_block_healthy_debt_or_prune_receipts() {
     assert!(!e.index.owed_windows.contains(SCOPE));
 }
 
+// Keep the real clock from adding unrelated writes during synthetic retries.
+fn hold_clock_above_passes(dir: &Path) {
+    let ahead = OffsetDateTime::now_utc() + time::Duration::days(1);
+    write_json(
+        &dir.join(CLOCK_FILE),
+        &ClockMark {
+            nanos: ahead.unix_timestamp_nanos().try_into().unwrap(),
+        },
+    )
+    .unwrap();
+}
+
 #[test]
 fn counted_writes_match_atomic_bytes_on_retry_and_refresh() {
     let mut e = Example::new(|_| {});
+    hold_clock_above_passes(&e.dir);
     e.relay.status = 500;
     for pass in 0..4 {
         if pass == 2 {
