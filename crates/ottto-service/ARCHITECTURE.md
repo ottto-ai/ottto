@@ -849,6 +849,17 @@ Deleted custody selects fresh, under existing first-read/cutoff gates, with no A
 
 ### Session-day counts
 
+Each source pass logs one `session_days` line. Compare `feature_bytes` with
+`state_bytes`, the total successful state writes for that source. The
+estimate adds the serialized JSON lengths of nonempty checkpoint counts,
+frozen arrays and the rest of the acknowledgement's windows map to the
+on-disk lengths of session-only shard rewrites, install saves and clock
+marks. This deliberately charges counts even on a session-only rewrite.
+The shared zstd frames have no compressed field boundaries. `ack_packed`
+reports the whole compressed acknowledgement when it contains windows,
+for reference only. The first source reached takes the slot's initial
+clock write. Each source takes all its own hint and gate samples.
+
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
 the current epoch. Both logout and account switch advance the epoch before

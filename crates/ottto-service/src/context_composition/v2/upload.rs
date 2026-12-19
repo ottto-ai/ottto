@@ -103,6 +103,13 @@ pub(super) struct UploadAck {
     pub(super) destination: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AckWrite {
+    pub(super) bytes: u64,
+    pub(super) frozen: u64,
+    pub(super) receipts: u64,
+}
+
 impl UploadAck {
     // A lost serialization can be rebuilt under a higher sequence. If
     // reading the file itself fails, leave the whole scope for another pass.
@@ -118,12 +125,22 @@ impl UploadAck {
         }
     }
 
-    pub(super) fn save(&self, path: &Path) -> std::io::Result<u64> {
+    pub(super) fn save(&self, path: &Path) -> std::io::Result<AckWrite> {
         if self.windows.is_empty() {
-            write_json(path, self)
-        } else {
-            super::checkpoint::write_packed(path, self)
+            return Ok(AckWrite {
+                bytes: write_json(path, self)?,
+                ..Default::default()
+            });
         }
+        let bytes = super::checkpoint::write_packed(path, self)?;
+        // One zstd frame also contains ordinary composition fields. Split the
+        // windows map in JSON bytes, including each frozen array only once.
+        let frozen = self.windows.values().map(|r| r.frozen_bytes()).sum();
+        Ok(AckWrite {
+            bytes,
+            frozen,
+            receipts: super::checkpoint::json_bytes(&self.windows) - frozen,
+        })
     }
 
     /// Whether the same totals would now upload differently.
@@ -146,7 +163,7 @@ pub(super) enum UploadOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct UploadResult {
     pub(super) outcome: UploadOutcome,
-    pub(super) state_bytes: u64,
+    pub(super) ack: AckWrite,
     /// Rows naming a kind or part outside kinds_version 2.
     pub(super) dropped_non_v2: u64,
     /// Rows or labels the server's text rules would refuse.
@@ -159,7 +176,7 @@ impl UploadResult {
     fn only(outcome: UploadOutcome) -> Self {
         Self {
             outcome,
-            state_bytes: 0,
+            ack: AckWrite::default(),
             dropped_non_v2: 0,
             dropped_unsafe: 0,
             receipt: None,
@@ -226,14 +243,14 @@ pub(super) fn upload_scope(
             ..ack.clone()
         };
         return UploadResult {
-            state_bytes: advanced.save(&path).unwrap_or_default(),
+            ack: advanced.save(&path).unwrap_or_default(),
             ..UploadResult::only(UploadOutcome::Unchanged)
         };
     }
     let (request, dropped) = build_request(scope, source, target, now, window, acked_generation);
     let failed = UploadResult {
         outcome: UploadOutcome::Failed,
-        state_bytes: 0,
+        ack: AckWrite::default(),
         dropped_non_v2: dropped.non_v2,
         dropped_unsafe: dropped.unsafe_text,
         receipt: None,
@@ -261,7 +278,7 @@ pub(super) fn upload_scope(
     // If this write fails the upload still landed; the next run sends the
     // same days again, which replaces them with the same values.
     UploadResult {
-        state_bytes: ack.save(&path).unwrap_or_default(),
+        ack: ack.save(&path).unwrap_or_default(),
         ..uploaded
     }
 }

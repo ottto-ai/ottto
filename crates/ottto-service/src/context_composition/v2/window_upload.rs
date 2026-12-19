@@ -482,6 +482,9 @@ enum ClockSample {
 #[derive(Default)]
 pub(super) struct PassClock {
     unreadable: Cell<bool>,
+    // The slot sample belongs to the first product reached. Hint samples
+    // before and during a source pass are drained with that product.
+    pending: Cell<(u64, BTreeMap<String, usize>)>,
     #[cfg(test)]
     pub(super) write_path: Option<PathBuf>,
 }
@@ -500,16 +503,23 @@ impl PassClock {
     }
 
     pub(super) fn sample_clock(&self, dir: &Path, now: OffsetDateTime) {
-        let mut stats = SourceStats::default();
+        let (bytes, windows) = self.pending.take();
+        let mut stats = SourceStats {
+            windows,
+            ..Default::default()
+        };
         let result = lock(dir).and_then(|_guard| {
             self.sample_locked(dir, now.unix_timestamp_nanos(), None, &mut stats)
         });
         self.record(result, &mut stats);
-        if stats.state_bytes > 0 || !stats.windows.is_empty() {
-            eprintln!(
-                "session_days clock_bytes={} counts={:?}",
-                stats.state_bytes, stats.windows
-            );
+        self.pending.set((bytes + stats.state_bytes, stats.windows));
+    }
+
+    pub(super) fn finish_source(&self, stats: &mut SourceStats) {
+        let (bytes, counts) = self.pending.take();
+        stats.record_clock(bytes);
+        for (key, count) in counts {
+            *stats.windows.entry(key).or_default() += count;
         }
     }
 }
@@ -593,7 +603,7 @@ impl PassClock {
         if previous != Some(mark) {
             #[cfg(test)]
             let path = self.write_path.clone().unwrap_or(path);
-            stats.state_bytes += write_json(&path, &ClockMark { nanos: mark })?;
+            stats.record_clock(write_json(&path, &ClockMark { nanos: mark })?);
         }
         if !leftovers.is_empty() {
             for leftover in leftovers {
@@ -684,8 +694,7 @@ impl Gate {
         Ok(true)
     }
 
-    pub(super) fn disable(run: &Run, source: Source, server_time: &str) {
-        let mut stats = SourceStats::default();
+    pub(super) fn disable(run: &Run, source: Source, server_time: &str, stats: &mut SourceStats) {
         Gate::refresh(
             (&run.state_dir, run.clock),
             OffsetDateTime::now_utc,
@@ -696,14 +705,8 @@ impl Gate {
             },
             None,
             None,
-            &mut stats,
+            stats,
         );
-        if stats.state_bytes > 0 || !stats.windows.is_empty() {
-            eprintln!(
-                "session_days disabled=1 state_bytes={} counts={:?}",
-                stats.state_bytes, stats.windows
-            );
-        }
     }
 
     pub(super) fn counting(&self) -> bool {
@@ -845,7 +848,7 @@ impl Gate {
         let now = now.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
         dirty |= gate.update(hint, sample, now);
         if dirty {
-            stats.state_bytes += write_json(&path, &saved).ok()?;
+            stats.record_install(write_json(&path, &saved).ok()?);
         }
         Some(saved.gate)
     }
@@ -1257,7 +1260,7 @@ impl Gate {
                         .unwrap_or_default();
                     saved.gate.erase(&mut cp.parse.counts);
                 }
-                stats.state_bytes += scope.save_shard(path, id, generation).ok()?;
+                stats.record_shard(scope.save_shard(path, id, generation).ok()?, true);
                 scope.files.clear();
             }
         }
@@ -1344,6 +1347,19 @@ impl Gate {
 }
 
 impl Receipt {
+    // Frozen pieces are already compact JSON. Include brackets and separators
+    // for a present array. Empty arrays are omitted from the receipt.
+    pub(super) fn frozen_bytes(&self) -> u64 {
+        if self.frozen.is_empty() {
+            return 0;
+        }
+        1 + self
+            .frozen
+            .iter()
+            .map(|piece| piece.get().len() as u64 + 1)
+            .sum::<u64>()
+    }
+
     // Only complete revisions settle. A stale or expired revision is final
     // but is not evidence that the server has started serving these rows.
     fn answer(&mut self, results: &[Answer], pieces: usize, build: &str) -> bool {
@@ -1547,7 +1563,64 @@ fn batch<'a>(ack: &'a UploadAck, queue: &[(String, usize)], overhead: usize) -> 
     units
 }
 
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(test, derive(Serialize, Deserialize))]
+pub(super) struct SessionWrites {
+    counts_uncompressed: u64,
+    session_shards: u64,
+    frozen: u64,
+    receipts: u64,
+    install: u64,
+    clock: u64,
+    ack_packed: u64,
+}
+
 impl SourceStats {
+    pub(super) fn record_shard(&mut self, write: super::scope::ShardWrite, session_only: bool) {
+        self.state_bytes += write.packed;
+        self.session_writes.counts_uncompressed += write.counts;
+        if session_only {
+            self.session_writes.session_shards += write.packed;
+        }
+    }
+
+    pub(super) fn record_ack(&mut self, write: super::upload::AckWrite) {
+        self.state_bytes += write.bytes;
+        self.session_writes.frozen += write.frozen;
+        self.session_writes.receipts += write.receipts;
+        if write.receipts != 0 {
+            self.session_writes.ack_packed += write.bytes;
+        }
+    }
+
+    pub(super) fn record_install(&mut self, bytes: u64) {
+        self.state_bytes += bytes;
+        self.session_writes.install += bytes;
+    }
+
+    fn record_clock(&mut self, bytes: u64) {
+        self.state_bytes += bytes;
+        self.session_writes.clock += bytes;
+    }
+
+    pub(super) fn session_days(&self, source: Source) -> String {
+        let SessionWrites {
+            counts_uncompressed,
+            session_shards,
+            frozen,
+            receipts,
+            install,
+            clock,
+            ack_packed,
+        } = self.session_writes;
+        let feature_bytes =
+            counts_uncompressed + session_shards + frozen + receipts + install + clock;
+        format!(
+            "session_days source={source:?} feature_bytes={feature_bytes} counts_uncompressed={counts_uncompressed} session_shards={session_shards} frozen={frozen} receipts={receipts} install={install} clock={clock} state_bytes={} ack_packed={ack_packed} counts={:?}",
+            self.state_bytes, self.windows
+        )
+    }
+
     fn count(&mut self, key: &str, n: usize) {
         *self.windows.entry(key.to_owned()).or_default() += n;
     }
@@ -1692,7 +1765,10 @@ impl Sender<'_> {
                         next
                     }
                 };
-                stats.state_bytes += scope.save_shard(&path, shard, generation).map_err(|_| ())?;
+                stats.record_shard(
+                    scope.save_shard(&path, shard, generation).map_err(|_| ())?,
+                    true,
+                );
             }
         }
         if let Some(generation) = replacement {
@@ -1705,7 +1781,7 @@ impl Sender<'_> {
             .retain(|_, receipt| receipt.revision != 0);
         if staged.frozen {
             stats.state_bytes += write_json(&marker, &staged.sequence).map_err(|_| ())?;
-            stats.state_bytes += delivery.ack.save(&file).map_err(|_| ())?;
+            stats.record_ack(delivery.ack.save(&file).map_err(|_| ())?);
         } else {
             delivery.dirty = !staged.prior.is_empty();
         }
@@ -1878,7 +1954,7 @@ pub(super) fn send(
             }
             if saved.gate.confirmed != before {
                 let path = install_path(&run.state_dir, source.label());
-                stats.state_bytes += write_json(&path, &saved).ok()?;
+                stats.record_install(write_json(&path, &saved).ok()?);
             }
             if stop {
                 break;
@@ -1886,7 +1962,7 @@ pub(super) fn send(
         }
         if delivery.dirty {
             match delivery.ack.save(&ack_path(&run.state_dir, source, &id)) {
-                Ok(bytes) => stats.state_bytes += bytes,
+                Ok(write) => stats.record_ack(write),
                 Err(_) => {
                     stats.count("scope_failed", 1);
                     delivery.held = true;
