@@ -23,16 +23,16 @@ impl Uploader for ClientUploader<'_> {
     fn binding_current(&self, destination: &str) -> bool {
         window_upload::binding_current(self.device, destination)
     }
-    fn window_hint(&mut self) -> Result<Option<window_upload::Hint>> {
+    fn window_hint(&mut self) -> Result<window_upload::FetchedHint> {
         let Some(h) = self
             .first
             .take()
             .unwrap_or_else(|| self.client.get_activity_hint(&self.relay_token).ok())
             .filter(|h| h.source == self.source.api_slug())
         else {
-            return Ok(None);
+            return Ok(Default::default());
         };
-        window_upload::Hint::live(h)
+        window_upload::FetchedHint::live(h)
     }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
         let body = serde_json::to_vec(request)?;

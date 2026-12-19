@@ -556,6 +556,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         &machine_id,
     );
     let mut run = Run {
+        wall_clock: record.wall_clock.into(),
         start_verdicts: crate::snapshots::start_verdict_store::load(
             support_dir,
             &start_destination,
@@ -595,12 +596,14 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             .issue_relay_token(&device, &device_secret, snapshot_source)
             .ok();
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
+        run.sample_clock();
         let fetched = relay_token.as_deref().and_then(|token| {
             crate::snapshot_sync::small_source_upload(snapshot_source, || {
                 client.get_activity_hint(token)
             })
             .ok()
         });
+        run.sample_clock();
         if !harvest_allowed(
             &marker,
             &destination,
@@ -608,8 +611,8 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
                 .as_ref()
                 .map(|hint| hint.context_footprint_harvest_enabled),
         ) {
-            if fetched.is_some() {
-                Gate::disable(&run, source);
+            if let Some(hint) = fetched {
+                Gate::disable(&run, source, &hint.server_time);
             }
             health.remove(agent_source_label(snapshot_source));
             continue;
@@ -649,6 +652,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         ));
         print_metrics(source, &stats, now);
     }
+    record.wall_clock = run.wall_clock.get();
     record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
     let _ = write_json(&dir.join("run.json"), &record);
     Ok(())
@@ -706,6 +710,9 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
     record.schema = STATE_SCHEMA;
     record.last_run_day = Some(today);
     record.last_run_started = Some(now.unix_timestamp());
+    record.wall_clock = record
+        .wall_clock
+        .max(now.unix_timestamp_nanos().try_into().ok());
     if record.repair_day != today {
         record.repair_day = today;
         record.repair_used = 0;
@@ -927,6 +934,7 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // -------------------------------------------------------------------------
 
 pub(super) struct Run<'a> {
+    pub(super) wall_clock: std::cell::Cell<Option<i64>>,
     pub(super) state_dir: PathBuf,
     pub(super) now: OffsetDateTime,
     pub(super) deadline: Instant,

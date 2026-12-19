@@ -10,6 +10,15 @@ use std::io::Write;
 
 const DAY: i64 = 86_400_000;
 
+impl From<Hint> for FetchedHint {
+    fn from(hint: Hint) -> Self {
+        Self {
+            server_time: Some(hint.at),
+            settings: Some(hint),
+        }
+    }
+}
+
 fn hint(name: &str, day: i64) -> Hint {
     Hint {
         destination: name.to_owned(),
@@ -196,8 +205,9 @@ fn response(changed: &str, labels: Value) -> Hint {
         "window_counts_changed_at":changed, "window_labels_on_since":labels,
     }))
     .unwrap();
-    Hint::from_response(decoded, || Ok(Some("a".into())))
+    FetchedHint::from_response(decoded, || Ok(Some("a".into())))
         .unwrap()
+        .settings
         .unwrap()
 }
 
@@ -328,6 +338,135 @@ fn deferred_read(server_since: &str, confirmed: i64) {
     }
     for name in ["before_tool", "undated_tool"] {
         assert!(!unit.to_string().contains(name));
+    }
+}
+
+#[test]
+fn backward_correction_before_confirmation_masks_deferred_name() {
+    let noon = server_nanos("1970-01-11T12:00:00Z").unwrap();
+    let minute = 60 * 1_000_000_000;
+    let mut index = Index::new(0);
+    let gate = &mut index.gate;
+    let off = Hint {
+        labels_on_since: None,
+        at: noon,
+        ..hint("a", 10)
+    };
+    assert!(gate.update(off.clone().into(), None, noon - 1));
+    let persisted = gate.clone();
+    // The fast clock is sampled one nanosecond after the 12:05 line.
+    // The small advance travels with the ordinary run save.
+    let fast = noon + 5 * minute + 1;
+    assert!(!gate.update(off.into(), None, fast));
+    let run = super::super::checkpoint::RunRecord {
+        wall_clock: gate.wall_clock,
+        ..Default::default()
+    };
+    let restored: super::super::checkpoint::RunRecord =
+        serde_json::from_slice(&serde_json::to_vec(&run).unwrap()).unwrap();
+    *gate = persisted;
+    let on = Hint {
+        labels_on_since: Some(i128::from(noon + minute)),
+        at: noon + 2 * minute,
+        ..hint("a", 10)
+    };
+    assert!(gate.update(on.clone().into(), restored.wall_clock, on.at));
+    assert_eq!(gate.labels_confirmed_at, Some(fast));
+    assert_eq!(gate.wall_clock, Some(fast));
+    let read = noon + 6 * minute;
+    gate.update(Hint { at: read, ..on }.into(), None, read);
+    assert_eq!(gate.labels_confirmed_at, Some(fast));
+    let mut state = ParseState {
+        session: "session".into(),
+        ..Default::default()
+    };
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(noon), 1, 100)
+        .unwrap();
+    with_sink(|out| {
+        for (name, at, input) in [
+            ("before_tool", "1970-01-11T12:05:00Z", 100),
+            ("after_tool", "1970-01-11T12:05:30Z", 200),
+            ("last_tool", "1970-01-11T12:06:00Z", 300),
+        ] {
+            let line = json!({"type":"assistant","timestamp":at,"message":{"id":name,
+                "usage":{"input_tokens":input}, "content":[{"type":"tool_use","id":name,"name":name,"input":{}}]}});
+            super::super::claude::handle_line(out, &mut state, line.to_string().as_bytes());
+        }
+    });
+    finish(&mut state.counts, 1, true);
+    let counts = serde_json::to_string(&state.counts).unwrap();
+    assert!(!counts.contains("before_tool"));
+    assert!(counts.contains("after_tool"));
+    assert!(counts.contains("other"));
+}
+
+#[test]
+fn corrected_clock_caps_a_year_ahead_before_confirmation() {
+    let mut index = Index::new(0);
+    let gate = &mut index.gate;
+    let live = response("1970-01-12T12:00:00Z", json!("1970-01-12T12:00:00Z"));
+    let now = live.at;
+    let tomorrow = now + 86_400_000_000_000;
+    let ahead = now + 365 * 86_400_000_000_000;
+    gate.update(FetchedHint::default(), None, ahead);
+    assert!(!gate.update(FetchedHint::default(), None, now));
+    assert_eq!(gate.wall_clock, Some(ahead));
+    assert!(gate.update(live.clone().into(), None, now));
+    assert_eq!(gate.wall_clock, Some(tomorrow));
+    assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
+    let earlier = Hint {
+        at: now - 1,
+        ..live.clone()
+    };
+    gate.update(earlier.into(), None, now);
+    assert_eq!(gate.wall_clock, Some(tomorrow - 1));
+    assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
+    let later = tomorrow + 1;
+    gate.update(Hint { at: later, ..live }.into(), None, later);
+    let mut state = ParseState {
+        session: "session".into(),
+        ..Default::default()
+    };
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
+        .unwrap();
+    with_sink(|out| {
+        let visible = |at: i64| {
+            out.counter_labels(
+                &state,
+                OffsetDateTime::from_unix_timestamp_nanos(at.into()).ok(),
+            )
+        };
+        assert!(!visible(tomorrow - 1));
+        assert!(visible(later));
+    });
+}
+
+#[test]
+fn install_writes_only_for_large_clock_advances_or_gate_changes() {
+    let mut gate = Gate::default();
+    let now = 1_000_000_000;
+    assert!(gate.update(FetchedHint::default(), None, now));
+    assert_eq!(gate.wall_clock, Some(now));
+    assert!(!gate
+        .clone()
+        .update(FetchedHint::default(), None, now + CLOCK_SAVE_STEP_NS));
+    assert!(gate.update(FetchedHint::default(), None, now + CLOCK_SAVE_STEP_NS + 1));
+
+    // The synthetic server keeps the observed mark fixed at its one-day cap.
+    let mut e = Example::new(|_| {});
+    e.relay.status = 500;
+    e.pass(true);
+    let mark = e.index.gate.wall_clock;
+    for _ in 0..3 {
+        let before = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
+        assert_eq!(e.execute(false, Some(true)).0.state_bytes, 0);
+        assert_eq!(
+            super::super::checkpoint::IO_BYTES.with(|io| io.get().1),
+            before
+        );
+        assert_eq!(e.index.gate.wall_clock, mark);
     }
 }
 
@@ -680,8 +819,8 @@ struct Relay {
 }
 
 impl Uploader for Relay {
-    fn window_hint(&mut self) -> Result<Option<Hint>> {
-        Ok(self.live.clone())
+    fn window_hint(&mut self) -> Result<FetchedHint> {
+        Ok(self.live.clone().map(FetchedHint::from).unwrap_or_default())
     }
 
     fn upload(&mut self, body: &Value) -> Result<UploadReceipt> {
@@ -827,6 +966,7 @@ impl Example {
             repair_budget: 0,
             large_turn: None,
             large_set_aside: None,
+            wall_clock: Default::default(),
             start_verdicts: crate::snapshots::start_verdict_store::load(&self.dir, "synthetic", 0),
         };
         let mut target = UploadTarget {
@@ -1821,6 +1961,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         repair_budget: 0,
         large_turn: None,
         large_set_aside: None,
+        wall_clock: Default::default(),
         start_verdicts: crate::snapshots::start_verdict_store::load(&e.dir, "synthetic", 0),
     };
     let target = UploadTarget {
@@ -1873,6 +2014,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         repair_budget: 0,
         large_turn: None,
         large_set_aside: None,
+        wall_clock: Default::default(),
         start_verdicts: crate::snapshots::start_verdict_store::load(&e.dir, "synthetic", 0),
     };
     let mut stats = SourceStats::default();
@@ -1978,11 +2120,14 @@ fn legacy_confirmation_uses_load_time_once_and_masks_existing_names() {
     let path = install_path(&e.dir, SOURCE.label());
     let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
     saved.gate.labels_confirmed_at = None;
+    saved.gate.wall_clock = None;
     write_json(&path, &saved).unwrap();
     let start = OffsetDateTime::now_utc().unix_timestamp_nanos();
     e.relay.live = None;
     e.pass(false);
     let confirmed = e.index.gate.labels_confirmed_at.unwrap();
+    let migrated = read_json::<InstallRecord>(&path).unwrap().unwrap();
+    assert_eq!(migrated.gate.wall_clock, Some(confirmed));
     assert!(
         (start..=OffsetDateTime::now_utc().unix_timestamp_nanos()).contains(&i128::from(confirmed))
     );

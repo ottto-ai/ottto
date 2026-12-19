@@ -16,12 +16,12 @@ pub(super) fn enabled() -> impl Uploader {
 }
 
 impl Uploader for Flip {
-    fn window_hint(&mut self) -> anyhow::Result<Option<window_upload::Hint>> {
+    fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         self.hints += 1;
         // After the warmup, the server changes labels twice between GETs.
         let stamp = if self.hints <= 3 { 0 } else { 1 };
-        Ok(Some(
-            serde_json::from_value(json!({
+        Ok(window_upload::FetchedHint::from(
+            serde_json::from_value::<window_upload::Hint>(json!({
                 "destination":"a", "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
                 "labels_on_since":stamp, "folders":false
             }))
@@ -157,11 +157,11 @@ fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
         account: bool,
     }
     impl Uploader for Unavailable {
-        fn window_hint(&mut self) -> anyhow::Result<Option<window_upload::Hint>> {
+        fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
             if self.account {
                 anyhow::bail!("unreadable account")
             }
-            Ok(None)
+            Ok(Default::default())
         }
         fn binding_current(&self, _: &str) -> bool {
             false

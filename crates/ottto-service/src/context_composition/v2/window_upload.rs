@@ -54,25 +54,42 @@ pub(super) fn binding_current(
             .is_ok_and(|current| current.as_ref() == device && current.is_some())
 }
 
-impl Hint {
-    pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Result<Option<Self>> {
+// Server time can still bound the clock when the contract is absent or malformed.
+#[derive(Default)]
+pub(super) struct FetchedHint {
+    settings: Option<Hint>,
+    server_time: Option<i64>,
+}
+
+fn server_nanos(value: &str) -> Option<i64> {
+    OffsetDateTime::parse(value, &Rfc3339)
+        .ok()?
+        .unix_timestamp_nanos()
+        .try_into()
+        .ok()
+}
+
+impl FetchedHint {
+    pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Result<Self> {
         Self::from_response(h, destination)
     }
 
     fn from_response(
         h: crate::snapshot_client::ActivityHintResponse,
         account: impl FnOnce() -> Result<Option<String>>,
-    ) -> Result<Option<Self>> {
-        if !h.context_footprint_harvest_enabled || h.session_days == Some(false) {
-            return Ok(Some(Self::default()));
-        }
-        let at = OffsetDateTime::parse(&h.server_time, &Rfc3339)
-            .ok()
-            .and_then(|at| at.unix_timestamp_nanos().try_into().ok());
-        let (Some(true), Some(at)) = (h.session_days, at) else {
-            return Ok(None);
+    ) -> Result<Self> {
+        let mut fetched = Self {
+            server_time: server_nanos(&h.server_time),
+            settings: None,
         };
-        Ok(Some(Self {
+        if !h.context_footprint_harvest_enabled || h.session_days == Some(false) {
+            fetched.settings = Some(Hint::default());
+            return Ok(fetched);
+        }
+        let (Some(true), Some(at)) = (h.session_days, fetched.server_time) else {
+            return Ok(fetched);
+        };
+        fetched.settings = Some(Hint {
             destination: account()?.ok_or_else(|| anyhow!("missing window account"))?,
             labels_on_since: h
                 .window_labels_on_since
@@ -82,7 +99,8 @@ impl Hint {
                 .map(OffsetDateTime::unix_timestamp_nanos),
             at,
             folders: h.config_root_enabled,
-        }))
+        });
+        Ok(fetched)
     }
 }
 
@@ -93,6 +111,8 @@ pub(super) struct Gate {
     era: Option<u64>,
     pub(super) epoch: u64,
     current: Hint,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wall_clock: Option<i64>,
     // First local observation of this destination's current label timestamp.
     // Unlike checked_at, a repeat confirmation must never advance this.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -441,6 +461,19 @@ pub(super) fn mark_committed(path: &Path, generation: u64, stats: &mut SourceSta
     true
 }
 
+const CLOCK_SAVE_STEP_NS: i64 = 10 * 60 * 1_000_000_000;
+const CLOCK_LEAD_LIMIT_NS: i64 = 24 * 60 * 60 * 1_000_000_000;
+
+impl Run<'_> {
+    pub(super) fn sample_clock(&self) {
+        let now = OffsetDateTime::now_utc()
+            .unix_timestamp_nanos()
+            .try_into()
+            .ok();
+        self.wall_clock.set(self.wall_clock.get().max(now));
+    }
+}
+
 impl Gate {
     // Existing installations from before session-day counting only have a
     // schema and cutoff. Give them a durable era before granting any reads.
@@ -453,12 +486,15 @@ impl Gate {
         Ok(true)
     }
 
-    pub(super) fn disable(run: &Run, source: Source) {
+    pub(super) fn disable(run: &Run, source: Source, server_time: &str) {
         let mut stats = SourceStats::default();
         Gate::refresh(
             run,
             source,
-            Some(Default::default()),
+            FetchedHint {
+                settings: Some(Hint::default()),
+                server_time: server_nanos(server_time),
+            },
             None,
             None,
             &mut stats,
@@ -499,7 +535,7 @@ impl Gate {
             || h.labels_on_since != self.current.labels_on_since
         {
             self.confirmed = false;
-            self.labels_confirmed_at = h.labels_on_since.map(|_| now);
+            self.labels_confirmed_at = h.labels_on_since.map(|_| self.confirmation_time(now));
         }
         if h.destination != self.current.destination {
             self.epoch = self.epoch.saturating_add(1);
@@ -540,9 +576,10 @@ impl Gate {
         index: &mut Index,
         stats: &mut SourceStats,
     ) -> Option<Self> {
+        run.sample_clock();
         let hint = match target.as_mut() {
             Some(t) => t.uploader.window_hint().ok()?,
-            None => None,
+            None => FetchedHint::default(),
         };
         let mut gate = Self::refresh(run, source, hint, target.as_deref(), None, stats)?;
         gate.restore_check(index);
@@ -564,11 +601,11 @@ impl Gate {
         Some((saved, guard))
     }
 
-    // None means the GET failed. Only a decoded hint can withdraw consent.
+    // Only a decoded setting can withdraw consent.
     fn refresh(
         run: &Run,
         source: Source,
-        hint: Option<Hint>,
+        hint: FetchedHint,
         target: Option<&UploadTarget>,
         pass: Option<&Self>,
         stats: &mut SourceStats,
@@ -579,26 +616,46 @@ impl Gate {
             return pass.is_none().then(Self::default);
         };
         let gate = &mut saved.gate;
-        let expected = hint.as_ref().unwrap_or(&gate.current);
+        let expected = hint.settings.as_ref().unwrap_or(&gate.current);
         if pass.is_some_and(|p| !gate.same_pass(p))
             || target.is_some_and(|t| !t.uploader.binding_current(&expected.destination))
         {
             return None;
         }
         let mut dirty = gate.ensure_era().ok()?;
-        let now = || {
-            OffsetDateTime::now_utc()
-                .unix_timestamp_nanos()
-                .try_into()
-                .ok()
-        };
+        let now = OffsetDateTime::now_utc()
+            .unix_timestamp_nanos()
+            .try_into()
+            .ok()?;
+        dirty |= gate.update(hint, run.wall_clock.get(), now);
+        run.wall_clock.set(gate.wall_clock);
+        if dirty {
+            stats.state_bytes += write_json(&path, &saved).ok()?;
+        }
+        Some(saved.gate)
+    }
+
+    fn confirmation_time(&self, now: i64) -> i64 {
+        now.max(self.wall_clock.unwrap_or(now))
+    }
+
+    // A backward correction after a line is written but before the next
+    // sample can still expose that one pre-opt-in name on a deferred first read.
+    fn update(&mut self, fetched: FetchedHint, sampled: Option<i64>, now: i64) -> bool {
+        let previous = self.wall_clock;
+        let mut mark = previous.max(sampled).unwrap_or(now).max(now);
+        if let Some(server) = fetched.server_time {
+            mark = mark.min(server.saturating_add(CLOCK_LEAD_LIMIT_NS));
+        }
+        self.wall_clock = Some(mark);
+        let mut dirty = previous.is_none_or(|old| mark.saturating_sub(old) > CLOCK_SAVE_STEP_NS);
         // Upgrade an older installation even if this pass has no fresh hint.
         // Persist the load time once, under the same lock as a new observation.
-        if gate.current.labels_on_since.is_some() && gate.labels_confirmed_at.is_none() {
-            gate.labels_confirmed_at = Some(now()?);
+        if self.current.labels_on_since.is_some() && self.labels_confirmed_at.is_none() {
+            self.labels_confirmed_at = Some(self.confirmation_time(now));
             dirty = true;
         }
-        if let Some(hint) = hint {
+        if let Some(hint) = fetched.settings {
             let persisted = |gate: &Self, destination: &str| {
                 (
                     gate.epoch,
@@ -609,14 +666,11 @@ impl Gate {
                     gate.active(),
                 )
             };
-            let before = persisted(gate, &hint.destination);
-            gate.observe(hint, now()?);
-            dirty |= before != persisted(gate, &gate.current.destination);
+            let before = persisted(self, &hint.destination);
+            self.observe(hint, now);
+            dirty |= before != persisted(self, &self.current.destination);
         }
-        if dirty {
-            stats.state_bytes += write_json(&path, &saved).ok()?;
-        }
-        Some(saved.gate)
+        dirty
     }
 
     pub(super) fn erase(&self, records: &mut Vec<Record>) {
@@ -1483,6 +1537,7 @@ pub(super) fn send(
 ) -> Option<()> {
     let pass = &index.gate;
     (pass.counting() && !stats.cut).then_some(())?;
+    run.sample_clock();
     let hint = target.uploader.window_hint().ok()?;
     let Some(mut gate) = Gate::refresh(run, source, hint, Some(target), Some(pass), stats) else {
         stats.count("fenced", 1);

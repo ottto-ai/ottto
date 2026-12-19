@@ -881,10 +881,22 @@ other eras. A changed era or epoch at commit restores only the previous
 counts from immutable shards and applies erasures. A local settings or
 binding read failure skips the source pass. The install gate and each
 record keep the server's `window_labels_on_since` and the Mac's first
-confirmation of that value for the destination in UTC nanoseconds. An
-older gate without a confirmation time uses its first load time. A line
-may contribute custom tool names only if dated at or after both times
-and no later than the Mac's time at read. Missing or invalid times mask
+confirmation of that value for the destination in UTC nanoseconds.
+At each pass start and hint fetch the worker samples the Mac's wall clock.
+The gate keeps the highest sample, starting at load time for older gates.
+A usable hint server time caps that mark at server time plus 24 hours.
+The first confirmation uses the later of the current Mac time and the
+capped mark. A subsequent clamp never lowers a saved confirmation.
+The install record saves the mark on confirmation, on other gate writes
+and when it rises more than ten minutes since the last save. The ordinary
+run record carries smaller advances between worker processes.
+A backward clock correction between a line's write and the next sample
+can still expose that one line's tool name from before labels were enabled
+if its first read is deferred.
+
+A line may contribute custom tool names only if dated at or after both
+the server timestamp and the saved confirmation, and no later than the
+Mac's time at read. Missing or invalid times mask
 the line. Open calls and Codex inner items save their
 line's label permission separately from composition classification. A result
 can use a custom name only if the call, any contributing inner item and the

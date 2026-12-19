@@ -311,6 +311,7 @@ fn full_reads_stop_at_their_granted_end() {
 fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
     fn run(resolver: &mut FolderResolver, repair_left: u64) -> Run<'_> {
         Run {
+            wall_clock: Default::default(),
             start_verdicts: Default::default(),
             state_dir: PathBuf::new(),
             now: base_now(),

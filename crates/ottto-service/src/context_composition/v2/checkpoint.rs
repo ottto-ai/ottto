@@ -206,6 +206,8 @@ pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Opt
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct RunRecord {
+    /// Carry small clock advances between short-lived workers with the usual run save.
+    pub(super) wall_clock: Option<i64>,
     pub(super) schema: u32,
     /// The UTC day of the last run, saved when the run starts. A build with
     /// a once-a-day gate reads it.

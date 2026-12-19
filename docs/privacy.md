@@ -452,10 +452,18 @@ Rows identify the context part, checked model ID, tool and approved command
 names, and a file extension from a closed list, `none` or `other`. Non-built-in
 tool names become `other` unless the line is dated at or after both the
 time the server says readable labels were last enabled and the time this
-Mac first confirmed that setting. Future dates according to the Mac at
-read time, missing or invalid times and disabled labels also mask those
-names. A result can use a name only if the call and any inner tool that
-supplied it also qualify. A change to either time masks pending counts.
+Mac first confirmed that setting. To account for clock corrections, the
+Mac remembers the latest time it has seen at the start of a pass or when
+fetching settings. It caps that time at 24 hours after the server time
+when available. First confirmation uses the later of that time and the
+Mac's current time. If the clock moves backward after a line is written
+but before the next sample, a delayed first read can still send that
+one line's readable tool name from before labels were on.
+
+Future dates according to the Mac at read time, missing or invalid times
+and disabled labels also mask those names. A result can use a name only
+if the call and any inner tool that supplied it also qualify. A change to
+either time masks pending counts.
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),

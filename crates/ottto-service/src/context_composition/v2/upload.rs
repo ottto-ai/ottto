@@ -51,8 +51,8 @@ pub(super) trait Uploader {
     fn binding_current(&self, _destination: &str) -> bool {
         true
     }
-    fn window_hint(&mut self) -> Result<Option<super::window_upload::Hint>> {
-        Ok(None)
+    fn window_hint(&mut self) -> Result<super::window_upload::FetchedHint> {
+        Ok(Default::default())
     }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt>;
 }
