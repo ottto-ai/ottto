@@ -24,6 +24,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 mod activity_hint;
 pub(crate) use activity_hint::decode_activity_hint;
 mod relay_inventory_uploads;
+mod session_days;
 
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_SESSION_ACCOUNT_VERSION: u64 = 7;
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_EXCLUSIVE_SESSION_ACCOUNT_VERSION: u64 = 8;
@@ -2928,18 +2929,6 @@ impl SnapshotApiClient {
             .post(&self.api_url(path))
             .set("Accept", "application/json")
             .set("Authorization", &format!("Bearer {relay_token}"))
-    }
-
-    /// A fresh connection and no redirects. ureq retries only recycled
-    /// sockets, so the session-day sender owns every attempt.
-    pub(crate) fn session_day_post(&self, token: &str) -> ureq::Request {
-        credential_timeout_agent(SNAPSHOT_HTTP_READ_TIMEOUT)
-            .post(&self.api_url("/api/v1/context-composition/session-days"))
-            .timeout(SNAPSHOT_HTTP_READ_TIMEOUT)
-            .set("Accept", "application/json")
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Content-Type", "application/json")
-            .set("Content-Encoding", "gzip")
     }
 
     /// Upload one `cloud_session_changes.v3` request with the same

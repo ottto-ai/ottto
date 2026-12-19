@@ -54,9 +54,7 @@ use super::scope::{
     save_scope, scope_file_stem, scope_files, scope_path, set_aside, shard_id, update_members,
     verify_commit, GitScopeResolver, Scope, ScopeInfo, ScopeResolver,
 };
-use super::upload::{
-    upload_scope, UploadOutcome, UploadReceipt, UploadResult, UploadTarget, Uploader,
-};
+use super::upload::{upload_scope, UploadOutcome, UploadResult, UploadTarget, Uploader};
 use super::window_upload::{self, Gate};
 use super::{
     COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, MIN_UPTIME, PARSER_VERSION,
@@ -76,6 +74,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+mod client_uploader;
+use client_uploader::ClientUploader;
 
 pub(super) fn state_dir(support_dir: &Path) -> PathBuf {
     support_dir.join("context_composition").join(STATE_DIR)
@@ -716,46 +717,6 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
     write_json(&path, &reserved)
         .map_err(|error| anyhow!("save composition run day failed: {error}"))?;
     Ok(Some(record))
-}
-
-struct ClientUploader<'a> {
-    source: SnapshotSource,
-    device: Option<&'a ottto_core::LocalDeviceBinding>,
-    first: Option<Option<crate::snapshot_client::ActivityHintResponse>>,
-    client: &'a SnapshotApiClient,
-    relay_token: String,
-}
-
-impl Uploader for ClientUploader<'_> {
-    fn post_windows(&mut self, body: &[u8]) -> Result<window_upload::Reply> {
-        window_upload::post(self.client, &self.relay_token, body)
-    }
-    fn binding_current(&self, destination: &str) -> bool {
-        window_upload::binding_current(self.device, destination)
-    }
-    fn window_hint(&mut self) -> Result<Option<window_upload::Hint>> {
-        let Some(h) = self
-            .first
-            .take()
-            .unwrap_or_else(|| self.client.get_activity_hint(&self.relay_token).ok())
-            .filter(|h| h.source == self.source.api_slug())
-        else {
-            return Ok(None);
-        };
-        window_upload::Hint::live(h)
-    }
-    fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
-        let body = serde_json::to_vec(request)?;
-        let response = self
-            .client
-            .upload_context_composition_body(&self.relay_token, &body)?;
-        Ok(UploadReceipt {
-            payload_bytes: body.len() as u64,
-            rows_written: response
-                .get("daily_rollup_rows_written")
-                .and_then(Value::as_u64),
-        })
-    }
 }
 
 fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
@@ -2896,76 +2857,6 @@ pub(super) mod tests {
         for (secs, nanos) in [(-1, 0), (0, -1), (0, 1_000_000_000), (i64::MAX, 0)] {
             assert_eq!(super::timespec_micros(secs, nanos), None, "{secs}.{nanos}");
         }
-    }
-
-    fn composition_reply(body: &'static str) -> (super::super::upload::UploadResult, bool) {
-        use super::super::{
-            aggregate::{day_of, Window},
-            file::Source,
-            scope::{Scope, ScopeInfo},
-            upload::{ack_path, upload_scope, UploadTarget},
-        };
-        let state = crate::test_scratch::private_dir("composition-upload-reply");
-        let (client, server) = crate::snapshot_client::config_upload_backend(body);
-        let mut uploader = super::ClientUploader {
-            source: super::SnapshotSource::ClaudeCode,
-            client: &client,
-            first: None,
-            device: None,
-            relay_token: "synthetic-relay".to_string(),
-        };
-        let scope = Scope::new(
-            "synthetic-scope",
-            ScopeInfo {
-                workspace_hash: "synthetic-workspace".to_string(),
-                workspace_path: String::new(),
-                identity: Default::default(),
-                common_dir: None,
-            },
-        );
-        let mut target = UploadTarget {
-            uploader: &mut uploader,
-            machine_id: "synthetic-machine",
-            destination: "synthetic-destination",
-            policy: Default::default(),
-            details_enabled: false,
-            names_withheld: false,
-        };
-        let result = upload_scope(
-            &state,
-            Source::Claude,
-            &scope,
-            &mut target,
-            time::OffsetDateTime::now_utc(),
-            Window::ending(day_of(time::OffsetDateTime::now_utc().date())),
-        );
-        assert!(server
-            .join()
-            .unwrap()
-            .starts_with("POST /api/v1/context-composition/snapshot "));
-        let acked = ack_path(&state, Source::Claude, &scope.scope_id).exists();
-        std::fs::remove_dir_all(state).unwrap();
-        (result, acked)
-    }
-
-    #[test]
-    fn source_disabled_refusal_is_not_a_receipt() {
-        let (result, acked) = composition_reply(r#"{"accepted":false,"reason":"source_disabled"}"#);
-        assert_eq!(result.outcome, super::super::upload::UploadOutcome::Failed);
-        assert!(result.receipt.is_none());
-        assert!(!acked);
-    }
-
-    #[test]
-    fn composition_newer_capture_reply_still_acks() {
-        let (result, acked) =
-            composition_reply(r#"{"accepted":false,"daily_rollup_rows_written":0}"#);
-        assert_eq!(
-            result.outcome,
-            super::super::upload::UploadOutcome::Uploaded
-        );
-        assert_eq!(result.receipt.unwrap().rows_written, Some(0));
-        assert!(acked);
     }
 
     thread_local! {
