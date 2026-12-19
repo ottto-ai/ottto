@@ -125,8 +125,8 @@ mod native_lines {
     use crate::snapshots::{
         apply_claude_code_line, claude_code_delta_usage, claude_fork_line_provenance,
         claude_request_census, claude_request_money, claude_subagent_identity, scan,
-        ClaudeFileBirth, ClaudeForkLineProvenance, CodexTitleMetadata, FinishCapture, FinishFacts,
-        FinishInputs, NativeLines, SnapshotAccumulator, UsageEvidence, UsageShape,
+        ClaudeFileBirth, ClaudeFinish, ClaudeForkLineProvenance, FinishCapture, FinishFacts,
+        FinishInputs, NativeLines, OpenFacts, SnapshotAccumulator, UsageEvidence, UsageShape,
     };
     use serde_json::Value;
     use std::fs::{self, File};
@@ -152,19 +152,23 @@ mod native_lines {
     impl NativeLines for Claude {
         const REVISION: u32 = 1;
 
+        type Open<'a> = ();
+
         fn prepare_open(
             acc: &mut SnapshotAccumulator,
             held: &File,
             path: &Path,
-            _title: Option<&CodexTitleMetadata>,
-        ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>> {
+            _title: Self::Open<'_>,
+        ) -> std::io::Result<OpenFacts> {
             acc.session_start.enable_mcp_roster();
             // Birth of the opened object itself; a later path lookup could
             // describe a replacement file. One read, shared by the birth rule
             // (this open only) and the ledger (first-seen birth).
             let opened = held.metadata().ok();
             acc.claude_file_birth = ClaudeFileBirth::observe(path, opened.as_ref());
-            Ok(opened.as_ref().and_then(opened_file_birth))
+            Ok(OpenFacts {
+                claude_opened_birth: opened.as_ref().and_then(opened_file_birth),
+            })
         }
 
         /// A proved inherited fork line is no evidence of this file's usage.
@@ -180,15 +184,17 @@ mod native_lines {
             apply_claude_code_line(value, acc);
         }
 
+        type Finish<'a> = ClaudeFinish<'a>;
+
         fn finish_facts(
             acc: &mut SnapshotAccumulator,
-            mut input: FinishInputs<'_>,
+            mut input: FinishInputs<'_, Self::Finish<'_>>,
         ) -> (FinishFacts, FinishCapture) {
-            let money_context = input.money_context.take();
+            let money_context = input.source.money_context.take();
             claude_request_money::e2::timed("claude.finalize", || {
                 acc.finalize_claude_responses_e2(money_context)
             });
-            if let Some(metadata) = input.claude_title_metadata {
+            if let Some(metadata) = input.source.title {
                 acc.apply_claude_title_metadata(input.path, metadata);
             }
             // A subagent transcript's "first user prompt" is the Task/Workflow
@@ -209,7 +215,8 @@ mod native_lines {
                 }
             }
             let host_dispatch = input
-                .claude_title_metadata
+                .source
+                .title
                 .and_then(|metadata| acc.t3_dispatch(input.path, metadata.t3_dispatch.as_deref()))
                 .or_else(|| acc.conductor_claude(input.path));
             (
