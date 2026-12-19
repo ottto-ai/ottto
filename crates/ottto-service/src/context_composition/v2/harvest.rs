@@ -437,7 +437,10 @@ pub fn run_context_composition_worker() -> Result<()> {
     start_watchdog(WORKER_CAP);
     let mut worktrees: WorktreeCache = serde_json::from_reader(std::io::stdin().lock())?;
     let home = crate::snapshot_sync::home_dir()?;
-    if let Err(error) = run_if_due(&home, &support_dir, &mut worktrees) {
+    if let Err(error) = window_upload::PassClock::run(
+        |clock| run_if_due(&home, &support_dir, &mut worktrees, clock),
+        |line| eprintln!("{line}"),
+    ) {
         eprintln!(
             "context composition run skipped: {}",
             crate::snapshot_sync::safe_error(&error)
@@ -516,7 +519,12 @@ pub(super) fn large_turn(today: Day, repair_used: u64) -> Option<Source> {
 }
 
 /// Run once if this slot's run has not started yet.
-fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) -> Result<()> {
+fn run_if_due(
+    home: &Path,
+    support_dir: &Path,
+    worktrees: &mut WorktreeCache,
+    clock: &window_upload::PassClock,
+) -> Result<()> {
     if local_harvest_disabled(support_dir) {
         return Ok(());
     }
@@ -524,8 +532,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let clock = window_upload::PassClock::default();
-    let record = begin_run(&dir, now, &clock)?;
+    let record = begin_run(&dir, now, clock)?;
     // Read only the non-secret destination metadata needed to fence health.
     // Keychain access and all scanning setup follow the durable attempts.
     let device = ottto_core::FileDeviceStore::default()
@@ -557,7 +564,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         &machine_id,
     );
     let mut run = Run {
-        clock: &clock,
+        clock,
         start_verdicts: crate::snapshots::start_verdict_store::load(
             support_dir,
             &start_destination,
@@ -598,7 +605,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             .ok();
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
         let fetched = match relay_token.as_deref() {
-            Some(token) => client_uploader::fetch_hint(&dir, &clock, || {
+            Some(token) => client_uploader::fetch_hint(&dir, clock, || {
                 crate::snapshot_sync::small_source_upload(snapshot_source, || {
                     client.get_activity_hint(token)
                 })
@@ -626,7 +633,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
         let mut uploader = relay_token.map(|token| ClientUploader {
-            clock: &clock,
+            clock,
             state_dir: &dir,
             source: snapshot_source,
             first: Some(fetched),
@@ -2354,12 +2361,12 @@ fn process_scope(
                 updates.push((key, pin));
             }
         }
-        match scope.save_shard(&path, id, generation) {
-            Ok(write) => stats.record_shard(write, false),
-            Err(_) => {
-                stats.scopes_failed += 1;
-                return None;
-            }
+        if scope
+            .save_shard(&path, id, generation, stats.shard_write(false))
+            .is_err()
+        {
+            stats.scopes_failed += 1;
+            return None;
         }
         scope.files.clear();
     }
@@ -2378,17 +2385,12 @@ fn process_scope(
     let _fence = index
         .gate
         .fence_commit(run, source, &mut scope, &path, generation, prior, stats)?;
-    match save_scope(&path, source, &scope) {
-        Ok(bytes) => {
-            stats.state_bytes += bytes;
-            // Writing streams the scope to the file.
-            stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
-        }
-        Err(_) => {
-            stats.scopes_failed += 1;
-            return None;
-        }
+    if save_scope(&path, source, &scope, &mut stats.state_bytes).is_err() {
+        stats.scopes_failed += 1;
+        return None;
     }
+    // Writing streams the scope to the file.
+    stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
     if !verify_commit(&path, source, &scope) {
         // Leave failed state for counted quarantine on the next run.
         stats.scopes_failed += 1;
@@ -2432,7 +2434,8 @@ fn quarantine_scope(
     let marked = write_json(
         &scope_quarantine_marker(&run.state_dir, source, scope_id),
         &today,
-    );
+    )
+    .inspect(|bytes| stats.state_bytes += bytes);
     if marked.is_err() || set_aside(&run.state_dir, &label, &scope_files(path)).is_err() {
         stats.scopes_failed += 1;
     }

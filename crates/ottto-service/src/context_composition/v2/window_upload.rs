@@ -490,6 +490,23 @@ pub(super) struct PassClock {
 }
 
 impl PassClock {
+    // A slot reservation or setup failure can end the worker before any
+    // source takes the initial sample. Keep it out of product ratios.
+    pub(super) fn run(
+        worker: impl FnOnce(&Self) -> Result<()>,
+        log: impl FnOnce(String),
+    ) -> Result<()> {
+        let clock = Self::default();
+        let result = worker(&clock);
+        let (bytes, counts) = clock.pending.take();
+        if bytes != 0 || !counts.is_empty() {
+            log(format!(
+                "session_days source=none clock={bytes} counts={counts:?}"
+            ));
+        }
+        result
+    }
+
     fn record(&self, result: Result<ClockSample>, stats: &mut SourceStats) -> ClockSample {
         match result {
             Ok(sample) if !self.unreadable.get() => return sample,
@@ -1260,7 +1277,9 @@ impl Gate {
                         .unwrap_or_default();
                     saved.gate.erase(&mut cp.parse.counts);
                 }
-                stats.record_shard(scope.save_shard(path, id, generation).ok()?, true);
+                scope
+                    .save_shard(path, id, generation, stats.shard_write(true))
+                    .ok()?;
                 scope.files.clear();
             }
         }
@@ -1566,29 +1585,34 @@ fn batch<'a>(ack: &'a UploadAck, queue: &[(String, usize)], overhead: usize) -> 
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(test, derive(Serialize, Deserialize))]
 pub(super) struct SessionWrites {
-    counts_uncompressed: u64,
+    counts_shared_uncompressed: u64,
+    counts_all_uncompressed: u64,
     session_shards: u64,
-    frozen: u64,
-    receipts: u64,
+    frozen_uncompressed: u64,
+    receipts_uncompressed: u64,
     install: u64,
     clock: u64,
     ack_packed: u64,
 }
 
 impl SourceStats {
-    pub(super) fn record_shard(&mut self, write: super::scope::ShardWrite, session_only: bool) {
-        self.state_bytes += write.packed;
-        self.session_writes.counts_uncompressed += write.counts;
-        if session_only {
-            self.session_writes.session_shards += write.packed;
+    pub(super) fn shard_write(&mut self, session_only: bool) -> impl FnOnce(u64, u64) + '_ {
+        move |packed, counts| {
+            self.state_bytes += packed;
+            self.session_writes.counts_all_uncompressed += counts;
+            if session_only {
+                self.session_writes.session_shards += packed;
+            } else {
+                self.session_writes.counts_shared_uncompressed += counts;
+            }
         }
     }
 
     pub(super) fn record_ack(&mut self, write: super::upload::AckWrite) {
         self.state_bytes += write.bytes;
-        self.session_writes.frozen += write.frozen;
-        self.session_writes.receipts += write.receipts;
-        if write.receipts != 0 {
+        self.session_writes.frozen_uncompressed += write.frozen_uncompressed;
+        self.session_writes.receipts_uncompressed += write.receipts_uncompressed;
+        if write.receipts_uncompressed != 0 {
             self.session_writes.ack_packed += write.bytes;
         }
     }
@@ -1605,18 +1629,23 @@ impl SourceStats {
 
     pub(super) fn session_days(&self, source: Source) -> String {
         let SessionWrites {
-            counts_uncompressed,
+            counts_shared_uncompressed,
+            counts_all_uncompressed,
             session_shards,
-            frozen,
-            receipts,
+            frozen_uncompressed,
+            receipts_uncompressed,
             install,
             clock,
             ack_packed,
         } = self.session_writes;
-        let feature_bytes =
-            counts_uncompressed + session_shards + frozen + receipts + install + clock;
+        let feature_bytes = counts_shared_uncompressed
+            + session_shards
+            + frozen_uncompressed
+            + receipts_uncompressed
+            + install
+            + clock;
         format!(
-            "session_days source={source:?} feature_bytes={feature_bytes} counts_uncompressed={counts_uncompressed} session_shards={session_shards} frozen={frozen} receipts={receipts} install={install} clock={clock} state_bytes={} ack_packed={ack_packed} counts={:?}",
+            "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} counts={:?}",
             self.state_bytes, self.windows
         )
     }
@@ -1765,14 +1794,13 @@ impl Sender<'_> {
                         next
                     }
                 };
-                stats.record_shard(
-                    scope.save_shard(&path, shard, generation).map_err(|_| ())?,
-                    true,
-                );
+                scope
+                    .save_shard(&path, shard, generation, stats.shard_write(true))
+                    .map_err(|_| ())?;
             }
         }
         if let Some(generation) = replacement {
-            stats.state_bytes += scope.publish_masks(&path, source, generation)?;
+            scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
         }
         let mut delivery = staged.delivery;
         delivery

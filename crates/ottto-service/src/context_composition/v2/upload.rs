@@ -106,8 +106,8 @@ pub(super) struct UploadAck {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AckWrite {
     pub(super) bytes: u64,
-    pub(super) frozen: u64,
-    pub(super) receipts: u64,
+    pub(super) frozen_uncompressed: u64,
+    pub(super) receipts_uncompressed: u64,
 }
 
 impl UploadAck {
@@ -135,11 +135,12 @@ impl UploadAck {
         let bytes = super::checkpoint::write_packed(path, self)?;
         // One zstd frame also contains ordinary composition fields. Split the
         // windows map in JSON bytes, including each frozen array only once.
-        let frozen = self.windows.values().map(|r| r.frozen_bytes()).sum();
+        let frozen_uncompressed = self.windows.values().map(|r| r.frozen_bytes()).sum();
         Ok(AckWrite {
             bytes,
-            frozen,
-            receipts: super::checkpoint::json_bytes(&self.windows) - frozen,
+            frozen_uncompressed,
+            receipts_uncompressed: super::checkpoint::json_bytes(&self.windows)
+                - frozen_uncompressed,
         })
     }
 
