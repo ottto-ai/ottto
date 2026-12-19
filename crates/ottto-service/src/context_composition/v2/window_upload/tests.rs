@@ -590,7 +590,7 @@ fn missing_install_recovers_from_counting_index_without_any_scopes() {
     let on = hint("b", 12);
     for next in [Source::Codex, SOURCE] {
         let dir = clock_state(on.at);
-        let gate = refresh_at(&dir, SOURCE, on.at, hint("a", 12));
+        let mut gate = refresh_at(&dir, SOURCE, on.at, hint("a", 12));
         let mut index = Index::new(0);
         gate.restore_check(&mut index);
         assert!(index.window_check_era.is_some());
