@@ -300,11 +300,34 @@ pub(crate) fn apply_upload_policy_with_scheduler_labels(
     receiver_supports: bool,
     host_dispatch_supported: bool,
 ) {
+    apply_upload_policy_with_capabilities(
+        source,
+        snapshots,
+        policy,
+        receiver_supports,
+        host_dispatch_supported,
+        false,
+    );
+}
+
+pub(crate) fn apply_upload_policy_with_capabilities(
+    source: SnapshotSource,
+    snapshots: &mut [SnapshotItem],
+    policy: SnapshotUploadPolicy,
+    receiver_supports: bool,
+    host_dispatch_supported: bool,
+    entrypoint_inherited_supported: bool,
+) {
     let scheduler_labels = policy.scheduler_labels(receiver_supports);
     let mut links_over_limit = 0_u64;
     for item in snapshots {
-        let mut fingerprint_needs_refresh =
-            apply_released_rules(item, policy, scheduler_labels, host_dispatch_supported);
+        let mut fingerprint_needs_refresh = apply_released_rules(
+            item,
+            policy,
+            scheduler_labels,
+            host_dispatch_supported,
+            entrypoint_inherited_supported,
+        );
         let links = item.session_artifacts.len();
         item.session_artifacts
             .retain(|link| link.value.chars().count() <= MAX_SESSION_ARTIFACT_VALUE_CHARS);
@@ -344,7 +367,7 @@ pub(crate) fn apply_upload_policy_v1(
     policy: SnapshotUploadPolicy,
 ) {
     for item in snapshots {
-        if apply_released_rules(item, policy, false, false) {
+        if apply_released_rules(item, policy, false, false, false) {
             item.snapshot_fingerprint = snapshot_fingerprint(source, item);
         }
     }
@@ -355,9 +378,14 @@ fn apply_released_rules(
     policy: SnapshotUploadPolicy,
     scheduler_labels: bool,
     host_dispatch_supported: bool,
+    entrypoint_inherited_supported: bool,
 ) -> bool {
     let mut changed = (!policy.session_attribution_enabled || !host_dispatch_supported)
         && item.host_dispatch.take().is_some();
+    // Part of raw origin, independent of consent for attribution facts.
+    if !entrypoint_inherited_supported && let Some(origin) = &mut item.origin {
+        changed |= origin.entrypoint_inherited.take().is_some();
+    }
     if !policy.titles()
         && (item.session_display_name.is_some() || item.session_display_name_source.is_some())
     {

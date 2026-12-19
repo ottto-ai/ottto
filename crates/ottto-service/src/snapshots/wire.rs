@@ -500,6 +500,9 @@ pub struct SnapshotOrigin {
     pub agent_role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<String>, // Claude: claude-desktop/cli/sdk-cli
+    /// Only affirmative evidence on the first owned entrypoint row.
+    #[serde(skip_serializing_if = "SnapshotOrigin::omit_inherited")]
+    pub entrypoint_inherited: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_sidechain: Option<bool>, // Claude: subagent (Task tool)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -570,6 +573,10 @@ pub struct SnapshotActivitySummary {
 }
 
 impl SnapshotOrigin {
+    fn omit_inherited(value: &Option<bool>) -> bool {
+        *value != Some(true)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.thread_source.is_none()
             && self.source.is_none()
@@ -577,6 +584,7 @@ impl SnapshotOrigin {
             && self.originator.is_none()
             && self.agent_role.is_none()
             && self.entrypoint.is_none()
+            && Self::omit_inherited(&self.entrypoint_inherited)
             && self.is_sidechain.is_none()
             && self.session_kind.is_none()
             && self.used_workflow_orchestration.is_none()
@@ -1101,7 +1109,7 @@ crate::heap_layout_bound::split_fields!(SnapshotItem; inline: [input_tokens, out
 crate::heap_layout_bound::split_fields!(SnapshotModelUsage; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count]; heap: [model, reasoning_effort, selector_context, selector_sources, auth_mode, billing_channel, billing_provider, gateway_provider, model_provider, subscription_product, account_identifier_hash, evidence_ref, identity_parts, cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd]);
 crate::heap_layout_bound::fields!(SnapshotIdentityPart; account_identifier_hash, evidence_ref, input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd);
 crate::heap_layout_bound::fields!(SnapshotRequestEvidence; identity_basis, provider_workspace_hash, account_source);
-crate::heap_layout_bound::fields!(SnapshotOrigin; thread_source, source, source_subagent, originator, agent_role, entrypoint, is_sidechain, session_kind, used_workflow_orchestration, parent_session_ref);
+crate::heap_layout_bound::fields!(SnapshotOrigin; thread_source, source, source_subagent, originator, agent_role, entrypoint, entrypoint_inherited, is_sidechain, session_kind, used_workflow_orchestration, parent_session_ref);
 crate::durable_tail_codec::durable_struct!(SnapshotOrigin {
     U thread_source: Option<String>,
     U source: Option<String>,
@@ -1109,6 +1117,8 @@ crate::durable_tail_codec::durable_struct!(SnapshotOrigin {
     U originator: Option<String>,
     U agent_role: Option<String>,
     U entrypoint: Option<String>,
+    // Separate Claude session fact. The positional head stays byte-identical.
+    I entrypoint_inherited: Option<bool>,
     N is_sidechain: Option<bool>,
     U session_kind: Option<String>,
     N used_workflow_orchestration: Option<bool>,

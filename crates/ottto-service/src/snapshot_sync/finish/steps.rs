@@ -235,12 +235,13 @@ pub(super) fn fold_local_evidence(
             .map_err(|_| anyhow!("tracking state unavailable"))?;
     }
 
-    crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+    crate::upload_policy::apply_upload_policy_with_capabilities(
         source,
         &mut scan_result.snapshots,
         upload_policy,
         activity_hint.session_attribution_scheduler_labels,
         activity_hint.host_dispatch_supported,
+        activity_hint.entrypoint_inherited_supported,
     );
 
     // Not every item goes through the tagged identity budget. Reserve the
