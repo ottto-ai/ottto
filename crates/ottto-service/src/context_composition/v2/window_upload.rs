@@ -473,6 +473,10 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_model: Option<Box<str>>,
     window: Option<Box<Window>>,
+    // A merged tool has only one loaded flag. Keep any additional loads
+    // until the same request credits the merged definition.
+    #[serde(default)]
+    extra_other_loads: u64,
     units: BTreeMap<i32, (u64, DaySums)>,
     floor: i32,
     #[serde(skip)]
@@ -507,6 +511,14 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
         w.idle();
     }
     for mut sums in w.drain() {
+        if r.extra_other_loads > 0
+            && let Some((_, _, loads)) = sums
+                .tools
+                .iter_mut()
+                .find(|(name, ..)| name.as_ref() == "other")
+        {
+            *loads = loads.saturating_add(std::mem::take(&mut r.extra_other_loads));
+        }
         sums.day = sums.day.max(r.floor);
         let unit = r.units.entry(sums.day).or_default();
         unit.0 = revision;
@@ -516,6 +528,7 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
     if close {
         r.limit = None;
         r.window = None;
+        r.extra_other_loads = 0;
     }
     true
 }
@@ -523,7 +536,7 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
 // Keep row order and indices intact: an unresolved split refers to them.
 // The counter exposes its open rows and tool list only in checkpoint form.
 // Completed sums are drained before the checkpoint is saved.
-fn mask_window(window: &mut Window) -> Result<()> {
+fn mask_window(window: &mut Window) -> Result<u64> {
     let mut saved = serde_json::to_value(&*window)?;
     let mask = |name: &mut serde_json::Value| -> Result<()> {
         if !name.is_null() {
@@ -540,25 +553,30 @@ fn mask_window(window: &mut Window) -> Result<()> {
     {
         mask(&mut row["k"][1])?;
     }
-    // Pending definitions still contribute one load each. The counter
-    // takes the final size per name, so the last "other" must carry the sum.
-    let mut other_size = 0_u64;
-    for tool in saved["tools"]
-        .as_array_mut()
-        .ok_or_else(|| anyhow!("missing window tools"))?
-    {
-        mask(&mut tool[0])?;
-        if tool[0] == "other" {
-            other_size = other_size.saturating_add(
-                tool[1]
-                    .as_u64()
-                    .ok_or_else(|| anyhow!("invalid tool size"))?,
-            );
-            tool[1] = json!(other_size);
+    // Window::tool_list updates by unique name. Collapse definitions now
+    // so a subsequent size change cannot be overwritten by an older entry.
+    let mut tools: Vec<(Box<str>, u64, bool)> = serde_json::from_value(saved["tools"].take())?;
+    let mut size = 0_u64;
+    let mut pending = 0_u64;
+    let mut first = None;
+    let mut kept = 0;
+    tools.retain(|(name, bytes, loaded)| {
+        if withheld_window_tool(name) == "other" {
+            first.get_or_insert(kept);
+            size = size.saturating_add(*bytes);
+            pending += u64::from(!loaded);
+            false
+        } else {
+            kept += 1;
+            true
         }
+    });
+    if let Some(index) = first {
+        tools.insert(index, ("other".into(), size, pending == 0));
     }
+    saved["tools"] = serde_json::to_value(tools)?;
     *window = serde_json::from_value(saved)?;
-    Ok(())
+    Ok(pending.saturating_sub(1))
 }
 
 impl Record {
@@ -572,7 +590,7 @@ impl Record {
         }
         if !self.withheld {
             if let Some(window) = &mut self.window {
-                mask_window(window)?;
+                self.extra_other_loads = mask_window(window)?;
             }
             for (_, sums) in self.units.values_mut() {
                 *sums = masked_sums(sums);
@@ -659,6 +677,7 @@ impl Index {
                 withheld: !gate.current.labels,
                 next_model: None,
                 window: from_zero.then(Box::default),
+                extra_other_loads: 0,
                 units: BTreeMap::new(),
                 floor: 0,
                 limit: None,
@@ -707,6 +726,12 @@ impl LineSink<'_> {
     ) {
         if let Some(w) = self.counter(state, copied) {
             w.compacted(input, at);
+            // A window compacted without a request can discard pending
+            // definitions. Settle any credited loads before the next window.
+            if state.counts.last().is_some_and(|r| r.extra_other_loads > 0) {
+                finish(&mut state.counts, self.sink.generation, false);
+                state.counts.last_mut().unwrap().extra_other_loads = 0;
+            }
         } else if let Some(r) = state.counts.last_mut().filter(|_| !copied) {
             if let Some(limit) = r.limit {
                 r.window.get_or_insert_with(Box::default).limit_day(limit);

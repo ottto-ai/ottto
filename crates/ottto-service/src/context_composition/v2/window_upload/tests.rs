@@ -1652,11 +1652,43 @@ fn masking_pending_definitions_keeps_sizes_and_loads() {
     index
         .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
         .unwrap();
+    let mut state = save(&mut state, 2, 60);
+    index
+        .begin_counts(&mut state, Mode::Forward, 60, 90, None, 3, 102)
+        .unwrap();
+    let mut compacted = state.clone();
+    with_sink(|out| out.compacted(&mut compacted, false, None, None));
+    compacted.counts[0]
+        .window
+        .as_mut()
+        .unwrap()
+        .tool_list([("other".into(), 70)]);
+    request(&mut compacted, 10);
+    let compacted = save(&mut compacted, 3, 90);
+    assert_eq!(
+        compacted.counts[0].units[&10].1.tools,
+        vec![("other".into(), 70, 1)]
+    );
+
     request(&mut state, 10);
-    let state = save(&mut state, 2, 60);
+    let mut state = save(&mut state, 3, 90);
     assert_eq!(
         state.counts[0].units[&10].1.tools,
         vec![("other".into(), 50, 2)]
+    );
+    index
+        .begin_counts(&mut state, Mode::Forward, 90, 120, None, 4, 103)
+        .unwrap();
+    state.counts[0]
+        .window
+        .as_mut()
+        .unwrap()
+        .tool_list([("other".into(), 55)]);
+    request(&mut state, 10);
+    let state = save(&mut state, 4, 120);
+    assert_eq!(
+        state.counts[0].units[&10].1.tools,
+        vec![("other".into(), 55, 2)]
     );
 }
 
