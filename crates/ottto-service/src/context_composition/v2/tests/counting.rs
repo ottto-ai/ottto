@@ -144,6 +144,8 @@ fn composition_with_failed_clock(fail_write: bool) {
             fs::create_dir(&blocked).unwrap();
             env.clock.write_path = Some(blocked);
         } else {
+            // Replace the initial mark saved by Env::install before any hint.
+            fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink("wall-clock.json", &path).unwrap();
         }
         assert!(begin_run(&env.state, now, &env.clock).unwrap().is_some());
