@@ -45,7 +45,11 @@ pub(super) fn details_enabled(contract: Option<&str>) -> bool {
 }
 
 pub(super) trait Uploader {
-    fn post_windows(&mut self, _body: &[u8]) -> Result<super::window_upload::Reply> {
+    fn post_windows(
+        &mut self,
+        _body: &[u8],
+        _deadline: std::time::Instant,
+    ) -> Result<super::window_upload::Reply> {
         anyhow::bail!("session days unavailable")
     }
     fn binding_current(&self, _destination: &str) -> bool {

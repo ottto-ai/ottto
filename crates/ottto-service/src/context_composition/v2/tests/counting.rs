@@ -24,7 +24,11 @@ impl Uploader for Flip {
         self.payloads.push(request.clone());
         Ok(UploadReceipt::default())
     }
-    fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+    fn post_windows(
+        &mut self,
+        body: &[u8],
+        _deadline: std::time::Instant,
+    ) -> anyhow::Result<window_upload::Reply> {
         self.session_days.push(body.to_vec());
         anyhow::bail!("not answered")
     }

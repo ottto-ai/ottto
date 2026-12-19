@@ -5,7 +5,9 @@ use super::harvest::{state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
 use crate::context_counter::{DaySums, Window};
-use crate::snapshot_client::{gzip, relay_sent, relay_token_upload_response, SnapshotApiClient};
+use crate::snapshot_client::{
+    gzip, relay_sent, relay_token_upload_response, SnapshotApiClient, SNAPSHOT_HTTP_READ_TIMEOUT,
+};
 use crate::upload_policy::withheld_window_tool;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,7 @@ use std::{
     fs::File,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -107,11 +110,38 @@ fn lock(dir: &Path) -> Result<File> {
 // The sender takes a shared lease under the directory lock, then drops the
 // directory lock before posting. Release the lease before fencing the reply.
 fn admission(dir: &Path) -> std::io::Result<File> {
-    File::options()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(dir.join("window-send.lock"))
+    let path = dir.join("window-send.lock");
+    match File::open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::options()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path),
+        existing => existing,
+    }
+}
+
+// Keep a successful open across retries. On local Unix filesystems the
+// exclusive flock needs no write permission on the existing file.
+fn drain_admission(dir: &Path, mut lease: std::io::Result<File>) {
+    for attempt in 0..3 {
+        if attempt != 0 {
+            std::thread::sleep(Duration::from_millis(25));
+            if lease.is_err() {
+                lease = admission(dir);
+            }
+        }
+        #[cfg(test)]
+        if tests::fail_drain() {
+            continue;
+        }
+        if lease.as_ref().is_ok_and(|file| file.lock().is_ok()) {
+            return;
+        }
+    }
+    credential_failure();
+    // An admitted request's deadline starts under the directory lock.
+    std::thread::sleep(SNAPSHOT_HTTP_READ_TIMEOUT + Duration::from_secs(1));
 }
 
 static CREDENTIAL_FENCE_FAILED: AtomicUsize = AtomicUsize::new(0);
@@ -158,8 +188,10 @@ fn credential_change(
         .and_then(|()| lock(dir))
     else {
         credential_failure();
+        drain_admission(dir, admission(dir));
         return None;
     };
+    let lease = admission(dir);
     let dest = if erase {
         destination().ok().flatten()
     } else {
@@ -171,9 +203,7 @@ fn credential_change(
     }
     // No new fence can pass while the local credentials are being replaced.
     // An already admitted sender needs no directory lock to finish its POST.
-    if admission(dir).and_then(|file| file.lock()).is_err() {
-        credential_failure();
-    }
+    drain_admission(dir, lease);
     Some(guard)
 }
 
@@ -959,13 +989,22 @@ pub(super) enum Reply {
     Answers(Vec<String>),
 }
 
-pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Result<Reply> {
+pub(super) fn post(
+    client: &SnapshotApiClient,
+    token: &str,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<Reply> {
     let encoded = gzip(body).ok_or_else(|| anyhow!("window compression failed"))?;
     let request = client
         .relay_token_post("/api/v1/context-composition/session-days", token)
         .set("Content-Type", "application/json")
         .set("Content-Encoding", "gzip");
-    let sent = relay_sent(token, request.send_bytes(&encoded));
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|time| !time.is_zero())
+        .ok_or_else(|| anyhow!("session-day admission expired"))?;
+    let sent = relay_sent(token, request.timeout(remaining).send_bytes(&encoded));
     if matches!(sent, Err(ureq::Error::Status(400 | 403 | 413, _))) {
         return Ok(Reply::Refused);
     }
@@ -1240,11 +1279,11 @@ impl Sender<'_> {
         Ok(delivery)
     }
 
-    fn admit(&self, run: &Run, source: Source, target: &UploadTarget) -> Option<File> {
+    fn admit(&self, run: &Run, source: Source, target: &UploadTarget) -> Option<(File, Instant)> {
         let (_saved, _guard) = self.fence(run, source, target)?;
         let lease = admission(&run.state_dir).ok()?;
         lease.lock_shared().ok()?;
-        Some(lease)
+        Some((lease, Instant::now() + SNAPSHOT_HTTP_READ_TIMEOUT))
     }
 
     fn fence(
@@ -1336,14 +1375,14 @@ pub(super) fn send(
             let bytes = serde_json::to_vec(&body).ok()?;
             #[cfg(test)]
             tests::body_prepared(run);
-            let Some(lease) = sender.admit(run, source, target) else {
+            let Some((lease, deadline)) = sender.admit(run, source, target) else {
                 stats.count("fenced", 1);
                 return None;
             };
             stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
             stats.count("pieces", keys.len());
             stats.count("bytes", bytes.len());
-            let reply = target.uploader.post_windows(&bytes);
+            let reply = target.uploader.post_windows(&bytes, deadline);
             drop(lease);
             let Ok(reply) = reply else {
                 stop = true;

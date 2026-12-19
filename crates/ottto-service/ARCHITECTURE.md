@@ -855,7 +855,11 @@ the current epoch. Both logout and account switch advance the epoch before
 replacing credentials and wait for admitted uploads to finish. The sender
 takes a shared admission lock at its local credential check and releases it
 after the POST, before checking the answer. Credential changes drain that
-lock exclusively. No network request runs under the state directory lock.
+lock exclusively using a handle opened before the install writes. If three
+attempts fail, the daemon counts a credential fence failure and waits the
+request timeout plus one second. The sender starts its deadline at admission
+and checks the time left after compression. No network request runs under
+the state directory lock.
 If both install-record writes fail at logout, there is no durable erase
 boundary. A later login to the same account can send the pending units.
 

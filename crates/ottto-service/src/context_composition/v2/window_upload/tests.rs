@@ -582,6 +582,13 @@ const KEY: &str = "sample.jsonl";
 
 thread_local! {
     static LOGOUT: Cell<bool> = const { Cell::new(false) };
+    static DRAIN_FAILURES: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn fail_drain() -> bool {
+    let remaining = DRAIN_FAILURES.get();
+    DRAIN_FAILURES.set(remaining.saturating_sub(1));
+    remaining > 0
 }
 
 pub(super) fn body_prepared(run: &Run) {
@@ -606,6 +613,7 @@ struct Relay {
     status: u16,
     fail_after: Option<usize>,
     admitted: Option<Box<dyn FnOnce()>>,
+    finished: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Uploader for Relay {
@@ -618,7 +626,7 @@ impl Uploader for Relay {
         Ok(UploadReceipt::default())
     }
 
-    fn post_windows(&mut self, body: &[u8]) -> Result<Reply> {
+    fn post_windows(&mut self, body: &[u8], deadline: std::time::Instant) -> Result<Reply> {
         if let Some(pause) = self.admitted.take() {
             pause();
         }
@@ -669,8 +677,11 @@ impl Uploader for Relay {
             assert_eq!(value["units"].as_array().unwrap().len(), 1);
         }
         self.last_body = body.to_vec();
-        let result = post(&client, "synthetic-relay", body);
+        let result = post(&client, "synthetic-relay", body, deadline);
         self.bodies.push(server.join().unwrap());
+        if let Some(done) = self.finished.take() {
+            done.send(()).unwrap();
+        }
         result
     }
 }
@@ -715,6 +726,7 @@ impl Example {
             status: 200,
             fail_after: None,
             admitted: None,
+            finished: None,
         };
         let record = InstallRecord {
             gate: index.gate.clone(),
@@ -821,15 +833,40 @@ fn logout_after_commit_sends_nothing_for_a() {
 
 #[test]
 fn logout_drains_admitted_post_before_returning() {
+    paused_logout(0);
+}
+
+#[test]
+fn logout_retries_failed_drain_with_read_only_lock() {
+    paused_logout(2);
+}
+
+#[test]
+fn logout_waits_out_request_deadline_when_drain_fails() {
+    let before = CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed);
+    let start = Instant::now();
+    paused_logout(3);
+    assert!(start.elapsed() >= SNAPSHOT_HTTP_READ_TIMEOUT + Duration::from_secs(1));
+    assert!(CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed) > before);
+}
+
+fn paused_logout(failures: usize) {
     let mut e = Example::new(|r| {
         r.units.insert(10, (7, rows(11000, 56)));
     });
     let dir = e.dir.to_path_buf();
     let (done, returned) = std::sync::mpsc::channel();
     let (resume, admitted) = std::sync::mpsc::channel();
+    let (finished, completion) = std::sync::mpsc::channel();
+    e.relay.finished = Some(finished);
     let worker = std::thread::spawn(move || {
         admitted.recv_timeout(Duration::from_secs(10)).unwrap();
+        DRAIN_FAILURES.set(failures);
         logout(&dir);
+        assert_eq!(DRAIN_FAILURES.get(), 0);
+        completion
+            .try_recv()
+            .expect("logout returned before POST ended");
         let _ = done.send(());
     });
     let dir = e.dir.to_path_buf();
@@ -838,6 +875,12 @@ fn logout_drains_admitted_post_before_returning() {
         // epoch write so a slow thread cannot look like a blocked logout.
         File::open(&dir).unwrap().try_lock().unwrap();
         assert!(admission(&dir).unwrap().try_lock().is_err());
+        if failures > 0 {
+            let path = dir.join("window-send.lock");
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
         resume.send(()).unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         loop {
@@ -845,6 +888,7 @@ fn logout_drains_admitted_post_before_returning() {
                 .unwrap()
                 .unwrap();
             if saved.gate.epoch == 2 {
+                assert_eq!(saved.gate.erased_through["a"], 1);
                 break;
             }
             assert!(Instant::now() < until);
