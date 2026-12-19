@@ -342,7 +342,7 @@ fn counting_off_charges_only_the_products_own_clock_writes() {
     fs::write(&mark, br#"{"nanos":1}"#).unwrap();
     let mut ahead = OffsetDateTime::now_utc();
     for source in [Source::Claude, Source::Codex] {
-        write_session(&env, source, "a", now.date());
+        let (path, _) = write_session(&env, source, "a", now.date());
         let before = checkpoint::IO_BYTES.with(|io| io.get().1);
         // As with a hint fetch, two rises precede the locked gate sample.
         ahead += time::Duration::days(1);
@@ -354,6 +354,8 @@ fn counting_off_charges_only_the_products_own_clock_writes() {
         let mut stats = env.run(source, now, None);
         env.clock.finish_source(&mut stats);
         let state = checkpoint::IO_BYTES.with(|io| io.get().1) - before;
+        // Both synthetic products walk the same root. Isolate their inputs.
+        fs::remove_file(path).unwrap();
         assert_eq!(stats.files_read, 1);
         assert_eq!(stats.session_days(source), format!(
             "session_days source={source:?} feature_bytes={clock} counts_uncompressed=0 session_shards=0 frozen=0 receipts=0 install=0 clock={clock} state_bytes={state} ack_packed=0 counts={:?}", stats.windows
