@@ -22,8 +22,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Hint {
     destination: String,
-    labels: bool,
-    changed: Option<String>,
+    labels_on_since: Option<i128>,
     at: i64,
     folders: bool,
 }
@@ -49,14 +48,14 @@ pub(super) fn binding_current(
 }
 
 impl Hint {
-    fn stamp(&self) -> LabelStamp {
-        LabelStamp {
-            labels: self.labels,
-            changed: self.changed.clone(),
-        }
+    pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Result<Option<Self>> {
+        Self::from_response(h, destination)
     }
 
-    pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Result<Option<Self>> {
+    fn from_response(
+        h: crate::snapshot_client::ActivityHintResponse,
+        account: impl FnOnce() -> Result<Option<String>>,
+    ) -> Result<Option<Self>> {
         if !h.context_footprint_harvest_enabled || h.session_days == Some(false) {
             return Ok(Some(Self::default()));
         }
@@ -67,9 +66,13 @@ impl Hint {
             return Ok(None);
         };
         Ok(Some(Self {
-            destination: destination()?.ok_or_else(|| anyhow!("missing window account"))?,
-            labels: crate::upload_policy::SnapshotUploadPolicy::from_hint(&h).names(),
-            changed: h.window_counts_changed_at,
+            destination: account()?.ok_or_else(|| anyhow!("missing window account"))?,
+            labels_on_since: h
+                .window_labels_on_since
+                .as_deref()
+                .filter(|_| crate::upload_policy::SnapshotUploadPolicy::from_hint(&h).names())
+                .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+                .map(OffsetDateTime::unix_timestamp_nanos),
             at,
             folders: h.config_root_enabled,
         }))
@@ -305,7 +308,9 @@ impl Gate {
     }
 
     fn observe(&mut self, h: Hint, now: i64) {
-        if h.destination != self.current.destination || h.stamp() != self.current.stamp() {
+        if h.destination != self.current.destination
+            || h.labels_on_since != self.current.labels_on_since
+        {
             self.confirmed = false;
         }
         if h.destination != self.current.destination {
@@ -396,7 +401,7 @@ impl Gate {
         if let Some(hint) = hint {
             let before = (
                 gate.epoch,
-                gate.current.stamp(),
+                gate.current.labels_on_since,
                 gate.confirmed,
                 gate.day(&hint.destination),
                 gate.current.folders,
@@ -412,7 +417,7 @@ impl Gate {
             dirty |= before
                 != (
                     gate.epoch,
-                    gate.current.stamp(),
+                    gate.current.labels_on_since,
                     gate.confirmed,
                     gate.day(&gate.current.destination),
                     gate.current.folders,
@@ -448,19 +453,13 @@ impl Gate {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct LabelStamp {
-    labels: bool,
-    changed: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     destination: String,
     #[serde(default)]
     era: Option<u64>,
     #[serde(default)]
-    stamp: LabelStamp,
+    labels_on_since: Option<i128>,
     #[serde(default)]
     from_zero: bool,
     epoch: u64,
@@ -486,7 +485,6 @@ pub(super) struct Record {
 pub(super) fn heap(records: &[Record]) -> usize {
     let mut bytes = std::mem::size_of_val(records);
     for r in records {
-        bytes += r.stamp.changed.as_deref().map_or(0, str::len);
         bytes += r.next_model.as_deref().map_or(0, str::len);
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
@@ -552,6 +550,7 @@ fn mask_window(window: &mut Window) -> Result<u64> {
         .ok_or_else(|| anyhow!("missing window rows"))?
     {
         mask(&mut row["k"][1])?;
+        row["k"][2] = serde_json::Value::Null;
     }
     // Window::tool_list updates by unique name. Collapse definitions now
     // so a subsequent size change cannot be overwritten by an older entry.
@@ -584,8 +583,8 @@ impl Record {
         if self.destination != hint.destination {
             return Ok(false);
         }
-        let stamp = hint.stamp();
-        if self.stamp == stamp && (stamp.labels || self.withheld) {
+        let stamp = hint.labels_on_since;
+        if self.labels_on_since == stamp && (stamp.is_some() || self.withheld) {
             return Ok(false);
         }
         if !self.withheld {
@@ -597,7 +596,7 @@ impl Record {
             }
             self.withheld = true;
         }
-        self.stamp = stamp;
+        self.labels_on_since = stamp;
         Ok(true)
     }
 
@@ -665,7 +664,7 @@ impl Index {
             let start = if from_zero { 0 } else { end };
             records.push(Record {
                 era: gate.era,
-                stamp: gate.current.stamp(),
+                labels_on_since: gate.current.labels_on_since,
                 from_zero,
                 destination: gate.current.destination.clone(),
                 epoch: gate.epoch,
@@ -674,7 +673,7 @@ impl Index {
                 start,
                 session: s.session.clone(),
                 agent: s.agent_author,
-                withheld: !gate.current.labels,
+                withheld: gate.current.labels_on_since.is_none(),
                 next_model: None,
                 window: from_zero.then(Box::default),
                 extra_other_loads: 0,
@@ -704,9 +703,16 @@ impl Index {
 }
 
 impl LineSink<'_> {
-    pub(super) fn counter_labels(&self, state: &ParseState) -> bool {
-        let current = state.counts.last();
-        current.is_some_and(|r| r.limit.is_some() && !r.withheld)
+    pub(super) fn counter_labels(&self, state: &ParseState, at: Option<OffsetDateTime>) -> bool {
+        // Only this line can establish its time. File birth and the previous
+        // request's time say nothing about consent for its names.
+        state
+            .counts
+            .last()
+            .filter(|r| r.limit.is_some() && !r.withheld)
+            .and_then(|r| r.labels_on_since)
+            .zip(at)
+            .is_some_and(|(since, line)| line.unix_timestamp_nanos() >= since)
     }
     pub(super) fn counter<'a>(
         &mut self,
@@ -915,6 +921,7 @@ fn masked_sums(sums: &DaySums) -> DaySums {
         |key| {
             let mut key = key.clone();
             key.1 = key.1.as_deref().map(tool);
+            key.2 = None;
             key
         },
         tool,
@@ -1248,7 +1255,7 @@ impl Sender<'_> {
     ) -> Option<(InstallRecord, File)> {
         Gate::locked(run, source).filter(|(saved, _)| {
             saved.gate.same_pass(self.gate)
-                && saved.gate.current.stamp() == self.gate.current.stamp()
+                && saved.gate.current.labels_on_since == self.gate.current.labels_on_since
                 && saved.gate.active()
                 && saved.gate.current.folders == self.gate.current.folders
                 && self.gate.recent()

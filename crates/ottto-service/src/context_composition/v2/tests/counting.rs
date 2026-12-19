@@ -11,11 +11,11 @@ impl Uploader for Flip {
     fn window_hint(&mut self) -> anyhow::Result<Option<window_upload::Hint>> {
         self.hints += 1;
         // After the warmup, the server changes labels twice between GETs.
-        let stamp = if self.hints <= 3 { "before" } else { "after" };
+        let stamp = if self.hints <= 3 { 0 } else { 1 };
         Ok(Some(
             serde_json::from_value(json!({
-                "destination":"a", "labels":true, "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                "changed":stamp, "folders":false
+                "destination":"a", "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                "labels_on_since":stamp, "folders":false
             }))
             .unwrap(),
         ))

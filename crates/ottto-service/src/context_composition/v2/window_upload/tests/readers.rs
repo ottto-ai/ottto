@@ -80,7 +80,7 @@ fn bash() -> Value {
 }
 
 fn result(text: &str) -> Value {
-    json!({"type":"user","message":{"content":[
+    json!({"type":"user","timestamp":"2026-01-01T00:00:00.124Z","message":{"content":[
         {"type":"tool_result","tool_use_id":"call","content":text}]}})
 }
 
@@ -104,6 +104,23 @@ fn bash_call_and_result_balance_with_reply_text_and_thinking() {
         assert_eq!((cells[0], cells[2], cells[1]), (calls, length, tokens));
     }
 }
+#[test]
+fn result_without_a_usable_time_keeps_builtin_and_counts_but_no_command() {
+    for at in [Value::Null, json!("bad")] {
+        let mut line = result("clean");
+        line["timestamp"] = at;
+        let r = finish_claude([bash(), line, reply("second", 140)]);
+        assert_eq!(
+            row(&r, "tool_call_text").0 .2.as_deref(),
+            Some("git status")
+        );
+        let (key, _, cells) = row(&r, "git");
+        assert_eq!(key.1.as_deref(), Some("Bash"));
+        assert_eq!(key.2, None);
+        assert_eq!(cells[0], 1);
+    }
+}
+
 #[test]
 fn saved_command_name_is_the_name_on_the_result_row() {
     // The open call keeps only the fixed name; the result's key is built

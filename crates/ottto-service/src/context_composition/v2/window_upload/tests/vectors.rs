@@ -93,7 +93,7 @@ fn sent(name: &str, labels: bool, fill: fn(&mut Window)) -> Relay {
     });
     example.now = OffsetDateTime::from_unix_timestamp(TODAY * 86400).unwrap();
     example.relay.live = Some(Hint {
-        labels,
+        labels_on_since: labels.then_some(0),
         ..hint("a", TODAY)
     });
     example.pass(false);

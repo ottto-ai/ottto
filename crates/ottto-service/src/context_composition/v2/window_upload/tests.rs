@@ -14,7 +14,7 @@ fn hint(name: &str, day: i64) -> Hint {
     Hint {
         destination: name.to_owned(),
         at: day * DAY * 1_000_000,
-        labels: true,
+        labels_on_since: Some(0),
         ..Default::default()
     }
 }
@@ -184,6 +184,103 @@ fn account_a_b_a_with_no_read_counts_no_b_period_bytes() {
     gap(Some(hint("b", 12)), hint("a", 12));
 }
 
+fn response(changed: &str, labels: Value) -> Hint {
+    let decoded = crate::snapshot_client::decode_activity_hint(json!({
+        "source":"claude_code", "server_time":"1970-01-13T00:00:00Z",
+        "record_count_15m":0, "record_count_24h":0,
+        "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+        "recommended_scan_after":"1970-01-13T00:05:00Z",
+        "context_footprint_harvest_enabled":true,
+        "session_titles_enabled":true, "workspace_labels_enabled":true,
+        "context_composition_session_days_contract":"context_composition_session_days:v2",
+        "window_counts_changed_at":changed, "window_labels_on_since":labels,
+    }))
+    .unwrap();
+    Hint::from_response(decoded, || Ok(Some("a".into())))
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn unseen_receiver_restart_preserves_names_and_generation() {
+    let stamp = json!("1970-01-01T00:00:00Z");
+    let before = response("1970-01-01T00:00:00Z", stamp.clone());
+    let after = response("1970-01-12T00:00:00Z", stamp);
+    assert_eq!(before, after);
+    let mut e = Example::new(|r| {
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("visible_tool".into(), 5, 1));
+    });
+    e.relay.live = Some(before);
+    e.relay.status = 500;
+    e.pass(true);
+    e.relay.live = Some(after);
+    e.relay.status = 200;
+    e.pass(true);
+    assert_eq!(e.index.gate.epoch, 1);
+    assert_eq!(e.relay.bodies.len(), 2);
+    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    assert_eq!(
+        e.relay.bodies[1]["units"][0]["tools"],
+        json!([["visible_tool", 5, 1]])
+    );
+}
+
+#[test]
+fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
+    let mut index = Index::new(0);
+    index.gate.era = Some(1);
+    index.gate.observe(hint("a", 9), 9 * DAY * 1_000_000);
+    let born = 10 * DAY * 1_000_000;
+    let since = "1970-01-11T00:00:01.000000001Z";
+    let live = response(since, json!(since));
+    // The file was born between observations. Even the first read was
+    // deferred until after the server had re-enabled labels.
+    index.gate.observe(live.clone(), 11 * DAY * 1_000_000);
+    index.gate.observe(live.clone(), 12 * DAY * 1_000_000);
+    let mut state = ParseState {
+        session: "session".into(),
+        ..Default::default()
+    };
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
+        .unwrap();
+    with_sink(|out| {
+        for (name, at) in [
+            ("before_tool", Some("1970-01-11T00:00:01Z")),
+            ("boundary_tool", Some(since)),
+            ("undated_tool", None),
+            ("after_tool", Some("1970-01-11T00:00:02Z")),
+        ] {
+            let mut line = json!({"type":"assistant","message":{"id":name,
+                "usage":{"input_tokens":100}, "content":[{"type":"tool_use","id":name,"name":name,"input":{}}]}});
+            if let Some(at) = at {
+                line["timestamp"] = json!(at);
+            }
+            super::super::claude::handle_line(out, &mut state, line.to_string().as_bytes());
+        }
+    });
+    finish(&mut state.counts, 1, true);
+    let mut e = Example::new(|r| *r = state.counts.remove(0));
+    e.relay.live = Some(live);
+    e.pass(true);
+    let unit = &e.relay.bodies[0]["units"][0];
+    assert_eq!(unit["start_offset"], 0);
+    assert_eq!(unit["requests"], 4);
+    assert_eq!(unit["names_withheld"], false);
+    let rows = unit["rows"].as_array().unwrap();
+    for name in ["other", "boundary_tool", "after_tool"] {
+        assert!(rows.iter().any(|row| row[1] == name), "{unit}");
+    }
+    for name in ["before_tool", "undated_tool"] {
+        assert!(!unit.to_string().contains(name));
+    }
+}
+
 #[test]
 fn labels_off_period_then_on_masks_uncertain_names() {
     for observe_off in [true, false] {
@@ -192,7 +289,12 @@ fn labels_off_period_then_on_masks_uncertain_names() {
         window.tool_list([("private_tool".into(), 21), ("Read".into(), 30)]);
         request(&mut state, 10);
         state.counts[0].window.as_mut().unwrap().entered(
-            Key("addon".into(), Some("pending_name".into()), None, None),
+            Key(
+                "addon".into(),
+                Some("pending_name".into()),
+                Some("git status".into()),
+                None,
+            ),
             5,
         );
         let mut state = save(&mut state, 1, 30);
@@ -201,7 +303,7 @@ fn labels_off_period_then_on_masks_uncertain_names() {
         if observe_off {
             index.gate.observe(
                 Hint {
-                    labels: false,
+                    labels_on_since: None,
                     ..hint("a", 12)
                 },
                 2,
@@ -213,7 +315,7 @@ fn labels_off_period_then_on_masks_uncertain_names() {
         }
         index.gate.observe(
             Hint {
-                changed: Some("after".into()),
+                labels_on_since: Some(1),
                 ..hint("a", 12)
             },
             3,
@@ -222,9 +324,13 @@ fn labels_off_period_then_on_masks_uncertain_names() {
             .begin_counts(&mut state, Mode::Forward, 30, 70, None, 3, 102)
             .unwrap();
         assert_eq!(index.gate.epoch, epoch);
-        assert_eq!(state.counts[0].stamp, index.gate.current.stamp());
+        assert_eq!(
+            state.counts[0].labels_on_since,
+            index.gate.current.labels_on_since
+        );
         assert!(state.counts[0].withheld);
         let bytes = serde_json::to_string(&state.counts).unwrap();
+        assert!(!bytes.contains("git status"));
         assert!(!bytes.contains("pending_name") && !bytes.contains("private_tool"));
         request(&mut state, 10);
         let state = save(&mut state, 3, 70);
@@ -435,7 +541,7 @@ fn clock_back_between_passes_keeps_unsent_units() {
 fn withheld_tools_merge_after_masking() {
     let (_, mut state) = enabled();
     state.counts[0].withheld = true;
-    with_sink(|out| assert!(!out.counter_labels(&state)));
+    with_sink(|out| assert!(!out.counter_labels(&state, Some(OffsetDateTime::UNIX_EPOCH))));
     let mut sums = DaySums::default();
     for name in ["alpha", "beta"] {
         let mut cells = [0; 11];
@@ -779,7 +885,7 @@ fn changed_stamp_masks_before_freezing() {
         }
     });
     let live = e.relay.live.as_mut().unwrap();
-    live.changed = Some("after".into());
+    live.labels_on_since = Some(1);
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 1);
     assert!(!e.relay.bodies[0].to_string().contains("masked_name"));
@@ -795,7 +901,7 @@ fn changed_stamp_masks_before_freezing() {
             .tools
             .push(("masked_name".into(), 1, 2));
     });
-    masked.index.gate.current.labels = false;
+    masked.index.gate.current.labels_on_since = None;
     masked.relay.live = Some(masked.index.gate.current.clone());
     masked.pass(false);
     let body = &masked.relay.bodies[0];
@@ -1060,11 +1166,11 @@ fn detail_lists_resume_on_changed_settings_or_older_day() {
     for next in [
         hint("b", 12),
         Hint {
-            labels: false,
+            labels_on_since: None,
             ..hint("a", 12)
         },
         Hint {
-            changed: Some("changed".into()),
+            labels_on_since: Some(1),
             ..hint("a", 12)
         },
         hint("a", 11),
@@ -1269,7 +1375,7 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
     let born = pass_start + 1;
     index.gate.observe(
         Hint {
-            changed: Some("second-write".into()),
+            labels_on_since: Some(1),
             ..hint("a", 12)
         },
         born + 1,
@@ -1385,7 +1491,7 @@ fn lost_ack_or_changed_mask_uses_higher_revision_without_source() {
             _ => {}
         }
         e.relay.fail_after = None;
-        e.relay.live.as_mut().unwrap().labels = false;
+        e.relay.live.as_mut().unwrap().labels_on_since = None;
         e.pass(true);
         let units: Vec<_> = e
             .relay
@@ -1601,7 +1707,7 @@ fn sender_mask_survives_ack_loss_and_a_return_to_the_original_stamp() {
             .push(("private_tool".into(), 7, 1));
     });
     e.relay.status = 500;
-    e.relay.live.as_mut().unwrap().labels = false;
+    e.relay.live.as_mut().unwrap().labels_on_since = None;
     e.pass(true);
     assert_eq!(e.relay.bodies.len(), 1);
     std::fs::remove_file(ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
@@ -1644,7 +1750,7 @@ fn masking_pending_definitions_keeps_sizes_and_loads() {
     let mut state = save(&mut state, 1, 30);
     index.gate.observe(
         Hint {
-            labels: false,
+            labels_on_since: None,
             ..hint("a", 12)
         },
         2,
@@ -1711,7 +1817,7 @@ fn failed_presend_hint_cannot_freeze_names_from_the_start_hint() {
     assert!(e.ack().windows.is_empty());
     assert!(e.relay.bodies.is_empty());
     e.relay.live = Some(Hint {
-        changed: Some("after".into()),
+        labels_on_since: Some(1),
         ..hint("a", 12)
     });
     e.pass(true);

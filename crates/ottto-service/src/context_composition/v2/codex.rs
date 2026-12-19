@@ -263,7 +263,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
     // The window counter is on for this line, and the line is the session's own.
     let counting = out.counter(state, copied).is_some();
-    let labels = out.counter_labels(state);
+    let labels = out.counter_labels(state, ts);
     if counting
         && line_type.as_deref() == Some("turn_context")
         && let Some(model) = view
@@ -333,7 +333,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let key = Key(
                         "tool_call_text".into(),
                         Some(kinds::names::visible(tool, labels)),
-                        command.clone(),
+                        command.clone().filter(|_| labels),
                         None,
                     );
                     let weight = tokens_for_chars(input.chars().count());

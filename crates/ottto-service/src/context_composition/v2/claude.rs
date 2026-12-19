@@ -181,7 +181,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     };
     let synthetic = line_type == "assistant"
         && message.as_ref().and_then(|m| m.model.str()).as_deref() == Some("<synthetic>");
-    let labels = out.counter_labels(state);
+    let labels = out.counter_labels(state, ts);
     let window =
         !synthetic && line_type != "api-request-blob" && out.counter(state, copied).is_some();
     let ts_ms = ts.and_then(line_timestamp_ms);

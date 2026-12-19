@@ -34,16 +34,12 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     // already confirmed counting decision. Absence is an explicit stop.
     hint.session_days = match value.get("context_composition_session_days_contract") {
         Some(Value::String(contract)) if contract == "context_composition_session_days:v2" => {
-            matches!(
-                value.get("window_counts_changed_at"),
-                Some(Value::String(_) | Value::Null)
-            )
-            .then_some(true)
+            Some(true)
         }
         None | Some(Value::Null | Value::String(_)) => Some(false),
         _ => None,
     };
-    hint.window_counts_changed_at = text("window_counts_changed_at");
+    hint.window_labels_on_since = text("window_labels_on_since");
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -98,17 +94,33 @@ mod tests {
             decode_activity_hint(value.clone()).unwrap().session_days,
             Some(false)
         );
-        value["context_composition_session_days_contract"] =
-            json!("context_composition_session_days:v2");
-        value["window_counts_changed_at"] = json!(42);
+        value["context_composition_session_days_contract"] = json!(42);
         assert_eq!(
             decode_activity_hint(value.clone()).unwrap().session_days,
             None
         );
-        value["window_counts_changed_at"] = Value::Null;
-        assert_eq!(
-            decode_activity_hint(value).unwrap().session_days,
-            Some(true)
-        );
+        value["context_composition_session_days_contract"] =
+            json!("context_composition_session_days:v2");
+        let older = decode_activity_hint(value.clone()).unwrap();
+        assert_eq!(older.session_days, Some(true));
+        assert_eq!(older.window_labels_on_since, None);
+        for stamp in [Value::Null, json!(42)] {
+            value["window_labels_on_since"] = stamp;
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            assert_eq!(hint.session_days, Some(true));
+            assert_eq!(hint.window_labels_on_since, None);
+        }
+        let since = "2025-12-31T23:59:59.123456Z";
+        value["window_labels_on_since"] = json!(since);
+        for changed in ["2025-12-31T23:59:59Z", "2026-01-01T00:00:00Z"] {
+            value["window_counts_changed_at"] = json!(changed);
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            assert_eq!(hint.session_days, Some(true));
+            assert_eq!(hint.window_labels_on_since.as_deref(), Some(since));
+            assert!(serde_json::to_value(hint)
+                .unwrap()
+                .get("window_labels_on_since")
+                .is_none());
+        }
     }
 }
