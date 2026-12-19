@@ -852,14 +852,18 @@ Deleted custody selects fresh, under existing first-read/cutoff gates, with no A
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
 the current epoch. Both logout and account switch advance the epoch before
-replacing credentials and wait for admitted uploads to finish. The sender
-takes a shared admission lock at its local credential check and releases it
-after the POST, before checking the answer. Credential changes drain that
-lock exclusively using a handle opened before the install writes. If three
-attempts fail, the daemon counts a credential fence failure and waits the
-request timeout plus one second. The sender starts its deadline at admission
-and checks the time left after compression. No network request runs under
-the state directory lock.
+replacing credentials. Each process reuses one admission file handle per
+state directory. The sender takes a shared lock under the directory lock
+before checking the epoch and account. It releases the directory lock
+before the network call and holds admission through the final response.
+A transport failure permits one retry of the same compressed bytes.
+The HTTP client uses fresh connections and follows no redirects. The
+sender releases admission before taking the directory lock to settle.
+Logout and switch take admission exclusively after advancing the epoch,
+while still holding the directory lock. No upload is in flight once they
+acquire admission. A lock error or a wait beyond 31 seconds (two 15-second
+attempts plus one second) counts as `admission_failed`. The credential
+change proceeds and a previously admitted upload can still send afterwards.
 If both install-record writes fail at logout, there is no durable erase
 boundary. A later login to the same account can send the pending units.
 

@@ -727,12 +727,8 @@ struct ClientUploader<'a> {
 }
 
 impl Uploader for ClientUploader<'_> {
-    fn post_windows(
-        &mut self,
-        body: &[u8],
-        deadline: std::time::Instant,
-    ) -> Result<window_upload::Reply> {
-        window_upload::post(self.client, &self.relay_token, body, deadline)
+    fn post_windows(&mut self, body: &[u8]) -> Result<window_upload::Reply> {
+        window_upload::post(self.client, &self.relay_token, body)
     }
     fn binding_current(&self, destination: &str) -> bool {
         window_upload::binding_current(self.device, destination)

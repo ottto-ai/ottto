@@ -16,8 +16,10 @@ use serde_json::value::{to_raw_value, RawValue};
 use std::{
     collections::BTreeMap,
     fs::File,
-    path::Path,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -101,47 +103,102 @@ pub(super) struct Gate {
     fresh_hint: bool,
 }
 
+fn uninterrupted(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match action() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 fn lock(dir: &Path) -> Result<File> {
     let file = File::open(dir)?;
-    file.lock()?;
+    uninterrupted(|| file.lock())?;
     Ok(file)
 }
 
-// The sender takes a shared lease under the directory lock, then drops the
-// directory lock before posting. Release the lease before fencing the reply.
-fn admission(dir: &Path) -> std::io::Result<File> {
+// The composition worker already serializes uploads. Keep one handle per
+// state directory in each process, even if permissions change. flock belongs
+// to the open file description, so a local caller must never convert a lock
+// still held by another thread on the same handle.
+type Admission = Arc<Mutex<File>>;
+
+fn admission(dir: &Path) -> io::Result<Admission> {
+    static FILES: Mutex<BTreeMap<PathBuf, Admission>> = Mutex::new(BTreeMap::new());
+    let mut files = FILES
+        .lock()
+        .map_err(|_| io::Error::other("admission unavailable"))?;
+    if let Some(file) = files.get(dir) {
+        return Ok(file.clone());
+    }
     let path = dir.join("window-send.lock");
-    match File::open(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::options()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(path),
+    let file = match File::open(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            crate::locked_state_dir::open_private_lock_file(&path)
+        }
         existing => existing,
+    }?;
+    let handle = Arc::new(Mutex::new(file));
+    files.insert(dir.to_owned(), handle.clone());
+    Ok(handle)
+}
+
+struct UploadLease<'a>(MutexGuard<'a, File>);
+
+impl Drop for UploadLease<'_> {
+    fn drop(&mut self) {
+        if uninterrupted(|| self.0.unlock()).is_err() {
+            admission_failure();
+        }
     }
 }
 
-// Keep a successful open across retries. On local Unix filesystems the
-// exclusive flock needs no write permission on the existing file.
-fn drain_admission(dir: &Path, mut lease: std::io::Result<File>) {
-    for attempt in 0..3 {
-        if attempt != 0 {
-            std::thread::sleep(Duration::from_millis(25));
-            if lease.is_err() {
-                lease = admission(dir);
+const POST_ATTEMPTS: u32 = 2;
+const ADMISSION_LIMIT: Duration = SNAPSHOT_HTTP_READ_TIMEOUT
+    .saturating_mul(POST_ATTEMPTS)
+    .saturating_add(Duration::from_secs(1));
+
+// The directory guard prevents new admissions. Only contention waits for
+// the current upload. Any lock error other than interruption ends the wait.
+fn wait_for_upload(dir: &Path, limit: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + limit;
+    let handle = admission(dir)?;
+    loop {
+        match handle.try_lock() {
+            Ok(file) => match file.try_lock().map_err(io::Error::from) {
+                Ok(()) => return uninterrupted(|| file.unlock()),
+                Err(e) if e.kind() == ErrorKind::Interrupted && Instant::now() < deadline => {
+                    continue
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            },
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(io::Error::other("admission unavailable"))
             }
         }
-        #[cfg(test)]
-        if tests::fail_drain() {
-            continue;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
         }
-        if lease.as_ref().is_ok_and(|file| file.lock().is_ok()) {
-            return;
-        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
     }
-    credential_failure();
-    // An admitted request's deadline starts under the directory lock.
-    std::thread::sleep(SNAPSHOT_HTTP_READ_TIMEOUT + Duration::from_secs(1));
+}
+
+static ADMISSION_FAILED: AtomicUsize = AtomicUsize::new(0);
+
+fn admission_failure() {
+    let total = ADMISSION_FAILED
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    crate::local_resource_diagnostics::traversal_point(
+        "session_days",
+        "unknown",
+        &json!({"admission_failed": 1, "admission_failed_total": total}),
+    );
+    eprintln!("session_days admission_failed=1");
 }
 
 static CREDENTIAL_FENCE_FAILED: AtomicUsize = AtomicUsize::new(0);
@@ -165,33 +222,37 @@ const MAX_HINT_AGE_SECS: i64 = 6 * 60 * 60;
 
 pub(crate) fn window_credential_change(erase: bool) -> Option<File> {
     let dir = state_dir(&ottto_core::default_support_dir());
-    credential_change(&dir, erase, false, destination)
+    credential_change(&dir, erase, false, destination, ADMISSION_LIMIT)
 }
 
 pub(crate) fn finish_window_switch() -> Option<File> {
     let dir = state_dir(&ottto_core::default_support_dir());
-    credential_change(&dir, false, true, destination)
+    credential_change(&dir, false, true, destination, ADMISSION_LIMIT)
 }
 
 // Keep the guard through the local binding replacement. A missing destination on
 // logout is ambiguous, so cover all accounts in that case. If both writes
 // fail, logout still proceeds without a durable erase boundary. Signing back
-// into the same account can then send its pending units.
+// into the same account can then send its pending units. If the admission
+// lock fails or exceeds ADMISSION_LIMIT, logout or switch proceeds and an
+// already admitted upload can still send afterwards.
 fn credential_change(
     dir: &Path,
     erase: bool,
     resumed_only: bool,
     destination: impl FnOnce() -> Result<Option<String>>,
+    limit: Duration,
 ) -> Option<File> {
     let Ok(guard) = super::checkpoint::create_dir_durable(dir)
         .map_err(anyhow::Error::from)
         .and_then(|()| lock(dir))
     else {
         credential_failure();
-        drain_admission(dir, admission(dir));
+        if wait_for_upload(dir, limit).is_err() {
+            admission_failure();
+        }
         return None;
     };
-    let lease = admission(dir);
     let dest = if erase {
         destination().ok().flatten()
     } else {
@@ -203,7 +264,9 @@ fn credential_change(
     }
     // No new fence can pass while the local credentials are being replaced.
     // An already admitted sender needs no directory lock to finish its POST.
-    drain_admission(dir, lease);
+    if wait_for_upload(dir, limit).is_err() {
+        admission_failure();
+    }
     Some(guard)
 }
 
@@ -982,22 +1045,25 @@ pub(super) enum Reply {
     Answers(Vec<String>),
 }
 
-pub(super) fn post(
-    client: &SnapshotApiClient,
-    token: &str,
-    body: &[u8],
-    deadline: Instant,
-) -> Result<Reply> {
+pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Result<Reply> {
     let encoded = gzip(body).ok_or_else(|| anyhow!("window compression failed"))?;
-    let request = client
-        .relay_token_post("/api/v1/context-composition/session-days", token)
-        .set("Content-Type", "application/json")
-        .set("Content-Encoding", "gzip");
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|time| !time.is_zero())
-        .ok_or_else(|| anyhow!("session-day admission expired"))?;
-    let sent = relay_sent(token, request.timeout(remaining).send_bytes(&encoded));
+    let mut attempts = 0;
+    let sent = loop {
+        attempts += 1;
+        let request = client.session_day_post(token);
+        #[cfg(test)]
+        tests::before_transport(attempts);
+        let sent = relay_sent(token, request.send_bytes(&encoded));
+        if attempts == POST_ATTEMPTS || !matches!(sent, Err(ureq::Error::Transport(_))) {
+            break sent;
+        }
+    };
+    if let Ok(response) = &sent {
+        anyhow::ensure!(
+            (200..300).contains(&response.status()),
+            "unexpected session-day response"
+        );
+    }
     if matches!(sent, Err(ureq::Error::Status(400 | 403 | 413, _))) {
         return Ok(Reply::Refused);
     }
@@ -1262,29 +1328,29 @@ impl Sender<'_> {
         Ok(delivery)
     }
 
-    fn admit(&self, run: &Run, source: Source, target: &UploadTarget) -> Option<(File, Instant)> {
-        let (_saved, _guard) = self.fence(run, source, target)?;
-        let lease = admission(&run.state_dir).ok()?;
-        lease.lock_shared().ok()?;
-        Some((lease, Instant::now() + SNAPSHOT_HTTP_READ_TIMEOUT))
-    }
-
-    fn fence(
+    fn admit<'a>(
         &self,
         run: &Run,
         source: Source,
         target: &UploadTarget,
-    ) -> Option<(InstallRecord, File)> {
-        Gate::locked(run, source).filter(|(saved, _)| {
-            saved.gate.same_pass(self.gate)
-                && saved.gate.current.labels_on_since == self.gate.current.labels_on_since
-                && saved.gate.active()
-                && saved.gate.current.folders == self.gate.current.folders
-                && self.gate.recent()
-                && target
-                    .uploader
-                    .binding_current(&self.gate.current.destination)
-        })
+        handle: &'a Admission,
+    ) -> Option<UploadLease<'a>> {
+        let (saved, _guard) = Gate::locked(run, source)?;
+        let file = handle.try_lock().ok()?;
+        uninterrupted(|| file.lock_shared()).ok()?;
+        let lease = UploadLease(file);
+        self.permitted(&saved, target).then_some(lease)
+    }
+
+    fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {
+        saved.gate.same_pass(self.gate)
+            && saved.gate.current.labels_on_since == self.gate.current.labels_on_since
+            && saved.gate.active()
+            && saved.gate.current.folders == self.gate.current.folders
+            && self.gate.recent()
+            && target
+                .uploader
+                .binding_current(&self.gate.current.destination)
     }
 }
 
@@ -1358,21 +1424,27 @@ pub(super) fn send(
             let bytes = serde_json::to_vec(&body).ok()?;
             #[cfg(test)]
             tests::body_prepared(run);
-            let Some((lease, deadline)) = sender.admit(run, source, target) else {
+            let handle = admission(&run.state_dir).ok();
+            let Some(lease) = handle
+                .as_ref()
+                .and_then(|h| sender.admit(run, source, target, h))
+            else {
                 stats.count("fenced", 1);
                 return None;
             };
             stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
             stats.count("pieces", keys.len());
             stats.count("bytes", bytes.len());
-            let reply = target.uploader.post_windows(&bytes, deadline);
+            let reply = target.uploader.post_windows(&bytes);
             drop(lease);
             let Ok(reply) = reply else {
                 stop = true;
                 delivery.held = true;
                 break;
             };
-            let Some((mut saved, _guard)) = sender.fence(run, source, target) else {
+            let Some((mut saved, _guard)) =
+                Gate::locked(run, source).filter(|(saved, _)| sender.permitted(saved, target))
+            else {
                 stats.count("fenced", 1);
                 return None;
             };

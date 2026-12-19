@@ -437,7 +437,9 @@ confirmed settings. Before preparing a new upload, the daemon must confirm
 the settings again. Previously prepared uploads can be retried for up to
 six hours after the last successful check. Logout discards the account's
 pending counts from future uploads unless a storage error prevents the device
-from recording which counts to discard.
+from recording which counts to discard. An upload already approved can
+still go out after logout or an account switch if the upload lock fails or
+takes longer than 31 seconds.
 
 The upload includes the agent, machine ID, session ID, UTC day,
 window start time, workspace and optional repository hashes, a hashed file key,

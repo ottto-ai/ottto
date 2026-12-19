@@ -595,15 +595,21 @@ const SOURCE: Source = Source::Claude;
 const SCOPE: &str = "example";
 const KEY: &str = "sample.jsonl";
 
+type Pause = (u32, Box<dyn FnOnce()>);
+
 thread_local! {
     static LOGOUT: Cell<bool> = const { Cell::new(false) };
-    static DRAIN_FAILURES: Cell<usize> = const { Cell::new(0) };
+    static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
 }
 
-pub(super) fn fail_drain() -> bool {
-    let remaining = DRAIN_FAILURES.get();
-    DRAIN_FAILURES.set(remaining.saturating_sub(1));
-    remaining > 0
+pub(super) fn before_transport(attempt: u32) {
+    if let Some((on, pause)) = PAUSE.take() {
+        if attempt == on {
+            pause();
+        } else {
+            PAUSE.set(Some((on, pause)));
+        }
+    }
 }
 
 pub(super) fn body_prepared(run: &Run) {
@@ -616,7 +622,8 @@ pub(super) fn body_prepared(run: &Run) {
 
 // Apply the durable logout transition without touching any real account.
 fn logout(dir: &Path) {
-    let _guard = credential_change(dir, true, false, || Ok(Some("a".into()))).unwrap();
+    let _guard =
+        credential_change(dir, true, false, || Ok(Some("a".into())), ADMISSION_LIMIT).unwrap();
 }
 
 struct Relay {
@@ -627,7 +634,7 @@ struct Relay {
     compositions: Vec<Value>,
     status: u16,
     fail_after: Option<usize>,
-    admitted: Option<Box<dyn FnOnce()>>,
+    interrupt_first: bool,
     finished: Option<std::sync::mpsc::Sender<()>>,
 }
 
@@ -641,10 +648,7 @@ impl Uploader for Relay {
         Ok(UploadReceipt::default())
     }
 
-    fn post_windows(&mut self, body: &[u8], deadline: std::time::Instant) -> Result<Reply> {
-        if let Some(pause) = self.admitted.take() {
-            pause();
-        }
+    fn post_windows(&mut self, body: &[u8]) -> Result<Reply> {
         if self.fail_after == Some(self.bodies.len()) {
             anyhow::bail!("synthetic timeout");
         }
@@ -653,7 +657,11 @@ impl Uploader for Relay {
         let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let scripted = self.replies.pop_front();
         let status = self.status;
+        let interrupt_first = self.interrupt_first;
         let server = std::thread::spawn(move || {
+            if interrupt_first {
+                drop(listener.accept().unwrap());
+            }
             let (stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -692,7 +700,7 @@ impl Uploader for Relay {
             assert_eq!(value["units"].as_array().unwrap().len(), 1);
         }
         self.last_body = body.to_vec();
-        let result = post(&client, "synthetic-relay", body, deadline);
+        let result = post(&client, "synthetic-relay", body);
         self.bodies.push(server.join().unwrap());
         if let Some(done) = self.finished.take() {
             done.send(()).unwrap();
@@ -740,7 +748,7 @@ impl Example {
             compositions: Vec::new(),
             status: 200,
             fail_after: None,
-            admitted: None,
+            interrupt_first: false,
             finished: None,
         };
         let record = InstallRecord {
@@ -847,25 +855,37 @@ fn logout_after_commit_sends_nothing_for_a() {
 }
 
 #[test]
-fn logout_drains_admitted_post_before_returning() {
-    paused_logout(0);
-}
-
-#[test]
-fn logout_retries_failed_drain_with_read_only_lock() {
-    paused_logout(2);
-}
-
-#[test]
-fn logout_waits_out_request_deadline_when_drain_fails() {
-    let before = CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed);
+fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
+    let mut e = Example::new(|_| {});
+    // A separate open file description simulates another process.
+    let _handle = admission(&e.dir).unwrap();
+    let busy = File::open(e.dir.join("window-send.lock")).unwrap();
+    busy.lock_shared().unwrap();
+    let before = ADMISSION_FAILED.load(Ordering::Relaxed);
+    let limit = Duration::from_millis(50);
     let start = Instant::now();
-    paused_logout(3);
-    assert!(start.elapsed() >= SNAPSHOT_HTTP_READ_TIMEOUT + Duration::from_secs(1));
-    assert!(CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed) > before);
+    drop(credential_change(&e.dir, true, false, || Ok(Some("a".into())), limit).unwrap());
+    assert!(start.elapsed() >= limit);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(ADMISSION_FAILED.load(Ordering::Relaxed) > before);
+    drop(busy);
+    let saved = read_json::<InstallRecord>(&install_path(&e.dir, SOURCE.label()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.gate.erased_through["a"], 1);
+    assert_eq!(saved.gate.epoch, 2);
+    assert_eq!(e.run(false).windows["fenced"], 1);
+    assert!(e.relay.bodies.is_empty());
 }
 
-fn paused_logout(failures: usize) {
+#[test]
+fn logout_waits_at_transport_entry_on_both_attempts() {
+    for attempt in 1..=POST_ATTEMPTS {
+        paused_logout(attempt);
+    }
+}
+
+fn paused_logout(attempt: u32) {
     let mut e = Example::new(|r| {
         r.units.insert(10, (7, rows(11000, 56)));
     });
@@ -874,46 +894,48 @@ fn paused_logout(failures: usize) {
     let (resume, admitted) = std::sync::mpsc::channel();
     let (finished, completion) = std::sync::mpsc::channel();
     e.relay.finished = Some(finished);
+    e.relay.interrupt_first = attempt == 2;
     let worker = std::thread::spawn(move || {
         admitted.recv_timeout(Duration::from_secs(10)).unwrap();
-        DRAIN_FAILURES.set(failures);
         logout(&dir);
-        assert_eq!(DRAIN_FAILURES.get(), 0);
         completion
             .try_recv()
             .expect("logout returned before POST ended");
         let _ = done.send(());
     });
     let dir = e.dir.to_path_buf();
-    e.relay.admitted = Some(Box::new(move || {
-        // A POST owns only the shared admission lock. Wait for logout's
-        // epoch write so a slow thread cannot look like a blocked logout.
-        File::open(&dir).unwrap().try_lock().unwrap();
-        assert!(admission(&dir).unwrap().try_lock().is_err());
-        if failures > 0 {
+    PAUSE.set(Some((
+        attempt,
+        Box::new(move || {
+            // A POST owns only the shared admission lock. Wait for logout's
+            // epoch write so a slow thread cannot look like a blocked logout.
+            File::open(&dir).unwrap().try_lock().unwrap();
             let path = dir.join("window-send.lock");
+            assert!(File::open(&path).unwrap().try_lock().is_err());
+            let handle = admission(&dir).unwrap();
             let mut permissions = std::fs::metadata(&path).unwrap().permissions();
             permissions.set_readonly(true);
             std::fs::set_permissions(path, permissions).unwrap();
-        }
-        resume.send(()).unwrap();
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            let saved = read_json::<InstallRecord>(&install_path(&dir, SOURCE.label()))
-                .unwrap()
-                .unwrap();
-            if saved.gate.epoch == 2 {
-                assert_eq!(saved.gate.erased_through["a"], 1);
-                break;
+            assert!(Arc::ptr_eq(&handle, &admission(&dir).unwrap()));
+            resume.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let saved = read_json::<InstallRecord>(&install_path(&dir, SOURCE.label()))
+                    .unwrap()
+                    .unwrap();
+                if saved.gate.epoch == 2 {
+                    assert_eq!(saved.gate.erased_through["a"], 1);
+                    break;
+                }
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
             }
-            assert!(Instant::now() < until);
-            std::thread::yield_now();
-        }
-        assert!(matches!(
-            returned.recv_timeout(Duration::from_millis(100)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ));
-    }));
+            assert!(matches!(
+                returned.recv_timeout(Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+        }),
+    )));
     assert_eq!(e.run(false).windows["fenced"], 1);
     worker.join().unwrap();
     assert_eq!(e.relay.bodies.len(), 1);

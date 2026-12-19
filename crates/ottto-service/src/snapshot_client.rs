@@ -2929,6 +2929,19 @@ impl SnapshotApiClient {
             .set("Accept", "application/json")
             .set("Authorization", &format!("Bearer {relay_token}"))
     }
+
+    /// A fresh connection and no redirects. ureq retries only recycled
+    /// sockets, so the session-day sender owns every attempt.
+    pub(crate) fn session_day_post(&self, token: &str) -> ureq::Request {
+        credential_timeout_agent(SNAPSHOT_HTTP_READ_TIMEOUT)
+            .post(&self.api_url("/api/v1/context-composition/session-days"))
+            .timeout(SNAPSHOT_HTTP_READ_TIMEOUT)
+            .set("Accept", "application/json")
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .set("Content-Encoding", "gzip")
+    }
+
     /// Upload one `cloud_session_changes.v3` request with the same
     /// source-scoped relay principal as local snapshots. Only the parsed ACK,
     /// or a refusal's typed code, is returned.
