@@ -852,10 +852,22 @@ Deleted custody selects fresh, under existing first-read/cutoff gates, with no A
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
 the current epoch. Both logout and account switch advance the epoch before
-replacing credentials. A reset preserves the gate under the state directory
-lock. Hint requests and uploads run outside that lock. A changed local epoch
-at commit restores only the previous counts from immutable shards. The sender
-checks the epoch and binding before each POST and before recording its answer.
+replacing credentials and wait for admitted uploads to finish. The sender
+takes a shared admission lock at its local credential check and releases it
+after the POST, before checking the answer. Credential changes drain that
+lock exclusively. No network request runs under the state directory lock.
+If both install-record writes fail at logout, there is no durable erase
+boundary. A later login to the same account can send the pending units.
+
+A reset preserves the gate under the state directory lock. Recovery after
+loss of the install record creates a random era and rejects all counts from
+other eras. A changed era or epoch at commit restores only the previous
+counts from immutable shards and applies erasures. A local settings or
+binding read failure skips the source pass. Each record keeps the label
+setting and change time under which its names were read. Before reading or
+freezing a projection, a changed stamp or disabled labels permanently mask
+custom tool names in accumulated counts and open windows. Counting continues
+at the same offset and generation.
 
 The discovery index tracks scopes with outstanding units, including absent
 files. A manifest ahead of the index rebuilds this obligation. Only a proven

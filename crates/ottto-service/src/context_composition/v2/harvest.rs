@@ -733,12 +733,15 @@ impl Uploader for ClientUploader<'_> {
     fn binding_current(&self, destination: &str) -> bool {
         window_upload::binding_current(self.device, destination)
     }
-    fn window_hint(&mut self) -> Option<window_upload::Hint> {
-        let h = self
+    fn window_hint(&mut self) -> Result<Option<window_upload::Hint>> {
+        let Some(h) = self
             .first
             .take()
-            .unwrap_or_else(|| self.client.get_activity_hint(&self.relay_token).ok())?;
-        (h.source == self.source.api_slug()).then_some(())?;
+            .unwrap_or_else(|| self.client.get_activity_hint(&self.relay_token).ok())
+            .filter(|h| h.source == self.source.api_slug())
+        else {
+            return Ok(None);
+        };
         window_upload::Hint::live(h)
     }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
@@ -1661,13 +1664,12 @@ fn run_source_inner(
             }
         }
     }
-    index.gate = Gate::begin_pass(
-        run,
-        source,
-        target.as_mut(),
-        &mut index.window_check,
-        &mut stats,
-    );
+    let Some(gate) = Gate::begin_pass(run, source, target.as_mut(), &mut index, &mut stats) else {
+        stats.scan_errors += 1;
+        finish(&mut stats, started, cpu_started);
+        return stats;
+    };
+    index.gate = gate;
     for key in &archived {
         if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
             continue;
@@ -2671,15 +2673,17 @@ fn read_file(
         }
     };
 
-    index.begin_counts(
-        &mut state,
-        mode,
-        checkpoint.offset,
-        end_at,
-        first_birth,
-        generation,
-        (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
-    );
+    index
+        .begin_counts(
+            &mut state,
+            mode,
+            checkpoint.offset,
+            end_at,
+            first_birth,
+            generation,
+            (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
+        )
+        .map_err(|_| ReadFailed)?;
     state.start_measured =
         run.start_verdicts
             .get(source.label(), &state.session, run.now.unix_timestamp())

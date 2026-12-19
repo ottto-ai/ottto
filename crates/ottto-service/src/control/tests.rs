@@ -17500,10 +17500,12 @@ fn damaged_disabled_window_record_allows_switch_and_logout() {
     assert!(response.ok, "{response:?}");
     assert_eq!(FileAccountStore::default().load().unwrap(), next);
     assert!(fs::metadata(&path).unwrap().len() > 1);
+    let switched: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     fs::write(&path, b"{").unwrap();
     let response = handle_request(&daemon, auth_reset_request("logout", true, false));
     assert!(response.ok, "{response:?}");
     assert!(FileAccountStore::default().load().unwrap().user.is_none());
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert!(saved["gate"]["erased_all_through"].as_u64().unwrap() > 0);
+    let era = saved["gate"]["era"].as_u64().unwrap();
+    assert_ne!(era, switched["gate"]["era"].as_u64().unwrap());
 }

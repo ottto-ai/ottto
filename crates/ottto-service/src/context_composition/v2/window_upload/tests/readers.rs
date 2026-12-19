@@ -24,15 +24,17 @@ fn read(
             }
             let offset = n as u64 + 1;
             state = save(&mut state, offset, offset);
-            index.begin_counts(
-                &mut state,
-                Mode::Forward,
-                offset,
-                offset + 1,
-                None,
-                offset + 1,
-                100,
-            );
+            index
+                .begin_counts(
+                    &mut state,
+                    Mode::Forward,
+                    offset,
+                    offset + 1,
+                    None,
+                    offset + 1,
+                    100,
+                )
+                .unwrap();
         }
         assert_eq!(out.stats.bad_lines, 0);
     });
@@ -691,15 +693,17 @@ fn checkpointed_partial_line_resumes_once() {
         .enumerate()
     {
         if n > 0 {
-            index.begin_counts(
-                &mut state,
-                Mode::Forward,
-                offset,
-                end,
-                None,
-                n as u64 + 1,
-                100,
-            );
+            index
+                .begin_counts(
+                    &mut state,
+                    Mode::Forward,
+                    offset,
+                    end,
+                    None,
+                    n as u64 + 1,
+                    100,
+                )
+                .unwrap();
         }
         offset = with_sink(|out| {
             read_lines(

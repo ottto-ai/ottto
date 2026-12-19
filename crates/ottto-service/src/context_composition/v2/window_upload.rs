@@ -11,7 +11,12 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::{to_raw_value, RawValue};
-use std::{collections::BTreeMap, fs::File, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,24 +49,30 @@ pub(super) fn binding_current(
 }
 
 impl Hint {
-    fn same_counting(&self, other: &Self) -> bool {
-        self.destination == other.destination
-            && self.labels == other.labels
-            && self.changed == other.changed
+    fn stamp(&self) -> LabelStamp {
+        LabelStamp {
+            labels: self.labels,
+            changed: self.changed.clone(),
+        }
     }
 
-    pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Option<Self> {
-        if !h.context_footprint_harvest_enabled || !h.session_days? {
-            return Some(Self::default());
+    pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Result<Option<Self>> {
+        if !h.context_footprint_harvest_enabled || h.session_days == Some(false) {
+            return Ok(Some(Self::default()));
         }
-        let at = OffsetDateTime::parse(&h.server_time, &Rfc3339).ok()?;
-        Some(Self {
-            destination: destination().ok()??,
+        let at = OffsetDateTime::parse(&h.server_time, &Rfc3339)
+            .ok()
+            .and_then(|at| at.unix_timestamp_nanos().try_into().ok());
+        let (Some(true), Some(at)) = (h.session_days, at) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            destination: destination()?.ok_or_else(|| anyhow!("missing window account"))?,
             labels: crate::upload_policy::SnapshotUploadPolicy::from_hint(&h).names(),
             changed: h.window_counts_changed_at,
-            at: at.unix_timestamp_nanos().try_into().ok()?,
+            at,
             folders: h.config_root_enabled,
-        })
+        }))
     }
 }
 
@@ -69,6 +80,7 @@ impl Hint {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Gate {
+    era: u64,
     pub(super) epoch: u64,
     current: Hint,
     // Only the current destination can be confirmed. Changing it starts a new epoch.
@@ -89,6 +101,33 @@ fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+// The sender takes a shared lease under the directory lock, then drops the
+// directory lock before posting. Release the lease before fencing the reply.
+fn admission(dir: &Path) -> std::io::Result<File> {
+    File::options()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(dir.join("window-send.lock"))
+}
+
+static CREDENTIAL_FENCE_FAILED: AtomicUsize = AtomicUsize::new(0);
+
+fn credential_failure() {
+    // Credential changes run in the daemon, outside the scan worker.
+    let total = CREDENTIAL_FENCE_FAILED
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    crate::local_resource_diagnostics::traversal_point(
+        "session_days",
+        "unknown",
+        &json!({
+            "credential_fence_failed": 1, "credential_fence_failed_total": total,
+        }),
+    );
+    eprintln!("session_days credential_fence_failed=1");
+}
+
 const MAX_HINT_AGE_SECS: i64 = 6 * 60 * 60;
 
 pub(crate) fn window_credential_change(erase: bool) -> Option<File> {
@@ -102,7 +141,9 @@ pub(crate) fn finish_window_switch() -> Option<File> {
 }
 
 // Keep the guard through the local binding replacement. A missing destination on
-// logout is ambiguous, so cover all accounts in that case.
+// logout is ambiguous, so cover all accounts in that case. If both writes
+// fail, logout still proceeds without a durable erase boundary. Signing back
+// into the same account can then send its pending units.
 fn credential_change(
     dir: &Path,
     erase: bool,
@@ -113,7 +154,7 @@ fn credential_change(
         .map_err(anyhow::Error::from)
         .and_then(|()| lock(dir))
     else {
-        eprintln!("session_days credential_fence_failed=1");
+        credential_failure();
         return None;
     };
     let dest = if erase {
@@ -123,48 +164,60 @@ fn credential_change(
     };
     for source in [Source::Claude, Source::Codex] {
         let path = install_path(dir, source.label());
-        let mut epoch = 0;
-        match read_json::<InstallRecord>(&path) {
-            Ok(None) => continue,
-            Ok(Some(mut saved)) => {
-                let gate = &mut saved.gate;
-                if resumed_only && !gate.counting() {
-                    continue;
-                }
-                epoch = gate.epoch;
-                if erase {
-                    if let Some(id) = &dest {
-                        gate.erased_through.insert(id.clone(), epoch);
-                    } else {
-                        gate.erased_all_through = epoch;
-                    }
-                }
-                gate.credential_change();
-                if write_json(&path, &saved).is_ok() {
-                    continue;
-                }
-            }
-            Err(()) => {}
-        }
-        if write_json(&path, &recovered_install(epoch)).is_err() {
-            eprintln!("session_days credential_fence_failed=1");
-        }
+        update_install(&path, erase, resumed_only, dest.as_deref(), write_json);
+    }
+    // No new fence can pass while the local credentials are being replaced.
+    // An already admitted sender needs no directory lock to finish its POST.
+    if admission(dir).and_then(|file| file.lock()).is_err() {
+        credential_failure();
     }
     Some(guard)
 }
 
-fn recovered_install(epoch: u64) -> InstallRecord {
-    // Leave the ordinary incrementing range on loss of the epoch counter.
-    let boundary = epoch.max(OffsetDateTime::now_utc().unix_timestamp_nanos() as u64);
-    InstallRecord {
+fn update_install(
+    path: &Path,
+    erase: bool,
+    resumed_only: bool,
+    destination: Option<&str>,
+    mut save: impl FnMut(&Path, &InstallRecord) -> std::io::Result<u64>,
+) {
+    match read_json::<InstallRecord>(path) {
+        Ok(None) => return,
+        Ok(Some(mut saved)) => {
+            let gate = &mut saved.gate;
+            if resumed_only && !gate.counting() {
+                return;
+            }
+            if erase {
+                if let Some(id) = destination {
+                    gate.erased_through.insert(id.to_owned(), gate.epoch);
+                } else {
+                    gate.erased_all_through = gate.epoch;
+                }
+            }
+            gate.credential_change();
+            if save(path, &saved).is_ok() {
+                return;
+            }
+        }
+        Err(()) => {}
+    }
+    if new_install().and_then(|saved| save(path, &saved)).is_err() {
+        credential_failure();
+    }
+}
+
+fn new_install() -> std::io::Result<InstallRecord> {
+    // Lost epoch history cannot be reconstructed from a clock. Only records
+    // written in this era may compare their epochs with this installation.
+    Ok(InstallRecord {
         schema: super::STATE_SCHEMA,
         gate: Gate {
-            epoch: boundary.saturating_add(1),
-            erased_all_through: boundary,
+            era: getrandom::u64().map_err(|_| std::io::Error::other("window era unavailable"))?,
             ..Default::default()
         },
         ..Default::default()
-    }
+    })
 }
 
 pub(super) fn install(dir: &Path, source: Source, cutoff: i64, reset: bool) -> Result<u64> {
@@ -173,8 +226,7 @@ pub(super) fn install(dir: &Path, source: Source, cutoff: i64, reset: bool) -> R
     let path = install_path(dir, source.label());
     let mut saved = match read_json::<InstallRecord>(&path) {
         Ok(Some(saved)) => saved,
-        Ok(None) if !reset => InstallRecord::default(),
-        _ => recovered_install(0),
+        _ => new_install()?,
     };
     saved.schema = super::STATE_SCHEMA;
     saved.cutoff = cutoff;
@@ -243,8 +295,10 @@ impl Gate {
     }
 
     fn observe(&mut self, h: Hint, now: i64) {
-        if !h.same_counting(&self.current) {
+        if h.destination != self.current.destination || h.stamp() != self.current.stamp() {
             self.confirmed = false;
+        }
+        if h.destination != self.current.destination {
             self.epoch = self.epoch.saturating_add(1);
             self.since_nanos = now;
         }
@@ -262,15 +316,17 @@ impl Gate {
 
     // The index is saved at pass end anyway. Keep the newest successful
     // observation there without rewriting the install file on every GET.
-    fn restore_check(&mut self, check: &mut Option<(u64, i64)>) {
+    fn restore_check(&mut self, index: &mut Index) {
         if self.counting() {
             if !self.fresh_hint
-                && let Some((epoch, at)) = *check
+                && index.window_check_era == self.era
+                && let Some((epoch, at)) = index.window_check
                 && epoch == self.epoch
             {
                 self.checked_at = self.checked_at.max(at);
             }
-            *check = Some((self.epoch, self.checked_at));
+            index.window_check_era = self.era;
+            index.window_check = Some((self.epoch, self.checked_at));
         }
     }
 
@@ -278,23 +334,27 @@ impl Gate {
         run: &Run,
         source: Source,
         mut target: Option<&mut UploadTarget>,
-        check: &mut Option<(u64, i64)>,
+        index: &mut Index,
         stats: &mut SourceStats,
-    ) -> Self {
-        let hint = target.as_mut().and_then(|t| t.uploader.window_hint());
-        let Some(mut gate) = Self::refresh(run, source, hint, target.as_deref(), None, stats)
-        else {
-            return Self::default();
-        };
-        gate.restore_check(check);
+    ) -> Option<Self> {
+        let hint = target
+            .as_mut()
+            .map(|t| t.uploader.window_hint())
+            .transpose()
+            .ok()?
+            .flatten();
+        let mut gate = Self::refresh(run, source, hint, target.as_deref(), None, stats)?;
+        gate.restore_check(index);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
         }
-        gate
+        Some(gate)
     }
 
     fn same_pass(&self, pass: &Self) -> bool {
-        self.epoch == pass.epoch && self.current.same_counting(&pass.current)
+        self.era == pass.era
+            && self.epoch == pass.epoch
+            && self.current.destination == pass.current.destination
     }
 
     fn locked(run: &Run, source: Source) -> Option<(InstallRecord, File)> {
@@ -312,7 +372,11 @@ impl Gate {
         pass: Option<&Self>,
         stats: &mut SourceStats,
     ) -> Option<Self> {
-        let (mut saved, _guard) = Self::locked(run, source)?;
+        let _guard = lock(&run.state_dir).ok()?;
+        let path = install_path(&run.state_dir, source.label());
+        let Some(mut saved) = read_json::<InstallRecord>(&path).ok()? else {
+            return pass.is_none().then(Self::default);
+        };
         let gate = &mut saved.gate;
         let expected = hint.as_ref().unwrap_or(&gate.current);
         if pass.is_some_and(|p| !gate.same_pass(p))
@@ -323,6 +387,7 @@ impl Gate {
         if let Some(hint) = hint {
             let before = (
                 gate.epoch,
+                gate.current.stamp(),
                 gate.confirmed,
                 gate.day(&hint.destination),
                 gate.current.folders,
@@ -338,6 +403,7 @@ impl Gate {
             if before
                 != (
                     gate.epoch,
+                    gate.current.stamp(),
                     gate.confirmed,
                     gate.day(&gate.current.destination),
                     gate.current.folders,
@@ -347,8 +413,6 @@ impl Gate {
                 stats.state_bytes +=
                     write_json(&install_path(&run.state_dir, source.label()), &saved).ok()?;
             }
-        } else if let Some(pass) = pass {
-            return Some(pass.clone());
         }
         Some(saved.gate)
     }
@@ -356,7 +420,8 @@ impl Gate {
     pub(super) fn erase(&self, records: &mut Vec<Record>) {
         let before = records.len();
         records.retain(|r| {
-            r.epoch > self.erased_all_through
+            r.era == self.era
+                && r.epoch > self.erased_all_through
                 && self
                     .erased_through
                     .get(&r.destination)
@@ -371,9 +436,21 @@ impl Gate {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct LabelStamp {
+    labels: bool,
+    changed: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     destination: String,
+    #[serde(default)]
+    era: u64,
+    #[serde(default)]
+    stamp: LabelStamp,
+    #[serde(default)]
+    from_zero: bool,
     epoch: u64,
     pub(super) through: u64,
     generation: u64,
@@ -393,6 +470,7 @@ pub(super) struct Record {
 pub(super) fn heap(records: &[Record]) -> usize {
     let mut bytes = std::mem::size_of_val(records);
     for r in records {
+        bytes += r.stamp.changed.as_deref().map_or(0, str::len);
         bytes += r.next_model.as_deref().map_or(0, str::len);
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
@@ -430,7 +508,55 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
     true
 }
 
+// Keep row order and indices intact: an unresolved split refers to them.
+// The counter exposes its open rows and tool list only in checkpoint form.
+// Completed sums are drained before the checkpoint is saved.
+fn mask_window(window: &mut Window) -> Result<()> {
+    let mut saved = serde_json::to_value(&*window)?;
+    let mask = |name: &mut serde_json::Value| -> Result<()> {
+        if !name.is_null() {
+            let text = name
+                .as_str()
+                .ok_or_else(|| anyhow!("invalid window tool"))?;
+            *name = json!(withheld_window_tool(text));
+        }
+        Ok(())
+    };
+    for row in saved["rows"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("missing window rows"))?
+    {
+        mask(&mut row["k"][1])?;
+    }
+    for tool in saved["tools"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("missing window tools"))?
+    {
+        mask(&mut tool[0])?;
+    }
+    *window = serde_json::from_value(saved)?;
+    Ok(())
+}
+
 impl Record {
+    fn apply_labels(&mut self, hint: &Hint) -> Result<()> {
+        if self.destination != hint.destination {
+            return Ok(());
+        }
+        let stamp = hint.stamp();
+        if !self.withheld && (!stamp.labels || self.stamp != stamp) {
+            if let Some(window) = &mut self.window {
+                mask_window(window)?;
+            }
+            for (_, sums) in self.units.values_mut() {
+                *sums = masked_sums(sums);
+            }
+            self.withheld = true;
+        }
+        self.stamp = stamp;
+        Ok(())
+    }
+
     pub(super) fn changed(&self, generation: u64) -> bool {
         self.units.values().any(|(rev, _)| *rev == generation)
     }
@@ -464,17 +590,22 @@ impl Index {
         born: Option<i64>,
         revision: u64,
         now: u64,
-    ) {
+    ) -> Result<()> {
         let gate = &self.gate;
         let records = &mut s.counts;
+        for record in &mut *records {
+            record.apply_labels(&gate.current)?;
+        }
         let forward = mode == Mode::Forward && gate.counting();
-        let fresh = records.is_empty()
+        // Only the first checkpoint gets a birth witness from the reader.
+        let from_zero = forward
             && offset == 0
             && gate.since_nanos > 0
             && born.is_some_and(|b| b >= gate.since_nanos);
         if !forward
             || !records.last().is_some_and(|r| {
-                r.epoch == gate.epoch
+                r.era == gate.era
+                    && r.epoch == gate.epoch
                     && r.destination == gate.current.destination
                     && r.through == offset
             })
@@ -482,13 +613,16 @@ impl Index {
             finish(records, revision, true);
             records.retain(|r| !r.units.is_empty());
             if !gate.counting() || !plain_session_id(&s.session) {
-                return;
+                return Ok(());
             }
             let Some(id) = generation(&mut self.last_window_ms, now) else {
-                return;
+                return Ok(());
             };
-            let start = if forward && fresh { 0 } else { end };
+            let start = if from_zero { 0 } else { end };
             records.push(Record {
+                era: gate.era,
+                stamp: gate.current.stamp(),
+                from_zero,
                 destination: gate.current.destination.clone(),
                 epoch: gate.epoch,
                 through: start,
@@ -498,28 +632,29 @@ impl Index {
                 agent: s.agent_author,
                 withheld: !gate.current.labels,
                 next_model: None,
-                window: (start == 0 && forward && fresh).then(Box::default),
+                window: from_zero.then(Box::default),
                 units: BTreeMap::new(),
                 floor: 0,
                 limit: None,
             });
-            if !forward || !fresh {
-                return;
+            if !from_zero {
+                return Ok(());
             }
         }
         let r = records.last_mut().unwrap();
         // An empty repair has no additive boundary yet. Consume the first
         // regrowth without counting and wait for the next owned compaction.
-        if r.start == 0 && r.window.is_none() {
+        if !r.from_zero && r.start == 0 && r.through == 0 && r.units.is_empty() {
             r.start = end;
             r.through = end;
-            return;
+            return Ok(());
         }
         let limit = gate.day(&r.destination) + 1;
         r.limit = Some(limit);
         if let Some(w) = &mut r.window {
             w.limit_day(limit);
         }
+        Ok(())
     }
 }
 
@@ -576,8 +711,6 @@ impl Gate {
         let Some(prior) = prior else {
             return Some(None);
         };
-        #[cfg(test)]
-        tests::before_commit(run, source);
         let (saved, guard) = Self::locked(run, source)?;
         if !saved.gate.same_pass(self) {
             let mut old = Scope::new(&scope.scope_id, scope.info.clone());
@@ -715,22 +848,23 @@ impl Receipt {
                 }
             }
         }
-        let tool = |t: &str| -> Box<str> {
-            if self.withheld {
-                withheld_window_tool(t)
-            } else {
-                t
-            }
-            .into()
-        };
-        let rename = |k: &crate::context_counter::Key| {
-            let mut key = k.clone();
+        if self.withheld {
+            sums = masked_sums(&sums);
+        }
+        (sums, hidden)
+    }
+}
+
+fn masked_sums(sums: &DaySums) -> DaySums {
+    let tool = |name: &str| Box::<str>::from(withheld_window_tool(name));
+    sums.renamed(
+        |key| {
+            let mut key = key.clone();
             key.1 = key.1.as_deref().map(tool);
             key
-        };
-        let projected = sums.renamed(rename, tool);
-        (projected, hidden)
-    }
+        },
+        tool,
+    )
 }
 
 const PIECE_BYTES: usize = 640 * 1024;
@@ -902,7 +1036,6 @@ impl Projections {
         stats: &mut SourceStats,
     ) -> Result<(), ()> {
         let gate = sender.gate;
-        let withheld = record.withheld || !gate.current.labels;
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.remove(&id).unwrap_or_default();
@@ -917,6 +1050,7 @@ impl Projections {
                 self.delivery.held = true;
                 continue;
             }
+            let withheld = record.withheld || receipt.withheld;
             let folder = sender.folders.as_ref().and_then(|p| p.transcript_id(file));
             if receipt.revision != revision
                 || receipt.frozen.is_empty()
@@ -997,7 +1131,8 @@ impl Sender<'_> {
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
             for (key, cp) in &mut scope.files {
                 self.gate.erase(&mut cp.parse.counts);
-                for record in &cp.parse.counts {
+                for record in &mut cp.parse.counts {
+                    record.apply_labels(&self.gate.current).map_err(|_| ())?;
                     staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats)?;
                 }
             }
@@ -1016,6 +1151,13 @@ impl Sender<'_> {
         Ok(delivery)
     }
 
+    fn admit(&self, run: &Run, source: Source, target: &UploadTarget) -> Option<File> {
+        let (_saved, _guard) = self.fence(run, source, target)?;
+        let lease = admission(&run.state_dir).ok()?;
+        lease.lock_shared().ok()?;
+        Some(lease)
+    }
+
     fn fence(
         &self,
         run: &Run,
@@ -1024,6 +1166,7 @@ impl Sender<'_> {
     ) -> Option<(InstallRecord, File)> {
         Gate::locked(run, source).filter(|(saved, _)| {
             saved.gate.same_pass(self.gate)
+                && saved.gate.current.stamp() == self.gate.current.stamp()
                 && saved.gate.active()
                 && saved.gate.current.folders == self.gate.current.folders
                 && self.gate.recent()
@@ -1043,12 +1186,13 @@ pub(super) fn send(
 ) -> Option<()> {
     let pass = &index.gate;
     (pass.counting() && !stats.cut).then_some(())?;
-    let hint = target.uploader.window_hint();
+    let hint = target.uploader.window_hint().ok()?;
     let Some(mut gate) = Gate::refresh(run, source, hint, Some(target), Some(pass), stats) else {
         stats.count("fenced", 1);
         return None;
     };
-    gate.restore_check(&mut index.window_check);
+    gate.restore_check(index);
+    let pass = &index.gate;
     if !gate.same_pass(pass)
         || !gate.active()
         || !gate.recent()
@@ -1103,14 +1247,16 @@ pub(super) fn send(
             let bytes = serde_json::to_vec(&body).ok()?;
             #[cfg(test)]
             tests::body_prepared(run);
-            if sender.fence(run, source, target).is_none() {
+            let Some(lease) = sender.admit(run, source, target) else {
                 stats.count("fenced", 1);
                 return None;
-            }
+            };
             stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
             stats.count("pieces", keys.len());
             stats.count("bytes", bytes.len());
-            let Ok(reply) = target.uploader.post_windows(&bytes) else {
+            let reply = target.uploader.post_windows(&bytes);
+            drop(lease);
+            let Ok(reply) = reply else {
                 stop = true;
                 delivery.held = true;
                 break;

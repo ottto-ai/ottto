@@ -26,7 +26,9 @@ fn enabled() -> (Index, ParseState) {
         session: "session".into(),
         ..Default::default()
     };
-    index.begin_counts(&mut state, Mode::Forward, 0, 30, Some(2), 1, 100);
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(2), 1, 100)
+        .unwrap();
     (index, state)
 }
 
@@ -96,7 +98,9 @@ fn checkpoint(s: &ParseState) -> Checkpoint {
 fn generation_unique_after_index_loss_and_same_clock() {
     let (mut index, mut s) = counted();
     let first = s.counts[0].generation;
-    index.begin_counts(&mut s, Mode::Full, 0, 0, None, 2, 100);
+    index
+        .begin_counts(&mut s, Mode::Full, 0, 0, None, 2, 100)
+        .unwrap();
     assert!(s.counts[1].generation > first);
     assert!(s.counts[1].window.is_none());
     let (_, new) = enabled();
@@ -126,7 +130,9 @@ fn future_line_then_dated_requests_across_restore() {
     let (mut index, mut s) = enabled();
     request(&mut s, 90);
     let mut s = save(&mut s, 1, 30);
-    index.begin_counts(&mut s, Mode::Forward, 30, 60, None, 2, 101);
+    index
+        .begin_counts(&mut s, Mode::Forward, 30, 60, None, 2, 101)
+        .unwrap();
     request(&mut s, 12);
     request(&mut s, 500);
     with_sink(|out| out.suspect_request(&mut s, false));
@@ -141,7 +147,9 @@ fn gap(middle: Option<Hint>, last: Hint) {
     let (mut index, mut s) = counted();
     index.gate.observe(middle.unwrap_or_default(), 2);
     index.gate.observe(last, 3);
-    index.begin_counts(&mut s, Mode::Forward, 30, 70, None, 2, 101);
+    index
+        .begin_counts(&mut s, Mode::Forward, 30, 70, None, 2, 101)
+        .unwrap();
     with_sink(|out| {
         out.compacted(&mut s, false, None, None);
         assert!(out.counter(&mut s, false).is_none());
@@ -150,7 +158,9 @@ fn gap(middle: Option<Hint>, last: Hint) {
     assert_eq!(s.counts[0].units[&10].1.head[0], 1);
     assert!(s.counts[0].window.is_none());
     assert_eq!(s.counts[1].start, 70);
-    index.begin_counts(&mut s, Mode::Forward, 70, 90, None, 3, 102);
+    index
+        .begin_counts(&mut s, Mode::Forward, 70, 90, None, 3, 102)
+        .unwrap();
     with_sink(|out| {
         assert!(out.counter(&mut s, false).is_none());
         out.compacted(&mut s, true, None, None);
@@ -174,43 +184,97 @@ fn account_a_b_a_with_no_read_counts_no_b_period_bytes() {
 }
 
 #[test]
-fn labels_off_period_then_on_restarts_at_end() {
-    gap(
-        Some(Hint {
-            labels: false,
-            ..hint("a", 12)
-        }),
-        hint("a", 12),
-    );
-}
-
-#[test]
-fn changed_at_differs_without_an_observed_off_restarts() {
-    gap(
-        Some(hint("a", 12)),
-        Hint {
-            changed: Some("2026-12-18T01:00:00Z".into()),
-            ..hint("a", 12)
-        },
-    );
+fn labels_off_period_then_on_masks_uncertain_names() {
+    for observe_off in [true, false] {
+        let (mut index, mut state) = enabled();
+        let window = state.counts[0].window.as_mut().unwrap();
+        window.tool_list([("private_tool".into(), 21), ("Read".into(), 30)]);
+        request(&mut state, 10);
+        state.counts[0].window.as_mut().unwrap().entered(
+            Key("addon".into(), Some("pending_name".into()), None, None),
+            5,
+        );
+        let mut state = save(&mut state, 1, 30);
+        let generation = state.counts[0].generation;
+        let epoch = index.gate.epoch;
+        if observe_off {
+            index.gate.observe(
+                Hint {
+                    labels: false,
+                    ..hint("a", 12)
+                },
+                2,
+            );
+            index
+                .begin_counts(&mut state, Mode::Forward, 30, 30, None, 2, 101)
+                .unwrap();
+            assert!(state.counts[0].withheld);
+        }
+        index.gate.observe(
+            Hint {
+                changed: Some("after".into()),
+                ..hint("a", 12)
+            },
+            3,
+        );
+        index
+            .begin_counts(&mut state, Mode::Forward, 30, 70, None, 3, 102)
+            .unwrap();
+        assert_eq!(index.gate.epoch, epoch);
+        assert_eq!(state.counts[0].stamp, index.gate.current.stamp());
+        assert!(state.counts[0].withheld);
+        let bytes = serde_json::to_string(&state.counts).unwrap();
+        assert!(!bytes.contains("pending_name") && !bytes.contains("private_tool"));
+        request(&mut state, 10);
+        let state = save(&mut state, 3, 70);
+        assert_eq!(state.counts.len(), 1);
+        let record = &state.counts[0];
+        assert_eq!((record.generation, record.start), (generation, 0));
+        assert_eq!(record.units[&10].1.head[0], 2);
+        assert_eq!(
+            record.units[&10].1.tools,
+            vec![("other".into(), 21, 1), ("Read".into(), 30, 1)]
+        );
+    }
 }
 
 #[test]
 fn cold_compact_keeps_owed_sums() {
-    let (_, mut s) = enabled();
+    let (mut index, mut s) = enabled();
     request(&mut s, 11);
+    s.counts[0].through = 30;
     let mut cp = checkpoint(&s);
     assert!(cp.compact(3));
     assert!(cp.parse.counts[0].window.is_none());
     assert_eq!(cp.parse.counts[0].units[&11].0, 3);
     assert_eq!(cp.parse.counts[0].units[&11].1.head[0], 1);
+    let generation = cp.parse.counts[0].generation;
+    let mut resumed = cp.parse.into_state().unwrap();
+    index
+        .begin_counts(&mut resumed, Mode::Forward, cp.offset, 60, None, 4, 102)
+        .unwrap();
+    with_sink(|out| out.compacted(&mut resumed, false, None, None));
+    request(&mut resumed, 11);
+    let resumed = save(&mut resumed, 4, 60);
+    assert_eq!(resumed.counts.len(), 1);
+    let record = &resumed.counts[0];
+    assert_eq!((record.generation, record.start), (generation, 0));
+    assert_eq!(record.units[&11].1.head[0], 2);
+    let mut e = Example::new(|_| {});
+    rewrite_scope(&mut e, SCOPE, &resumed);
+    e.pass(false);
+    let unit = &e.relay.bodies[0]["units"][0];
+    assert_eq!(unit["start_offset"], 0);
+    assert_eq!(unit["requests"], 2);
 }
 
 #[test]
 fn restart_at_end_keeps_old_generation_units() {
     let (mut index, s) = counted();
     let mut restarted = checkpoint(&s).parse.restart_state();
-    index.begin_counts(&mut restarted, Mode::RestartAtEnd, 100, 100, None, 2, 105);
+    index
+        .begin_counts(&mut restarted, Mode::RestartAtEnd, 100, 100, None, 2, 105)
+        .unwrap();
     assert_eq!(restarted.counts[0].generation, s.counts[0].generation);
     assert_eq!(restarted.counts[0].units[&10].1.head[0], 1);
     assert_eq!(restarted.counts[1].start, 100);
@@ -233,13 +297,19 @@ fn unknown_ids_restart_keeps_sums() {
 fn switch_keeps_b_debt() {
     let (mut index, mut s) = counted();
     index.gate.observe(hint("b", 12), 2);
-    index.begin_counts(&mut s, Mode::Forward, 30, 50, None, 2, 101);
-    index.begin_counts(&mut s, Mode::Forward, 50, 60, None, 3, 102);
+    index
+        .begin_counts(&mut s, Mode::Forward, 30, 50, None, 2, 101)
+        .unwrap();
+    index
+        .begin_counts(&mut s, Mode::Forward, 50, 60, None, 3, 102)
+        .unwrap();
     with_sink(|out| out.compacted(&mut s, false, None, None));
     request(&mut s, 12);
     let mut s = save(&mut s, 3, 60);
     index.gate.observe(hint("a", 12), 4);
-    index.begin_counts(&mut s, Mode::Forward, 60, 90, None, 4, 103);
+    index
+        .begin_counts(&mut s, Mode::Forward, 60, 90, None, 4, 103)
+        .unwrap();
     assert_eq!(s.counts[1].destination, "b");
     assert_eq!(s.counts[1].units[&12].1.head[0], 1);
     assert_eq!(s.counts[2].destination, "a");
@@ -352,7 +422,9 @@ fn backlog_read_of_closed_day_is_not_late() {
 #[test]
 fn clock_back_between_passes_keeps_unsent_units() {
     let (mut index, mut s) = counted();
-    index.begin_counts(&mut s, Mode::RestartAtEnd, 40, 40, None, 2, 2);
+    index
+        .begin_counts(&mut s, Mode::RestartAtEnd, 40, 40, None, 2, 2)
+        .unwrap();
     index.gate.clear(&mut s.counts, &UploadAck::default(), true);
     assert_eq!(s.counts[0].units[&10].1.head[0], 1);
     assert!(s.counts[1].generation > s.counts[0].generation);
@@ -418,28 +490,6 @@ fn logout(dir: &Path) {
     let _guard = credential_change(dir, true, false, || Ok(Some("a".into()))).unwrap();
 }
 
-thread_local! {
-    static CHANGE_AT_COMMIT: Cell<bool> = const { Cell::new(false) };
-}
-
-pub(in super::super) fn change_at_commit() {
-    CHANGE_AT_COMMIT.set(true);
-}
-
-pub(super) fn before_commit(run: &Run, source: Source) {
-    if CHANGE_AT_COMMIT.replace(false) {
-        let (mut saved, _guard) = Gate::locked(run, source).unwrap();
-        saved.gate.observe(
-            Hint {
-                changed: Some("after".into()),
-                ..saved.gate.current.clone()
-            },
-            2,
-        );
-        write_json(&install_path(&run.state_dir, source.label()), &saved).unwrap();
-    }
-}
-
 struct Relay {
     live: Option<Hint>,
     replies: VecDeque<Value>,
@@ -448,11 +498,12 @@ struct Relay {
     compositions: Vec<Value>,
     status: u16,
     fail_after: Option<usize>,
+    admitted: Option<Box<dyn FnOnce()>>,
 }
 
 impl Uploader for Relay {
-    fn window_hint(&mut self) -> Option<Hint> {
-        self.live.clone()
+    fn window_hint(&mut self) -> Result<Option<Hint>> {
+        Ok(self.live.clone())
     }
 
     fn upload(&mut self, body: &Value) -> Result<UploadReceipt> {
@@ -461,6 +512,9 @@ impl Uploader for Relay {
     }
 
     fn post_windows(&mut self, body: &[u8]) -> Result<Reply> {
+        if let Some(pause) = self.admitted.take() {
+            pause();
+        }
         if self.fail_after == Some(self.bodies.len()) {
             anyhow::bail!("synthetic timeout");
         }
@@ -553,6 +607,7 @@ impl Example {
             compositions: Vec::new(),
             status: 200,
             fail_after: None,
+            admitted: None,
         };
         let record = InstallRecord {
             gate: index.gate.clone(),
@@ -602,13 +657,9 @@ impl Example {
         };
         if let Some(advertised) = advertised {
             target.details_enabled = advertised;
-            self.index.gate = Gate::begin_pass(
-                &run,
-                SOURCE,
-                Some(&mut target),
-                &mut self.index.window_check,
-                &mut stats,
-            );
+            self.index.gate =
+                Gate::begin_pass(&run, SOURCE, Some(&mut target), &mut self.index, &mut stats)
+                    .unwrap();
             let path = scope_path(&self.dir, SOURCE, SCOPE);
             let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
                 .unwrap()
@@ -662,6 +713,50 @@ fn logout_after_commit_sends_nothing_for_a() {
 }
 
 #[test]
+fn logout_drains_admitted_post_before_returning() {
+    let mut e = Example::new(|r| {
+        r.units.insert(10, (7, rows(11000, 56)));
+    });
+    let dir = e.dir.to_path_buf();
+    let (done, returned) = std::sync::mpsc::channel();
+    let (resume, admitted) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        admitted.recv_timeout(Duration::from_secs(10)).unwrap();
+        logout(&dir);
+        let _ = done.send(());
+    });
+    let dir = e.dir.to_path_buf();
+    e.relay.admitted = Some(Box::new(move || {
+        // A POST owns only the shared admission lock. Wait for logout's
+        // epoch write so a slow thread cannot look like a blocked logout.
+        File::open(&dir).unwrap().try_lock().unwrap();
+        assert!(admission(&dir).unwrap().try_lock().is_err());
+        resume.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let saved = read_json::<InstallRecord>(&install_path(&dir, SOURCE.label()))
+                .unwrap()
+                .unwrap();
+            if saved.gate.epoch == 2 {
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            returned.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+    }));
+    assert_eq!(e.run(false).windows["fenced"], 1);
+    worker.join().unwrap();
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(e.relay.bodies[0]["units"][0]["pieces"].as_u64().unwrap() > 1);
+    assert_eq!(e.run(false).windows["fenced"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
 fn logout_after_body_prepared_sends_nothing_for_a() {
     let mut e = Example::new(|_| {});
     LOGOUT.set(true);
@@ -670,7 +765,8 @@ fn logout_after_body_prepared_sends_nothing_for_a() {
     assert!(!LOGOUT.get());
 }
 
-pub(in super::super) fn check_paused_post() {
+#[test]
+fn changed_stamp_masks_before_freezing() {
     let mut e = Example::new(|r| {
         for name in ["masked_name", "another"] {
             r.units
@@ -683,8 +779,13 @@ pub(in super::super) fn check_paused_post() {
     });
     let live = e.relay.live.as_mut().unwrap();
     live.changed = Some("after".into());
-    assert_eq!(e.run(false).windows["fenced"], 1);
-    assert!(e.relay.bodies.is_empty());
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(!e.relay.bodies[0].to_string().contains("masked_name"));
+    assert_eq!(
+        e.relay.bodies[0]["units"][0]["tools"],
+        json!([["other", 2, 4]])
+    );
     let mut masked = Example::new(|r| {
         r.units
             .get_mut(&10)
@@ -695,7 +796,6 @@ pub(in super::super) fn check_paused_post() {
     });
     masked.index.gate.current.labels = false;
     masked.relay.live = Some(masked.index.gate.current.clone());
-    masked.index.gate.epoch += 1;
     masked.pass(false);
     let body = &masked.relay.bodies[0];
     assert!(!body.to_string().contains("masked_name"));
@@ -955,7 +1055,7 @@ fn detail_lists_resume_only_on_whole_refusal_after_confirmation() {
 }
 
 #[test]
-fn detail_lists_resume_on_new_counting_epoch() {
+fn detail_lists_resume_on_changed_settings_or_older_day() {
     for next in [
         hint("b", 12),
         Hint {
@@ -1076,6 +1176,36 @@ fn logout_covers_unreadable_manifest_and_reset_preserves_gate() {
 }
 
 #[test]
+fn repeated_recovery_with_clock_rollback_erases_prior_era() {
+    let mut e = Example::new(|_| {});
+    let path = install_path(&e.dir, SOURCE.label());
+    std::fs::write(&path, b"{").unwrap();
+    logout(&e.dir);
+    e.pass(true);
+    assert!(e.relay.bodies.is_empty());
+    let first = e.index.gate.clone();
+    let (_, mut state) = counted();
+    state.counts[0].era = first.era;
+    state.counts[0].epoch = first.epoch;
+    rewrite_scope(&mut e, SCOPE, &state);
+    e.relay.status = 500;
+    e.pass(true);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(e.index.owed_windows.contains(SCOPE));
+    e.now -= time::Duration::days(10);
+    std::fs::write(&path, b"{").unwrap();
+    logout(&e.dir);
+    e.relay.status = 200;
+    e.relay.bodies.clear();
+    e.pass(true);
+    assert_ne!(e.index.gate.era, first.era);
+    assert_eq!(e.index.gate.epoch, first.epoch);
+    assert!(!e.index.gate.same_pass(&first));
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.is_empty());
+}
+
+#[test]
 fn logout_preserves_second_destination_debt() {
     let mut e = Example::new(|r| r.destination = "b".into());
     logout(&e.dir);
@@ -1106,7 +1236,8 @@ fn failed_hint_preserves_counting_and_stale_hint_blocks_retry() {
     assert_eq!(e.index.gate.epoch, epoch);
     let (_, mut state) = counted();
     e.index
-        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101);
+        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
+        .unwrap();
     request(&mut state, 10);
     let state = save(&mut state, 2, 60);
     assert_eq!(state.counts[0].units[&10].1.head[0], 2);
@@ -1131,8 +1262,8 @@ fn timeout_never_freezes_a_new_projection() {
 }
 
 #[test]
-fn file_born_before_changed_hint_starts_at_end() {
-    let (mut index, _) = enabled();
+fn file_born_before_first_confirmed_hint_starts_at_end() {
+    let mut index = Index::new(0);
     let pass_start = 10;
     let born = pass_start + 1;
     index.gate.observe(
@@ -1146,14 +1277,18 @@ fn file_born_before_changed_hint_starts_at_end() {
         session: "session".into(),
         ..Default::default()
     };
-    index.begin_counts(&mut state, Mode::Forward, 0, 42, Some(born), 1, 100);
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 42, Some(born), 1, 100)
+        .unwrap();
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
     let mut fresh = ParseState {
         session: "new".into(),
         ..Default::default()
     };
-    index.begin_counts(&mut fresh, Mode::Forward, 0, 42, Some(born + 1), 1, 101);
+    index
+        .begin_counts(&mut fresh, Mode::Forward, 0, 42, Some(born + 1), 1, 101)
+        .unwrap();
     assert_eq!(fresh.counts[0].start, 0);
     assert!(fresh.counts[0].window.is_some());
 }
@@ -1161,15 +1296,21 @@ fn file_born_before_changed_hint_starts_at_end() {
 #[test]
 fn empty_repair_regrows_additively_and_preserves_prior_day() {
     let (mut index, mut state) = counted();
-    index.begin_counts(&mut state, Mode::Full, 0, 0, None, 2, 101);
+    index
+        .begin_counts(&mut state, Mode::Full, 0, 0, None, 2, 101)
+        .unwrap();
     let mut state = save(&mut state, 2, 0);
-    index.begin_counts(&mut state, Mode::Forward, 0, 12, None, 3, 102);
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 12, None, 3, 102)
+        .unwrap();
     with_sink(|out| {
         out.compacted(&mut state, false, None, None);
         assert!(out.counter(&mut state, false).is_none());
     });
     let mut state = save(&mut state, 3, 12);
-    index.begin_counts(&mut state, Mode::Forward, 12, 45, None, 4, 103);
+    index
+        .begin_counts(&mut state, Mode::Forward, 12, 45, None, 4, 103)
+        .unwrap();
     with_sink(|out| out.compacted(&mut state, false, None, None));
     request(&mut state, 12);
     let state = save(&mut state, 4, 45);
@@ -1428,4 +1569,21 @@ fn inaccessible_ack_isolated_from_next_scope() {
     assert_eq!(e.relay.bodies.len(), 1);
     assert_eq!(e.index.owed_windows.len(), 1);
     assert!(e.index.owed_windows.contains("blocked"));
+}
+
+#[test]
+fn both_logout_writes_failed_counts_failure_and_leaves_old_debt() {
+    let mut e = Example::new(|_| {});
+    let path = install_path(&e.dir, SOURCE.label());
+    let before = CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed);
+    let mut attempts = 0;
+    update_install(&path, true, false, Some("a"), |_, _| {
+        attempts += 1;
+        Err(std::io::Error::other("storage unavailable"))
+    });
+    assert_eq!(attempts, 2);
+    assert!(CREDENTIAL_FENCE_FAILED.load(Ordering::Relaxed) > before);
+    e.pass(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert_eq!(e.relay.bodies[0]["units"][0]["requests"], 1);
 }

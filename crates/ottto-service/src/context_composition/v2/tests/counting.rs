@@ -8,16 +8,17 @@ struct Flip {
 }
 
 impl Uploader for Flip {
-    fn window_hint(&mut self) -> Option<window_upload::Hint> {
+    fn window_hint(&mut self) -> anyhow::Result<Option<window_upload::Hint>> {
         self.hints += 1;
-        let stamp = if self.hints == 1 { "before" } else { "after" };
-        Some(
+        // After the warmup, the server changes labels twice between GETs.
+        let stamp = if self.hints <= 3 { "before" } else { "after" };
+        Ok(Some(
             serde_json::from_value(json!({
-                "destination":"a", "labels":true, "at":1_700_000_000_000_000_000_i64,
+                "destination":"a", "labels":true, "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
                 "changed":stamp, "folders":false
             }))
             .unwrap(),
-        )
+        ))
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         self.payloads.push(request.clone());
@@ -39,21 +40,47 @@ fn labels_flip_with_paused_pass_never_sends_name() {
         session_days: Vec::new(),
     };
     let path = env.root.join("p/session.jsonl");
-    let mut records = claude_turn(&env.cwd(), now.date(), 1);
-    records[1]["message"]["content"][0]["name"] = json!("masked_name");
-    write_records(&path, &records);
-    window_upload::tests::change_at_commit();
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
     env.run(Source::Claude, now, Some(&mut uploader));
     assert_eq!(uploader.hints, 2);
+    assert!(uploader.session_days.is_empty());
+    let mut records = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"owned"})];
+    records.extend(claude_turn(&env.cwd(), now.date(), 2));
+    records[2]["message"]["content"][0]["name"] = json!("masked_name");
+    records.extend(claude_turn(&env.cwd(), now.date(), 3));
+    append_records(&path, &records);
+    env.run(Source::Claude, now, Some(&mut uploader));
+    assert_eq!(uploader.hints, 4);
     let scope = env.scope(Source::Claude);
     let cp = &scope.files["session.jsonl"];
-    assert_eq!(cp.offset, fs::metadata(path).unwrap().len());
-    assert!(cp.parse.counts.is_empty());
-    // Composition uploads carry names under their own policy; only session-day
-    // bodies are counted under the changed stamp, and none may be sent.
-    assert!(uploader.session_days.is_empty());
+    assert_eq!(cp.offset, fs::metadata(&path).unwrap().len());
+    assert_eq!(cp.parse.counts.len(), 1);
+    // Exercise the name in the committed checkpoint, before projection.
+    assert!(serde_json::to_string(&cp.parse.counts)
+        .unwrap()
+        .contains("masked_name"));
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 4));
+    env.run(Source::Claude, now, Some(&mut uploader));
+    assert_eq!(uploader.hints, 6);
+    assert_eq!(uploader.session_days.len(), 2);
+    for (bytes, requests) in uploader.session_days.iter().zip([2, 3]) {
+        let posted: Value = serde_json::from_slice(bytes).unwrap();
+        assert!(!posted.to_string().contains("masked_name"));
+        let unit = &posted["units"][0];
+        assert_eq!(unit["requests"], requests);
+        assert_eq!(unit["names_withheld"], true);
+        assert!(unit["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row[1] == "other"));
+    }
+    let scope = env.scope(Source::Claude);
+    let cp = &scope.files["session.jsonl"];
+    assert!(!serde_json::to_string(&cp.parse.counts)
+        .unwrap()
+        .contains("masked_name"));
     assert!(!uploader.payloads.is_empty());
-    window_upload::tests::check_paused_post();
     env.cleanup();
 }
 
@@ -103,5 +130,60 @@ fn unchanged_partial_tail_never_repeats_replay_probe() {
     let stats = env.run(Source::Claude, now, Some(&mut uploader));
     assert!(stats.bytes_head > 0);
     assert_eq!(stats.bytes_new, 3);
+    env.cleanup();
+}
+
+#[test]
+fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
+    struct Unavailable {
+        account: bool,
+    }
+    impl Uploader for Unavailable {
+        fn window_hint(&mut self) -> anyhow::Result<Option<window_upload::Hint>> {
+            if self.account {
+                anyhow::bail!("unreadable account")
+            }
+            Ok(None)
+        }
+        fn binding_current(&self, _: &str) -> bool {
+            false
+        }
+        fn upload(&mut self, _: &Value) -> anyhow::Result<UploadReceipt> {
+            panic!("read was not skipped")
+        }
+    }
+    let env = Env::new("local-pass-failure");
+    let now = base_now();
+    let source = Source::Claude;
+    let mut uploader = Flip {
+        hints: 4,
+        payloads: vec![],
+        session_days: vec![],
+    };
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(source, now, Some(&mut uploader));
+    append_records(
+        &path,
+        &[json!({"type":"system","subtype":"compact_boundary","uuid":"owned"})],
+    );
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    env.run(source, now, Some(&mut uploader));
+    let offset = fs::metadata(&path).unwrap().len();
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 3));
+    let install = install_path(&env.state, source.label());
+    let saved = fs::read(&install).unwrap();
+    fs::write(&install, b"{").unwrap();
+    let stats = env.run(source, now, Some(&mut uploader));
+    assert_eq!((stats.files_read, stats.scan_errors), (0, 1));
+    fs::write(&install, saved).unwrap();
+    for account in [true, false] {
+        let stats = env.run(source, now, Some(&mut Unavailable { account }));
+        assert_eq!((stats.files_read, stats.scan_errors), (0, 1));
+        assert_eq!(env.scope(source).files["session.jsonl"].offset, offset);
+    }
+    env.run(source, now, Some(&mut uploader));
+    let posted: Value = serde_json::from_slice(uploader.session_days.last().unwrap()).unwrap();
+    assert_eq!(posted["units"][0]["requests"], 2);
     env.cleanup();
 }
