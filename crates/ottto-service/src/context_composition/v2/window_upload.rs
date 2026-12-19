@@ -120,8 +120,8 @@ fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
-// The composition worker already serializes uploads. Keep one handle per
-// state directory in each process, even if permissions change. flock belongs
+// The composition worker already serializes uploads. Cache the handles
+// per state directory in each process, even if permissions change. flock belongs
 // to the open file description, so a local caller must never convert a lock
 // still held by another thread on the same handle.
 struct Admission {
@@ -147,17 +147,27 @@ fn admission_current(path: &Path, handle: &Admission) -> io::Result<bool> {
     }
 }
 
-// Resolve under the directory lock. Return the displaced handle so a
-// credential change also waits for any lease on the unlinked file.
-fn admission(path: &Path) -> io::Result<(Arc<Admission>, Option<Arc<Admission>>)> {
-    static FILES: Mutex<BTreeMap<PathBuf, Arc<Admission>>> = Mutex::new(BTreeMap::new());
-    let mut files = FILES
+struct AdmissionFiles {
+    current: Arc<Admission>,
+    pending: Vec<Arc<Admission>>,
+}
+
+fn admission_cache() -> io::Result<MutexGuard<'static, BTreeMap<PathBuf, AdmissionFiles>>> {
+    static FILES: Mutex<BTreeMap<PathBuf, AdmissionFiles>> = Mutex::new(BTreeMap::new());
+    FILES
         .lock()
-        .map_err(|_| io::Error::other("admission unavailable"))?;
-    if let Some(handle) = files.get(path)
-        && admission_current(path, handle)?
+        .map_err(|_| io::Error::other("admission unavailable"))
+}
+
+// Resolve under the directory lock. A replacement fences this upload, but
+// even a refresh by an uploader must leave the old file for the next drain.
+fn admission(path: &Path) -> io::Result<(Arc<Admission>, bool)> {
+    let mut files = admission_cache()?;
+    let cached = files.get_mut(path);
+    if let Some(entry) = &cached
+        && admission_current(path, &entry.current)?
     {
-        return Ok((handle.clone(), None));
+        return Ok((entry.current.clone(), false));
     }
     use std::os::unix::fs::OpenOptionsExt;
     let file = match File::options()
@@ -177,8 +187,21 @@ fn admission(path: &Path) -> io::Result<(Arc<Admission>, Option<Arc<Admission>>)
     if !admission_current(path, &handle)? {
         return Err(io::Error::other("admission file changed"));
     }
-    let previous = files.insert(path.to_owned(), handle.clone());
-    Ok((handle, previous))
+    if let Some(entry) = cached {
+        entry
+            .pending
+            .push(std::mem::replace(&mut entry.current, handle.clone()));
+        Ok((handle, true))
+    } else {
+        files.insert(
+            path.to_owned(),
+            AdmissionFiles {
+                current: handle.clone(),
+                pending: Vec::new(),
+            },
+        );
+        Ok((handle, false))
+    }
 }
 
 struct UploadLease<'a>(MutexGuard<'a, File>);
@@ -201,12 +224,25 @@ const ADMISSION_LIMIT: Duration = SNAPSHOT_HTTP_READ_TIMEOUT
 fn wait_for_upload(dir: &Path, limit: Duration) -> io::Result<()> {
     let deadline = Instant::now() + limit;
     let path = admission_path(dir)?;
-    let (handle, previous) = admission(&path)?;
+    let (handle, _) = admission(&path)?;
     drain(&handle, deadline)?;
-    if let Some(old) = previous {
+    // Never hold the process-wide cache lock while waiting on a sender.
+    // A failed drain leaves the file pending for the next credential fence.
+    let mut files = admission_cache()?;
+    while let Some(old) = files[&path].pending.last().cloned() {
+        drop(files);
         drain(&old, deadline)?;
+        files = admission_cache()?;
+        if let Some(entry) = files.get_mut(&path)
+            && entry
+                .pending
+                .last()
+                .is_some_and(|file| Arc::ptr_eq(file, &old))
+        {
+            entry.pending.pop();
+        }
     }
-    if !admission_current(&path, &handle)? {
+    if !Arc::ptr_eq(&files[&path].current, &handle) || !admission_current(&path, &handle)? {
         return Err(io::Error::other("admission file changed"));
     }
     if Instant::now() >= deadline {
@@ -217,12 +253,13 @@ fn wait_for_upload(dir: &Path, limit: Duration) -> io::Result<()> {
 
 fn drain(handle: &Admission, deadline: Instant) -> io::Result<()> {
     loop {
+        if Instant::now() >= deadline {
+            return Err(ErrorKind::TimedOut.into());
+        }
         match handle.file.try_lock() {
             Ok(file) => match file.try_lock().map_err(io::Error::from) {
                 Ok(()) => return uninterrupted(|| file.unlock()),
-                Err(e) if e.kind() == ErrorKind::Interrupted && Instant::now() < deadline => {
-                    continue
-                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e),
             },
@@ -1389,7 +1426,7 @@ impl Sender<'_> {
     ) -> Option<T> {
         let (saved, guard) = Gate::locked(run, source)?;
         let path = admission_path(&run.state_dir).ok()?;
-        let (handle, None) = admission(&path).ok()? else {
+        let (handle, false) = admission(&path).ok()? else {
             return None;
         };
         let file = handle.file.try_lock().ok()?;

@@ -856,8 +856,11 @@ replacing credentials. The daemon and its composition child process cache
 handles to `window-send.lock` at the support root. Uninstall keeps this
 empty lock file alongside the service lock. Under the composition directory
 lock, each process checks the handle's device and inode against the path.
-Replacement fences that upload and refreshes the handle. Logout and switch
-drain the current and displaced files within the same deadline.
+Replacement fences that upload and refreshes the handle. Each logout or
+switch fence drains the current and all displaced files within one deadline.
+A displaced handle stays cached until an exclusive drain succeeds, so the
+next fence retries it after a timeout or error. Uninstall preserves the
+admission file at the configured support root, including a legacy root.
 The sender takes a shared lock under the directory lock
 before checking the epoch and account. It releases the directory lock
 before the network call and holds admission through the final response.

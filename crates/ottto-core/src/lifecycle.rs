@@ -404,22 +404,23 @@ impl SupportDirClaim {
     }
 }
 
-/// Removes every target. The support directory is removed only when
-/// `support_claim` allows it, and then keeps its lock file.
+/// Keep the service claim on the standard cleanup target. The worker can
+/// use a different root, but an override never adds a deletion target.
 fn remove_cleanup_targets(
     targets: Vec<CleanupTarget>,
-    support_dir: &Path,
+    claimed_dir: &Path,
     support_claim: &SupportDirClaim,
     report: &mut CleanupReport,
 ) {
+    let support_dir = crate::default_support_dir();
     for target in targets {
-        if target.path == support_dir && !support_claim.may_remove() {
+        if target.path == claimed_dir && !support_claim.may_remove() {
             if matches!(support_claim, SupportDirClaim::Absent) {
                 report.missing_paths.push(target.path.display().to_string());
             }
             continue;
         }
-        remove_cleanup_target(target, support_dir, report);
+        remove_cleanup_target(target, &support_dir, report);
     }
 }
 
@@ -1092,6 +1093,66 @@ identifier:                 net.ottto.Companion
             Err(fs::TryLockError::WouldBlock)
         ));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_keeps_admission_at_the_overridden_legacy_root() {
+        use crate::state_dir_lock::{scratch, StateDirLock, WINDOW_SEND_LOCK_FILE_NAME};
+        use std::os::unix::fs::MetadataExt;
+
+        // Scope the support override to a child running only this test.
+        const TEST_HOME: &str = "OTTTO_TEST_UNINSTALL_HOME";
+        let Some(home) = std::env::var_os(TEST_HOME) else {
+            let home = scratch("uninstall-override");
+            let support = home.join(".ottto");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap()])
+                .env(TEST_HOME, &home)
+                .env("HOME", &home)
+                .env("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            fs::remove_dir_all(home).unwrap();
+            return;
+        };
+        let home = PathBuf::from(home);
+        use std::os::unix::fs::DirBuilderExt;
+        let support = home.join(".ottto");
+        fs::DirBuilder::new().mode(0o700).create(&support).unwrap();
+        let _daemon = StateDirLock::acquire(&support).unwrap();
+        let path = support.join(WINDOW_SEND_LOCK_FILE_NAME);
+        let worker = fs::File::create(&path).unwrap();
+        worker.lock_shared().unwrap();
+        let state = support.join("context_composition/v2");
+        fs::create_dir_all(&state).unwrap();
+        let legacy = uninstall_cleanup_targets(&home)
+            .into_iter()
+            .find(|target| target.path == home.join(".ottto"))
+            .unwrap();
+        let mut report = CleanupReport::new();
+        remove_cleanup_targets(
+            vec![legacy],
+            &home.join("Library/Application Support/Ottto"),
+            &SupportDirClaim::Absent,
+            &mut report,
+        );
+        assert!(report.failed_operations.is_empty(), "{report:?}");
+        assert!(!state.exists());
+        let reopened = fs::File::open(path).unwrap();
+        assert_eq!(
+            reopened.metadata().unwrap().ino(),
+            worker.metadata().unwrap().ino()
+        );
+        assert!(matches!(
+            reopened.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
     }
 
     /// Uninstall racing a restart: cleanup removes the old daemon's state but

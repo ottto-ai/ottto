@@ -896,20 +896,34 @@ fn logout_drains_both_the_replacement_and_the_displaced_lock() {
             old.unlock().unwrap();
             replacement.lock_shared().unwrap();
         }
-        let before = ADMISSION_FAILED.load(Ordering::Relaxed);
         let limit = Duration::from_millis(50);
-        let start = Instant::now();
-        drop(credential_change(&e.dir, true, false, || Ok(Some("a".into())), limit).unwrap());
-        assert!(start.elapsed() >= limit);
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(ADMISSION_FAILED.load(Ordering::Relaxed) > before);
-        let (current, previous) = admission(&path).unwrap();
-        assert!(previous.is_none());
+        // Exercise logout on the replacement and both switch fences on the old file.
+        for (erase, resumed_only) in [(hold_replacement, false), (false, true)] {
+            let before = ADMISSION_FAILED.load(Ordering::Relaxed);
+            let start = Instant::now();
+            drop(
+                credential_change(&e.dir, erase, resumed_only, || Ok(Some("a".into())), limit)
+                    .unwrap(),
+            );
+            assert!(start.elapsed() >= limit);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(ADMISSION_FAILED.load(Ordering::Relaxed) > before);
+            let files = admission_cache().unwrap();
+            assert_eq!(files[&path].pending.len(), 1);
+            assert!(Arc::ptr_eq(&files[&path].pending[0], &cached));
+        }
+        let (current, replaced) = admission(&path).unwrap();
+        assert!(!replaced);
         assert!(!Arc::ptr_eq(&cached, &current));
         assert_eq!(
             current.identity,
             file_identity(&replacement.metadata().unwrap())
         );
+        drop(old);
+        drop(replacement);
+        let _guard = lock(&e.dir).unwrap();
+        wait_for_upload(&e.dir, ADMISSION_LIMIT).unwrap();
+        assert!(admission_cache().unwrap()[&path].pending.is_empty());
     }
 }
 
@@ -922,11 +936,23 @@ fn replaced_admission_fences_one_upload_and_refreshes_the_handle() {
     File::create(&path).unwrap();
     assert_eq!(e.run(false).windows["fenced"], 1);
     assert!(e.relay.bodies.is_empty());
-    let (current, previous) = admission(&path).unwrap();
-    assert!(previous.is_none());
+    let (current, replaced) = admission(&path).unwrap();
+    assert!(!replaced);
+    assert!(Arc::ptr_eq(
+        &admission_cache().unwrap()[&path].pending[0],
+        &old
+    ));
     assert!(!Arc::ptr_eq(&old, &current));
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 1);
+
+    // A second refresh must not overwrite the first pending handle.
+    fs::remove_file(&path).unwrap();
+    File::create(&path).unwrap();
+    assert!(admission(&path).unwrap().1);
+    assert_eq!(admission_cache().unwrap()[&path].pending.len(), 2);
+    logout(&e.dir);
+    assert!(admission_cache().unwrap()[&path].pending.is_empty());
 }
 
 #[test]
