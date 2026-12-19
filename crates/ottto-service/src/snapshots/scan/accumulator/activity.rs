@@ -191,28 +191,22 @@ impl SnapshotAccumulator {
             .copied()
             .sum::<u64>()
             .saturating_add(self.activity_mcp_calls);
-        // Codex already has a complete local tool-action classifier. Claude's
-        // new capability classifier is intentionally narrower, so do not
-        // present its allowlisted subset as the session's total tool/MCP use.
-        let tool_calls = if self.source == SnapshotSource::Codex {
+        let tool_calls = if self.source.has_complete_tool_total() {
             codex_tool_calls
         } else {
             0
         };
         // v2: v1's capability counts plus a skill detector that named every
         // SKILL.md reference it saw. Only v2 may later back "no skill used".
-        let capability_collection_version = matches!(
-            self.source,
-            SnapshotSource::Codex | SnapshotSource::ClaudeCode
-        )
-        .then(|| {
-            if self.skill_detector_incomplete {
-                "agent_capability_usage:v1"
-            } else {
-                "agent_capability_usage:v2"
-            }
-            .to_string()
-        });
+        let capability_collection_version =
+            self.source.emits_capability_collection_version().then(|| {
+                if self.skill_detector_incomplete {
+                    "agent_capability_usage:v1"
+                } else {
+                    "agent_capability_usage:v2"
+                }
+                .to_string()
+            });
         let has_activity = capability_collection_version.is_some()
             || tool_calls > 0
             || self.activity_patch_operations > 0
