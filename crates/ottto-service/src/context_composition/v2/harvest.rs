@@ -1474,7 +1474,24 @@ fn run_source_inner(
                 return stats;
             }
         }
-    } else if valid {
+    } else if first_run {
+        // A crash before saving pins must become a reset on the next run.
+        match window_upload::install(&run.state_dir, source, now_secs, false) {
+            Ok(bytes) => stats.state_bytes += bytes,
+            Err(_) => {
+                stats.scan_errors += 1;
+                finish(&mut stats, started, cpu_started);
+                return stats;
+            }
+        }
+    }
+    let Some(gate) = Gate::begin_pass(run, source, target.as_mut(), &mut index, &mut stats) else {
+        stats.scan_errors += 1;
+        finish(&mut stats, started, cpu_started);
+        return stats;
+    };
+    index.gate = gate;
+    if valid {
         stats.pins_rebuilt = reconcile_pins(run, source, &mut index, today, &mut stats);
     }
     // The last saved discovery boundary, held at a deferred opening's birth
@@ -1653,23 +1670,6 @@ fn run_source_inner(
             work.push(Work::new(key.clone(), file.clone(), mode));
         }
     }
-    if first_run {
-        // A crash before saving pins must become a reset on the next run.
-        match window_upload::install(&run.state_dir, source, now_secs, false) {
-            Ok(bytes) => stats.state_bytes += bytes,
-            Err(_) => {
-                stats.scan_errors += 1;
-                finish(&mut stats, started, cpu_started);
-                return stats;
-            }
-        }
-    }
-    let Some(gate) = Gate::begin_pass(run, source, target.as_mut(), &mut index, &mut stats) else {
-        stats.scan_errors += 1;
-        finish(&mut stats, started, cpu_started);
-        return stats;
-    };
-    index.gate = gate;
     for key in &archived {
         if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
             continue;

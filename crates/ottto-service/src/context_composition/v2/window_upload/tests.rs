@@ -21,6 +21,7 @@ fn hint(name: &str, day: i64) -> Hint {
 
 fn enabled() -> (Index, ParseState) {
     let mut index = Index::new(0);
+    index.gate.era = Some(1);
     index.gate.observe(hint("a", 12), 1);
     let mut state = ParseState {
         session: "session".into(),
@@ -1586,4 +1587,104 @@ fn both_logout_writes_failed_counts_failure_and_leaves_old_debt() {
     e.pass(false);
     assert_eq!(e.relay.bodies.len(), 1);
     assert_eq!(e.relay.bodies[0]["units"][0]["requests"], 1);
+}
+
+#[test]
+fn sender_mask_survives_ack_loss_and_a_return_to_the_original_stamp() {
+    let mut e = Example::new(|record| {
+        record
+            .units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("private_tool".into(), 7, 1));
+    });
+    e.relay.status = 500;
+    e.relay.live.as_mut().unwrap().labels = false;
+    e.pass(true);
+    assert_eq!(e.relay.bodies.len(), 1);
+    std::fs::remove_file(ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+    e.relay.live = Some(hint("a", 12));
+    e.relay.status = 200;
+    e.pass(true);
+    assert_eq!(e.relay.bodies.len(), 2);
+    for body in &e.relay.bodies {
+        assert_eq!(body["units"][0]["tools"], json!([["other", 7, 1]]));
+        assert_eq!(body["units"][0]["names_withheld"], true);
+    }
+}
+
+#[test]
+fn older_install_acquires_one_durable_era() {
+    let mut e = Example::new(|_| {});
+    let path = install_path(&e.dir, SOURCE.label());
+    write_json(
+        &path,
+        &json!({"schema":super::super::STATE_SCHEMA,"cutoff":34}),
+    )
+    .unwrap();
+    e.pass(false);
+    let saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
+    assert_eq!(saved.cutoff, 34);
+    assert!(saved.gate.era.is_some());
+    assert_eq!(saved.gate.era, e.index.gate.era);
+    e.pass(false);
+    assert_eq!(saved.gate.era, e.index.gate.era);
+}
+
+#[test]
+fn masking_pending_definitions_keeps_sizes_and_loads() {
+    let (mut index, mut state) = enabled();
+    state.counts[0]
+        .window
+        .as_mut()
+        .unwrap()
+        .tool_list([("first_private".into(), 20), ("second_private".into(), 30)]);
+    let mut state = save(&mut state, 1, 30);
+    index.gate.observe(
+        Hint {
+            labels: false,
+            ..hint("a", 12)
+        },
+        2,
+    );
+    index
+        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
+        .unwrap();
+    request(&mut state, 10);
+    let state = save(&mut state, 2, 60);
+    assert_eq!(
+        state.counts[0].units[&10].1.tools,
+        vec![("other".into(), 50, 2)]
+    );
+}
+
+#[test]
+fn failed_presend_hint_cannot_freeze_names_from_the_start_hint() {
+    let mut e = Example::new(|r| {
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("private_tool".into(), 7, 1));
+    });
+    e.index.gate.checked_at = OffsetDateTime::now_utc().unix_timestamp();
+    e.index.gate.fresh_hint = true;
+    e.index.window_check = Some((e.index.gate.epoch, e.index.gate.checked_at));
+    e.index.window_check_era = e.index.gate.era;
+    e.relay.live = None;
+    e.run(false);
+    assert!(e.ack().windows.is_empty());
+    assert!(e.relay.bodies.is_empty());
+    e.relay.live = Some(Hint {
+        changed: Some("after".into()),
+        ..hint("a", 12)
+    });
+    e.pass(true);
+    assert_eq!(
+        e.relay.bodies[0]["units"][0]["tools"],
+        json!([["other", 7, 1]])
+    );
 }

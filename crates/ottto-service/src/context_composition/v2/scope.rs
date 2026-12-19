@@ -120,7 +120,7 @@ impl ScopeResolver for GitScopeResolver {
 }
 
 /// Immutable generation files keep the previous manifest valid until commit.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ShardRef {
     pub(super) generation: u64,
     sha: String,
@@ -468,6 +468,43 @@ impl Scope {
         )?;
         let sha = file_sha(&file)?;
         self.shards.insert(id, self::ShardRef { generation, sha });
+        Ok(bytes)
+    }
+
+    /// Only the checkpoint names changed. Keep the composition generation,
+    /// pins and totals untouched. The worker holds its exclusive scan lease.
+    pub(super) fn publish_masks(
+        &mut self,
+        path: &Path,
+        source: Source,
+        generation: u64,
+    ) -> Result<u64, ()> {
+        let mut manifest = read_json::<StoredScope>(path)?.ok_or(())?;
+        if manifest.schema != STATE_SCHEMA
+            || manifest.agent != source.label()
+            || manifest.scope_id != self.scope_id
+            || manifest.generation != self.generation
+        {
+            return Err(());
+        }
+        let changed = self
+            .shards
+            .iter()
+            .filter_map(|(&id, r)| (r.generation == generation).then_some(id))
+            .collect::<Vec<_>>();
+        if !self.verify_shards(path, changed).is_empty() {
+            return Err(());
+        }
+        manifest.shards = self.shards.clone();
+        let bytes = write_json(path, &manifest).map_err(|_| ())?;
+        let saved = read_json::<StoredScope>(path)?.ok_or(())?;
+        if saved.shards != self.shards
+            || saved.totals != manifest.totals
+            || !verify_commit(path, source, self)
+        {
+            return Err(());
+        }
+        self.clean_shards(path);
         Ok(bytes)
     }
 

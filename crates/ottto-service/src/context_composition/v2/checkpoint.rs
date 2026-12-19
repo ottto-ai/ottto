@@ -303,7 +303,8 @@ pub(super) struct Index {
     pub(super) owed_windows: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) window_check: Option<(u64, i64)>,
-    pub(super) window_check_era: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) window_check_era: Option<u64>,
     pub(super) schema: u32,
     /// When this agent's state started (the install run), unix seconds.
     pub(super) created: i64,

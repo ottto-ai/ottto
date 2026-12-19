@@ -55,8 +55,8 @@ fn labels_flip_with_paused_pass_never_sends_name() {
     let cp = &scope.files["session.jsonl"];
     assert_eq!(cp.offset, fs::metadata(&path).unwrap().len());
     assert_eq!(cp.parse.counts.len(), 1);
-    // Exercise the name in the committed checkpoint, before projection.
-    assert!(serde_json::to_string(&cp.parse.counts)
+    // The sender also commits the mask for a checkpoint that never grows again.
+    assert!(!serde_json::to_string(&cp.parse.counts)
         .unwrap()
         .contains("masked_name"));
     append_records(&path, &claude_turn(&env.cwd(), now.date(), 4));
@@ -176,6 +176,7 @@ fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
     fs::write(&install, b"{").unwrap();
     let stats = env.run(source, now, Some(&mut uploader));
     assert_eq!((stats.files_read, stats.scan_errors), (0, 1));
+    assert_eq!(stats.files_checked, 0);
     fs::write(&install, saved).unwrap();
     for account in [true, false] {
         let stats = env.run(source, now, Some(&mut Unavailable { account }));

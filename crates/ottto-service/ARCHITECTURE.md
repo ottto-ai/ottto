@@ -867,7 +867,9 @@ binding read failure skips the source pass. Each record keeps the label
 setting and change time under which its names were read. Before reading or
 freezing a projection, a changed stamp or disabled labels permanently mask
 custom tool names in accumulated counts and open windows. Counting continues
-at the same offset and generation.
+at the same offset and generation. The sender publishes changed checkpoint
+shards through the existing manifest before saving the projection, preserving
+the composition totals and generation even when the source file is absent.
 
 The discovery index tracks scopes with outstanding units, including absent
 files. A manifest ahead of the index rebuilds this obligation. Only a proven

@@ -433,10 +433,11 @@ about every eight hours.
 
 When enabled by the server, the daemon also counts daily context use per
 session. If a settings request fails, local counting continues under the last
-confirmed settings. Preparing a new upload requires a successful settings
-request during that pass. Previously prepared uploads can be retried for up to
+confirmed settings. Before preparing a new upload, the daemon must confirm
+the settings again. Previously prepared uploads can be retried for up to
 six hours after the last successful check. Logout discards the account's
-pending counts from future uploads unless the device cannot save the logout.
+pending counts from future uploads unless a storage error prevents the device
+from recording which counts to discard.
 
 The upload includes the agent, machine ID, session ID, UTC day,
 window start time, workspace and optional repository hashes, a hashed file key,
@@ -447,8 +448,9 @@ revision, piece numbers and whether names were withheld.
 
 Rows identify the context part, checked model ID, tool and approved command
 names, and a file extension from a closed list, `none` or `other`. With readable
-labels off, non-built-in tools become `other`. Unapproved command names always
-become `other`. Measurements are counts of requests (including suspected repeats),
+labels off or changed since counting, non-built-in tools become `other`.
+Unapproved command names always become `other`. Measurements are counts of
+requests (including suspected repeats),
 windows, compactions, tokens, images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
 These uploads exclude file names, command arguments and transcript text.

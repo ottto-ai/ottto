@@ -80,7 +80,7 @@ impl Hint {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Gate {
-    era: u64,
+    era: Option<u64>,
     pub(super) epoch: u64,
     current: Hint,
     // Only the current destination can be confirmed. Changing it starts a new epoch.
@@ -196,7 +196,7 @@ fn update_install(
                 }
             }
             gate.credential_change();
-            if save(path, &saved).is_ok() {
+            if gate.ensure_era().is_ok() && save(path, &saved).is_ok() {
                 return;
             }
         }
@@ -210,14 +210,12 @@ fn update_install(
 fn new_install() -> std::io::Result<InstallRecord> {
     // Lost epoch history cannot be reconstructed from a clock. Only records
     // written in this era may compare their epochs with this installation.
-    Ok(InstallRecord {
+    let mut saved = InstallRecord {
         schema: super::STATE_SCHEMA,
-        gate: Gate {
-            era: getrandom::u64().map_err(|_| std::io::Error::other("window era unavailable"))?,
-            ..Default::default()
-        },
         ..Default::default()
-    })
+    };
+    saved.gate.ensure_era()?;
+    Ok(saved)
 }
 
 pub(super) fn install(dir: &Path, source: Source, cutoff: i64, reset: bool) -> Result<u64> {
@@ -226,8 +224,9 @@ pub(super) fn install(dir: &Path, source: Source, cutoff: i64, reset: bool) -> R
     let path = install_path(dir, source.label());
     let mut saved = match read_json::<InstallRecord>(&path) {
         Ok(Some(saved)) => saved,
-        _ => new_install()?,
+        _ => InstallRecord::default(),
     };
+    saved.gate.ensure_era()?;
     saved.schema = super::STATE_SCHEMA;
     saved.cutoff = cutoff;
     Ok(if reset {
@@ -254,6 +253,17 @@ pub(super) fn mark_committed(path: &Path, generation: u64, stats: &mut SourceSta
 }
 
 impl Gate {
+    // Existing installations from before session-day counting only have a
+    // schema and cutoff. Give them a durable era before granting any reads.
+    fn ensure_era(&mut self) -> std::io::Result<bool> {
+        if self.era.is_some() {
+            return Ok(false);
+        }
+        self.era =
+            Some(getrandom::u64().map_err(|_| std::io::Error::other("window era unavailable"))?);
+        Ok(true)
+    }
+
     pub(super) fn disable(run: &Run, source: Source) {
         let mut stats = SourceStats::default();
         Gate::refresh(
@@ -337,12 +347,10 @@ impl Gate {
         index: &mut Index,
         stats: &mut SourceStats,
     ) -> Option<Self> {
-        let hint = target
-            .as_mut()
-            .map(|t| t.uploader.window_hint())
-            .transpose()
-            .ok()?
-            .flatten();
+        let hint = match target.as_mut() {
+            Some(t) => t.uploader.window_hint().ok()?,
+            None => None,
+        };
         let mut gate = Self::refresh(run, source, hint, target.as_deref(), None, stats)?;
         gate.restore_check(index);
         if let Some(target) = target {
@@ -384,6 +392,7 @@ impl Gate {
         {
             return None;
         }
+        let mut dirty = gate.ensure_era().ok()?;
         if let Some(hint) = hint {
             let before = (
                 gate.epoch,
@@ -400,7 +409,7 @@ impl Gate {
                     .try_into()
                     .ok()?,
             );
-            if before
+            dirty |= before
                 != (
                     gate.epoch,
                     gate.current.stamp(),
@@ -408,16 +417,19 @@ impl Gate {
                     gate.day(&gate.current.destination),
                     gate.current.folders,
                     gate.active(),
-                )
-            {
-                stats.state_bytes +=
-                    write_json(&install_path(&run.state_dir, source.label()), &saved).ok()?;
-            }
+                );
+        }
+        if dirty {
+            stats.state_bytes += write_json(&path, &saved).ok()?;
         }
         Some(saved.gate)
     }
 
     pub(super) fn erase(&self, records: &mut Vec<Record>) {
+        // No install witness carries no authority to erase.
+        if self.era.is_none() {
+            return;
+        }
         let before = records.len();
         records.retain(|r| {
             r.era == self.era
@@ -446,7 +458,7 @@ struct LabelStamp {
 pub(super) struct Record {
     destination: String,
     #[serde(default)]
-    era: u64,
+    era: Option<u64>,
     #[serde(default)]
     stamp: LabelStamp,
     #[serde(default)]
@@ -528,23 +540,37 @@ fn mask_window(window: &mut Window) -> Result<()> {
     {
         mask(&mut row["k"][1])?;
     }
+    // Pending definitions still contribute one load each. The counter
+    // takes the final size per name, so the last "other" must carry the sum.
+    let mut other_size = 0_u64;
     for tool in saved["tools"]
         .as_array_mut()
         .ok_or_else(|| anyhow!("missing window tools"))?
     {
         mask(&mut tool[0])?;
+        if tool[0] == "other" {
+            other_size = other_size.saturating_add(
+                tool[1]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("invalid tool size"))?,
+            );
+            tool[1] = json!(other_size);
+        }
     }
     *window = serde_json::from_value(saved)?;
     Ok(())
 }
 
 impl Record {
-    fn apply_labels(&mut self, hint: &Hint) -> Result<()> {
+    fn apply_labels(&mut self, hint: &Hint) -> Result<bool> {
         if self.destination != hint.destination {
-            return Ok(());
+            return Ok(false);
         }
         let stamp = hint.stamp();
-        if !self.withheld && (!stamp.labels || self.stamp != stamp) {
+        if self.stamp == stamp && (stamp.labels || self.withheld) {
+            return Ok(false);
+        }
+        if !self.withheld {
             if let Some(window) = &mut self.window {
                 mask_window(window)?;
             }
@@ -554,7 +580,7 @@ impl Record {
             self.withheld = true;
         }
         self.stamp = stamp;
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn changed(&self, generation: u64) -> bool {
@@ -848,10 +874,13 @@ impl Receipt {
                 }
             }
         }
-        if self.withheld {
-            sums = masked_sums(&sums);
-        }
-        (sums, hidden)
+        // Nulling unsafe models can also collapse two keys.
+        let projected = if self.withheld {
+            masked_sums(&sums)
+        } else {
+            sums.renamed(Clone::clone, |name| name.into())
+        };
+        (projected, hidden)
     }
 }
 
@@ -1126,16 +1155,44 @@ impl Sender<'_> {
                 dirty: false,
             },
         };
+        let mut replacement = None;
         for shard in scope.shards.keys().copied().collect::<Vec<_>>() {
             scope.load_shard(&path, shard)?;
+            let mut masked = false;
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
             for (key, cp) in &mut scope.files {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
-                    record.apply_labels(&self.gate.current).map_err(|_| ())?;
+                    masked |= record.apply_labels(&self.gate.current).map_err(|_| ())?;
                     staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats)?;
                 }
             }
+            if masked {
+                // Stage immutable replacements. Until the entire scope has
+                // loaded successfully the old manifest remains authoritative.
+                let generation = match replacement {
+                    Some(n) => n,
+                    None => {
+                        let highest = scope
+                            .shards
+                            .values()
+                            .map(|r| r.generation)
+                            .max()
+                            .unwrap_or_default()
+                            .max(scope.generation);
+                        let next = super::scope::highest_generation(&path)
+                            .max(highest)
+                            .checked_add(1)
+                            .ok_or(())?;
+                        replacement = Some(next);
+                        next
+                    }
+                };
+                stats.state_bytes += scope.save_shard(&path, shard, generation).map_err(|_| ())?;
+            }
+        }
+        if let Some(generation) = replacement {
+            stats.state_bytes += scope.publish_masks(&path, source, generation)?;
         }
         let mut delivery = staged.delivery;
         delivery
