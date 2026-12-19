@@ -319,7 +319,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             w.reply_item(key, tokens_for_chars(chars));
         }
         let Some(id) = id else { continue };
-        state.open_call(id.as_ref().into(), class);
+        state.open_call(id.as_ref().into(), class, labels);
         if let Some(command) = command
             && let Some(call) = state.open_calls.get_mut(id.as_ref())
         {
@@ -350,12 +350,12 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 has_result = true;
                 // A result whose call is not in the file: the classifier's
                 // class for a call with no name.
-                let (call, command) = block
+                let (call, command, origin_labels) = block
                     .tool_use_id
                     .str()
                     .and_then(|id| state.open_calls.remove(id.as_ref()))
-                    .map(|call| (call.class, call.command))
-                    .unwrap_or_else(|| (kinds::claude_tool(&ctx, "", &Value::Null), None));
+                    .map(|call| (call.class, call.command, call.labels))
+                    .unwrap_or_else(|| (kinds::claude_tool(&ctx, "", &Value::Null), None, false));
                 let (chars, images) = content_chars_and_images(block.content);
                 let tokens = tokens_for_chars(chars);
                 // Split over the call's shares (a command's segments, a read
@@ -373,7 +373,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         Some(true) if !rejected => CallStatus::Failed,
                         _ => CallStatus::Ok,
                     };
-                    let key = result_key(&call, labels, command, images);
+                    let key = result_key(&call, labels && origin_labels, command, images);
                     w.tool_result(
                         [(key, tokens + images * IMAGE_NOMINAL_TOKENS)],
                         status,

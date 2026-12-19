@@ -2604,7 +2604,7 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
         )
     };
     for n in 4096..5000 {
-        state.open_call(format!("c{n:05}").into(), class());
+        state.open_call(format!("c{n:05}").into(), class(), false);
     }
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
     assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));

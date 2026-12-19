@@ -521,6 +521,8 @@ pub(super) enum LastAssistant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum SavedItem {
     Command {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        labels: bool,
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "status_unknown")]
         status: CallStatus,
@@ -531,6 +533,8 @@ pub(super) enum SavedItem {
         output_chars: u64,
     },
     Mcp {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        labels: bool,
         #[serde(default, skip_serializing_if = "status_unknown")]
         status: CallStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -542,12 +546,27 @@ pub(super) enum SavedItem {
         output_chars: u64,
     },
     Extension {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        labels: bool,
         name: String,
         output_chars: u64,
     },
     WebSearch {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        labels: bool,
         output_chars: u64,
     },
+}
+
+impl SavedItem {
+    pub(super) fn labels(&self) -> bool {
+        match self {
+            Self::Command { labels, .. }
+            | Self::Mcp { labels, .. }
+            | Self::Extension { labels, .. }
+            | Self::WebSearch { labels, .. } => *labels,
+        }
+    }
 }
 
 fn status_unknown(status: &CallStatus) -> bool {
@@ -556,6 +575,8 @@ fn status_unknown(status: &CallStatus) -> bool {
 
 #[derive(Debug, Clone)]
 pub(super) struct OpenCall {
+    /// Permission for session-day names on the originating line only.
+    pub(super) labels: bool,
     pub(super) command: Option<Box<str>>,
     pub(super) view_type: Option<Box<str>>,
     pub(super) class: CallClass,
@@ -615,12 +636,13 @@ impl ParseState {
 
     /// Open a call. It stays open until its result arrives, its turn ends or
     /// the history is compacted.
-    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass) {
+    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass, labels: bool) {
         let seq = self.call_seq;
         self.call_seq += 1;
         self.open_calls.insert(
             id,
             OpenCall {
+                labels,
                 command: None,
                 view_type: None,
                 class,
@@ -666,6 +688,8 @@ type StoredShare = (String, String, u32, Option<String>, Option<String>);
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct StoredCall {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    labels: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -794,6 +818,7 @@ impl StoredParse {
                 .open_calls
                 .iter()
                 .map(|(id, call)| StoredCall {
+                    labels: call.labels,
                     command: call.command.clone(),
                     view_type: call.view_type.clone(),
                     id: id.to_string(),
@@ -871,6 +896,7 @@ impl StoredParse {
             open_calls.insert(
                 call.id.into(),
                 OpenCall {
+                    labels: call.labels,
                     command: call.command,
                     view_type: call.view_type,
                     class,

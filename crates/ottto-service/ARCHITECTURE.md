@@ -870,7 +870,11 @@ counts from immutable shards and applies erasures. A local settings or
 binding read failure skips the source pass. Each record keeps the server's
 `window_labels_on_since` in UTC nanoseconds. Only lines dated at or after
 that time may contribute custom tool names. A missing or invalid time on
-either side masks the line. Before reading or freezing a projection, a
+either side masks the line. Open calls and Codex inner items save their
+line's label permission separately from composition classification. A result
+can use a custom name only if the call, any contributing inner item and the
+result all qualify. Missing checkpoint permissions default to masked.
+Before reading or freezing a projection, a
 changed or absent label time permanently masks those names in accumulated
 counts and open windows. Command names always use the same closed list,
 regardless of readable labels. Counting continues

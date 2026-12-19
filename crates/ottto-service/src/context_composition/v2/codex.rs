@@ -340,7 +340,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     reply(w, ts_ms, model.as_deref()).reply_item(key, weight);
                 }
                 let id: Box<str> = call_id.as_ref().into();
-                state.open_call(id.clone(), class);
+                state.open_call(id.clone(), class, labels);
                 state.open_calls.get_mut(&id).unwrap().command = command;
                 state.last_call = Some(id);
             }
@@ -394,6 +394,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if call_id.is_some() && state.last_call.as_deref() == call_id.as_deref() {
                 state.last_call = None;
             }
+            // A result can restrict the saved permission, never restore it.
+            let labels = labels && call.as_ref().is_none_or(|call| call.labels);
             let (class, items, command, view_type) = match call {
                 Some(call) => (call.class, call.items, call.command, call.view_type),
                 // A result whose call is not in the file: the classifier's
@@ -429,6 +431,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     .zip(&inner)
                     .zip(kinds::codex_item_tokens(&inner, tokens))
                 {
+                    let labels = labels && item.labels();
                     let class = part.class(&class);
                     let command = match item {
                         SavedItem::Command { command, .. } => {
@@ -1060,6 +1063,7 @@ fn saved_item(
     let output = item.aggregated_output.str();
     let saved = match kind.as_deref()? {
         "CommandExecution" => SavedItem::Command {
+            labels,
             fingerprint: output.as_deref().filter(|_| counting).map(Fingerprint::new),
             status,
             cwd: item.cwd.str().map(Cow::into_owned),
@@ -1092,6 +1096,7 @@ fn saved_item(
                 })
                 .unwrap_or_default();
             SavedItem::Mcp {
+                labels,
                 fingerprint: (counting && !output.is_empty()).then(|| Fingerprint::new(&output)),
                 status,
                 app: (counting && labels)
@@ -1110,9 +1115,16 @@ fn saved_item(
                 .unwrap_or_default();
             let output_chars = item.results.raw_len() as u64;
             if name == "web.search" {
-                SavedItem::WebSearch { output_chars }
+                SavedItem::WebSearch {
+                    labels,
+                    output_chars,
+                }
             } else {
-                SavedItem::Extension { name, output_chars }
+                SavedItem::Extension {
+                    labels,
+                    name,
+                    output_chars,
+                }
             }
         }
         _ => return None,
@@ -1143,11 +1155,13 @@ fn inner_item<'a>(item: &'a SavedItem, parsed: &'a [ParsedCommand<'a>]) -> Inner
             tool,
             output_chars: *output_chars,
         },
-        SavedItem::Extension { name, output_chars } => InnerItem::Extension {
+        SavedItem::Extension {
+            name, output_chars, ..
+        } => InnerItem::Extension {
             name,
             output_chars: *output_chars,
         },
-        SavedItem::WebSearch { output_chars } => InnerItem::WebSearch {
+        SavedItem::WebSearch { output_chars, .. } => InnerItem::WebSearch {
             output_chars: *output_chars,
         },
     }

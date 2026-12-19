@@ -13,7 +13,20 @@ fn read(
     labels: bool,
     copied: CopiedMode,
 ) -> DaySums {
+    read_since(source, lines, labels, copied, 0, true)
+}
+
+fn read_since(
+    source: Source,
+    lines: impl IntoIterator<Item = String>,
+    labels: bool,
+    copied: CopiedMode,
+    since: i128,
+    checkpoint: bool,
+) -> DaySums {
     let (mut index, mut state) = enabled();
+    index.gate.current.labels_on_since = Some(since);
+    state.counts[0].labels_on_since = Some(since);
     state.copied = copied;
     state.counts[0].withheld = !labels;
     with_sink(|out| {
@@ -21,6 +34,9 @@ fn read(
             match source {
                 Source::Claude => claude::handle_line(out, &mut state, line.as_bytes()),
                 Source::Codex => codex::handle_line(out, &mut state, line.as_bytes()),
+            }
+            if !checkpoint {
+                continue;
             }
             let offset = n as u64 + 1;
             state = save(&mut state, offset, offset);
@@ -455,6 +471,83 @@ fn codex_days(lines: impl IntoIterator<Item = String>) -> DaySums {
 }
 
 #[test]
+fn nameless_results_cannot_reveal_calls_or_inner_items_from_before_opt_in() {
+    let mut first = bash();
+    first["timestamp"] = json!(at(1));
+    first["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type":"tool_use","id":"hidden","name":"private_call","input":{}
+        }));
+    let mut results = result("clean");
+    results["timestamp"] = json!(at(4));
+    results["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type":"tool_result","tool_use_id":"hidden","content":"done"
+        }));
+    let claude = [
+        first,
+        results,
+        with(reply("next", 200), "timestamp", json!(at(5))),
+    ]
+    .map(|v| v.to_string());
+    let codex = [
+        item(
+            1,
+            json!({"type":"function_call","name":"private_call","call_id":"hidden","arguments":"{}"}),
+        ),
+        item(
+            1,
+            json!({"type":"function_call","name":"exec_command","call_id":"shell","arguments":r#"{"cmd":"git status"}"#}),
+        ),
+        // The enclosing call qualifies. The inner tool has an earlier timestamp.
+        cell(3, "cell"),
+        usage(3, 1, 100, 20, 0),
+        inner(
+            2,
+            json!({"type":"McpToolCall","server":"private_server","tool":"private_inner"}),
+        ),
+        cell_output(4, "cell", &["done"]),
+        cell_output(4, "hidden", &["done"]),
+        cell_output(4, "shell", &["clean"]),
+        usage(5, 2, 300, 0, 0),
+    ];
+    let since = OffsetDateTime::parse(&at(3), &Rfc3339)
+        .unwrap()
+        .unix_timestamp_nanos();
+    for (source, lines, builtin, masked) in [
+        (Source::Claude, claude.as_slice(), "Bash", 1),
+        (Source::Codex, codex.as_slice(), "exec_command", 2),
+    ] {
+        for checkpoint in [false, true] {
+            let sums = read_since(
+                source,
+                lines.iter().cloned(),
+                true,
+                CopiedMode::Own,
+                since,
+                checkpoint,
+            );
+            assert_eq!(sums.head[0], 2);
+            assert!(!json!(sums).to_string().contains("private_"));
+            let rows = sums.windows.iter().flat_map(|(_, rows)| rows);
+            let calls = |tool: &str| {
+                rows.clone()
+                    .filter(|(key, ..)| key.1.as_deref() == Some(tool))
+                    .map(|(_, _, cells)| cells[0])
+                    .sum::<u64>()
+            };
+            assert_eq!(calls("other"), masked);
+            assert_eq!(calls(builtin), 1);
+            assert_eq!(row(&sums, "git").0 .2.as_deref(), Some("git status"));
+        }
+    }
+}
+
+#[test]
 fn codex_inner_outputs_whole_are_exact() {
     for (text, whole) in [
         ("prefix αβγδ output other true", true),
@@ -584,6 +677,9 @@ fn disabled_counter_saves_no_new_fields() {
     assert!(state.counts.is_empty());
     let written = json!(state.open_calls["c1"].items).to_string();
     assert!(!written.contains("status") && !written.contains("fingerprint"));
+    assert!(!json!(StoredParse::from_state(&state))
+        .to_string()
+        .contains("labels"));
 }
 
 #[test]
