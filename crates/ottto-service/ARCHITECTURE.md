@@ -879,15 +879,18 @@ A reset preserves the gate under the state directory lock. Recovery after
 loss of the install record creates a random era and rejects all counts from
 other eras. A changed era or epoch at commit restores only the previous
 counts from immutable shards and applies erasures. A local settings or
-binding read failure skips the source pass. Each record keeps the server's
-`window_labels_on_since` in UTC nanoseconds. Only lines dated at or after
-that time may contribute custom tool names. A missing or invalid time on
-either side masks the line. Open calls and Codex inner items save their
+binding read failure skips the source pass. The install gate and each
+record keep the server's `window_labels_on_since` and the Mac's first
+confirmation of that value for the destination in UTC nanoseconds. An
+older gate without a confirmation time uses its first load time. A line
+may contribute custom tool names only if dated at or after both times
+and no later than the Mac's time at read. Missing or invalid times mask
+the line. Open calls and Codex inner items save their
 line's label permission separately from composition classification. A result
 can use a custom name only if the call, any contributing inner item and the
 result all qualify. Missing checkpoint permissions default to masked.
-Before reading or freezing a projection, a
-changed or absent label time permanently masks those names in accumulated
+Before reading or freezing a projection, a change or missing value in
+either timestamp permanently masks those names in accumulated
 counts and open windows. Command names always use the same closed list,
 regardless of readable labels. Counting continues
 at the same offset and generation. The sender publishes changed checkpoint

@@ -13,7 +13,7 @@ fn read(
     labels: bool,
     copied: CopiedMode,
 ) -> DaySums {
-    read_since(source, lines, labels, copied, 0, true)
+    read_since(source, lines, labels, copied, 0, 1, true)
 }
 
 fn read_since(
@@ -22,11 +22,14 @@ fn read_since(
     labels: bool,
     copied: CopiedMode,
     since: i128,
+    confirmed: i64,
     checkpoint: bool,
 ) -> DaySums {
     let (mut index, mut state) = enabled();
     index.gate.current.labels_on_since = Some(since);
     state.counts[0].labels_on_since = Some(since);
+    index.gate.labels_confirmed_at = Some(confirmed);
+    state.counts[0].labels_confirmed_at = Some(confirmed);
     state.copied = copied;
     state.counts[0].withheld = !labels;
     with_sink(|out| {
@@ -472,8 +475,29 @@ fn codex_days(lines: impl IntoIterator<Item = String>) -> DaySums {
 
 #[test]
 fn nameless_results_cannot_reveal_calls_or_inner_items_from_before_opt_in() {
+    let boundary = OffsetDateTime::parse(&at(3), &Rfc3339)
+        .unwrap()
+        .unix_timestamp_nanos();
+    check_origin_permissions(boundary, 1, &at(1), &at(2));
+    check_origin_permissions(
+        boundary - 300_000_000_000,
+        boundary.try_into().unwrap(),
+        &at(1),
+        &at(2),
+    );
+}
+
+#[test]
+fn future_dated_calls_and_inner_items_stay_masked_after_restore() {
+    let future = (OffsetDateTime::now_utc() + time::Duration::days(1))
+        .format(&Rfc3339)
+        .unwrap();
+    check_origin_permissions(0, 1, &future, &future);
+}
+
+fn check_origin_permissions(since: i128, confirmed: i64, call_at: &str, inner_at: &str) {
     let mut first = bash();
-    first["timestamp"] = json!(at(1));
+    first["timestamp"] = json!(call_at);
     first["message"]["content"]
         .as_array_mut()
         .unwrap()
@@ -498,26 +522,23 @@ fn nameless_results_cannot_reveal_calls_or_inner_items_from_before_opt_in() {
         item(
             1,
             json!({"type":"function_call","name":"private_call","call_id":"hidden","arguments":"{}"}),
-        ),
+        ).replace(&at(1), call_at),
         item(
             1,
             json!({"type":"function_call","name":"exec_command","call_id":"shell","arguments":r#"{"cmd":"git status"}"#}),
-        ),
-        // The enclosing call qualifies. The inner tool has an earlier timestamp.
+        ).replace(&at(1), call_at),
+        // Only the enclosing call qualifies.
         cell(3, "cell"),
         usage(3, 1, 100, 20, 0),
         inner(
             2,
             json!({"type":"McpToolCall","server":"private_server","tool":"private_inner"}),
-        ),
+        ).replace(&at(2), inner_at),
         cell_output(4, "cell", &["done"]),
         cell_output(4, "hidden", &["done"]),
         cell_output(4, "shell", &["clean"]),
         usage(5, 2, 300, 0, 0),
     ];
-    let since = OffsetDateTime::parse(&at(3), &Rfc3339)
-        .unwrap()
-        .unix_timestamp_nanos();
     for (source, lines, builtin, masked) in [
         (Source::Claude, claude.as_slice(), "Bash", 1),
         (Source::Codex, codex.as_slice(), "exec_command", 2),
@@ -529,6 +550,7 @@ fn nameless_results_cannot_reveal_calls_or_inner_items_from_before_opt_in() {
                 true,
                 CopiedMode::Own,
                 since,
+                confirmed,
                 checkpoint,
             );
             assert_eq!(sums.head[0], 2);

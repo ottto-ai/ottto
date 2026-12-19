@@ -450,11 +450,12 @@ revision, piece numbers and whether names were withheld.
 
 Rows identify the context part, checked model ID, tool and approved command
 names, and a file extension from a closed list, `none` or `other`. Non-built-in
-tool names become `other` unless the line is dated at or after the time the
-server says readable labels were last enabled. Missing or invalid times and
-disabled labels also mask those names. A result can use a name only if the
-call and any inner tool that supplied it also qualify. A label change masks
-pending counts.
+tool names become `other` unless the line is dated at or after both the
+time the server says readable labels were last enabled and the time this
+Mac first confirmed that setting. Future dates according to the Mac at
+read time, missing or invalid times and disabled labels also mask those
+names. A result can use a name only if the call and any inner tool that
+supplied it also qualify. A change to either time masks pending counts.
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),

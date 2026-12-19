@@ -232,16 +232,49 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
 
 #[test]
 fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
+    // The server boundary is one nanosecond later than local confirmation.
+    deferred_read(
+        "1970-01-11T00:00:01.000000001Z",
+        10 * DAY * 1_000_000 + 1_000_000_000,
+    );
+}
+
+#[test]
+fn five_minute_fast_clock_masks_off_period_but_keeps_names_after_confirmation() {
+    // The server switches on at 23:55:01. The Mac already wrote before_tool
+    // at 00:00:01, one nanosecond before seeing that change at 00:00:01.000000001.
+    deferred_read(
+        "1970-01-10T23:55:01.000000001Z",
+        10 * DAY * 1_000_000 + 1_000_000_001,
+    );
+}
+
+fn deferred_read(server_since: &str, confirmed: i64) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
-    index.gate.observe(hint("a", 9), 9 * DAY * 1_000_000);
     let born = 10 * DAY * 1_000_000;
-    let since = "1970-01-11T00:00:01.000000001Z";
-    let live = response(since, json!(since));
+    index.gate.observe(
+        Hint {
+            labels_on_since: None,
+            ..hint("a", 9)
+        },
+        born - 1,
+    );
+    let live = response(server_since, json!(server_since));
     // The file was born between observations. Even the first read was
     // deferred until after the server had re-enabled labels.
-    index.gate.observe(live.clone(), 11 * DAY * 1_000_000);
+    let server_time = OffsetDateTime::parse(server_since, &Rfc3339)
+        .unwrap()
+        .unix_timestamp_nanos();
+    index.gate.observe(
+        Hint {
+            at: server_time.try_into().unwrap(),
+            ..live.clone()
+        },
+        confirmed,
+    );
     index.gate.observe(live.clone(), 12 * DAY * 1_000_000);
+    assert_eq!(index.gate.labels_confirmed_at, Some(confirmed));
     let mut state = ParseState {
         session: "session".into(),
         ..Default::default()
@@ -253,7 +286,7 @@ fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
         // Each subsequent request must grow to credit the preceding call.
         for (name, at, input) in [
             ("before_tool", Some("1970-01-11T00:00:01Z"), 100),
-            ("boundary_tool", Some(since), 200),
+            ("boundary_tool", Some("1970-01-11T00:00:01.000000001Z"), 200),
             ("undated_tool", None, 300),
             ("after_tool", Some("1970-01-11T00:00:02Z"), 400),
         ] {
@@ -272,6 +305,14 @@ fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
     });
     finish(&mut state.counts, 1, true);
     let mut e = Example::new(|r| *r = state.counts.remove(0));
+    write_json(
+        &install_path(&e.dir, SOURCE.label()),
+        &InstallRecord {
+            gate: index.gate,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     e.relay.live = Some(live);
     e.pass(true);
     let unit = &e.relay.bodies[0]["units"][0];
@@ -1921,6 +1962,57 @@ fn sender_mask_survives_ack_loss_and_a_return_to_the_original_stamp() {
         assert_eq!(body["units"][0]["tools"], json!([["other", 7, 1]]));
         assert_eq!(body["units"][0]["names_withheld"], true);
     }
+}
+
+#[test]
+fn legacy_confirmation_uses_load_time_once_and_masks_existing_names() {
+    let mut e = Example::new(|r| {
+        r.labels_confirmed_at = None;
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("old_name".into(), 7, 1));
+    });
+    let path = install_path(&e.dir, SOURCE.label());
+    let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
+    saved.gate.labels_confirmed_at = None;
+    write_json(&path, &saved).unwrap();
+    let start = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    e.relay.live = None;
+    e.pass(false);
+    let confirmed = e.index.gate.labels_confirmed_at.unwrap();
+    assert!(
+        (start..=OffsetDateTime::now_utc().unix_timestamp_nanos()).contains(&i128::from(confirmed))
+    );
+    assert!(e.relay.bodies.is_empty());
+    e.relay.live = Some(hint("a", 12));
+    e.pass(false);
+    assert_eq!(e.index.gate.labels_confirmed_at, Some(confirmed));
+    let unit = &e.relay.bodies[0]["units"][0];
+    assert_eq!(unit["names_withheld"], true);
+    assert_eq!(unit["tools"], json!([["other", 7, 1]]));
+}
+
+#[test]
+fn new_local_confirmation_of_same_server_time_permanently_masks_record() {
+    let (mut index, mut state) = counted();
+    let original = index.gate.clone();
+    index.gate.observe(
+        Hint {
+            labels_on_since: None,
+            ..hint("a", 12)
+        },
+        2,
+    );
+    index.gate.observe(hint("a", 12), 3);
+    assert_eq!(index.gate.current, original.current);
+    assert!(state.counts[0].apply_labels(&index.gate).unwrap());
+    assert!(state.counts[0].withheld);
+    assert_eq!(state.counts[0].labels_confirmed_at, Some(3));
+    assert!(state.counts[0].apply_labels(&original).unwrap());
+    assert!(state.counts[0].withheld);
 }
 
 #[test]

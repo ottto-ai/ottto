@@ -93,6 +93,10 @@ pub(super) struct Gate {
     era: Option<u64>,
     pub(super) epoch: u64,
     current: Hint,
+    // First local observation of this destination's current label timestamp.
+    // Unlike checked_at, a repeat confirmation must never advance this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels_confirmed_at: Option<i64>,
     // Only the current destination can be confirmed. Changing it starts a new epoch.
     #[serde(default)]
     confirmed: bool,
@@ -487,6 +491,7 @@ impl Gate {
         self.epoch = self.epoch.saturating_add(1);
         self.confirmed = false;
         self.current = Hint::default();
+        self.labels_confirmed_at = None;
     }
 
     fn observe(&mut self, h: Hint, now: i64) {
@@ -494,6 +499,7 @@ impl Gate {
             || h.labels_on_since != self.current.labels_on_since
         {
             self.confirmed = false;
+            self.labels_confirmed_at = h.labels_on_since.map(|_| now);
         }
         if h.destination != self.current.destination {
             self.epoch = self.epoch.saturating_add(1);
@@ -580,6 +586,18 @@ impl Gate {
             return None;
         }
         let mut dirty = gate.ensure_era().ok()?;
+        let now = || {
+            OffsetDateTime::now_utc()
+                .unix_timestamp_nanos()
+                .try_into()
+                .ok()
+        };
+        // Upgrade an older installation even if this pass has no fresh hint.
+        // Persist the load time once, under the same lock as a new observation.
+        if gate.current.labels_on_since.is_some() && gate.labels_confirmed_at.is_none() {
+            gate.labels_confirmed_at = Some(now()?);
+            dirty = true;
+        }
         if let Some(hint) = hint {
             let persisted = |gate: &Self, destination: &str| {
                 (
@@ -592,13 +610,7 @@ impl Gate {
                 )
             };
             let before = persisted(gate, &hint.destination);
-            gate.observe(
-                hint,
-                OffsetDateTime::now_utc()
-                    .unix_timestamp_nanos()
-                    .try_into()
-                    .ok()?,
-            );
+            gate.observe(hint, now()?);
             dirty |= before != persisted(gate, &gate.current.destination);
         }
         if dirty {
@@ -637,6 +649,8 @@ pub(super) struct Record {
     era: Option<u64>,
     #[serde(default)]
     labels_on_since: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    labels_confirmed_at: Option<i64>,
     #[serde(default)]
     from_zero: bool,
     epoch: u64,
@@ -755,12 +769,15 @@ fn mask_window(window: &mut Window) -> Result<u64> {
 }
 
 impl Record {
-    fn apply_labels(&mut self, hint: &Hint) -> Result<bool> {
-        if self.destination != hint.destination {
+    fn apply_labels(&mut self, gate: &Gate) -> Result<bool> {
+        if self.destination != gate.current.destination {
             return Ok(false);
         }
-        let stamp = hint.labels_on_since;
-        if self.labels_on_since == stamp && (stamp.is_some() || self.withheld) {
+        let stamp = gate.current.labels_on_since;
+        if self.labels_on_since == stamp
+            && self.labels_confirmed_at == gate.labels_confirmed_at
+            && (self.withheld || (stamp.is_some() && self.labels_confirmed_at.is_some()))
+        {
             return Ok(false);
         }
         if !self.withheld {
@@ -773,6 +790,7 @@ impl Record {
             self.withheld = true;
         }
         self.labels_on_since = stamp;
+        self.labels_confirmed_at = gate.labels_confirmed_at;
         Ok(true)
     }
 
@@ -813,7 +831,7 @@ impl Index {
         let gate = &self.gate;
         let records = &mut s.counts;
         for record in &mut *records {
-            record.apply_labels(&gate.current)?;
+            record.apply_labels(gate)?;
         }
         let forward = mode == Mode::Forward && gate.counting();
         // Only the first checkpoint gets a birth witness from the reader.
@@ -841,6 +859,7 @@ impl Index {
             records.push(Record {
                 era: gate.era,
                 labels_on_since: gate.current.labels_on_since,
+                labels_confirmed_at: gate.labels_confirmed_at,
                 from_zero,
                 destination: gate.current.destination.clone(),
                 epoch: gate.epoch,
@@ -886,9 +905,12 @@ impl LineSink<'_> {
             .counts
             .last()
             .filter(|r| r.limit.is_some() && !r.withheld)
-            .and_then(|r| r.labels_on_since)
+            .and_then(|r| r.labels_on_since.zip(r.labels_confirmed_at))
             .zip(at)
-            .is_some_and(|(since, line)| line.unix_timestamp_nanos() >= since)
+            .is_some_and(|((since, confirmed), line)| {
+                let boundary = since.max(i128::from(confirmed));
+                line.unix_timestamp_nanos() >= boundary && line <= OffsetDateTime::now_utc()
+            })
     }
     pub(super) fn counter<'a>(
         &mut self,
@@ -1382,7 +1404,7 @@ impl Sender<'_> {
             for (key, cp) in &mut scope.files {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
-                    masked |= record.apply_labels(&self.gate.current).map_err(|_| ())?;
+                    masked |= record.apply_labels(self.gate).map_err(|_| ())?;
                     staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats)?;
                 }
             }
@@ -1442,6 +1464,7 @@ impl Sender<'_> {
     fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {
         saved.gate.same_pass(self.gate)
             && saved.gate.current.labels_on_since == self.gate.current.labels_on_since
+            && saved.gate.labels_confirmed_at == self.gate.labels_confirmed_at
             && saved.gate.active()
             && saved.gate.current.folders == self.gate.current.folders
             && self.gate.recent()
