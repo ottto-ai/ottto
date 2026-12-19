@@ -41,23 +41,21 @@ use super::super::harvest::{
 use super::aggregate::{day_of, Aggregate, Day, StoredContribution, Window};
 use super::checkpoint::{
     birth_secs, born_secs, file_identity, fingerprints, fingerprints_match, install_path,
-    prefix_matches, read_json, stamp, write_json, write_packed, Checkpoint, Index, InstallRecord,
-    Pin, RunRecord, Stamp, Status, StoredParse, COLD_AFTER_SECS,
+    prefix_matches, read_json, stamp, write_json, Checkpoint, Index, Pin, RunRecord, Stamp, Status,
+    StoredParse, COLD_AFTER_SECS,
 };
 use super::file::{
     head_cwds, new_parse_state, new_parse_state_before, read_lines, LineSink, LineStats, Names,
     Source,
 };
 use super::health::{HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
-use super::replay::ReplayWatch;
 use super::scope::{
     checkpoint_members, highest_generation, linked_worktrees, load_scope, resolved_missing,
     save_scope, scope_file_stem, scope_files, scope_path, set_aside, shard_id, update_members,
     verify_commit, GitScopeResolver, Scope, ScopeInfo, ScopeResolver,
 };
-use super::upload::{
-    upload_scope, UploadOutcome, UploadReceipt, UploadResult, UploadTarget, Uploader,
-};
+use super::upload::{upload_scope, UploadOutcome, UploadResult, UploadTarget, Uploader};
+use super::window_upload::{self, Gate};
 use super::{
     COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, MIN_UPTIME, PARSER_VERSION,
     REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP, STATE_DIR, STATE_SCHEMA, WAKE_INTERVAL,
@@ -76,6 +74,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+mod client_uploader;
+use client_uploader::ClientUploader;
 
 pub(super) fn state_dir(support_dir: &Path) -> PathBuf {
     support_dir.join("context_composition").join(STATE_DIR)
@@ -523,7 +524,8 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let record = begin_run(&dir, now)?;
+    let clock = window_upload::PassClock::default();
+    let record = begin_run(&dir, now, &clock)?;
     // Read only the non-secret destination metadata needed to fence health.
     // Keychain access and all scanning setup follow the durable attempts.
     let device = ottto_core::FileDeviceStore::default()
@@ -555,6 +557,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         &machine_id,
     );
     let mut run = Run {
+        clock: &clock,
         start_verdicts: crate::snapshots::start_verdict_store::load(
             support_dir,
             &start_destination,
@@ -594,12 +597,14 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             .issue_relay_token(&device, &device_secret, snapshot_source)
             .ok();
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
-        let fetched = relay_token.as_deref().and_then(|token| {
-            crate::snapshot_sync::small_source_upload(snapshot_source, || {
-                client.get_activity_hint(token)
-            })
-            .ok()
-        });
+        let fetched = match relay_token.as_deref() {
+            Some(token) => client_uploader::fetch_hint(&dir, &clock, || {
+                crate::snapshot_sync::small_source_upload(snapshot_source, || {
+                    client.get_activity_hint(token)
+                })
+            }),
+            None => None,
+        };
         if !harvest_allowed(
             &marker,
             &destination,
@@ -607,6 +612,9 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
                 .as_ref()
                 .map(|hint| hint.context_footprint_harvest_enabled),
         ) {
+            if let Some(hint) = fetched {
+                Gate::disable(&run, source, &hint.server_time);
+            }
             health.remove(agent_source_label(snapshot_source));
             continue;
         }
@@ -615,6 +623,11 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
         let mut uploader = relay_token.map(|token| ClientUploader {
+            clock: &clock,
+            state_dir: &dir,
+            source: snapshot_source,
+            first: Some(fetched),
+            device: Some(&device),
             client: &client,
             relay_token: token,
         });
@@ -675,7 +688,11 @@ pub(super) fn begin_run_health(
 /// the run starts fresh; a record that does not read or has another schema
 /// counts the day's budget as spent. `last_run_day` is still written, so a
 /// build with the once-a-day gate runs no more that day.
-pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRecord>> {
+pub(super) fn begin_run(
+    dir: &Path,
+    now: OffsetDateTime,
+    clock: &window_upload::PassClock,
+) -> Result<Option<RunRecord>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
     let mut record = match read_json::<RunRecord>(&path) {
@@ -699,6 +716,8 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
     record.schema = STATE_SCHEMA;
     record.last_run_day = Some(today);
     record.last_run_started = Some(now.unix_timestamp());
+    super::checkpoint::create_dir_durable(dir)?;
+    clock.sample_clock(dir, now);
     if record.repair_day != today {
         record.repair_day = today;
         record.repair_used = 0;
@@ -712,29 +731,10 @@ pub(super) fn begin_run(dir: &Path, now: OffsetDateTime) -> Result<Option<RunRec
     Ok(Some(record))
 }
 
-struct ClientUploader<'a> {
-    client: &'a SnapshotApiClient,
-    relay_token: String,
-}
-
-impl Uploader for ClientUploader<'_> {
-    fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
-        let body = serde_json::to_vec(request)?;
-        let response = self
-            .client
-            .upload_context_composition_body(&self.relay_token, &body)?;
-        Ok(UploadReceipt {
-            payload_bytes: body.len() as u64,
-            rows_written: response
-                .get("daily_rollup_rows_written")
-                .and_then(Value::as_u64),
-        })
-    }
-}
-
 fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
+    eprintln!("session_days source={source:?} counts={:?}", stats.windows);
     eprintln!(
         "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
         source.label(),
@@ -939,6 +939,7 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // -------------------------------------------------------------------------
 
 pub(super) struct Run<'a> {
+    pub(super) clock: &'a window_upload::PassClock,
     pub(super) state_dir: PathBuf,
     pub(super) now: OffsetDateTime,
     pub(super) deadline: Instant,
@@ -960,6 +961,7 @@ pub(super) struct Run<'a> {
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(test, derive(Serialize, Deserialize))]
 pub(super) struct SourceStats {
+    pub(super) windows: BTreeMap<String, usize>,
     pub(super) bytes_new: u64,
     pub(super) bytes_repair: u64,
     /// Head reads: scoping new files, fixing a new checkpoint's identity,
@@ -1273,6 +1275,14 @@ fn reconcile_pins(
             continue;
         }
         for (key, checkpoint) in scope.files {
+            if checkpoint
+                .parse
+                .counts
+                .iter()
+                .any(window_upload::Record::has_units)
+            {
+                index.owed_windows.insert(scope_id.clone());
+            }
             let Some(pin) = index.files.get_mut(&key) else {
                 // Committed by a run that stopped before saving its pins:
                 // reading goes on from the checkpoint, in this scope.
@@ -1431,19 +1441,31 @@ fn run_source_inner(
         stats.agent_resets += 1;
         // Persist the reset before any state moves. A crash cannot turn a
         // missing index into an installation with permission to read history.
-        if write_json(
-            &install_file,
-            &InstallRecord {
-                schema: STATE_SCHEMA,
-                cutoff: now_secs,
-            },
-        )
-        .is_err()
-        {
-            stats.scopes_failed += 1;
-            return stats;
+        match window_upload::install(&run.state_dir, source, now_secs, true) {
+            Ok(bytes) => stats.state_bytes += bytes,
+            Err(_) => {
+                stats.scopes_failed += 1;
+                return stats;
+            }
         }
-    } else if valid {
+    } else if first_run {
+        // A crash before saving pins must become a reset on the next run.
+        match window_upload::install(&run.state_dir, source, now_secs, false) {
+            Ok(bytes) => stats.state_bytes += bytes,
+            Err(_) => {
+                stats.scan_errors += 1;
+                finish(&mut stats, started, cpu_started);
+                return stats;
+            }
+        }
+    }
+    let Some(gate) = Gate::begin_pass(run, source, target.as_mut(), &mut index, &mut stats) else {
+        stats.scan_errors += 1;
+        finish(&mut stats, started, cpu_started);
+        return stats;
+    };
+    index.gate = gate;
+    if valid {
         stats.pins_rebuilt = reconcile_pins(run, source, &mut index, today, &mut stats);
     }
     // The last saved discovery boundary, held at a deferred opening's birth
@@ -1620,22 +1642,6 @@ fn run_source_inner(
                 Mode::Forward
             };
             work.push(Work::new(key.clone(), file.clone(), mode));
-        }
-    }
-    if first_run {
-        // Saved before any scope can commit. Only its presence is used: a
-        // crash before this run saves its pins becomes an agent reset, never
-        // a second installation.
-        let record = InstallRecord {
-            schema: STATE_SCHEMA,
-            cutoff: now_secs,
-        };
-        if write_packed(&install_file, &record).is_err() {
-            // Nothing is read without it; the first run starts again on a
-            // later run.
-            stats.scan_errors += 1;
-            finish(&mut stats, started, cpu_started);
-            return stats;
         }
     }
     for key in &archived {
@@ -1915,6 +1921,7 @@ fn run_source_inner(
         upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
+        window_upload::send(run, source, &mut index, target, &mut stats);
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
@@ -2193,6 +2200,9 @@ fn process_scope(
     let mut removed = Vec::new();
     let mut added = Vec::new();
     let mut updates = Vec::new();
+    let prior = index.gate.counting().then(|| scope.shards.clone());
+    let mut changed = false;
+    let mut ack = None;
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
         if stats.cut || Instant::now() >= run.deadline {
@@ -2204,6 +2214,9 @@ fn process_scope(
             stats.bad_state += 1;
             quarantine_scope(run, source, scope_id, &path, index, today, stats);
             return None;
+        }
+        for cp in scope.files.values_mut() {
+            index.gate.erase(&mut cp.parse.counts);
         }
         let held = scope.accounted_bytes();
         stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held);
@@ -2234,7 +2247,7 @@ fn process_scope(
             };
             match read_file(
                 run, source, &mut scope, &item, start, first_seen, window, generation, names, held,
-                stats,
+                stats, index,
             ) {
                 Ok(Some(Outcome::Read(checkpoint))) => {
                     if let Some(old) = scope.files.get(&item.key) {
@@ -2291,13 +2304,26 @@ fn process_scope(
                 checkpoint.status = Status::Done;
             }
             checkpoint.prune(window.floor);
+            let caught_up = read_now.contains(key.as_str()) && checkpoint.offset == checkpoint.size;
+            if !checkpoint.parse.counts.is_empty() {
+                let receipts =
+                    ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
+                index
+                    .gate
+                    .clear(&mut checkpoint.parse.counts, receipts, caught_up);
+            }
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
-                && checkpoint.compact()
+                && checkpoint.compact(generation)
             {
                 compacted += 1;
             }
+            changed |= checkpoint
+                .parse
+                .counts
+                .iter()
+                .any(|r| r.changed(generation));
             true
         });
         stats.cold_compacted += compacted;
@@ -2343,6 +2369,10 @@ fn process_scope(
         stats.scopes_failed += 1;
         return None;
     }
+    // Held until the scope is published, so a logout or switch waits for it.
+    let _fence = index
+        .gate
+        .fence_commit(run, source, &mut scope, &path, generation, prior, stats)?;
     match save_scope(&path, source, &scope) {
         Ok(bytes) => {
             stats.state_bytes += bytes;
@@ -2359,18 +2389,11 @@ fn process_scope(
         stats.scopes_failed += 1;
         return None;
     }
-    // A first committed scope remains distinguishable from uncommitted
-    // shard writes if both its manifest and index are later lost. Write this
-    // receipt once, after verification; partial first scopes stay pending.
-    let committed = path.with_extension("committed");
-    if !committed.is_file() {
-        match write_json(&committed, &scope.generation) {
-            Ok(bytes) => stats.state_bytes += bytes,
-            Err(_) => {
-                stats.scopes_failed += 1;
-                return None;
-            }
-        }
+    if !window_upload::mark_committed(&path, generation, stats) {
+        return None;
+    }
+    if changed {
+        index.owed_windows.insert(scope_id.to_owned());
     }
     stats.scopes_committed += 1;
     scope.clean_shards(&path);
@@ -2423,6 +2446,7 @@ fn quarantine_scope(
         .count() as u64;
     index.quarantined_scopes.insert(scope_id.to_string(), today);
     index.scope_generations.remove(scope_id);
+    index.owed_windows.remove(scope_id);
     stats.scopes_quarantined += 1;
 }
 
@@ -2474,6 +2498,7 @@ fn read_file(
     names: &mut GitRootCache,
     held: usize,
     stats: &mut SourceStats,
+    index: &mut Index,
 ) -> Result<Option<Outcome>, ReadFailed> {
     #[cfg(test)]
     tests::before_open(&item.found.path);
@@ -2504,7 +2529,7 @@ fn read_file(
         if mode != Mode::RestartAtEnd {
             stats.checkpoint_restarts += 1;
         }
-        checkpoint.compact();
+        checkpoint.compact(generation);
         if mode == Mode::Full {
             if let Some(size) = reserved.take() {
                 cancel_grant(run, source, size);
@@ -2562,6 +2587,7 @@ fn read_file(
     let cold = existing
         .as_ref()
         .and_then(|checkpoint| checkpoint.cold.clone());
+    let first_birth = window_upload::birth_nanos(&metadata).filter(|_| existing.is_none());
     let (mut checkpoint, mut state) = match (mode, existing) {
         (Mode::Forward, Some(checkpoint)) => {
             // Checked above: a checkpoint whose state does not load is
@@ -2575,11 +2601,13 @@ fn read_file(
                 Mode::RestartAtEnd => size,
                 Mode::Forward => pin_start.min(size),
             };
+            let mut counts = Vec::new();
             let mut contribution = StoredContribution::default();
             if let Some(old) = existing {
                 if matches!(mode, Mode::Full) {
                     // Replaced once the read succeeds (the days still in the
                     // window; older days stay in all-history totals).
+                    counts = old.parse.counts;
                     let mut share = old.contribution;
                     share.prune(window.floor);
                     old_share = share.into_share();
@@ -2590,10 +2618,11 @@ fn read_file(
             if mode == Mode::Forward && offset == 0 {
                 stats.new_files += 1;
             }
-            let (state, head_bytes) = match restart_state {
+            let (mut state, head_bytes) = match restart_state {
                 Some(state) => (state, 0),
                 None => new_parse_state(source, &item.found.path, offset),
             };
+            state.counts.extend(counts);
             stats.bytes_head += head_bytes;
             (
                 Checkpoint {
@@ -2617,6 +2646,18 @@ fn read_file(
             )
         }
     };
+
+    index
+        .begin_counts(
+            &mut state,
+            mode,
+            checkpoint.offset,
+            end_at,
+            first_birth,
+            generation,
+            (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
+        )
+        .map_err(|_| ReadFailed)?;
     state.start_measured =
         run.start_verdicts
             .get(source.label(), &state.session, run.now.unix_timestamp())
@@ -2625,18 +2666,11 @@ fn read_file(
         .into_share()
         .unwrap_or_default();
     let mut delta = Aggregate::default();
-    // The newest time already read, from the tail-fingerprint bytes before
-    // the offset: only when new Claude bytes are read after earlier ones.
-    let replay = if source == Source::Claude && checkpoint.offset > 0 && end_at > checkpoint.offset
-    {
-        let (replay, bytes) = ReplayWatch::before(&file, checkpoint.offset);
-        stats.bytes_head += bytes;
-        replay
-    } else {
-        ReplayWatch::default()
-    };
     let replays_before = stats.lines.replay_suspect_requests;
     let mut out = LineSink {
+        replay: Default::default(),
+        replay_seed: (index.gate.counting() && !state.counts.is_empty())
+            .then_some((&file, &mut stats.bytes_head)),
         sink: super::aggregate::Sink {
             base: &scope.agg,
             agg: &mut delta,
@@ -2652,7 +2686,6 @@ fn read_file(
             workspace: Path::new(&scope.info.workspace_path),
             repository_hash: scope.info.identity.repository_hash.as_deref(),
         },
-        replay,
     };
     let end = match read_lines(
         reader_file,
@@ -2705,6 +2738,10 @@ fn read_file(
     }
     stats.cut |= end.cut;
     state.open.retain(|(day, _, _)| *day >= window.floor);
+    window_upload::finish(&mut state.counts, generation, false);
+    if let Some(r) = state.counts.last_mut() {
+        r.through = r.through.max(end.offset);
+    }
     checkpoint.offset = end.offset;
     checkpoint.head = head;
     checkpoint.tail = tail;
@@ -2717,7 +2754,7 @@ fn read_file(
     checkpoint.parse = StoredParse::from_state(&state);
     checkpoint.contribution = StoredContribution::from_share(&contribution);
     if mode == Mode::RestartAtEnd {
-        checkpoint.compact();
+        checkpoint.compact(generation);
     }
     Ok(Some(Outcome::Read(Box::new(checkpoint))))
 }
@@ -2729,6 +2766,7 @@ fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) {
 }
 
 fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
+    stats.state_bytes += result.state_bytes;
     match result.outcome {
         UploadOutcome::Uploaded => {
             stats.uploaded += 1;
@@ -2832,73 +2870,6 @@ pub(super) mod tests {
         for (secs, nanos) in [(-1, 0), (0, -1), (0, 1_000_000_000), (i64::MAX, 0)] {
             assert_eq!(super::timespec_micros(secs, nanos), None, "{secs}.{nanos}");
         }
-    }
-
-    fn composition_reply(body: &'static str) -> (super::super::upload::UploadResult, bool) {
-        use super::super::{
-            aggregate::{day_of, Window},
-            file::Source,
-            scope::{Scope, ScopeInfo},
-            upload::{ack_path, upload_scope, UploadTarget},
-        };
-        let state = crate::test_scratch::private_dir("composition-upload-reply");
-        let (client, server) = crate::snapshot_client::config_upload_backend(body);
-        let mut uploader = super::ClientUploader {
-            client: &client,
-            relay_token: "synthetic-relay".to_string(),
-        };
-        let scope = Scope::new(
-            "synthetic-scope",
-            ScopeInfo {
-                workspace_hash: "synthetic-workspace".to_string(),
-                workspace_path: String::new(),
-                identity: Default::default(),
-                common_dir: None,
-            },
-        );
-        let mut target = UploadTarget {
-            uploader: &mut uploader,
-            machine_id: "synthetic-machine",
-            destination: "synthetic-destination",
-            policy: Default::default(),
-            details_enabled: false,
-            names_withheld: false,
-        };
-        let result = upload_scope(
-            &state,
-            Source::Claude,
-            &scope,
-            &mut target,
-            time::OffsetDateTime::now_utc(),
-            Window::ending(day_of(time::OffsetDateTime::now_utc().date())),
-        );
-        assert!(server
-            .join()
-            .unwrap()
-            .starts_with("POST /api/v1/context-composition/snapshot "));
-        let acked = ack_path(&state, Source::Claude, &scope.scope_id).exists();
-        std::fs::remove_dir_all(state).unwrap();
-        (result, acked)
-    }
-
-    #[test]
-    fn source_disabled_refusal_is_not_a_receipt() {
-        let (result, acked) = composition_reply(r#"{"accepted":false,"reason":"source_disabled"}"#);
-        assert_eq!(result.outcome, super::super::upload::UploadOutcome::Failed);
-        assert!(result.receipt.is_none());
-        assert!(!acked);
-    }
-
-    #[test]
-    fn composition_newer_capture_reply_still_acks() {
-        let (result, acked) =
-            composition_reply(r#"{"accepted":false,"daily_rollup_rows_written":0}"#);
-        assert_eq!(
-            result.outcome,
-            super::super::upload::UploadOutcome::Uploaded
-        );
-        assert_eq!(result.receipt.unwrap().rows_written, Some(0));
-        assert!(acked);
     }
 
     thread_local! {

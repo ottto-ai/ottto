@@ -162,6 +162,8 @@ fn copied_history_is_not_counted() {
 
 #[test]
 fn a_run_counts_a_block_written_again_after_its_checkpoint() {
+    // Only active session-day counting reads the overlap at a checkpoint.
+    let mut uploader = counting::enabled();
     let env = Env::new("composition-v2-replay-run");
     let now = base_now();
     let day = now.date();
@@ -184,7 +186,7 @@ fn a_run_counts_a_block_written_again_after_its_checkpoint() {
     first.extend(claude_turn(&cwd, day, 2));
     first.extend(late(3));
     write_records(&path, &first);
-    let stats = env.run(Source::Claude, now, None);
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
     assert_eq!(stats.lines.replay_suspect_requests, 0);
 
     // A later run: turns 1 and 2 written again with their 00:00 times.
@@ -192,7 +194,11 @@ fn a_run_counts_a_block_written_again_after_its_checkpoint() {
     append_records(&path, &claude_turn(&cwd, day, 1));
     append_records(&path, &claude_turn(&cwd, day, 2));
     let before = env.scope(Source::Claude).agg;
-    let stats = env.run(Source::Claude, now + time::Duration::hours(1), None);
+    let stats = env.run(
+        Source::Claude,
+        now + time::Duration::hours(1),
+        Some(&mut uploader),
+    );
     assert_eq!(
         (
             stats.lines.replay_suspect_requests,
@@ -207,7 +213,11 @@ fn a_run_counts_a_block_written_again_after_its_checkpoint() {
 
     // A real new turn: nothing counted.
     append_records(&path, &late(4));
-    let stats = env.run(Source::Claude, now + time::Duration::hours(2), None);
+    let stats = env.run(
+        Source::Claude,
+        now + time::Duration::hours(2),
+        Some(&mut uploader),
+    );
     assert_eq!(stats.lines.replay_suspect_requests, 0);
     env.cleanup();
 }

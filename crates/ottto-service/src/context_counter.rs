@@ -12,28 +12,32 @@ pub(crate) type Day = i32;
 pub(crate) type Model = Option<Box<str>>;
 const DAY_MS: i64 = 86_400_000;
 
-/// Part, tool, command. Saved as an array: it repeats on every saved row.
+/// Part, tool, command and file type. Saved as an array: it repeats on every saved row.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Key(
     pub(crate) Box<str>,
+    pub(crate) Option<Box<str>>,
     pub(crate) Option<Box<str>>,
     pub(crate) Option<Box<str>>,
 );
 
 impl Key {
     pub(crate) fn part(part: &str) -> Self {
-        Self(part.into(), None, None)
+        Self(part.into(), None, None, None)
     }
 
     fn heap_bytes(&self) -> usize {
-        self.0.len() + self.1.as_deref().map_or(0, str::len) + self.2.as_deref().map_or(0, str::len)
+        self.0.len()
+            + self.1.as_deref().map_or(0, str::len)
+            + self.2.as_deref().map_or(0, str::len)
+            + self.3.as_deref().map_or(0, str::len)
     }
 }
 
 /// A row's numbers in wire order: calls, tokens, length, token reads, failed
 /// calls, cut calls, hidden tokens, status-unknown calls, first call request,
-/// and the tokens measured alone (not shared by length).
-pub(crate) type Cells = [u64; 10];
+/// tokens measured alone and images.
+pub(crate) type Cells = [u64; 11];
 const CALLS: usize = 0;
 const TOKENS: usize = 1;
 const LENGTH: usize = 2;
@@ -44,6 +48,7 @@ const HIDDEN: usize = 6;
 const UNKNOWN: usize = 7;
 const FIRST: usize = 8;
 const EXACT: usize = 9;
+const IMAGES: usize = 10;
 
 // A day's own numbers, in wire order.
 const REQUESTS: usize = 0;
@@ -57,23 +62,27 @@ const REMOVED: usize = 7;
 /// Requests that may repeat earlier ones (counted, never removed).
 const SUSPECT: usize = 8;
 
-/// One row in wire order: part, tool, command, model, the first nine cells,
-/// the window's start, then the tokens measured alone.
+/// One row in wire order: part, tool, command, file type, model, the first nine cells,
+/// the window's start, then tokens measured alone and optional images.
 pub(crate) struct WireRow<'a>(i64, &'a Key, &'a Model, &'a Cells);
 
 impl Serialize for WireRow<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let WireRow(window, Key(part, tool, command), model, cells) = self;
-        let mut row = serializer.serialize_tuple(15)?;
+        let WireRow(window, Key(part, tool, command, file_type), model, cells) = self;
+        let mut row = serializer.serialize_tuple(16 + usize::from(cells[IMAGES] != 0))?;
         row.serialize_element(part)?;
         row.serialize_element(tool)?;
         row.serialize_element(command)?;
+        row.serialize_element(file_type)?;
         row.serialize_element(model)?;
         for cell in &cells[..EXACT] {
             row.serialize_element(cell)?;
         }
         row.serialize_element(window)?;
         row.serialize_element(&cells[EXACT])?;
+        if cells[IMAGES] != 0 {
+            row.serialize_element(&cells[IMAGES])?;
+        }
         row.end()
     }
 }
@@ -125,7 +134,7 @@ impl DaySums {
         )
         .1;
         let found = |r: &(Key, Model, Cells)| r.0 == *key && r.1 == *model;
-        &mut slot(rows, found, || (key.clone(), model.clone(), [0; 10])).2
+        &mut slot(rows, found, || (key.clone(), model.clone(), [0; 11])).2
     }
 
     fn tool(&mut self, name: &str) -> &mut (Box<str>, u64, u64) {
@@ -180,11 +189,11 @@ impl DaySums {
         }
     }
 
-    /// Rows in wire shape, sorted by (window, part, tool, command, model).
+    /// Rows in wire shape, sorted by (window, part, tool, command, file type, model).
     pub(crate) fn wire_rows(&self) -> Vec<WireRow<'_>> {
         let mut rows: Vec<WireRow<'_>> = (self.windows.iter())
             .flat_map(|(w, keyed)| keyed.iter().map(move |(k, m, c)| WireRow(*w, k, m, c)))
-            .filter(|row| *row.3 != [0; 10])
+            .filter(|row| *row.3 != [0; 11])
             .collect();
         rows.sort_unstable_by_key(|row| (row.0, row.1, row.2));
         rows
@@ -233,7 +242,7 @@ const WEIGHTED: usize = 1;
 const READ: usize = 2;
 const CALLED: usize = 3;
 // `Row::held`, credited to the next request, and where each lands.
-const HELD: [usize; 5] = [CALLS, FAILED, CUT, HIDDEN, UNKNOWN];
+const HELD: [usize; 6] = [CALLS, FAILED, CUT, HIDDEN, UNKNOWN, IMAGES];
 // `Row::split`: lengths the next measured growth is shared by.
 // Frozen at request start until its input is known.
 const INCOMING: usize = 0;
@@ -249,13 +258,13 @@ struct Row {
     k: Key,
     n: [u64; 4],
     #[serde(default, skip_serializing_if = "is_zero")]
-    held: [u64; 5],
+    held: [u64; 6],
     #[serde(default, skip_serializing_if = "is_unset")]
     split: [Option<u64>; 4],
 }
 
-fn is_zero(held: &[u64; 5]) -> bool {
-    *held == [0; 5]
+fn is_zero(held: &[u64; 6]) -> bool {
+    *held == [0; 6]
 }
 
 fn is_unset(split: &[Option<u64>; 4]) -> bool {
@@ -323,7 +332,7 @@ impl Window {
         self.rows.push(Row {
             k: key,
             n: [0; 4],
-            held: [0; 5],
+            held: [0; 6],
             split: [None; 4],
         });
         self.rows.len() - 1
@@ -555,6 +564,7 @@ impl Window {
         status: CallStatus,
         hidden: Option<u64>,
         whole: bool,
+        images: u64,
     ) {
         self.items[WAITING] += 1;
         for (i, (key, length)) in shares.into_iter().enumerate() {
@@ -566,6 +576,7 @@ impl Window {
                     u64::from(hidden.is_some()),
                     hidden.unwrap_or_default(),
                     u64::from(status == CallStatus::Unknown),
+                    images,
                 ];
                 for (held, by) in row.held.iter_mut().zip(call) {
                     bump(held, by);
@@ -600,7 +611,7 @@ impl Window {
     fn credit_items(&mut self, carried: bool) {
         let today = day_sums(&mut self.out, self.day);
         for row in &mut self.rows {
-            if row.held == [0; 5] {
+            if row.held == [0; 6] {
                 continue;
             }
             let cells = today.cells(self.start, &row.k, &self.model);

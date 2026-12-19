@@ -21,7 +21,8 @@
       [
        "search",
        "exec",
-       "rg"
+       "rg",
+       null
       ],
       30
      ],
@@ -29,14 +30,16 @@
       [
        "shell_read",
        "exec",
-       "cat"
+       "cat",
+       null
       ],
       70
      ]
     ],
     "ok",
     null,
-    true
+    true,
+    0
    ]
   },
   {
@@ -72,6 +75,7 @@
       "opening",
       null,
       null,
+      null,
       "model-a",
       0,
       100,
@@ -89,6 +93,7 @@
       "search",
       "exec",
       "rg",
+      null,
       "model-a",
       1,
       15,
@@ -106,6 +111,7 @@
       "shell_read",
       "exec",
       "cat",
+      null,
       "model-a",
       0,
       35,

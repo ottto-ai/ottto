@@ -4,6 +4,7 @@
 
 use super::aggregate::{Day, Entered, Sink, Slot};
 use super::checkpoint::ParseState;
+use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
 use super::replay::ReplayWatch;
 use super::upload::safe_file_name;
@@ -11,6 +12,7 @@ use super::{claude, codex};
 use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Request1,
 };
+use crate::context_counter::{Key, Window};
 use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
@@ -98,6 +100,123 @@ pub(super) struct LineSink<'a> {
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
     pub(super) replay: ReplayWatch,
+    /// Defer the overlap read until a complete new Claude line exists.
+    pub(super) replay_seed: Option<(&'a File, &'a mut u64)>,
+}
+
+/// A standalone tool list or all the lists installed by a compaction.
+pub(super) fn tool_list<'a>(
+    w: &mut Window,
+    records: impl IntoIterator<Item = Raw<'a>>,
+    labels: bool,
+    source: Source,
+) {
+    let mut list = Vec::new();
+    for record in records {
+        let owned;
+        let Some(text) = record.text() else { continue };
+        let Some(view) = decode_view!(text, owned, ToolView) else {
+            continue;
+        };
+        if source == Source::Claude || view.kind.str().as_deref() == Some("additional_tools") {
+            for entry in view.tools.elements().unwrap_or_default() {
+                definition(entry, None, &mut list, source);
+            }
+        }
+    }
+    if !list.is_empty() {
+        w.tool_list(
+            list.into_iter()
+                .map(|(name, size)| (kinds::names::visible(&name, labels), size)),
+        );
+    }
+}
+
+/// Groups nest one level. Measure each loaded definition in its original bytes.
+fn definition(entry: Raw, parent: Option<&str>, list: &mut Vec<(Box<str>, u64)>, source: Source) {
+    let owned;
+    let Some(text) = entry.text() else { return };
+    let Some(view) = decode_view!(text, owned, ToolView) else {
+        return;
+    };
+    if view.defer_loading.bool() == Some(true) {
+        return;
+    }
+    let Some(name) = view.name.str() else { return };
+    if source == Source::Codex
+        && parent.is_none()
+        && let Some(tools) = view.tools.elements()
+    {
+        for tool in tools {
+            definition(tool, Some(&name), list, source);
+        }
+    } else {
+        let size = if source == Source::Claude {
+            text.chars().count()
+        } else {
+            entry.raw_len()
+        };
+        let name = match kinds::split_mcp_name(&name) {
+            Some((server, tool)) if crate::hex::is_uuid(server) => {
+                kinds::names::connector_name(tool, tool)
+            }
+            _ => match parent.filter(|s| s.starts_with("mcp__")) {
+                Some(group) => format!("{group}/{name}").into_boxed_str(),
+                None => name.as_ref().into(),
+            },
+        };
+        list.push((name, tokens_for_chars(size)));
+    }
+}
+
+pub(super) const FILE_TYPES: &str = "rs py ts tsx js jsx mjs json md mdx yml yaml toml go java kt swift sh zsh sql html css scss txt csv xml lock cfg ini env rb php c h cc cpp hpp m mm proto graphql tf ipynb log";
+
+pub(super) fn file_type(path: Option<&str>) -> Box<str> {
+    let Some(ext) = path
+        .and_then(|p| Path::new(p).extension()?.to_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return "none".into();
+    };
+    FILE_TYPES
+        .split_ascii_whitespace()
+        .find(|e| e.eq_ignore_ascii_case(ext))
+        .unwrap_or("other")
+        .into()
+}
+
+pub(super) fn result_key(
+    class: &CallClass,
+    labels: bool,
+    command: Option<Box<str>>,
+    images: u64,
+) -> Key {
+    let tool = class.tool.as_str();
+    let mut key = Key::part(class.part.as_str());
+    if let Some((server, name)) = tool.split_once('/')
+        && crate::hex::is_uuid(server)
+    {
+        key.0 = "connector".into();
+        key.1 = Some(kinds::names::visible(
+            &kinds::names::connector_name(name, name),
+            labels,
+        ));
+    } else if !tool.is_empty() {
+        key.1 = Some(kinds::names::visible(tool, labels));
+    }
+    if command.is_some() && !class.shares.is_empty() {
+        key.0 = kinds::names::combined(
+            class.shares.iter().map(|s| s.part.as_str()),
+            "several kinds",
+        );
+    } else if images > 0 && class.kind == Kind::ComputerUse {
+        key.0 = "screenshots".into();
+    } else if class.part == kinds::Part::FileTool {
+        key.3 = Some(file_type(class.file.as_deref()));
+    }
+    // Command names already come from the closed list, independent of labels.
+    key.2 = command;
+    key
 }
 
 impl LineSink<'_> {
@@ -127,6 +246,10 @@ impl LineSink<'_> {
     /// `codex_cell`). Each share counts under its own kind, part and file;
     /// the tool totals count it under the add-on tool behind it, else the
     /// call's own tool, once per call for each tool.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call and image shares of the same result"
+    )]
     pub(super) fn result(
         &mut self,
         state: &mut ParseState,
@@ -135,6 +258,8 @@ impl LineSink<'_> {
         cells: Vec<CellShare>,
         ts: Option<i64>,
         copied: bool,
+        ctx: &LineCtx<'_>,
+        images: u64,
     ) {
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
@@ -144,7 +269,7 @@ impl LineSink<'_> {
                 .as_ref()
                 .map_or(call.tool.as_str(), |tool| tool.as_str());
             let slot = Slot::new(cell.kind, cell.part, tool);
-            self.record(
+            self.composition(
                 state,
                 day,
                 slot,
@@ -165,11 +290,29 @@ impl LineSink<'_> {
                 None => tools.push((tool, cell.tokens, cell.kind, cell.tokens)),
             }
         }
+        let mut image_tokens = 0;
+        if images > 0
+            && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
+        {
+            image_tokens = images * super::super::IMAGE_NOMINAL_TOKENS;
+            let slot = Slot::new(kind, part, call.tool.as_str());
+            self.composition(state, day, slot, image_tokens, images, None, ts, copied);
+        }
         if copied {
             return;
         }
         for (tool, tokens, kind, _) in tools {
             self.tool(day, tool, kind, &state.session, tokens, true);
+        }
+        if image_tokens > 0 {
+            self.tool(
+                day,
+                call.tool.as_str(),
+                call.kind,
+                &state.session,
+                image_tokens,
+                false,
+            );
         }
     }
 
@@ -184,6 +327,25 @@ impl LineSink<'_> {
     /// session's own requests: it adds residency, nothing else.
     #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
     pub(super) fn record(
+        &mut self,
+        state: &mut ParseState,
+        day: Day,
+        slot: Slot,
+        tokens: u64,
+        images: u64,
+        file: Option<&str>,
+        ts: Option<i64>,
+        copied: bool,
+    ) {
+        if let Some(w) = self.counter(state, copied) {
+            w.entered(Key::part(slot.part.as_str()), tokens);
+        }
+        self.composition(state, day, slot, tokens, images, file, ts, copied);
+    }
+
+    /// Results and their images have already entered the counter together.
+    #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
+    pub(super) fn composition(
         &mut self,
         state: &mut ParseState,
         day: Day,
@@ -281,7 +443,14 @@ pub(super) fn read_lines(
         match event {
             None => break,
             Some(LineEvent::Line(line)) => match source {
-                Source::Claude => claude::handle_line(out, state, line),
+                Source::Claude => {
+                    if let Some((file, bytes)) = out.replay_seed.take() {
+                        let (watch, read) = ReplayWatch::before(file, offset);
+                        out.replay = watch;
+                        *bytes += read;
+                    }
+                    claude::handle_line(out, state, line);
+                }
                 Source::Codex => codex::handle_line(out, state, line),
             },
         }

@@ -847,6 +847,98 @@ reads no bodies or parser bytes and sends no historical bodies; identity samples
 follow uninterrupted census behavior. Server cutoffs still exclude pre-cutoff debt.
 Deleted custody selects fresh, under existing first-read/cutoff gates, with no ACKs.
 
+### Session-day counts
+
+Each product keeps the last confirmed counting settings in its composition
+install record. Logout advances a destination-wide erase boundary through
+the current epoch. Both logout and account switch advance the epoch before
+replacing credentials. The daemon and its composition child process cache
+handles to `window-send.lock` at the support root. Uninstall keeps this
+empty lock file alongside the service lock. Under the composition directory
+lock, each process checks the handle's device and inode against the path.
+Replacement fences that upload and refreshes the handle. Each logout or
+switch fence drains the current and all displaced files within one deadline.
+A displaced handle stays cached until an exclusive drain succeeds, so the
+next fence retries it after a timeout or error. Uninstall preserves the
+admission file at the configured support root, including a legacy root.
+The sender takes a shared lock under the directory lock
+before checking the epoch and account. It releases the directory lock
+before the network call and holds admission through the final response.
+A transport failure permits one retry of the same compressed bytes.
+The HTTP client uses fresh connections and follows no redirects. The
+sender releases admission before taking the directory lock to settle.
+Logout and switch take admission exclusively after advancing the epoch,
+while still holding the directory lock. No upload is in flight once they
+acquire admission. A lock error or a wait beyond 31 seconds (two 15-second
+attempts plus one second) counts as `admission_failed`. The credential
+change proceeds and a previously admitted upload can still send afterwards.
+If both install-record writes fail at logout, there is no durable erase
+boundary. A later login to the same account can send the pending units.
+
+A reset preserves the gate under the state directory lock. Recovery after
+loss of the install record creates a random era and rejects all counts from
+other eras. A changed era or epoch at commit restores only the previous
+counts from immutable shards and applies erasures. A local settings or
+binding read failure skips the source pass. The install gate and each
+record keep the server's `window_labels_on_since` and the Mac's first
+confirmation of that value for the destination in UTC nanoseconds.
+Both products share one wall-clock high-water mark in `v2/wall-clock.json`.
+At each due pass start, around each hint fetch and before confirmation, the
+worker samples the Mac's clock. Under the composition directory lock, it
+saves each rise immediately by syncing a temporary file, renaming it
+and syncing the directory. The stored mark never decreases. Legacy install
+and run marks are ignored. A missing or corrupt mark or a leftover temporary
+mark file makes the clock bound unknown. The worker waits for usable server
+time, counts `clock_recovered` and raises the mark to at least that time plus
+24 hours before removing leftover files and syncing the directory.
+
+Each failed clock sample counts `clock_unreadable`, including lock, scan,
+read, write, cleanup and sync errors. An unreadable mark stays untouched.
+Ordinary composition and sampling continue. For the rest of the run, even
+if a later sample succeeds, both products defer new label confirmations
+and mask custom names on session-day reads and uploads.
+If an earlier attempt froze readable names, the sender waits for a fresh
+hint and freezes a higher revision with those names masked. Existing
+confirmation times survive the sampling error.
+
+At first confirmation, the worker caps the mark in memory at the confirming
+hint's server time plus 24 hours after checking the source, binding and gate.
+It saves the later of that bound and the Mac's current time as the confirmation.
+A legacy gate loaded without a fresh hint uses the full known mark.
+A backward clock correction between a line's write and the next sample
+can still expose that line's tool name on a deferred first read.
+A crash or storage failure between a clock sample and its durable save,
+followed by a backward clock step, can also expose that one line's tool
+name on a deferred first read. With the clock more than a day fast, a line
+dated beyond the confirmation cap can become readable after correction.
+
+A line may contribute custom tool names only if dated at or after both
+the server timestamp and the saved confirmation, and no later than the
+Mac's time at read. Missing or invalid times mask
+the line. Open calls and Codex inner items save their
+line's label permission separately from composition classification. A result
+can use a custom name only if the call, any contributing inner item and the
+result all qualify. Missing checkpoint permissions default to masked.
+Before reading or freezing a projection, a change or missing value in
+either timestamp permanently masks those names in accumulated
+counts and open windows. Command names always use the same closed list,
+regardless of readable labels. Counting continues
+at the same offset and generation. The sender publishes changed checkpoint
+shards through the existing manifest before saving the projection, preserving
+the composition totals and generation even when the source file is absent.
+Before staging replacements under the worker lease, it removes unpublished
+shards newer than every generation referenced by the current manifest.
+
+The discovery index tracks scopes with outstanding units, including absent
+files. A manifest ahead of the index rebuilds this obligation. Only a proven
+first read from byte zero after consent can replace lower generations. Other
+generations start at a positive boundary and join at an owned compaction.
+Each scope's committed marker also reserves the highest wire revision used
+by a pass before the upload receipt freezes projected pieces. A lost receipt
+or a change in masking or folder proof gets a higher revision. Receipts settle
+only when every piece has a final answer. Seven-day detail lists stop on the
+next pass after a complete accepted revision.
+
 ## Hot and cold state
 
 Resident state stays small: what is needed to decide what to do with a file (identity, offset,
