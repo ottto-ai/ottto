@@ -869,10 +869,11 @@ other eras. A changed era or epoch at commit restores only the previous
 counts from immutable shards and applies erasures. A local settings or
 binding read failure skips the source pass. Each record keeps the server's
 `window_labels_on_since` in UTC nanoseconds. Only lines dated at or after
-that time may contribute custom tool names and command words. A missing
-or invalid time on either side masks the line. Before reading or freezing
-a projection, a changed or absent label time permanently masks those names
-in accumulated counts and open windows. Counting continues
+that time may contribute custom tool names. A missing or invalid time on
+either side masks the line. Before reading or freezing a projection, a
+changed or absent label time permanently masks those names in accumulated
+counts and open windows. Command names always use the same closed list,
+regardless of readable labels. Counting continues
 at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.

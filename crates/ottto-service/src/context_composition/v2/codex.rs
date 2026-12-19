@@ -333,7 +333,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let key = Key(
                         "tool_call_text".into(),
                         Some(kinds::names::visible(tool, labels)),
-                        command.clone().filter(|_| labels),
+                        command.clone(),
                         None,
                     );
                     let weight = tokens_for_chars(input.chars().count());

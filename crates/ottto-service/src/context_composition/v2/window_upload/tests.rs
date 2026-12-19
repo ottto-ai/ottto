@@ -259,6 +259,11 @@ fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
         ] {
             let mut line = json!({"type":"assistant","message":{"id":name,
                 "usage":{"input_tokens":input}, "content":[{"type":"tool_use","id":name,"name":name,"input":{}}]}});
+            if name == "before_tool" {
+                line["message"]["content"].as_array_mut().unwrap().push(json!({
+                    "type":"tool_use","id":"shell","name":"Bash","input":{"command":"git status --short"}
+                }));
+            }
             if let Some(at) = at {
                 line["timestamp"] = json!(at);
             }
@@ -274,6 +279,9 @@ fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
     assert_eq!(unit["requests"], 4);
     assert_eq!(unit["names_withheld"], false);
     let rows = unit["rows"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row[1] == "Bash" && row[2] == "git status"));
     for name in ["other", "boundary_tool", "after_tool"] {
         assert!(rows.iter().any(|row| row[1] == name), "{unit}");
     }
@@ -331,7 +339,7 @@ fn labels_off_period_then_on_masks_uncertain_names() {
         );
         assert!(state.counts[0].withheld);
         let bytes = serde_json::to_string(&state.counts).unwrap();
-        assert!(!bytes.contains("git status"));
+        assert!(bytes.contains("git status"));
         assert!(!bytes.contains("pending_name") && !bytes.contains("private_tool"));
         request(&mut state, 10);
         let state = save(&mut state, 3, 70);
@@ -550,7 +558,12 @@ fn withheld_tools_merge_after_masking() {
         sums.windows.push((
             123,
             vec![(
-                Key("addon".into(), Some(name.into()), None, None),
+                Key(
+                    "addon".into(),
+                    Some(name.into()),
+                    Some("gh pr".into()),
+                    None,
+                ),
                 None,
                 cells,
             )],
@@ -565,6 +578,7 @@ fn withheld_tools_merge_after_masking() {
     .0;
     assert_eq!(masked.tools, vec![("other".into(), 40, 2)]);
     assert_eq!(masked.wire_rows().len(), 1);
+    assert_eq!(json!(masked.wire_rows())[0][2], "gh pr");
     assert_eq!(masked.windows[0].1[0].2[0], 2);
 }
 

@@ -447,12 +447,12 @@ capture time, contract and software versions, generation, starting byte offset,
 revision, piece numbers and whether names were withheld.
 
 Rows identify the context part, checked model ID, tool and approved command
-names, and a file extension from a closed list, `none` or `other`. Each line
-must be dated at or after the time the server says readable labels were
-last enabled. If either time is missing or invalid, the line predates that
-time, or labels are off, non-built-in tools become `other` and command names
-are omitted. A change to that setting also masks pending counts. With labels
-on, unapproved commands become `other`. Measurements are counts of
+names, and a file extension from a closed list, `none` or `other`. Non-built-in
+tool names become `other` unless the line is dated at or after the time the
+server says readable labels were last enabled. Missing or invalid times and
+disabled labels also mask those names. A label change masks pending counts.
+With readable labels on or off, the daemon sends approved command names and
+replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),
 windows, compactions, tokens, images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.

@@ -214,7 +214,8 @@ pub(super) fn result_key(
     } else if class.part == kinds::Part::FileTool {
         key.3 = Some(file_type(class.file.as_deref()));
     }
-    key.2 = command.filter(|_| labels);
+    // Command names already come from the closed list, independent of labels.
+    key.2 = command;
     key
 }
 

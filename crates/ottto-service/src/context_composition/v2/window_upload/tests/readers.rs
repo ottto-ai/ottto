@@ -104,20 +104,26 @@ fn bash_call_and_result_balance_with_reply_text_and_thinking() {
         assert_eq!((cells[0], cells[2], cells[1]), (calls, length, tokens));
     }
 }
+
 #[test]
-fn result_without_a_usable_time_keeps_builtin_and_counts_but_no_command() {
+fn result_without_a_usable_time_keeps_builtin_counts_and_only_closed_list_commands() {
     for at in [Value::Null, json!("bad")] {
-        let mut line = result("clean");
-        line["timestamp"] = at;
-        let r = finish_claude([bash(), line, reply("second", 140)]);
-        assert_eq!(
-            row(&r, "tool_call_text").0 .2.as_deref(),
-            Some("git status")
-        );
-        let (key, _, cells) = row(&r, "git");
-        assert_eq!(key.1.as_deref(), Some("Bash"));
-        assert_eq!(key.2, None);
-        assert_eq!(cells[0], 1);
+        for (script, part, expected) in [
+            ("git status --short", "git", "git status"),
+            ("private_program --flag", "other_commands", "other"),
+        ] {
+            let mut call = bash();
+            call["message"]["content"][0]["input"]["command"] = json!(script);
+            let mut line = result("clean");
+            line["timestamp"] = at.clone();
+            let r = finish_claude([call, line, reply("second", 140)]);
+            assert_eq!(row(&r, "tool_call_text").0 .2.as_deref(), Some(expected));
+            let (key, _, cells) = row(&r, part);
+            assert_eq!(key.1.as_deref(), Some("Bash"));
+            assert_eq!(key.2.as_deref(), Some(expected));
+            assert_eq!(cells[0], 1);
+            assert!(!json!(r).to_string().contains("private_program"));
+        }
     }
 }
 
@@ -633,12 +639,17 @@ fn codex_no_inner_items_keeps_combined_names_across_resume() {
         json!({"type":"function_call","name":"exec_command","call_id":"id","arguments":json!({"cmd":script}).to_string()}),
         json!({"type":"custom_tool_call","name":"exec","call_id":"id","input":format!("await tools.exec_command({{cmd:'{script}'}})")}),
     ] {
-        let r = codex_days([
+        let lines = [
             item(1, payload),
             usage(2, 1, 100, 10, 0),
             cell_output(3, "id", &["matches"]),
             usage(4, 2, 220, 0, 0),
-        ]);
+        ];
+        let masked = read(Source::Codex, lines.clone(), false, CopiedMode::Own);
+        for part in ["tool_call_text", "git + search"] {
+            assert_eq!(row(&masked, part).0 .2.as_deref(), Some("git status + rg"));
+        }
+        let r = codex_days(lines);
         let (key, _, cells) = row(&r, "git + search");
         assert_eq!(key.2.as_deref(), Some("git status + rg"));
         assert_eq!((cells[0], cells[1], cells[9]), (1, 110, 110));

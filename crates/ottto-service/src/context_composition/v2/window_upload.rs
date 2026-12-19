@@ -580,7 +580,6 @@ fn mask_window(window: &mut Window) -> Result<u64> {
         .ok_or_else(|| anyhow!("missing window rows"))?
     {
         mask(&mut row["k"][1])?;
-        row["k"][2] = serde_json::Value::Null;
     }
     // Window::tool_list updates by unique name. Collapse definitions now
     // so a subsequent size change cannot be overwritten by an older entry.
@@ -951,7 +950,6 @@ fn masked_sums(sums: &DaySums) -> DaySums {
         |key| {
             let mut key = key.clone();
             key.1 = key.1.as_deref().map(tool);
-            key.2 = None;
             key
         },
         tool,
