@@ -429,14 +429,17 @@ impl Gate {
         }
         let mut dirty = gate.ensure_era().ok()?;
         if let Some(hint) = hint {
-            let before = (
-                gate.epoch,
-                gate.current.labels_on_since,
-                gate.confirmed,
-                gate.day(&hint.destination),
-                gate.current.folders,
-                gate.active(),
-            );
+            let persisted = |gate: &Self, destination: &str| {
+                (
+                    gate.epoch,
+                    gate.current.labels_on_since,
+                    gate.confirmed,
+                    gate.day(destination),
+                    gate.current.folders,
+                    gate.active(),
+                )
+            };
+            let before = persisted(gate, &hint.destination);
             gate.observe(
                 hint,
                 OffsetDateTime::now_utc()
@@ -444,15 +447,7 @@ impl Gate {
                     .try_into()
                     .ok()?,
             );
-            dirty |= before
-                != (
-                    gate.epoch,
-                    gate.current.labels_on_since,
-                    gate.confirmed,
-                    gate.day(&gate.current.destination),
-                    gate.current.folders,
-                    gate.active(),
-                );
+            dirty |= before != persisted(gate, &gate.current.destination);
         }
         if dirty {
             stats.state_bytes += write_json(&path, &saved).ok()?;
