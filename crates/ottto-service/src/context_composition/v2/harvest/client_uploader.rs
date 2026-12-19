@@ -3,15 +3,34 @@ use super::super::{
     upload::{UploadReceipt, Uploader},
     window_upload,
 };
-use crate::snapshot_client::SnapshotApiClient;
+use crate::snapshot_client::{ActivityHintResponse, SnapshotApiClient};
 use crate::snapshots::SnapshotSource;
 use anyhow::Result;
 use serde_json::Value;
+use std::path::Path;
+use time::OffsetDateTime;
+
+// Keep the directory lock out of the network call. Even a failed fetch
+// brackets a period in which the Mac clock may have moved.
+pub(super) fn fetch_hint(
+    dir: &Path,
+    fetch: impl FnOnce() -> Result<ActivityHintResponse>,
+) -> Result<Option<ActivityHintResponse>> {
+    window_upload::sample_clock(dir, OffsetDateTime::now_utc(), None)?;
+    let hint = fetch().ok();
+    window_upload::sample_clock(
+        dir,
+        OffsetDateTime::now_utc(),
+        hint.as_ref().map(|h| h.server_time.as_str()),
+    )?;
+    Ok(hint)
+}
 
 pub(super) struct ClientUploader<'a> {
+    pub(super) state_dir: &'a Path,
     pub(super) source: SnapshotSource,
     pub(super) device: Option<&'a ottto_core::LocalDeviceBinding>,
-    pub(super) first: Option<Option<crate::snapshot_client::ActivityHintResponse>>,
+    pub(super) first: Option<Option<ActivityHintResponse>>,
     pub(super) client: &'a SnapshotApiClient,
     pub(super) relay_token: String,
 }
@@ -24,12 +43,13 @@ impl Uploader for ClientUploader<'_> {
         window_upload::binding_current(self.device, destination)
     }
     fn window_hint(&mut self) -> Result<window_upload::FetchedHint> {
-        let Some(h) = self
-            .first
-            .take()
-            .unwrap_or_else(|| self.client.get_activity_hint(&self.relay_token).ok())
-            .filter(|h| h.source == self.source.api_slug())
-        else {
+        let hint = match self.first.take() {
+            Some(first) => first,
+            None => fetch_hint(self.state_dir, || {
+                self.client.get_activity_hint(&self.relay_token)
+            })?,
+        };
+        let Some(h) = hint.filter(|h| h.source == self.source.api_slug()) else {
             return Ok(Default::default());
         };
         window_upload::FetchedHint::live(h)

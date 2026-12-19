@@ -452,13 +452,19 @@ Rows identify the context part, checked model ID, tool and approved command
 names, and a file extension from a closed list, `none` or `other`. Non-built-in
 tool names become `other` unless the line is dated at or after both the
 time the server says readable labels were last enabled and the time this
-Mac first confirmed that setting. To account for clock corrections, the
-Mac remembers the latest time it has seen at the start of a pass or when
-fetching settings. It caps that time at 24 hours after the server time
-when available. First confirmation uses the later of that time and the
-Mac's current time. If the clock moves backward after a line is written
-but before the next sample, a delayed first read can still send that
-one line's readable tool name from before labels were on.
+Mac first confirmed that setting. To account for clock corrections, both
+products share one local file that remembers the latest time the Mac
+has seen at the start of a pass or when fetching settings. The Mac saves
+each change immediately. It caps that time at 24 hours after the server
+time when available. If the file is missing or unreadable, the Mac starts
+at that cap, which can hide up to a day of names. First confirmation uses
+the later of that time and the Mac's current time.
+
+If the clock moves backward after a line is written but before the next
+sample, a delayed first read can still send that one line's readable tool
+name from before labels were on. If the clock was more than a day fast,
+a line dated over 24 hours ahead can also become readable after correction.
+The cap discards the part of the saved time above server time plus 24 hours.
 
 Future dates according to the Mac at read time, missing or invalid times
 and disabled labels also mask those names. A result can use a name only

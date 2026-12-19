@@ -28,6 +28,12 @@ fn hint(name: &str, day: i64) -> Hint {
     }
 }
 
+impl Gate {
+    fn observe(&mut self, h: Hint, now: i64) {
+        self.observe_at(h, now, Some(now));
+    }
+}
+
 fn enabled() -> (Index, ParseState) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
@@ -341,53 +347,186 @@ fn deferred_read(server_since: &str, confirmed: i64) {
     }
 }
 
+fn instant(nanos: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(nanos.into()).unwrap()
+}
+
+fn saved_mark(dir: &Path) -> i64 {
+    read_json::<ClockMark>(&dir.join(CLOCK_FILE))
+        .unwrap()
+        .unwrap()
+        .nanos
+}
+
+fn clock_state(nanos: i64) -> ScratchDir {
+    let dir = ScratchDir::new("window-clock");
+    write_json(&dir.join(CLOCK_FILE), &ClockMark { nanos }).unwrap();
+    install(&dir, SOURCE, 0, true).unwrap();
+    dir
+}
+
+fn refresh_at(dir: &Path, source: Source, now: i64, fetched: impl Into<FetchedHint>) -> Gate {
+    Gate::refresh(
+        dir,
+        || instant(now),
+        source,
+        fetched.into(),
+        None,
+        None,
+        &mut SourceStats::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn interrupted_worker_keeps_high_across_slots_and_products() {
+    use super::super::harvest::begin_run;
+    let start = server_nanos("1970-01-11T07:58:00Z").unwrap();
+    let fast = server_nanos("1970-01-11T08:05:00Z").unwrap();
+    let corrected = server_nanos("1970-01-11T08:02:00Z").unwrap();
+    for (next, run_record) in [
+        (SOURCE, "reserved"),
+        (Source::Codex, "missing"),
+        (Source::Codex, "corrupt"),
+    ] {
+        let dir = clock_state(start - 1);
+        install(&dir, Source::Codex, 0, true).unwrap();
+        let legacy = install_path(&dir, next.label());
+        let mut old = read_json::<Value>(&legacy).unwrap().unwrap();
+        old["gate"]["wall_clock"] = json!(fast + 1);
+        write_json(&legacy, &old).unwrap();
+        let run_path = dir.join("run.json");
+        assert!(begin_run(&dir, instant(start)).unwrap().is_some());
+        assert_eq!(saved_mark(&dir), start);
+        let off = Hint {
+            labels_on_since: None,
+            at: start,
+            ..hint("a", 10)
+        };
+        refresh_at(&dir, SOURCE, start, off.clone());
+        let reserved = fs::read(&run_path).unwrap();
+        let install_path = install_path(&dir, SOURCE.label());
+        let before = fs::read(&install_path).unwrap();
+        refresh_at(&dir, SOURCE, fast, off);
+        assert_eq!(saved_mark(&dir), fast);
+        assert_eq!(fs::read(&install_path).unwrap(), before);
+        assert_eq!(fs::read(&run_path).unwrap(), reserved);
+        // No end save. Only the next product visits its install record.
+        match run_record {
+            "missing" => fs::remove_file(&run_path).unwrap(),
+            "corrupt" => fs::write(&run_path, b"{").unwrap(),
+            _ => {}
+        }
+        assert!(begin_run(&dir, instant(corrected)).unwrap().is_some());
+        let on = Hint {
+            at: corrected,
+            labels_on_since: Some(i128::from(corrected - 60_000_000_000)),
+            ..hint("a", 10)
+        };
+        let gate = refresh_at(&dir, next, corrected, on);
+        let saved = read_json::<Value>(&legacy).unwrap().unwrap();
+        assert!(saved["gate"].get("wall_clock").is_none());
+        assert_eq!(gate.labels_confirmed_at, Some(fast));
+        assert_deferred_names(
+            gate,
+            corrected,
+            "1970-01-11T08:04:00Z",
+            "1970-01-11T08:05:30Z",
+            "1970-01-11T08:06:00Z",
+        );
+    }
+}
+
+#[test]
+fn missing_or_corrupt_mark_waits_for_server_and_masks_off_period() {
+    let now = server_nanos("1970-01-11T08:02:00Z").unwrap();
+    let tomorrow = now + CLOCK_LEAD_LIMIT_NS;
+    for corrupt in [false, true] {
+        let dir = clock_state(now);
+        let path = dir.join(CLOCK_FILE);
+        if corrupt {
+            fs::write(&path, br#"{"nanos":123"#).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        sample_clock(&dir, instant(now - 1), None).unwrap();
+        let on = Hint {
+            at: now,
+            ..hint("a", 10)
+        };
+        let mut stats = SourceStats::default();
+        let gate = Gate::refresh(
+            &dir,
+            || instant(now),
+            SOURCE,
+            on.into(),
+            None,
+            None,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(stats.windows["clock_recovered"], 1);
+        assert_eq!(saved_mark(&dir), tomorrow);
+        assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
+        assert_deferred_names(
+            gate,
+            now,
+            "1970-01-11T08:04:00Z",
+            "1970-01-12T08:02:01Z",
+            "1970-01-12T08:02:02Z",
+        );
+    }
+}
+
 #[test]
 fn backward_correction_before_confirmation_masks_deferred_name() {
     let noon = server_nanos("1970-01-11T12:00:00Z").unwrap();
     let minute = 60 * 1_000_000_000;
-    let mut index = Index::new(0);
-    let gate = &mut index.gate;
+    let dir = clock_state(noon - 1);
     let off = Hint {
         labels_on_since: None,
         at: noon,
         ..hint("a", 10)
     };
-    assert!(gate.update(off.clone().into(), None, noon - 1));
-    let persisted = gate.clone();
+    refresh_at(&dir, SOURCE, noon - 1, off.clone());
     // The fast clock is sampled one nanosecond after the 12:05 line.
-    // The small advance travels with the ordinary run save.
     let fast = noon + 5 * minute + 1;
-    assert!(!gate.update(off.into(), None, fast));
-    let run = super::super::checkpoint::RunRecord {
-        wall_clock: gate.wall_clock,
-        ..Default::default()
-    };
-    let restored: super::super::checkpoint::RunRecord =
-        serde_json::from_slice(&serde_json::to_vec(&run).unwrap()).unwrap();
-    *gate = persisted;
+    refresh_at(&dir, SOURCE, fast, off);
     let on = Hint {
         labels_on_since: Some(i128::from(noon + minute)),
         at: noon + 2 * minute,
         ..hint("a", 10)
     };
-    assert!(gate.update(on.clone().into(), restored.wall_clock, on.at));
+    let gate = refresh_at(&dir, SOURCE, on.at, on.clone());
     assert_eq!(gate.labels_confirmed_at, Some(fast));
-    assert_eq!(gate.wall_clock, Some(fast));
+    assert_eq!(saved_mark(&dir), fast);
     let read = noon + 6 * minute;
-    gate.update(Hint { at: read, ..on }.into(), None, read);
+    let gate = refresh_at(&dir, SOURCE, read, Hint { at: read, ..on });
     assert_eq!(gate.labels_confirmed_at, Some(fast));
+    assert_deferred_names(
+        gate,
+        noon,
+        "1970-01-11T12:05:00Z",
+        "1970-01-11T12:05:30Z",
+        "1970-01-11T12:06:00Z",
+    );
+}
+
+fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last: &str) {
+    let mut index = Index::new(0);
+    index.gate = gate;
     let mut state = ParseState {
         session: "session".into(),
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(noon), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
         .unwrap();
     with_sink(|out| {
         for (name, at, input) in [
-            ("before_tool", "1970-01-11T12:05:00Z", 100),
-            ("after_tool", "1970-01-11T12:05:30Z", 200),
-            ("last_tool", "1970-01-11T12:06:00Z", 300),
+            ("before_tool", before, 100),
+            ("after_tool", after, 200),
+            ("last_tool", last, 300),
         ] {
             let line = json!({"type":"assistant","timestamp":at,"message":{"id":name,
                 "usage":{"input_tokens":input}, "content":[{"type":"tool_use","id":name,"name":name,"input":{}}]}});
@@ -409,21 +548,22 @@ fn corrected_clock_caps_a_year_ahead_before_confirmation() {
     let now = live.at;
     let tomorrow = now + 86_400_000_000_000;
     let ahead = now + 365 * 86_400_000_000_000;
-    gate.update(FetchedHint::default(), None, ahead);
-    assert!(!gate.update(FetchedHint::default(), None, now));
-    assert_eq!(gate.wall_clock, Some(ahead));
-    assert!(gate.update(live.clone().into(), None, now));
-    assert_eq!(gate.wall_clock, Some(tomorrow));
+    let dir = clock_state(now);
+    sample_clock(&dir, instant(ahead), None).unwrap();
+    sample_clock(&dir, instant(now), None).unwrap();
+    assert_eq!(saved_mark(&dir), ahead);
+    *gate = refresh_at(&dir, SOURCE, now, live.clone());
+    assert_eq!(saved_mark(&dir), tomorrow);
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     let earlier = Hint {
         at: now - 1,
         ..live.clone()
     };
-    gate.update(earlier.into(), None, now);
-    assert_eq!(gate.wall_clock, Some(tomorrow - 1));
+    *gate = refresh_at(&dir, SOURCE, now, earlier);
+    assert_eq!(saved_mark(&dir), tomorrow - 1);
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     let later = tomorrow + 1;
-    gate.update(Hint { at: later, ..live }.into(), None, later);
+    *gate = refresh_at(&dir, SOURCE, later, Hint { at: later, ..live });
     let mut state = ParseState {
         session: "session".into(),
         ..Default::default()
@@ -444,21 +584,27 @@ fn corrected_clock_caps_a_year_ahead_before_confirmation() {
 }
 
 #[test]
-fn install_writes_only_for_large_clock_advances_or_gate_changes() {
-    let mut gate = Gate::default();
+fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
+    use super::super::checkpoint::{IO_BYTES, SYNCED_DIRS};
     let now = 1_000_000_000;
-    assert!(gate.update(FetchedHint::default(), None, now));
-    assert_eq!(gate.wall_clock, Some(now));
-    assert!(!gate
-        .clone()
-        .update(FetchedHint::default(), None, now + CLOCK_SAVE_STEP_NS));
-    assert!(gate.update(FetchedHint::default(), None, now + CLOCK_SAVE_STEP_NS + 1));
-
+    let dir = clock_state(now);
+    for next in [now + 1, now + 600_000_000_000, now + 600_000_000_001] {
+        SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
+        let before = IO_BYTES.with(|io| io.get().1);
+        sample_clock(&dir, instant(next), None).unwrap();
+        assert_eq!(saved_mark(&dir), next);
+        // write_atomic credits bytes only after the temporary file sync.
+        assert_eq!(
+            IO_BYTES.with(|io| io.get().1) - before,
+            fs::metadata(dir.join(CLOCK_FILE)).unwrap().len()
+        );
+        assert_eq!(SYNCED_DIRS.with(|dirs| dirs.take()), [dir.to_path_buf()]);
+    }
     // The synthetic server keeps the observed mark fixed at its one-day cap.
     let mut e = Example::new(|_| {});
     e.relay.status = 500;
     e.pass(true);
-    let mark = e.index.gate.wall_clock;
+    let mark = saved_mark(&e.dir);
     for _ in 0..3 {
         let before = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         assert_eq!(e.execute(false, Some(true)).0.state_bytes, 0);
@@ -466,7 +612,7 @@ fn install_writes_only_for_large_clock_advances_or_gate_changes() {
             super::super::checkpoint::IO_BYTES.with(|io| io.get().1),
             before
         );
-        assert_eq!(e.index.gate.wall_clock, mark);
+        assert_eq!(saved_mark(&e.dir), mark);
     }
 }
 
@@ -966,7 +1112,6 @@ impl Example {
             repair_budget: 0,
             large_turn: None,
             large_set_aside: None,
-            wall_clock: Default::default(),
             start_verdicts: crate::snapshots::start_verdict_store::load(&self.dir, "synthetic", 0),
         };
         let mut target = UploadTarget {
@@ -1961,7 +2106,6 @@ fn fresh_worker_retries_owed_scope_without_source() {
         repair_budget: 0,
         large_turn: None,
         large_set_aside: None,
-        wall_clock: Default::default(),
         start_verdicts: crate::snapshots::start_verdict_store::load(&e.dir, "synthetic", 0),
     };
     let target = UploadTarget {
@@ -2014,7 +2158,6 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         repair_budget: 0,
         large_turn: None,
         large_set_aside: None,
-        wall_clock: Default::default(),
         start_verdicts: crate::snapshots::start_verdict_store::load(&e.dir, "synthetic", 0),
     };
     let mut stats = SourceStats::default();
@@ -2120,14 +2263,15 @@ fn legacy_confirmation_uses_load_time_once_and_masks_existing_names() {
     let path = install_path(&e.dir, SOURCE.label());
     let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
     saved.gate.labels_confirmed_at = None;
-    saved.gate.wall_clock = None;
+    write_json(&e.dir.join(CLOCK_FILE), &ClockMark { nanos: 1 }).unwrap();
     write_json(&path, &saved).unwrap();
     let start = OffsetDateTime::now_utc().unix_timestamp_nanos();
     e.relay.live = None;
     e.pass(false);
     let confirmed = e.index.gate.labels_confirmed_at.unwrap();
     let migrated = read_json::<InstallRecord>(&path).unwrap().unwrap();
-    assert_eq!(migrated.gate.wall_clock, Some(confirmed));
+    assert_eq!(migrated.gate.labels_confirmed_at, Some(confirmed));
+    assert!(saved_mark(&e.dir) >= confirmed);
     assert!(
         (start..=OffsetDateTime::now_utc().unix_timestamp_nanos()).contains(&i128::from(confirmed))
     );

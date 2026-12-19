@@ -11,6 +11,7 @@ fn composition_reply(body: &'static str) -> (UploadResult, bool) {
     let state = crate::test_scratch::private_dir("composition-upload-reply");
     let (client, server) = crate::snapshot_client::config_upload_backend(body);
     let mut uploader = super::ClientUploader {
+        state_dir: &state,
         source: super::SnapshotSource::ClaudeCode,
         client: &client,
         first: None,

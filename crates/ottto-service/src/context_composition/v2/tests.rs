@@ -803,7 +803,6 @@ impl Env {
         resolver: &mut dyn ScopeResolver,
     ) -> SourceStats {
         let mut run = Run {
-            wall_clock: Default::default(),
             start_verdicts: crate::snapshots::start_verdict_store::load(
                 &self.state,
                 "synthetic-destination",
@@ -1140,7 +1139,6 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
             repair_budget: REPAIR_BYTES_PER_DAY,
             large_turn: None,
             large_set_aside: None,
-            wall_clock: Default::default(),
             start_verdicts: Default::default(),
         };
         let stats = run_source(&mut run, source, std::slice::from_ref(&env.root), None);
@@ -1905,7 +1903,6 @@ fn scope_key_is_stable_across_worktrees() {
     let now = base_now();
     let run = |now: OffsetDateTime, resolver: &mut dyn ScopeResolver| {
         let mut run = Run {
-            wall_clock: Default::default(),
             start_verdicts: Default::default(),
             state_dir: state.clone(),
             now,
@@ -2379,7 +2376,6 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
     let run = |now: OffsetDateTime| {
         let mut resolver = super::scope::GitScopeResolver;
         let mut run = Run {
-            wall_clock: Default::default(),
             start_verdicts: Default::default(),
             state_dir: state.clone(),
             now,

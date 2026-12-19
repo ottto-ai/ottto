@@ -882,17 +882,21 @@ counts from immutable shards and applies erasures. A local settings or
 binding read failure skips the source pass. The install gate and each
 record keep the server's `window_labels_on_since` and the Mac's first
 confirmation of that value for the destination in UTC nanoseconds.
-At each pass start and hint fetch the worker samples the Mac's wall clock.
-The gate keeps the highest sample, starting at load time for older gates.
-A usable hint server time caps that mark at server time plus 24 hours.
-The first confirmation uses the later of the current Mac time and the
-capped mark. A subsequent clamp never lowers a saved confirmation.
-The install record saves the mark on confirmation, on other gate writes
-and when it rises more than ten minutes since the last save. The ordinary
-run record carries smaller advances between worker processes.
+Both products share one wall-clock high-water mark in `v2/wall-clock.json`.
+At each due pass start, around each hint fetch and before confirmation, the
+worker samples the Mac's clock. Under the composition directory lock, it
+saves each change immediately by syncing a temporary file, renaming it
+and syncing the directory. Legacy install and run marks are ignored.
+A usable hint caps the mark at server time plus 24 hours. If the file is
+missing or unreadable, the worker waits for server time to initialize it
+at that cap and counts `clock_recovered`. This can mask up to a day of detail.
+First confirmation uses the later of the current Mac time and the capped
+mark. A subsequent clamp never lowers a saved confirmation.
 A backward clock correction between a line's write and the next sample
 can still expose that one line's tool name from before labels were enabled
-if its first read is deferred.
+if its first read is deferred. With the clock more than a day fast, a line
+dated over 24 hours ahead can also become readable after correction.
+The cap discards the part of the mark above server time plus 24 hours.
 
 A line may contribute custom tool names only if dated at or after both
 the server timestamp and the saved confirmation, and no later than the
