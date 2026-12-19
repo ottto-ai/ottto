@@ -125,6 +125,9 @@ pub(super) struct Gate {
     checked_at: i64,
     #[serde(skip)]
     fresh_hint: bool,
+    // Local to this read or send. A failed clock read is not a consent change.
+    #[serde(skip)]
+    clock_unreadable: bool,
 }
 
 fn uninterrupted(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -467,6 +470,12 @@ struct ClockMark {
     nanos: i64,
 }
 
+enum ClockSample {
+    Known(i64),
+    Unknown,
+    Unreadable,
+}
+
 pub(super) fn sample_clock(dir: &Path, now: OffsetDateTime) -> Result<()> {
     let _guard = lock(dir)?;
     let mut stats = SourceStats::default();
@@ -476,8 +485,11 @@ pub(super) fn sample_clock(dir: &Path, now: OffsetDateTime) -> Result<()> {
         None,
         &mut stats,
     )?;
-    if stats.state_bytes > 0 {
-        eprintln!("session_days clock_bytes={}", stats.state_bytes);
+    if stats.state_bytes > 0 || !stats.windows.is_empty() {
+        eprintln!(
+            "session_days clock_bytes={} counts={:?}",
+            stats.state_bytes, stats.windows
+        );
     }
     Ok(())
 }
@@ -500,8 +512,7 @@ fn clock_temp(name: &str) -> bool {
     pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
 }
 
-// Invalid JSON has no mark. Propagate I/O failures so a transient read error
-// cannot replace a valid higher mark with a lower recovery time.
+// Invalid JSON has no mark. An I/O error may hide a valid higher mark.
 fn read_clock(path: &Path) -> io::Result<Option<i64>> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -526,9 +537,12 @@ fn sample_locked(
     now: i64,
     server: Option<i64>,
     stats: &mut SourceStats,
-) -> io::Result<Option<i64>> {
+) -> io::Result<ClockSample> {
     let path = dir.join(CLOCK_FILE);
-    let previous = read_clock(&path)?;
+    let Ok(previous) = read_clock(&path) else {
+        stats.count("clock_unreadable", 1);
+        return Ok(ClockSample::Unreadable);
+    };
     let mut leftovers = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -540,7 +554,7 @@ fn sample_locked(
         Some(old) if leftovers.is_empty() => old.max(now),
         _ => {
             let Some(server) = server else {
-                return Ok(None);
+                return Ok(ClockSample::Unknown);
             };
             stats.count("clock_recovered", 1);
             clock_limit(server).max(previous.unwrap_or(i64::MIN))
@@ -555,7 +569,7 @@ fn sample_locked(
         }
         super::checkpoint::sync_dir(dir)?;
     }
-    Ok(Some(mark))
+    Ok(ClockSample::Known(mark))
 }
 
 impl Gate {
@@ -725,15 +739,16 @@ impl Gate {
         });
         let mut dirty = gate.ensure_era().ok()?;
         let now = clock().unix_timestamp_nanos().try_into().ok()?;
-        let mark = sample_locked(dir, now, server, stats).ok()?;
-        dirty |= gate.update(hint, mark, now);
+        let sample = sample_locked(dir, now, server, stats).ok()?;
+        dirty |= gate.update(hint, sample, now);
         if dirty {
             stats.state_bytes += write_json(&path, &saved).ok()?;
         }
         Some(saved.gate)
     }
 
-    fn update(&mut self, fetched: FetchedHint, mark: Option<i64>, now: i64) -> bool {
+    fn update(&mut self, fetched: FetchedHint, sample: ClockSample, now: i64) -> bool {
+        self.clock_unreadable = matches!(sample, ClockSample::Unreadable);
         let mut dirty = false;
         let fresh = fetched.settings.is_some();
         if let Some(hint) = fetched.settings {
@@ -754,7 +769,7 @@ impl Gate {
         if self.active()
             && self.current.labels_on_since.is_some()
             && self.labels_confirmed_at.is_none()
-            && let Some(mark) = mark
+            && let ClockSample::Known(mark) = sample
         {
             // Only the confirming hint can cap the mark. A legacy gate
             // loaded without a fresh hint keeps the full known bound.
@@ -821,6 +836,8 @@ pub(super) struct Record {
     floor: i32,
     #[serde(skip)]
     limit: Option<i32>,
+    #[serde(skip)]
+    clock_unreadable: bool,
 }
 
 pub(super) fn heap(records: &[Record]) -> usize {
@@ -1025,6 +1042,7 @@ impl Index {
                 units: BTreeMap::new(),
                 floor: 0,
                 limit: None,
+                clock_unreadable: false,
             });
             if !from_zero {
                 return Ok(());
@@ -1040,6 +1058,7 @@ impl Index {
         }
         let limit = gate.day(&r.destination) + 1;
         r.limit = Some(limit);
+        r.clock_unreadable = gate.clock_unreadable;
         if let Some(w) = &mut r.window {
             w.limit_day(limit);
         }
@@ -1054,7 +1073,7 @@ impl LineSink<'_> {
         state
             .counts
             .last()
-            .filter(|r| r.limit.is_some() && !r.withheld)
+            .filter(|r| r.limit.is_some() && !r.withheld && !r.clock_unreadable)
             .and_then(|r| r.labels_on_since.zip(r.labels_confirmed_at))
             .zip(at)
             .is_some_and(|((since, confirmed), line)| {
@@ -1470,7 +1489,8 @@ impl Projections {
                 self.delivery.held = true;
                 continue;
             }
-            let withheld = record.withheld || receipt.withheld;
+            // Rebuild even frozen readable pieces before a retry.
+            let withheld = gate.clock_unreadable || record.withheld || receipt.withheld;
             let folder = sender.folders.as_ref().and_then(|p| p.transcript_id(file));
             if receipt.revision != revision
                 || receipt.frozen.is_empty()

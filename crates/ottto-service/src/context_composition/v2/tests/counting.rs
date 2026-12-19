@@ -111,6 +111,49 @@ fn receipts_keyed_by_destination_survive_another_accounts_upload() {
 }
 
 #[test]
+fn unreadable_clock_allows_due_composition_uploads_with_counting_off() {
+    struct Off(Capture);
+    impl Uploader for Off {
+        fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
+            Ok(window_upload::Hint::default().into())
+        }
+
+        fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
+            self.0.upload(request)
+        }
+    }
+
+    let now = base_now();
+    for source in [Source::Claude, Source::Codex] {
+        let env = Env::new(&format!("unreadable-clock-{}", source.label()));
+        let path = env.state.join("wall-clock.json");
+        // A self-link fails on open even under a privileged test runner.
+        std::os::unix::fs::symlink("wall-clock.json", &path).unwrap();
+        assert!(begin_run(&env.state, now).unwrap().is_some());
+        write_session(&env, source, "a", now.date());
+        let mut off = Off(Capture::default());
+        let stats = env.run(source, now, Some(&mut off));
+        assert_eq!(stats.windows["clock_unreadable"], 1);
+        assert_eq!(
+            (stats.scan_errors, stats.files_read, stats.uploaded),
+            (0, 1, 1)
+        );
+        assert_eq!(off.0.payloads.len(), 1);
+        assert!(!off.0.payloads[0]["daily_aggregates"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(env
+            .scope(source)
+            .files
+            .values()
+            .all(|cp| cp.parse.counts.is_empty()));
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("wall-clock.json"));
+        env.cleanup();
+    }
+}
+
+#[test]
 fn counting_off_skips_replay_overlap_on_complete_append() {
     let env = Env::new("no-replay-overlap");
     let now = base_now();

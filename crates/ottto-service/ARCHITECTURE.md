@@ -890,8 +890,15 @@ and syncing the directory. The stored mark never decreases. Legacy install
 and run marks are ignored. A missing or corrupt mark or a leftover temporary
 mark file makes the clock bound unknown. The worker waits for usable server
 time, counts `clock_recovered` and raises the mark to at least that time plus
-24 hours before removing leftover files and syncing the directory. An I/O
-error reading the mark stops the operation to preserve any higher value.
+24 hours before removing leftover files and syncing the directory.
+
+If an I/O error prevents reading the mark, the worker counts
+`clock_unreadable` and leaves the file untouched. Ordinary composition
+continues. Until the mark is readable again, the worker defers new label
+confirmations and masks custom names on session-day reads and uploads.
+If an earlier attempt froze readable names, the sender waits for a fresh
+hint and freezes a higher revision with those names masked. Existing
+confirmation times survive the read error.
 
 At first confirmation, the worker caps the mark in memory at the confirming
 hint's server time plus 24 hours after checking the source, binding and gate.

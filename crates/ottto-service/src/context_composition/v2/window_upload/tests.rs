@@ -30,7 +30,7 @@ fn hint(name: &str, day: i64) -> Hint {
 
 impl Gate {
     fn observe(&mut self, h: Hint, now: i64) {
-        self.update(h.into(), Some(now), now);
+        self.update(h.into(), ClockSample::Known(now), now);
     }
 }
 
@@ -528,6 +528,81 @@ fn interrupted_clock_write_waits_for_recovery_and_preserves_a_higher_mark() {
             "1970-01-12T08:02:02Z",
         );
     }
+}
+
+#[test]
+fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
+    let on = hint("a", 10);
+    let now = on.at;
+    let dir = clock_state(now);
+    let path = dir.join(CLOCK_FILE);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(CLOCK_FILE, &path).unwrap();
+    let gate = refresh_at(&dir, SOURCE, now, on.clone());
+    assert_eq!(gate.labels_confirmed_at, None);
+    assert_eq!(fs::read_link(&path).unwrap(), Path::new(CLOCK_FILE));
+
+    fs::remove_file(&path).unwrap();
+    write_json(&path, &ClockMark { nanos: now + 1 }).unwrap();
+    let gate = refresh_at(&dir, SOURCE, now, on.clone());
+    assert_eq!(gate.labels_confirmed_at, Some(now + 1));
+
+    // Exercise an error during the read itself with a confirmed gate.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let mut index = Index::new(0);
+    let mut state = ParseState {
+        session: "session".into(),
+        ..Default::default()
+    };
+    for readable in [false, true] {
+        if readable {
+            fs::remove_dir(&path).unwrap();
+            write_json(&path, &ClockMark { nanos: now + 3 }).unwrap();
+        }
+        index.gate = refresh_at(&dir, SOURCE, now, on.clone());
+        assert_eq!(index.gate.labels_confirmed_at, Some(now + 1));
+        index
+            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
+            .unwrap();
+        with_sink(|out| {
+            assert!(out.counter(&mut state, false).is_some());
+            assert_eq!(out.counter_labels(&state, Some(instant(now + 2))), readable);
+        });
+    }
+}
+
+#[test]
+fn unreadable_clock_masks_a_frozen_readable_retry() {
+    let mut e = Example::new(|r| {
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("private_tool".into(), 7, 1));
+    });
+    e.relay.status = 500;
+    e.pass(true);
+    let first = &e.relay.bodies[0]["units"][0];
+    assert_eq!(first["tools"], json!([["private_tool", 7, 1]]));
+    let revision = first["revision"].as_u64().unwrap();
+
+    let path = e.dir.join(CLOCK_FILE);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(CLOCK_FILE, &path).unwrap();
+    e.relay.status = 200;
+    let stats = e.execute(false, Some(true)).0;
+    assert_eq!(stats.windows["clock_unreadable"], 2);
+    assert!(!stats.windows.contains_key("clock_recovered"));
+    assert_eq!(fs::read_link(&path).unwrap(), Path::new(CLOCK_FILE));
+    assert_eq!(e.relay.bodies.len(), 2);
+    let retry = &e.relay.bodies[1];
+    assert!(!retry.to_string().contains("private_tool"));
+    let unit = &retry["units"][0];
+    assert_eq!(unit["tools"], json!([["other", 7, 1]]));
+    assert_eq!(unit["names_withheld"], true);
+    assert!(unit["revision"].as_u64().unwrap() > revision);
 }
 
 #[test]
