@@ -386,15 +386,20 @@ pub(super) fn verify_commit(path: &Path, source: Source, scope: &Scope) -> bool 
     })
 }
 
-/// Write a scope atomically; returns its size in bytes.
-pub(super) fn save_scope(path: &Path, source: Source, scope: &Scope) -> std::io::Result<u64> {
+/// Credit each atomic save before any later verification can fail.
+pub(super) fn save_scope(
+    path: &Path,
+    source: Source,
+    scope: &Scope,
+    state_bytes: &mut u64,
+) -> std::io::Result<()> {
     #[derive(Serialize)]
     struct Totals<'a> {
         aggregate: AggregateRef<'a>,
         file_sessions: &'a [FileSession],
     }
     let file = path.with_extension(format!("totals.{}.zst", scope.generation));
-    let bytes = write_packed(
+    *state_bytes += write_packed(
         &file,
         &Totals {
             aggregate: AggregateRef {
@@ -418,16 +423,12 @@ pub(super) fn save_scope(path: &Path, source: Source, scope: &Scope) -> std::io:
             sha,
         },
     };
-    Ok(bytes + write_json(path, &manifest)?)
+    *state_bytes += write_json(path, &manifest)?;
+    Ok(())
 }
 
 fn shard_path(path: &Path, id: u16, generation: u64) -> PathBuf {
     path.with_extension(format!("s{id:03}.{generation}.zst"))
-}
-
-pub(super) struct ShardWrite {
-    pub(super) packed: u64,
-    pub(super) counts: u64,
 }
 
 impl Scope {
@@ -455,7 +456,8 @@ impl Scope {
         path: &Path,
         id: u16,
         generation: u64,
-    ) -> std::io::Result<ShardWrite> {
+        record: impl FnOnce(u64, u64),
+    ) -> std::io::Result<()> {
         let file = shard_path(path, id, generation);
         #[derive(Serialize)]
         struct ShardRef<'a> {
@@ -471,8 +473,6 @@ impl Scope {
                 files: &self.files,
             },
         )?;
-        let sha = file_sha(&file)?;
-        self.shards.insert(id, self::ShardRef { generation, sha });
         let counts = self
             .files
             .values()
@@ -480,10 +480,10 @@ impl Scope {
             .filter(|records| !records.is_empty())
             .map(super::checkpoint::json_bytes)
             .sum();
-        Ok(ShardWrite {
-            packed: bytes,
-            counts,
-        })
+        record(bytes, counts);
+        let sha = file_sha(&file)?;
+        self.shards.insert(id, self::ShardRef { generation, sha });
+        Ok(())
     }
 
     /// Called under the worker lease before staging the first replacement.
@@ -518,7 +518,8 @@ impl Scope {
         path: &Path,
         source: Source,
         generation: u64,
-    ) -> Result<u64, ()> {
+        state_bytes: &mut u64,
+    ) -> Result<(), ()> {
         let mut manifest = read_json::<StoredScope>(path)?.ok_or(())?;
         if manifest.schema != STATE_SCHEMA
             || manifest.agent != source.label()
@@ -536,7 +537,7 @@ impl Scope {
             return Err(());
         }
         manifest.shards = self.shards.clone();
-        let bytes = write_json(path, &manifest).map_err(|_| ())?;
+        *state_bytes += write_json(path, &manifest).map_err(|_| ())?;
         let saved = read_json::<StoredScope>(path)?.ok_or(())?;
         if saved.shards != self.shards
             || saved.totals != manifest.totals
@@ -545,7 +546,7 @@ impl Scope {
             return Err(());
         }
         self.clean_shards(path);
-        Ok(bytes)
+        Ok(())
     }
 
     /// Check the referenced files of these shards (missing, partial or a

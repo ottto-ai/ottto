@@ -53,12 +53,41 @@ fn labels_flip_with_paused_pass_never_sends_name() {
     records[2]["message"]["content"][0]["name"] = json!("masked_name");
     records.extend(claude_turn(&env.cwd(), now.date(), 3));
     append_records(&path, &records);
-    env.run(Source::Claude, now, Some(&mut uploader));
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
     assert_eq!(uploader.hints, 4);
     let scope = env.scope(Source::Claude);
     let cp = &scope.files["session.jsonl"];
     assert_eq!(cp.offset, fs::metadata(&path).unwrap().len());
     assert_eq!(cp.parse.counts.len(), 1);
+    // This pass saved the ordinary checkpoint, then rewrote it for masking.
+    let line = stats.session_days(Source::Claude);
+    let bytes = |field: &str| {
+        line.split_whitespace()
+            .find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                (key == field).then(|| value.parse::<u64>().unwrap())
+            })
+            .unwrap()
+    };
+    let id = scope::shard_id("session.jsonl");
+    let manifest = scope_path(&env.state, Source::Claude, &scope.scope_id);
+    let shard = manifest.with_extension(format!("s{id:03}.{}.zst", scope.shards[&id].generation));
+    let packed = fs::metadata(shard).unwrap().len();
+    let masked = serde_json::to_vec(&cp.parse.counts).unwrap().len() as u64;
+    let shared = bytes("counts_shared_uncompressed");
+    assert!(shared > 0);
+    assert_eq!(bytes("counts_all_uncompressed"), shared + masked);
+    assert_eq!(bytes("session_shards"), packed);
+    assert_eq!(
+        bytes("feature_bytes"),
+        shared
+            + packed
+            + bytes("frozen_uncompressed")
+            + bytes("receipts_uncompressed")
+            + bytes("install")
+            + bytes("clock")
+    );
+    eprintln!("{line}");
     // The sender also commits the mask for a checkpoint that never grows again.
     assert!(!serde_json::to_string(&cp.parse.counts)
         .unwrap()
@@ -151,8 +180,11 @@ fn composition_with_failed_clock(fail_write: bool) {
         assert!(begin_run(&env.state, now, &env.clock).unwrap().is_some());
         write_session(&env, source, "a", now.date());
         let mut off = Off(Capture::default());
-        let stats = env.run(source, now, Some(&mut off));
+        let mut stats = env.run(source, now, Some(&mut off));
         assert_eq!(stats.windows["clock_unreadable"], 1);
+        env.clock.finish_source(&mut stats);
+        assert_eq!(stats.windows["clock_unreadable"], 2);
+        assert!(stats.session_days(source).contains(" clock=0 "));
         assert_eq!(
             (stats.scan_errors, stats.files_read, stats.uploaded),
             (0, 1, 1)
@@ -322,7 +354,7 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     let total = counts + frozen + receipts + install + clock;
     let line = stats.session_days(source);
     assert_eq!(line, format!(
-        "session_days source=Claude feature_bytes={total} counts_uncompressed={counts} session_shards=0 frozen={frozen} receipts={receipts} install={install} clock={clock} state_bytes={state} ack_packed={packed} counts={:?}", stats.windows
+        "session_days source=Claude feature_bytes={total} counts_shared_uncompressed={counts} session_shards=0 frozen_uncompressed={frozen} receipts_uncompressed={receipts} install={install} clock={clock} state_bytes={state} counts_all_uncompressed={counts} ack_packed={packed} counts={:?}", stats.windows
     ));
     eprintln!("{line}");
 
@@ -358,7 +390,7 @@ fn counting_off_charges_only_the_products_own_clock_writes() {
         fs::remove_file(path).unwrap();
         assert_eq!(stats.files_read, 1);
         assert_eq!(stats.session_days(source), format!(
-            "session_days source={source:?} feature_bytes={clock} counts_uncompressed=0 session_shards=0 frozen=0 receipts=0 install=0 clock={clock} state_bytes={state} ack_packed=0 counts={:?}", stats.windows
+            "session_days source={source:?} feature_bytes={clock} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock={clock} state_bytes={state} counts_all_uncompressed=0 ack_packed=0 counts={:?}", stats.windows
         ));
     }
     env.cleanup();

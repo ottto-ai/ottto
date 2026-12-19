@@ -144,9 +144,9 @@ fn store_under_earlier_key(env: &Env, key: &str, earlier: &str) {
     scope.shards.clear();
     let generation = scope.generation;
     scope
-        .save_shard(&path, shard_id(earlier), generation)
+        .save_shard(&path, shard_id(earlier), generation, |_, _| {})
         .unwrap();
-    save_scope(&path, Source::Claude, &scope).unwrap();
+    save_scope(&path, Source::Claude, &scope, &mut 0).unwrap();
     scope.clean_shards(&path);
 }
 

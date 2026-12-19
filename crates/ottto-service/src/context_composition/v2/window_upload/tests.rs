@@ -1013,6 +1013,56 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
 }
 
 #[test]
+fn failed_slot_reservation_reports_only_undrained_clock_activity() {
+    use super::super::harvest::begin_run;
+    let dir = clock_state(1);
+    // Block the reservation rename after the initial clock rise.
+    fs::create_dir(dir.join("run.json")).unwrap();
+    let mut lines = Vec::new();
+    let result = PassClock::run(
+        |clock| {
+            begin_run(&dir, instant(2), clock)?;
+            Ok(())
+        },
+        |line| lines.push(line),
+    );
+    assert!(result.is_err());
+    assert_eq!(saved_mark(&dir), 2);
+    let bytes = fs::metadata(dir.join(CLOCK_FILE)).unwrap().len();
+    assert_eq!(
+        lines,
+        [format!(
+            "session_days source=none clock={bytes} counts={{}}"
+        )]
+    );
+
+    PassClock::run(
+        |clock| {
+            clock.sample_clock(&dir, instant(3));
+            clock.finish_source(&mut SourceStats::default());
+            Ok(())
+        },
+        |_| panic!("attributed sample logged twice"),
+    )
+    .unwrap();
+
+    fs::remove_file(dir.join(CLOCK_FILE)).unwrap();
+    fs::create_dir(dir.join(CLOCK_FILE)).unwrap();
+    PassClock::run(
+        |clock| {
+            clock.sample_clock(&dir, instant(4));
+            Ok(())
+        },
+        |line| lines.push(line),
+    )
+    .unwrap();
+    assert_eq!(
+        lines[1],
+        r#"session_days source=none clock=0 counts={"clock_unreadable": 1}"#
+    );
+}
+
+#[test]
 fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
     use super::super::checkpoint::{IO_BYTES, SYNCED_DIRS};
     let now = 1_800_000_000_000_000_000;
@@ -1494,8 +1544,10 @@ impl Example {
         let mut cp = checkpoint(&state);
         cp.path = dir.join(KEY).to_string_lossy().into_owned();
         scope.files.insert(KEY.into(), cp);
-        scope.save_shard(&path, shard_id(KEY), 1).unwrap();
-        save_scope(&path, SOURCE, &scope).unwrap();
+        scope
+            .save_shard(&path, shard_id(KEY), 1, |_, _| {})
+            .unwrap();
+        save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
         index.scope_generations.insert(SCOPE.into(), 1);
         index.owed_windows.insert(SCOPE.into());
         let relay = Relay {
@@ -1818,7 +1870,7 @@ fn changed_stamp_masks_before_freezing() {
     );
     scope.load_shard(&path, id).unwrap();
     assert_eq!(
-        stats.session_writes.counts_uncompressed,
+        stats.session_writes.counts_all_uncompressed,
         serde_json::to_vec(&scope.files[KEY].parse.counts)
             .unwrap()
             .len() as u64
@@ -2048,7 +2100,24 @@ fn detail_lists_resume_when_sending_off() {
         } else {
             example.relay.live = Some(Hint::default());
         }
-        assert!(example.pass(true));
+        hold_clock_above_passes(&example.dir);
+        let (stats, details) = example.execute(false, Some(true));
+        assert!(details);
+        if !erase {
+            // Opting out updates the install gate and ordinary composition
+            // saves the old receipts again when its detail lists resume.
+            let install = fs::metadata(install_path(&example.dir, SOURCE.label()))
+                .unwrap()
+                .len();
+            let ack = example.ack();
+            assert!(!ack.windows.is_empty());
+            assert!(ack.windows.values().all(|r| r.frozen.is_empty()));
+            let receipts = serde_json::to_vec(&ack.windows).unwrap().len() as u64;
+            let total = install + receipts;
+            assert!(stats.session_days(SOURCE).starts_with(&format!(
+                "session_days source=Claude feature_bytes={total} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed={receipts} install={install} clock=0 "
+            )));
+        }
         let uploads = &example.relay.compositions;
         assert_eq!(uploads.len(), 3);
         assert!(uploads[2].get("sessions_7d").is_some());
@@ -2181,8 +2250,10 @@ fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
     let mut scope = Scope::new(id, info());
     scope.generation = 1;
     scope.files.insert(KEY.into(), checkpoint(state));
-    scope.save_shard(&path, shard_id(KEY), 1).unwrap();
-    save_scope(&path, SOURCE, &scope).unwrap();
+    scope
+        .save_shard(&path, shard_id(KEY), 1, |_, _| {})
+        .unwrap();
+    save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
     e.index.scope_generations.insert(id.into(), 1);
     e.index.owed_windows.insert(id.into());
 }
@@ -2468,8 +2539,8 @@ fn damaged_later_shard_bounds_mask_retries_without_touching_receipts() {
     let id = shard_id(&other);
     let (_, state) = counted();
     scope.files.insert(other, checkpoint(&state));
-    scope.save_shard(&path, id, 1).unwrap();
-    save_scope(&path, SOURCE, &scope).unwrap();
+    scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
+    save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
     let manifest = std::fs::read(&path).unwrap();
     let first = path.with_extension(format!("s{:03}.1.zst", id.min(shard_id(KEY))));
     let healthy = std::fs::read(&first).unwrap();
@@ -2546,8 +2617,8 @@ fn counted_writes_match_atomic_bytes_on_retry_and_refresh() {
         if pass == 2 {
             // The ordinary stale upload rewrites an existing frozen ack.
             assert_eq!(stats.session_writes.ack_packed, stats.state_bytes);
-            assert!(stats.session_writes.frozen > 0);
-            assert!(stats.session_writes.receipts > 0);
+            assert!(stats.session_writes.frozen_uncompressed > 0);
+            assert!(stats.session_writes.receipts_uncompressed > 0);
         }
         if pass == 1 {
             assert!(stats.session_days(SOURCE).contains(" feature_bytes=0 "));
@@ -2602,6 +2673,50 @@ fn fresh_worker_retries_owed_scope_without_source() {
 }
 
 #[test]
+fn successful_saves_count_before_verification_but_failed_saves_do_not() {
+    let e = Example::new(|_| {});
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    let id = shard_id(KEY);
+    scope.load_shard(&path, id).unwrap();
+    let counts = serde_json::to_vec(&scope.files[KEY].parse.counts)
+        .unwrap()
+        .len() as u64;
+    let file = path.with_extension(format!("s{id:03}.2.zst"));
+    let saved = e.dir.join("saved");
+    let mut stats = SourceStats::default();
+    // Move the committed bytes out of the way before the hash read-back.
+    let result = scope.save_shard(&path, id, 2, |packed, bytes| {
+        stats.shard_write(false)(packed, bytes);
+        fs::rename(&file, &saved).unwrap();
+    });
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(scope.shards[&id].generation, 1);
+    assert_eq!(stats.state_bytes, fs::metadata(saved).unwrap().len());
+    assert_eq!(stats.session_writes.counts_shared_uncompressed, counts);
+    let line = stats.session_days(SOURCE);
+    fs::create_dir(&file).unwrap();
+    assert!(scope
+        .save_shard(&path, id, 2, stats.shard_write(false))
+        .is_err());
+    assert_eq!(stats.session_days(SOURCE), line);
+
+    // The totals save succeeds even if the manifest rename fails.
+    let blocked = e.dir.join("manifest.json");
+    fs::create_dir(&blocked).unwrap();
+    let mut bytes = 0;
+    assert!(save_scope(&blocked, SOURCE, &scope, &mut bytes).is_err());
+    assert_eq!(
+        bytes,
+        fs::metadata(blocked.with_extension("totals.1.zst"))
+            .unwrap()
+            .len()
+    );
+}
+
+#[test]
 fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     let e = Example::new(|_| {});
     let path = scope_path(&e.dir, SOURCE, SCOPE);
@@ -2615,12 +2730,12 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     let mut second = cp.parse.counts[0].clone();
     second.destination = "b".into();
     cp.parse.counts.push(second);
-    scope.save_shard(&path, id, 2).unwrap();
+    scope.save_shard(&path, id, 2, |_, _| {}).unwrap();
     let original = scope.shards.clone();
     let cp = scope.files.get_mut(KEY).unwrap();
     cp.offset = 120;
     cp.parse.counts[1].units.get_mut(&10).unwrap().1.head[0] = 4;
-    scope.save_shard(&path, id, 3).unwrap();
+    scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
     logout(&e.dir);
     let run = Run {
         clock: &Default::default(),
@@ -2656,6 +2771,13 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     assert_eq!(cp.parse.counts[0].destination, "b");
     assert_eq!(cp.parse.counts[0].units[&10].1.head[0], 1);
     assert!(stats.state_bytes > 0);
+    let packed = fs::metadata(path.with_extension(format!("s{id:03}.3.zst")))
+        .unwrap()
+        .len();
+    let counts = serde_json::to_vec(&cp.parse.counts).unwrap().len();
+    assert_eq!(stats.session_days(SOURCE), format!(
+        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 counts={{}}"
+    ));
     drop(guard);
     std::fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();
     assert!(e
