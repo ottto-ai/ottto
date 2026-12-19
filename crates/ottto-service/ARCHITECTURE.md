@@ -887,10 +887,17 @@ At each due pass start, around each hint fetch and before confirmation, the
 worker samples the Mac's clock. Under the composition directory lock, it
 saves each rise immediately by syncing a temporary file, renaming it
 and syncing the directory. The stored mark never decreases. Legacy install
-and run marks are ignored. A missing or corrupt mark or a leftover temporary
-mark file makes the clock bound unknown. The worker waits for usable server
-time, counts `clock_recovered` and raises the mark to at least that time plus
-24 hours before removing leftover files and syncing the directory.
+and run marks are ignored. With no mark or temporary file, the worker
+checks both products' install records and indexes for counting history
+under the same lock. A counting era in either index rules out first use.
+If an index or install record is missing,
+any remaining scope files for that product also rule it out.
+On first use, the worker immediately saves the local sample and counts
+`clock_first_install`, even at pass start before fetching a hint.
+A missing mark with prior or uncertain history, a corrupt mark or a
+leftover temporary file requires recovery. The worker waits for usable
+server time, counts `clock_recovered` and raises the mark to at least that
+time plus 24 hours before removing leftover files and syncing the directory.
 
 Each failed clock sample counts `clock_unreadable`, including lock, scan,
 read, write, cleanup and sync errors. An unreadable mark stays untouched.

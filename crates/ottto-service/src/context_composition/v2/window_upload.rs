@@ -3,8 +3,8 @@ use super::checkpoint::{
     file_identity, install_path, read_json, write_json, Index, InstallRecord, ParseState,
 };
 use super::file::{LineSink, Source};
-use super::harvest::{state_dir, Mode, Run, SourceStats};
-use super::scope::{scope_path, Scope, ScopeInfo, ShardRef};
+use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
+use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
 use crate::context_counter::{DaySums, Window};
 use crate::snapshot_client::{
@@ -532,23 +532,22 @@ fn clock_temp(name: &str) -> bool {
     pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
 }
 
-// Invalid JSON has no mark. An I/O error may hide a valid higher mark.
-fn read_clock(path: &Path) -> io::Result<Option<i64>> {
+// A dangling link is unreadable, not absent.
+fn absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
+// Return the mark and whether the file was absent. Invalid JSON needs recovery.
+fn read_clock(path: &Path) -> io::Result<(Option<i64>, bool)> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            // A dangling link is an unreadable mark, not an absent one.
-            return match fs::symlink_metadata(path) {
-                Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(None),
-                _ => Err(e),
-            };
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound && absent(path) => return Ok((None, true)),
         Err(e) => return Err(e),
     };
     match serde_json::from_reader::<_, ClockMark>(io::BufReader::new(file)) {
-        Ok(mark) => Ok(Some(mark.nanos)),
+        Ok(mark) => Ok((Some(mark.nanos), false)),
         Err(e) if e.is_io() => Err(e.into()),
-        Err(_) => Ok(None),
+        Err(_) => Ok((None, false)),
     }
 }
 
@@ -568,7 +567,7 @@ impl PassClock {
     ) -> Result<ClockSample> {
         let now = i64::try_from(now)?;
         let path = dir.join(CLOCK_FILE);
-        let previous = read_clock(&path)?;
+        let (previous, missing) = read_clock(&path)?;
         let mut leftovers = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -578,6 +577,11 @@ impl PassClock {
         }
         let mark = match previous {
             Some(old) if leftovers.is_empty() => old.max(now),
+            // The first pass may end without a hint. Persist its high like any later rise.
+            None if missing && leftovers.is_empty() && first_install(dir) => {
+                stats.count("clock_first_install", 1);
+                now
+            }
             _ => {
                 let Some(server) = server else {
                     return Ok(ClockSample::Unknown);
@@ -601,7 +605,74 @@ impl PassClock {
     }
 }
 
+// Read only the counting fields into memory, even for a large ordinary pin index.
+fn unused_index(dir: &Path, source: Source, installed: bool) -> bool {
+    #[derive(Deserialize)]
+    struct History {
+        schema: u32,
+        window_check_era: Option<u64>,
+        window_check: Option<(u64, i64)>,
+        #[serde(default)]
+        last_window_ms: u64,
+        owed_windows: Option<serde::de::IgnoredAny>,
+    }
+    let path = index_path(dir, source);
+    match read_json::<History>(&path) {
+        // restore_check records the era whenever counting starts, even with labels off.
+        Ok(Some(index)) => {
+            if index.schema != super::STATE_SCHEMA
+                || index.window_check_era.is_some()
+                || index.window_check.is_some()
+                || index.last_window_ms != 0
+                || index.owed_windows.is_some()
+            {
+                return false;
+            }
+            if installed {
+                return true;
+            }
+        }
+        Ok(None) if absent(&path) => {}
+        _ => return false,
+    }
+    // A scope can commit before the index. With either witness missing,
+    // reject orphaned state by filename without opening any shards.
+    let scopes = dir.join("scopes");
+    let Ok(mut entries) = fs::read_dir(&scopes) else {
+        return absent(&scopes);
+    };
+    let prefix = scope_file_stem(source, "");
+    entries.all(|entry| {
+        entry.is_ok_and(|e| {
+            !e.file_name()
+                .as_encoded_bytes()
+                .starts_with(prefix.as_bytes())
+        })
+    })
+}
+
+fn first_install(dir: &Path) -> bool {
+    [Source::Claude, Source::Codex].into_iter().all(|source| {
+        let path = install_path(dir, source.label());
+        let installed = match read_json::<InstallRecord>(&path) {
+            Ok(Some(saved)) if saved.gate.unused() => true,
+            Ok(None) if absent(&path) => false,
+            _ => return false,
+        };
+        unused_index(dir, source, installed)
+    })
+}
+
 impl Gate {
+    fn unused(&self) -> bool {
+        // observe_at records every destination in latest, even with labels off.
+        // Logout and account switches keep that history.
+        self.latest.is_empty()
+            && self.labels_confirmed_at.is_none()
+            && !self.counting()
+            && !self.confirmed
+    }
+
     // Existing installations from before session-day counting only have a
     // schema and cutoff. Give them a durable era before granting any reads.
     fn ensure_era(&mut self) -> std::io::Result<bool> {
