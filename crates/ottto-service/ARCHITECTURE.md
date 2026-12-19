@@ -889,8 +889,11 @@ saves each rise immediately by syncing a temporary file, renaming it
 and syncing the directory. The stored mark never decreases. Legacy install
 and run marks are ignored. A missing or corrupt mark or a leftover temporary
 mark file makes the clock bound unknown. The worker waits for usable server
-time, counts `clock_recovered` and raises the mark to at least that time plus
-24 hours before removing leftover files and syncing the directory.
+time. If no mark or temporary file exists, neither product has a destination
+or label history and the clocks agree within ten minutes, it saves the later
+time and counts `clock_first_install`. Otherwise it counts `clock_recovered`
+and raises the mark to at least server time plus 24 hours before removing
+leftover files and syncing the directory.
 
 Each failed clock sample counts `clock_unreadable`, including lock, scan,
 read, write, cleanup and sync errors. An unreadable mark stays untouched.

@@ -464,6 +464,7 @@ pub(super) fn mark_committed(path: &Path, generation: u64, stats: &mut SourceSta
 }
 
 const CLOCK_LEAD_LIMIT_NS: i64 = 24 * 60 * 60 * 1_000_000_000;
+const FIRST_INSTALL_SKEW_NS: u64 = 10 * 60 * 1_000_000_000;
 const CLOCK_FILE: &str = "wall-clock.json";
 
 #[derive(Serialize, Deserialize)]
@@ -532,23 +533,22 @@ fn clock_temp(name: &str) -> bool {
     pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
 }
 
-// Invalid JSON has no mark. An I/O error may hide a valid higher mark.
-fn read_clock(path: &Path) -> io::Result<Option<i64>> {
+// A dangling link is unreadable, not absent.
+fn absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
+// Return the mark and whether the file was absent. Invalid JSON needs recovery.
+fn read_clock(path: &Path) -> io::Result<(Option<i64>, bool)> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            // A dangling link is an unreadable mark, not an absent one.
-            return match fs::symlink_metadata(path) {
-                Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(None),
-                _ => Err(e),
-            };
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound && absent(path) => return Ok((None, true)),
         Err(e) => return Err(e),
     };
     match serde_json::from_reader::<_, ClockMark>(io::BufReader::new(file)) {
-        Ok(mark) => Ok(Some(mark.nanos)),
+        Ok(mark) => Ok((Some(mark.nanos), false)),
         Err(e) if e.is_io() => Err(e.into()),
-        Err(_) => Ok(None),
+        Err(_) => Ok((None, false)),
     }
 }
 
@@ -563,12 +563,12 @@ impl PassClock {
         &self,
         dir: &Path,
         now: i128,
-        server: Option<i64>,
+        hint: Option<(i64, Source, &Gate)>,
         stats: &mut SourceStats,
     ) -> Result<ClockSample> {
         let now = i64::try_from(now)?;
         let path = dir.join(CLOCK_FILE);
-        let previous = read_clock(&path)?;
+        let (previous, missing) = read_clock(&path)?;
         let mut leftovers = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -579,11 +579,20 @@ impl PassClock {
         let mark = match previous {
             Some(old) if leftovers.is_empty() => old.max(now),
             _ => {
-                let Some(server) = server else {
+                let Some((server, source, gate)) = hint else {
                     return Ok(ClockSample::Unknown);
                 };
-                stats.count("clock_recovered", 1);
-                clock_limit(server).max(previous.unwrap_or(i64::MIN))
+                if missing
+                    && leftovers.is_empty()
+                    && now.abs_diff(server) <= FIRST_INSTALL_SKEW_NS
+                    && gate.first_install(dir, source)
+                {
+                    stats.count("clock_first_install", 1);
+                    now.max(server)
+                } else {
+                    stats.count("clock_recovered", 1);
+                    clock_limit(server).max(previous.unwrap_or(i64::MIN))
+                }
             }
         };
         if previous != Some(mark) {
@@ -602,6 +611,28 @@ impl PassClock {
 }
 
 impl Gate {
+    fn first_install(&self, dir: &Path, source: Source) -> bool {
+        // observe_at records every destination in latest, even with labels off.
+        // Logout and account switches keep that history.
+        let unused = |gate: &Gate| {
+            gate.latest.is_empty()
+                && gate.labels_confirmed_at.is_none()
+                && !gate.counting()
+                && !gate.confirmed
+        };
+        let other = match source {
+            Source::Claude => Source::Codex,
+            Source::Codex => Source::Claude,
+        };
+        let path = install_path(dir, other.label());
+        unused(self)
+            && match read_json::<InstallRecord>(&path) {
+                Ok(Some(saved)) => unused(&saved.gate),
+                Ok(None) => absent(&path),
+                Err(()) => false,
+            }
+    }
+
     // Existing installations from before session-day counting only have a
     // schema and cutoff. Give them a durable era before granting any reads.
     fn ensure_era(&mut self) -> std::io::Result<bool> {
@@ -768,7 +799,7 @@ impl Gate {
         });
         let mut dirty = gate.ensure_era().ok()?;
         let now = clock().unix_timestamp_nanos();
-        let result = samples.sample_locked(dir, now, server, stats);
+        let result = samples.sample_locked(dir, now, server.map(|at| (at, source, &*gate)), stats);
         let sample = samples.record(result, stats);
         // An out-of-range sample still has to apply settings such as opt-out.
         let now = now.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
