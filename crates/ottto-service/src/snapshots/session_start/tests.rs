@@ -326,14 +326,65 @@ fn copied_and_compacted_claude_sessions_keep_only_the_owned_opening() {
     let owned = rows("owned.jsonl", opening);
     assert_eq!(
         owned,
-        json!([{"server":"docs","full_count":1,"full_chars":100}])
+        json!([{"server":"docs","full_count":1,"full_chars":100,"instructions_chars":0}])
     );
     assert_eq!(
         rows("fresh-replacement.jsonl", fresh_replacement),
-        json!([{"server":"later","full_count":1,"full_chars":json_units(&replacement_tool)}])
+        json!([{"server":"later","full_count":1,"full_chars":json_units(&replacement_tool),
+            "instructions_chars":0}])
     );
     assert_eq!(rows("compacted.jsonl", compacted), owned);
     assert_eq!(rows("copied.jsonl", inherited), Value::Null);
+}
+
+/// [regress] An image or document in request 1's user prompt keeps the
+/// split: the prompt counts its text only and the blocks are counted apart,
+/// also across a checkpoint (the opening-settings fact). A prompt without
+/// them sends no count, and media outside a user message still refuses it.
+#[test]
+fn request_one_media_blocks_keep_the_split() {
+    use crate::durable_tail_codec::{Dec, Durable, Enc};
+    let text = json!({"type":"text", "text":"look"});
+    let start = |role: &str, content: Vec<Value>| {
+        let mut state = SessionStartState::default();
+        for line in [
+            json!({"type":"api-request-shape", "shapeHash":"s", "shape":{"tools":[]}}),
+            json!({"type":"api-request-blob", "hash":"blob",
+                "message":{"role":role, "content":content}}),
+            json!({"type":"api-request", "shapeHash":"s", "tail":["blob"]}),
+        ] {
+            state.observe_claude_line(&line, 0, None);
+        }
+        let body = Enc::count_write(1 << 20, |e| state.put(e)).unwrap();
+        let fact = Enc::count_write(1 << 20, |e| state.put_opening_fact(e)).unwrap();
+        let mut restored = SessionStartState::take(&mut Dec::new(&body)).unwrap();
+        let mut d = Dec::new(&fact);
+        restored
+            .take_opening_fact(&mut d, state.has_mcp_schemas())
+            .unwrap();
+        if state.has_start_media_blocks() {
+            restored.take_start_media_blocks(&mut d).unwrap();
+        }
+        d.finish().unwrap();
+        let start = restored.finish(true, None, CLAUDE_PARTS_METHOD, None, None, None);
+        serde_json::to_value(start).unwrap()
+    };
+    for (content, prompt) in [
+        (vec![json!({"type":"image"}), text.clone()], 4),
+        (vec![text.clone(), json!({"type":"document"})], 4),
+        (vec![json!({"type":"image"})], 0),
+    ] {
+        let start = start("user", content);
+        assert_eq!(start["start_parts_method"], CLAUDE_PARTS_METHOD, "{start}");
+        assert_eq!(start["start_chars_prompt"], prompt, "{start}");
+        assert_eq!(start["start_prompt_media_blocks"], 1, "{start}");
+    }
+    let plain = start("user", vec![text.clone()]);
+    assert_eq!(plain["start_chars_prompt"], 4);
+    assert!(plain.get("start_prompt_media_blocks").is_none());
+    let system = start("system", vec![json!({"type":"image"})]);
+    assert!(system.get("start_parts_method").is_none(), "{system}");
+    assert!(system.get("start_prompt_media_blocks").is_none());
 }
 
 /// Unknown, never 0, when request 1 is not fully recorded: no shape record,
@@ -414,6 +465,39 @@ fn mcp_schemas_survive_a_checkpoint_across_request_one() {
         .expect("measured");
     assert_eq!(start.start_chars_tools, Some(212));
     assert_eq!(start.start_chars_mcp_schemas, None);
+
+    // A user image in request 1. One pass keeps the split and its count. A
+    // v1 checkpoint (an older build) after the shape cannot keep the count,
+    // so the resumed request 1 sends no split rather than one without it.
+    let mut image_lines = lines.clone();
+    image_lines[3]["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "image"}));
+    let finish = |state: SessionStartState| {
+        state
+            .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
+            .unwrap_or_default()
+    };
+    let mut one_pass = SessionStartState::default();
+    observe(&mut one_pass, &image_lines[..6]);
+    let start = finish(one_pass);
+    assert_eq!(start.start_parts_method, Some(CLAUDE_PARTS_METHOD));
+    assert_eq!(start.start_prompt_media_blocks, Some(1));
+    let mut early = SessionStartState::default();
+    observe(&mut early, &image_lines[..3]);
+    early.mcp_schemas = None;
+    let early_body = Enc::count_write(1 << 20, |e| early.put(e)).unwrap();
+    let early_fact = Enc::count_write(1 << 20, |e| early.put_opening_fact(e)).unwrap();
+    let mut resumed = SessionStartState::take(&mut Dec::new(&early_body)).unwrap();
+    let mut d = Dec::new(&early_fact);
+    resumed.take_opening_fact(&mut d, false).unwrap();
+    d.finish().unwrap();
+    observe(&mut resumed, &image_lines[3..6]);
+    let start = finish(resumed);
+    assert_eq!(start.start_parts_method, None);
+    assert_eq!(start.start_chars_prompt, None);
+    assert_eq!(start.start_prompt_media_blocks, None);
 }
 
 #[test]
@@ -2763,6 +2847,17 @@ impl SessionStartState {
 
     pub(in crate::snapshots) fn set_mcp_schemas_for_test(&mut self, chars: Option<u64>) {
         self.mcp_schemas = chars;
+    }
+
+    /// A measured request 1 with `blocks` image and document blocks.
+    pub(in crate::snapshots) fn set_start_media_blocks_for_test(&mut self, blocks: u64) {
+        self.parts_closed = true;
+        self.parts_unmeasurable = false;
+        self.start_media_blocks = blocks;
+    }
+
+    pub(in crate::snapshots) fn start_media_blocks_for_test(&self) -> u64 {
+        self.start_media_blocks
     }
 
     pub(in crate::snapshots) fn mcp_schemas_for_test(&self) -> Option<u64> {

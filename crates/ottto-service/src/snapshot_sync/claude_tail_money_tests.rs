@@ -9,6 +9,8 @@ mod tests {
     #[cfg(unix)]
     mod claude_mcp_image_start;
     mod codex_desktop_start;
+    #[cfg(unix)]
+    mod folder_admission;
     pub(in super::super) mod witness_upgrade;
 }
 pub(super) use self::tests::witness_upgrade as witness_upgrade_fixtures;
@@ -44,6 +46,7 @@ pub(super) fn corpus(name: &str) -> Corpus {
         base,
         root,
         support,
+        additional_roots: Vec::new(),
         births: BTreeMap::new(),
     }
 }
@@ -61,6 +64,10 @@ pub(super) fn input_clock(path: &Path) {
 /// Save the exact synthetic JSONL inputs, separately from emitted bodies.
 /// CI compares these too: a generator drift cannot masquerade as reader drift.
 fn save_inputs(c: &Corpus) {
+    save_inputs_as(c, c.base.file_name().unwrap().as_ref());
+}
+
+fn save_inputs_as(c: &Corpus, name: &Path) {
     fn walk(base: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -82,9 +89,7 @@ fn save_inputs(c: &Corpus) {
     assert!(!files.is_empty());
     if let Some(out) = std::env::var_os("OTTTO_MONEY_EQUIVALENCE_OUTPUT") {
         std::fs::create_dir_all(&out).unwrap();
-        let path = PathBuf::from(out)
-            .join(c.base.file_name().unwrap())
-            .with_extension("inputs");
+        let path = PathBuf::from(out).join(name).with_extension("inputs");
         let mut saved = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1211,13 +1216,8 @@ fn other_page_with_slots(
     slots: &[(String, String, usize)],
     before_finalize: impl FnOnce(&[SnapshotItem]),
 ) -> (ScanIndex, SourceScanResult, (usize, usize, usize)) {
-    let (mut index, mut scan, modes) = scanner.scan_other(
-        source,
-        std::slice::from_ref(&c.root),
-        &c.support,
-        prior,
-        true,
-    );
+    let (mut index, mut scan, modes) =
+        scanner.scan_other(source, &c.roots(), &c.support, prior, true);
     index.bind_session_accounts_with_mixed(
         source,
         "e2-synthetic-machine",

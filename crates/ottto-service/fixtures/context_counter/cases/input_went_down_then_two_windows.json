@@ -1,0 +1,106 @@
+{
+ "about": "Measured input that went down, a compaction with no reported size, and a second window in the same day's unit.",
+ "events": [
+  {
+   "reply": [
+    1797501600000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    200,
+    null,
+    null
+   ]
+  },
+  {
+   "reply": [
+    1797501601000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    150,
+    null,
+    null
+   ]
+  },
+  {
+   "compacted": [
+    null,
+    1797501602000
+   ]
+  },
+  {
+   "reply": [
+    1797501603000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    80,
+    null,
+    null
+   ]
+  },
+  "close"
+ ],
+ "expect": {
+  "units": [
+   {
+    "day": "2026-12-17",
+    "requests": 3,
+    "unmeasured_requests": 0,
+    "windows_started": 2,
+    "start_input_sum": 280,
+    "compactions": 1,
+    "compaction_input_sum": 150,
+    "unplaced_tokens": 0,
+    "removed_tokens": 50,
+    "suspect_requests": 0,
+    "rows": [
+     [
+      "opening",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      200,
+      0,
+      200,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      200
+     ],
+     [
+      "opening",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      80,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501603000,
+      80
+     ]
+    ],
+    "tools": []
+   }
+  ]
+ }
+}

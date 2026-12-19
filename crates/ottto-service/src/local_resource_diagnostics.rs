@@ -2339,7 +2339,7 @@ pub(crate) fn rotate_service_log_if_due() {
     stderr_rotation::rotate_while_running();
 }
 
-/// Content-free allocator launch configuration, called once before serving.
+/// Content-free allocator settings and heap layout support, logged once before serving.
 pub fn log_startup_resources() {
     let setting = |name: &str| {
         let value = std::env::var_os(name);
@@ -2359,6 +2359,7 @@ pub fn log_startup_resources() {
             "malloc_large_cache": large_cache,
             "malloc_space_efficient_set": space_efficient_set,
             "malloc_space_efficient": space_efficient,
+            "layout_supported": crate::heap_layout_bound::layout_supported(),
         }),
     );
     // The shutdown row is process-wide; a captured unit test only checks startup.
@@ -2754,7 +2755,7 @@ pub(crate) fn burn_thread_cpu(target_us: u64) -> u64 {
 mod tests {
     mod thread_cpu;
 
-    /// [behaviour] Startup settings use the versioned content-free diagnostic carrier.
+    /// [behaviour] The startup row reports allocator settings and this build's heap layout support.
     #[test]
     fn startup_resources_use_the_shared_carrier() {
         let (_, rows) = super::capture(super::log_startup_resources);
@@ -2765,7 +2766,11 @@ mod tests {
         assert_eq!(row["stage"], "startup");
         assert_eq!(row["source"], "unknown");
         let counts = row["counts"].as_object().unwrap();
-        assert_eq!(counts.len(), 4);
+        assert_eq!(counts.len(), 5);
+        assert_eq!(
+            counts["layout_supported"].as_bool(),
+            Some(crate::heap_layout_bound::layout_supported())
+        );
         for prefix in ["malloc_large_cache", "malloc_space_efficient"] {
             assert!(counts[&format!("{prefix}_set")].is_boolean());
             let value = &counts[prefix];

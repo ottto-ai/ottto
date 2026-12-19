@@ -1,0 +1,874 @@
+//! Synthetic lines through both handlers, with a checkpoint after each line.
+use super::*;
+use crate::context_composition::v2::{
+    checkpoint::{CopiedMode, SavedItem},
+    claude, codex,
+};
+use crate::context_counter::CallStatus;
+use serde_json::{json, Value};
+
+fn read(
+    source: Source,
+    lines: impl IntoIterator<Item = String>,
+    labels: bool,
+    copied: CopiedMode,
+) -> DaySums {
+    read_since(source, lines, labels, copied, 0, 1, true)
+}
+
+fn read_since(
+    source: Source,
+    lines: impl IntoIterator<Item = String>,
+    labels: bool,
+    copied: CopiedMode,
+    since: i128,
+    confirmed: i64,
+    checkpoint: bool,
+) -> DaySums {
+    let (mut index, mut state) = enabled();
+    index.gate.current.labels_on_since = Some(since);
+    state.counts[0].labels_on_since = Some(since);
+    index.gate.labels_confirmed_at = Some(confirmed);
+    state.counts[0].labels_confirmed_at = Some(confirmed);
+    state.copied = copied;
+    state.counts[0].withheld = !labels;
+    with_sink(|out| {
+        for (n, line) in lines.into_iter().enumerate() {
+            match source {
+                Source::Claude => claude::handle_line(out, &mut state, line.as_bytes()),
+                Source::Codex => codex::handle_line(out, &mut state, line.as_bytes()),
+            }
+            if !checkpoint {
+                continue;
+            }
+            let offset = n as u64 + 1;
+            state = save(&mut state, offset, offset);
+            index
+                .begin_counts(
+                    &mut state,
+                    Mode::Forward,
+                    offset,
+                    offset + 1,
+                    None,
+                    offset + 1,
+                    100,
+                )
+                .unwrap();
+        }
+        assert_eq!(out.stats.bad_lines, 0);
+    });
+    finish(&mut state.counts, 99, true);
+    let mut units = state.counts.remove(0).units;
+    assert_eq!(units.len(), 1);
+    units.pop_first().unwrap().1 .1
+}
+
+fn finish_claude(lines: impl IntoIterator<Item = Value>) -> DaySums {
+    read(
+        Source::Claude,
+        lines.into_iter().map(|v| v.to_string()),
+        true,
+        CopiedMode::Own,
+    )
+}
+
+fn row<'a>(
+    r: &'a DaySums,
+    part: &str,
+) -> &'a (
+    Key,
+    crate::context_counter::Model,
+    crate::context_counter::Cells,
+) {
+    r.windows
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .find(|(key, ..)| &*key.0 == part)
+        .unwrap_or_else(|| panic!("missing {part} in {r:?}"))
+}
+fn reply(id: &str, input: u64) -> Value {
+    json!({"type":"assistant","timestamp":"2026-01-01T00:00:00.123Z",
+        "message":{"id":id,"usage":{"input_tokens":input},"content":[]}})
+}
+
+fn bash() -> Value {
+    let mut line = reply("first", 60);
+    line["message"]["content"] = json!([{"type":"tool_use","id":"call","name":"Bash",
+        "input":{"command":"git status --short"}}]);
+    line
+}
+
+fn result(text: &str) -> Value {
+    json!({"type":"user","timestamp":"2026-01-01T00:00:00.124Z","message":{"content":[
+        {"type":"tool_result","tool_use_id":"call","content":text}]}})
+}
+
+#[test]
+fn bash_call_and_result_balance_with_reply_text_and_thinking() {
+    let mut first = bash();
+    first["message"]["usage"] = json!({"input_tokens":60,"cache_read_input_tokens":30,
+        "cache_creation_input_tokens":10,"output_tokens":12,
+        "output_tokens_details":{"thinking_tokens":2}});
+    let blocks = first["message"]["content"].as_array_mut().unwrap();
+    blocks.push(json!({"type":"thinking","thinking":"sample"}));
+    blocks.push(json!({"type":"text","text":"done"}));
+    let r = finish_claude([first, result("clean"), reply("second", 140)]);
+    assert_eq!((r.head[0], r.head[3]), (2, 100));
+    assert_eq!(row(&r, "thinking").2[1], 2);
+    assert_eq!(row(&r, "reply_text").2[1], 1);
+    for (part, calls, length, tokens) in [("tool_call_text", 0, 9, 9), ("git", 1, 2, 28)] {
+        let (key, _, cells) = row(&r, part);
+        assert_eq!(key.1.as_deref(), Some("Bash"));
+        assert_eq!(key.2.as_deref(), Some("git status"));
+        assert_eq!((cells[0], cells[2], cells[1]), (calls, length, tokens));
+    }
+}
+
+#[test]
+fn result_without_a_usable_time_keeps_builtin_counts_and_only_closed_list_commands() {
+    for at in [Value::Null, json!("bad")] {
+        for (script, part, expected) in [
+            ("git status --short", "git", "git status"),
+            ("private_program --flag", "other_commands", "other"),
+        ] {
+            let mut call = bash();
+            call["message"]["content"][0]["input"]["command"] = json!(script);
+            let mut line = result("clean");
+            line["timestamp"] = at.clone();
+            let r = finish_claude([call, line, reply("second", 140)]);
+            assert_eq!(row(&r, "tool_call_text").0 .2.as_deref(), Some(expected));
+            let (key, _, cells) = row(&r, part);
+            assert_eq!(key.1.as_deref(), Some("Bash"));
+            assert_eq!(key.2.as_deref(), Some(expected));
+            assert_eq!(cells[0], 1);
+            assert!(!json!(r).to_string().contains("private_program"));
+        }
+    }
+}
+
+#[test]
+fn saved_command_name_is_the_name_on_the_result_row() {
+    // The open call keeps only the fixed name; the result's key is built
+    // from that saved name, so it must come back unchanged.
+    let mut mismatches = Vec::new();
+    for (script, expected) in [
+        ("cat notes.txt", "cat"),
+        ("grep -n word notes.txt", "grep"),
+        ("sed -n 1,5p notes.txt", "sed"),
+        ("python3 run.py", "python3"),
+        ("head -3 notes.txt", "head"),
+        ("tail -3 notes.txt", "tail"),
+        ("ls", "ls"),
+        ("find . -name notes.txt", "find"),
+        ("rg word", "rg"),
+        ("wc -l notes.txt", "wc"),
+        ("awk '{print}' notes.txt", "awk"),
+        ("jq . data.json", "jq"),
+        ("curl -s https://example.com", "curl"),
+        ("echo done", "echo"),
+        ("date", "date"),
+        ("ps aux", "ps"),
+        ("sort notes.txt", "sort"),
+        ("diff a.txt b.txt", "diff"),
+        ("cargo check", "cargo"),
+        ("npm test", "npm"),
+        ("docker ps", "docker"),
+        ("tee out.txt", "tee"),
+        ("which cargo", "which"),
+        ("git show HEAD", "git show"),
+        ("git log -3", "git log"),
+        ("git frobnicate", "git other"),
+        ("gh pr view 1", "gh pr"),
+        ("gh frobnicate", "gh other"),
+        ("./tool --flag", "other"),
+    ] {
+        let mut call = bash();
+        call["message"]["content"][0]["input"]["command"] = json!(script);
+        let r = finish_claude([call, result("clean")]);
+        let on_call = row(&r, "tool_call_text").0 .2.as_deref();
+        let on_result = r.windows[0]
+            .1
+            .iter()
+            .find(|item| item.2[0] == 1)
+            .unwrap()
+            .0
+             .2
+            .as_deref();
+        if (on_call, on_result) != (Some(expected), Some(expected)) {
+            mismatches.push(format!("{script}: call {on_call:?}, result {on_result:?}"));
+        }
+    }
+    assert_eq!(mismatches, Vec::<String>::new());
+}
+
+#[test]
+fn repeated_reply_updates_output_and_leaves_result_for_next_request() {
+    let mut last = reply("first", 60);
+    last["message"]["usage"]["output_tokens"] = json!(8);
+    let r = finish_claude([bash(), result("clean"), last, reply("second", 80)]);
+    assert_eq!(r.head[0], 2);
+    assert_eq!(row(&r, "tool_call_text").2[1], 8);
+    assert_eq!(row(&r, "git").2[1], 12);
+}
+
+#[test]
+fn replayed_request_counts_as_suspect() {
+    let mut first = reply("first", 100);
+    first["timestamp"] = json!("2026-01-01T01:00:00.123Z");
+    let r = finish_claude([first, reply("second", 120), reply("second", 120)]);
+    assert_eq!((r.head[0], r.head[8]), (2, 1));
+}
+#[test]
+fn synthetic_reply_adds_no_request_or_items() {
+    let mut synthetic = bash();
+    synthetic["message"]["model"] = json!("<synthetic>");
+    synthetic["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"notice"}));
+    let r = finish_claude([reply("own", 10), synthetic]);
+    assert_eq!(r, finish_claude([reply("own", 10)]));
+}
+
+#[test]
+fn only_a_reported_error_without_a_rejection_marks_a_failure() {
+    let decision = ("permissionDecision", json!({"decision":"reject"}));
+    let typed = ("toolUseResult", json!("User rejected tool use"));
+    let other = ("toolUseResult", json!("Error: sample"));
+    for (error, marker, failed, unknown) in [
+        (Some(true), None, 1, 0),
+        (Some(true), Some(decision), 0, 0),
+        (Some(true), Some(typed), 0, 0),
+        (Some(true), Some(other), 1, 0),
+        (Some(false), None, 0, 0),
+        (None, None, 0, 0),
+    ] {
+        let mut line = result("error");
+        if let Some(error) = error {
+            line["message"]["content"][0]["is_error"] = json!(error);
+        }
+        if let Some((field, value)) = marker {
+            line[field] = value;
+        }
+        let r = finish_claude([bash(), line]);
+        let item = row(&r, "git").2;
+        assert_eq!((item[0], item[4], item[7]), (1, failed, unknown));
+    }
+}
+
+#[test]
+fn persisted_output_counts_only_the_hidden_remainder() {
+    let r = finish_claude([
+        bash(),
+        result("<persisted-output>\nOutput too large (40.0KB)"),
+    ]);
+    let item = row(&r, "git").2;
+    assert_eq!((item[2], item[5], item[6]), (11, 1, 10_240 - 11));
+}
+
+#[test]
+fn persisted_output_uses_only_the_raw_preview_head() {
+    let marker = "<persisted-output>";
+    let size = "Output too large (1.5 MB)";
+    for (text, cut, full) in [
+        (format!("{marker}{size}"), 1, 393_216_u64),
+        (format!("{marker}{}{size}", "é".repeat(130)), 1, 0),
+        (format!("{}{marker}{size}", "x".repeat(39)), 0, 0),
+    ] {
+        let r = finish_claude([bash(), result(&text)]);
+        let item = row(&r, "git").2;
+        assert_eq!((item[5], item[6]), (cut, full.saturating_sub(item[2])));
+    }
+}
+
+fn read_file(path: &str) -> Value {
+    let mut first = bash();
+    first["message"]["content"][0] =
+        json!({"type":"tool_use","name":"Read","id":"call","input":{"file_path":path}});
+    first
+}
+
+#[test]
+fn file_type_set_only_on_file_tool_parts() {
+    let r = finish_claude([
+        read_file("/work/source.TSX"),
+        result("content"),
+        reply("two", 100),
+    ]);
+    assert_eq!(row(&r, "file_tool").0 .3.as_deref(), Some("tsx"));
+    assert_eq!(row(&r, "tool_call_text").0 .3, None);
+    let wire = json!(r.wire_rows());
+    assert!(!wire.to_string().contains("source"));
+    assert_eq!(wire[0][3], "tsx");
+    let r = finish_claude([bash(), result("ok")]);
+    assert_eq!(row(&r, "git").0 .3, None);
+}
+
+#[test]
+fn file_type_closed_list_and_other() {
+    let extensions="rs py ts tsx js jsx mjs json md mdx yml yaml toml go java kt swift sh zsh sql html css scss txt csv xml lock cfg ini env rb php c h cc cpp hpp m mm proto graphql tf ipynb log";
+    for ext in extensions.split_ascii_whitespace() {
+        let r = finish_claude([read_file(&format!("/work/example.{ext}")), result("")]);
+        assert_eq!(row(&r, "file_tool").0 .3.as_deref(), Some(ext));
+    }
+    for (path, expected) in [
+        ("/work/no_extension", "none"),
+        ("/work/.hidden", "none"),
+        ("/work/file.secret", "other"),
+    ] {
+        let r = finish_claude([read_file(path), result("")]);
+        assert_eq!(row(&r, "file_tool").0 .3.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn images_counted_once_per_key_and_kept_by_producing_tool() {
+    let mut output = result("");
+    output["message"]["content"][0]["content"] = json!([{"type":"image"},{"type":"image"}]);
+    let mut copy = output.clone();
+    copy["type"] = json!("api-request-blob");
+    let r = finish_claude([
+        read_file("/work/sample.png"),
+        output,
+        copy,
+        reply("two", 4000),
+        reply("three", 4100),
+    ]);
+    let (key, _, cells) = row(&r, "file_tool");
+    assert_eq!(key.1.as_deref(), Some("Read"));
+    assert_eq!((cells[0], cells[10]), (1, 2));
+    let rows = json!(r.wire_rows());
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.iter().filter(|r| r[16] == 2).count(), 1);
+    assert!(rows.iter().all(|r| r[15].is_number()));
+    assert!(rows
+        .iter()
+        .filter(|r| r[0] != "file_tool")
+        .all(|r| r.as_array().unwrap().len() == 16));
+}
+
+#[test]
+fn loaded_tools_skip_deferred_and_mask_at_count_time() {
+    let name = "mcp__browser__navigate";
+    let shape = json!({"type":"api-request-shape","shape":{"tools":[{"name":"Read"},{"name":name},{"name":"Bash","defer_loading":true}]}});
+    let mut call = bash();
+    call["message"]["content"][0]["name"] = json!(name);
+    let lines = [shape, call, result("done")];
+    let r = read(
+        Source::Claude,
+        lines.iter().map(Value::to_string),
+        false,
+        CopiedMode::Own,
+    );
+    assert_eq!(r.tools.len(), 2);
+    assert!(r.tools.iter().any(|t| &*t.0 == "other"));
+    assert!(!json!(r).to_string().contains("browser"));
+}
+
+#[test]
+fn compaction_measures_its_own_input_and_starts_another_window() {
+    let mut next = reply("second", 20);
+    next["timestamp"] = json!("2026-01-01T00:00:02Z");
+    let r = finish_claude([
+        reply("first", 100),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","compactMetadata":{"preTokens":120}}),
+        json!({"type":"user","isCompactSummary":true,"parentUuid":"boundary","message":{"content":"summary"}}),
+        next,
+    ]);
+    assert_eq!(r.windows.len(), 2);
+    assert_eq!(&r.head[..6], &[3, 0, 2, 120, 1, 120]);
+    assert_eq!(row(&r, "compaction_summary").2[2], 2);
+}
+
+#[test]
+fn inherited_records_add_nothing_to_the_window() {
+    let mut lines = vec![
+        bash(),
+        result("clean"),
+        json!({"type":"system","subtype":"compact_boundary"}),
+    ];
+    for line in &mut lines {
+        line["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"});
+    }
+    lines.push(reply("own", 10));
+    assert_eq!(finish_claude(lines), finish_claude([reply("own", 10)]));
+}
+/// A line's time: `second` seconds into a fixed minute.
+fn at(second: u32) -> String {
+    format!("2026-12-01T10:00:{second:02}.000Z")
+}
+
+fn item(second: u32, payload: Value) -> String {
+    json!({"timestamp": at(second), "type": "response_item", "payload": payload}).to_string()
+}
+
+fn event(second: u32, payload: Value) -> String {
+    json!({"timestamp": at(second), "type": "event_msg", "payload": payload}).to_string()
+}
+
+/// A request's measured record, keys in the order Codex writes them.
+fn usage(second: u32, ordinal: u64, input: u64, output: u64, thinking: u64) -> String {
+    format!(
+        r#"{{"timestamp":"{}","ordinal":{ordinal},"type":"token_usage_record","payload":{}}}"#,
+        at(second),
+        usage_payload(input, 0, output, thinking)
+    )
+}
+
+/// The same record with its type after its payload, as another writer could
+/// order it: the line-head check does not see it.
+fn usage_type_last(second: u32, ordinal: u64, input: u64, cached: u64) -> String {
+    format!(
+        r#"{{"payload":{},"timestamp":"{}","ordinal":{ordinal},"type":"token_usage_record"}}"#,
+        usage_payload(input, cached, 10, 0),
+        at(second)
+    )
+}
+
+fn usage_payload(input: u64, cached: u64, output: u64, thinking: u64) -> String {
+    json!({"usage":{"input_tokens":input,"cached_input_tokens":cached,"cache_write_input_tokens":0,
+        "output_tokens":output,"reasoning_output_tokens":thinking,"total_tokens":input + output}})
+    .to_string()
+}
+
+fn says(second: u32, text: &str) -> String {
+    item(
+        second,
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}),
+    )
+}
+
+fn cell(second: u32, call_id: &str) -> String {
+    item(
+        second,
+        json!({"type":"custom_tool_call","name":"exec","call_id":call_id,"input":"const r = await tools.exec_command({});","status":"completed"}),
+    )
+}
+
+fn cell_output(second: u32, call_id: &str, blocks: &[&str]) -> String {
+    let blocks: Vec<Value> = blocks
+        .iter()
+        .map(|text| json!({"type":"input_text","text":text}))
+        .collect();
+    item(
+        second,
+        json!({"type":"custom_tool_call_output","call_id":call_id,"output":blocks}),
+    )
+}
+
+fn inner(second: u32, item: Value) -> String {
+    event(second, json!({"type":"item_completed","item":item}))
+}
+
+fn command(script: &str, output: &str) -> Value {
+    json!({"type":"CommandExecution","id":"i","command":["/bin/zsh","-lc",script],"cwd":"/work","parsed_cmd":[],"aggregated_output":output,"exit_code":0,"status":"completed"})
+}
+
+fn with(mut item: Value, key: &str, value: Value) -> Value {
+    item[key] = value;
+    item
+}
+
+fn codex_days(lines: impl IntoIterator<Item = String>) -> DaySums {
+    read(Source::Codex, lines, true, CopiedMode::Own)
+}
+
+#[test]
+fn nameless_results_cannot_reveal_calls_or_inner_items_from_before_opt_in() {
+    let boundary = OffsetDateTime::parse(&at(3), &Rfc3339)
+        .unwrap()
+        .unix_timestamp_nanos();
+    check_origin_permissions(boundary, 1, &at(1), &at(2));
+    check_origin_permissions(
+        boundary - 300_000_000_000,
+        boundary.try_into().unwrap(),
+        &at(1),
+        &at(2),
+    );
+}
+
+#[test]
+fn future_dated_calls_and_inner_items_stay_masked_after_restore() {
+    let future = (OffsetDateTime::now_utc() + time::Duration::days(1))
+        .format(&Rfc3339)
+        .unwrap();
+    check_origin_permissions(0, 1, &future, &future);
+}
+
+fn check_origin_permissions(since: i128, confirmed: i64, call_at: &str, inner_at: &str) {
+    let mut first = bash();
+    first["timestamp"] = json!(call_at);
+    first["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type":"tool_use","id":"hidden","name":"private_call","input":{}
+        }));
+    let mut results = result("clean");
+    results["timestamp"] = json!(at(4));
+    results["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type":"tool_result","tool_use_id":"hidden","content":"done"
+        }));
+    let claude = [
+        first,
+        results,
+        with(reply("next", 200), "timestamp", json!(at(5))),
+    ]
+    .map(|v| v.to_string());
+    let codex = [
+        item(
+            1,
+            json!({"type":"function_call","name":"private_call","call_id":"hidden","arguments":"{}"}),
+        ).replace(&at(1), call_at),
+        item(
+            1,
+            json!({"type":"function_call","name":"exec_command","call_id":"shell","arguments":r#"{"cmd":"git status"}"#}),
+        ).replace(&at(1), call_at),
+        // Only the enclosing call qualifies.
+        cell(3, "cell"),
+        usage(3, 1, 100, 20, 0),
+        inner(
+            2,
+            json!({"type":"McpToolCall","server":"private_server","tool":"private_inner"}),
+        ).replace(&at(2), inner_at),
+        cell_output(4, "cell", &["done"]),
+        cell_output(4, "hidden", &["done"]),
+        cell_output(4, "shell", &["clean"]),
+        usage(5, 2, 300, 0, 0),
+    ];
+    for (source, lines, builtin, masked) in [
+        (Source::Claude, claude.as_slice(), "Bash", 1),
+        (Source::Codex, codex.as_slice(), "exec_command", 2),
+    ] {
+        for checkpoint in [false, true] {
+            let sums = read_since(
+                source,
+                lines.iter().cloned(),
+                true,
+                CopiedMode::Own,
+                since,
+                confirmed,
+                checkpoint,
+            );
+            assert_eq!(sums.head[0], 2);
+            assert!(!json!(sums).to_string().contains("private_"));
+            let rows = sums.windows.iter().flat_map(|(_, rows)| rows);
+            let calls = |tool: &str| {
+                rows.clone()
+                    .filter(|(key, ..)| key.1.as_deref() == Some(tool))
+                    .map(|(_, _, cells)| cells[0])
+                    .sum::<u64>()
+            };
+            assert_eq!(calls("other"), masked);
+            assert_eq!(calls(builtin), 1);
+            assert_eq!(row(&sums, "git").0 .2.as_deref(), Some("git status"));
+        }
+    }
+}
+
+#[test]
+fn codex_inner_outputs_whole_are_exact() {
+    for (text, whole) in [
+        ("prefix αβγδ output other true", true),
+        ("αβγδ output oth", false),
+    ] {
+        let r = codex_days([
+            json!({"type":"turn_context","payload":{"model":"model-a"}}).to_string(),
+            cell(1, "c1"),
+            usage(2, 1, 100, 12, 2),
+            inner(3, command("git status", "αβγδ")),
+            inner(3, command("rg needle", "other")),
+            cell_output(4, "c1", &[text]),
+            says(5, "done"),
+            usage(6, 2, 200, 0, 0),
+        ]);
+        assert_eq!(r.head[0], 2);
+        assert_eq!(row(&r, "thinking").2[1], 2);
+        let mut total = 0;
+        let mut calls = 0;
+        for (part, name) in [("git", "git status"), ("search", "rg")] {
+            let (key, model, cells) = row(&r, part);
+            assert_eq!(key.2.as_deref(), Some(name));
+            assert_eq!(model.as_deref(), Some("model-a"));
+            assert_eq!(cells[9], if whole { cells[1] } else { 0 });
+            total += cells[1];
+            calls += cells[0];
+        }
+        assert_eq!((total, calls), (88, 1));
+    }
+}
+
+#[test]
+fn overlapping_inner_outputs_are_not_whole() {
+    let r = codex_days([
+        cell(1, "c1"),
+        usage(2, 1, 10, 0, 0),
+        inner(3, command("git status", "same")),
+        inner(3, command("rg needle", "same")),
+        cell_output(4, "c1", &["same"]),
+        usage(5, 2, 30, 0, 0),
+    ]);
+    assert_eq!(row(&r, "git").2[9], 0);
+}
+
+#[test]
+fn codex_cut_status_and_hidden_tokens() {
+    let kept = "Warning: truncated output (original token count: 5000)\n\nabc";
+    let r = codex_days([
+        cell(1, "c1"),
+        usage(2, 1, 100, 0, 0),
+        inner(
+            3,
+            with(command("rg needle", "matches"), "status", json!("failed")),
+        ),
+        cell_output(4, "c1", &[kept]),
+        usage(5, 2, 200, 0, 0),
+    ]);
+    let cells = row(&r, "search").2;
+    assert_eq!(
+        &cells[4..8],
+        &[1, 1, 5000 - kept.len().div_ceil(4) as u64, 0]
+    );
+}
+
+#[test]
+fn copied_usage_and_event_copies_add_no_requests() {
+    let r = read(
+        Source::Codex,
+        [
+            usage(1, 4, 900, 10, 0),
+            usage(2, 10, 100, 10, 0),
+            usage_type_last(3, 11, 150, 120),
+        ],
+        true,
+        CopiedMode::BeforeOrdinal(10),
+    );
+    assert_eq!((r.head[0], r.head[3]), (2, 100));
+    let r = codex_days([
+        says(1, "done"),
+        usage(2, 1, 120, 10, 0),
+        event(
+            3,
+            json!({"type":"agent_message","content":[{"type":"text","text":"done"}]}),
+        ),
+    ]);
+    assert_eq!(r.head[0], 1);
+}
+
+#[test]
+fn codex_compaction_installs_loaded_tools_once() {
+    let r=codex_days([usage(1,1,500,10,0),
+        json!({"timestamp":at(2),"type":"compacted","payload":{"replacement_history":[
+        {"type":"additional_tools","tools":[{"name":"mcp__browser","tools":[{"name":"navigate"},{"name":"skip","defer_loading":true}]}]}]}}).to_string(),
+        event(3,json!({"type":"context_compacted"})),usage(4,2,100,10,0)]);
+    assert_eq!(&r.head[..6], &[2, 0, 2, 600, 1, 500]);
+    assert_eq!(r.tools.len(), 1);
+    assert_eq!(&*r.tools[0].0, "browser/navigate");
+    assert_eq!(r.tools[0].2, 1);
+}
+
+#[test]
+fn codex_connector_uses_product_and_status() {
+    let r = codex_days([
+        cell(1, "c1"),
+        usage(2, 1, 200, 10, 0),
+        inner(
+            3,
+            json!({"type":"McpToolCall","server":"codex_apps","tool":"github_fetch_file","appName":"GitHub","status":"declined"}),
+        ),
+        cell_output(4, "c1", &["declined"]),
+        usage(5, 2, 230, 0, 0),
+    ]);
+    let (key, _, cells) = row(&r, "connector");
+    assert_eq!(key.1.as_deref(), Some("GitHub/fetch_file"));
+    assert_eq!((cells[0], cells[4], cells[7]), (1, 0, 0));
+}
+
+#[test]
+fn disabled_counter_saves_no_new_fields() {
+    let mut state = ParseState::default();
+    with_sink(|out| {
+        claude::handle_line(out, &mut state, bash().to_string().as_bytes());
+        assert!(state.open_calls["call"].command.is_none());
+        codex::handle_line(out, &mut state, cell(1, "c1").as_bytes());
+        codex::handle_line(out, &mut state, inner(3, command("ls", "test")).as_bytes());
+    });
+    assert!(state.counts.is_empty());
+    let written = json!(state.open_calls["c1"].items).to_string();
+    assert!(!written.contains("status") && !written.contains("fingerprint"));
+    assert!(!json!(StoredParse::from_state(&state))
+        .to_string()
+        .contains("labels"));
+}
+
+#[test]
+fn saved_items_without_a_status_load_as_unknown() {
+    let old = r#"[{"Command":{"cwd":null,"command":"ls","parsed":[],"output_chars":2}},
+        {"Mcp":{"server":"notes","tool":"search","output_chars":3}}]"#;
+    let items: Vec<SavedItem> = serde_json::from_str(old).unwrap();
+    assert!(matches!(
+        &items[0],
+        SavedItem::Command {
+            status: CallStatus::Unknown,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &items[1],
+        SavedItem::Mcp {
+            status: CallStatus::Unknown,
+            app: None,
+            ..
+        }
+    ));
+    // Nothing new is written for them, so an earlier build reads it back.
+    let written = serde_json::to_string(&items).unwrap();
+    assert!(!written.contains("status") && !written.contains("app"));
+}
+
+#[test]
+fn codex_image_view_keeps_images_after_an_inner_command() {
+    let r = codex_days([
+        cell(1, "c1"),
+        usage(2, 1, 100, 10, 0),
+        inner(3, command("rg needle", "yes")),
+        inner(3, json!({"type":"ImageView","path":"/work/hidden.png"})),
+        item(
+            4,
+            json!({"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"yes"},{"type":"input_image"}]}),
+        ),
+        usage(5, 2, 2000, 0, 0),
+    ]);
+    let (key, _, cells) = row(&r, "file_tool");
+    assert_eq!(key.1.as_deref(), Some("view_image"));
+    assert_eq!(key.3.as_deref(), Some("other"));
+    assert_eq!((cells[0], cells[10]), (1, 1));
+    assert_eq!(row(&r, "search").2[10], 0);
+    assert!(!json!(r.wire_rows()).to_string().contains("hidden"));
+}
+
+#[test]
+fn codex_no_inner_items_keeps_combined_names_across_resume() {
+    let script = "git status --short && rg private_pattern";
+    for payload in [
+        json!({"type":"function_call","name":"exec_command","call_id":"id","arguments":json!({"cmd":script}).to_string()}),
+        json!({"type":"custom_tool_call","name":"exec","call_id":"id","input":format!("await tools.exec_command({{cmd:'{script}'}})")}),
+    ] {
+        let lines = [
+            item(1, payload),
+            usage(2, 1, 100, 10, 0),
+            cell_output(3, "id", &["matches"]),
+            usage(4, 2, 220, 0, 0),
+        ];
+        let masked = read(Source::Codex, lines.clone(), false, CopiedMode::Own);
+        for part in ["tool_call_text", "git + search"] {
+            assert_eq!(row(&masked, part).0 .2.as_deref(), Some("git status + rg"));
+        }
+        let r = codex_days(lines);
+        let (key, _, cells) = row(&r, "git + search");
+        assert_eq!(key.2.as_deref(), Some("git status + rg"));
+        assert_eq!((cells[0], cells[1], cells[9]), (1, 110, 110));
+        assert!(!json!(r.wire_rows()).to_string().contains("private_pattern"));
+    }
+}
+
+#[test]
+fn codex_screen_capture_is_kept_by_the_computer_tool() {
+    let r = codex_days([
+        cell(1, "c1"),
+        usage(2, 1, 100, 10, 0),
+        inner(3, command("rg needle", "yes")),
+        inner(
+            3,
+            json!({"type":"McpToolCall","server":"computer_use","tool":"screenshot","status":"completed"}),
+        ),
+        item(
+            4,
+            json!({"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"yes"},{"type":"input_image"}]}),
+        ),
+        usage(5, 2, 2000, 0, 0),
+    ]);
+    let (key, _, cells) = row(&r, "screenshots");
+    assert_eq!(key.1.as_deref(), Some("computer_use/screenshot"));
+    assert_eq!((cells[0], cells[10]), (1, 1));
+}
+
+#[test]
+fn codex_model_is_checked_after_checkpoint_restore() {
+    let r = codex_days([
+        json!({"type":"turn_context","payload":{"model":"unsafe\nmodel"}}).to_string(),
+        usage(1, 1, 100, 10, 0),
+    ]);
+    let (sums, hidden) = Receipt::default().project(&r);
+    assert_eq!(hidden, 1);
+    assert_eq!(row(&sums, "opening").1, None);
+}
+
+#[test]
+fn waiting_counter_opens_only_for_an_owned_compaction() {
+    let (_, mut state) = enabled();
+    state.counts[0].window = None;
+    with_sink(|out| {
+        let mut boundary = json!({"type":"system","subtype":"compact_boundary","uuid":"first","forkedFrom":{"sessionId":"parent","messageUuid":"copy"}});
+        claude::handle_line(out, &mut state, boundary.to_string().as_bytes());
+        assert!(state.counts[0].window.is_none());
+        boundary.as_object_mut().unwrap().remove("forkedFrom");
+        boundary["uuid"] = json!("second");
+        claude::handle_line(out, &mut state, boundary.to_string().as_bytes());
+        assert!(state.counts[0].window.is_some());
+    });
+}
+
+#[test]
+fn checkpointed_partial_line_resumes_once() {
+    use crate::context_composition::v2::file::read_lines;
+    let dir = ScratchDir::new("resume-counted-line");
+    let path = dir.join(KEY);
+    let first = format!("{}\n", reply("first", 10));
+    let text = format!("{first}{}\n", reply("second", 20));
+    std::fs::write(&path, &text).unwrap();
+    let (mut index, mut state) = enabled();
+    state.copied = CopiedMode::Own;
+    let mut offset = 0;
+    let partial = text.len() as u64 - 3;
+    for (n, end) in [partial, partial, text.len() as u64]
+        .into_iter()
+        .enumerate()
+    {
+        if n > 0 {
+            index
+                .begin_counts(
+                    &mut state,
+                    Mode::Forward,
+                    offset,
+                    end,
+                    None,
+                    n as u64 + 1,
+                    100,
+                )
+                .unwrap();
+        }
+        offset = with_sink(|out| {
+            read_lines(
+                File::open(&path).unwrap(),
+                offset,
+                end,
+                Source::Claude,
+                &mut state,
+                out,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+            .offset
+        });
+        state = save(&mut state, n as u64 + 1, offset);
+        assert_eq!(offset, if n == 2 { text.len() } else { first.len() } as u64);
+        assert_eq!(
+            state.counts[0].units.values().next().unwrap().1.head[0],
+            if n == 2 { 2 } else { 1 }
+        );
+    }
+}

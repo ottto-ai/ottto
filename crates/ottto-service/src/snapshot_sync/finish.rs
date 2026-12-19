@@ -1576,6 +1576,8 @@ pub(super) fn finish_sync_source(
     // (counted request positions never refuse a body), authority around a
     // fresh relay token, Codex joins, then the exact ACK (validated by the
     // client before it returns).
+    let page_folders = std::mem::take(&mut scan_result.folders);
+    let labels_current = std::cell::Cell::new(true);
     let upload_checked = |request: &SnapshotBatchRequest<&SnapshotItem>,
                           enforce_head_cas: bool|
      -> Result<crate::snapshot_client::SnapshotBatchResponse> {
@@ -1593,6 +1595,13 @@ pub(super) fn finish_sync_source(
                     enforce_head_cas,
                     identity_item_cap,
                     trimmed_items,
+                    || {
+                        if !labels_current.get() || !page_folders.has_labels(request.items()) {
+                            return None;
+                        }
+                        labels_current.set(page_folders.current(source, home));
+                        labels_current.get().then_some(&page_folders)
+                    },
                 )
             },
         )

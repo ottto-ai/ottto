@@ -120,9 +120,9 @@ impl ScopeResolver for GitScopeResolver {
 }
 
 /// Immutable generation files keep the previous manifest valid until commit.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ShardRef {
-    generation: u64,
+    pub(super) generation: u64,
     sha: String,
 }
 
@@ -468,6 +468,68 @@ impl Scope {
         )?;
         let sha = file_sha(&file)?;
         self.shards.insert(id, self::ShardRef { generation, sha });
+        Ok(bytes)
+    }
+
+    /// Called under the worker lease before staging the first replacement.
+    /// Only canonical shards newer than every manifest reference can be
+    /// abandoned writes. Keep totals and older generations until verification.
+    pub(super) fn begin_masks(&self, path: &Path) -> Result<u64, ()> {
+        let dir = path.parent().ok_or(())?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).ok_or(())?;
+        let published = self
+            .shards
+            .values()
+            .map(|r| r.generation)
+            .fold(self.generation, u64::max);
+        let mut highest = published;
+        for (file, id, generation) in generation_files(dir, stem) {
+            highest = highest.max(generation);
+            if generation > published
+                && let Some(id) = id
+                && self.shards.contains_key(&id)
+                && file == shard_path(path, id, generation)
+            {
+                std::fs::remove_file(file).map_err(|_| ())?;
+            }
+        }
+        highest.checked_add(1).ok_or(())
+    }
+
+    /// Only the checkpoint names changed. Keep the composition generation,
+    /// pins and totals untouched. The worker holds its exclusive scan lease.
+    pub(super) fn publish_masks(
+        &mut self,
+        path: &Path,
+        source: Source,
+        generation: u64,
+    ) -> Result<u64, ()> {
+        let mut manifest = read_json::<StoredScope>(path)?.ok_or(())?;
+        if manifest.schema != STATE_SCHEMA
+            || manifest.agent != source.label()
+            || manifest.scope_id != self.scope_id
+            || manifest.generation != self.generation
+        {
+            return Err(());
+        }
+        let changed = self
+            .shards
+            .iter()
+            .filter_map(|(&id, r)| (r.generation == generation).then_some(id))
+            .collect::<Vec<_>>();
+        if !self.verify_shards(path, changed).is_empty() {
+            return Err(());
+        }
+        manifest.shards = self.shards.clone();
+        let bytes = write_json(path, &manifest).map_err(|_| ())?;
+        let saved = read_json::<StoredScope>(path)?.ok_or(())?;
+        if saved.shards != self.shards
+            || saved.totals != manifest.totals
+            || !verify_commit(path, source, self)
+        {
+            return Err(());
+        }
+        self.clean_shards(path);
         Ok(bytes)
     }
 

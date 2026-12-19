@@ -768,15 +768,6 @@ pub(in crate::control) fn auth_switch_account(
     // in-memory switch state.
     let identity_reservation = reserve_identity_mutation()?;
     let staged = daemon.take_staged_account_switch(claim_code)?;
-    if staged.relay_device_credential_preparation_id.is_none() {
-        disconnect_previous_binding_best_effort(
-            daemon,
-            staged
-                .relay_device
-                .as_ref()
-                .map(|device| device.device_id.as_str()),
-        );
-    }
     match install_staged_account_switch(daemon, &staged, &identity_reservation) {
         Ok(response) => Ok(response),
         Err(error) => {
@@ -868,19 +859,26 @@ fn install_staged_account_switch(
                 &pending_store,
             )?
         };
-        // Only now may the old local/cloud binding be disconnected: every
-        // earlier failure cut retained usable old authority.
-        disconnect_previous_binding_best_effort(
-            daemon,
-            Some(confirmed_pending.device.device_id.as_str()),
-        );
         Some((confirmed_pending, candidate_secret))
     } else {
         None
     };
+    // Only disconnect after confirmation. Token refresh can take the setup
+    // lock, so release the directory lock during the cloud call and fence
+    // any pass which restarted in the meantime before installing credentials.
+    drop(crate::context_composition::window_credential_change(false));
+    let incoming = modern_credential
+        .as_ref()
+        .map(|(pending, _)| &pending.device)
+        .or(staged.relay_device.as_ref());
+    disconnect_previous_binding_best_effort(
+        daemon,
+        incoming.map(|device| device.device_id.as_str()),
+    );
+    let _binding_lock = lock_setup_run_binding();
+    identity_reservation.validate_locked()?;
+    let _windows = crate::context_composition::finish_window_switch();
     if let Some((pending, candidate_secret)) = modern_credential.as_ref() {
-        let _binding_lock = lock_setup_run_binding();
-        identity_reservation.validate_locked()?;
         let claim = pending
             .claim_commit
             .as_ref()
@@ -922,8 +920,6 @@ fn install_staged_account_switch(
         request_snapshot_sync_after_device_registration(daemon);
         return Ok(response);
     }
-    let _binding_lock = lock_setup_run_binding();
-    identity_reservation.validate_locked()?;
     // The MCP tool-name catalog's consent ends with the old account, before
     // any credential is reset.
     let _ =
@@ -2017,6 +2013,7 @@ pub(in crate::control) fn auth_reset(
             forget_installation,
         )
         .or_state_poisoned()?;
+        let _windows = crate::context_composition::window_credential_change(true);
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
             retain_prior_device_credential_for_logout()?;
