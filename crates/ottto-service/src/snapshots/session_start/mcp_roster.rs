@@ -1181,8 +1181,12 @@ impl McpRoster {
         for row in &mut rows.rows {
             let metrics = &mut row.metrics;
             if full_measured {
-                metrics.full_count.get_or_insert(0);
-                metrics.full_chars.get_or_insert(0);
+                // Past a roster limit a full tool may have been dropped, so a
+                // row without full metrics is unknown there, not 0.
+                if !names_saturated {
+                    metrics.full_count.get_or_insert(0);
+                    metrics.full_chars.get_or_insert(0);
+                }
                 if instructions_known {
                     metrics.instructions_chars.get_or_insert(0);
                 }
@@ -1415,6 +1419,18 @@ impl Durable for McpRoster {
 }
 
 impl SessionStartState {
+    pub(in crate::snapshots) fn has_tool(&self, name: &str) -> bool {
+        self.mcp_roster.as_ref().is_some_and(|roster| {
+            !roster.names_saturated && roster.hashes.binary_search(&name_hash(name)).is_ok()
+        })
+    }
+
+    pub(in crate::snapshots) fn has_opening_namespace(&self, name: &str) -> bool {
+        self.mcp_roster.as_ref().is_some_and(|roster| {
+            roster.world_tools && !roster.names_saturated && roster.listed(name)
+        })
+    }
+
     pub(in crate::snapshots) fn enable_mcp_roster(&mut self) {
         self.mcp_roster = Some(Box::default());
     }
@@ -1661,12 +1677,6 @@ impl SessionStartState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    impl LocalRosterRows {
-        pub(in crate::snapshots::session_start) fn complete_for_test(&self) -> bool {
-            self.complete
-        }
-    }
 
     /// [format] Only readable labels leave the Mac. These are the shared
     /// admission test cases, including the boundary and synthetic IDs.

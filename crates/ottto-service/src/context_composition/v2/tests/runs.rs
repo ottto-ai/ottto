@@ -1,8 +1,12 @@
 //! The run gate, the run record, run health and upload metrics.
 
-use super::super::checkpoint::Backlog;
+use super::super::checkpoint::{Backlog, RunRecord};
 use super::super::health::{self, HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
 use super::*;
+
+fn begin_run(dir: &Path, now: OffsetDateTime) -> anyhow::Result<Option<RunRecord>> {
+    harvest::begin_run(dir, now, &Default::default())
+}
 
 /// A file created after the install, so its first run reads it whole as
 /// new bytes.
@@ -19,7 +23,7 @@ fn whole_file(env: &Env, name: &str, now: OffsetDateTime) -> PathBuf {
 // -------------------------------------------------------------------------
 
 /// The server's run-health request fields (it refuses any other).
-const SERVER_FIELDS: [&str; 20] = [
+const SERVER_FIELDS: [&str; 21] = [
     "agent_source",
     "machine_id",
     "run_date",
@@ -40,6 +44,7 @@ const SERVER_FIELDS: [&str; 20] = [
     "checkpoint_restarts",
     "worker_timeouts",
     "worker_failures",
+    "replay_suspect_requests",
 ];
 
 fn sample_stats() -> SourceStats {
@@ -58,6 +63,12 @@ fn sample_stats() -> SourceStats {
         files_quarantined: 2,
         agent_resets: 0,
         checkpoint_restarts: 5,
+        lines: LineStats {
+            replay_suspect_requests: 7,
+            ..Default::default()
+        },
+        // Suspects from re-reading whole files stay on the pass log.
+        replay_suspect_reread: 11,
         ..Default::default()
     }
 }
@@ -107,6 +118,7 @@ fn health_body_has_exactly_the_server_fields() {
             "checkpoint_restarts": 5,
             "worker_timeouts": 0,
             "worker_failures": 1,
+            "replay_suspect_requests": 7,
         })
     );
     // Out-of-range counts are held at the server's bounds, never refused.
@@ -117,6 +129,7 @@ fn health_body_has_exactly_the_server_fields() {
         cpu_seconds: u64::MAX,
         duration_ms: u64::MAX,
         agent_resets: u64::MAX,
+        replay_suspect_requests: u64::MAX,
         ..entry
     };
     let body = health::body(&huge, day, "m", WorkerCounts::default()).unwrap();
@@ -126,6 +139,7 @@ fn health_body_has_exactly_the_server_fields() {
     assert_eq!(body["cpu_seconds"], 10_000_000);
     assert_eq!(body["duration_ms"], 7 * 24 * 60 * 60 * 1000);
     assert_eq!(body["agent_resets"], i32::MAX);
+    assert_eq!(body["replay_suspect_requests"], i32::MAX);
 }
 
 #[derive(Default)]

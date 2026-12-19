@@ -98,6 +98,12 @@
     },
     {
       "kind": "tiered",
+      "model": "gpt-6-3-astra",
+      "raw_model": "gpt-6.3-astra",
+      "tokens": 272000
+    },
+    {
+      "kind": "tiered",
       "model": "gpt-6-2-sol",
       "raw_model": "openai/gpt-6.2-sol-2026-11-17",
       "tokens": 272000
@@ -178,6 +184,12 @@
       "kind": "analysis",
       "model": "claude-fable-5-1",
       "raw_model": "claude-fable-5-1",
+      "tokens": 200000
+    },
+    {
+      "kind": "analysis",
+      "model": "claude-fable-5-2",
+      "raw_model": "claude-fable-5-2",
       "tokens": 200000
     },
     {
@@ -274,6 +286,11 @@
     },
     {
       "kind": "tiered",
+      "model": "gpt-6-3-astra",
+      "tokens": 272000
+    },
+    {
+      "kind": "tiered",
       "model": "gpt-6-rosalind",
       "tokens": 272000
     },
@@ -290,6 +307,11 @@
     {
       "kind": "analysis",
       "model": "claude-fable-5-1",
+      "tokens": 200000
+    },
+    {
+      "kind": "analysis",
+      "model": "claude-fable-5-2",
       "tokens": 200000
     },
     {

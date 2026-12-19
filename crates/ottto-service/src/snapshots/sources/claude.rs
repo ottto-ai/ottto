@@ -217,7 +217,8 @@ mod native_lines {
             let host_dispatch = input
                 .source
                 .title
-                .and_then(|metadata| acc.t3_dispatch(input.path, metadata.t3_dispatch.as_deref()));
+                .and_then(|metadata| acc.t3_dispatch(input.path, metadata.t3_dispatch.as_deref()))
+                .or_else(|| acc.conductor_claude(input.path));
             (
                 FinishFacts {
                     host_dispatch,

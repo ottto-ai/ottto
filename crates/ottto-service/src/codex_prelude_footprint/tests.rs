@@ -446,6 +446,7 @@ fn skill_line_o200k_counts_survive_feed_and_wire() {
     assert_eq!(selected_home, codex_home);
     let build = |skill_tokens: Option<&SkillTokenCounts>| {
         build_request(RequestInputs {
+            login: None,
             prelude: &prelude,
             skill_tokens,
             workspace: &workspace,
@@ -532,6 +533,7 @@ fn request_carries_sizes_and_no_text() {
         ..CodexPrelude::default()
     };
     let request = build_request(RequestInputs {
+        login: None,
         prelude: &prelude,
         skill_tokens: None,
         workspace: &workspace,
@@ -605,6 +607,7 @@ fn request_labels_need_a_fetched_hint_that_allows_them() {
     let request = |labels_enabled: bool| {
         serde_json::to_value(
             build_request(RequestInputs {
+                login: None,
                 prelude: &prelude,
                 skill_tokens: None,
                 workspace: &workspace,
@@ -856,6 +859,7 @@ fn observed(rows: &[Value]) -> CodexPrelude {
 }
 fn request_json(prelude: &CodexPrelude, home: &Path, workspace: &Path) -> Option<Vec<u8>> {
     build_request(RequestInputs {
+        login: None,
         prelude,
         skill_tokens: None,
         workspace,
@@ -1620,6 +1624,7 @@ fn measured_deferred_block_has_one_owner_and_a_stable_footprint_digest() {
     ] {
         let build = |prelude| {
             let mut request = build_request(RequestInputs {
+                login: None,
                 prelude,
                 skill_tokens: None,
                 workspace: &workspace,
@@ -1660,5 +1665,231 @@ fn measured_deferred_block_has_one_owner_and_a_stable_footprint_digest() {
             request_content_hash_for_request(&corrected).unwrap(),
             request_content_hash_for_request(&next).unwrap(),
         );
+    }
+}
+
+/// [off=main] Only the live contract adds a complete home block. Neither
+/// the configuration identity nor the upload decision depends on it.
+#[test]
+fn login_fields_on_the_prelude_wire() {
+    use crate::agent_status::CodexHomeBinding;
+    use crate::snapshot_client::decode_activity_hint;
+    use crate::snapshot_roots::folders::codex_folders;
+
+    let home = ScratchDir::new("footprint-login");
+    let slot = format!("codex_slot_{}", "a".repeat(32));
+    let dir = home.join(&slot).join("home");
+    fs::create_dir_all(&dir).unwrap();
+    let auth = dir.join("auth.json");
+    fs::write(&auth, "{}").unwrap();
+    let bindings = [CodexHomeBinding {
+        home: dir.clone(),
+        account_identifier_hash: "b".repeat(64),
+        workspace_identifier_hash: "c".repeat(64),
+        auth_modified_at: fs::metadata(&auth).unwrap().modified().unwrap(),
+    }];
+    let folders = codex_folders(&home, std::iter::once(Ok((slot.clone(), dir.clone()))))
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    let root = home.join("repo");
+    fs::create_dir_all(root.join(".claude")).unwrap();
+    fs::write(root.join(".claude/CLAUDE.md"), "nested").unwrap();
+    fs::write(root.join("CLAUDE.md"), "root").unwrap();
+    let config = r#"project_doc_fallback_filenames = ["CLAUDE.md"]"#.parse().unwrap();
+    let prelude = CodexPrelude {
+        started_at: Some(1_792_310_400),
+        context_window: Some(200_000),
+        ..Default::default()
+    };
+    let base = build_request(RequestInputs {
+        login: None,
+        prelude: &prelude,
+        skill_tokens: None,
+        workspace: &root,
+        identity: resolve_repository_identity(&root, false),
+        machine_id: "fixture",
+        labels_enabled: false,
+        codex_home: &dir,
+        home: &home,
+        salt: None,
+    })
+    .unwrap();
+    let measure = |labels, document: Option<&DocumentMut>, path: &Path| {
+        login::Capture {
+            folders: &folders,
+            shared_root: false,
+            labels,
+        }
+        .measure(document, &root, &home, path, |path| {
+            login::verified_pair(&bindings, path)
+        })
+    };
+    let contract = json!("codex_footprint_login.v1");
+    for (version, labels, enabled) in [
+        (Value::Null, true, false),
+        (json!(true), true, false),
+        (json!("codex_footprint_login.v2"), true, false),
+        (contract.clone(), false, true),
+        (contract, true, true),
+    ] {
+        let hint = decode_activity_hint(json!({
+            "source":"codex", "server_time":"2026-01-01T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"2026-01-01T00:05:00Z",
+            "workspace_labels_enabled":labels, "codex_footprint_login_contract":version
+        }))
+        .unwrap();
+        let mut body = base.clone();
+        if hint.codex_footprint_login_enabled {
+            body.codex_login = measure(
+                SnapshotUploadPolicy::from_hint(&hint).names(),
+                Some(&config),
+                &dir,
+            );
+        }
+        let cached = serde_json::to_value(hint).unwrap();
+        assert!(cached.get("codex_footprint_login_enabled").is_none());
+        assert!(cached.get("codex_footprint_login_contract").is_none());
+        assert_eq!(
+            request_content_hash_for_request(&base).unwrap(),
+            request_content_hash_for_request(&body).unwrap()
+        );
+        if !enabled {
+            assert_eq!(
+                serde_json::to_vec(&body).unwrap(),
+                serde_json::to_vec(&base).unwrap()
+            );
+            continue;
+        }
+        let mut expected = serde_json::to_value(&base).unwrap();
+        expected["config_root_id"] = json!(slot);
+        expected["fallback_reads_claude_md"] = json!(true);
+        expected["root_claude_md_bytes"] =
+            json!({"CLAUDE.md":4,".claude/CLAUDE.md":6,"CLAUDE.local.md":0});
+        if labels {
+            expected["home_label"] = json!(format!("~/{slot}/home"));
+            expected["account_identifier_hash"] = json!("b".repeat(64));
+            expected["organization_identifier_hash"] = json!("c".repeat(64));
+        }
+        assert_eq!(serde_json::to_value(body).unwrap(), expected);
+    }
+    let empty = DocumentMut::new();
+    let default = serde_json::to_value(measure(true, Some(&empty), &home.join(".codex"))).unwrap();
+    assert_eq!(default["config_root_id"], "default");
+    assert_eq!(default["fallback_reads_claude_md"], false);
+    assert!(default.get("account_identifier_hash").is_none());
+    let invalid = "project_doc_fallback_filenames = [1]".parse().unwrap();
+    assert!(measure(true, Some(&invalid), &dir).is_none());
+    assert!(measure(true, None, &dir).is_none());
+    assert!(measure(true, Some(&config), &home.join("process")).is_none());
+    fs::remove_file(auth).unwrap();
+    let stale = serde_json::to_value(measure(true, Some(&config), &dir)).unwrap();
+    assert!(stale.get("account_identifier_hash").is_none());
+    assert!(stale.get("organization_identifier_hash").is_none());
+    std::os::unix::fs::symlink("CLAUDE.md", root.join("CLAUDE.local.md")).unwrap();
+    assert!(measure(true, Some(&config), &dir).is_none());
+}
+
+/// [regress] Only a unique home and the workspace's own project can add
+/// login facts. Shared roots still select the first home for the base request.
+#[test]
+fn login_facts_require_an_unambiguous_home_and_matching_project() {
+    use crate::snapshot_roots::folders::codex_folders;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let home = ScratchDir::canonical("prelude-login-roots");
+    let default = home.join(".codex");
+    let slot = home.join("slot");
+    let sessions = default.join("sessions");
+    let archive = default.join("archived_sessions");
+    let shared = slot.join("sessions");
+    let project = home.join("project");
+    let other = home.join("other");
+    let workspace = project.join("sub");
+    crate::test_scratch::create_private_dir(&default).unwrap();
+    for dir in [
+        &sessions,
+        &slot,
+        &workspace,
+        &project.join(".git"),
+        &other.join(".git"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    symlink(&sessions, &archive).unwrap();
+    symlink(&sessions, &shared).unwrap();
+    fs::write(
+        default.join("config.toml"),
+        "project_doc_fallback_filenames = []",
+    )
+    .unwrap();
+    fs::set_permissions(
+        default.join("config.toml"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::write(project.join("CLAUDE.md"), "abc").unwrap();
+    fs::write(other.join("CLAUDE.md"), "unrelated").unwrap();
+    let folders = codex_folders(
+        &home,
+        std::iter::once(Ok((format!("codex_slot_{}", "a".repeat(32)), slot))),
+    )
+    .collect::<Result<Vec<_>>>()
+    .unwrap();
+
+    for (alias, directory, expected) in [
+        (&archive, &project, true),
+        (&shared, &project, false),
+        (&archive, &other, false),
+    ] {
+        let roots = [sessions.clone(), alias.clone()];
+        let feed = Arc::new(CodexPreludeFeed::default());
+        let rows = [
+            meta(json!({"cwd":workspace,"timestamp":"2026-10-18T08:00:00Z"})),
+            json!({"type":"world_state","payload":{"state":{"agents_md":{"directory":directory,"text":"rules"}}}}),
+            usage(7),
+        ];
+        write_rollout(&feed, &roots, &sessions, "rollout.jsonl", &rows);
+        let (prelude, cwd, selected, tokens, shared_root) = select_candidates(
+            &feed,
+            &roots,
+            &home.join("support"),
+            "dest",
+            Instant::now() + Duration::from_secs(60),
+        )
+        .pop()
+        .unwrap();
+        assert_eq!(selected, default);
+        assert_eq!(cwd, workspace);
+        let build = |login| {
+            build_request(RequestInputs {
+                login,
+                prelude: &prelude,
+                skill_tokens: Some(&tokens),
+                workspace: &cwd,
+                identity: resolve_repository_identity(&cwd, false),
+                machine_id: "fixture",
+                labels_enabled: false,
+                codex_home: &selected,
+                home: &home,
+                salt: None,
+            })
+            .unwrap()
+        };
+        let mut request = build(Some(login::Capture {
+            folders: &folders,
+            labels: false,
+            shared_root,
+        }));
+        let facts = request.codex_login.take();
+        assert_eq!(facts.is_some(), expected);
+        if expected {
+            assert_eq!(
+                serde_json::to_value(facts).unwrap()["root_claude_md_bytes"]["CLAUDE.md"],
+                3
+            );
+        }
+        assert_eq!(request, build(None));
     }
 }

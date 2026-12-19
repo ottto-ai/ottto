@@ -55,6 +55,7 @@ impl OwnedSourceScan {
         let _acquire_window = state_v2::telemetry::acquire_window(&self.index);
         // The page's meter is lent to this step and handed back only to a
         // Pending page; a completed, refused or unwound step drops it here.
+        let _dispatch = scan::host_dispatch::conductor::Page::enter(self.sampling.as_ref());
         let meter = crate::start_token_meter::Lend::open(std::mem::take(&mut self.start_meter));
         let mut result =
             crate::local_resource_diagnostics::jsonl::page(self.source.api_slug(), || {

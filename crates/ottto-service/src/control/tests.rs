@@ -17455,3 +17455,57 @@ fn claude_account_replies_carry_t3_settings_only_while_claude_is_on() {
     assert_eq!(host_apps(), None, "a paused source reads nothing");
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+#[serial]
+fn damaged_disabled_window_record_allows_switch_and_logout() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let _env = relogin_env("damaged-window-record");
+    let dir = default_support_dir().join("context_composition/v2");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("install-codex.json");
+    let first = connected_account();
+    FileAccountStore::default().save(&first).unwrap();
+    let daemon = daemon().with_account(first);
+    let (next, _) = relogin_account("second-owner", "second-org");
+    let code = "claim_switch";
+    daemon
+        .stage_account_switch_if_user_mismatch(crate::StagedAccountSwitch {
+            claim_code: code.into(),
+            new_account: next.clone(),
+            setup_run_id: "setup_switch".into(),
+            setup_run_token: "synthetic_token".into(),
+            setup_run_token_expires_at: "2030-01-01T00:00:00Z".into(),
+            machine_id: Some("machine_test".into()),
+            relay_device: None,
+            relay_device_secret: None,
+            relay_device_credential_preparation_id: None,
+            backfill_policy: None,
+            backfill_cutoff_at: None,
+        })
+        .unwrap()
+        .unwrap();
+    fs::write(&path, b"{").unwrap();
+    let response = handle_request(
+        &daemon,
+        cli_request(
+            "switch",
+            LocalControlCommand::AuthSwitchAccount {
+                claim_code: code.into(),
+            },
+        ),
+    );
+    assert!(response.ok, "{response:?}");
+    assert_eq!(FileAccountStore::default().load().unwrap(), next);
+    assert!(fs::metadata(&path).unwrap().len() > 1);
+    let switched: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    fs::write(&path, b"{").unwrap();
+    let response = handle_request(&daemon, auth_reset_request("logout", true, false));
+    assert!(response.ok, "{response:?}");
+    assert!(FileAccountStore::default().load().unwrap().user.is_none());
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let era = saved["gate"]["era"].as_u64().unwrap();
+    assert_ne!(era, switched["gate"]["era"].as_u64().unwrap());
+}

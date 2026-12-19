@@ -349,14 +349,36 @@ This label transport reuses data already read by the incremental transcript
 scanner. It adds no filesystem polling, process inspection, permission prompt,
 or always-on watcher.
 
+On macOS, the normal running-job check below has one fallback. A detached
+Claude Code or Codex process can still belong to a stopped launchd timer. The provider must mark the run as headless and its live
+process chain must reach launchd without a controlling terminal. This rules
+out interactive sessions in a terminal server the job left running.
+For Codex a bounded `lsof` lookup lists open rollouts for
+the same user. The daemon verifies the unique writer through its writable file
+descriptors. For Claude Code it verifies the unique session registration. Both
+the transcript and its earliest observed activity must start during that process.
+The process and the stopped timer must have the same launchd label and resource
+and jetsam coalition IDs. Unknown formats yield no detached match. This identifies
+the job, including one manually triggered, without determining why it ran.
+A bounded process lookup identifies a single candidate job to check. The
+daemon rechecks the process after checking that job. Process and coalition
+IDs, raw command output and open paths stay local.
+
 On macOS, external-scheduler attribution may also inventory bounded user
 launchd definitions and the user's crontab. The daemon checks for added or removed
 LaunchAgent plists on inventory use, and checks for in-place edits and crontab
 changes at the daily refresh. Raw
 plist, crontab, wrapper-script, command, and path content stays local. Only
 for a recently written session that already matches a plausible scheduler
-definition, a bounded `launchctl print` lookup runs at most once per candidate
-job per scan. For Claude Code, the daemon first checks its running-session
+definition, the daemon runs one bounded `launchctl list` per scan on demand.
+The list contains job labels, PIDs and exit statuses. The daemon checks that
+the list includes its own GUI agent and keeps only running inventory jobs and
+their process starts for that scan. A failed, timed-out, malformed or truncated
+list (over 128 KiB or ending mid-row) leaves all labels unknown. The daemon
+then uses bounded `launchctl print` lookups for candidate labels and reuses
+their answers within the scan. The reader signals completion on command exit.
+Local census counts include list attempts and fallback prints. For Claude Code,
+the daemon first checks its running-session
 registration files (`sessions/<pid>.json`: pid, session id, process start)
 for a unique claim whose pid still runs with the recorded start. For a running
 candidate job, the daemon checks process parents and start times. For Codex and Pi
@@ -367,7 +389,9 @@ survives the job's exit; there is no process watcher. Static
 correlation requires matching schedule time, prompt signature, provider, and
 repository. Interval jobs require a live job-PID relationship. Missing access,
 timeouts, and ambiguity prevent live attribution. A calendar job can still
-qualify through static correlation.
+qualify through static correlation. For a direct Claude print job with a
+trailing model option, the calendar check can match the exact normalized
+prompt argument without the option. This leaves the live candidate set unchanged.
 For an attributed launchd run, the daemon uploads a keyed job identifier.
 With readable labels and attribution labels enabled and server support,
 it also uploads the job's label when it fits the 96-byte ASCII token limit.
@@ -407,6 +431,68 @@ lists require a fresh response that asks for them. Hourly linked-worktree
 mapping uses the saved setting, which composition refreshes during each scan,
 about every eight hours.
 
+When enabled by the server, the daemon also counts daily context use per
+session. If a settings request fails, local counting continues under the last
+confirmed settings. Before preparing a new upload, the daemon must confirm
+the settings again. Previously prepared uploads can be retried for up to
+six hours after the last successful check. Logout discards the account's
+pending counts from future uploads unless a storage error prevents the device
+from recording which counts to discard. An upload already approved can
+still go out after logout or an account switch if the upload lock fails or
+takes longer than 31 seconds.
+
+The upload includes the agent, machine ID, session ID, UTC day,
+window start time, workspace and optional repository hashes, a hashed file key,
+and a subagent flag. It includes `config_root_id` only for a uniquely matched
+registered folder when the server requests it. Delivery metadata includes
+capture time, contract and software versions, generation, starting byte offset,
+revision, piece numbers and whether names were withheld.
+
+Rows identify the context part, checked model ID, tool and approved command
+names, and a file extension from a closed list, `none` or `other`. Non-built-in
+tool names become `other` unless the line is dated at or after both the
+time the server says readable labels were last enabled and the time this
+Mac first confirmed that setting. To account for clock corrections, both
+products share one local file that remembers the latest time the Mac
+has seen at the start of a pass or when fetching settings. The Mac saves
+each advance immediately. If the file is missing, damaged or accompanied
+by a temporary file from an interrupted save, the Mac waits for server
+time and raises the saved time to at least 24 hours after it. This can
+hide up to a day of names. If the Mac cannot read the file, it leaves
+the file untouched. If any clock sample fails, including a failed save,
+ordinary composition continues. Both products defer new label confirmations
+and mask custom tool names in session-day counts and uploads, including
+retries, for the rest of that pass.
+
+When the Mac first confirms the setting, it limits the saved time for
+that decision to 24 hours after the server time in the same response.
+It uses the later of that capped time and the Mac's current time.
+The saved time itself never goes backwards.
+
+If the clock moves backward after a line is written but before the next
+sample, a delayed first read can still send that one line's readable tool
+name from before labels were on. A crash or storage failure between a
+clock sample and its durable save, followed by a backward clock step,
+can also expose that one line's tool name on a deferred first read.
+If the clock was more than a day fast, a line dated beyond the 24-hour
+limit can also become readable after correction.
+
+Future dates according to the Mac at read time, missing or invalid times
+and disabled labels also mask those names. A result can use a name only
+if the call and any inner tool that supplied it also qualify. A change to
+either time masks pending counts.
+With readable labels on or off, the daemon sends approved command names and
+replaces other command words with `other`. Measurements are counts of
+requests (including suspected repeats),
+windows, compactions, tokens, images, calls and their outcomes, first-call
+request numbers, tool definition lengths and windows that loaded each tool.
+These uploads exclude file names, command arguments and transcript text.
+
+After the server confirms daily counts for an agent and account, the next
+composition pass omits the separate seven-day detail lists. When counting
+stops or restarts, or the server refuses an entire upload, the daemon resumes
+those lists if the server still requests them.
+
 Codex session-start footprint: for each new Codex session (in `~/.codex` and
 in Ottto-managed Codex account folders) the daemon reads only the rows before
 its first model request, once, and uploads per repository the sizes of what
@@ -421,6 +507,14 @@ the user, the system or a plugin. Paths are repository-relative. Instruction
 and skill text never leave the Mac. The context-footprint opt-outs (including
 `<support>/context_footprint/disabled`) apply, and
 `OTTTO_CODEX_SESSION_START_HARVEST_DISABLED=1` turns off this collector alone.
+
+When requested, a Codex footprint also identifies the registered config folder,
+reports whether its fallback list includes CLAUDE.md and gives the byte sizes
+of CLAUDE.md, CLAUDE.local.md and .claude/CLAUDE.md at the project root. This
+uses file metadata only. Missing files count as zero bytes. The group is
+omitted without a parsed configuration or complete measurements. Only with
+Readable labels on can it include the home-relative config folder and the
+verified account and workspace hashes.
 
 MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
 and Readable labels are on, the daemon starts each enabled stdio
@@ -600,6 +694,11 @@ regardless of the Readable labels setting.
   means no Fast setting was saved. Claude Code defaults to off, which agent
   status reports as `false` when it can read a settings file.
 - The UTC day a folder under its `projects/` last changed.
+- When requested separately, the project instruction mode and counts of
+  personal skills and agents. The daemon checks file metadata, following
+  links, for `skills/*/SKILL.md` and `agents/*.md`. It counts regular files
+  without reading their contents or sending names. Missing or incomplete
+  listings omit the count.
 
 The folder inventory reads up to 256 KiB per settings file. Agent status reads
 up to 1 MiB per file. If any settings file exceeds the inventory limit or cannot

@@ -707,6 +707,7 @@ impl OwnedSourceScan {
             terminal_over_line_cap_count: counts.terminal_over_line_cap_count,
             census_residue_index_key_count,
             census_residue_archived_rollout_count,
+            folders: self.folders,
             snapshots: self.snapshots,
             newer_build_held: self.newer_build_held,
             pending_finalization: self.pending_finalization,

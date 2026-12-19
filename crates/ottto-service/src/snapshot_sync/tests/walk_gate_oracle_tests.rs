@@ -1632,7 +1632,7 @@ fn acknowledged_sessions(cycles: &[Cycle]) -> Vec<String> {
 /// grown body is acknowledged before the restart point and the other after
 /// it. Returns the money through the walk's end, and whether that walk armed
 /// the gate.
-fn walk_across_a_restart(row: &'static str, restart: bool) -> (Lifecycle, bool) {
+fn walk_across_a_restart(row: &'static str, restart: bool, labels: bool) -> (Lifecycle, bool) {
     let recording = Recording::start();
     let source = SnapshotSource::ClaudeCode;
     let server = OracleServer::new(source, recording.handle());
@@ -1647,6 +1647,13 @@ fn walk_across_a_restart(row: &'static str, restart: bool) -> (Lifecycle, bool) 
         walk_idle::restart_for_test();
         let mut cycles = settle(&mut home, &server, &recording);
         let settled = cycles.len();
+        if labels {
+            server
+                .hint_extra
+                .lock()
+                .unwrap()
+                .insert("config_root_sources".into(), json!(["claude_code"]));
+        }
         change(&home);
         grow_other(&home);
         request_listing_all(ListingTrigger::Rescan);
@@ -1684,6 +1691,20 @@ fn walk_across_a_restart(row: &'static str, restart: bool) -> (Lifecycle, bool) 
             "{row}: the other grown body after: {after:?}"
         );
         assert_ne!(after, before, "{row}: each session once");
+        if labels {
+            for page in &cycles[settled..] {
+                let mut batches = page.batches.clone();
+                for batch in &mut batches {
+                    transition::line_restart::take_default_folder(batch);
+                }
+                transition::RouteResult::emitted(
+                    transition::Mode::Restart,
+                    source,
+                    batches,
+                    &page.finalized,
+                );
+            }
+        }
         // 10 + 20 + 5 and 6 + 4: each grown session's whole body.
         let grown = cycles[settled..]
             .iter()
@@ -1716,8 +1737,13 @@ fn walk_across_a_restart(row: &'static str, restart: bool) -> (Lifecycle, bool) 
 #[serial(source_cadences, source_manifests, client_report)]
 fn restart_in_the_middle_of_a_walk_matches_the_unbroken_walk() {
     assert!(crate::heap_layout_bound::layout_supported());
-    let (restarted, restarted_armed) = walk_across_a_restart("w19_restarted", true);
-    let (unbroken, unbroken_armed) = walk_across_a_restart("w19_unbroken", false);
+    let (restarted, restarted_armed) = walk_across_a_restart("w19_restarted", true, false);
+    let (unbroken, unbroken_armed) = walk_across_a_restart("w19_unbroken", false, false);
+    let (tagged, _) = walk_across_a_restart("folder_restart", true, true);
+    assert_eq!(tagged.amounts, restarted.amounts);
+    assert_eq!(tagged.placement, restarted.placement);
+    assert_eq!(tagged.acknowledged, restarted.acknowledged);
+    assert_eq!(tagged.passes, restarted.passes);
     assert!(!restarted_armed, "the resumed walk arms nothing");
     assert!(unbroken_armed, "the unbroken walk arms");
     assert_eq!(restarted.passes, unbroken.passes, "passes");
