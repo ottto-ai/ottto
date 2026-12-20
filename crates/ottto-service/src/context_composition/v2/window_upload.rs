@@ -1595,6 +1595,8 @@ pub(super) struct SessionWrites {
     install: u64,
     clock: u64,
     ack_packed: u64,
+    pub(super) upload_us: u64,
+    pub(super) counted_bytes: u64,
 }
 
 impl SourceStats {
@@ -1639,7 +1641,13 @@ impl SourceStats {
             install,
             clock,
             ack_packed,
+            upload_us,
+            counted_bytes,
         } = self.session_writes;
+        let upload_cpu_ms = upload_us / 1000;
+        // Estimate at 0.5 ms per MB of forward range, including any prefix
+        // before a window opened mid-read.
+        let read_cpu_ms_est = counted_bytes as f64 / 2_000_000.0;
         let feature_bytes = counts_shared_uncompressed
             + session_shards
             + frozen_uncompressed
@@ -1647,7 +1655,7 @@ impl SourceStats {
             + install
             + clock;
         format!(
-            "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} counts={:?}",
+            "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} upload_cpu_ms={upload_cpu_ms} counted_bytes={counted_bytes} read_cpu_ms_est={read_cpu_ms_est:.3} counts={:?}",
             self.state_bytes, self.windows
         )
     }
@@ -2027,7 +2035,12 @@ pub(super) fn send(
         }
         if delivery.dirty {
             match save_receipts(&delivery.ack, &ack_path(&run.state_dir, source, &id)) {
-                Ok(write) => stats.record_ack(write),
+                Ok(write) => {
+                    stats.record_ack(write);
+                    #[cfg(test)]
+                    tests::marker::UPLOAD_CLOCK
+                        .set(tests::marker::UPLOAD_CLOCK.get().map(|t| t + 7000));
+                }
                 Err(_) => {
                     stats.count("scope_failed", 1);
                     delivery.held = true;

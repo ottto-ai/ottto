@@ -805,7 +805,18 @@ pub(super) fn run_source_inner(
         upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
+        let upload_clock = || {
+            #[cfg(test)]
+            if let Some(t) = window_upload::tests::marker::UPLOAD_CLOCK.get() {
+                return Some(t);
+            }
+            thread_cpu_micros()
+        };
+        let start = upload_clock();
         window_upload::send(run, source, &mut index, target, &mut stats);
+        if let Some((start, end)) = start.zip(upload_clock()) {
+            stats.session_writes.upload_us = end.saturating_sub(start);
+        }
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
@@ -1436,7 +1447,9 @@ fn read_file(
     }
     stats.cut |= end.cut;
     state.open.retain(|(day, _, _)| *day >= window.floor);
-    window_upload::finish(&mut state.counts, generation, false);
+    if window_upload::finish(&mut state.counts, generation, false) && mode == Mode::Forward {
+        stats.session_writes.counted_bytes += end.offset.saturating_sub(checkpoint.offset);
+    }
     if let Some(r) = state.counts.last_mut() {
         r.through = r.through.max(end.offset);
     }

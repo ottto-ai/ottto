@@ -342,3 +342,14 @@ fn pending_marker_rechecks_history_before_creation() {
     assert!(receiver.posts.is_empty());
     env.cleanup();
 }
+
+#[test]
+fn upload_cpu_includes_the_final_receipt_once() {
+    let (env, mut receiver, now, _) = setup("send-clock");
+    window_upload::tests::marker::UPLOAD_CLOCK.set(Some(0));
+    let stats = env.run(SOURCE, now, Some(&mut receiver));
+    window_upload::tests::marker::UPLOAD_CLOCK.set(None);
+    assert!(stats.session_days(SOURCE).contains(" upload_cpu_ms=7 "));
+    assert_eq!(receiver.posts.len(), 1);
+    env.cleanup();
+}
