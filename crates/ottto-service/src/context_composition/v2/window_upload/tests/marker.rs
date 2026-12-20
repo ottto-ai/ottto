@@ -4,7 +4,7 @@ use super::*;
 thread_local! {
     pub(in crate::context_composition::v2) static UPLOAD_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
     pub(in crate::context_composition::v2) static FAIL_INITIAL: Cell<bool> = const { Cell::new(false) };
-    pub(in crate::context_composition::v2::window_upload) static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
+    pub(in crate::context_composition::v2) static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
     pub(in crate::context_composition::v2::window_upload) static FAIL_MARKER: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -269,7 +269,7 @@ fn failed_legacy_strip_skips_only_its_scope_before_reservation() {
 }
 
 #[test]
-fn owed_scope_reads_every_shard_without_totals() {
+fn fallback_reads_every_shard_without_totals() {
     let mut e = Example::new(|r| r.generation = 41);
     let path = scope_path(&e.dir, SOURCE, SCOPE);
     let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
@@ -287,7 +287,7 @@ fn owed_scope_reads_every_shard_without_totals() {
     save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
     fs::remove_file(path.with_extension("totals.1.zst")).unwrap();
     e.relay.live.as_mut().unwrap().labels_on_since = None;
-    e.run(false);
+    assert_eq!(e.run(false).windows["full_scan"], 1);
     let units = e.relay.bodies[0]["units"].as_array().unwrap();
     assert_eq!(units.len(), 2);
     for gen_id in [41, 42] {
@@ -366,15 +366,17 @@ fn previous_reader_loads_marker_and_metadata_only_receipt() {
     // A reader without the pending-marker field still sees the scope's debt.
     e.index.initializing_windows.insert("pending".into());
     e.index.owed_windows.insert("pending".into());
+    e.index
+        .owed_shards
+        .insert("pending".into(), BTreeSet::from([1]));
     let index = index_path(&e.dir, SOURCE);
     write_json(&index, &e.index).unwrap();
     let previous = read_json::<PreviousIndex>(&index).unwrap().unwrap();
     assert!(!previous.gate.counting());
     let mut expected = json!(e.index);
-    expected
-        .as_object_mut()
-        .unwrap()
-        .remove("initializing_windows");
+    for field in ["initializing_windows", "owed_shards", "window_masks"] {
+        assert!(expected.as_object_mut().unwrap().remove(field).is_some());
+    }
     assert_eq!(json!(previous), expected);
 }
 

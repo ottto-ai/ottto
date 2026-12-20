@@ -2205,6 +2205,7 @@ fn model_ids_follow_the_shared_list() {
 
 pub(in crate::context_composition::v2) mod marker;
 mod readers;
+mod shards;
 mod vectors;
 mod write_bytes;
 
@@ -2512,7 +2513,7 @@ fn lost_ack_or_changed_mask_uses_higher_revision_without_source() {
 fn damaged_later_shard_bounds_mask_retries_without_touching_receipts() {
     let mut e = Example::new(|_| {});
     e.relay.status = 500;
-    e.run(false);
+    e.pass(true);
     let path = scope_path(&e.dir, SOURCE, SCOPE);
     let ack = ack_path(&e.dir, SOURCE, SCOPE);
     let receipt = std::fs::read(&ack).unwrap();

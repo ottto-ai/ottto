@@ -127,6 +127,9 @@ fn reconcile_pins(
                 index.owed_windows.insert(scope_id.clone());
             }
         }
+        // A recovered manifest can contain changes absent from the index.
+        index.owed_shards.remove(&scope_id);
+        index.window_masks.remove(&scope_id);
         // Restore ordinary pins and upload debt independently of the marker.
         for (key, checkpoint) in scope.files {
             if checkpoint
@@ -934,7 +937,7 @@ fn process_scope(
     let mut added = Vec::new();
     let mut updates = Vec::new();
     let prior = index.gate.counting().then(|| scope.shards.clone());
-    let mut changed = false;
+    let mut changes = BTreeSet::new();
     let mut ack = None;
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
@@ -1057,11 +1060,14 @@ fn process_scope(
             {
                 compacted += 1;
             }
-            changed |= checkpoint
+            if checkpoint
                 .parse
                 .counts
                 .iter()
-                .any(|r| r.changed(generation));
+                .any(|r| r.changed(generation))
+            {
+                changes.insert(id);
+            }
             true
         });
         stats.cold_compacted += compacted;
@@ -1125,8 +1131,15 @@ fn process_scope(
     if !index.scope_generations.contains_key(scope_id) {
         initialize_marker(run, source, index, scope_id, generation, stats);
     }
-    if changed {
-        index.owed_windows.insert(scope_id.to_owned());
+    if !changes.is_empty() {
+        if index.owed_windows.insert(scope_id.to_owned()) {
+            index.owed_shards.insert(scope_id.to_owned(), changes);
+        } else if let Some(owed) = index.owed_shards.get_mut(scope_id)
+            && !owed.is_empty()
+        {
+            // Missing or empty coverage still requires a complete scan.
+            owed.extend(changes);
+        }
     }
     stats.scopes_committed += 1;
     scope.clean_shards(&path);
@@ -1144,6 +1157,8 @@ fn clear_scope_tracking(index: &mut Index, scope_id: &str) {
     index.scope_generations.remove(scope_id);
     index.initializing_windows.remove(scope_id);
     index.owed_windows.remove(scope_id);
+    index.owed_shards.remove(scope_id);
+    index.window_masks.remove(scope_id);
 }
 
 /// Persist a reset decision before moving state; never read quarantined history.

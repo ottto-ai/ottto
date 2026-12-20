@@ -985,15 +985,25 @@ files. A manifest ahead of the index rebuilds this obligation. Only a proven
 first read from byte zero after consent can replace lower generations. Other
 generations start at a positive boundary and join at an owned compaction.
 
-The sender loads the manifest and all shards of each owed scope, skipping
-the totals file. It skips revisions outside the positive signed 64-bit
-range and every copy of a duplicate day key. Each skipped key counts once
-in `bad_day` per visit and cannot by itself trigger another visit.
-Before the first POST, it
-removes any legacy cached pieces from the saved acknowledgement and reserves
-the highest outgoing revision in the scope's committed marker. Each new
-attempt uses a fresh hint and rebuilds every piece above the marker and all
-saved wire revisions. Transport retries within a POST reuse the same bytes.
+Each publication adds changed session-day shards to the scope's outstanding
+set. The sender loads the manifest without totals and reads only those
+shards. A missing, empty or invalid set, a generation or label mismatch,
+or an unknown receipt owner triggers a scan of every shard in that scope
+and increments `full_scan` once. The label check includes the destination
+and both confirmation timestamps. A change also brings settled scopes
+back for masking.
+
+Receipts in unvisited shards survive a partial scan. Unresolved receipts
+keep their owning shards in the next set. The sender narrows the set only
+after saving any receipt changes. It skips revisions outside the positive
+signed 64-bit range and every copy of a duplicate day key. Each skipped key
+counts once in `bad_day` per visit and cannot by itself trigger another visit.
+
+Before the first POST, the sender removes any legacy cached pieces from the
+saved acknowledgement and reserves the highest outgoing revision in the
+scope's committed marker. Each new attempt uses a fresh hint and rebuilds
+every piece above the marker and all saved wire revisions.
+Transport retries within a POST reuse the same bytes.
 Receipts settle only when every piece has a final answer. A pending reply
 keeps its request day available for later measurement or close. Seven-day detail
 lists stop on the next pass after a complete accepted revision.

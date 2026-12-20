@@ -508,3 +508,41 @@ fn legacy_withheld_receipt_masks_changed_tool_list_on_the_next_day() {
     }
     env.cleanup();
 }
+
+#[test]
+fn published_shard_joins_prior_debt_until_the_answer_save_succeeds() {
+    let (env, mut receiver, now, _) = setup("shard-union");
+    receiver.lose_reply = true;
+    let first = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(first.windows["full_scan"], 1);
+    let id = env.scope(SOURCE).scope_id;
+    let prior = scope::shard_id(KEY);
+    assert_eq!(
+        read_index(&env.state, SOURCE).owed_shards[&id],
+        BTreeSet::from([prior])
+    );
+    let other = (0..100)
+        .map(|i| format!("other-{i}.jsonl"))
+        .find(|k| scope::shard_id(k) != prior)
+        .unwrap();
+    write_records(
+        &env.root.join("p").join(&other),
+        &as_session(turn(&env.cwd(), now.date(), 2), "other"),
+    );
+    window_upload::tests::marker::FAIL_ACK.set(true);
+    let failed = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(failed.windows["scope_failed"], 1);
+    assert!(!failed.windows.contains_key("full_scan"));
+    assert_eq!(
+        read_index(&env.state, SOURCE).owed_shards[&id],
+        BTreeSet::from([prior, scope::shard_id(&other)])
+    );
+    let retry = env.run(SOURCE, now, Some(&mut receiver));
+    assert!(!retry.windows.contains_key("full_scan"));
+    assert_eq!(receiver.posts[1].len(), 2);
+    assert_eq!(receiver.posts[2].len(), 2);
+    let settled = read_index(&env.state, SOURCE);
+    assert!(!settled.owed_windows.contains(&id));
+    assert!(!settled.owed_shards.contains_key(&id));
+    env.cleanup();
+}

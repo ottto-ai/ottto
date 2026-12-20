@@ -313,6 +313,11 @@ pub(super) struct Index {
     // A first marker still awaiting its history check or durable write.
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(super) initializing_windows: std::collections::BTreeSet<String>,
+    // Absent on older indexes. Discover the outstanding shards on the first retry.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) owed_shards: BTreeMap<String, std::collections::BTreeSet<u16>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) window_masks: BTreeMap<String, super::window_upload::MaskStamp>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(super) owed_windows: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

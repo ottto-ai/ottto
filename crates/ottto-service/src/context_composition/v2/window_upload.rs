@@ -790,6 +790,16 @@ impl Gate {
     // The index is saved at pass end anyway. Keep the newest successful
     // observation there without rewriting the install file on every GET.
     fn restore_check(&mut self, index: &mut Index) {
+        if self.fresh_hint && self.active() {
+            // A previously settled scope can still own a readable window.
+            let stamp = self.mask_stamp();
+            for (id, previous) in &index.window_masks {
+                if *previous != stamp {
+                    index.owed_windows.insert(id.clone());
+                    index.owed_shards.remove(id);
+                }
+            }
+        }
         if self.counting() {
             if !self.fresh_hint
                 && index.window_check_era == self.era
@@ -1361,6 +1371,8 @@ pub(super) fn model_id_ok(id: &str) -> bool {
 pub(super) struct Receipt {
     revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    shard: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     wire_revision: Option<u64>,
     answered: bool,
     invalid_build: Option<String>,
@@ -1380,7 +1392,17 @@ pub(super) fn receipts(run: &Run, source: Source, id: &str) -> UploadAck {
         .unwrap_or_default()
 }
 
+pub(super) type MaskStamp = (String, Option<i128>, Option<i64>);
+
 impl Gate {
+    fn mask_stamp(&self) -> MaskStamp {
+        (
+            self.current.destination.clone(),
+            self.current.labels_on_since,
+            self.labels_confirmed_at,
+        )
+    }
+
     pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) {
         for r in records {
             // Request days never decrease. A pending reply can still credit
@@ -1701,7 +1723,7 @@ fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckW
 struct Delivery {
     ack: UploadAck,
     queue: Vec<(String, usize)>,
-    held: bool,
+    owed: BTreeSet<u16>,
     dirty: bool,
 }
 
@@ -1709,7 +1731,7 @@ struct Projections {
     prior: BTreeMap<String, Receipt>,
     sequence: u64,
     bad_days: BTreeSet<String>,
-    held_days: BTreeSet<String>,
+    held_days: BTreeMap<String, u16>,
     delivery: Delivery,
 }
 
@@ -1724,6 +1746,7 @@ impl Projections {
         stats: &mut SourceStats,
     ) {
         let gate = sender.gate;
+        let shard = super::scope::shard_id(key);
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             if !(1..=i64::MAX as u64).contains(&revision)
@@ -1740,6 +1763,7 @@ impl Projections {
             }
             let prior = self.prior.get(&id).cloned().unwrap_or_default();
             let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
+            receipt.shard = Some(shard);
             if receipt.answered && receipt.revision == revision {
                 continue;
             }
@@ -1747,19 +1771,20 @@ impl Projections {
                 || day > gate.day(&record.destination)
                 || !receipt.owed(revision, sender.build)
             {
-                self.held_days.insert(id);
+                self.held_days.insert(id, shard);
                 continue;
             }
             let mut next = Receipt {
                 revision,
                 wire_revision: Some(self.sequence.max(revision)),
+                shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
                 ..Default::default()
             };
             let Ok(hidden) = next.freeze(record, sums, key, info) else {
                 stats.count("oversize", 1);
-                self.held_days.insert(id);
+                self.held_days.insert(id, shard);
                 continue;
             };
             stats.count("nulled", hidden);
@@ -1778,19 +1803,44 @@ struct Sender<'a> {
 }
 
 impl Sender<'_> {
-    // Visit all published shards before retiring receipts or reserving a
+    // Visit all selected shards before retiring receipts or reserving a
     // revision. A damaged shard must never look like a removal.
     fn prepare(
         &self,
         run: &Run,
         source: Source,
         id: &str,
+        index: &Index,
         stats: &mut SourceStats,
     ) -> Result<Delivery, ()> {
         let path = scope_path(&run.state_dir, source, id);
         let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
         let mut ack = UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default();
+        // Missing coverage or a consent change requires a complete sweep,
+        // including answered siblings and their open windows.
+        let stamp = self.gate.mask_stamp();
+        let mask_changed = index.gate.mask_stamp() != stamp;
+        let selected = index
+            .owed_shards
+            .get(id)
+            .filter(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(|id| scope.shards.contains_key(id))
+                    && index.scope_generations.get(id) == Some(&scope.generation)
+                    && ack
+                        .windows
+                        .values()
+                        .all(|a| a.shard.is_some_and(|id| scope.shards.contains_key(&id)))
+                    && index.window_masks.get(id) == Some(&stamp)
+                    && !mask_changed
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                stats.count("full_scan", 1);
+                scope.shards.keys().copied().collect()
+            });
+        let full = selected.len() == scope.shards.len();
         // The existing committed marker is a scope-local sequence independent
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
@@ -1808,11 +1858,11 @@ impl Sender<'_> {
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
             bad_days: BTreeSet::new(),
-            held_days: BTreeSet::new(),
+            held_days: BTreeMap::new(),
             delivery: Delivery {
                 ack,
                 queue: Vec::new(),
-                held: false,
+                owed: BTreeSet::new(),
                 dirty: false,
             },
         };
@@ -1822,7 +1872,7 @@ impl Sender<'_> {
         if labels.clock_unreadable {
             labels.labels_confirmed_at = None;
         }
-        for shard in scope.shards.keys().copied().collect::<Vec<_>>() {
+        for &shard in &selected {
             scope.load_shard(&path, shard)?;
             let mut masked = false;
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
@@ -1830,6 +1880,9 @@ impl Sender<'_> {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
                     record.inherit_mask(&staged.prior);
+                    if mask_changed {
+                        masked |= record.apply_labels(&index.gate).map_err(|_| ())?;
+                    }
                     masked |= record.apply_labels(&labels).map_err(|_| ())?;
                     staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats);
                 }
@@ -1854,17 +1907,25 @@ impl Sender<'_> {
             scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
         }
         let mut delivery = staged.delivery;
-        delivery.held = !staged.held_days.is_empty();
+        delivery.owed.extend(staged.held_days.into_values());
         if !staged.bad_days.is_empty() {
             delivery
                 .queue
                 .retain(|(key, _)| !staged.bad_days.contains(key));
         }
         for (key, prior) in staged.prior {
+            if delivery.ack.windows.contains_key(&key) {
+                continue;
+            }
             if staged.bad_days.contains(&key) {
                 delivery.ack.windows.insert(key, prior);
-            } else if !delivery.ack.windows.contains_key(&key) {
+            } else if full || prior.shard.is_some_and(|id| selected.contains(&id)) {
                 delivery.dirty = true;
+            } else {
+                if !prior.answered || prior.invalid_build.is_some() {
+                    delivery.owed.insert(prior.shard.ok_or(())?);
+                }
+                delivery.ack.windows.insert(key, prior);
             }
         }
         delivery
@@ -1988,7 +2049,7 @@ pub(super) fn send(
             continue;
         }
         stats.count("scopes_loaded", 1);
-        let Ok(mut delivery) = sender.prepare(run, source, &id, stats) else {
+        let Ok(mut delivery) = sender.prepare(run, source, &id, index, stats) else {
             stats.count("scope_failed", 1);
             continue;
         };
@@ -2014,7 +2075,6 @@ pub(super) fn send(
             };
             let Ok(reply) = reply else {
                 stop = true;
-                delivery.held = true;
                 break;
             };
             let Some((mut saved, _guard)) =
@@ -2028,12 +2088,10 @@ pub(super) fn send(
                 Reply::Refused => {
                     stats.count("refused", 1);
                     saved.gate.confirmed = false;
-                    delivery.held = true;
                     stop = true;
                 }
                 Reply::Answers(words) => {
                     let Some(valid) = answers(&words, keys.len()) else {
-                        delivery.held = true;
                         results.clear();
                         continue;
                     };
@@ -2047,7 +2105,6 @@ pub(super) fn send(
                         let pieces = a.frozen.len();
                         if *piece + 1 == pieces && results.len() == pieces {
                             saved.gate.confirmed |= a.answer(&results, pieces, &build);
-                            delivery.held |= !a.answered;
                             delivery.dirty = true;
                             results.clear();
                         }
@@ -2062,6 +2119,12 @@ pub(super) fn send(
                 break;
             }
         }
+        for (key, piece) in &delivery.queue {
+            let receipt = &delivery.ack.windows[key];
+            if *piece == 0 && !receipt.answered {
+                delivery.owed.insert(receipt.shard?);
+            }
+        }
         if delivery.dirty {
             match save_receipts(&delivery.ack, &ack_path(&run.state_dir, source, &id)) {
                 Ok(write) => {
@@ -2072,12 +2135,19 @@ pub(super) fn send(
                 }
                 Err(_) => {
                     stats.count("scope_failed", 1);
-                    delivery.held = true;
+                    if stop {
+                        return None;
+                    }
+                    continue;
                 }
             }
         }
-        if !delivery.held {
+        index.window_masks.insert(id.clone(), gate.mask_stamp());
+        if delivery.owed.is_empty() {
             index.owed_windows.remove(&id);
+            index.owed_shards.remove(&id);
+        } else {
+            index.owed_shards.insert(id, delivery.owed);
         }
         if stop {
             return None;
