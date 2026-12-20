@@ -1,8 +1,7 @@
 //! The files loaded before the first request, separate from later reads.
-use super::{normalize_path, str_at, OpeningFileState, SnapshotSessionStart};
+use super::{str_at, OpeningFileState, SnapshotSessionStart};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,8 +19,6 @@ pub(super) struct Entry {
     role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    repo_path: Option<String>,
 }
 
 fn product_name(name: &str) -> bool {
@@ -32,7 +29,7 @@ fn product_name(name: &str) -> bool {
 }
 
 impl Entry {
-    pub(super) fn from_file(file: &Value, cwd: Option<&Path>) -> Self {
+    pub(super) fn from_file(file: &Value) -> Self {
         let role = match str_at(file, "type") {
             Some("Project") => Role::Project,
             Some("Local") => Role::Local,
@@ -42,19 +39,14 @@ impl Entry {
             _ => Role::Unknown,
         };
         let path = str_at(file, "path").unwrap_or_default();
-        let repo_path = normalize_path(path, cwd, true)
-            .and_then(|(_, plain)| plain)
-            .filter(|plain| path.ends_with(plain) && !plain.contains(':'));
+        // A working directory alone proves neither checkout ownership nor
+        // containment. There is no bound file identity on this attachment.
         let name = path
             .rsplit('/')
             .next()
-            .filter(|name| product_name(name) || (repo_path.is_some() && !name.is_empty()))
+            .filter(|n| product_name(n))
             .map(str::to_owned);
-        Self {
-            role,
-            name,
-            repo_path,
-        }
+        Self { role, name }
     }
 
     /// The positional fact has no room for trailing bytes. Its file map
@@ -86,7 +78,7 @@ impl std::fmt::Debug for InstructionFiles {
 }
 
 crate::heap_layout_bound::no_heap!(true; Role: Project | Local | User | Managed | Nested | Unknown);
-crate::heap_layout_bound::fields!(Entry; role, name, repo_path);
+crate::heap_layout_bound::fields!(Entry; role, name);
 crate::heap_layout_bound::fields!(InstructionFiles; state, entries, withheld_count);
 
 impl InstructionFiles {
@@ -113,7 +105,7 @@ impl InstructionFiles {
 }
 
 impl SnapshotSessionStart {
-    pub(crate) fn apply_instruction_policy(&mut self, names: bool, missing: &'static str) {
+    pub(crate) fn apply_instruction_policy(&mut self, missing: &'static str) {
         let Some(files) = &mut self.instruction_files else {
             return;
         };
@@ -125,16 +117,14 @@ impl SnapshotSessionStart {
             };
             return;
         }
-        if !names {
-            for entry in &mut files.entries {
-                entry.repo_path = None;
-                entry.name = entry.name.take().filter(|n| product_name(n));
-            }
+        // Recheck restored names, including on retries with labels enabled.
+        for entry in &mut files.entries {
+            entry.name = entry.name.take().filter(|n| product_name(n));
         }
         files.withheld_count = files
             .entries
             .iter()
-            .filter(|entry| entry.name.is_none() && entry.repo_path.is_none())
+            .filter(|entry| entry.name.is_none())
             .count() as u64;
         files.state = if files.withheld_count == 0 {
             "recorded"

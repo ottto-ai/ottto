@@ -440,14 +440,19 @@ fn other_unknown_facts_still_hold() {
     }
 }
 
-/// [format] The previous opening fact reader is unchanged. It restores the
-/// list as a zero-read map entry even after the window has frozen. The
-/// display step alone interprets it. No hold, reconstruction or file read.
+/// [format] The carry harness also compiles this test on the stable reader.
+/// Transfer only the opening page between identical synthetic transcripts.
 #[test]
-fn previous_opening_reader_reuses_a_start_with_instruction_files() {
-    use crate::snapshots::session_start::CLAUDE_PARTS_METHOD;
+fn opening_instructions_survive_rollback_and_return() {
+    use crate::snapshots::{
+        apply_upload_policy,
+        session_start::CLAUDE_PARTS_METHOD,
+        tail_source::{fact_pages, read_fact_page},
+        SnapshotItem, SnapshotSource, SnapshotUploadPolicy,
+    };
     use serde_json::json;
-
+    let stage = std::env::var("OTTTO_OPENING_STAGE").unwrap_or_default();
+    let transfer = std::env::var_os("OTTTO_OPENING_PAGE").map(PathBuf::from);
     let mut route = route();
     let mut rows = lines(3);
     let files = vec![json!({"type":"Project","path":"CLAUDE.md","content":"rules"}); 70];
@@ -459,7 +464,12 @@ fn previous_opening_reader_reuses_a_start_with_instruction_files() {
         .to_string(),
     );
     let name = "instructions.jsonl";
-    let (tail, native) = route.complete(name, &rows, None, |_| {});
+    let (tail, native) = route.complete(name, &rows, None, |acc| {
+        if matches!(stage.as_str(), "old" | "return") {
+            let page = std::fs::read(transfer.as_ref().unwrap()).unwrap();
+            read_fact_page(3, &page, acc).unwrap();
+        }
+    });
     let key = tail.key_for_test().to_owned();
     let page = &tail.staged_for_test().unwrap().pages[&(Collection::SessionFacts, 3)];
     assert_eq!(page[..2], [3, 1]);
@@ -468,11 +478,22 @@ fn previous_opening_reader_reuses_a_start_with_instruction_files() {
     let path = route.dir.join(name);
     let (load, records) = loaded(&route, &path, &key);
     assert_eq!(counted(&records), ("hit".into(), vec![]));
+    assert!(route.marker(&key).is_none());
     let Load::Reused(taken, _) = load else {
         panic!("expected an intact checkpoint")
     };
     let (acc, _, _) = taken.state.finish_view();
-    // The saved view precedes the response fold that fills opening counts.
+    if let Some(file) = transfer {
+        let (_, bytes) = fact_pages(acc)
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| *id == 3)
+            .unwrap();
+        if stage != "write" {
+            assert_eq!(bytes, std::fs::read(&file).unwrap());
+        }
+        std::fs::write(file, bytes).unwrap();
+    }
     let mut restored = acc.clone();
     restored.finalize_claude_responses();
     let mut start = restored
@@ -480,13 +501,29 @@ fn previous_opening_reader_reuses_a_start_with_instruction_files() {
         .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
         .unwrap();
     start.apply_upload_policy(true, true);
-    start.apply_instruction_policy(true, "not_recorded");
     assert!(start.opening_files.is_empty());
     assert_eq!(start.opening_file_overflow, Some(0));
-    let list = &serde_json::to_value(start).unwrap()["instruction_files"];
-    assert_eq!(list["state"], "recorded");
-    assert_eq!(list["entries"].as_array().unwrap().len(), 70);
+    let mut item = SnapshotItem {
+        session_start: Some(Box::new(start)),
+        ..Default::default()
+    };
+    apply_upload_policy(
+        SnapshotSource::ClaudeCode,
+        std::slice::from_mut(&mut item),
+        SnapshotUploadPolicy::default(),
+    );
+    let wire = json!(item.session_start);
+    if stage == "old" {
+        assert!(wire.get("instruction_files").is_none());
+        assert!(!wire.to_string().contains("CLAUDE.md"));
+        assert!(!wire.to_string().contains("\"instructions\""));
+    } else {
+        let expected = vec![json!({"role":"project","name":"CLAUDE.md"}); 70];
+        assert_eq!(wire["instruction_files"]["entries"], json!(expected));
+    }
     let (parser, mode, _) = read(&route, &path, Some(taken));
     assert!(matches!(mode, ReadMode::Unchanged));
     assert_eq!(parser.reader.consumed_bytes(), 0);
+    println!("OPENING_CARRY_OK {stage}");
 }
+// End opening carry probe.

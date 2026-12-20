@@ -4,7 +4,7 @@ use crate::snapshots::{apply_upload_policy, SnapshotUploadPolicy};
 /// [behaviour] Preserve the first attachment's order and repeats. The policy
 /// runs after parsing and may narrow a second time before a retry.
 #[test]
-fn instruction_names_follow_readable_labels() {
+fn unbound_instruction_files_only_send_product_names() {
     let dir = crate::test_scratch::ScratchDir::new("instruction-files");
     let path = dir.join("opening.jsonl");
     let mut lines = claude_fixture_lines();
@@ -28,16 +28,8 @@ fn instruction_names_follow_readable_labels() {
     let mut items = original.clone();
     let source = SnapshotSource::ClaudeCode;
     apply_upload_policy(source, &mut items, SnapshotUploadPolicy::default());
-    let visible = wire(&items);
-    assert_eq!(
-        visible["entries"][4],
-        json!({
-            "role":"nested","name":"custom.md","repo_path":".claude/rules/custom.md"
-        })
-    );
-    assert_eq!(visible["entries"][6], json!({"role":"unknown"}));
-    assert_eq!(visible["withheld_count"], 1);
     for (titles, labels, attribution) in [
+        (true, true, true),
         (true, false, true),
         (false, true, true),
         (false, false, false),
@@ -94,9 +86,83 @@ fn sources_distinguish_empty_missing_and_combined() {
     let mut start = measured_codex_state("combined", 1)
         .finish(true, None, CODEX_PARTS_METHOD, None, None, None)
         .unwrap();
-    start.apply_instruction_policy(false, SnapshotSource::Codex.missing_instruction_files());
+    start.apply_instruction_policy(SnapshotSource::Codex.missing_instruction_files());
     assert_eq!(
         serde_json::to_value(start).unwrap()["instruction_files"],
         json!({"state":"combined", "entries":[], "withheld_count":0})
     );
+}
+
+/// [behaviour] A file under a non-repository cwd still has no checkout proof.
+#[test]
+fn non_repository_instructions_withhold_custom_names() {
+    let dir = crate::test_scratch::ScratchDir::new("plain-folder");
+    let path = dir.join("opening.jsonl");
+    let mut common: Value = serde_json::from_str(CLAUDE_COMMON).unwrap();
+    common["cwd"] = json!(dir.join("plain"));
+    let mut lines = claude_fixture_lines();
+    lines[0]["attachment"]["files"] =
+        json!([{"type":"Project","path":dir.join("plain/custom.md")}]);
+    write_lines(&path, common, lines);
+    let mut items = parse_claude(&path, None);
+    apply_upload_policy(
+        SnapshotSource::ClaudeCode,
+        &mut items,
+        SnapshotUploadPolicy::default(),
+    );
+    assert_eq!(
+        json!(items[0].session_start)["instruction_files"],
+        json!({"state":"partial","withheld_count":1,"entries":[{"role":"project"}]})
+    );
+}
+
+/// [behaviour] Neither call paths nor client loads can claim the reserved key.
+#[test]
+fn real_opening_files_never_use_the_empty_key() {
+    let mut state = SessionStartState::default();
+    let cwd = Some(Path::new("/repo"));
+    state.open_call("read", 1, "Read");
+    for raw in ["", " ", "./", " ./ ", "/repo/", "CLAUDE.md"] {
+        for trusted in [true, false] {
+            assert!(normalize_path(raw, cwd, trusted).is_none_or(|(k, _)| !k.is_empty()));
+            state.add_call_paths("read", vec![raw], cwd, trusted);
+        }
+        state.note_client_load(raw, "nested_memory", 1, 2, cwd);
+    }
+    assert!(state.files.contains_key("CLAUDE.md"));
+    assert!(!state.files.contains_key(""));
+}
+
+/// [behaviour] The first request closes the window even before its response.
+#[test]
+fn late_and_duplicate_instruction_attachments_are_ignored() {
+    let dir = crate::test_scratch::ScratchDir::new("late-list");
+    let path = dir.join("opening.jsonl");
+    for early in [false, true] {
+        let mut rows = claude_fixture_lines();
+        let mut late = rows.remove(0);
+        if early {
+            rows.insert(0, late.clone());
+        }
+        late["attachment"]["files"] = json!([{"path":"AGENTS.md"}]);
+        let first = rows.iter().position(|r| r["type"] == "assistant").unwrap();
+        rows.insert(first, late.clone());
+        rows.insert(first + 2, late);
+        write_lines(&path, serde_json::from_str(CLAUDE_COMMON).unwrap(), rows);
+        let mut items = parse_claude(&path, None);
+        apply_upload_policy(
+            SnapshotSource::ClaudeCode,
+            &mut items,
+            SnapshotUploadPolicy::default(),
+        );
+        let wire = json!(items[0].session_start);
+        if early {
+            assert_eq!(
+                wire["instruction_files"]["entries"],
+                json!([{"role":"project"},{"role":"unknown"}])
+            );
+        } else {
+            assert!(wire.get("instruction_files").is_none());
+        }
+    }
 }

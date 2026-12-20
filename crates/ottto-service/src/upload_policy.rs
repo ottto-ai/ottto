@@ -349,7 +349,7 @@ pub(crate) fn apply_upload_policy_with_scheduler_labels(
             item.session_start = None;
         }
         if let Some(start) = item.session_start.as_mut() {
-            start.apply_instruction_policy(policy.names(), source.missing_instruction_files());
+            start.apply_instruction_policy(source.missing_instruction_files());
         }
         if !policy.names() {
             fingerprint_needs_refresh |= hide_names(item);

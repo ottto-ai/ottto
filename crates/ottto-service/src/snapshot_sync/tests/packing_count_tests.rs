@@ -1141,6 +1141,7 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
             Ok(request.snapshots[0].clone())
         })
     };
+    check_finish_dispatch_limit(&open);
     // An item that fit before the list still sends every earlier field.
     let open = carrier(0);
     let mut before = open.clone();
@@ -1174,4 +1175,46 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
     }
     let again = parse_prelude(std::io::Cursor::new(body.as_bytes())).unwrap();
     assert_eq!(again.system_prompt_chars(), system);
+}
+
+/// [money] Finish after policy with a supported dispatch and nonzero reserve.
+/// At the old limit the entire old item, including its fingerprint, survives.
+fn check_finish_dispatch_limit(open: &SnapshotItem) {
+    use crate::snapshots::{claude_request_identity::item_bytes, snapshot_fingerprint};
+    let source = SnapshotSource::Codex;
+    let mut item = open.clone();
+    item.host_dispatch = Some(Default::default());
+    crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+        source,
+        std::slice::from_mut(&mut item),
+        SnapshotUploadPolicy {
+            session_attribution_enabled: true,
+            ..Default::default()
+        },
+        false,
+        true,
+    );
+    assert!(item.host_dispatch.is_some());
+    let mut old = item.clone();
+    assert!(old
+        .session_start
+        .as_mut()
+        .unwrap()
+        .instruction_files
+        .take()
+        .is_some());
+    old.snapshot_fingerprint = snapshot_fingerprint(source, &old);
+    item.snapshot_fingerprint = snapshot_fingerprint(source, &item);
+    let reserve = 37;
+    let cap = item_bytes(&old) + reserve;
+    assert!(item_bytes(&item) + reserve > cap);
+    for limit in [cap, cap - 1] {
+        let mut actual = item.clone();
+        crate::snapshot_sync::finish::fit_host_dispatch(source, &mut actual, reserve, limit);
+        if limit < cap {
+            old.host_dispatch = None;
+            old.snapshot_fingerprint = snapshot_fingerprint(source, &old);
+        }
+        assert_eq!(json!(actual), json!(old));
+    }
 }

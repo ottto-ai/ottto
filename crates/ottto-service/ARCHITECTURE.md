@@ -395,8 +395,11 @@ Desktop metadata cache.
 Claude Code's first instructions attachment lists files in load order,
 including repeats. These belong to the owned session start, separate from
 files opened in requests two and three. Codex supplies combined text.
-Readable labels control paths and custom file names. With labels off,
-only exact product file names can accompany the file roles.
+The working directory does not prove checkout containment for an attachment.
+Only exact product file names can accompany roles, even with labels on.
+An empty key in the opening file map holds the list with zero reads. A real
+file always has a nonempty key. Older readers skip the row when choosing
+files to send. On size refusal the whole list goes first.
 
 The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.

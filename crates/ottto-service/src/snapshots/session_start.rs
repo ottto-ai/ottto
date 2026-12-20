@@ -57,8 +57,9 @@ pub(crate) const MAX_OPENING_FILES: usize = 64;
 /// `start_config_fingerprint`: the first 16 hex digits of
 /// `context_file_counts::salted_content_hash` (64-hex SHA-256), copied exactly.
 const CONFIG_FINGERPRINT_LEN: usize = 16;
-/// Retained capacity of the whole in-window state, charged with the daemon's
-/// heap model (`heap_layout_bound`). Held instruction text (for path matching,
+/// Budget for matching text and tracking opening reads, calls and blobs.
+/// The ordered instruction list is charged separately in the heap model
+/// and grows with the attachment. Held instruction text (for path matching,
 /// 2x the largest seen) gets half; tracked files, calls, blobs and their keys
 /// share the other half, less 1 KiB for the inline state and small strings.
 /// Over budget a file only counts, a call goes unattributed and request 1's
@@ -1131,7 +1132,9 @@ impl SessionStartState {
     ) {
         let request = responses as u8 + 1;
         match str_at(attachment, "type") {
-            Some("instructions") if responses == 0 && self.memory_units.is_none() => {
+            Some("instructions")
+                if responses == 0 && !self.parts_closed && self.memory_units.is_none() =>
+            {
                 let list = attachment.get("files").and_then(Value::as_array);
                 let files = list.map_or(&[][..], Vec::as_slice);
                 let mut entries = Vec::with_capacity(files.len());
@@ -1143,7 +1146,7 @@ impl SessionStartState {
                 let mut memory = 0;
                 let mut cut = false;
                 for file in files {
-                    entries.push(Entry::from_file(file, cwd));
+                    entries.push(Entry::from_file(file));
                     let content = str_at(file, "content").unwrap_or("");
                     if str_at(file, "type") == Some("AutoMem") {
                         memory += units(content);

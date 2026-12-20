@@ -4533,6 +4533,33 @@ mod money_equivalence_tests {
         emit_trace(&out, &format!("{row}-{number}"), &receipt);
     }
 
+    // Independent diagnostic for the cross-build log. Leave the original
+    // receipt and its digest intact. A match to the base after removing
+    // exactly these leaves rules out any other change to the receipt.
+    fn remove_combined_starts(value: &mut Value) -> usize {
+        match value {
+            Value::Array(rows) => rows.iter_mut().map(remove_combined_starts).sum(),
+            Value::Object(fields) => {
+                let mut count = 0;
+                if let Some(Value::Object(start)) = fields.get_mut("session_start")
+                    && start.get("instruction_files")
+                        == Some(&json!({
+                            "state":"combined","entries":[],"withheld_count":0
+                        }))
+                {
+                    start.remove("instruction_files");
+                    count += 1;
+                }
+                count
+                    + fields
+                        .values_mut()
+                        .map(remove_combined_starts)
+                        .sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn emit_trace(out: &std::ffi::OsStr, name: &str, receipt: &Value) {
         let bytes = crate::canonical_json::canonicalize(receipt).unwrap();
         let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -4540,6 +4567,15 @@ mod money_equivalence_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(format!("{name}.json")), bytes).unwrap();
         println!("STEP_TRACE {name} sha256={digest}");
+        let mut stripped = receipt.clone();
+        let count = remove_combined_starts(&mut stripped);
+        if count > 0 {
+            let bytes = crate::canonical_json::canonicalize(&stripped).unwrap();
+            println!(
+                "TRACE_WITHOUT_COMBINED {name} count={count} sha256={:x}",
+                Sha256::digest(bytes)
+            );
+        }
     }
 
     pub(super) fn bodies(source: SnapshotSource, cycle: &Cycle) -> Vec<ReceiptBody> {
