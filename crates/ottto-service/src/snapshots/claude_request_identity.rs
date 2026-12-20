@@ -65,6 +65,7 @@ mod budget;
 pub(crate) use accepted::bind_session_context_key;
 #[cfg(test)]
 pub(crate) use accepted::bind_test_session_context_key;
+#[cfg(test)]
 pub(crate) use accepted::digest_hex;
 pub(crate) use accepted::session_context_key_epoch;
 pub(crate) use accepted::{AcceptedBuckets, AcceptedSession, IdentityScope};

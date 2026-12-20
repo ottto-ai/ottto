@@ -845,6 +845,8 @@ const CLAUDE_EFFORT_TIERS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 #[cfg(test)]
 pub use sources::claude::census::reported_usage::apply_claude_reported_usage_with_index;
+#[cfg(test)]
+use sources::claude::census::reported_usage::claude_snapshot_family_root;
 pub use sources::claude::census::reported_usage::{
     apply_claude_effort_evidence, apply_claude_effort_evidence_with_index,
 };
@@ -852,7 +854,7 @@ pub(crate) use sources::claude::census::reported_usage::{
     apply_claude_reported_usage_to_scan_with_rows, ClaudeEvidenceRows,
 };
 use sources::claude::census::reported_usage::{
-    claude_snapshot_family_root, claude_snapshot_family_root_ref, claude_transcript_effort,
+    claude_snapshot_family_root_ref, claude_transcript_effort,
 };
 
 /// Installs the local re-emission list naming exactly `roots` (protected

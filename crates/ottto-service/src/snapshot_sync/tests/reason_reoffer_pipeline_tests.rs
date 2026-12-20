@@ -381,7 +381,6 @@ impl Drop for ReofferServer {
 
 struct CycleResult {
     result: Result<()>,
-    census_window_end: String,
     leased_offers: usize,
     cache_enabled: bool,
     index: ScanIndex,
@@ -457,11 +456,6 @@ impl ReofferPipeline {
         }
     }
 
-    /// One real due cycle at local time `now`.
-    fn cycle(&mut self, now: u64) -> CycleResult {
-        self.cycle_with_census(now, true)
-    }
-
     fn collection() -> AgentStatusCollection {
         AgentStatusCollection {
             codex_status_counts: None,
@@ -495,17 +489,14 @@ impl ReofferPipeline {
         })
     }
 
-    fn cycle_with_census(&mut self, now: u64, complete: bool) -> CycleResult {
+    /// One real due cycle at local time `now`.
+    fn cycle(&mut self, now: u64) -> CycleResult {
         let frame = self
             .prepare_cycle(now)
             .unwrap()
             .expect("real due preparation");
         let (preparation, index, scan) = collect_preparation_with_rotation(frame);
-        assert_eq!(
-            scan.census_complete, complete,
-            "synthetic census is complete unless authority debt withholds it"
-        );
-        let census_window_end = preparation.scan_started_at.clone();
+        assert!(scan.census_complete, "synthetic census should be complete");
         let cooldown_deferred = index.reason_reoffer_cooldown_deferred_count();
         let cache_enabled = preparation.cache_observations_enabled;
         let leased_offers = preparation.upload_progress.reason_reoffer_counts.selected;
@@ -536,7 +527,6 @@ impl ReofferPipeline {
         let progress_json = serde_json::to_value(&progress).unwrap();
         CycleResult {
             result,
-            census_window_end,
             leased_offers,
             cache_enabled,
             index,
