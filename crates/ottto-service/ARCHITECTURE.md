@@ -396,6 +396,15 @@ loading holds no cache lock. Census, refusal, pruning and retry rules are unchan
 and callers without a shared cache load cold. The status lane keeps its separate
 Desktop metadata cache.
 
+Claude Code's first instructions attachment lists files in load order,
+including repeats. These belong to the owned session start, separate from
+files opened in requests two and three. Codex supplies combined text.
+The working directory does not prove checkout containment for an attachment.
+Only exact product file names can accompany roles, even with labels on.
+An empty key in the opening file map holds the list with zero reads. A real
+file always has a nonempty key. Older readers skip the row when choosing
+files to send. On size refusal the whole list goes first.
+
 The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
@@ -443,7 +452,8 @@ matches inside the band, drift beyond it and restored binding mismatches
 without logging tool definitions. A Full re-read whose meter fails and that
 re-sends the stored group sends no row tokens: they come only from a count of
 the block on that read. Under item-size pressure an oversize item
-sheds the roster first, then chart positions, and is held if it is still
+sheds the whole instruction list first, then the roster, then chart positions,
+and is held if it is still
 too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and
 skip this page keeps collecting. When it next writes a file's checkpoint, it

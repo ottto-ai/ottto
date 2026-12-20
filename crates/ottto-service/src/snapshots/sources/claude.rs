@@ -137,6 +137,11 @@ mod native_lines {
     use std::time::UNIX_EPOCH;
 
     impl Claude {
+        /// The Workflow journal under Claude Code's roots is bookkeeping and never a session.
+        pub(in crate::snapshots) fn excludes_transcript(path: &Path) -> bool {
+            super::subagent_identity::claude_transcript_excluded_from_snapshots(path)
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let dropped = (value.pointer("/message/usage").is_some()
                 || value.pointer("/usage").is_some()
