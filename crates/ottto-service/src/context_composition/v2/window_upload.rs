@@ -1438,6 +1438,14 @@ impl UploadAck {
         Ok(ack)
     }
 
+    pub(super) fn save_final(&self, path: &Path, stats: &mut SourceStats) -> bool {
+        #[cfg(test)]
+        if !tests::roll::before_settlement() {
+            return false;
+        }
+        self.save(path).map(|write| stats.record_ack(write)).is_ok()
+    }
+
     // Only persist this change after verifying the manifest that owns these records.
     pub(super) fn cover(&mut self, key: &str, records: &[Record]) {
         if self.ids.is_empty() {
@@ -2191,6 +2199,29 @@ impl Sender<'_> {
 }
 
 impl SourceStats {
+    pub(super) fn cleanup_debt(&mut self, id: &str, index: &mut Index) {
+        self.count("scope_failed", 1);
+        self.session_writes.failed.insert(id.to_owned());
+        index.owed_shards.remove(id);
+        index.owed_windows.insert(id.to_owned());
+    }
+
+    pub(super) fn timed_upload<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let clock = || {
+            #[cfg(test)]
+            if let Some(t) = tests::roll::upload_clock() {
+                return Some(t);
+            }
+            super::harvest::thread_cpu_micros()
+        };
+        let start = clock();
+        let result = work(self);
+        if let Some((start, end)) = start.zip(clock()) {
+            self.session_writes.upload_us += end.saturating_sub(start);
+        }
+        result
+    }
+
     // Earlier groups released their guards before reading more or posting.
     // Revalidate all provisional rolls and hold this guard through publication.
     pub(super) fn publication_guard(
@@ -2223,19 +2254,26 @@ impl Gate {
 }
 
 impl Delivery {
-    pub(super) fn commit(self, file: &Path, id: &str, index: &mut Index, stats: &mut SourceStats) {
+    pub(super) fn commit(
+        self,
+        file: &Path,
+        id: &str,
+        index: &mut Index,
+        stats: &mut SourceStats,
+    ) -> Option<()> {
         stats.session_writes.stale_before_roll += self.stale;
-        if self.dirty && self.ack.save(file).map(|w| stats.record_ack(w)).is_err() {
-            stats.count("scope_failed", 1);
-            index.owed_shards.remove(id);
-            index.owed_windows.insert(id.to_owned());
-        } else if self.owed.is_empty() {
+        if self.dirty && !self.ack.save_final(file, stats) {
+            stats.cleanup_debt(id, index);
+            return None;
+        }
+        if self.owed.is_empty() {
             index.owed_windows.remove(id);
             index.owed_shards.remove(id);
         } else {
             index.owed_windows.insert(id.to_owned());
             index.owed_shards.insert(id.to_owned(), self.owed);
         }
+        Some(())
     }
 
     fn settle(
@@ -2303,12 +2341,7 @@ pub(super) fn send(
     {
         return None;
     }
-    let start = super::harvest::thread_cpu_micros();
-    let delivery = send_inner(run, source, index, target, stats, pending);
-    if let Some((start, end)) = start.zip(super::harvest::thread_cpu_micros()) {
-        stats.session_writes.upload_us += end.saturating_sub(start);
-    }
-    delivery
+    stats.timed_upload(|stats| send_inner(run, source, index, target, stats, pending))
 }
 
 fn send_inner(
@@ -2454,7 +2487,10 @@ fn send_inner(
                     .publish_masks(&path, source, next, &mut stats.state_bytes)
                     .ok()?;
             }
-            delivery.commit(&ack_path(&run.state_dir, source, &id), &id, index, stats);
+            let file = ack_path(&run.state_dir, source, &id);
+            if delivery.commit(&file, &id, index, stats).is_none() {
+                break;
+            }
             if stats.session_writes.stopped {
                 return None;
             }

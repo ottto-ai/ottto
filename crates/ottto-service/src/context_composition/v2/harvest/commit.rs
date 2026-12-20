@@ -100,7 +100,10 @@ fn reconcile_pins(
             continue;
         }
         let file = ack_path(state_dir, source, &scope_id);
-        let mut ack = UploadAck::for_pass(&file, &index.gate, stats).unwrap_or_default();
+        let Ok(mut ack) = UploadAck::for_pass(&file, &index.gate, stats) else {
+            stats.cleanup_debt(&scope_id, index);
+            continue;
+        };
         let pending = ack.ids.len();
         index.owed_shards.remove(&scope_id);
         index.owed_windows.remove(&scope_id);
@@ -164,10 +167,9 @@ fn reconcile_pins(
             pin.waiting = false;
             rebuilt += 1;
         }
-        if pending != ack.ids.len()
-            && let Ok(write) = ack.save(&file)
-        {
-            stats.record_ack(write);
+        if pending != ack.ids.len() && !stats.timed_upload(|s| ack.save_final(&file, s)) {
+            stats.cleanup_debt(&scope_id, index);
+            continue;
         }
         if !scope.info.workspace_path.is_empty() {
             index
@@ -674,6 +676,9 @@ pub(super) fn run_source_inner(
         if stats.cut {
             break;
         }
+        if stats.session_writes.failed.contains(&scope_id) {
+            continue;
+        }
         let items = by_scope.remove(&scope_id).unwrap_or_default();
         let upload = target.as_mut();
         let Some(scope) = process_scope(
@@ -1056,13 +1061,14 @@ fn process_scope(
     }
     if let Some(mut delivery) = batch.delivery {
         delivery.owed.extend(changed);
-        delivery.commit(&file, scope_id, index, stats);
+        stats.timed_upload(|s| delivery.commit(&file, scope_id, index, s))?;
     } else {
         if !restored
             && pending != ack.ids.len()
-            && let Ok(write) = ack.save(&file)
+            && !stats.timed_upload(|s| ack.save_final(&file, s))
         {
-            stats.record_ack(write);
+            stats.cleanup_debt(scope_id, index);
+            return None;
         }
         if !changed.is_empty() {
             if index.owed_windows.insert(scope_id.to_owned()) {
@@ -1536,6 +1542,7 @@ fn upload_other_scopes(
     for (scope_id, generation) in index.scope_generations.clone() {
         let scope_id = &scope_id;
         if done.contains(scope_id)
+            || stats.session_writes.failed.contains(scope_id)
             || scope_retired(index, scope_id, window.today)
             || index.quarantined_scopes.contains_key(scope_id)
         {

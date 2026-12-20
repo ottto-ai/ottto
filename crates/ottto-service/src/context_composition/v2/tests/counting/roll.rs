@@ -824,3 +824,53 @@ fn only_the_final_fenced_manifest_publishes_group_rolls() {
         env.cleanup();
     }
 }
+
+#[test]
+fn failed_settlement_and_failed_recovery_keep_cleanup_debt_until_idle_retry() {
+    let (env, mut receiver, now, _) = setup("cleanup-debt");
+    let prior = read_index(&env.state, SOURCE).scope_generations;
+    let file = ack_file(&env);
+    for _ in 0..2 {
+        window_upload::tests::roll::fail_next_settlement();
+        let failed = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(failed.windows["scope_failed"], 1);
+        let index = read_index(&env.state, SOURCE);
+        assert_eq!(index.scope_generations, prior);
+        assert_eq!(index.owed_windows.len(), 1);
+        assert_eq!(
+            checkpoint::read_json::<upload::UploadAck>(&file)
+                .unwrap()
+                .unwrap()
+                .ids
+                .len(),
+            1
+        );
+        assert_eq!(receiver.posts.len(), 1);
+        assert!(record(&env, KEY)["units"].as_object().unwrap().is_empty());
+    }
+    let recovered = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(recovered.files_read, 0);
+    assert_eq!(receiver.posts.len(), 1);
+    let index = read_index(&env.state, SOURCE);
+    assert_ne!(index.scope_generations, prior);
+    assert!(index.owed_windows.is_empty());
+    assert!(checkpoint::read_json::<upload::UploadAck>(&file)
+        .unwrap()
+        .unwrap()
+        .ids
+        .is_empty());
+    env.cleanup();
+}
+
+#[test]
+fn upload_cpu_includes_the_final_ack_once_for_resident_and_disk_sends() {
+    for published in [true, false] {
+        let (env, mut receiver, now, _) = setup_scope("ack-timing", published);
+        window_upload::tests::roll::mock_upload_clock(Some(0));
+        let pass = env.run(SOURCE, now, Some(&mut receiver));
+        window_upload::tests::roll::mock_upload_clock(None);
+        assert!(pass.session_days(SOURCE).contains(" upload_cpu_ms=7 "));
+        assert_eq!(receiver.posts.len(), 1);
+        env.cleanup();
+    }
+}

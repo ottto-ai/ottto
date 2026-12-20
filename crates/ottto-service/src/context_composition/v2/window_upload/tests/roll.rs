@@ -432,3 +432,27 @@ thread_local! {
 pub(in crate::context_composition::v2) fn resident_budget(bytes: usize) {
     BUDGET.set(bytes);
 }
+
+thread_local! {
+    static FAIL_SAVE: Cell<bool> = const { Cell::new(false) };
+    static UPLOAD_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+pub(in crate::context_composition::v2) fn fail_next_settlement() {
+    FAIL_SAVE.set(true);
+}
+
+pub(in crate::context_composition::v2) fn mock_upload_clock(start: Option<u64>) {
+    UPLOAD_CLOCK.set(start);
+}
+
+pub(in crate::context_composition::v2) fn upload_clock() -> Option<u64> {
+    UPLOAD_CLOCK.get()
+}
+
+pub(in crate::context_composition::v2) fn before_settlement() -> bool {
+    if let Some(time) = upload_clock() {
+        UPLOAD_CLOCK.set(Some(time + 7_000));
+    }
+    !FAIL_SAVE.replace(false)
+}
