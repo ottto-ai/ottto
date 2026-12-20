@@ -5090,18 +5090,19 @@ fn a_failed_prepare_never_holds_a_tier_and_a_return_earns_its_own_claim() {
 #[test]
 fn account_holds_alone_do_not_hold_a_tier() {
     let set = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
-    let holds = |held: &[&str], account: &[&str], retry: usize| LocalHoldSettlement {
+    let holds = |held: &[&str], account: &[&str]| LocalHoldSettlement {
         held_entity_count: held.len(),
-        retry_pending_family_count: retry,
         held_fingerprints: set(held),
         account_deferred_fingerprints: set(account),
         progress_blocking: false,
     };
     use crate::snapshot_sync::finish::tier_settled;
-    assert!(tier_settled(true, false, &holds(&[], &[], 0)));
-    assert!(tier_settled(false, true, &holds(&["a"], &["a"], 0)));
-    assert!(tier_settled(false, true, &holds(&[], &[], 0)), "persisted account holds");
-    assert!(!tier_settled(false, false, &holds(&["a"], &["a"], 0)));
-    assert!(!tier_settled(false, true, &holds(&["a", "b"], &["a"], 0)));
-    assert!(!tier_settled(false, true, &holds(&["a"], &["a"], 1)));
+    assert!(tier_settled(true, false, &holds(&[], &[])));
+    assert!(tier_settled(false, true, &holds(&["a"], &["a"])));
+    assert!(
+        tier_settled(false, true, &holds(&[], &[])),
+        "persisted account holds"
+    );
+    assert!(!tier_settled(false, false, &holds(&["a"], &["a"])));
+    assert!(!tier_settled(false, true, &holds(&["a", "b"], &["a"])));
 }

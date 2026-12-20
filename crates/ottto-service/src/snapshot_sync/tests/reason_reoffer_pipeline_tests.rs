@@ -1464,24 +1464,6 @@ fn protected_returning_root_emits_no_literal_v1_or_revision_3() {
         .home
         .join(".claude/projects/-synthetic-repo")
         .join(format!("{root}.jsonl"));
-    // An upgraded store's state: an older build stored the family's witness
-    // (no build proves a new one).
-    let mut index = ScanIndex::load(&first.index_path).unwrap();
-    let items = crate::snapshots::parse_claude_code_jsonl_file(
-        &transcript,
-        &first.census_window_end,
-        String::new(),
-    )
-    .unwrap();
-    assert!(
-        index.install_stored_claude_family_witness_from_support_for_test(
-            root,
-            &items,
-            &pipeline.support
-        ),
-        "the stored witness installs"
-    );
-    index.save_fixture(&first.index_path).unwrap();
     let bytes = std::fs::read(&transcript).unwrap();
     std::fs::remove_file(&transcript).unwrap();
     let absent = pipeline.cycle(t0 + 600);
@@ -1514,19 +1496,7 @@ fn protected_returning_root_emits_no_literal_v1_or_revision_3() {
                 <= effective_upload_body_witness_revision(SnapshotSource::ClaudeCode)
         );
     }
-    let settled = returned
-        .index
-        .claude_authority_record_for_test(root)
-        .is_none();
-    let held = returned
-        .index
-        .claude_authority_record_for_test(root)
-        .is_some()
-        && root_offers.is_empty();
-    assert!(
-        settled || held,
-        "the return settles or stays held: settled={settled} held={held}"
-    );
+    assert!(!returned.index.has_claude_authority_for_test(root));
 }
 
 /// The refusal, a conflict on its due daily offer, and the conflict's

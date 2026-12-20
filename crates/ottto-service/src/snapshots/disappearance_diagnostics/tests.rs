@@ -2,10 +2,10 @@
 //! transcript or folder can be counted under.
 
 use super::super::{
-    advance_bounded_directory_traversal, candidate_from_traversal_path,
-    ensure_bounded_traversal, local_index_key, open_and_identify_scan_candidate,
-    scan_source_roots_with_limit_and_attribution, OwnedSourceScan, OwnedSourceScanStep,
-    ScanCensus, ScanIndex, ScanTraversalPath, SourceScanResult, BACKFILL_WINDOW_DAYS,
+    advance_bounded_directory_traversal, candidate_from_traversal_path, ensure_bounded_traversal,
+    local_index_key, open_and_identify_scan_candidate,
+    scan_source_roots_with_limit_and_attribution, OwnedSourceScan, OwnedSourceScanStep, ScanCensus,
+    ScanIndex, ScanTraversalPath, SourceScanResult, BACKFILL_WINDOW_DAYS,
 };
 use super::*;
 use std::{
@@ -76,9 +76,7 @@ fn claude_generation(
 }
 
 /// Raw scan completion, without carry effects or post-policy finalization.
-pub(in crate::snapshots) fn finish(
-    mut state: OwnedSourceScan,
-) -> (ScanIndex, SourceScanResult) {
+pub(in crate::snapshots) fn finish(mut state: OwnedSourceScan) -> (ScanIndex, SourceScanResult) {
     for _ in 0..1024 {
         match state.step(None) {
             OwnedSourceScanStep::Pending(next) => state = next,
@@ -170,12 +168,7 @@ fn real_queued_directory_absence_records_once_without_root_fallback() {
                 fs::remove_dir(&root).unwrap();
             }
             let (_, sites) = observe_sites(|| {
-                advance_bounded_directory_traversal(
-                    source,
-                    &mut index,
-                    BACKFILL_WINDOW_DAYS,
-                    None,
-                )
+                advance_bounded_directory_traversal(source, &mut index, BACKFILL_WINDOW_DAYS, None)
             });
             let removal = cfg!(unix) && source == SnapshotSource::ClaudeCode && !root_itself;
             let mut expected = [[[0; OUTCOMES]; SITES]; 3];
@@ -357,8 +350,7 @@ fn removed_root_witnesses_drain_only_with_proof() {
         // target, which is not lexically under the removed link.
         let link = dir.join("removed-link");
         let target_key = dir.join("canonical-target").join("rollout.jsonl");
-        let (witness, unresolved, _) =
-            removed_root_retry(source, &roots, &link, &target_key, true);
+        let (witness, unresolved, _) = removed_root_retry(source, &roots, &link, &target_key, true);
         assert_eq!((witness, unresolved), (true, 1), "{source:?}");
     }
 }
@@ -469,71 +461,6 @@ fn real_selected_file_removed_before_open_records_only_not_found() {
     }
 }
 
-#[test]
-fn real_changed_quarantined_preflight_rejects_second_open_without_parsing() {
-    let dir = crate::test_scratch::ScratchDir::new("disappearance-preflight");
-    let session = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    let path = dir.join(format!("{session}.jsonl"));
-    let original = serde_json::json!({"type":"assistant", "sessionId":session,
-        "timestamp":"2026-10-07T10:00:00Z", "requestId":"synthetic-request",
-        "message":{"id":"synthetic-message", "model":"fixture-model",
-            "usage":{"input_tokens":10,"output_tokens":2}}})
-    .to_string()
-        + "\n";
-    fs::write(&path, &original).unwrap();
-    let mut index = ScanIndex::default();
-    index.insert_retry_pending_claude_authority_for_test(session);
-    let state = OwnedSourceScan::new_with_identity_capture(
-        SnapshotSource::ClaudeCode,
-        &[dir.to_path_buf()],
-        index,
-        NOW,
-        BACKFILL_WINDOW_DAYS,
-        10,
-        None,
-        &[],
-        false,
-        false,
-    );
-    assert_eq!(state.identified_candidates.len(), 1);
-    assert!(
-        !state.identified_candidates[0]
-            .source_file_fingerprint
-            .is_empty(),
-        "the real constructor must have performed the authority prepass"
-    );
-    let quarantine_before =
-        serde_json::to_vec(&state.index.claude_usage_authority_quarantine).unwrap();
-    let sidecar_complete = state.sidecar_census_complete;
-    // A genuine physical rewrite between the constructor prepass and step's
-    // second safe open. No fabricated Cause or scanner decision hook.
-    fs::write(&path, format!("{original}{{}}\n")).unwrap();
-    let ((index, scan), events) = observe(|| finish(state));
-    assert_eq!(events, [[0; 4], [0, 0, 1, 0], [0; 4]]);
-    assert_eq!(scan.disappeared_file_count, 1);
-    assert_eq!(scan.unreadable_path_count, 0);
-    assert_eq!(scan.scanned_file_count, 0);
-    assert!(scan.snapshots.is_empty());
-    assert!(!scan.census_complete);
-    assert_eq!(scan.sidecar_census_complete, sidecar_complete);
-    assert_eq!(scan.backfill_file_limit, 10);
-    assert!(index.files.is_empty(), "no body was parsed or checkpointed");
-    assert_eq!(
-        serde_json::to_vec(&index.claude_usage_authority_quarantine).unwrap(),
-        quarantine_before
-    );
-    assert_eq!(
-        index
-            .traversal
-            .as_ref()
-            .unwrap()
-            .counts
-            .disappeared_file_count,
-        1,
-        "the operational census merges once without another diagnostic event"
-    );
-}
-
 /// A walk-queued Claude member is deleted after the walk queued it
 /// and its remove hint is dropped by the queue's dedupe, so the member
 /// reaches its candidate stat without the hint flag. It retires as a
@@ -586,10 +513,8 @@ fn claude_queued_member_deleted_while_its_remove_hint_is_deduped_retires_as_remo
     assert_eq!(events, [[0; 4], [1, 0, 0, 0], [0; 4]]);
 }
 
-/// A deleted Claude subagent of a quarantined family, carrying an older
-/// build's sampled tag, in a forced family reparse while membership is not
-/// authoritative (a rejected symlink keeps it so here). The forced
-/// enumeration re-adds it from the index every such generation.
+/// A changed root with two homes forces its missing child into the read set.
+/// The rejected symlink keeps family membership incomplete.
 #[cfg(unix)]
 struct ForcedFamilyFixture {
     dir: crate::test_scratch::ScratchDir,
@@ -617,7 +542,16 @@ impl ForcedFamilyFixture {
 
     fn index(&self) -> ScanIndex {
         let mut index = ScanIndex::default();
-        index.insert_retry_pending_claude_authority_for_test(FORCED_ROOT);
+        let second = self.dir.join("second");
+        fs::create_dir_all(&second).unwrap();
+        let twin = second.join(format!("{FORCED_ROOT}.jsonl"));
+        fs::write(&twin, claude_line(FORCED_ROOT, "request-root")).unwrap();
+        for home in [self.dir.to_path_buf(), second] {
+            let key = local_index_key(&home.join(format!("{FORCED_ROOT}.jsonl")));
+            let mut entry = super::super::tests::manifest_index_entry(None);
+            entry.source_file_fingerprint.clear();
+            index.files.insert(key, entry);
+        }
         let mut entry = super::super::tests::manifest_index_entry(Some("held-member-body"));
         entry.source_file_fingerprint = "held-member-revision".to_string();
         tag_as_older_build(&mut entry);
@@ -635,7 +569,7 @@ impl ForcedFamilyFixture {
 /// member and records no NotFound at all.
 #[cfg(unix)]
 #[test]
-fn claude_deleted_audit_debt_member_of_forced_quarantined_family_is_removal() {
+fn claude_deleted_audit_debt_member_of_forced_family_is_removal() {
     let fixture = ForcedFamilyFixture::new("absence-forced-family");
     let member_key = local_index_key(&fixture.member_path);
     let mut index = fixture.index();
@@ -983,11 +917,9 @@ fn claude_member_of_deleted_directory_stays_loss_at_its_not_found() {
 /// most once. Only the vanished member's own entry and tag go.
 #[cfg(unix)]
 #[test]
-fn claude_member_removal_matches_remove_hint_for_quarantined_family() {
+fn claude_member_removal_matches_remove_hint_for_twin_family() {
     let fixture = ForcedFamilyFixture::new("absence-quarantine-control");
     let initial = fixture.index();
-    let failures_before =
-        initial.claude_usage_authority_quarantine[FORCED_ROOT].failed_reconstruction_count;
     let mut removal = initial.clone();
     let removal_pages = claude_generation(&mut removal, &fixture.dir, NOW, 10, &[]);
     let mut hinted = initial;
@@ -1001,22 +933,13 @@ fn claude_member_removal_matches_remove_hint_for_quarantined_family() {
     assert!(removal_pages
         .iter()
         .all(|page| page.disappeared_file_count == 0));
-    let family_state = |index: &ScanIndex| {
-        serde_json::json!({
-            "quarantine": index.claude_usage_authority_quarantine,
-            "witnesses": index.claude_usage_family_witnesses,
-            "deferred_holds": index.claude_account_deferred_holds,
-        })
-    };
-    assert_eq!(family_state(&removal), family_state(&hinted));
+    assert_eq!(
+        removal.claude_account_deferred_holds,
+        hinted.claude_account_deferred_holds
+    );
     assert!(!removal
         .files
         .contains_key(&local_index_key(&fixture.member_path)));
-    let record = removal
-        .claude_usage_authority_quarantine
-        .get(FORCED_ROOT)
-        .expect("the family root is still present, so its quarantine record is kept");
-    assert!(record.failed_reconstruction_count <= failures_before.saturating_add(1));
 }
 
 /// The request-census record of a member retired as a
@@ -1047,8 +970,7 @@ fn claude_vanished_member_drops_its_request_census_record_and_counts_it() {
         "precondition: the real parse recorded the member's census"
     );
     fs::remove_file(&second_path).unwrap();
-    let (pages, vanished) =
-        observe_vanished(|| claude_generation(&mut index, &dir, LATER, 1, &[]));
+    let (pages, vanished) = observe_vanished(|| claude_generation(&mut index, &dir, LATER, 1, &[]));
     assert!(pages.iter().all(|page| page.disappeared_file_count == 0));
     assert!(!index.files.contains_key(&second_key));
     assert!(index

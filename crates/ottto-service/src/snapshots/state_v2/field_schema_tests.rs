@@ -1086,7 +1086,7 @@ fn every_retired_kind_hydrates_without_a_value_read() {
 }
 
 /// The graph catalogue, required roots and positional field names are the
-/// same in both tagged rollback readers. Freeze them independently of the
+/// same in the tagged rollback readers. Freeze them independently of the
 /// current catalogue so moving a kind to retired cannot hide a missing root.
 #[derive(Deserialize)]
 struct RollbackSchema {
@@ -1102,12 +1102,12 @@ struct RollbackSchema {
 }
 
 #[test]
-fn purged_store_has_the_roots_required_by_both_rollback_releases() {
+fn purged_store_has_the_roots_required_by_rollback_releases() {
     let schema: RollbackSchema = serde_json::from_str(&read_fixture(
-        "tests/fixtures/state_v2/rollback-0.1.268-0.1.273.json",
+        "tests/fixtures/state_v2/rollback-0.1.268-0.1.291.json",
     ))
     .unwrap();
-    assert_eq!(schema.releases, ["0.1.268", "0.1.273"]);
+    assert_eq!(schema.releases, ["0.1.268", "0.1.273", "0.1.291"]);
     let registered = crate::snapshots::lenient_decode::FIELDS;
     assert!(registered
         .iter()

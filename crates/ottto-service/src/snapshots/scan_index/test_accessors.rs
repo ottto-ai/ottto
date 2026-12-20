@@ -39,131 +39,6 @@ impl ScanIndex {
         );
     }
 
-    /// A well-formed RetryPending family quarantine bound to a retained
-    /// synthetic witness whose only member is the root itself, recording
-    /// `revision` as that member's held source revision.
-    #[cfg(test)]
-    pub(crate) fn insert_retry_pending_claude_authority_at_revision_for_test(
-        &mut self,
-        root_session_id: &str,
-        revision: &str,
-    ) {
-        self.insert_claude_authority_for_test(
-            root_session_id,
-            revision,
-            ClaudeUsageAuthorityQuarantineDisposition::RetryPending,
-        );
-    }
-
-    /// Installs the family witness an older build stored for
-    /// `root_session_id`: an upgraded store's state. No build mints a new
-    /// witness; the fold only rebuilds stored ones. Built from the family's
-    /// parsed member items and the root's paired telemetry with the same
-    /// fingerprints the rebuild checks (no legacy exclusion). Returns false,
-    /// installing nothing, when the rows do not reduce or a member has no
-    /// assigned requests.
-    #[cfg(test)]
-    pub(crate) fn install_stored_claude_family_witness_for_test<'a>(
-        &mut self,
-        root_session_id: &str,
-        items: impl IntoIterator<Item = &'a SnapshotItem>,
-        api_report: &crate::claude_local_otel::ClaudeLocalOtelLoadReport,
-        trace_report: &crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
-    ) -> bool {
-        let members = items
-            .into_iter()
-            .filter(|item| claude_snapshot_family_root_ref(item) == root_session_id)
-            .map(|item| (item.source_session_id.clone(), item))
-            .collect::<BTreeMap<_, _>>();
-        let (Some(api_rows), Some(trace_rows)) = (
-            api_report.evidence.get(root_session_id),
-            trace_report.evidence.get(root_session_id),
-        ) else {
-            return false;
-        };
-        let member_ids = members.keys().cloned().collect::<BTreeSet<_>>();
-        let Some(reduced) = reduce_claude_usage_ledger_with_rows(
-            root_session_id,
-            &member_ids,
-            api_rows,
-            trace_rows,
-            Clone::clone,
-        ) else {
-            return false;
-        };
-        let mut member_request_id_fingerprints = BTreeMap::new();
-        let mut member_occurrence_fingerprints = BTreeMap::new();
-        for (member, item) in &members {
-            let request_hashes = item
-                .claude_usage_request_ids
-                .iter()
-                .map(|request_id| format!("{:x}", Sha256::digest(request_id.as_bytes())))
-                .collect::<BTreeSet<_>>();
-            let Some(assigned) = reduced.assigned_request_id_hashes.get(member) else {
-                return false;
-            };
-            if !request_hashes.is_subset(assigned) {
-                return false;
-            }
-            let occurrences = item
-                .claude_usage_occurrences
-                .iter()
-                .map(|(request_id, occurrence)| {
-                    (
-                        format!("{:x}", Sha256::digest(request_id.as_bytes())),
-                        ClaudeTranscriptUsageOccurrenceWitness::from(occurrence),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-            member_request_id_fingerprints.insert(
-                member.clone(),
-                claude_request_id_set_fingerprint(&request_hashes),
-            );
-            member_occurrence_fingerprints.insert(
-                member.clone(),
-                claude_occurrence_map_fingerprint(&occurrences),
-            );
-        }
-        let assigned_request_id_fingerprints = reduced
-            .assigned_request_id_hashes
-            .iter()
-            .map(|(member, hashes)| (member.clone(), claude_request_id_set_fingerprint(hashes)))
-            .collect();
-        self.claude_usage_family_witnesses.insert(
-            root_session_id.to_string(),
-            ClaudeUsageFamilyWitness {
-                evidence_fingerprint: reduced.evidence_fingerprint,
-                member_request_id_fingerprints,
-                member_occurrence_fingerprints,
-                assigned_request_id_fingerprints,
-                legacy_excluded_request_id_hashes: BTreeMap::new(),
-                legacy_exclusion_evidence_fingerprint: None,
-                legacy_owner_roots: BTreeSet::new(),
-            },
-        );
-        true
-    }
-
-    /// [`Self::install_stored_claude_family_witness_for_test`] with the
-    /// root's telemetry read from `support_dir`.
-    #[cfg(test)]
-    pub(crate) fn install_stored_claude_family_witness_from_support_for_test<'a>(
-        &mut self,
-        root_session_id: &str,
-        items: impl IntoIterator<Item = &'a SnapshotItem>,
-        support_dir: &Path,
-    ) -> bool {
-        let api = crate::claude_local_otel::load_claude_api_request_evidence_report(
-            support_dir,
-            [root_session_id.to_owned()],
-        );
-        let trace = crate::claude_local_otel::load_claude_trace_ownership_evidence(
-            support_dir,
-            [root_session_id.to_owned()],
-        );
-        self.install_stored_claude_family_witness_for_test(root_session_id, items, &api, &trace)
-    }
-
     /// A well-formed UnprovenTerminal family quarantine bound to a retained
     /// synthetic witness whose only member is the root itself, recording
     /// `revision` as that member's held source revision.
@@ -178,28 +53,6 @@ impl ScanIndex {
             revision,
             ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal,
         );
-    }
-
-    /// The root member revision recorded by a terminal quarantine that is
-    /// still bound to the family's retained witness.
-    #[cfg(test)]
-    pub(crate) fn bound_terminal_claude_authority_revision_for_test(
-        &self,
-        root_session_id: &str,
-    ) -> Option<String> {
-        let record = self
-            .claude_usage_authority_quarantine
-            .get(root_session_id)?;
-        let witness = self.claude_usage_family_witnesses.get(root_session_id)?;
-        if record.disposition != ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal
-            || !claude_usage_authority_preserves_pending(record, witness)
-        {
-            return None;
-        }
-        record
-            .member_source_file_fingerprints
-            .get(root_session_id)
-            .cloned()
     }
 
     /// The content-free digest of the family's retained usage witness.
@@ -235,32 +88,8 @@ impl ScanIndex {
     }
 
     #[cfg(test)]
-    pub(crate) fn claude_authority_record_for_test(
-        &self,
-        root_session_id: &str,
-    ) -> Option<ClaudeAuthorityRecordForTest> {
-        let record = self
-            .claude_usage_authority_quarantine
-            .get(root_session_id)?;
-        Some(ClaudeAuthorityRecordForTest {
-            contract: record.contract.clone(),
-            proven_witness_fingerprint: record.proven_witness_fingerprint.clone(),
-            member_source_file_fingerprints: record.member_source_file_fingerprints.clone(),
-            failed_reconstruction_count: record.failed_reconstruction_count,
-            terminal: record.disposition
-                == ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal,
-            retry_after_unix_seconds: record.retry_after_unix_seconds,
-            correction: record.proof_correction.as_ref().map(|correction| {
-                (
-                    correction.proof_witness_fingerprint.clone(),
-                    correction.owed_member_ids.clone(),
-                )
-            }),
-            bound_to_retained_witness: self
-                .claude_usage_family_witnesses
-                .get(root_session_id)
-                .is_some_and(|witness| claude_usage_authority_preserves_pending(record, witness)),
-        })
+    pub(crate) fn has_claude_authority_for_test(&self, root: &str) -> bool {
+        self.claude_usage_authority_quarantine.contains_key(root)
     }
 
     #[cfg(test)]
@@ -304,7 +133,6 @@ impl ScanIndex {
             disposition,
             retry_after_unix_seconds: now.saturating_add(CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS),
         };
-        assert!(claude_usage_authority_preserves_pending(&record, &witness));
         self.claude_usage_family_witnesses
             .insert(root_session_id.to_string(), witness);
         self.claude_usage_authority_quarantine

@@ -73,7 +73,6 @@ fn claude_clock_qualification_and_all_bucket_coverage() {
         "altered_first",
         "altered_last",
         "auxiliary_count",
-        "auxiliary_zero",
         "missing_occurrence",
         "cached_deserialized",
         "multiple_iterations",
@@ -122,22 +121,6 @@ fn claude_clock_qualification_and_all_bucket_coverage() {
                 item.usage_buckets[0].first_activity_at = Some("2026-10-08T09:30:00Z".into())
             }
             "altered_last" => item.usage_buckets[0].last_activity_at = None,
-            "auxiliary_zero" => {
-                let rows = [
-                    api[0].clone(),
-                    complete_api_row(&root, "req_aux_zero", 6, 0, 0, 0),
-                ];
-                assert!(rebuild_claude_reported_usage(
-                    &mut item,
-                    &rows,
-                    &BTreeSet::new(),
-                    None
-                ));
-                assert_eq!(
-                    item.request_count, 2,
-                    "zero-token auxiliary event is counted"
-                );
-            }
             "auxiliary_count" => item.request_count += 1,
             "missing_occurrence" => item.claude_usage_occurrences.clear(),
             "cached_deserialized" => {
@@ -265,6 +248,28 @@ fn claude_clock_qualification_and_all_bucket_coverage() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+// Transport tests supply an already reported body. Each synthetic request
+// costs one dollar. No scan state participates in this compatibility case.
+fn legacy_mixed_contract(item: &mut SnapshotItem) {
+    item.usage_accounting_contract = Some("session_exclusive_reported_usage:v1".into());
+    for row in item.model_usage.iter_mut().chain(
+        item.usage_buckets
+            .iter_mut()
+            .flat_map(|b| &mut b.model_usage),
+    ) {
+        row.cost_usd = Some(row.request_count.to_string());
+    }
+    item.cost = Some(SnapshotCost {
+        total_cost_usd: Some(item.request_count.to_string()),
+        input_cost_usd: None,
+        output_cost_usd: None,
+        cache_read_cost_usd: None,
+        cache_creation_cost_usd: None,
+        evidence_source: "claude_code_api_request".into(),
+    });
+    item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
+}
+
 pub(crate) fn claude_request_account_mixed_fixture(
     count: usize,
     reported: bool,
@@ -349,18 +354,7 @@ pub(crate) fn claude_request_account_mixed_fixture(
         ..Default::default()
     };
     if reported {
-        let mut index = ScanIndex::default();
-        index
-            .files
-            .insert(local_index_key(&path), manifest_index_entry(None));
-        // An upgraded store's stored witness: no build proves a new one.
-        let root = api.evidence.keys().next().unwrap().clone();
-        assert!(index.install_stored_claude_family_witness_for_test(&root, &items, &api, &trace));
-        apply_claude_reported_usage_with_index(&mut items, &api, &trace, &mut index);
-        assert_eq!(
-            items[0].usage_accounting_contract.as_deref(),
-            Some("session_exclusive_reported_usage:v1")
-        );
+        legacy_mixed_contract(&mut items[0]);
     }
     items[0].snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &items[0]);
     let mut root_item = items.remove(0);
@@ -397,8 +391,6 @@ fn claude_mixed_body_capability_and_restart_refusals() {
             "{field}"
         );
     }
-    output("native-mixed-qualified.json", &mixed);
-    output("native-mixed-prior.json", &prior);
     let mut index =
         crate::snapshots::e2_pipeline_scan_fixture::ordinary_index(ScanIndex::default());
     assert!(index
@@ -567,7 +559,7 @@ fn claude_mixed_body_capability_and_restart_refusals() {
             .mixed
             .permits(&clockless)
     );
-    // Rebuild a genuine two-hour body through the same native proof path.
+    // Exercise an existing two-hour reported body.
     // The exception is independent of model/hour aggregation and splits no money.
     let path = dir.join(format!("{}.jsonl", mixed.source_session_id));
     let changed = fs::read_to_string(&path)
@@ -581,19 +573,7 @@ fn claude_mixed_body_capability_and_restart_refusals() {
     )
     .unwrap();
     multihour[0].session_account_evidence = mixed.session_account_evidence.clone();
-    let mut census =
-        crate::snapshots::e2_pipeline_scan_fixture::ordinary_index(ScanIndex::default());
-    census
-        .files
-        .insert(local_index_key(&path), manifest_index_entry(None));
-    // An upgraded store's stored witness: no build proves a new one.
-    let root = api.evidence.keys().next().unwrap().clone();
-    assert!(census.install_stored_claude_family_witness_for_test(&root, &multihour, &api, &trace));
-    apply_claude_reported_usage_with_index(&mut multihour, &api, &trace, &mut census);
-    assert_eq!(
-        multihour[0].usage_accounting_contract.as_deref(),
-        Some("session_exclusive_reported_usage:v1")
-    );
+    legacy_mixed_contract(&mut multihour[0]);
     assert_eq!(multihour[0].usage_buckets.len(), 2);
     let proof = claude_request_accounts::apply(&mut multihour, &api, &trace);
     assert!(proof.mixed.permits(&multihour[0]));
@@ -616,7 +596,6 @@ fn claude_mixed_body_capability_and_restart_refusals() {
             .as_deref(),
         Some("4")
     );
-    output("native-mixed-multihour.json", &multihour[0]);
     // An independently changed creator cannot release this retained A owner.
     multihour[0]
         .session_account_evidence
@@ -850,17 +829,8 @@ fn claude_root_production_enrichment_keeps_child_separate() {
         .unwrap()
         .session_account_evidence
         .clone();
-    // An upgraded store's stored witness: no build proves a new one.
-    assert!(
-        index.install_stored_claude_family_witness_from_support_for_test(
-            &root.source_session_id,
-            &scan.snapshots,
-            &support,
-        )
-    );
-    let (_, withheld, stats) =
+    let (_, stats) =
         crate::snapshot_sync::apply_claude_local_evidence_to_scan(&support, &mut scan, &mut index);
-    assert!(!withheld);
     assert_eq!(stats.own_request_complete_root_count, 0);
     assert_eq!(stats.own_request_unknown_root_count, 0);
     let qualified = scan
@@ -893,14 +863,7 @@ fn claude_root_production_enrichment_keeps_child_separate() {
             .is_some_and(|original| original.identity_disposition == Some("missing")),
         "request account never manufactures original creator"
     );
-    assert_eq!(
-        qualified.usage_accounting_contract.as_deref(),
-        Some("session_exclusive_reported_usage:v1")
-    );
-    assert_eq!(
-        qualified.cost.as_ref().unwrap().total_cost_usd.as_deref(),
-        Some("0.0004")
-    );
+    assert_eq!(qualified.usage_accounting_contract, None);
     assert_eq!(
         scan.snapshots
             .iter()
@@ -913,7 +876,6 @@ fn claude_root_production_enrichment_keeps_child_separate() {
         index.accepted_snapshot_fingerprints.is_empty(),
         "qualification is not an ACK"
     );
-    output("native-root-production.json", qualified);
     // Root and child keep independent exact logins under direct
     // qualification (was `claude_h296_root_and_child_have_independent_exact_request_logins`),
     // on the same h296 rows with the root parsed as ordinary (listed) money.

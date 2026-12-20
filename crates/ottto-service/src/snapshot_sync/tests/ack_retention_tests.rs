@@ -780,7 +780,6 @@ fn partial_checkpoint_ignores_the_ledger_binding_of_this_cycle() {
         || Ok(()),
         Some(UnsettledUploadCause::Shed),
         None,
-        Default::default(),
     )
     .expect("an unsaved ledger rebind does not refuse the partial checkpoint");
 }
@@ -1878,7 +1877,6 @@ fn local_hold_selection_keeps_a_pending_obligation_for_an_entity_the_scan_still_
         let held = BTreeSet::from([held_sibling]);
         let holds = LocalHoldSettlement {
             held_entity_count: 1,
-            retry_pending_family_count: 0,
             held_fingerprints: held.clone(),
             account_deferred_fingerprints: BTreeSet::new(),
             progress_blocking: true,
@@ -2202,7 +2200,6 @@ fn first_page_shed_checkpoint_refuses_only_a_concurrent_progress_writer() {
             || Ok(()),
             Some(UnsettledUploadCause::Shed),
             None,
-            Default::default(),
         );
         assert_eq!(serde_json::to_value(f.load().1).unwrap(), progress_before);
         if concurrent_writer {
@@ -2340,7 +2337,6 @@ fn published_v2_partial_checkpoint_reuses_progress_owner_through_atomic_save() {
             },
             None,
             None,
-            Default::default(),
         )
         .unwrap();
         assert!(saved.generation > committed.generation);

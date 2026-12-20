@@ -1432,13 +1432,10 @@ fn a_standing_terminal_hold_is_not_walk_loss() {
         counts.has_disclosed_loss(),
         "the receipt discloses the hold"
     );
-    assert!(
-        !counts.has_walk_loss(&index),
-        "but it is not this walk's loss"
-    );
+    assert!(!counts.has_walk_loss(), "but it is not this walk's loss");
     let mut lossy = SyncCounts::for_policy(30).with_snapshot_terminal_counts(&index);
     lossy.ownership_incomplete_file_count += 1;
-    assert!(lossy.has_walk_loss(&index), "one more incomplete file is");
+    assert!(lossy.has_walk_loss(), "one more incomplete file is");
 }
 
 /// The cycle-start beat of an armed source carries no scan start, so the

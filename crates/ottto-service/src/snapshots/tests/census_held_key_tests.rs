@@ -50,9 +50,7 @@ fn decision(
 }
 
 // A held key keeps its committed revision, its activity and accepted
-// ledger, and reparse debt; every other key commits as scanned. A held key
-// with no committed revision in a family with retained authority evidence is
-// not restorable.
+// ledger, and reparse debt; every other key commits as scanned.
 #[test]
 fn locally_held_keys_revert_to_committed_revision_and_keep_manifest() {
     let activity = "2026-08-02T07:00:00Z";
@@ -205,34 +203,6 @@ fn locally_held_keys_revert_to_committed_revision_and_keep_manifest() {
         rearmed.files[held_key].last_snapshot_fingerprint.as_deref(),
         Some("held-old")
     );
-
-    // Dropping a never-committed held key is settleable only while its family
-    // carries no retained authority evidence; a committed held key restores.
-    assert!(scanned.locally_held_keys_restorable(&previous, &held, &BTreeSet::new()));
-    let mut fresh_family_evidence = scanned.clone();
-    fresh_family_evidence
-        .insert_unproven_terminal_claude_authority_for_test("fresh-held", &hex64('a'));
-    assert!(!fresh_family_evidence.locally_held_keys_restorable(
-        &previous,
-        &held,
-        &BTreeSet::new()
-    ));
-    let mut previous_family_evidence = previous.clone();
-    previous_family_evidence
-        .insert_unproven_terminal_claude_authority_for_test("fresh-held", &hex64('a'));
-    assert!(!scanned.locally_held_keys_restorable(
-        &previous_family_evidence,
-        &held,
-        &BTreeSet::new()
-    ));
-    let mut committed_family_evidence = scanned.clone();
-    committed_family_evidence
-        .insert_unproven_terminal_claude_authority_for_test("held", &hex64('a'));
-    assert!(committed_family_evidence.locally_held_keys_restorable(
-        &previous,
-        &held,
-        &BTreeSet::new()
-    ));
 }
 
 /// A page read the file and the generation observed it, but the partial

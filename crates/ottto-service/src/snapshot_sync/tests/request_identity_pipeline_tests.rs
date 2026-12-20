@@ -526,9 +526,7 @@ fn write_native_bootstrap_sidecars(fixture: &IdentityPipelineHome, support: &Pat
     }
 }
 
-/// Loading drops one unbound authority record and clears its member, then the
-/// real progress save fails its generation check. The ordinary path retains
-/// exactly one local normalization event, without changing the error.
+/// A progress generation error after retirement leaves the source stamp intact.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests)]

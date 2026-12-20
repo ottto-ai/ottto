@@ -19,9 +19,6 @@ mod checkpoint_main_tests {
     include!("tests/checkpoint_main_tests.rs");
 }
 
-mod authority_proof_correction_tests {
-    include!("tests/authority_proof_correction_tests.rs");
-}
 mod load_containment_tests {
     include!("tests/load_containment_tests.rs");
 }
@@ -2294,120 +2291,6 @@ fn scan_index_retries_same_fingerprint_after_quarantine_contract_upgrade() {
         index.candidate_decision(&candidate),
         CandidateDecision::Parse
     );
-}
-
-#[test]
-fn claude_authority_quarantine_is_durable_and_retries_on_change_or_deadline() {
-    let root_session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-    let root = temp_dir("claude-authority-quarantine-retry");
-    let transcript = root.join(format!("{root_session_id}.jsonl"));
-    fs::write(&transcript, "{}\n").expect("write authority retry transcript");
-    let current_revision = "a".repeat(64);
-    let witness = ClaudeUsageFamilyWitness {
-        evidence_fingerprint: "provider-evidence".to_string(),
-        member_request_id_fingerprints: BTreeMap::from([(
-            root_session_id.to_string(),
-            "requests".to_string(),
-        )]),
-        member_occurrence_fingerprints: BTreeMap::from([(
-            root_session_id.to_string(),
-            "occurrences".to_string(),
-        )]),
-        assigned_request_id_fingerprints: BTreeMap::from([(
-            root_session_id.to_string(),
-            "assigned".to_string(),
-        )]),
-        legacy_excluded_request_id_hashes: BTreeMap::new(),
-        legacy_exclusion_evidence_fingerprint: None,
-        legacy_owner_roots: BTreeSet::new(),
-    };
-    let witness_fingerprint = claude_usage_family_witness_fingerprint(&witness);
-    let mut candidate = test_candidate(transcript.clone());
-    candidate.source_file_fingerprint = current_revision.clone();
-    let mut entry = manifest_index_entry(Some(&"b".repeat(64)));
-    entry.size_bytes = candidate.size_bytes;
-    entry.modified_unix_seconds = candidate.modified_unix_seconds;
-    entry.modified_unix_nanos = Some(candidate.modified_unix_nanos);
-    entry.source_file_fingerprint = current_revision.clone();
-    entry.scan_identity_version = Some(LOCAL_SCAN_INDEX_IDENTITY_VERSION.to_string());
-    let mut index = ScanIndex::default();
-    index.files.insert(local_index_key(&transcript), entry);
-    index
-        .claude_usage_family_witnesses
-        .insert(root_session_id.to_string(), witness);
-    index.claude_usage_authority_quarantine.insert(
-        root_session_id.to_string(),
-        ClaudeUsageAuthorityQuarantineRecord {
-            proof_correction: None,
-            contract: CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION.to_string(),
-            proven_witness_fingerprint: witness_fingerprint.clone(),
-            member_source_file_fingerprints: BTreeMap::from([(
-                root_session_id.to_string(),
-                current_revision,
-            )]),
-            failed_reconstruction_count: 1,
-            disposition: ClaudeUsageAuthorityQuarantineDisposition::RetryPending,
-            retry_after_unix_seconds: claude_usage_authority_retry_deadline(
-                root_session_id,
-                &witness_fingerprint,
-            ),
-        },
-    );
-
-    let index_path = root.join("scan-index.json");
-    let saved = e2_pipeline_scan_fixture::roundtrip_retired_claude_family_for_test(
-        &index_path,
-        &index,
-        root_session_id,
-    );
-    let key = local_index_key(&transcript);
-    assert_eq!(
-        saved.files[&key].source_file_fingerprint,
-        candidate.source_file_fingerprint
-    );
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn claude_authority_preflight_identity_fence_is_family_scoped() {
-    let root = temp_dir("claude-authority-preflight-family-scope");
-    let quarantined_root = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-    let healthy_root = "11111111-2222-3333-4444-555555555555";
-    let quarantined_path = root.join(format!("{quarantined_root}.jsonl"));
-    let healthy_path = root.join(format!("{healthy_root}.jsonl"));
-    fs::write(&quarantined_path, "{}\n").expect("write quarantined transcript");
-    fs::write(&healthy_path, "{}\n").expect("write healthy transcript");
-
-    let mut index = ScanIndex::default();
-    index.claude_usage_authority_quarantine.insert(
-        quarantined_root.to_string(),
-        ClaudeUsageAuthorityQuarantineRecord {
-            proof_correction: None,
-            contract: CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION.to_string(),
-            proven_witness_fingerprint: "witness".to_string(),
-            member_source_file_fingerprints: BTreeMap::new(),
-            failed_reconstruction_count: 1,
-            disposition: ClaudeUsageAuthorityQuarantineDisposition::RetryPending,
-            retry_after_unix_seconds: u64::MAX,
-        },
-    );
-    let mut quarantined = test_candidate(quarantined_path);
-    quarantined.source_file_fingerprint = "quarantined-revision".to_string();
-    let mut healthy = test_candidate(healthy_path);
-    healthy.source_file_fingerprint = "healthy-revision".to_string();
-
-    assert_eq!(
-        claude_authority_preflight_fingerprint(&index, &quarantined).as_deref(),
-        Some("quarantined-revision"),
-        "the family under reconstruction keeps the exact preflight fence"
-    );
-    assert_eq!(
-        claude_authority_preflight_fingerprint(&index, &healthy),
-        None,
-        "an unrelated live session may advance before its authoritative parse open"
-    );
-
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -8056,32 +7939,6 @@ fn cache_split_api_row(
 }
 
 #[test]
-fn claude_cache_split_rebuild_telemetry_only_does_not_double_count() {
-    let (root, parent, items) = cache_split_fixture();
-    for split in [false, true] {
-        let mut item = items[0].clone();
-        let owned = cache_split_api_row(&parent, false);
-        let mut auxiliary = cache_split_api_row(&parent, split);
-        auxiliary.request_id = "req_auxiliary".to_string();
-        assert!(rebuild_claude_reported_usage(
-            &mut item,
-            &[owned, auxiliary],
-            &BTreeSet::new(),
-            None
-        ));
-        assert_eq!(
-            item.cache_creation_5m_tokens,
-            if split { 4028 } else { 2014 }
-        );
-        assert_eq!(item.cache_creation_1h_tokens, 0);
-        assert_eq!(item.unattributed_total_tokens, if split { 0 } else { 2014 });
-        assert_eq!(item.request_count, 2);
-        validate_snapshot_item(0, &item).unwrap();
-    }
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn claude_cache_split_inconsistent_row_fails_closed() {
     let (root, parent, items) = cache_split_fixture();
     let mut row = cache_split_api_row(&parent, true);
@@ -8102,23 +7959,6 @@ fn claude_cache_split_inconsistent_row_fails_closed() {
         rejections_before + 1
     );
     assert!(!claude_account_evidence_covers_snapshot(&items[0], &[&row]));
-    let mut item = items[0].clone();
-    let before = serde_json::to_vec(&item).unwrap();
-    assert!(!rebuild_claude_reported_usage(
-        &mut item,
-        &[row.clone()],
-        &BTreeSet::new(),
-        None
-    ));
-    assert_eq!(serde_json::to_vec(&item).unwrap(), before);
-    row.request_id = "req_auxiliary".to_string();
-    assert!(!rebuild_claude_reported_usage(
-        &mut item,
-        &[cache_split_api_row(&parent, false), row],
-        &BTreeSet::new(),
-        None
-    ));
-    assert_eq!(serde_json::to_vec(&item).unwrap(), before);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -22272,10 +22112,7 @@ fn reason_reoffer_lease_reparses_unchanged_file_but_never_bypasses_a_family_hold
         CandidateDecision::Skip
     );
 
-    index.insert_unproven_terminal_claude_authority_for_test(
-        root,
-        &candidate.source_file_fingerprint,
-    );
+    e2_pipeline_scan_fixture::attach_raw_for_test(&mut index, "files", &key, r#"{"opaque":true}"#);
     assert_eq!(
         index.candidate_decision(&candidate),
         CandidateDecision::Skip,

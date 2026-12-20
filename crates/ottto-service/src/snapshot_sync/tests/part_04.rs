@@ -966,7 +966,7 @@ fn claude_usage_authority_index(
 
 #[test]
 #[serial(source_manifests)]
-fn exhausted_claude_authority_is_terminal_residue() {
+fn retired_terminal_authority_leaves_no_residue() {
     let index =
         claude_usage_authority_index("exhausted-claude-authority-receipt", "unproven_terminal", 3);
     assert_eq!(index.claude_usage_authority_terminal_entity_count(), 0);
@@ -975,7 +975,7 @@ fn exhausted_claude_authority_is_terminal_residue() {
 
 #[test]
 #[serial(source_manifests)]
-fn retry_pending_only_claude_authority_reports_census_status() {
+fn retired_retry_record_leaves_no_census_debt() {
     let index = claude_usage_authority_index(
         "retry-pending-only-claude-authority-receipt",
         "retry_pending",
@@ -1141,36 +1141,29 @@ fn completed_upload_with_local_holds_settles_only_non_progressing_holds() {
     );
 }
 
-/// Path-(a) bridge: RetryPending debt elsewhere settles a page without
-/// local holds as no debt would and keeps only full completion pending; a
-/// second cause beside the debt (a retryable server conflict) still marks
-/// the sweep.
+/// Without local holds, only the retryable conflict keeps this sweep open.
 #[test]
-fn retry_pending_debt_elsewhere_marks_the_sweep_only_with_a_second_cause() {
+fn settled_pages_finish_but_retryable_conflicts_keep_the_sweep_open() {
     let committed = claude_index_with(serde_json::json!({}));
-    let debt_only = LocalHoldSettlement {
+    let no_holds = LocalHoldSettlement {
         held_entity_count: 0,
-        retry_pending_family_count: 1,
         held_fingerprints: BTreeSet::new(),
         account_deferred_fingerprints: BTreeSet::new(),
         progress_blocking: false,
     };
     let progress = test_upload_progress();
-    let completed = settle_completed_upload(committed.clone(), &committed, &progress, &debt_only);
+    let completed = settle_completed_upload(committed.clone(), &committed, &progress, &no_holds);
     assert!(!completed.index.bounded_sweep_had_unsettled_upload());
     assert!(completed
         .index
         .bounded_sweep_unsettled_cause_names()
         .is_empty());
-    assert!(
-        !completed.fully_settled,
-        "the debt keeps completion pending"
-    );
+    assert!(completed.fully_settled);
     let rejected = settle_checkpointed_upload(
         committed.clone(),
         &committed,
         &progress,
-        &debt_only,
+        &no_holds,
         true,
         UnsettledUploadCause::DeferredConflict,
     );
@@ -1179,23 +1172,23 @@ fn retry_pending_debt_elsewhere_marks_the_sweep_only_with_a_second_cause() {
         .index
         .bounded_sweep_unsettled_cause_names()
         .is_empty());
-    assert!(!rejected.fully_settled);
+    assert!(rejected.fully_settled);
     let deferred = settle_checkpointed_upload(
         committed.clone(),
         &committed,
         &progress,
-        &debt_only,
+        &no_holds,
         false,
         UnsettledUploadCause::DeferredConflict,
     );
     assert!(
         deferred.index.bounded_sweep_had_unsettled_upload(),
-        "a retryable server conflict beside the debt still marks the sweep"
+        "a retryable server conflict marks the sweep"
     );
     assert_eq!(
         deferred.index.bounded_sweep_unsettled_cause_names(),
         ["deferred_conflict"],
-        "the second cause names itself; the debt names nothing"
+        "only the conflict is recorded"
     );
     assert!(!deferred.fully_settled);
 }

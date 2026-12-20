@@ -577,7 +577,12 @@ fn census_continuation_rejects_unproven_native_bases() {
                 assert!(claude_request_census::forced_member_needs_native(
                     &prior, &key
                 ));
-                prior.insert_unproven_terminal_claude_authority_for_test("quiet", &"1".repeat(64));
+                prior
+                    .files
+                    .get_mut(&key)
+                    .unwrap()
+                    .source_file_fingerprint
+                    .clear();
             }
             "unverified" | "lossy-prefix" => {
                 let old = prior

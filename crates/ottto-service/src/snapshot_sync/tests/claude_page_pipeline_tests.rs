@@ -335,7 +335,7 @@ impl PipelineFixture {
             .iter()
             .map(|item| item.source_session_id.clone())
             .collect();
-        let (mut disposition, census_withheld, _) =
+        let (mut disposition, _) =
             apply_claude_local_evidence_to_scan(&self.support, &mut scan, &mut index);
         if let Some(owner_session) = cycle.proven_owner_session {
             for item in scan
@@ -521,7 +521,6 @@ impl PipelineFixture {
                     || Ok(()),
                     Some(crate::snapshots::UnsettledUploadCause::UploadError),
                     None,
-                    Default::default(),
                 )?;
                 return Err(error);
             }
@@ -547,20 +546,15 @@ impl PipelineFixture {
             &upload,
             PipelineUpload::Accept | PipelineUpload::EntityAckRejected { .. }
         ) && holds.held_entity_count > 0
-            && !holds.progress_blocking
-            && index.locally_held_keys_restorable(
-                &committed_index,
-                &holds.held_fingerprints,
-                &holds.account_deferred_fingerprints,
-            ))
-        .then(|| {
-            serde_json::to_vec(&index.with_locally_held_keys_reverted(
-                &committed_index,
-                &holds.held_fingerprints,
-                &holds.account_deferred_fingerprints,
-            ))
-            .unwrap()
-        });
+            && !holds.progress_blocking)
+            .then(|| {
+                serde_json::to_vec(&index.with_locally_held_keys_reverted(
+                    &committed_index,
+                    &holds.held_fingerprints,
+                    &holds.account_deferred_fingerprints,
+                ))
+                .unwrap()
+            });
         let settlement = match upload {
             PipelineUpload::Accept => {
                 settle_completed_upload(index, &committed_index, &progress, &holds)
@@ -587,7 +581,6 @@ impl PipelineFixture {
                     || Ok(()),
                     Some(crate::snapshots::UnsettledUploadCause::Shed),
                     None,
-                    Default::default(),
                 )?;
                 UploadIndexSettlement {
                     index,
@@ -632,16 +625,7 @@ impl PipelineFixture {
             &scan.snapshots,
             &acks,
         );
-        let fully_settled = settle_upload_corrections_after_selection(
-            &mut index,
-            &scan,
-            &committed_index,
-            &progress,
-            &[],
-            &[],
-            settlement.fully_settled,
-            &mut Default::default(),
-        );
+        let fully_settled = settlement.fully_settled;
         let census_complete = scan.census_complete;
         let (window_start, window_end) =
             snapshot_manifest_window(&scan.census_window_end, 183).expect("manifest window");
@@ -671,7 +655,7 @@ impl PipelineFixture {
             scan,
             index: ScanIndex::load(&self.index_path).expect("reload scan index"),
             fully_settled,
-            backfill_succeeded: census_complete && !census_withheld && fully_settled,
+            backfill_succeeded: census_complete && fully_settled,
             held: holds.held_fingerprints,
             request_owned_sessions,
             progress_blocking: holds.progress_blocking,
@@ -750,29 +734,6 @@ impl PipelineFixture {
         last.index.clone()
     }
 
-    /// Seed a retained witness for `session`'s single-member family and a
-    /// terminal authority quarantine bound to its committed source revision,
-    /// as a family proven earlier and then exhausted by failed reconstruction
-    /// would leave them. Returns that revision.
-    pub(super) fn seed_terminal_authority(&self, session: &str) -> String {
-        let mut index = ScanIndex::load(&self.index_path).expect("load scan index");
-        self.cache.bind_withheld(&mut index);
-        let revision = index.files[&Self::key(&index, session)]
-            .source_file_fingerprint
-            .clone();
-        index.insert_unproven_terminal_claude_authority_for_test(session, &revision);
-        index
-            .save_fixture(&self.index_path)
-            .expect("save scan index");
-        let index = ScanIndex::load(&self.index_path).expect("reload scan index");
-        assert_eq!(
-            index.bound_terminal_claude_authority_revision_for_test(session),
-            Some(revision.clone())
-        );
-        assert_eq!(index.claude_usage_authority_pending_count(), 0);
-        revision
-    }
-
     /// The real list input: after the unlisted baseline, list only the held
     /// families, as a later operator list install would. Every page loads it
     /// again, as `finish_sync_source` does.
@@ -831,7 +792,7 @@ const PIPELINE_LATER_SESSION: &str = "d4444444-4444-4444-8444-444444444444";
 
 /// Three entities on the first page: held A, really refused B, accepted C;
 /// the fourth file forces a later page in the same bounded traversal.
-fn mixed_rejected_fixture(name: &str, account_hold: bool) -> (PipelineFixture, ScanIndex) {
+fn mixed_rejected_fixture(name: &str) -> (PipelineFixture, ScanIndex) {
     let mut fixture = PipelineFixture::new(name);
     fixture.page_files = 3;
     std::fs::write(
@@ -839,15 +800,7 @@ fn mixed_rejected_fixture(name: &str, account_hold: bool) -> (PipelineFixture, S
         pipeline_transcript_line(PIPELINE_LATER_SESSION, "req_3_1", 0),
     )
     .unwrap();
-    let baseline = if account_hold {
-        fixture.native_baseline()
-    } else {
-        fixture.baseline()
-    };
-    if !account_hold {
-        fixture.list_held(&[PIPELINE_HELD_SESSION]);
-        fixture.seed_terminal_authority(PIPELINE_HELD_SESSION);
-    }
+    let baseline = fixture.native_baseline();
     fixture.queue_before_append();
     fixture.append(PIPELINE_HELD_SESSION, "req_0_2");
     fixture.append(PIPELINE_REFUSED_SESSION, "req_1_2");
@@ -890,7 +843,7 @@ fn check_old_page_authority(fixture: &PipelineFixture, keep_authority: bool) -> 
 #[test]
 #[serial(source_manifests)]
 #[serial(client_report)]
-fn real_rejected_page_restores_terminal_hold_and_discloses_refusal_beside_accepted_sibling() {
+fn retiring_terminal_authority_preserves_accepted_siblings() {
     let _source_manifests = SourceManifestTestGuard::new();
     let mut fixture = PipelineFixture::new("h1-real-terminal-refusal");
     fixture.page_files = 3;
@@ -912,14 +865,13 @@ fn real_rejected_page_restores_terminal_hold_and_discloses_refusal_beside_accept
 #[serial(client_report)]
 fn real_rejected_page_records_account_hold_across_reload_and_reparses_next_generation() {
     let _source_manifests = SourceManifestTestGuard::new();
-    let (fixture, baseline) = mixed_rejected_fixture("h1-real-account-refusal", true);
+    let (fixture, baseline) = mixed_rejected_fixture("h1-real-account-refusal");
     fixture.native_account_hold_input();
     assert_real_rejected_hold(
         &fixture,
         &baseline,
         &PIPELINE_HOLD_CYCLE,
         "usage_accounting_authority_downgrade",
-        true,
     );
 
     let before = terminal_hold_settlement_count();
@@ -979,7 +931,6 @@ fn assert_real_rejected_hold(
     baseline: &ScanIndex,
     cycle: &PipelineCycle<'_>,
     reason: &'static str,
-    account_hold: bool,
 ) {
     let before = terminal_hold_settlement_count();
     let first = fixture.page(
@@ -1068,7 +1019,7 @@ fn assert_real_rejected_hold(
             refusals.dominated,
             usize::from(reason == "usage_accounting_authority_downgrade")
         );
-        if account_hold || std::ptr::eq(page, &first) {
+        {
             assert!(matches!(
                 refused_entity_state(true, refusals, page.fully_settled),
                 CollectorState::Error {
@@ -1085,7 +1036,7 @@ fn assert_real_rejected_hold(
         counts.snapshot_unproven_terminal_count + counts.snapshot_superseded_terminal_count >= 1,
         "the refusal is disclosed even after its page is no longer current"
     );
-    if account_hold {
+    {
         for page in [&first, &last] {
             assert_eq!(page.index.claude_account_deferred_hold_count(), 1);
             assert_eq!(
@@ -1101,33 +1052,6 @@ fn assert_real_rejected_hold(
                 > counts.terminal_ownership_incomplete_file_count
         );
         assert_eq!(counts.disclosed_loss(), DisclosedLoss::Unsettled);
-    } else {
-        assert_listed_fold_absent([&first, &last], PIPELINE_HELD_SESSION);
-        assert!(last
-            .index
-            .bound_terminal_claude_authority_revision_for_test(PIPELINE_HELD_SESSION)
-            .is_some());
-        assert_eq!(last.index.claude_usage_authority_pending_count(), 0);
-        assert_eq!(last.index.claude_account_deferred_hold_count(), 0);
-        // Named residue, the terminal record still
-        // binds the held revision; the held key keeps its committed entity
-        // set; counted residue, terminal ownership-incomplete, disclosed.
-        let held_revision = first
-            .index
-            .bound_terminal_claude_authority_revision_for_test(PIPELINE_HELD_SESSION)
-            .expect("terminal quarantine bound to the held revision");
-        assert_eq!(
-            last.index
-                .bound_terminal_claude_authority_revision_for_test(PIPELINE_HELD_SESSION),
-            Some(held_revision)
-        );
-        assert_eq!(
-            last.index.file_snapshot_fingerprints[&held_key],
-            baseline.file_snapshot_fingerprints[&held_key]
-        );
-        assert!(counts.census_complete);
-        assert!(counts.terminal_ownership_incomplete_file_count >= 1);
-        assert_ne!(counts.disclosed_loss(), DisclosedLoss::None);
     }
 
     // Independent accepted-fold oracle: A retains its accepted revision;
@@ -1180,7 +1104,7 @@ fn assert_real_rejected_hold(
 
 #[test]
 #[serial(source_manifests)]
-fn due_reoffer_rejected_page_preserves_terminal_and_retry_pending_holds() {
+fn retiring_authority_preserves_snapshot_refusals() {
     let _source_manifests = SourceManifestTestGuard::new();
     let fixture = PipelineFixture::new("reoffer-h1-terminal");
     let baseline = fixture.baseline();
@@ -1438,12 +1362,9 @@ fn upgrade_with_owed_bits_reads_zero_transcript_bytes() {
 /// A listed family grows after the baseline accepted its body, in the same
 /// upload context. Returns the fixture, the baseline index, the baseline route
 /// with the family's accepted body and witness, and the pages of the growing
-/// traversal. With
-/// `witnessed`, the family keeps the witness an older build stored, without
-/// an authority record, as an upgraded store does.
+/// traversal.
 fn grown_listed_family(
     name: &str,
-    witnessed: bool,
 ) -> (
     PipelineFixture,
     ScanIndex,
@@ -1482,30 +1403,11 @@ fn grown_listed_family(
             witness: snapshot_upload_body_witness(item),
         },
     );
-    if witnessed {
-        fixture.seed_terminal_authority(PIPELINE_HELD_SESSION);
-        let mut value: serde_json::Value =
-            serde_json::to_value(ScanIndex::load(&fixture.index_path).unwrap()).unwrap();
-        assert!(value["claude_usage_authority_quarantine"]
-            .as_object_mut()
-            .expect("authority records")
-            .remove(PIPELINE_HELD_SESSION)
-            .is_some());
-        crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(
-            &serde_json::from_value(value).unwrap(),
-            &fixture.index_path,
-        );
-    }
-    let seeded = ScanIndex::load(&fixture.index_path).expect("load the seeded index");
-    assert_eq!(
-        seeded
-            .claude_usage_family_witness_digest_for_test(PIPELINE_HELD_SESSION)
-            .is_some(),
-        witnessed
-    );
+    let seeded = ScanIndex::load(&fixture.index_path).unwrap();
     assert!(seeded
-        .claude_authority_record_for_test(PIPELINE_HELD_SESSION)
+        .claude_usage_family_witness_digest_for_test(PIPELINE_HELD_SESSION)
         .is_none());
+    assert!(!seeded.has_claude_authority_for_test(PIPELINE_HELD_SESSION));
     fixture.list_held(&[PIPELINE_HELD_SESSION]);
     fixture.append(PIPELINE_HELD_SESSION, "req_0_2");
     let pages = fixture.traversal(9, &PIPELINE_BASELINE_CYCLE);
@@ -1522,7 +1424,7 @@ fn grown_listed_family(
 
 #[test]
 #[serial(source_manifests)]
-fn witnessed_listed_family_grows_held_never_smaller() {
+fn listed_witness_retirement_preserves_accepted_entities() {
     let _source_manifests = SourceManifestTestGuard::new();
     let fixture = PipelineFixture::new("census-listed-grows-held");
     let baseline = fixture.baseline();
@@ -1540,7 +1442,7 @@ fn witnessed_listed_family_grows_held_never_smaller() {
 #[serial(source_manifests)]
 fn listed_family_without_witness_uploads_transcript_only() {
     let _source_manifests = SourceManifestTestGuard::new();
-    let (_fixture, _, prior, pages) = grown_listed_family("census-listed-unwitnessed", false);
+    let (_fixture, _, prior, pages) = grown_listed_family("census-listed-unwitnessed");
     assert!(pages.iter().all(|page| page.held.is_empty()));
     let page = pages
         .iter()

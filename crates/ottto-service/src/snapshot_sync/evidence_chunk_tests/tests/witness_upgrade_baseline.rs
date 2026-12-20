@@ -15,7 +15,7 @@ fn assert_no_hydrated_witnesses(index: &ScanIndex, rows: &[(&str, &str)]) {
         assert!(index
             .claude_usage_family_witness_digest_for_test(root)
             .is_none());
-        assert!(index.claude_authority_record_for_test(root).is_none());
+        assert!(!index.has_claude_authority_for_test(root));
     }
 }
 

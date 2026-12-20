@@ -162,14 +162,6 @@ impl BodyFixture {
         let (mut index, mut scan) = finish(native);
         assert!(scan.census_complete);
         let (api, trace) = reports(&parent, false);
-        // An upgraded store: the family's witness was stored by an older
-        // build, and the fold rebuilds it.
-        assert!(index.install_stored_claude_family_witness_for_test(
-            &parent,
-            &scan.snapshots,
-            &api,
-            &trace
-        ));
         apply_claude_reported_usage_with_index(&mut scan.snapshots, &api, &trace, &mut index);
         finalize_scan_after_policy(SnapshotSource::ClaudeCode, &mut scan, &mut index);
         index.active_upload_context_fingerprint = Some("native-preparation-test".into());
@@ -183,7 +175,6 @@ impl BodyFixture {
                 body_witness: entry.last_upload_body_witness.clone().unwrap_or_default(),
             });
         }
-        assert!(index.claude_usage_family_witnesses.contains_key(&parent));
         Self {
             dir,
             parent,
@@ -307,72 +298,6 @@ fn failed_selected_file_keeps_dependent_source_unresolved() {
         .iter()
         .all(|item| item.usage_accounting_contract.is_none()));
     assert!(!scan.census_complete);
-}
-
-#[test]
-fn authority_quarantine_preserves_body_and_correction_debt() {
-    for corrected in [false, true] {
-        let fixture = BodyFixture::new();
-        let mut index = fixture.index.clone();
-        let witness = &index.claude_usage_family_witnesses[&fixture.parent];
-        let digest = claude_usage_family_witness_fingerprint(witness);
-        let members = witness
-            .member_request_id_fingerprints
-            .keys()
-            .map(|member| {
-                let key = index
-                    .files
-                    .keys()
-                    .find(|key| {
-                        claude_index_path_family_member(Path::new(key))
-                            .is_some_and(|(_, current)| current == *member)
-                    })
-                    .unwrap();
-                (
-                    member.clone(),
-                    index.files[key].source_file_fingerprint.clone(),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        index.claude_usage_authority_quarantine.insert(
-            fixture.parent.clone(),
-            ClaudeUsageAuthorityQuarantineRecord {
-                contract: if corrected {
-                    CLAUDE_USAGE_AUTHORITY_CORRECTION_CONTRACT_VERSION
-                } else {
-                    CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION
-                }
-                .into(),
-                proven_witness_fingerprint: digest.clone(),
-                member_source_file_fingerprints: members.clone(),
-                failed_reconstruction_count: MAX_CLAUDE_USAGE_AUTHORITY_FAILURES,
-                disposition: ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal,
-                retry_after_unix_seconds: claude_usage_authority_retry_deadline(
-                    &fixture.parent,
-                    &digest,
-                ),
-                proof_correction: corrected.then(|| ClaudeAuthorityProofCorrection {
-                    proof_witness_fingerprint: digest,
-                    owed_member_ids: members.into_keys().collect(),
-                }),
-            },
-        );
-        let held = index.current_snapshot_fingerprints();
-        let selected =
-            index.with_locally_held_keys_reverted(&fixture.index, &held, &BTreeSet::new());
-        assert_eq!(
-            serde_json::to_value(&selected.files).unwrap(),
-            serde_json::to_value(&fixture.index.files).unwrap()
-        );
-        assert_eq!(
-            selected.accepted_snapshot_fingerprints,
-            fixture.index.accepted_snapshot_fingerprints
-        );
-        assert_eq!(
-            serde_json::to_value(&selected.claude_usage_authority_quarantine).unwrap(),
-            serde_json::to_value(&index.claude_usage_authority_quarantine).unwrap()
-        );
-    }
 }
 
 fn selected_fixture() -> (SelectionFixture, ScanIndex, SourceScanResult, ScanIndex) {
@@ -744,18 +669,15 @@ fn corrected_body_fixture(mode: &str) -> (BodyFixture, ScanIndex) {
         false,
     ));
     assert_eq!(scan.scanned_file_count, 1);
-    apply_claude_reported_usage_to_scan_with_identity(
+    apply_claude_reported_usage_to_scan_with_rows(
         &mut scan,
         &fixture.api,
         &fixture.trace,
-        &mut index,
-        None,
+        &index,
+        ClaudeEvidenceRows::Whole(&BTreeMap::new()),
     );
     assert_eq!(scan.snapshots.len(), 1);
-    assert_eq!(
-        scan.snapshots[0].usage_accounting_contract.as_deref(),
-        Some("session_exclusive_reported_usage:v1")
-    );
+    assert_eq!(scan.snapshots[0].usage_accounting_contract.as_deref(), None);
     for item in &mut scan.snapshots {
         item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
     }
@@ -850,19 +772,12 @@ fn receipt_requires_exact_ack_or_accepted_noop_after_selected_save() {
 
 #[test]
 fn proof_revision_reparse_and_restart_preserve_body_custody() {
-    for change in ["proof", "revision"] {
+    {
         let (fixture, mut index) = corrected_body_fixture("exact_ack");
         let accepted = index.accepted_snapshot_fingerprints.clone();
-        if change == "proof" {
-            index
-                .claude_usage_family_witnesses
-                .get_mut(&fixture.parent)
-                .unwrap()
-                .evidence_fingerprint = "changed-proof".into();
-        } else {
-            let key = local_index_key(&fixture.dir.join(format!("{}.jsonl", fixture.parent)));
-            index.files.get_mut(&key).unwrap().source_file_fingerprint = "f".repeat(64);
-        }
+        let key = local_index_key(&fixture.dir.join(format!("{}.jsonl", fixture.parent)));
+        index.files.get_mut(&key).unwrap().source_file_fingerprint = "f".repeat(64);
+        index.insert_retry_pending_claude_authority_for_test(&fixture.parent);
         let path = fixture.dir.join("correction-upgrade.json");
         let restarted =
             crate::snapshots::e2_pipeline_scan_fixture::roundtrip_retired_claude_family_for_test(
@@ -912,34 +827,6 @@ fn default_constructor_keeps_durable_recovery_debt_under_ordinary_census_order()
         .pending_candidates
         .iter()
         .any(|p| p.path == fixture.paths[0]));
-}
-
-#[test]
-fn unknown_input_creates_no_false_credit_or_new_debt() {
-    let fixture = BodyFixture::new();
-    let path = fixture.dir.join(format!("{}.jsonl", fixture.parent));
-    let mut generic = parse_claude_code_jsonl_file(&path, WINDOW, hex64('e'))
-        .unwrap()
-        .remove(0);
-    generic.source_session_id = "generic-unproven-input".into();
-    generic.claude_usage_request_ids.clear();
-    assert!(generic.request_count > 0);
-    let before_body = serde_json::to_vec(&generic).unwrap();
-    let before_index = serde_json::to_value(&fixture.index).unwrap();
-    let family = reconstruct_claude_usage_family(
-        &fixture.parent,
-        &fixture.index.claude_usage_family_witnesses[&fixture.parent],
-        &fixture.api,
-        &fixture.trace,
-        None,
-    )
-    .unwrap();
-    assert!(
-        claude_reported_usage_inputs(&generic, &family).is_none(),
-        "positive request counts without witnessed IDs cannot acquire reported rows"
-    );
-    assert_eq!(serde_json::to_vec(&generic).unwrap(), before_body);
-    assert_eq!(serde_json::to_value(&fixture.index).unwrap(), before_index);
 }
 
 /// A released account hold re-reads once: the release clears the entry's

@@ -1593,7 +1593,7 @@ fn same_source_ack_account_destination_stop_invalidation_after_ack_keeps_ledger_
     }
 }
 #[test]
-fn claude_typed_mixed_uses_full_enrichment_order() {
+fn claude_transcript_enrichment_does_not_grant_mixed_authority() {
     // Subject: the legacy account path contract 5 now leaves to untagged bodies.
     let _legacy = crate::snapshots::claude_request_identity::PreCutoverEvidenceForTest::enter();
     // Legacy session-account wire shape; `e2` emits request-owned account partitions.
@@ -1631,7 +1631,6 @@ fn claude_typed_mixed_uses_full_enrichment_order() {
         .unwrap();
     };
     let base = scan.clone();
-    let before = raw.session_account_evidence.clone();
     for case in [
         "complete",
         "creator_org_conflict",
@@ -1698,61 +1697,14 @@ fn claude_typed_mixed_uses_full_enrichment_order() {
                 .unwrap()
                 .identity_disposition = Some("conflict");
         }
-        // An upgraded store's witness, stored from this case's rows: no
-        // build proves a new one.
         let mut case_index = index.clone();
-        let stored = case_index.install_stored_claude_family_witness_from_support_for_test(
-            &raw.source_session_id,
-            &candidate.snapshots,
-            &support,
+        let _ = apply_claude_local_evidence_to_scan(&support, &mut candidate, &mut case_index);
+        let item = &candidate.snapshots[0];
+        assert_eq!(item.usage_accounting_contract, None, "{case}");
+        assert_ne!(
+            item.provenance.collector, "claude_code_jsonl:own_request_account_mixed:v1",
+            "{case}"
         );
-        assert!(stored || case != "complete", "{case}");
-        let (proof, _, _) =
-            apply_claude_local_evidence_to_scan(&support, &mut candidate, &mut case_index);
-        let item = &mut candidate.snapshots[0];
-        if case == "complete" {
-            assert_eq!(
-                item.provenance.collector,
-                "claude_code_jsonl:own_request_account_mixed:v1"
-            );
-            assert_eq!(item.session_account_evidence, before);
-            assert_eq!(
-                item.cost.as_ref().unwrap().total_cost_usd.as_deref(),
-                Some("4")
-            );
-            assert!(item
-                .model_usage
-                .iter()
-                .chain(item.usage_buckets.iter().flat_map(|b| &b.model_usage))
-                .all(|row| row.account_identifier_hash.is_none()));
-            let mut retained =
-                crate::snapshots::e2_pipeline_scan_fixture::ordinary_index(ScanIndex::default());
-            let (prior_dir, mut prior, _, _) =
-                crate::snapshots::claude_request_account_mixed_fixture(2, true);
-            retained.bind_session_accounts(
-                SnapshotSource::ClaudeCode,
-                "machine",
-                std::slice::from_mut(&mut prior),
-                &[],
-            );
-            assert!(retained
-                .bind_session_accounts_with_mixed(
-                    SnapshotSource::ClaudeCode,
-                    "machine",
-                    std::slice::from_mut(item),
-                    &[],
-                    (&[], &mut [0; 9]),
-                    &proof.mixed_uploads
-                )
-                .is_empty());
-            crate::snapshots::claude_request_account_output("native-mixed-production.json", item);
-            std::fs::remove_dir_all(prior_dir).unwrap();
-        } else {
-            assert_ne!(
-                item.provenance.collector, "claude_code_jsonl:own_request_account_mixed:v1",
-                "{case}"
-            );
-        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

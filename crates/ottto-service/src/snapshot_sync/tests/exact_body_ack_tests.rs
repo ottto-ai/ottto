@@ -2322,7 +2322,6 @@ fn dominated_refusals_beside_a_local_hold_keep_unsettled_behavior() {
     refuse(&mut ledger, DOMINATED_DOWNGRADE, 2);
     let holds = LocalHoldSettlement {
         held_entity_count: 1,
-        retry_pending_family_count: 0,
         held_fingerprints: BTreeSet::from(["f".repeat(64)]),
         account_deferred_fingerprints: BTreeSet::new(),
         progress_blocking: false,

@@ -114,7 +114,7 @@ const APC_WINDOW_END: &str = "2026-08-02T07:10:00Z";
 #[test]
 #[serial(source_manifests)]
 #[serial(client_report)]
-fn crash_and_shed_before_settlement_keep_the_grant_unchanged() {
+fn retirement_preserves_the_unsettled_upload_marker() {
     let saved = apc_stored_page_family("crash-before-settlement", &[0, 1, 2], |live, _| {
         live["bounded_sweep_had_unsettled_upload"] = json!(true);
     });
@@ -124,7 +124,7 @@ fn crash_and_shed_before_settlement_keep_the_grant_unchanged() {
 #[test]
 #[serial(source_manifests)]
 #[serial(client_report)]
-fn superseded_revision_ack_never_drains_the_current_revision() {
+fn retirement_keeps_the_current_source_revision() {
     let saved = apc_stored_page_family("superseded-revision-ack", &[0, 1, 2], |live, _| {
         let key = format!("/synthetic/projects/{APC_ROOT}.jsonl");
         live["files"][&key]["source_file_fingerprint"] = json!(apc_m2_digest(7, 0));
@@ -137,14 +137,7 @@ fn superseded_revision_ack_never_drains_the_current_revision() {
 
 #[test]
 #[serial(source_manifests)]
-fn unhealthy_evidence_after_the_grant_fails_closed_without_a_fresh_grant() {
-    let saved = apc_stored_page_family("unhealthy-evidence-after-grant", &[0, 1, 2], |_, _| {});
-    assert_eq!(saved.accepted_snapshot_fingerprints_for_test().len(), 3);
-}
-
-#[test]
-#[serial(source_manifests)]
-fn controlled_three_owed_members_settle_on_their_own_pages_while_one_is_account_held() {
+fn retirement_keeps_the_deferred_account_hold_on_an_agent() {
     let saved = apc_stored_page_family("three-owed-members", &[0, 1, 2], |live, _| {
         let key = format!(
             "/synthetic/projects/{APC_ROOT}/subagents/agent-{}.jsonl",
@@ -189,7 +182,7 @@ fn apc_m2_scan(census_complete: bool) -> crate::snapshots::SourceScanResult {
 }
 
 #[test]
-fn controlled_last_owed_empty_member_with_a_prior_entity_rolls_back_on_a_partial_checkpoint() {
+fn retirement_keeps_the_prior_entity_and_source_stamp() {
     let session = apc_m2_root(0);
     let root_key = format!("/synthetic/m2/projects/{session}.jsonl");
     let agent = format!("{session}_agent-m20000");
@@ -209,7 +202,7 @@ fn controlled_last_owed_empty_member_with_a_prior_entity_rolls_back_on_a_partial
 }
 
 #[test]
-fn controlled_last_owed_empty_member_without_a_prior_entity_carries_its_pair_and_drains() {
+fn retirement_preserves_a_stamp_without_creating_an_entity() {
     let session = apc_m2_root(0);
     let root_key = format!("/synthetic/m2/projects/{session}.jsonl");
     let agent = format!("{session}_agent-m20000");
@@ -231,7 +224,7 @@ fn controlled_last_owed_empty_member_without_a_prior_entity_carries_its_pair_and
 #[test]
 #[serial(source_manifests)]
 #[serial(client_report)]
-fn exact_permanent_refusal_drains_correction_and_keeps_refusal_witness() {
+fn retirement_keeps_a_permanent_upload_refusal_and_its_body_witness() {
     let refused = apc_m2_digest(3, 1);
     let body = apc_m2_digest(8, 1);
     let saved = apc_stored_page_family("permanent-refusal-correction", &[1, 2], |live, _| {
@@ -253,16 +246,9 @@ fn exact_permanent_refusal_drains_correction_and_keeps_refusal_witness() {
 
 #[test]
 #[serial(source_manifests)]
-fn retryable_refusal_keeps_its_member_owed_across_restart() {
+fn retirement_clears_pending_usage_authority_after_restart() {
     let saved = apc_stored_page_family("retryable-refusal-correction", &[1, 2], |_, _| {});
     assert_eq!(saved.claude_usage_authority_pending_count(), 0);
-}
-
-#[test]
-#[serial(source_manifests)]
-fn complete_cutoff_drains_without_upload_or_repeated_grant_parse() {
-    let saved = apc_stored_page_family("cutoff-correction", &[1, 2], |_, _| {});
-    assert_eq!(saved.accepted_snapshot_fingerprints_for_test().len(), 3);
 }
 
 /// Measure the locked partial checkpoint while it removes an old authority
@@ -320,11 +306,9 @@ fn locked_partial_checkpoint_requested_bytes_receipt() {
             )
             .expect("locked partial checkpoint");
             let phase_peak = crate::retry_allocation_probe::phase_peak();
-            assert!(committable
-                .claude_authority_record_for_test(&session)
-                .is_none());
+            assert!(!committable.has_claude_authority_for_test(&session));
             let saved = ScanIndex::load(&index_path).unwrap();
-            assert!(saved.claude_authority_record_for_test(&session).is_none());
+            assert!(!saved.has_claude_authority_for_test(&session));
             assert_eq!(
                 saved.files[&key].last_snapshot_fingerprint,
                 committed.files[&key].last_snapshot_fingerprint
@@ -353,7 +337,7 @@ fn locked_partial_checkpoint_requested_bytes_receipt() {
 
 #[test]
 #[serial(source_manifests)]
-fn controlled_unbound_record_rearms_its_family_and_reforms_bound() {
+fn unbound_authority_is_dropped_without_clearing_stamps() {
     let saved = apc_stored_page_family("unbound-stored-authority", &[0, 1, 2], |_, record| {
         record["proven_witness_fingerprint"] = json!("9".repeat(64));
     });
@@ -365,14 +349,7 @@ fn controlled_unbound_record_rearms_its_family_and_reforms_bound() {
 
 #[test]
 #[serial(source_manifests)]
-fn e2_pre_flip_correction_settles_on_the_first_request_owned_bodies() {
-    let saved = apc_stored_page_family("pre-flip-correction", &[0, 1, 2], |_, _| {});
-    assert_eq!(saved.accepted_snapshot_fingerprints_for_test().len(), 3);
-}
-
-#[test]
-#[serial(source_manifests)]
-fn returning_family_under_its_authority_record_publishes_once() {
+fn retirement_of_a_witness_without_authority_keeps_accepted_bodies() {
     let saved = apc_stored_page_family("returning-family-saved-witness", &[], |_, record| {
         *record = Value::Null
     });
@@ -381,32 +358,7 @@ fn returning_family_under_its_authority_record_publishes_once() {
 
 #[test]
 #[serial(source_manifests)]
-#[serial(client_report)]
-fn sidecar_only_revision_move_then_a_shed_page_keeps_no_op_members_owed() {
-    let saved = apc_stored_page_family("sidecar-move-shed", &[1, 2], |live, _| {
-        live["bounded_sweep_had_unsettled_upload"] = json!(true);
-    });
-    assert!(saved.bounded_sweep_had_unsettled_upload());
-}
-
-#[test]
-#[serial(source_manifests)]
-#[serial(client_report)]
-fn sidecar_only_revision_move_then_a_held_page_keeps_no_op_members_owed() {
-    let saved = apc_stored_page_family("sidecar-move-held", &[1, 2], |_, _| {});
-    assert_eq!(saved.accepted_snapshot_fingerprints_for_test().len(), 3);
-}
-
-#[test]
-#[serial(source_manifests)]
-fn released_account_hold_clear_keeps_the_last_owed_member_owed() {
-    let saved = apc_stored_page_family("released-account-hold-last-owed", &[1], |_, _| {});
-    assert_eq!(saved.accepted_snapshot_fingerprints_for_test().len(), 3);
-}
-
-#[test]
-#[serial(source_manifests)]
-fn released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() {
+fn retirement_keeps_the_deferred_account_hold_on_the_root() {
     let saved = apc_stored_page_family(
         "released-account-hold-with-owed-sibling",
         &[0, 2],
@@ -416,12 +368,4 @@ fn released_account_hold_clear_keeps_a_no_op_member_owed_beside_a_held_one() {
         },
     );
     assert_eq!(saved.claude_account_deferred_hold_count(), 1);
-}
-
-#[test]
-#[serial(source_manifests)]
-#[serial(client_report)]
-fn released_account_hold_clear_keeps_a_permanent_refusal_drain_owed() {
-    let saved = apc_stored_page_family("released-account-hold-permanent", &[1], |_, _| {});
-    assert_eq!(saved.accepted_snapshot_fingerprints_for_test().len(), 3);
 }

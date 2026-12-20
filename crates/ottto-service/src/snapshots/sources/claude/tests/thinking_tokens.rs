@@ -42,31 +42,9 @@ fn parse_member(path: &Path, fingerprint: &str) -> SnapshotItem {
 /// A witness made before the thinking reader is ignored on upgrade. A new
 /// read still reports thinking for the same request identities.
 #[test]
-fn family_stored_before_thinking_reader_is_held_after_upgrade() {
-    use crate::snapshots::tests::{complete_api_row, complete_trace_row, manifest_index_entry};
+fn retiring_old_usage_keeps_thinking_tokens_readable() {
+    use crate::snapshots::tests::manifest_index_entry;
     let dir = crate::test_scratch::ScratchDir::canonical("claude-thinking-family");
-    let api_report = crate::claude_local_otel::ClaudeLocalOtelLoadReport {
-        evidence: BTreeMap::from([(
-            FAMILY_ROOT.to_string(),
-            vec![
-                complete_api_row(FAMILY_ROOT, "req_1", 1, 10, 10, 0),
-                complete_api_row(FAMILY_ROOT, "req_2", 2, 10, 10, 0),
-                complete_api_row(FAMILY_ROOT, "req_3", 3, 10, 1, 0),
-            ],
-        )]),
-        health: Default::default(),
-    };
-    let trace_report = crate::claude_local_otel::ClaudeTraceOwnershipLoadReport {
-        evidence: BTreeMap::from([(
-            FAMILY_ROOT.to_string(),
-            vec![
-                complete_trace_row(FAMILY_ROOT, "req_1", ""),
-                complete_trace_row(FAMILY_ROOT, "req_2", ""),
-                complete_trace_row(FAMILY_ROOT, "req_3", FAMILY_AGENT),
-            ],
-        )]),
-        ..Default::default()
-    };
     // Before the upgrade: the old reader saw no thinking count.
     let (root_path, child_path) = write_family(&dir, None);
     let mut index =
@@ -77,18 +55,8 @@ fn family_stored_before_thinking_reader_is_held_after_upgrade() {
     index
         .files
         .insert(local_index_key(&child_path), manifest_index_entry(None));
-    let items = vec![
-        parse_member(&root_path, "root-fp-1"),
-        parse_member(&child_path, "child-fp-1"),
-    ];
-    // An upgraded store's witness, stored before the thinking reader: no
-    // build proves a new one.
-    assert!(index.install_stored_claude_family_witness_for_test(
-        FAMILY_ROOT,
-        &items,
-        &api_report,
-        &trace_report,
-    ));
+    let before = parse_member(&root_path, "root-fp-1");
+    index.insert_retry_pending_claude_authority_for_test(FAMILY_ROOT);
     let saved =
         crate::snapshots::e2_pipeline_scan_fixture::roundtrip_retired_claude_family_for_test(
             &dir.join("index.json"),
@@ -108,6 +76,6 @@ fn family_stored_before_thinking_reader_is_held_after_upgrade() {
     assert_eq!(reparsed.reasoning_output_tokens, 8);
     assert_eq!(
         reparsed.claude_usage_request_ids,
-        items[0].claude_usage_request_ids
+        before.claude_usage_request_ids
     );
 }
