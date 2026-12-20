@@ -45,6 +45,15 @@ pub(super) fn details_enabled(contract: Option<&str>) -> bool {
 }
 
 pub(super) trait Uploader {
+    fn post_windows(&mut self, _body: &[u8]) -> Result<super::window_upload::Reply> {
+        anyhow::bail!("session days unavailable")
+    }
+    fn binding_current(&self, _destination: &str) -> bool {
+        true
+    }
+    fn window_hint(&mut self) -> Result<super::window_upload::FetchedHint> {
+        Ok(Default::default())
+    }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt>;
 }
 
@@ -77,8 +86,10 @@ impl UploadTarget<'_> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct UploadAck {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) windows: BTreeMap<String, super::window_upload::Receipt>,
     #[serde(default)]
     pub(super) details_enabled: bool,
     /// `None` on an ack from before this field: treated as matching, so an
@@ -92,7 +103,47 @@ pub(super) struct UploadAck {
     pub(super) destination: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AckWrite {
+    pub(super) bytes: u64,
+    pub(super) frozen_uncompressed: u64,
+    pub(super) receipts_uncompressed: u64,
+}
+
 impl UploadAck {
+    // A lost serialization can be rebuilt under a higher sequence. If
+    // reading the file itself fails, leave the whole scope for another pass.
+    pub(super) fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        match read_json(path) {
+            Ok(saved) => Ok(saved),
+            Err(()) => {
+                let mut file = std::fs::File::open(path)?;
+                std::io::copy(&mut file, &mut std::io::sink())?;
+                eprintln!("session_days ack_lost=1");
+                Ok(None)
+            }
+        }
+    }
+
+    pub(super) fn save(&self, path: &Path) -> std::io::Result<AckWrite> {
+        if self.windows.is_empty() {
+            return Ok(AckWrite {
+                bytes: write_json(path, self)?,
+                ..Default::default()
+            });
+        }
+        let bytes = super::checkpoint::write_packed(path, self)?;
+        // One zstd frame also contains ordinary composition fields. Split the
+        // windows map in JSON bytes, including each frozen array only once.
+        let frozen_uncompressed = self.windows.values().map(|r| r.frozen_bytes()).sum();
+        Ok(AckWrite {
+            bytes,
+            frozen_uncompressed,
+            receipts_uncompressed: super::checkpoint::json_bytes(&self.windows)
+                - frozen_uncompressed,
+        })
+    }
+
     /// Whether the same totals would now upload differently.
     pub(super) fn upload_shape_changed(&self, target: &UploadTarget) -> bool {
         self.details_enabled != target.details_enabled
@@ -113,6 +164,7 @@ pub(super) enum UploadOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct UploadResult {
     pub(super) outcome: UploadOutcome,
+    pub(super) ack: AckWrite,
     /// Rows naming a kind or part outside kinds_version 2.
     pub(super) dropped_non_v2: u64,
     /// Rows or labels the server's text rules would refuse.
@@ -125,6 +177,7 @@ impl UploadResult {
     fn only(outcome: UploadOutcome) -> Self {
         Self {
             outcome,
+            ack: AckWrite::default(),
             dropped_non_v2: 0,
             dropped_unsafe: 0,
             receipt: None,
@@ -155,15 +208,17 @@ pub(super) fn upload_scope(
     window: Window,
 ) -> UploadResult {
     let path = ack_path(state_dir, source, &scope.scope_id);
-    let ack = read_json::<UploadAck>(&path)
-        .ok()
-        .flatten()
+    let Ok(prior) = UploadAck::load(&path) else {
+        return UploadResult::only(UploadOutcome::Failed);
+    };
+    let ack = prior
+        .as_ref()
         .filter(|ack| ack.destination == target.destination);
     let now_secs = now.unix_timestamp();
-    let stale = ack.as_ref().map_or(true, |ack| {
+    let stale = ack.map_or(true, |ack| {
         now_secs - ack.posted_at >= UPLOAD_STALENESS_SECS
     });
-    let acked_generation = ack.as_ref().map_or(0, |ack| ack.generation);
+    let acked_generation = ack.map_or(0, |ack| ack.generation);
     let changed = scope
         .agg
         .day_generation
@@ -181,24 +236,22 @@ pub(super) fn upload_scope(
         target.details_enabled,
         target.sends_files_withheld(),
     );
-    if let Some(ack) = ack
-        .as_ref()
-        .filter(|ack| !stale && ack.state_sha == state_sha)
-    {
+    if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         // Same content as acknowledged (a re-read that changed nothing):
         // move the acknowledgment forward instead of uploading.
-        let _ = write_json(
-            &path,
-            &UploadAck {
-                generation: scope.generation,
-                ..ack.clone()
-            },
-        );
-        return UploadResult::only(UploadOutcome::Unchanged);
+        let advanced = UploadAck {
+            generation: scope.generation,
+            ..ack.clone()
+        };
+        return UploadResult {
+            ack: advanced.save(&path).unwrap_or_default(),
+            ..UploadResult::only(UploadOutcome::Unchanged)
+        };
     }
     let (request, dropped) = build_request(scope, source, target, now, window, acked_generation);
     let failed = UploadResult {
         outcome: UploadOutcome::Failed,
+        ack: AckWrite::default(),
         dropped_non_v2: dropped.non_v2,
         dropped_unsafe: dropped.unsafe_text,
         receipt: None,
@@ -215,6 +268,7 @@ pub(super) fn upload_scope(
         ..failed
     };
     let ack = UploadAck {
+        windows: prior.unwrap_or_default().windows,
         details_enabled: target.details_enabled,
         names_enabled: Some(target.policy.names()),
         generation: scope.generation,
@@ -224,8 +278,10 @@ pub(super) fn upload_scope(
     };
     // If this write fails the upload still landed; the next run sends the
     // same days again, which replaces them with the same values.
-    let _ = write_json(&path, &ack);
-    uploaded
+    UploadResult {
+        ack: ack.save(&path).unwrap_or_default(),
+        ..uploaded
+    }
 }
 
 /// Hash of everything an upload is built from (not the commit generations),
@@ -1023,6 +1079,15 @@ fn count_file_sessions(scope: &Scope, window: Window, rows: &mut [FileRow]) {
     }
 }
 
+pub(super) fn plain_session_id(id: &str) -> bool {
+    id.len() <= 255
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+        && !id.contains("..")
+}
+
 /// The top sessions of each period (their union), with the period counts.
 /// Only kinds_version 2 tokens count; a session with none is left out.
 fn build_sessions(
@@ -1041,14 +1106,7 @@ fn build_sessions(
     }
     let mut rows: Vec<Row> = Vec::new();
     for (id, totals) in &scope.agg.sessions {
-        // Keep plain ids verbatim, never truncate or turn a path into an id.
-        if id.len() > 255
-            || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            || !id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-            || id.contains("..")
-        {
+        if !plain_session_id(id) {
             dropped.unsafe_text += 1;
             continue;
         }

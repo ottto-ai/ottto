@@ -1085,3 +1085,59 @@ fn codex_revision_one_tail_has_no_counted_curve() {
     );
     assert_eq!(indices(full), [Some(4), Some(8), Some(12), Some(16)]);
 }
+
+/// [money] Restore a native turn in progress. The saved slots and authority
+/// counters must still admit the exact same pairs and reject a restatement.
+#[test]
+fn native_context_counts_survive_page_restore() {
+    let record = |n: usize| {
+        let mut usage = tokens(1);
+        usage["cached_input_tokens"] = json!(40);
+        let mut total = tokens(n);
+        total["cached_input_tokens"] = json!(40 * n);
+        json!({"timestamp":at(n),"type":"token_usage_record","payload":{
+            "thread_id":SESSION,"turn_id":"t","response_id":format!("r{n}"),
+            "usage":usage,"thread_token_usage":total}})
+    };
+    let mut rows = vec![
+        header(),
+        event(0, json!({"type":"task_started","turn_id":"t"})),
+        json!({"timestamp":at(0),"type":"turn_context","payload":{"turn_id":"t","model":"gpt-5"}})
+            .to_string(),
+    ];
+    rows.extend((1..=300).map(|n| record(n).to_string()));
+    let restore = |lines: &[String]| {
+        let (reduction, certificate) = parse(lines);
+        loaded(&stage_reduction::<Codex>(
+            &reduction,
+            &certificate,
+            &identity(),
+        ))
+    };
+    let item = |acc: SnapshotAccumulator| {
+        acc.into_items(owned_rollout(), &at(400), "fp".into(), None)
+            .remove(0)
+    };
+    let mut tail = restore(&rows);
+    let next = record(301);
+    crate::snapshots::apply_codex_line(&next, &mut tail);
+    rows.push(next.to_string());
+    let full = item(parse(&rows).0.finish_view().0.clone());
+    let member = json!(&full.context_size_counts);
+    assert_eq!(member["bust_requests"], 0);
+    assert_eq!(
+        member["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cell| cell["requests"].as_u64().unwrap())
+            .sum::<u64>(),
+        301
+    );
+    for actual in [item(tail), item(restore(&rows))] {
+        assert_eq!(actual.context_size_counts, full.context_size_counts);
+        assert_eq!(actual.cache_observations, full.cache_observations);
+    }
+    rows.push(next.to_string());
+    assert!(item(restore(&rows)).context_size_counts.is_none());
+}

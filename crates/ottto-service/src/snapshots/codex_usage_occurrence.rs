@@ -63,14 +63,27 @@ impl CodexCounting {
         }
     }
 
-    /// Local, content-free receipts for the diagnostics owner to fold in
-    /// before the accumulator is consumed (no consumer yet: activation gate).
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "no consumer yet: activation gate")
-    )]
+    /// Local admission receipts from the restored or live reducer.
     pub(in crate::snapshots) fn counters(&self) -> Option<&OccurrenceCounters> {
         self.reducer.as_ref().map(|reducer| &reducer.counters)
+    }
+
+    /// The full native interval must explain even the reasoning subtotal,
+    /// which cache slots do not carry. Closed UI-only turns would add to
+    /// these totals. An open one has not published its rows yet.
+    pub(in crate::snapshots) fn native_interval_matches(&self, usage: &UsageTotals) -> bool {
+        let Some(reducer) = self.reducer.as_deref() else {
+            return false;
+        };
+        let Some(epoch) = &reducer.epoch else {
+            return false;
+        };
+        epoch.contiguous
+            && !reducer
+                .turn
+                .as_ref()
+                .is_some_and(|t| t.ui_published || t.staged_events != 0 || !t.pending.is_empty())
+            && (0..5).all(|i| epoch.hwm[i].checked_sub(epoch.base[i]) == Some(totals_t6(usage)[i]))
     }
 
     /// UI money staged in a still-open UI-only turn: visible local debt,

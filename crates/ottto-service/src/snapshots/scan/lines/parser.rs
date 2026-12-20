@@ -261,6 +261,7 @@ pub(in crate::snapshots) struct OwnedJsonlParser {
     pub(in crate::snapshots) reader: BoundedJsonlReader<OpenedInput>,
     pub(in crate::snapshots) accumulator: SnapshotAccumulator,
     pub(in crate::snapshots) source: SnapshotSource,
+    dispatch_read: u64,
     apply_line: LineFn,
     pub(in crate::snapshots) recognized_usage_drop_count: usize,
     pub(in crate::snapshots) positive_recognized_usage_count: usize,
@@ -298,7 +299,7 @@ impl OwnedJsonlParser {
     ) -> Result<Self> {
         with_codec!(source, S => Self::open_typed::<S>(input, path, source, codex_title_metadata))
     }
-    fn open_typed<S: NativeLines>(
+    fn open_typed<S: ProjectInputs>(
         reader: OpenedInput,
         path: &Path,
         source: SnapshotSource,
@@ -313,9 +314,9 @@ impl OwnedJsonlParser {
             &mut accumulator,
             reader.get_ref(),
             path,
-            codex_title_metadata,
+            S::project_open(codex_title_metadata),
         ) {
-            Ok(birth) => birth,
+            Ok(facts) => facts.claude_opened_birth,
             Err(error) => {
                 reader.close();
                 return Err(error)
@@ -330,6 +331,7 @@ impl OwnedJsonlParser {
             reader,
             accumulator,
             source,
+            dispatch_read: 0,
             apply_line: S::apply_line,
             recognized_usage_drop_count: 0,
             positive_recognized_usage_count: 0,
@@ -461,7 +463,9 @@ impl OwnedJsonlParser {
             }
             apply_line(value, raw, accumulator, &mut evidence);
         };
-        drive(&mut self.reader, &mut sink)
+        scan::host_dispatch::conductor::reading(&mut self.dispatch_read, || {
+            drive(&mut self.reader, &mut sink)
+        })
     }
     #[cfg(test)]
     #[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
@@ -566,6 +570,7 @@ impl OwnedJsonlParser {
         }
         let Self {
             reader: bounded,
+            dispatch_read,
             mut accumulator,
             source,
             mut recognized_usage_drop_count,
@@ -610,6 +615,7 @@ impl OwnedJsonlParser {
                 "opened snapshot candidate changed while it was parsed"
             ));
         }
+        scan::host_dispatch::conductor::validated(dispatch_read, &accumulator);
         let _plain_reader = if reader.is_compressed() {
             reader.close();
             None
@@ -670,9 +676,13 @@ impl OwnedJsonlParser {
                 report: &report,
                 sealed_fragment,
                 positive_usage_evidence,
-                codex_title_metadata,
-                claude_title_metadata,
-                money_context,
+                source: S::project_finish(FinishMetadata {
+                    codex: codex_title_metadata,
+                    claude: ClaudeFinish {
+                        title: claude_title_metadata,
+                        money_context,
+                    },
+                }),
                 recognized_usage_drop_count: &mut recognized_usage_drop_count,
             },
         ));
@@ -828,7 +838,7 @@ crate::heap_layout_bound::fields!(ParsedJsonlFile; snapshots, report, recognized
     ownership_incomplete_file_count, cause, zero_snapshot_usage_evidence, dropped_usage_record_count,
     codex_parent_session_ref,
     source_session_id_seen);
-crate::heap_layout_bound::fields!(OwnedJsonlParser; #[cfg(test)] source_read_probe, reader, accumulator, source, apply_line, recognized_usage_drop_count, positive_recognized_usage_count, positive_usage_evidence, claude_opened_birth; optional pending);
+crate::heap_layout_bound::fields!(OwnedJsonlParser; #[cfg(test)] source_read_probe, reader, accumulator, source, apply_line, recognized_usage_drop_count, positive_recognized_usage_count, positive_usage_evidence, claude_opened_birth; inline dispatch_read; optional pending);
 
 #[cfg(test)]
 pub(in crate::snapshots) fn recognized_positive_usage_shape(
@@ -857,14 +867,16 @@ pub(in crate::snapshots) trait NativeLines {
     /// The reduction revision these rules write (see
     /// `TailSource::REDUCTION_REVISION`).
     const REVISION: u32;
-    /// Seed the new accumulator from the held file; a metadata read error
-    /// fails the open. Returns the ledger birth of the opened object.
+    type Open<'a>;
+    /// Seed the accumulator from the held file. Each source decides whether
+    /// it needs file metadata. The result reports the opened object's ledger
+    /// birth when the source has one.
     fn prepare_open(
         acc: &mut SnapshotAccumulator,
         held: &File,
         path: &Path,
-        title: Option<&CodexTitleMetadata>,
-    ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>>;
+        title: Self::Open<'_>,
+    ) -> std::io::Result<OpenFacts>;
     /// A step read at least one bad (JSON or bytes) row.
     fn bad_row(_acc: &mut SnapshotAccumulator) {}
     /// Observe the line's usage evidence (unless it is a copy) and reduce it.
@@ -875,11 +887,12 @@ pub(in crate::snapshots) trait NativeLines {
         acc: &mut SnapshotAccumulator,
         evidence: &mut UsageEvidence<'_>,
     );
+    type Finish<'a>;
     /// The source's finish rules, after the PRE seam, with the common
     /// capture taken at the source's phase.
     fn finish_facts(
         acc: &mut SnapshotAccumulator,
-        input: FinishInputs<'_>,
+        input: FinishInputs<'_, Self::Finish<'_>>,
     ) -> (FinishFacts, FinishCapture);
 }
 
@@ -909,16 +922,59 @@ impl UsageEvidence<'_> {
     }
 }
 
+#[derive(Default)]
+pub(in crate::snapshots) struct OpenFacts {
+    pub(in crate::snapshots) claude_opened_birth: Option<claude_request_census::ClaudeRequestBirth>,
+}
+
+pub(in crate::snapshots) struct ClaudeFinish<'a> {
+    pub(in crate::snapshots) title: Option<&'a ClaudeTitleMetadata>,
+    pub(in crate::snapshots) money_context: Option<claude_request_money::e2::ReadContext<'a>>,
+}
+
+struct FinishMetadata<'a> {
+    codex: Option<&'a CodexTitleMetadata>,
+    claude: ClaudeFinish<'a>,
+}
+
+/// Only the parser sees all sources' metadata at dispatch.
+trait ProjectInputs: NativeLines {
+    fn project_open(title: Option<&CodexTitleMetadata>) -> Self::Open<'_>;
+    fn project_finish(m: FinishMetadata<'_>) -> Self::Finish<'_>;
+}
+
+impl ProjectInputs for sources::codex::Codex {
+    fn project_open(title: Option<&CodexTitleMetadata>) -> Self::Open<'_> {
+        title
+    }
+
+    fn project_finish(m: FinishMetadata<'_>) -> Self::Finish<'_> {
+        m.codex
+    }
+}
+
+impl ProjectInputs for sources::claude::Claude {
+    fn project_open(_: Option<&CodexTitleMetadata>) -> Self::Open<'_> {}
+
+    fn project_finish(m: FinishMetadata<'_>) -> Self::Finish<'_> {
+        m.claude
+    }
+}
+
+impl ProjectInputs for sources::pi::Pi {
+    fn project_open(_: Option<&CodexTitleMetadata>) -> Self::Open<'_> {}
+
+    fn project_finish(_: FinishMetadata<'_>) -> Self::Finish<'_> {}
+}
+
 /// What a source's finish rules read, borrowed from the driver.
-pub(in crate::snapshots) struct FinishInputs<'a> {
+pub(in crate::snapshots) struct FinishInputs<'a, T> {
     pub(in crate::snapshots) path: &'a Path,
     pub(in crate::snapshots) report: &'a JsonlReadReport,
     /// A cursor read withheld an unterminated final record.
     pub(in crate::snapshots) sealed_fragment: bool,
     pub(in crate::snapshots) positive_usage_evidence: bool,
-    pub(in crate::snapshots) codex_title_metadata: Option<&'a CodexTitleMetadata>,
-    pub(in crate::snapshots) claude_title_metadata: Option<&'a ClaudeTitleMetadata>,
-    pub(in crate::snapshots) money_context: Option<claude_request_money::e2::ReadContext<'a>>,
+    pub(in crate::snapshots) source: T,
     pub(in crate::snapshots) recognized_usage_drop_count: &'a mut usize,
 }
 
@@ -931,7 +987,7 @@ pub(in crate::snapshots) struct FinishCapture {
     cause: usize,
 }
 
-impl FinishInputs<'_> {
+impl<T> FinishInputs<'_, T> {
     /// Add the accumulator's own dropped records to the recognized drops, at
     /// the source's phase; returns the total.
     pub(in crate::snapshots) fn add_final_drops(&mut self, acc: &SnapshotAccumulator) -> usize {

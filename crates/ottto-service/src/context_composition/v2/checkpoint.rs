@@ -17,6 +17,7 @@ use super::aggregate::{stable_hash, Day, Slot, StoredContribution};
 use super::scope::ScopeInfo;
 use super::STATE_SCHEMA;
 use crate::composition_kinds::{CallClass, CallShare, ToolKey};
+use crate::context_counter::CallStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -149,6 +150,17 @@ pub(super) fn write_packed<T: Serialize>(path: &Path, value: &T) -> std::io::Res
         out.inner.flush()?;
         Ok(out.bytes)
     })
+}
+
+/// Count a shared file's JSON field without allocating a second copy of it.
+/// Only called for nonempty fields that were just successfully serialized.
+pub(super) fn json_bytes(value: &impl Serialize) -> u64 {
+    let mut counter = Counting {
+        inner: std::io::sink(),
+        bytes: 0,
+    };
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.bytes
 }
 
 struct Counting<W> {
@@ -295,6 +307,15 @@ pub(super) struct Pin {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Index {
+    #[serde(skip)]
+    pub(super) gate: super::window_upload::Gate,
+    pub(super) last_window_ms: u64,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(super) owed_windows: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) window_check: Option<(u64, i64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) window_check_era: Option<u64>,
     pub(super) schema: u32,
     /// When this agent's state started (the install run), unix seconds.
     pub(super) created: i64,
@@ -321,12 +342,13 @@ pub(super) struct Index {
 }
 
 /// Witness that the first run happened, saved before any scope commits.
-/// Only its presence is read: with it, missing pins are an agent reset
+/// Its presence makes missing pins an agent reset
 /// (forward-only, counted), never another installation. Fields written by
 /// earlier builds are ignored.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct InstallRecord {
+    pub(super) gate: super::window_upload::Gate,
     pub(super) schema: u32,
     /// The run's start (unix seconds).
     pub(super) cutoff: i64,
@@ -443,7 +465,7 @@ impl Checkpoint {
     /// file was read. A cold file is never read again in full, since its
     /// share could not be replaced: a rewrite restarts it at its end.
     /// Returns whether anything was dropped.
-    pub(super) fn compact(&mut self) -> bool {
+    pub(super) fn compact(&mut self, revision: u64) -> bool {
         let was_cold = self.cold.is_some();
         let cold = self.cold.get_or_insert_with(Cold::default);
         let mut last: BTreeMap<u32, Day> = cold.files().collect();
@@ -458,7 +480,8 @@ impl Checkpoint {
         cold.files = by_day.into_iter().collect();
         let dropped = self.contribution.keep_session_only();
         let folded = self.parse.fold_open_by_kind();
-        !was_cold || dropped || folded
+        let closed = super::window_upload::finish(&mut self.parse.counts, revision, true);
+        !was_cold || dropped || folded || closed
     }
 
     /// Every stored kind and part id is known to this build: the parse
@@ -509,27 +532,64 @@ pub(super) enum LastAssistant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum SavedItem {
     Command {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        labels: bool,
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "status_unknown")]
+        status: CallStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<super::codex::Fingerprint>,
         command: String,
         parsed: Vec<(String, Option<String>)>,
         output_chars: u64,
     },
     Mcp {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        labels: bool,
+        #[serde(default, skip_serializing_if = "status_unknown")]
+        status: CallStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<super::codex::Fingerprint>,
         server: String,
         tool: String,
         output_chars: u64,
     },
     Extension {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        labels: bool,
         name: String,
         output_chars: u64,
     },
     WebSearch {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        labels: bool,
         output_chars: u64,
     },
 }
 
+impl SavedItem {
+    pub(super) fn labels(&self) -> bool {
+        match self {
+            Self::Command { labels, .. }
+            | Self::Mcp { labels, .. }
+            | Self::Extension { labels, .. }
+            | Self::WebSearch { labels, .. } => *labels,
+        }
+    }
+}
+
+fn status_unknown(status: &CallStatus) -> bool {
+    *status == CallStatus::Unknown
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct OpenCall {
+    /// Permission for session-day names on the originating line only.
+    pub(super) labels: bool,
+    pub(super) command: Option<Box<str>>,
+    pub(super) view_type: Option<Box<str>>,
     pub(super) class: CallClass,
     pub(super) items: Vec<SavedItem>,
     /// Order of arrival (kept in the stored form).
@@ -539,6 +599,7 @@ pub(super) struct OpenCall {
 /// The parse state at a checkpoint's offset.
 #[derive(Debug, Default, Clone)]
 pub(super) struct ParseState {
+    pub(super) counts: Vec<super::window_upload::Record>,
     /// Session id, fixed when the checkpoint is created.
     pub(super) session: Box<str>,
     /// The transcript is written by an agent (sidechain, subagent thread).
@@ -586,12 +647,15 @@ impl ParseState {
 
     /// Open a call. It stays open until its result arrives, its turn ends or
     /// the history is compacted.
-    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass) {
+    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass, labels: bool) {
         let seq = self.call_seq;
         self.call_seq += 1;
         self.open_calls.insert(
             id,
             OpenCall {
+                labels,
+                command: None,
+                view_type: None,
                 class,
                 items: Vec::new(),
                 seq,
@@ -615,7 +679,14 @@ impl ParseState {
     }
 
     pub(super) fn accounted_bytes(&self) -> usize {
-        64 + self.open.len() * 48 + self.open_calls.len() * 160 + self.compactions.accounted_bytes()
+        64 + self.open.len() * 48
+            + self
+                .open_calls
+                .values()
+                .map(|c| 200 + c.command.as_deref().map_or(0, str::len) + c.items.len() * 192)
+                .sum::<usize>()
+            + self.compactions.accounted_bytes()
+            + super::window_upload::heap(&self.counts)
     }
 }
 
@@ -628,6 +699,12 @@ type StoredShare = (String, String, u32, Option<String>, Option<String>);
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct StoredCall {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    labels: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view_type: Option<Box<str>>,
     id: String,
     kind: String,
     part: String,
@@ -644,6 +721,8 @@ pub(super) struct StoredCall {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct StoredParse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) counts: Vec<super::window_upload::Record>,
     session: String,
     agent_author: bool,
     /// Absent before any assistant message; `Some(None)` after one with no id.
@@ -671,6 +750,7 @@ impl StoredParse {
     /// identity and earlier totals without reading its prefix again.
     pub(super) fn restart_state(&self) -> ParseState {
         ParseState {
+            counts: self.counts.clone(),
             session: self.session.as_str().into(),
             agent_author: self.agent_author,
             request1_closed: true,
@@ -697,6 +777,7 @@ impl StoredParse {
     /// Bytes held in memory, approximately.
     pub(super) fn accounted_bytes(&self) -> usize {
         160 + self.compactions.accounted_bytes()
+            + super::window_upload::heap(&self.counts)
             + self.session.len()
             + self.cwd.as_ref().map_or(0, String::len)
             + self.agent_path.as_ref().map_or(0, String::len)
@@ -704,7 +785,11 @@ impl StoredParse {
             + self
                 .open_calls
                 .iter()
-                .map(|call| 192 + call.shares.len() * 96 + call.items.len() * 128)
+                .map(|call| {
+                    232 + call.shares.len() * 96
+                        + call.items.len() * 192
+                        + call.command.as_deref().map_or(0, str::len)
+                })
                 .sum::<usize>()
     }
 
@@ -733,6 +818,7 @@ impl StoredParse {
 
     pub(super) fn from_state(state: &ParseState) -> Self {
         Self {
+            counts: state.counts.clone(),
             session: state.session.to_string(),
             agent_author: state.agent_author,
             last_assistant: match &state.last_assistant {
@@ -743,6 +829,9 @@ impl StoredParse {
                 .open_calls
                 .iter()
                 .map(|(id, call)| StoredCall {
+                    labels: call.labels,
+                    command: call.command.clone(),
+                    view_type: call.view_type.clone(),
                     id: id.to_string(),
                     kind: call.class.kind.as_str().to_string(),
                     part: call.class.part.as_str().to_string(),
@@ -818,6 +907,9 @@ impl StoredParse {
             open_calls.insert(
                 call.id.into(),
                 OpenCall {
+                    labels: call.labels,
+                    command: call.command,
+                    view_type: call.view_type,
                     class,
                     items: call.items,
                     seq: call.seq,
@@ -842,6 +934,7 @@ impl StoredParse {
         let request1_closed =
             self.request1_closed || self.last_assistant.is_some() || self.call_seq > 0;
         Some(ParseState {
+            counts: self.counts,
             session: self.session.into(),
             agent_author: self.agent_author,
             last_assistant: match self.last_assistant {

@@ -1,4 +1,4 @@
-//! Each config folder's auto-compact settings in the inventory body.
+//! Each config folder's auto-compact and runtime settings in the inventory body.
 
 use super::*;
 use crate::snapshots::{
@@ -18,9 +18,9 @@ fn folder(dir: &Path, files: &[(&str, &str)]) {
 
 /// The body for `specs` with the settings read, and one proven owner pair on
 /// the first two folders.
-fn inventory(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
+pub(super) fn inventory(tree: &Tree, specs: &[RootSpec], names_on: bool) -> Inventory {
     let managed = tree.base.join("managed.json");
-    let scan = scan::scan(specs, &tree.home, &LIMITS, &managed, names_on, true);
+    let scan = scan::scan(specs, &tree.home, &LIMITS, &managed, names_on, true, false);
     let salt = store_salt(&LOCAL_SALT);
     let keys: Vec<String> = scan
         .stores
@@ -67,17 +67,19 @@ fn each_folder_sends_its_own_auto_compact_settings() {
         &slots.join("env"),
         &[(
             "settings.json",
-            r#"{"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000", "SYNTHETIC_TOKEN": "sentinel-env-value"}}"#,
+            r#"{"fastMode":true, "fastModePerSessionOptIn":true, "idleCompaction":true,
+                "env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000", "SYNTHETIC_TOKEN": "sentinel-env-value"}}"#,
         )],
     );
     folder(&slots.join("unset"), &[("settings.json", "{}")]);
     folder(&slots.join("malformed"), &[("settings.local.json", "{")]);
-    folder(&slots.join("dangling"), &[]);
-    symlink(
-        tree.base.join("gone.json"),
-        slots.join("dangling").join("settings.local.json"),
-    )
-    .unwrap();
+    for (slot, file) in [
+        ("dangling", "settings.local.json"),
+        ("user", "settings.json"),
+    ] {
+        folder(&slots.join(slot), &[]);
+        symlink(tree.base.join("gone.json"), slots.join(slot).join(file)).unwrap();
+    }
     folder(
         &slots.join("skipped"),
         &[
@@ -86,9 +88,13 @@ fn each_folder_sends_its_own_auto_compact_settings() {
         ],
     );
     let managed = tree.base.join("managed.json");
-    fs::write(&managed, r#"{"autoCompactEnabled": false}"#).unwrap();
+    fs::write(
+        &managed,
+        r#"{"autoCompactEnabled": false, "idleCompaction": false}"#,
+    )
+    .unwrap();
     let mut specs = vec![spec("default", RootKind::Default, &tree.default_root())];
-    for (index, name) in ["env", "unset", "malformed", "dangling", "skipped"]
+    for (index, name) in ["env", "unset", "malformed", "dangling", "skipped", "user"]
         .into_iter()
         .enumerate()
     {
@@ -117,6 +123,7 @@ fn each_folder_sends_its_own_auto_compact_settings() {
         None,
         None,
         None,
+        None,
     ];
     for names_on in [true, false] {
         let body = inventory(&tree, &specs, names_on);
@@ -142,8 +149,12 @@ fn each_folder_sends_its_own_auto_compact_settings() {
             wire["config_roots"][2]["auto_compact"],
             json!({"window_tokens": null, "enabled": false, "source": null})
         );
+        let env = &wire["config_roots"][1]["runtime_defaults"];
+        assert_eq!(env["fast_mode_enabled"], false);
+        assert_eq!(env["idle_compaction_enabled"], false);
         for row in &wire["config_roots"].as_array().unwrap()[3..] {
             assert_eq!(row.get("auto_compact"), None);
+            assert_eq!(row.get("runtime_defaults"), None);
         }
         let printed = format!("{wire} {body:?}");
         for text in ["sentinel", "sk-synthetic", "SYNTHETIC_TOKEN"] {
@@ -185,7 +196,119 @@ fn each_folder_sends_its_own_auto_compact_settings() {
     assert!(body
         .config_roots
         .iter()
-        .all(|row| row.auto_compact.is_none()));
+        .all(|row| row.auto_compact.is_none() && row.runtime_defaults.is_none()));
+}
+
+/// [behaviour] Folders sharing a login keep their own defaults. Both names
+/// settings filter model and effort text, including both sides of the map.
+/// Empty and missing files both leave every setting null.
+#[test]
+fn each_folder_sends_its_own_safe_runtime_defaults() {
+    let tree = Tree::new("runtime-defaults");
+    let unsafe_slot = tree.home.join("unsafe");
+    let hidden = tree.home.join("hidden");
+    let empty = tree.home.join("empty");
+    let missing = tree.home.join("missing");
+    let settings = r#"{
+        "model": "claude-opus-5-5", "fastMode": true, "idleCompaction": false,
+        "modelSettings": {
+            "claude-opus-5-5": {"effortLevel": "high"},
+            "sk-synthetic-key": {"effortLevel": "low"},
+            "sonnet": {"effortLevel": "sk-synthetic-value"}
+        }
+    }"#;
+    let local = r#"{"precomputeCompactionEnabled":true}"#;
+    folder(
+        &tree.default_root(),
+        &[("settings.json", settings), ("settings.local.json", local)],
+    );
+    let unsafe_text = r#"{
+        "model":"sk-synthetic-model", "effortLevel":"sk-synthetic-effort",
+        "modelSettings":{"sonnet":{"effortLevel":"sk-synthetic-value"}}
+    }"#;
+    folder(&unsafe_slot, &[("settings.local.json", unsafe_text)]);
+    let hidden_model = r#"{"model":"sk-synthetic-model","effortLevel":"high"}"#;
+    folder(&hidden, &[("settings.local.json", hidden_model)]);
+    folder(&empty, &[("settings.json", "{}")]);
+    folder(&missing, &[]);
+    let specs = [
+        spec("default", RootKind::Default, &tree.default_root()),
+        spec(SLOT_A, RootKind::OtttoSlot, &unsafe_slot),
+        spec(SLOT_B, RootKind::OtttoSlot, &empty),
+        spec("custom", RootKind::CustomEnv, &missing),
+        spec(
+            "claude_slot_11111111111111111111111111111111",
+            RootKind::OtttoSlot,
+            &hidden,
+        ),
+    ];
+    let without_model = |effort: Option<&str>| {
+        json!({
+            "model": null, "reasoning_effort": effort, "fast_mode_enabled": null,
+            "idle_compaction_enabled": null, "precompute_compaction_enabled": null,
+        })
+    };
+    let expected = [
+        json!({
+            "model": "claude-opus-5-5", "reasoning_effort": "high",
+            "reasoning_effort_by_model": {"claude-opus-5-5": "high"},
+            "fast_mode_enabled": true, "idle_compaction_enabled": false,
+            "precompute_compaction_enabled": true,
+        }),
+        without_model(None),
+        without_model(None),
+        without_model(None),
+        without_model(Some("high")),
+    ];
+    for names_on in [true, false] {
+        let body = inventory(&tree, &specs, names_on);
+        let wire = serde_json::to_value(&body).unwrap();
+        for (index, defaults) in expected.iter().enumerate() {
+            let row = &wire["config_roots"][index];
+            assert_eq!(&row["runtime_defaults"], defaults, "folder {index}");
+            assert_eq!(
+                row["auto_compact"],
+                json!({"window_tokens": null, "enabled": null, "source": null})
+            );
+        }
+        assert!(!format!("{wire} {body:?}").contains("sk-synthetic"));
+    }
+}
+
+/// [behaviour] The inventory keeps every effort and reports only saved Fast
+/// settings. Agent status still limits its map and includes the Fast default.
+#[test]
+fn inventory_and_status_keep_their_own_reporting_rules() {
+    let tree = Tree::new("effort-map");
+    let root = tree.default_root();
+    let empty = tree.home.join("empty");
+    let mut settings = json!({});
+    for n in 0..17 {
+        settings["modelSettings"][format!("model-{n}")]["effortLevel"] = json!("high");
+    }
+    folder(&root, &[("settings.json", &settings.to_string())]);
+    folder(&empty, &[("settings.json", "{}")]);
+    let specs = [
+        spec("default", RootKind::Default, &root),
+        spec(SLOT_A, RootKind::OtttoSlot, &empty),
+    ];
+    let body = inventory(&tree, &specs, false);
+    for (index, (inventory_count, status_count)) in [(17, 16), (0, 0)].into_iter().enumerate() {
+        let defaults = body.config_roots[index].runtime_defaults.as_ref().unwrap();
+        assert_eq!(defaults.reasoning_effort_by_model.len(), inventory_count);
+        assert_eq!(defaults.fast_mode_enabled, None);
+        let user = specs[index].dir.join("settings.json");
+        let ClaudeConfigDefaultsOutcome::Configured(status) =
+            load_claude_settings_defaults(&[ClaudeSettingsScope {
+                label: "claude_code.settings",
+                path: &user,
+            }])
+        else {
+            panic!("readable settings")
+        };
+        assert_eq!(status.reasoning_effort_by_model.len(), status_count);
+        assert_eq!(status.fast_mode_enabled, Some(false));
+    }
 }
 
 /// [behaviour] `last_session_day` is the UTC day of the newest project
@@ -250,6 +373,7 @@ fn turning_the_hint_on_posts_on_the_next_eligible_pass() {
     let request = request.unwrap();
     let row = &request["config_roots"][0];
     assert_eq!(row.get("auto_compact"), None);
+    assert_eq!(row.get("runtime_defaults"), None);
     assert_eq!(row.get("last_session_day"), None);
     let before = digest();
     let on = hint_extra(
@@ -263,6 +387,7 @@ fn turning_the_hint_on_posts_on_the_next_eligible_pass() {
     let row = &request["config_roots"][0];
     assert_eq!(row["auto_compact"]["window_tokens"], 400000);
     assert!(row["last_session_day"].is_string());
+    assert!(row["runtime_defaults"].is_object());
     assert_ne!(digest(), before);
 }
 
@@ -300,6 +425,7 @@ fn only_an_explicit_hint_sends_auto_compact_settings() {
         let request = request.unwrap();
         let row = &request["config_roots"][0];
         assert_eq!(row.get("last_session_day").is_some(), sent, "{flag:?}");
+        assert_eq!(row.get("runtime_defaults").is_some(), sent, "{flag:?}");
         assert_eq!(
             row.get("auto_compact").cloned(),
             sent.then(|| json!({

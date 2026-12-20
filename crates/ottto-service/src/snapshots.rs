@@ -607,6 +607,7 @@ pub struct SourceScanResult {
     /// earlier census, not this scan) and when it completed clean.
     pub census_residue_index_key_count: usize,
     pub census_residue_archived_rollout_count: usize,
+    pub(crate) folders: crate::snapshot_roots::folders::Page,
     pub snapshots: Vec<SnapshotItem>,
     /// Forced Claude twins held for a newer build on this acquisition page.
     pub(crate) newer_build_held: BTreeSet<String>,
@@ -1164,8 +1165,8 @@ pub use scan::lines::parser::{
     parse_claude_code_jsonl_file, parse_codex_jsonl_file, parse_pi_jsonl_file,
 };
 use scan::lines::parser::{
-    FinishCapture, FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines, OwnedJsonlParser,
-    ParsedJsonlFile, PreFinalization, UsageEvidence, UsageShape,
+    ClaudeFinish, FinishCapture, FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines,
+    OpenFacts, OwnedJsonlParser, ParsedJsonlFile, PreFinalization, UsageEvidence, UsageShape,
 };
 
 pub(crate) use scan::lines::parser::release_line_buffer;
@@ -1323,13 +1324,15 @@ fn bounded_rfc3339_millis(ms: i64) -> Option<String> {
 fn activity_bucket_from_timestamp(value: &str) -> Option<(String, String)> {
     let parsed = OffsetDateTime::parse(value, &Rfc3339).ok()?;
     let utc = parsed.to_offset(time::UtcOffset::UTC);
-    let bucket_seconds = utc.unix_timestamp().div_euclid(3600) * 3600;
-    let bucket_start = OffsetDateTime::from_unix_timestamp(bucket_seconds)
+    Some((activity_hour(utc)?, utc.format(&Rfc3339).ok()?))
+}
+
+fn activity_hour(at: OffsetDateTime) -> Option<String> {
+    let bucket_seconds = at.unix_timestamp().div_euclid(3600) * 3600;
+    OffsetDateTime::from_unix_timestamp(bucket_seconds)
         .ok()?
         .format(&Rfc3339)
-        .ok()?;
-    let normalized_timestamp = utc.format(&Rfc3339).ok()?;
-    Some((bucket_start, normalized_timestamp))
+        .ok()
 }
 
 fn usd_picos_string(value: u128) -> String {
@@ -1376,8 +1379,8 @@ const CODEX_SIDECAR_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::fro
 pub(crate) use sources::claude::settings_defaults::{
     claude_settings_chain, claude_settings_defaults_from_documents, load_claude_settings_defaults,
     parse_claude_settings_bytes, read_bounded_settings_file, read_claude_settings_document,
-    ClaudeConfigDefaultsOutcome, ClaudeSettingsDocument, ClaudeSettingsScope, SettingsFileOwner,
-    SettingsFileRefusal,
+    ClaudeConfigDefaultsOutcome, ClaudeDefaultsView, ClaudeSettingsDocument, ClaudeSettingsScope,
+    SettingsFileOwner, SettingsFileRefusal,
 };
 pub(crate) use sources::codex::config_defaults::parse_codex_config_defaults;
 

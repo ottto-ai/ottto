@@ -87,7 +87,7 @@ class LayoutTests(unittest.TestCase):
         status, found, out = self.findings()
         self.assertEqual((status, found), (0, []), out)
         self.assertIn('size 0, tree 0, budget 0, path-include 0, names 0, header 0, stutter 0, tests 0, '
-                      'isolation 0, test-stem 0, flat 0', out)
+                      'isolation 0, test-stem 0, flat 0, source-gates 0', out)
         self.assertIn('report only', out)
 
     def test_size_needs_a_row_and_the_ceilings_only_fall(self):
@@ -301,6 +301,138 @@ class LayoutTests(unittest.TestCase):
             'isolation: snapshots/sources/codex.rs: names sources::claude on line(s) 4, 6',
             'isolation: snapshots/sources/codex.rs: names sources::pi on line(s) 5',
         ])
+
+    def test_source_gates_count_each_comparison_or_matches_call_once_per_enum(self):
+        base = self.commit()
+        path = f'{SRC}/snapshots/wire/frame.rs'
+        self.write({path: CLEAN[path] + '''fn check() {
+    if source != *&crate::snapshots::SnapshotSource::Codex {}
+    if SourceKind::Pi == *kind {}
+    if matches!(
+        (source, kind), (SnapshotSource::ClaudeCode | SnapshotSource::Pi, SourceKind::Pi)
+    ) {}
+}
+'''})
+        status, found, out = self.findings('--enforce', 'source-gates')
+        self.assertEqual((status, found), (0, []), out)
+        self.assertIn('source gates SnapshotSource 2, SourceKind 2', out)
+        status, found, out = self.findings('--enforce', 'source-gates', '--base', base)
+        self.assertEqual(status, 1, out)
+        self.assertIn('source-gates: snapshots/wire/frame.rs: SnapshotSource gates rose from 0 to 2 '
+                      'on line(s) 3, 5', found)
+
+    def test_source_gate_counts_by_expression_and_attribute(self):
+        gate = 'fn check() -> bool { s == SnapshotSource::Pi }'
+        for snippet, count in (
+            ('fn f() { if let SnapshotSource::Pi = s {} }', 0),
+            ('fn f() { while let SnapshotSource::Codex = next() {} }', 0),
+            ('fn f() { let SnapshotSource::Pi = s else { return }; }', 0),
+            ('fn f() { if ready && let SnapshotSource::Pi = s {} }', 0),
+            ('fn f() { while let Some(s) = next() && let SnapshotSource::Pi = s {} }', 0),
+            ('fn f() { if let Some(x) = a && x == SnapshotSource::Pi {} }', 1),
+            ('fn f() { matches!((s == SnapshotSource::Pi, s), (true, SnapshotSource::Codex)) }', 2),
+            ('fn f() { matches!(classify(matches!(source, SnapshotSource::Pi)), Reply::Ready(_)) }', 1),
+            ('fn f() { matches!(reply, Reply::Ready(_) if source == SnapshotSource::Pi) }', 1),
+            ('fn f() { matches!(s, SnapshotSource::Codex | SnapshotSource::Pi) }', 1),
+            ('fn f() { s == &mut SnapshotSource::Pi }', 1),
+            ('macro_rules! tokens { (SnapshotSource::Pi = =) => {}; }', 0),
+            ('macro_rules! tokens { (! /* gap */ = SnapshotSource::Pi) => {}; }', 0),
+            (f'#[cfg( /* x */ test )] mod fixtures {{ {gate} }}', 0),
+            (f'#[allow(dead_code)] #[cfg( // x\n test )] impl Demo {{ {gate} }}', 0),
+            (f'fn f() {{ #[cfg( /* x */ test )] {gate} }}', 0),
+            (f'#[cfg(any(test, unix))] {gate}', 1),
+        ):
+            with self.subTest(snippet=snippet):
+                lines = layout.source_gate_lines(layout.rst.Lexed(snippet))
+                self.assertEqual(len(lines['SnapshotSource']), count)
+                self.assertEqual(lines['SourceKind'], [])
+
+    def test_source_gate_scan_error_only_blocks_enforced_source_gates(self):
+        path = f'{SRC}/unreachable.rs'
+        self.write({path: 'fn f(s: SnapshotSource) {'})
+        for rules, expected in (('size', 0), ('tree', 1), ('size,source-gates', 2)):
+            with self.subTest(rules=rules):
+                status, out = self.run_check('--enforce', rules)
+                self.assertEqual(status, expected, out)
+                self.assertEqual(out.count(f'source-layout: source-gates: {path}:1: unclosed bracket'), 1, out)
+                if expected != 2:
+                    self.assertIn('source gates unavailable', out)
+                    self.assertIn(f'tree: {path}: not reachable', out)
+
+    def test_source_gate_rise_is_reported_without_enforcement(self):
+        base = self.commit()
+        path = f'{SRC}/snapshots/wire/frame.rs'
+        self.write({path: CLEAN[path] + 'fn check() -> bool { s == SnapshotSource::Pi }\n'})
+        status, found, out = self.findings('--base', base)
+        self.assertEqual(status, 0, out)
+        self.assertIn(f'source-gates: {SRC}: SnapshotSource gates rose from 0 to 1', found[0])
+        self.assertIn('source gates SnapshotSource 1, SourceKind 0', out)
+
+    def test_source_gate_totals_across_file_add_delete_and_rename(self):
+        moved = '//! Moved.\nfn check() -> bool { s == SnapshotSource::Pi }\n'
+        self.write({f'{SRC}/before.rs': moved,
+                    f'{SRC}/removed.rs': '//! Removed.\nfn check() -> bool { k == SourceKind::Pi }\n'})
+        base = self.commit()
+        self.write({f'{SRC}/before.rs': None, f'{SRC}/after.rs': moved, f'{SRC}/removed.rs': None,
+                    f'{SRC}/added.rs': '//! Added.\nfn check() -> bool { s != SnapshotSource::Codex }\n'})
+        self.commit()
+        status, out = self.run_check('--base', base, '--enforce', 'source-gates')
+        self.assertEqual(status, 1, out)
+        self.assertIn(f'source-gates: {SRC}: SnapshotSource gates rose from 1 to 2', out)
+        self.assertIn(f'note: {SRC}: SourceKind gates fell from 1 to 0', out)
+        self.assertIn('source gates SnapshotSource 2, SourceKind 0', out)
+
+    def test_source_gates_skip_tests_source_modules_and_non_gates(self):
+        base = self.commit()
+        gate = 'fn check() { if source == SnapshotSource::Pi {} }\n'
+        path = f'{SRC}/snapshots/wire/frame.rs'
+        self.write({
+            path: CLEAN[path] + '// ' + gate + '/// ' + gate + f'mod tests {{ {gate} }}\n'
+                  + f'impl Demo {{ #[cfg(test)] {gate} }}\n' + '''fn shared() {
+    #[cfg(test)]
+    fn local() { if kind == SourceKind::Codex {} }
+    let text = r#"matches!(kind, SourceKind::Pi)"#;
+    let source = SnapshotSource::Pi;
+    if let Some(value) = lookup(SourceKind::Codex) {}
+    if version == SnapshotSource::Codex.parser_version() {}
+    match source {
+        SnapshotSource::Codex => 1,
+        SnapshotSource::ClaudeCode => 2,
+        SnapshotSource::Pi => 3,
+    }
+}
+''',
+            f'{SRC}/snapshots/tests/frame.rs': gate,
+            f'{SRC}/snapshots/sources/codex.rs': gate,
+            f'{SRC}/snapshots/sources/codex/x.rs': gate,
+        })
+        status, out = self.run_check('--enforce', 'source-gates', '--base', base)
+        self.assertEqual(status, 0, out)
+        self.assertIn('source gates SnapshotSource 0, SourceKind 0', out)
+
+    def test_source_gate_totals_only_fall_independently(self):
+        frame, wire = f'{SRC}/snapshots/wire/frame.rs', f'{SRC}/snapshots/wire.rs'
+        gate = 'fn check() -> bool { source == SnapshotSource::Codex }\n'
+        both = gate + 'fn second() -> bool { source != SnapshotSource::Pi }\n'
+        other = 'fn other() -> bool { kind == SourceKind::Pi }\n'
+        self.write({frame: CLEAN[frame] + both, wire: CLEAN[wire] + other})
+        base = self.commit()
+        for name, here, there in (('equal', both, other), ('moved', gate, other + gate),
+                                  ('fell', '', other)):
+            with self.subTest(name=name):
+                self.write({frame: CLEAN[frame] + here, wire: CLEAN[wire] + there})
+                status, found, out = self.findings('--enforce', 'source-gates', '--base', base)
+                self.assertEqual((status, found), (0, []), out)
+                if name == 'fell':
+                    self.assertIn(f'note: {SRC}: SnapshotSource gates fell from 2 to 0', out)
+        # A drop in SnapshotSource cannot offset an increase in SourceKind.
+        self.write({frame: CLEAN[frame],
+                    wire: CLEAN[wire] + other + 'fn new_gate() { if kind == SourceKind::Codex {} }\n'})
+        status, found, out = self.findings('--enforce', 'source-gates', '--base', base)
+        self.assertEqual(status, 1, out)
+        self.assertEqual(len(found), 2, out)
+        self.assertIn(f'source-gates: {SRC}: SourceKind gates rose from 1 to 2', found[0])
+        self.assertIn('source-gates: snapshots/wire.rs: SourceKind gates rose from 1 to 2 on line(s) 4, 5', found)
 
     def test_test_stem_flags_files_ending_in_tests(self):
         self.write({

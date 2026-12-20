@@ -1,0 +1,70 @@
+//! Adapt the snapshot API client to the composition and session-day uploader.
+use super::super::{
+    upload::{UploadReceipt, Uploader},
+    window_upload,
+};
+use crate::snapshot_client::{ActivityHintResponse, SnapshotApiClient};
+use crate::snapshots::SnapshotSource;
+use anyhow::Result;
+use serde_json::Value;
+use std::path::Path;
+use time::OffsetDateTime;
+
+// Keep the directory lock out of the network call. Even a failed fetch
+// brackets a period in which the Mac clock may have moved.
+pub(super) fn fetch_hint(
+    dir: &Path,
+    clock: &window_upload::PassClock,
+    fetch: impl FnOnce() -> Result<ActivityHintResponse>,
+) -> Option<ActivityHintResponse> {
+    clock.sample_clock(dir, OffsetDateTime::now_utc());
+    let hint = fetch().ok();
+    clock.sample_clock(dir, OffsetDateTime::now_utc());
+    hint
+}
+
+pub(super) struct ClientUploader<'a> {
+    pub(super) clock: &'a window_upload::PassClock,
+    pub(super) state_dir: &'a Path,
+    pub(super) source: SnapshotSource,
+    pub(super) device: Option<&'a ottto_core::LocalDeviceBinding>,
+    pub(super) first: Option<Option<ActivityHintResponse>>,
+    pub(super) client: &'a SnapshotApiClient,
+    pub(super) relay_token: String,
+}
+
+impl Uploader for ClientUploader<'_> {
+    fn post_windows(&mut self, body: &[u8]) -> Result<window_upload::Reply> {
+        window_upload::post(self.client, &self.relay_token, body)
+    }
+    fn binding_current(&self, destination: &str) -> bool {
+        window_upload::binding_current(self.device, destination)
+    }
+    fn window_hint(&mut self) -> Result<window_upload::FetchedHint> {
+        let hint = match self.first.take() {
+            Some(first) => first,
+            None => fetch_hint(self.state_dir, self.clock, || {
+                self.client.get_activity_hint(&self.relay_token)
+            }),
+        };
+        let Some(h) = hint.filter(|h| h.source == self.source.api_slug()) else {
+            return Ok(Default::default());
+        };
+        window_upload::FetchedHint::live(h)
+    }
+    fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
+        let body = serde_json::to_vec(request)?;
+        let response = self
+            .client
+            .upload_context_composition_body(&self.relay_token, &body)?;
+        Ok(UploadReceipt {
+            payload_bytes: body.len() as u64,
+            rows_written: response
+                .get("daily_rollup_rows_written")
+                .and_then(Value::as_u64),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

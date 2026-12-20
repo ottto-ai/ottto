@@ -81,6 +81,7 @@ fn request(agent_source: &str, counter_source: &str) -> ContextFootprintIngestRe
                 }],
             },
         }),
+        codex_login: None,
         codex_skill_list: None,
         names_withheld: None,
     }

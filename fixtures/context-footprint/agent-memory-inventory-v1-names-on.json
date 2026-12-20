@@ -26,7 +26,20 @@
       "auto_memory": {
         "enabled": true,
         "source": "default"
-      }
+      },
+      "auto_compact": {
+        "window_tokens": null,
+        "enabled": null,
+        "source": null
+      },
+      "runtime_defaults": {
+        "model": null,
+        "reasoning_effort": null,
+        "fast_mode_enabled": null,
+        "idle_compaction_enabled": null,
+        "precompute_compaction_enabled": null
+      },
+      "last_session_day": "2026-12-03"
     },
     {
       "root_id": "claude_slot_0123456789abcdef0123456789abcdef",
@@ -47,7 +60,23 @@
       "auto_memory": {
         "enabled": false,
         "source": "user_settings"
-      }
+      },
+      "auto_compact": {
+        "window_tokens": 400000,
+        "enabled": null,
+        "source": "claude_code.settings.autoCompactWindow"
+      },
+      "runtime_defaults": {
+        "model": "claude-sonnet-4-6",
+        "reasoning_effort": "high",
+        "reasoning_effort_by_model": {
+          "claude-sonnet-4-6": "high"
+        },
+        "fast_mode_enabled": false,
+        "idle_compaction_enabled": null,
+        "precompute_compaction_enabled": true
+      },
+      "last_session_day": "2026-12-02"
     }
   ],
   "stores": [

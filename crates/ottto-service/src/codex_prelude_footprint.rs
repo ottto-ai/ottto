@@ -1162,7 +1162,11 @@ fn skill_items(
 // Request.
 // -------------------------------------------------------------------------
 
+mod login;
+pub(crate) use login::LoginFacts;
+
 pub(crate) struct RequestInputs<'a> {
+    pub(crate) login: Option<login::Capture<'a>>,
     pub(crate) prelude: &'a CodexPrelude,
     pub(crate) skill_tokens: Option<&'a SkillTokenCounts>,
     pub(crate) workspace: &'a Path,
@@ -1310,6 +1314,19 @@ pub(crate) fn build_request(inputs: RequestInputs<'_>) -> Option<ContextFootprin
         instruction_inventory: None,
         codex_skill_list,
         names_withheld: None,
+        codex_login: inputs.login.and_then(|capture| {
+            let project = root.as_deref().unwrap_or(inputs.workspace);
+            if capture.shared_root || !inputs.workspace.starts_with(project) {
+                return None;
+            }
+            capture.measure(
+                config.as_ref(),
+                project,
+                inputs.home,
+                inputs.codex_home,
+                login::cached_pair,
+            )
+        }),
     })
 }
 
@@ -1394,16 +1411,29 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let rules = FootprintRules::for_pass(support_dir, &identity, hint.as_ref());
     let labels_enabled = rules.policy.workspace();
 
-    let roots = registered_scan_roots(SnapshotSource::Codex, home)?;
+    let enabled = hint.as_ref().filter(|h| h.codex_footprint_login_enabled);
+    let (roots, folders) = if enabled.is_some() {
+        crate::snapshot_roots::folders::footprint_roots(home)?
+    } else {
+        (
+            registered_scan_roots(SnapshotSource::Codex, home)?,
+            Vec::new(),
+        )
+    };
     let salt = load_or_create_salt(support_dir);
     let deadline = Instant::now() + CYCLE_BUDGET;
     let candidates = select_candidates(feed, &roots, support_dir, &identity, deadline);
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-    for (prelude, workspace, codex_home, skill_tokens) in candidates {
+    for (prelude, workspace, codex_home, skill_tokens, shared_root) in candidates {
         if Instant::now() >= deadline {
             break;
         }
         let mut request = build_request(RequestInputs {
+            login: enabled.map(|hint| login::Capture {
+                folders: &folders,
+                shared_root,
+                labels: hint.workspace_labels_explicit == Some(true) && rules.policy.names(),
+            }),
             prelude: &prelude,
             skill_tokens: Some(&skill_tokens),
             workspace: &workspace,
@@ -1446,7 +1476,7 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     Ok(())
 }
 
-type Candidate = (CodexPrelude, PathBuf, PathBuf, SkillTokenCounts);
+type Candidate = (CodexPrelude, PathBuf, PathBuf, SkillTokenCounts, bool);
 
 fn select_candidates(
     feed: &CodexPreludeFeed,
@@ -1467,7 +1497,7 @@ fn select_candidates(
     let mut seen_cwds = BTreeSet::new();
     let mut seen_scopes = BTreeSet::new();
     let mut chosen = Vec::new();
-    for (_, prelude, codex_home, capped, mtime, skill_tokens) in starts {
+    for (_, prelude, codex_home, status, mtime, skill_tokens) in starts {
         if Instant::now() >= deadline || chosen.len() >= MAX_WORKSPACES_PER_CYCLE {
             break;
         }
@@ -1497,8 +1527,14 @@ fn select_candidates(
         let sent = last_upload(support_dir, identity, &sha256_hex(&[cwd.as_str()]))
             .and_then(|entry| entry.started_at)
             .is_some_and(|sent| started <= sent);
-        if !sent && !capped {
-            chosen.push((prelude, workspace, codex_home, skill_tokens));
+        if !sent && status != feed::StartStatus::Capped {
+            chosen.push((
+                prelude,
+                workspace,
+                codex_home,
+                skill_tokens,
+                status == feed::StartStatus::SharedRoot,
+            ));
         }
     }
     feed.remember_scopes(scopes);
@@ -1539,6 +1575,13 @@ pub(crate) fn upload_if_changed(
             );
             return Ok(false);
         }
+    }
+    // The optional block does not affect upload selection or crowd out a capture.
+    if request.codex_login.is_some()
+        && !crate::snapshot_sync::snapshot_packing_json_length(request)
+            .is_ok_and(|size| size <= 1024 * 1024)
+    {
+        request.codex_login = None;
     }
     let payload = serde_json::to_value(request)
         .map_err(|error| anyhow!("encode codex session start footprint: {error}"))?;

@@ -1103,6 +1103,28 @@ impl FileCodexAccountSlotSettingsStore {
                 "unknown managed Codex account slot".to_string(),
             ));
         }
+        self.verified_slot_home(slot_id)
+    }
+
+    /// Resolve accepted transcript homes from one validated registration read.
+    /// Each home still needs its own directory checks.
+    pub fn registered_transcript_homes(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<(String, PathBuf), CodexAccountSlotSettingsError>> + '_,
+        CodexAccountSlotSettingsError,
+    > {
+        Ok(self
+            .registered_bindings()?
+            .into_iter()
+            .filter(|binding| binding.accepted)
+            .map(|binding| {
+                let home = self.verified_slot_home(&binding.slot_id)?;
+                Ok((binding.slot_id, home))
+            }))
+    }
+
+    fn verified_slot_home(&self, slot_id: &str) -> Result<PathBuf, CodexAccountSlotSettingsError> {
         let root = self.slot_root_unchecked(slot_id)?;
         let home = root.join("home");
         verify_private_directory_descriptor(&root)?;

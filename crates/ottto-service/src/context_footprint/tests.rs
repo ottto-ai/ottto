@@ -2329,6 +2329,7 @@ fn sample_request() -> ContextFootprintIngestRequest {
         custom_agents: Vec::new(),
         mcp_tools: Vec::new(),
         instruction_inventory: None,
+        codex_login: None,
         codex_skill_list: None,
         names_withheld: None,
     }

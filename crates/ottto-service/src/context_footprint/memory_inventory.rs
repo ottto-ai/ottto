@@ -15,6 +15,7 @@
 //! lifecycle generation ([`LIFECYCLE`]).
 
 mod scan;
+pub(crate) use scan::checked_home_label;
 mod scheduled_tasks;
 #[cfg(test)]
 mod tests;
@@ -31,11 +32,12 @@ use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{
     ActivityHintResponse, RelayTokenAuthorizationRejected, SnapshotApiClient, UploadRefused,
 };
+use crate::snapshot_roots::folders;
 use crate::snapshots::{SnapshotSource, SnapshotUploadPolicy};
 use anyhow::{anyhow, Result};
 use ottto_core::claude_account::{billing_identity_hash, CLAUDE_CLI_CONFIG_FILE_NAME};
 use ottto_core::{compiled_release_version, FileClaudeConfigSlotSettingsStore};
-use ottto_protocol::{ClaudeConfigSlotCollectionStateV1, ClaudeConfigSlotOwnership};
+use ottto_protocol::ClaudeConfigSlotCollectionStateV1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -382,6 +384,7 @@ fn pass_steps(
         managed_settings,
         names_on,
         pass.hint.agent_memory_inventory_auto_compact,
+        pass.hint.agent_memory_inventory_folders,
     );
     let scan_ms = started.elapsed().as_millis();
     // Each admitted folder's own config file; none for a skipped folder.
@@ -545,32 +548,22 @@ fn post(
 /// The default config folder and every registered Claude slot, from the slot
 /// registry (bounded read).
 fn registered_roots(home: &Path) -> Result<Vec<RootSpec>> {
-    let status = FileClaudeConfigSlotSettingsStore::default()
-        .load_bounded()
-        .map_err(|_| anyhow!("Claude slot registry unavailable"))?;
-    let default = std::iter::once((&status.default_slot, RootKind::Default));
-    let registered = status
-        .managed_slots
-        .iter()
-        .chain(&status.external_slots)
-        .map(|slot| {
-            let kind = match slot.ownership {
-                ClaudeConfigSlotOwnership::Managed => RootKind::OtttoSlot,
-                ClaudeConfigSlotOwnership::External => RootKind::CustomEnv,
-            };
-            (slot, kind)
-        });
-    Ok(default
-        .chain(registered)
-        .filter(|(slot, _)| root_id_shape(&slot.slot_id))
-        .map(|(slot, kind)| RootSpec {
-            root_id: slot.slot_id.clone(),
-            kind,
-            dir: slot
-                .config_dir
-                .as_ref()
-                .map_or_else(|| home.join(".claude"), PathBuf::from),
-            config_in_home: slot.config_dir.is_none(),
+    roots_at(home, &Default::default())
+}
+
+fn roots_at(home: &Path, store: &FileClaudeConfigSlotSettingsStore) -> Result<Vec<RootSpec>> {
+    let mut registered =
+        folders::claude(home, store).map_err(|_| anyhow!("Claude slot registry unavailable"))?;
+    // Only inventory groups managed folders ahead of external ones.
+    registered.sort_by_key(|folder| folder.kind);
+    Ok(registered
+        .into_iter()
+        .filter(|folder| root_id_shape(&folder.id))
+        .map(|folder| RootSpec {
+            root_id: folder.id,
+            kind: folder.kind,
+            dir: folder.dir,
+            config_in_home: folder.kind == RootKind::Default,
         })
         .collect())
 }
@@ -691,7 +684,7 @@ fn owner_pair(config: &Path) -> Option<OwnerPair> {
     ))
 }
 
-fn sha256_hex_shape(value: &str) -> bool {
+pub(crate) fn sha256_hex_shape(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -699,13 +692,7 @@ fn sha256_hex_shape(value: &str) -> bool {
 }
 
 fn root_id_shape(id: &str) -> bool {
-    id == "default"
-        || id.strip_prefix("claude_slot_").is_some_and(|hex| {
-            hex.len() == 32
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+    folders::valid_id(SnapshotSource::ClaudeCode, id)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -844,7 +831,7 @@ type StoreDir = (PathBuf, scan::DirId, SystemTime);
 #[expect(clippy::too_many_arguments, reason = "8 args, one call site and tests")]
 fn build_body(
     specs: &[RootSpec],
-    scan: Scan,
+    mut scan: Scan,
     keys: &[String],
     bindings: &[Option<Binding>],
     pairs: &[Option<OwnerPair>],
@@ -855,7 +842,7 @@ fn build_body(
     let shown = |path: &Option<String>| path.clone().filter(|_| names_on);
     let config_roots = specs
         .iter()
-        .zip(&scan.roots)
+        .zip(&mut scan.roots)
         .zip(pairs)
         .map(|((spec, root), pair)| RootRow {
             root_id: spec.root_id.clone(),
@@ -872,8 +859,10 @@ fn build_body(
                 .filter(|_| root.skipped.is_none())
                 .map(|(_, organization)| organization.clone()),
             auto_memory: root.auto_memory,
-            auto_compact: root.auto_compact.clone(),
-            last_session_day: root.last_session_day.clone(),
+            auto_compact: root.auto_compact.take(),
+            runtime_defaults: root.runtime_defaults.take(),
+            last_session_day: root.last_session_day.take(),
+            facts: Default::default(),
         })
         .collect();
     let skipped: Vec<Skipped> = specs
@@ -946,6 +935,21 @@ fn build_body(
             })
         },
     )?;
+    // Optional facts never displace a note or prevent the ordinary body.
+    if scan
+        .roots
+        .iter()
+        .any(|root| root.facts != wire::FolderFacts::default())
+    {
+        for (row, root) in body.config_roots.iter_mut().zip(scan.roots) {
+            row.facts = root.facts;
+        }
+        if !wire::encoded_len(&body).is_ok_and(|size| size <= BODY_BUDGET_BYTES) {
+            for row in &mut body.config_roots {
+                row.facts = Default::default();
+            }
+        }
+    }
     Ok(body)
 }
 

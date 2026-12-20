@@ -14,14 +14,16 @@
 //! non-blocking and must be a regular, downloaded file.
 
 use super::wire::{
-    AutoCompactRow, AutoMemory, AutoMemorySource, IndexRow, NoteRow, NoteType, RootKind,
-    SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
+    AutoCompactRow, AutoMemory, AutoMemorySource, FolderFacts, IndexRow, NoteRow, NoteType,
+    RootKind, RuntimeDefaultsRow, SkipReason, LIMIT_RULE, MAX_NOTE_ROWS_PER_STORE,
 };
 use crate::context_file_counts::{measure_bytes, MAX_FILE_BYTES};
 use crate::context_footprint::safe_text;
 use crate::snapshots::{
     claude_settings_chain, claude_settings_defaults_from_documents, ClaudeConfigDefaultsOutcome,
+    ClaudeDefaultsView,
 };
+use ottto_protocol::is_safe_backend_text;
 use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,9 +76,11 @@ pub(super) struct ScannedRoot {
     pub(super) home_relative: Option<String>,
     pub(super) outside_home: bool,
     pub(super) auto_memory: AutoMemory,
-    /// Both only for a read root, with `auto_compact_on`.
+    /// Only for a read root, with `auto_compact_on`.
     pub(super) auto_compact: Option<AutoCompactRow>,
+    pub(super) runtime_defaults: Option<RuntimeDefaultsRow>,
     pub(super) last_session_day: Option<String>,
+    pub(super) facts: FolderFacts,
     /// None when every populated store of the root was read.
     pub(super) skipped: Option<SkipReason>,
 }
@@ -121,6 +125,7 @@ pub(super) fn scan(
     managed_settings: &Path,
     names_on: bool,
     auto_compact_on: bool,
+    folders_on: bool,
 ) -> Scan {
     let managed = settings_document(managed_settings);
     let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
@@ -134,7 +139,9 @@ pub(super) fn scan(
             outside_home: false,
             auto_memory: AutoMemory::default(),
             auto_compact: None,
+            runtime_defaults: None,
             last_session_day: None,
+            facts: FolderFacts::default(),
             skipped: None,
         };
         match open_root(&spec.dir, &home) {
@@ -168,12 +175,40 @@ pub(super) fn scan(
                         root.canonical = Some(opened.canonical.clone());
                         root.last_session_day = modified.and_then(utc_day);
                         if auto_compact_on {
-                            root.auto_compact = auto_compact(
+                            (root.auto_compact, root.runtime_defaults) = folder_settings(
                                 &opened.canonical,
                                 settings(),
                                 &managed,
                                 managed_settings,
-                            );
+                            )
+                            .unzip();
+                        }
+                        if folders_on {
+                            let dir = &opened.canonical;
+                            root.facts = FolderFacts {
+                                claude_mode: read_settings.get().map(|user| {
+                                    let docs = [&managed, user].map(|doc| {
+                                        doc.as_ref().map(Option::as_ref).map_err(|_| ())
+                                    });
+                                    crate::instruction_inventory::mode_from_documents(docs)
+                                }),
+                                personal_skills: personal_count(
+                                    &dir.join("skills"),
+                                    limits,
+                                    |entry| Some(entry.path().join("SKILL.md")),
+                                ),
+                                personal_agents: personal_count(
+                                    &dir.join("agents"),
+                                    limits,
+                                    |entry| {
+                                        entry
+                                            .file_name()
+                                            .as_encoded_bytes()
+                                            .ends_with(b".md")
+                                            .then(|| entry.path())
+                                    },
+                                ),
+                            };
                         }
                         for store in found {
                             match store {
@@ -247,6 +282,14 @@ fn open_root(dir: &Path, home: &Path) -> Result<OpenedRoot, (SkipReason, bool)> 
 /// of the path looks like an email address or a credential; Err for a path
 /// the receiver cannot take (not UTF-8, not printable, too long).
 fn home_relative(path: &Path, home: &Path) -> Result<Option<String>, ()> {
+    checked_home_label(path, home, slot_folder)
+}
+
+pub(crate) fn checked_home_label(
+    path: &Path,
+    home: &Path,
+    is_slot: impl Fn(&str) -> bool,
+) -> Result<Option<String>, ()> {
     let Ok(relative) = path.strip_prefix(home) else {
         return Ok(None);
     };
@@ -266,9 +309,7 @@ fn home_relative(path: &Path, home: &Path) -> Result<Option<String>, ()> {
     let named = relative.components().any(|part| {
         let part = part.as_os_str().to_str().unwrap_or_default();
         part.split(' ').any(|word| {
-            email_shaped(word)
-                || credential_prefix(word)
-                || (opaque_token(word) && !slot_folder(word))
+            email_shaped(word) || credential_prefix(word) || (opaque_token(word) && !is_slot(word))
         })
     }) || safe_text(&path, PATH_CHARS).as_deref() != Some(path.as_str());
     Ok((!named).then_some(path))
@@ -283,6 +324,36 @@ fn slot_folder(word: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+/// The guard counts every directory entry, including ignored ones. Never
+/// open a child or return the count of a prefix.
+fn personal_count(
+    path: &Path,
+    limits: &Limits,
+    candidate: impl Fn(fs::DirEntry) -> Option<PathBuf>,
+) -> Option<usize> {
+    if !fs::symlink_metadata(path).ok()?.is_dir() {
+        return None;
+    }
+    let id = local_dir(path).ok()?;
+    let mut count = 0;
+    for (index, entry) in fs::read_dir(path).ok()?.enumerate() {
+        if index >= limits.entries_per_folder {
+            return None;
+        }
+        let Some(file) = candidate(entry.ok()?) else {
+            continue;
+        };
+        // Follow linked entries, including linked skill folders, without
+        // opening the target or retaining its name.
+        match fs::metadata(file) {
+            Ok(meta) => count += usize::from(meta.is_file()),
+            Err(error) if vanished(&error) => continue,
+            Err(_) => return None,
+        }
+    }
+    same_dir(path, id).then_some(count)
 }
 
 fn io_reason(error: &std::io::Error) -> SkipReason {
@@ -1154,15 +1225,14 @@ fn auto_memory<'a>(settings: impl FnOnce() -> &'a Settings, managed: &Settings) 
     }
 }
 
-/// The folder's auto-compact settings by the status upload's rule, without
-/// the model keys it drops. All null when no file exists; None when one
-/// cannot be read, since the values are then unknown.
-fn auto_compact(
+/// Resolve both rows from one settings chain, applying the status upload's
+/// text check. Missing files leave nulls. A read error omits both rows.
+fn folder_settings(
     root: &Path,
     settings: &Settings,
     managed: &Settings,
     managed_path: &Path,
-) -> Option<AutoCompactRow> {
+) -> Option<(AutoCompactRow, RuntimeDefaultsRow)> {
     let [(user, _), (local, local_path), (managed_label, _)] =
         claude_settings_chain(root, managed_path);
     let local_settings = settings_document(&local_path);
@@ -1174,22 +1244,37 @@ fn auto_compact(
     .into_iter()
     .map(|(label, document)| Some((label, document.as_ref().ok()?.as_ref())))
     .collect::<Option<Vec<_>>>()?;
-    let mut defaults = match claude_settings_defaults_from_documents(&documents) {
-        ClaudeConfigDefaultsOutcome::Configured(defaults) => *defaults,
-        ClaudeConfigDefaultsOutcome::Unreadable => return Some(AutoCompactRow::default()),
-    };
-    Some(AutoCompactRow {
+    let mut defaults =
+        match claude_settings_defaults_from_documents(&documents, ClaudeDefaultsView::Inventory) {
+            ClaudeConfigDefaultsOutcome::Configured(defaults) => *defaults,
+            ClaudeConfigDefaultsOutcome::Unreadable => return Some(Default::default()),
+        };
+    let auto_compact = AutoCompactRow {
         window_tokens: defaults.auto_compact_tokens,
         window_tokens_by_model: defaults
             .auto_compact_tokens_by_model
             .into_iter()
-            .filter(|(model, _)| ottto_protocol::is_safe_backend_text(model))
+            .filter(|(model, _)| is_safe_backend_text(model))
             .collect(),
         enabled: defaults.auto_compact_enabled,
         source: defaults
             .auto_compact_tokens
             .and(defaults.selector_sources.remove("auto_compact_tokens")),
-    })
+    };
+    defaults
+        .reasoning_effort_by_model
+        .retain(|model, effort| is_safe_backend_text(model) && is_safe_backend_text(effort));
+    let runtime_defaults = RuntimeDefaultsRow {
+        model: defaults.model.filter(|text| is_safe_backend_text(text)),
+        reasoning_effort: defaults
+            .reasoning_effort
+            .filter(|text| is_safe_backend_text(text)),
+        reasoning_effort_by_model: defaults.reasoning_effort_by_model,
+        fast_mode_enabled: defaults.fast_mode_enabled,
+        idle_compaction_enabled: defaults.idle_compaction_enabled,
+        precompute_compaction_enabled: defaults.precompute_compaction_enabled,
+    };
+    Some((auto_compact, runtime_defaults))
 }
 
 /// Claude Code's project folder name for `project` (every character other
