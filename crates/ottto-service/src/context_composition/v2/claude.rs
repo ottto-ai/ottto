@@ -477,7 +477,9 @@ fn attachment(
         && !copied
         && outer.is_some_and(|v| !v.rendered.is_present())
         && att_type == "hook_cancelled"
-        && att["command"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && att["command"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
         && att.as_object().is_some_and(|fields| {
             fields.iter().all(|(key, value)| match key.as_str() {
                 "type" | "command" | "hookName" | "hookEvent" | "toolUseID" => value.is_string(),
