@@ -1447,14 +1447,18 @@ pub(super) fn merge_file_totals(into: &mut FileTotals, other: &FileTotals) {
 }
 
 #[cfg(test)]
-#[test]
-fn prune_releases_the_room_of_dropped_rows() {
-    let row = |day| (day, String::new(), String::new(), String::new(), 0, 0);
-    let mut c = StoredContribution {
-        files: (0..1000).map(|_| row(1)).chain([row(5)]).collect(),
-        ..Default::default()
-    };
-    c.prune(5);
-    assert_eq!(c.files.len(), 1);
-    assert!(c.files.capacity() < 1000);
+mod tests {
+    use super::StoredContribution;
+
+    #[test]
+    fn prune_releases_the_room_of_dropped_rows() {
+        let row = |day| (day, String::new(), String::new(), String::new(), 0, 0);
+        let mut c = StoredContribution {
+            files: (0..1000).map(|_| row(1)).chain([row(5)]).collect(),
+            ..Default::default()
+        };
+        c.prune(5);
+        assert_eq!(c.files.len(), 1);
+        assert!(c.files.capacity() < 1000);
+    }
 }

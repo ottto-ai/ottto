@@ -1590,14 +1590,8 @@ impl Example {
                 .ack,
             );
         }
-        send(
-            &run,
-            SOURCE,
-            &mut self.index,
-            &mut target,
-            &mut self.handed,
-            &mut stats,
-        );
+        let (index, handed) = (&mut self.index, &mut self.handed);
+        send(&run, SOURCE, index, &mut target, handed, &mut stats);
         (stats, target.details_enabled)
     }
 
