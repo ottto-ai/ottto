@@ -396,3 +396,40 @@ fn upload_cpu_includes_the_final_receipt_once() {
     assert_eq!(receiver.posts.len(), 1);
     env.cleanup();
 }
+
+#[test]
+fn unmeasured_reply_stays_in_its_day_through_same_shard_cold_close() {
+    let (env, mut receiver, now, path) = setup("pending");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(SOURCE, now, Some(&mut receiver));
+    // Catch up to EOF on a later day without starting a new request.
+    append_records(&path, &[json!({"type":"progress","uuid":"ignored"})]);
+    File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now.unix_timestamp() as u64))
+        .unwrap();
+    let caught_up = env.run(SOURCE, now + time::Duration::days(1), Some(&mut receiver));
+    assert_eq!(caught_up.files_read, 1);
+    assert_eq!(receiver.posts.len(), 1);
+    let g = receiver.unit(0)["generation"].clone();
+    assert_eq!(receiver.unit(0)["unmeasured_requests"], 0);
+    let later = now + time::Duration::days(4);
+    let other = (0..10000)
+        .map(|n| format!("neighbour-{n}.jsonl"))
+        .find(|name| scope::shard_id(name) == scope::shard_id(KEY))
+        .unwrap();
+    write_records(
+        &env.root.join("p").join(other),
+        &as_session(turn(&env.cwd(), later.date(), 4), "other"),
+    );
+    env.run(SOURCE, later, Some(&mut receiver));
+    assert!(env.scope(SOURCE).files[KEY].cold.is_some());
+    let closed = receiver.posts[1]
+        .iter()
+        .find(|u| u["generation"] == g)
+        .unwrap();
+    assert_eq!(closed["requests"], 1);
+    assert_eq!(closed["unmeasured_requests"], 1);
+    assert_eq!(closed["day"], receiver.unit(0)["day"]);
+    env.cleanup();
+}

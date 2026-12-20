@@ -1366,6 +1366,10 @@ pub(super) fn receipts(run: &Run, source: Source, id: &str) -> UploadAck {
 impl Gate {
     pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) {
         for r in records {
+            // Request days never decrease. A pending reply can still credit
+            // the latest day on measurement or cold close, even at EOF.
+            let caught_up =
+                caught_up && r.window.as_ref().is_none_or(|w| w.current_reply_measured());
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
             r.units.retain(|&day, (revision, _)| {

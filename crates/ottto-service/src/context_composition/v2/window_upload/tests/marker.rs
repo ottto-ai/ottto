@@ -377,3 +377,46 @@ fn previous_reader_loads_marker_and_metadata_only_receipt() {
         .remove("initializing_windows");
     assert_eq!(json!(previous), expected);
 }
+
+#[test]
+fn pending_reply_protects_only_its_own_day_across_passes() {
+    let (mut index, mut state) = enabled();
+    let mut ack = UploadAck::default();
+    for day in 1..=6 {
+        let offset = day * 30;
+        if day > 1 {
+            index
+                .begin_counts(
+                    &mut state,
+                    Mode::Forward,
+                    offset - 30,
+                    offset,
+                    None,
+                    day,
+                    100 + day,
+                )
+                .unwrap();
+        }
+        request(&mut state, day as i64);
+        state = save(&mut state, day, offset);
+        let r = &state.counts[0];
+        assert!(!r.window.as_ref().unwrap().current_reply_measured());
+        for (d, (revision, _)) in &r.units {
+            ack.windows.insert(
+                format!("a/{}/{d}", r.generation),
+                Receipt {
+                    revision: *revision,
+                    answered: true,
+                    ..Default::default()
+                },
+            );
+        }
+        index.gate.clear(&mut state.counts, &ack, true);
+        let r = &state.counts[0];
+        assert_eq!(r.units.len(), 1);
+        assert_eq!(r.units[&(day as i32)].1.head[0], 1);
+        assert!(r.floor <= day as i32);
+    }
+    finish(&mut state.counts, 7, true);
+    assert_eq!(state.counts[0].units[&6].1.head[1], 1);
+}

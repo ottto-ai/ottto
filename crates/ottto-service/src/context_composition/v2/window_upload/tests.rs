@@ -1268,7 +1268,17 @@ fn partial_tail_resumes_from_last_newline() {
 
 #[test]
 fn backlog_read_of_closed_day_is_not_late() {
-    let (index, mut s) = counted();
+    let (index, mut s) = enabled();
+    request(&mut s, 10);
+    s.counts[0]
+        .window
+        .as_mut()
+        .unwrap()
+        .measured(crate::context_counter::Usage {
+            input: Some(4),
+            ..Default::default()
+        });
+    let mut s = save(&mut s, 1, 30);
     let mut ack = UploadAck::default();
     let key = format!("a/{}/10", s.counts[0].generation);
     ack.windows.insert(
