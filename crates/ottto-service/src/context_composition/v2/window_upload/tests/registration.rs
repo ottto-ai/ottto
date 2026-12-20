@@ -6,38 +6,6 @@ use crate::snapshot_roots::{
 };
 use crate::snapshots::{SnapshotItem, SnapshotSource};
 
-fn project(page: Page, file: &Path, old: UploadAck) -> UploadAck {
-    let (index, state) = counted();
-    let sender = Sender {
-        gate: &index.gate,
-        build: "test",
-        folders: Some(page),
-    };
-    let mut stage = Projections {
-        prior: old.windows,
-        sequence: 12,
-        frozen: false,
-        delivery: Delivery {
-            ack: UploadAck::default(),
-            queue: vec![],
-            held: false,
-            dirty: false,
-        },
-    };
-    stage
-        .stage(
-            &sender,
-            &state.counts[0],
-            file,
-            KEY,
-            &info(),
-            &mut SourceStats::default(),
-        )
-        .unwrap();
-    assert!(!stage.delivery.queue.is_empty());
-    stage.delivery.ack
-}
-
 #[test]
 fn delayed_day_keeps_legacy_receipts_and_never_serializes_a_registration_id() {
     let dir = ScratchDir::canonical("day-registration");
@@ -45,6 +13,38 @@ fn delayed_day_keeps_legacy_receipts_and_never_serializes_a_registration_id() {
     let home = dir.join("extra");
     let tree = home.join("sessions");
     let slot = format!("codex_slot_{}", "a".repeat(32));
+    // Every projection retries the same checkpoint, including its random generation.
+    let (index, state) = counted();
+    let project = |page: Page, file: &Path, old: UploadAck| {
+        let sender = Sender {
+            gate: &index.gate,
+            build: "test",
+            folders: Some(page),
+        };
+        let mut stage = Projections {
+            prior: old.windows,
+            sequence: 12,
+            frozen: false,
+            delivery: Delivery {
+                ack: UploadAck::default(),
+                queue: vec![],
+                held: false,
+                dirty: false,
+            },
+        };
+        stage
+            .stage(
+                &sender,
+                &state.counts[0],
+                file,
+                KEY,
+                &info(),
+                &mut SourceStats::default(),
+            )
+            .unwrap();
+        assert!(!stage.delivery.queue.is_empty());
+        stage.delivery.ack
+    };
     let page = || {
         let folders = codex_folders(&dir, std::iter::once(Ok((slot.clone(), dir.join("slot")))))
             .collect::<anyhow::Result<Vec<_>>>()
