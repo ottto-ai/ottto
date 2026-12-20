@@ -115,7 +115,7 @@ impl Reading {
                         harvest::Mode::Forward,
                         offset,
                         end,
-                        Some(2),
+                        Some(window_upload::FirstRead::Born(2)),
                         1,
                         100,
                     )
@@ -124,6 +124,7 @@ impl Reading {
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
                 replay_seed: None,
+                history_cutoff: None,
                 sink: Sink {
                     base: &base,
                     agg: &mut self.agg,
@@ -4547,7 +4548,7 @@ fn import_needs_a_saved_opening_here_even_after_the_ordinary_wait() {
         assert_eq!(history("other", stamp).files_read, 0);
         assert_eq!(history(here, (stamp.0 + 1, 0)).bytes_head, 0);
         assert_eq!(
-            history(here, stamp).bytes_new,
+            history(here, (born.unix_timestamp(), 0)).bytes_new,
             fs::metadata(&path).unwrap().len()
         );
         assert!(opening_tokens(&env.scope(source).agg) > 0);

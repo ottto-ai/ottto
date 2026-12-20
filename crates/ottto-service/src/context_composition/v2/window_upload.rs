@@ -1153,7 +1153,15 @@ impl Record {
     }
 }
 
-pub(super) fn birth_nanos(metadata: &std::fs::Metadata) -> Option<i64> {
+pub(super) enum FirstRead {
+    Born(i64),
+    Imported,
+}
+
+pub(super) fn first_read(metadata: &std::fs::Metadata, imported: bool) -> Option<FirstRead> {
+    if imported {
+        return Some(FirstRead::Imported);
+    }
     metadata
         .created()
         .ok()?
@@ -1162,6 +1170,7 @@ pub(super) fn birth_nanos(metadata: &std::fs::Metadata) -> Option<i64> {
         .as_nanos()
         .try_into()
         .ok()
+        .map(FirstRead::Born)
 }
 
 impl Index {
@@ -1175,7 +1184,7 @@ impl Index {
         mode: Mode,
         offset: u64,
         end: u64,
-        born: Option<i64>,
+        first: Option<FirstRead>,
         revision: u64,
         now: u64,
     ) -> Result<()> {
@@ -1185,11 +1194,15 @@ impl Index {
             record.apply_labels(gate)?;
         }
         let forward = mode == Mode::Forward && gate.counting();
-        // Only the first checkpoint gets a birth witness from the reader.
+        // Only the initial counting epoch can include an imported prefix.
         let from_zero = forward
             && offset == 0
             && gate.since_nanos > 0
-            && born.is_some_and(|b| b >= gate.since_nanos);
+            && match first {
+                Some(FirstRead::Born(born)) => born >= gate.since_nanos,
+                Some(FirstRead::Imported) => gate.epoch == 1,
+                None => false,
+            };
         if !forward
             || !records.last().is_some_and(|r| {
                 r.era == gate.era
@@ -1721,6 +1734,12 @@ impl SourceStats {
             + install
             + clock;
         let mut counts = self.windows.clone();
+        if self.lines.history_lines_skipped > 0 {
+            counts.insert(
+                "history_lines_skipped".into(),
+                self.lines.history_lines_skipped,
+            );
+        }
         if self.lines.cache_ignored_late_numbers > 0 {
             counts.insert(
                 "cache_ignored_late_numbers".into(),

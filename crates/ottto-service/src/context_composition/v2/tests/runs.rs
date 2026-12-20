@@ -1637,6 +1637,9 @@ fn failed_history_reads_leave_the_boundary_and_count_healthy_siblings() {
         let stats = env.history(source, now, "synthetic-destination", (0, 0));
         harvest::tests::set_fail_read(None);
         assert_eq!(stats.cut, fault == "cut");
+        if matches!(fault, "error" | "cut" | "partial") {
+            assert_eq!(stats.windows["history_files_skipped"], 1, "{fault}");
+        }
         let index = read_index(&env.state, source);
         let pin = index
             .files

@@ -59,6 +59,8 @@ pub(super) struct LineStats {
     pub(super) replay_suspect_requests: u64,
     #[cfg_attr(test, serde(default, skip))]
     pub(super) cache_ignored_late_numbers: usize,
+    #[cfg_attr(test, serde(skip))]
+    pub(super) history_lines_skipped: usize,
 }
 
 /// How the file paths a transcript names become the names kept in state:
@@ -99,6 +101,7 @@ pub(super) struct LineSink<'a> {
     pub(super) copied_before: Option<i64>,
     /// Day for lines without a timestamp: the day they are read.
     pub(super) fallback_day: Day,
+    pub(super) history_cutoff: Option<super::checkpoint::Stamp>,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
@@ -223,6 +226,17 @@ pub(super) fn result_key(
 }
 
 impl LineSink<'_> {
+    // Filter before either daily totals or session days consume this line.
+    pub(super) fn before_import(&mut self, at: Option<time::OffsetDateTime>) -> bool {
+        if let (Some(since), Some(at)) = (self.history_cutoff, at)
+            && (at.unix_timestamp(), at.nanosecond()) < since
+        {
+            self.stats.history_lines_skipped += 1;
+            return true;
+        }
+        false
+    }
+
     /// The classifier's context for one line.
     pub(super) fn ctx<'p>(
         &self,
@@ -416,6 +430,11 @@ pub(super) struct ReadError {
     pub(super) bytes: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CUT_AFTER_LINES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Read complete lines from `offset` to `end` (the length at open).
 pub(super) fn read_lines(
     file: File,
@@ -437,6 +456,12 @@ pub(super) fn read_lines(
     let mut count = 0u64;
     let mut buffer_bytes = 0usize;
     loop {
+        #[cfg(test)]
+        if CUT_AFTER_LINES.get() == Some(count) {
+            CUT_AFTER_LINES.set(None);
+            cut = true;
+            break;
+        }
         if count % 512 == 0 && Instant::now() >= deadline {
             cut = true;
             break;

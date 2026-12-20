@@ -1492,7 +1492,7 @@ struct Found {
     /// file with no pin is new.
     born: Option<i64>,
     // Original installation boundary, before discovery can adopt a replacement.
-    history_end: Option<u64>,
+    history: Option<(u64, Stamp)>,
 }
 
 impl Found {
@@ -1504,7 +1504,7 @@ impl Found {
             stamp: stamp(metadata),
             birth: birth_secs(metadata),
             born: born_secs(metadata),
-            history_end: None,
+            history: None,
         }
     }
 }
@@ -1603,7 +1603,7 @@ fn walk(
         if !seen.insert(hash) {
             stats.duplicates += 1;
         }
-        let mut history_end = None;
+        let mut history = None;
         if let Some(pin) = index.files.get_mut(&key) {
             pin.last_seen = today;
             let identity = file_identity(&metadata);
@@ -1611,7 +1611,8 @@ fn walk(
                 pin.path = path.to_string_lossy().into_owned();
                 stats.moved += 1;
             }
-            if cutoff.is_some_and(|since| stamp(&metadata) >= since)
+            if let Some(since) = cutoff
+                && stamp(&metadata) >= since
                 && (pin.dev, pin.ino) == identity
                 && pin.first_seen == index.created
                 && pin.start > 0
@@ -1624,9 +1625,9 @@ fn walk(
                 && !pin.quarantined
                 && !pin.done
             {
-                history_end = Some(pin.start);
+                history = Some((pin.start, since));
             }
-            if history_end.is_none()
+            if history.is_none()
                 && (pin.dev, pin.ino) == identity
                 && metadata.len() == pin.size
                 && stamp(&metadata) == pin.mtime
@@ -1652,7 +1653,7 @@ fn walk(
             }
         }
         let mut file = Found::new(path, &metadata);
-        file.history_end = history_end;
+        file.history = history;
         found.entry(key).or_default().push(file);
     };
     for root in roots {

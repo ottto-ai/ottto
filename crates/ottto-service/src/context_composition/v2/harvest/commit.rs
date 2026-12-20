@@ -541,8 +541,14 @@ pub(super) fn run_source_inner(
         };
         // Only an explicit answer for this destination permits a prefix read.
         // The ordinary six-hour fallback still applies only to new openings.
-        let history = file.history_end.is_some()
-            && super::probe_opening(run, source, file, &mut stats) == Some(true);
+        let history = file.history.is_some()
+            && match super::probe_opening(run, source, file, &mut stats) {
+                Some(accepted) => accepted,
+                None => {
+                    stats.count("history_files_skipped", 1);
+                    false
+                }
+            };
         if needs || history {
             if let Some(scope) = resolved
                 && let Some(pin) = index.files.get_mut(key)
@@ -557,7 +563,7 @@ pub(super) fn run_source_inner(
             };
             let mut item = Work::new(key.clone(), file.clone(), mode);
             if !history {
-                item.found.history_end = None;
+                item.found.history = None;
             }
             work.push(item);
         }
@@ -596,6 +602,9 @@ pub(super) fn run_source_inner(
                 cwds
             }
             Err(_) => {
+                if item.found.history.is_some() {
+                    stats.count("history_files_skipped", 1);
+                }
                 stats.scan_errors += 1;
                 continue;
             }
@@ -1002,7 +1011,7 @@ fn process_scope(
             // A shard can have committed before the pins were saved. Always
             // resume its checkpoint, even when the index still looks untouched.
             if item.mode != Mode::Forward || scope.files.contains_key(&item.key) {
-                item.found.history_end = None;
+                item.found.history = None;
             }
             match read_file(
                 run, source, &mut scope, &item, start, first_seen, window, generation, names, held,
@@ -1020,9 +1029,11 @@ fn process_scope(
                         pin.waiting = true;
                     }
                 }
-                Ok(None) => {}
                 // A missed optional prefix must never quarantine the file.
-                Err(ReadFailed) if item.found.history_end.is_some() => {}
+                Ok(None) | Err(ReadFailed) if item.found.history.is_some() => {
+                    stats.count("history_files_skipped", 1);
+                }
+                Ok(None) => {}
                 Err(ReadFailed) => {
                     // Nothing of this read counted; the rest of the scope
                     // commits. Retried the next run, then quarantined.
@@ -1286,7 +1297,7 @@ fn read_file(
     let size = metadata.len();
     let identity = file_identity(&metadata);
     let file_stamp = stamp(&metadata);
-    let history_end = item.found.history_end;
+    let history_end = item.found.history.map(|(end, _)| end);
     if history_end.is_some_and(|end| identity != item.found.identity || size < end) {
         return Ok(None);
     }
@@ -1366,7 +1377,8 @@ fn read_file(
     let cold = existing
         .as_ref()
         .and_then(|checkpoint| checkpoint.cold.clone());
-    let first_birth = window_upload::birth_nanos(&metadata).filter(|_| existing.is_none());
+    let first_read =
+        window_upload::first_read(&metadata, history_end.is_some()).filter(|_| existing.is_none());
     let (mut checkpoint, mut state) = match (mode, existing) {
         (Mode::Forward, Some(checkpoint)) => {
             // Checked above: a checkpoint whose state does not load is
@@ -1447,7 +1459,7 @@ fn read_file(
             mode,
             checkpoint.offset,
             end_at,
-            first_birth,
+            first_read,
             generation,
             (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
         )
@@ -1460,8 +1472,9 @@ fn read_file(
         .into_share()
         .unwrap_or_default();
     let mut delta = Aggregate::default();
-    let replays_before = stats.lines.replay_suspect_requests;
+    let before = stats.lines;
     let mut out = LineSink {
+        history_cutoff: item.found.history.map(|(_, since)| since),
         replay: Default::default(),
         replay_seed: (index.gate.counting() && !state.counts.is_empty())
             .then_some((&file, &mut stats.bytes_head)),
@@ -1497,7 +1510,7 @@ fn read_file(
         Ok(end) => end,
         Err(failed) => {
             // The retry reads these lines again and counts them then.
-            stats.lines.replay_suspect_requests = replays_before;
+            stats.lines.replay_suspect_requests = before.replay_suspect_requests;
             stats.scan_errors += 1;
             stats.bytes_failed += failed.bytes;
             return Err(ReadFailed);
@@ -1508,17 +1521,18 @@ fn read_file(
         // line beyond the original boundary can wait for the next pass.
         if end.cut
             || end.offset < required
+            || (out.stats.bad_lines > before.bad_lines && out.stats.lines == before.lines)
             || !fs::metadata(&item.found.path)
                 .is_ok_and(|m| file_identity(&m) == identity && m.len() >= required)
         {
             stats.cut |= end.cut;
-            stats.lines.replay_suspect_requests = replays_before;
+            stats.lines.replay_suspect_requests = before.replay_suspect_requests;
             stats.bytes_failed += end.bytes;
             return Ok(None);
         }
     }
     out.sink.session_start(&state.session, state.min_ts);
-    settle_replays(stats, mode, replays_before);
+    settle_replays(stats, mode, before.replay_suspect_requests);
     #[cfg(test)]
     if tests::fail_read(&item.found.path) {
         stats.bytes_failed += end.bytes;

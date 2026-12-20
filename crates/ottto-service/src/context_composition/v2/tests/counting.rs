@@ -7,6 +7,7 @@ mod marker;
 pub(super) struct Flip {
     pub(super) hints: usize,
     payloads: Vec<Value>,
+    accept: bool,
     pub(super) session_days: Vec<Vec<u8>>,
 }
 
@@ -38,8 +39,147 @@ impl Uploader for Flip {
     fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         assert!(!crate::start_token_meter::lent_for_test());
         self.session_days.push(body.to_vec());
+        if self.accept {
+            let posted: Value = serde_json::from_slice(body)?;
+            let n = posted["units"].as_array().unwrap().len();
+            return Ok(window_upload::Reply::Answers(vec!["stored".into(); n]));
+        }
         anyhow::bail!("not answered")
     }
+}
+
+#[test]
+fn imported_session_days_survive_restart_and_repair_without_a_second_upload() {
+    let mut env = Env::uninstalled("counting-import");
+    let source = Source::Claude;
+    let first = base_now();
+    let second = first + time::Duration::days(1);
+    let now = second + time::Duration::days(1);
+    let path = env.root.join("p/session.jsonl");
+    let mut lines = claude_turn(&env.cwd(), first.date(), 1);
+    lines.extend(claude_turn(&env.cwd(), second.date(), 2));
+    lines.push(json!({"type":"system","subtype":"compact_boundary","uuid":"closed"}));
+    write_records(&path, &lines);
+    let size = fs::metadata(&path).unwrap().len();
+    let mut read = |cut: bool| {
+        env.clock = Default::default();
+        env.state = env
+            .state
+            .with_file_name(if cut { "resumed" } else { "whole" });
+        let mut uploader = Flip {
+            hints: 4,
+            accept: true,
+            ..Default::default()
+        };
+        env.run(source, first, Some(&mut uploader));
+        record_opening_verdict(&env, source, &path, now, false);
+        let history = || env.history(source, now, "synthetic-destination", (0, 0));
+        if cut {
+            file::CUT_AFTER_LINES.set(Some(3));
+            let stopped = history();
+            assert!(stopped.cut);
+            assert_eq!(stopped.bytes_failed, body(&lines[..3]).len() as u64);
+            assert_eq!(stopped.windows["history_files_skipped"], 1);
+            env.run(source, now, Some(&mut uploader));
+            assert!(uploader.session_days.is_empty());
+        }
+        assert_eq!(history().bytes_new, size);
+        assert_eq!(history().bytes_new, 0);
+
+        // The ordinary reader resumes from saved state without a history wake.
+        env.clock = Default::default();
+        assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, 0);
+        assert_eq!(uploader.session_days.len(), 1);
+        let mut posted: Value = serde_json::from_slice(&uploader.session_days[0]).unwrap();
+        let units = posted["units"].as_array_mut().unwrap();
+        assert_eq!(units.len(), 2);
+        let generation = units[0]["generation"].as_u64().unwrap();
+        for (unit, day) in units.iter_mut().zip([first, second]) {
+            assert_eq!(unit["day"], day.date().to_string());
+            assert_eq!(unit["start_offset"], 0);
+            assert_eq!(unit["generation"], generation);
+            assert_eq!(unit["requests"], 1);
+            // Independent installations assign their own generation and revision.
+            unit.as_object_mut().unwrap().remove("generation");
+            unit.as_object_mut().unwrap().remove("revision");
+        }
+        (units.clone(), uploader)
+    };
+    let (whole, _) = read(false);
+    let (resumed, mut uploader) = read(true);
+    assert_eq!(whole, resumed);
+    env.clock = Default::default();
+    env.run(source, now, Some(&mut uploader));
+    lines[0]["uuid"] = json!("rewritten");
+    rewrite_by_rename(&path, &lines);
+    let repaired = env.run(source, now, Some(&mut uploader));
+    assert_eq!(repaired.bytes_repair, fs::metadata(&path).unwrap().len());
+    assert_eq!(uploader.session_days.len(), 1);
+    env.cleanup();
+}
+
+#[test]
+fn import_skips_only_lines_before_the_finished_cutoff() {
+    let env = Env::uninstalled("counting-import-cutoff");
+    let source = Source::Claude;
+    let first = base_now();
+    let second = first + time::Duration::days(1);
+    let now = second + time::Duration::days(1);
+    let path = env.root.join("p/session.jsonl");
+    let lines = [
+        claude_turn(&env.cwd(), first.date(), 1).remove(1),
+        claude_turn(&env.cwd(), second.date(), 2).remove(1),
+    ];
+    write_records(&path, &lines);
+    let mut uploader = Flip {
+        hints: 4,
+        ..Default::default()
+    };
+    env.run(source, first, Some(&mut uploader));
+    record_opening_verdict(&env, source, &path, now, false);
+    let stats = env.history(
+        source,
+        now,
+        "synthetic-destination",
+        (second.unix_timestamp() + 2, 0),
+    );
+    assert_eq!(stats.lines.history_lines_skipped, 1);
+    assert!(stats
+        .session_days(source)
+        .contains(r#""history_lines_skipped": 1"#));
+    env.run(source, now, Some(&mut uploader));
+    assert_eq!(uploader.session_days.len(), 1);
+    let posted: Value = serde_json::from_slice(&uploader.session_days[0]).unwrap();
+    let units = posted["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0]["day"], second.date().to_string());
+    assert_eq!(units[0]["requests"], 1);
+    assert!(!posted.to_string().contains("history_"));
+    env.cleanup();
+}
+
+#[test]
+fn imported_prefix_cannot_cross_a_counting_epoch() {
+    let env = Env::uninstalled("counting-import-switch");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    let mut uploader = enabled();
+    env.run(source, now, Some(&mut uploader));
+    window_upload::tests::logout(&env.state);
+    env.run(source, now, Some(&mut uploader));
+    record_opening_verdict(&env, source, &path, now, false);
+    let size = fs::metadata(&path).unwrap().len();
+    assert_eq!(
+        env.history(source, now, "synthetic-destination", (0, 0))
+            .bytes_new,
+        size
+    );
+    let counts = json!(&env.scope(source).files["session.jsonl"].parse.counts);
+    assert_eq!(counts[0]["start"], size);
+    assert_eq!(counts[0]["from_zero"], false);
+    env.cleanup();
 }
 
 #[test]
@@ -234,8 +374,7 @@ fn unchanged_partial_tail_never_repeats_replay_probe() {
     write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
     let mut uploader = Flip {
         hints: 2,
-        payloads: Vec::new(),
-        session_days: Vec::new(),
+        ..Default::default()
     };
     env.run(Source::Claude, now, Some(&mut uploader));
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -277,8 +416,7 @@ fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
     let source = Source::Claude;
     let mut uploader = Flip {
         hints: 4,
-        payloads: vec![],
-        session_days: vec![],
+        ..Default::default()
     };
     let path = env.root.join("p/session.jsonl");
     write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
