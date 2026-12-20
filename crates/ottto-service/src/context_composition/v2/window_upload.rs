@@ -1734,6 +1734,7 @@ struct Projections {
     prior: BTreeMap<String, Receipt>,
     sequence: u64,
     bad_days: BTreeSet<String>,
+    owner_conflict: bool,
     held_days: BTreeMap<String, u16>,
     delivery: Delivery,
 }
@@ -1752,9 +1753,13 @@ impl Projections {
         let shard = super::scope::shard_id(key);
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
-            if !(1..=i64::MAX as u64).contains(&revision)
-                || self.delivery.ack.windows.contains_key(&id)
-                || self.bad_days.contains(&id)
+            let prior = self.prior.get(&id);
+            let valid = (1..=i64::MAX as u64).contains(&revision);
+            // A previously skipped key may still have another copy elsewhere.
+            self.owner_conflict |= prior.is_some_and(|a| {
+                a.shard.is_some_and(|owner| owner != shard) || (valid && a.skipped)
+            });
+            if !valid || self.delivery.ack.windows.contains_key(&id) || self.bad_days.contains(&id)
             {
                 // Exclude the first copy too, even if it was in another shard.
                 self.delivery.ack.windows.remove(&id);
@@ -1764,8 +1769,12 @@ impl Projections {
                 }
                 continue;
             }
-            let prior = self.prior.get(&id).cloned().unwrap_or_default();
-            let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
+            let receipt = self
+                .delivery
+                .ack
+                .windows
+                .entry(id.clone())
+                .or_insert_with(|| prior.cloned().unwrap_or_default());
             receipt.shard = Some(shard);
             if receipt.answered && receipt.revision == revision {
                 continue;
@@ -1838,12 +1847,13 @@ impl Sender<'_> {
                     && index.window_masks.get(id) == Some(&stamp)
                     && !mask_changed
             })
-            .cloned()
-            .unwrap_or_else(|| {
-                stats.count("full_scan", 1);
-                scope.shards.keys().copied().collect()
-            });
-        let full = selected.len() == scope.shards.len();
+            .cloned();
+        let mut full_scan = selected.is_none();
+        let mut pending = selected.unwrap_or_else(|| {
+            stats.count("full_scan", 1);
+            scope.shards.keys().copied().collect()
+        });
+        let mut visited = BTreeSet::new();
         // The existing committed marker is a scope-local sequence independent
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
@@ -1861,6 +1871,7 @@ impl Sender<'_> {
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
             bad_days: BTreeSet::new(),
+            owner_conflict: false,
             held_days: BTreeMap::new(),
             delivery: Delivery {
                 ack,
@@ -1875,8 +1886,9 @@ impl Sender<'_> {
         if labels.clock_unreadable {
             labels.labels_confirmed_at = None;
         }
-        for &shard in &selected {
+        while let Some(shard) = pending.pop_first() {
             scope.load_shard(&path, shard)?;
+            visited.insert(shard);
             let mut masked = false;
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
             for (key, cp) in &mut scope.files {
@@ -1889,6 +1901,11 @@ impl Sender<'_> {
                     masked |= record.apply_labels(&labels).map_err(|_| ())?;
                     staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats);
                 }
+            }
+            if staged.owner_conflict && !full_scan {
+                full_scan = true;
+                stats.count("full_scan", 1);
+                pending.extend(scope.shards.keys().filter(|id| !visited.contains(*id)));
             }
             if masked {
                 // Stage immutable replacements. Until the entire scope has
@@ -1909,6 +1926,7 @@ impl Sender<'_> {
         if let Some(generation) = replacement {
             scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
         }
+        let full = visited.len() == scope.shards.len();
         let mut delivery = staged.delivery;
         delivery.owed.extend(staged.held_days.into_values());
         if !staged.bad_days.is_empty() {
@@ -1927,7 +1945,7 @@ impl Sender<'_> {
                 prior.invalid_build = None;
                 prior.folder = None;
                 delivery.ack.windows.insert(key, prior);
-            } else if full || prior.shard.is_some_and(|id| selected.contains(&id)) {
+            } else if full || prior.shard.is_some_and(|id| visited.contains(&id)) {
                 delivery.dirty = true;
             } else {
                 if !prior.skipped && (!prior.answered || prior.invalid_build.is_some()) {

@@ -183,3 +183,37 @@ fn changed_labels_scan_and_mask_even_an_answered_neighbour() {
     assert!(!json!(r).to_string().contains("private_tool"));
     assert!(e.ack().windows["a/77/10"].answered);
 }
+
+#[test]
+fn conflicting_receipt_owner_scans_once_and_skips_both_copies() {
+    let (mut e, other) = two_shards(10);
+    for (id, day) in [(shard_id(KEY), 8), (other, 9)] {
+        edit_shard(&e, id, |r| {
+            r.generation = 77;
+            let (revision, mut sums) = r.units[&10].clone();
+            sums.day = day;
+            r.units.insert(day, (revision, sums.clone()));
+            if id == other {
+                sums.day = 13;
+                r.units.insert(13, (revision, sums));
+            }
+        });
+    }
+    save_receipt(&e, 10, receipt(other));
+    let stats = e.run(false);
+    assert_eq!(stats.windows["full_scan"], 1);
+    assert_eq!(stats.windows["bad_day"], 1);
+    let units = e.relay.bodies[0]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 2);
+    for day in ["1970-01-09", "1970-01-10"] {
+        assert!(units.iter().any(|u| u["day"] == day));
+    }
+    assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([other]));
+    assert_eq!(e.ack().windows["a/77/10"].wire_revision, Some(47));
+    e.relay.live = Some(hint("a", 13));
+    e.run(false);
+    let later = e.relay.bodies[1]["units"].as_array().unwrap();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0]["day"], "1970-01-14");
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
