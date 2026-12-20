@@ -820,6 +820,10 @@ fn removed_day_receipt_masks_definitions_and_keeps_pending_loads() {
     let (_, mut state) = enabled();
     let r = &mut state.counts[0];
     r.extra_other_loads = 2;
+    let mut key = crate::context_counter::Key::part("tool_call_text");
+    key.1 = Some("private_row".into());
+    r.window.as_mut().unwrap().reply_item(key, 5);
+    assert!(json!(r.window).to_string().contains("private_row"));
     r.window
         .as_mut()
         .unwrap()
