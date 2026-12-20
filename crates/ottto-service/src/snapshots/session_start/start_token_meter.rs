@@ -1,5 +1,5 @@
 //! The start-token meter: exact o200k_base token counts (tiktoken
-//! `encode_ordinary` semantics) of a Codex session start's request-1 parts.
+//! `encode_ordinary` semantics) for Codex starts and context splits.
 //!
 //! The rank table is generated at build time (`build/o200k_table.rs`) and
 //! linked as static bytes, read in place: no vocabulary is parsed or copied
@@ -11,14 +11,19 @@
 //! Lifetime (the memory decision for this meter): the scan page owner holds
 //! one [`MeterSlot`] and lends it for each step ([`Lend`]); the meter is
 //! built lazily inside a lend on the first count, at most once per page, and
-//! dropped when the page completes, before any save, upload or wait. A meter
+//! dropped when the page completes, before any save, upload or wait.
+//! The main process holds at most two meters (scan lane and continuation).
+//! The locked composition worker holds at most one, built only for owned
+//! Codex text with window counting on. Its synchronous read drops the lend
+//! before save, upload, wait or return, including on cut, error and unwind.
+//! Each meter has a 48 MiB build peak and a 40 MiB held limit. A meter
 //! is never stored in shared caches, cursors, Tail heads or facts, or any
 //! stored row: it is not `Clone` and appears in no heap-bound field list.
 //!
 //! Failure is token-only: a build failure, a pattern error, a panic or a
 //! count with no lend gives `None`, and the caller sends
 //! `start_tokens_unavailable = meter_unavailable`. Nothing else in the parse
-//! changes.
+//! changes. Composition uses the original length on failure.
 
 mod table_format;
 
@@ -324,7 +329,8 @@ thread_local! {
 
 /// Built meters alive in the process (a parked page can move threads, so
 /// this is process-wide), and the most seen at once. Report-only: the lane
-/// and the continuation worker can each hold one, so at most two.
+/// and continuation can each hold one in the main process. The separate
+/// composition worker can hold one.
 /// Each test thread gets its own pair, so fixtures never see another
 /// test's meters.
 fn with_built<T>(f: impl FnOnce(&[AtomicUsize; 3]) -> T) -> T {
@@ -346,8 +352,7 @@ fn with_built<T>(f: impl FnOnce(&[AtomicUsize; 3]) -> T) -> T {
     }
 }
 
-/// The most meters ever alive at once in this process (support health;
-/// report-only: at most two are expected, the lane and the continuation).
+/// The most meters ever alive at once in this process (report-only).
 pub(crate) fn lifetime_high_water() -> usize {
     with_built(|built| built[2].load(Relaxed))
 }
@@ -362,6 +367,12 @@ pub(crate) fn take_high_water() -> usize {
 pub(crate) struct Lend(());
 
 impl Lend {
+    /// Borrow a caller's lend in place, otherwise own this read's lazy slot.
+    pub(crate) fn for_composition() -> Option<Self> {
+        let vacant = LENT.with(|lent| lent.borrow().is_none());
+        vacant.then(|| Self::open(MeterSlot::default()))
+    }
+
     pub(crate) fn open(slot: MeterSlot) -> Self {
         let previous = LENT.replace(Some(slot));
         debug_assert!(previous.is_none(), "start-token lends do not nest");
