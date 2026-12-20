@@ -11,6 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- Claude Code now splits shared context growth by estimated token weight for tool search results and images. Measured totals stay the same.
 - Claude Code now estimates automatic additions from recorded text when the rendering is complete, supported and within size limits. It sizes queued images individually and skips some cancelled hooks with no output. Costs and measured input totals, including unplaced growth, stay the same.
 - For supported inline images and models, Claude Code and Codex now estimate
   image tokens from dimensions. In our sample, Claude Code image estimates

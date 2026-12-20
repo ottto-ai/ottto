@@ -22,6 +22,7 @@ may be null. The reader supplies lengths. A `?` allows JSON null.
 | `"suspect_request"` | — | Mark a possible repeat on the current day. The request still counts. |
 | `measured` | `[input?, output?, thinking?]` | Take the first non-null input and the maximum reported output and thinking for the current request. |
 | `entered` | `[key, length]` | Queue an incoming item for the next request. |
+| `entered_weighted` | `[key, length, weight]` | Like `entered`, but split shared growth by `weight` instead of `length`. The item keeps `length`. |
 | `reply_item` | `[key, length]` | Queue model output for the next request. |
 | `tool_result` | `[shares, status, hidden?, whole, images]` | Queue an array of `[key, length]` pairs. Only the first carries the call, status (`ok`, `failed`, `unknown`), hidden tokens and images. Non-null hidden marks a cut. Boolean whole says each inner output was found intact. |
 | `tool_list` | array of `[name, size]` | Update tool definitions. Sum duplicate names within the list. |
@@ -62,8 +63,9 @@ products saturate at the maximum. Growth caps and read calculations use
 subtraction floored at zero. Internal request and item increments use plain
 addition.
 
-For each proportional split, sum lengths per key and use window key insertion
-order. Compute the weight sum and each `total * weight` in unsigned 128-bit
+For each proportional split, sum weights per key (an item's length unless it
+carries its own weight; reply items always use length) and use window key
+insertion order. Compute the weight sum and each `total * weight` in unsigned 128-bit
 arithmetic. Divide by the sum, rounding down. Give one extra token per key
 in descending remainder order, breaking ties by earlier weight position.
 If all weights are zero, use the first key in the first populated group
