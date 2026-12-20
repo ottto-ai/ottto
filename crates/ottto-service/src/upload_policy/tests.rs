@@ -19,6 +19,7 @@ const WORKSPACE: &str = "SENTINEL-WORKSPACE";
 
 fn item(kind: &str) -> ContextFootprintItemInput {
     ContextFootprintItemInput {
+        origin: None,
         o200k_tokens: None,
         kind: kind.to_string(),
         name: NAME.to_string(),
