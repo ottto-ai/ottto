@@ -1,7 +1,7 @@
 //! Shard selection, recovery and receipt ownership.
 use super::*;
 
-fn two_shards(day: i64) -> (Example, u16) {
+pub(super) fn two_shards(day: i64) -> (Example, u16) {
     let mut e = Example::new(|r| r.generation = 41);
     let other = (0..100)
         .map(|n| format!("other-{n}.jsonl"))
@@ -34,7 +34,18 @@ fn two_shards(day: i64) -> (Example, u16) {
     (e, id)
 }
 
-fn receipt(id: u16) -> Receipt {
+pub(super) fn edit_shard(e: &Example, id: u16, edit: impl FnOnce(&mut Record)) {
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    scope.load_shard(&path, id).unwrap();
+    edit(&mut scope.files.values_mut().next().unwrap().parse.counts[0]);
+    scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
+    save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+}
+
+pub(super) fn receipt(id: u16) -> Receipt {
     Receipt {
         revision: 1,
         wire_revision: Some(47),

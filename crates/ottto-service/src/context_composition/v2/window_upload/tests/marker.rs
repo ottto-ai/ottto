@@ -200,10 +200,10 @@ fn bad_days_neither_reserve_nor_keep_settled_siblings_on_the_retry_list() {
                 prior.windows.len() + usize::from(healthy)
             );
             if healthy {
-                assert_eq!(
-                    json!(ack.windows["a/10/10"]),
-                    json!(prior.windows["a/10/10"])
-                );
+                let skipped = &ack.windows["a/10/10"];
+                assert!(skipped.withheld);
+                assert_eq!(skipped.wire_revision, Some(1));
+                assert!(!skipped.answered);
                 let units = e.relay.bodies[0]["units"].as_array().unwrap();
                 assert_eq!(units.len(), 1);
                 assert_eq!(units[0]["day"], "1970-01-10");
@@ -217,6 +217,42 @@ fn bad_days_neither_reserve_nor_keep_settled_siblings_on_the_retry_list() {
             assert_eq!(read_json::<u64>(&marker).unwrap(), Some(reserved));
         }
     }
+
+    // After a full visit, seeing just one bad key again must not schedule
+    // the other shard, even when both receipts were previously unanswered.
+    let (mut e, other) = shards::two_shards(10);
+    let first = shard_id(KEY);
+    let mut prior = UploadAck::default();
+    for (id, generation) in [(first, 41), (other, 77)] {
+        shards::edit_shard(&e, id, |r| r.units.get_mut(&10).unwrap().0 = 0);
+        let mut saved = shards::receipt(id);
+        saved.withheld = true;
+        saved.invalid_build = Some("older".into());
+        prior.windows.insert(format!("a/{generation}/10"), saved);
+    }
+    prior.save(&ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+    e.index.owed_shards.clear();
+    assert_eq!(e.run(false).windows["bad_day"], 2);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+    assert!(e.relay.bodies.is_empty());
+    e.index.owed_windows.insert(SCOPE.into());
+    e.index
+        .owed_shards
+        .insert(SCOPE.into(), BTreeSet::from([first]));
+    let partial = e.run(false);
+    assert_eq!(partial.windows["bad_day"], 1);
+    assert!(!partial.windows.contains_key("full_scan"));
+    for _ in 0..3 {
+        assert!(!e.index.owed_windows.contains(SCOPE));
+        assert!(!e.run(false).windows.contains_key("scopes_loaded"));
+    }
+    assert!(e.relay.bodies.is_empty());
+    let saved = e.ack();
+    assert_eq!(saved.windows.len(), 2);
+    assert!(saved
+        .windows
+        .values()
+        .all(|r| r.withheld && r.wire_revision == Some(47) && !r.answered));
 }
 
 #[test]

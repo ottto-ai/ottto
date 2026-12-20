@@ -1372,6 +1372,9 @@ pub(super) struct Receipt {
     revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shard: Option<u16>,
+    // A malformed key retains its mask and wire history without owing a retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wire_revision: Option<u64>,
     answered: bool,
@@ -1913,16 +1916,21 @@ impl Sender<'_> {
                 .queue
                 .retain(|(key, _)| !staged.bad_days.contains(key));
         }
-        for (key, prior) in staged.prior {
+        for (key, mut prior) in staged.prior {
             if delivery.ack.windows.contains_key(&key) {
                 continue;
             }
             if staged.bad_days.contains(&key) {
+                delivery.dirty |= !prior.skipped;
+                prior.skipped = true;
+                prior.answered = false;
+                prior.invalid_build = None;
+                prior.folder = None;
                 delivery.ack.windows.insert(key, prior);
             } else if full || prior.shard.is_some_and(|id| selected.contains(&id)) {
                 delivery.dirty = true;
             } else {
-                if !prior.answered || prior.invalid_build.is_some() {
+                if !prior.skipped && (!prior.answered || prior.invalid_build.is_some()) {
                     delivery.owed.insert(prior.shard.ok_or(())?);
                 }
                 delivery.ack.windows.insert(key, prior);
