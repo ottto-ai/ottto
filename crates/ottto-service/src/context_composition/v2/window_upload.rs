@@ -58,6 +58,7 @@ pub(super) fn binding_current(
 // Server time can still recover a lost mark when the contract is absent or malformed.
 #[derive(Default)]
 pub(super) struct FetchedHint {
+    roll_ok: bool,
     settings: Option<Hint>,
     server_time: Option<i64>,
 }
@@ -82,6 +83,7 @@ impl FetchedHint {
         let mut fetched = Self {
             server_time: server_nanos(&h.server_time),
             settings: None,
+            roll_ok: false,
         };
         if !h.context_footprint_harvest_enabled || h.session_days == Some(false) {
             fetched.settings = Some(Hint::default());
@@ -90,6 +92,7 @@ impl FetchedHint {
         let (Some(true), Some(at)) = (h.session_days, fetched.server_time) else {
             return Ok(fetched);
         };
+        fetched.roll_ok = h.session_days_roll_ok == Some(true);
         fetched.settings = Some(Hint {
             destination: account()?.ok_or_else(|| anyhow!("missing window account"))?,
             labels_on_since: h
@@ -126,6 +129,8 @@ pub(super) struct Gate {
     checked_at: i64,
     #[serde(skip)]
     fresh_hint: bool,
+    #[serde(skip)]
+    roll_ok: bool,
     // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
@@ -717,6 +722,7 @@ impl Gate {
             OffsetDateTime::now_utc,
             source,
             FetchedHint {
+                roll_ok: false,
                 settings: Some(Hint::default()),
                 server_time: server_nanos(server_time),
             },
@@ -871,6 +877,7 @@ impl Gate {
     }
 
     fn update(&mut self, fetched: FetchedHint, sample: ClockSample, now: i64) -> bool {
+        self.roll_ok = fetched.roll_ok;
         self.clock_unreadable = matches!(sample, ClockSample::Unreadable);
         let mut dirty = false;
         let fresh = fetched.settings.is_some();
@@ -943,8 +950,10 @@ pub(super) struct Record {
     from_zero: bool,
     epoch: u64,
     pub(super) through: u64,
-    generation: u64,
+    pub(super) generation: u64,
     start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continues: Option<u64>,
     session: Box<str>,
     agent: bool,
     withheld: bool,
@@ -1059,6 +1068,12 @@ fn mask_window(window: &mut Window) -> Result<u64> {
 }
 
 impl Record {
+    fn pending_measurement(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| !w.current_reply_measured())
+    }
+
     fn apply_labels(&mut self, gate: &Gate) -> Result<bool> {
         if self.destination != gate.current.destination {
             return Ok(false);
@@ -1104,6 +1119,40 @@ pub(super) fn birth_nanos(metadata: &std::fs::Metadata) -> Option<i64> {
 }
 
 impl Index {
+    // Only the receipt of this day's complete local revision proves settlement.
+    pub(super) fn roll(&mut self, r: &mut Record, ack: &UploadAck, now: u64) -> Option<u64> {
+        let gate = &self.gate;
+        if !gate.roll_ok
+            || !gate.fresh_hint
+            || !gate.active()
+            || !gate.recent()
+            || r.destination != gate.current.destination
+            || r.epoch != gate.epoch
+            || r.through == 0
+            || !r.has_units()
+            || r.pending_measurement()
+        {
+            return None;
+        }
+        let mut stale = 0;
+        for (day, (revision, _)) in &r.units {
+            let key = format!("{}/{}/{day}", r.destination, r.generation);
+            let receipt = ack.windows.get(&key)?;
+            if !receipt.exact(*revision) {
+                return None;
+            }
+            stale += u64::from(receipt.stale);
+        }
+        let mut last = self.last_window_ms.max(r.generation >> 21);
+        let next = generation(&mut last, now)?;
+        self.last_window_ms = last;
+        r.continues = Some(r.generation);
+        r.generation = next;
+        r.start = r.through;
+        r.units.clear();
+        Some(stale)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "checkpoint bounds and pass identity"
@@ -1155,6 +1204,7 @@ impl Index {
                 epoch: gate.epoch,
                 through: start,
                 generation: id,
+                continues: None,
                 start,
                 session: s.session.clone(),
                 agent: s.agent_author,
@@ -1254,12 +1304,13 @@ impl Gate {
         generation: u64,
         prior: Option<BTreeMap<u16, ShardRef>>,
         stats: &mut SourceStats,
-    ) -> Option<Option<File>> {
+    ) -> Option<(Option<File>, bool)> {
         let Some(prior) = prior else {
-            return Some(None);
+            return Some((None, false));
         };
         let (saved, guard) = Self::locked(run, source)?;
-        if !saved.gate.same_pass(self) {
+        let restored = !saved.gate.same_pass(self);
+        if restored {
             let mut old = Scope::new(&scope.scope_id, scope.info.clone());
             old.shards = prior;
             for id in scope.shards.keys().copied().collect::<Vec<_>>() {
@@ -1283,7 +1334,7 @@ impl Gate {
                 scope.files.clear();
             }
         }
-        Some(Some(guard))
+        Some((Some(guard), restored))
     }
 }
 
@@ -1328,12 +1379,21 @@ pub(super) fn model_id_ok(id: &str) -> bool {
 pub(super) struct Receipt {
     revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    shard: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stale: bool,
+    #[serde(skip)]
+    parent: Option<u64>,
+    #[serde(skip)]
+    zero_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     wire_revision: Option<u64>,
     answered: bool,
     invalid_build: Option<String>,
     withheld: bool,
     folder: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Attempt-local only. Ignore even legacy cached pieces.
+    #[serde(skip)]
     frozen: Vec<Box<RawValue>>,
 }
 
@@ -1347,17 +1407,20 @@ pub(super) fn receipts(run: &Run, source: Source, id: &str) -> UploadAck {
 impl Gate {
     pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) {
         for r in records {
+            // A later measurement or close still credits the owning day.
+            if r.pending_measurement() {
+                continue;
+            }
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
             r.units.retain(|&day, (revision, _)| {
                 let key = format!("{}/{}/{day}", r.destination, r.generation);
-                let confirmed = ack
-                    .windows
-                    .get(&key)
-                    .is_some_and(|a| a.answered && a.revision == *revision);
+                let confirmed = ack.windows.get(&key).is_some_and(|a| a.exact(*revision));
                 if confirmed && day < today && (caught_up || latest > Some(day)) {
                     r.floor = r.floor.max(day + 1);
-                    return false;
+                    // Keep the exact stale unit and its receipt until its
+                    // siblings settle, even across a partial receipt sweep.
+                    return ack.windows[&key].stale;
                 }
                 true
             });
@@ -1366,19 +1429,6 @@ impl Gate {
 }
 
 impl Receipt {
-    // Frozen pieces are already compact JSON. Include brackets and separators
-    // for a present array. Empty arrays are omitted from the receipt.
-    pub(super) fn frozen_bytes(&self) -> u64 {
-        if self.frozen.is_empty() {
-            return 0;
-        }
-        1 + self
-            .frozen
-            .iter()
-            .map(|piece| piece.get().len() as u64 + 1)
-            .sum::<u64>()
-    }
-
     // Only complete revisions settle. A stale or expired revision is final
     // but is not evidence that the server has started serving these rows.
     fn answer(&mut self, results: &[Answer], pieces: usize, build: &str) -> bool {
@@ -1389,10 +1439,15 @@ impl Receipt {
             self.invalid_build = Some(build.to_owned());
             return false;
         }
+        self.stale |= results.contains(&Answer::Stale);
         self.answered = true;
         self.invalid_build = None;
         self.frozen.clear();
         results.iter().all(|answer| *answer == Answer::Accepted)
+    }
+
+    fn exact(&self, revision: u64) -> bool {
+        self.answered && self.invalid_build.is_none() && self.revision == revision
     }
 
     fn owed(&self, revision: u64, build: &str) -> bool {
@@ -1440,6 +1495,7 @@ const POST_UNITS: usize = 2_000;
 enum Answer {
     Accepted,
     Final,
+    Stale,
     Invalid,
 }
 
@@ -1451,7 +1507,8 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
         .iter()
         .map(|word| match word.as_str() {
             "stored" | "replaced" | "duplicate" => Some(Answer::Accepted),
-            "expired" | "stale" => Some(Answer::Final),
+            "expired" => Some(Answer::Final),
+            "stale" => Some(Answer::Stale),
             "invalid" => Some(Answer::Invalid),
             _ => None,
         })
@@ -1540,6 +1597,9 @@ impl Receipt {
         for (name, value) in values.as_object().unwrap() {
             piece[name] = value.clone();
         }
+        if let Some(parent) = self.parent {
+            piece["continues"] = json!(parent);
+        }
         if !s.tools.is_empty() {
             piece["tools"] = json!(s.tools);
         }
@@ -1593,6 +1653,10 @@ pub(super) struct SessionWrites {
     install: u64,
     clock: u64,
     ack_packed: u64,
+    pub(super) upload_us: u64,
+    pub(super) counted_bytes: u64,
+    pub(super) stale_before_roll: u64,
+    stale_recount: u64,
 }
 
 impl SourceStats {
@@ -1637,7 +1701,15 @@ impl SourceStats {
             install,
             clock,
             ack_packed,
+            upload_us,
+            counted_bytes,
+            stale_before_roll,
+            stale_recount,
         } = self.session_writes;
+        let upload_cpu_ms = upload_us / 1000;
+        // Estimate at 0.5 ms per MB of forward range, including any prefix
+        // before a window opened mid-read.
+        let read_cpu_ms_est = counted_bytes as f64 / 2_000_000.0;
         let feature_bytes = counts_shared_uncompressed
             + session_shards
             + frozen_uncompressed
@@ -1645,7 +1717,7 @@ impl SourceStats {
             + install
             + clock;
         format!(
-            "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} counts={:?}",
+            "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} upload_cpu_ms={upload_cpu_ms} counted_bytes={counted_bytes} read_cpu_ms_est={read_cpu_ms_est:.3} stale_before_roll={stale_before_roll} stale_recount={stale_recount} counts={:?}",
             self.state_bytes, self.windows
         )
     }
@@ -1665,7 +1737,6 @@ struct Delivery {
 struct Projections {
     prior: BTreeMap<String, Receipt>,
     sequence: u64,
-    frozen: bool,
     delivery: Delivery,
 }
 
@@ -1684,7 +1755,7 @@ impl Projections {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.remove(&id).unwrap_or_default();
             let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
-            if receipt.answered && receipt.revision == revision {
+            if receipt.exact(revision) {
                 continue;
             }
             if record.destination != gate.current.destination
@@ -1697,23 +1768,15 @@ impl Projections {
             // Rebuild even frozen readable pieces before a retry.
             let withheld = gate.clock_unreadable || record.withheld || receipt.withheld;
             let folder = sender.folders.as_ref().and_then(|p| p.transcript_id(file));
-            if receipt.revision != revision
-                || receipt.frozen.is_empty()
-                || receipt.withheld != withheld
-                || receipt.folder != folder
             {
-                if !gate.fresh_hint {
-                    self.delivery.held = true;
-                    continue;
-                }
-                let last = receipt.wire_revision.unwrap_or(receipt.revision);
-                self.sequence = self
-                    .sequence
-                    .max(revision)
-                    .max(last.checked_add(1).ok_or(())?);
+                self.sequence = self.sequence.max(revision);
                 let mut next = Receipt {
                     revision,
                     wire_revision: Some(self.sequence),
+                    shard: receipt.shard,
+                    stale: receipt.stale,
+                    parent: record.continues.filter(|_| gate.roll_ok),
+                    zero_start: record.start == 0,
                     withheld,
                     folder,
                     ..Default::default()
@@ -1724,7 +1787,7 @@ impl Projections {
                     continue;
                 };
                 stats.count("nulled", hidden);
-                self.frozen = true;
+                self.delivery.dirty = true;
                 *receipt = next;
             }
             self.delivery
@@ -1759,11 +1822,14 @@ impl Sender<'_> {
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
         let marker = path.with_extension("committed");
-        let previous = read_json::<u64>(&marker)?.unwrap_or_default();
+        let previous = ack
+            .windows
+            .values()
+            .map(|a| a.wire_revision.unwrap_or(a.revision))
+            .fold(read_json::<u64>(&marker)?.ok_or(())?, u64::max);
         let mut staged = Projections {
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
-            frozen: false,
             delivery: Delivery {
                 ack,
                 queue: Vec::new(),
@@ -1807,11 +1873,9 @@ impl Sender<'_> {
             .ack
             .windows
             .retain(|_, receipt| receipt.revision != 0);
-        if staged.frozen {
+        delivery.dirty |= !staged.prior.is_empty();
+        if !delivery.queue.is_empty() {
             stats.state_bytes += write_json(&marker, &staged.sequence).map_err(|_| ())?;
-            stats.record_ack(delivery.ack.save(&file).map_err(|_| ())?);
-        } else {
-            delivery.dirty = !staged.prior.is_empty();
         }
         Ok(delivery)
     }
@@ -1876,6 +1940,7 @@ pub(super) fn send(
     gate.restore_check(index);
     let pass = &index.gate;
     if !gate.same_pass(pass)
+        || !gate.fresh_hint
         || !gate.active()
         || !gate.recent()
         || gate.current.folders != pass.current.folders
@@ -1973,6 +2038,9 @@ pub(super) fn send(
                         let pieces = a.frozen.len();
                         if *piece + 1 == pieces && results.len() == pieces {
                             saved.gate.confirmed |= a.answer(&results, pieces, &build);
+                            stats.session_writes.stale_recount += u64::from(
+                                a.answered && a.zero_start && results.contains(&Answer::Stale),
+                            );
                             delivery.held |= !a.answered;
                             delivery.dirty = true;
                             results.clear();

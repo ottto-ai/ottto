@@ -10,15 +10,6 @@ use std::io::Write;
 
 const DAY: i64 = 86_400_000;
 
-impl From<Hint> for FetchedHint {
-    fn from(hint: Hint) -> Self {
-        Self {
-            server_time: Some(hint.at),
-            settings: Some(hint),
-        }
-    }
-}
-
 fn hint(name: &str, day: i64) -> Hint {
     Hint {
         destination: name.to_owned(),
@@ -199,23 +190,7 @@ fn account_a_b_a_with_no_read_counts_no_b_period_bytes() {
     gap(Some(hint("b", 12)), hint("a", 12));
 }
 
-fn response(changed: &str, labels: Value) -> Hint {
-    let decoded = crate::snapshot_client::decode_activity_hint(json!({
-        "source":"claude_code", "server_time":"1970-01-13T00:00:00Z",
-        "record_count_15m":0, "record_count_24h":0,
-        "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
-        "recommended_scan_after":"1970-01-13T00:05:00Z",
-        "context_footprint_harvest_enabled":true,
-        "session_titles_enabled":true, "workspace_labels_enabled":true,
-        "context_composition_session_days_contract":"context_composition_session_days:v2",
-        "window_counts_changed_at":changed, "window_labels_on_since":labels,
-    }))
-    .unwrap();
-    FetchedHint::from_response(decoded, || Ok(Some("a".into())))
-        .unwrap()
-        .settings
-        .unwrap()
-}
+use roll::response;
 
 #[test]
 fn unseen_receiver_restart_preserves_names_and_generation() {
@@ -239,7 +214,7 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
     e.pass(true);
     assert_eq!(e.index.gate.epoch, 1);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert_eq!(
         e.relay.bodies[1]["units"][0]["tools"],
         json!([["visible_tool", 5, 1]])
@@ -1284,6 +1259,14 @@ fn backlog_read_of_closed_day_is_not_late() {
             ..Default::default()
         },
     );
+    s.counts[0]
+        .window
+        .as_mut()
+        .unwrap()
+        .measured(crate::context_counter::Usage {
+            input: Some(4),
+            ..Default::default()
+        });
     index.gate.clear(&mut s.counts, &ack, false);
     assert_eq!(s.counts[0].units.len(), 1);
     index.gate.clear(&mut s.counts, &ack, true);
@@ -1371,7 +1354,7 @@ pub(super) fn before_transport(attempt: u32) {
 pub(super) fn body_prepared(run: &Run) {
     if LOGOUT.replace(false) {
         let ack = receipts(run, SOURCE, SCOPE);
-        assert!(!ack.windows.values().next().unwrap().frozen.is_empty());
+        assert!(ack.windows.is_empty());
         logout(&run.state_dir);
     }
 }
@@ -1383,6 +1366,7 @@ fn logout(dir: &Path) {
 }
 
 struct Relay {
+    roll: bool,
     live: Option<Hint>,
     replies: VecDeque<Value>,
     bodies: Vec<Value>,
@@ -1396,7 +1380,12 @@ struct Relay {
 
 impl Uploader for Relay {
     fn window_hint(&mut self) -> Result<FetchedHint> {
-        Ok(self.live.clone().map(FetchedHint::from).unwrap_or_default())
+        Ok(self
+            .live
+            .clone()
+            .map(FetchedHint::from)
+            .unwrap_or_default()
+            .with_roll_ok(self.roll))
     }
 
     fn upload(&mut self, body: &Value) -> Result<UploadReceipt> {
@@ -1498,9 +1487,11 @@ impl Example {
             .save_shard(&path, shard_id(KEY), 1, |_, _| {})
             .unwrap();
         save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+        write_json(&path.with_extension("committed"), &1u64).unwrap();
         index.scope_generations.insert(SCOPE.into(), 1);
         index.owed_windows.insert(SCOPE.into());
         let relay = Relay {
+            roll: false,
             live: Some(index.gate.current.clone()),
             replies: Default::default(),
             bodies: Vec::new(),
@@ -1848,7 +1839,7 @@ fn changed_stamp_masks_before_freezing() {
 }
 
 #[test]
-fn retry_resends_identical_pieces() {
+fn retry_resends_identical_rows_with_a_new_revision() {
     let mut e = Example::new(|r| {
         let mut s = rows(3, 5);
         s.windows[0].1[0].1 = Some("bad\nmodel".into());
@@ -1860,8 +1851,8 @@ fn retry_resends_identical_pieces() {
     assert_eq!(e.run(false).windows["nulled"], 1);
     let ack = e.ack();
     assert!(!ack.windows.values().next().unwrap().answered);
-    assert!(!e.run(false).windows.contains_key("nulled"));
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    assert_eq!(e.run(false).windows["nulled"], 1);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(!e.relay.bodies[1].to_string().contains("bad"));
     assert!(e.ack().windows.values().next().unwrap().frozen.is_empty());
 }
@@ -1876,7 +1867,7 @@ fn owed_unit_retries_with_file_absent() {
     std::fs::remove_file(file).unwrap();
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert_eq!(
         e.relay.bodies[1]["contract"],
         "context_composition_session_days:v2"
@@ -1967,9 +1958,12 @@ fn split_pieces_share_revision_and_resend_whole() {
     }
     assert!(!e.ack().windows.values().next().unwrap().answered);
     assert!(e.pass(true));
-    assert_eq!(e.relay.bodies, first);
+    assert_eq!(e.relay.bodies.len(), first.len());
+    for (original, retry) in first.iter().zip(&e.relay.bodies) {
+        roll::assert_retry(original, retry);
+    }
     assert!(!e.pass(true));
-    assert_eq!(e.relay.bodies, first);
+    assert_eq!(e.relay.bodies.len(), first.len());
 }
 
 fn days(r: &mut Record) {
@@ -2193,6 +2187,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod readers;
+pub(in crate::context_composition::v2) mod roll;
 mod vectors;
 mod write_bytes;
 
@@ -2205,6 +2200,7 @@ fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
         .save_shard(&path, shard_id(KEY), 1, |_, _| {})
         .unwrap();
     save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+    assert!(mark_committed(&path, 1, &mut SourceStats::default()));
     e.index.scope_generations.insert(id.into(), 1);
     e.index.owed_windows.insert(id.into());
 }
@@ -2565,18 +2561,10 @@ fn counted_writes_match_atomic_bytes_on_retry_and_refresh() {
         let stats = e.execute(false, Some(true)).0;
         let after = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         assert_eq!(stats.state_bytes, after - before);
-        if pass == 2 {
-            // The ordinary stale upload rewrites an existing frozen ack.
-            assert_eq!(stats.session_writes.ack_packed, stats.state_bytes);
-            assert!(stats.session_writes.frozen_uncompressed > 0);
-            assert!(stats.session_writes.receipts_uncompressed > 0);
-        }
-        if pass == 1 {
-            assert!(stats.session_days(SOURCE).contains(" feature_bytes=0 "));
-            assert_eq!(stats.state_bytes, 0);
-        } else {
-            assert!(stats.state_bytes > 0);
-        }
+        assert!(stats.state_bytes > 0);
+        assert_eq!(stats.session_writes.frozen_uncompressed, 0);
+        assert!(stats.session_writes.ack_packed > 0);
+        assert!(stats.session_writes.receipts_uncompressed > 0);
     }
     assert!(!e.run(false).windows.contains_key("scopes_loaded"));
 }
@@ -2615,7 +2603,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     assert_eq!(stats.files_read, 0);
     assert_eq!(stats.windows["scopes_loaded"], 1);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(read_json::<Index>(&path)
         .unwrap()
         .unwrap()
@@ -2670,6 +2658,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
             &mut stats,
         )
         .unwrap()
+        .0
         .unwrap();
     scope.load_shard(&path, id).unwrap();
     let cp = &scope.files[KEY];
@@ -2683,7 +2672,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         .len();
     let counts = serde_json::to_vec(&cp.parse.counts).unwrap().len();
     assert_eq!(stats.session_days(SOURCE), format!(
-        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 counts={{}}"
+        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 stale_recount=0 counts={{}}"
     ));
     drop(guard);
     std::fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();

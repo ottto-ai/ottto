@@ -97,7 +97,16 @@ fn reconcile_pins(
             quarantine_scope(run, source, &scope_id, &path, index, today, stats);
             continue;
         }
+        // An interrupted first publication can precede creation of its marker.
+        if !index.scope_generations.contains_key(&scope_id)
+            && !window_upload::mark_committed(&path, scope.generation, stats)
+        {
+            continue;
+        }
         for (key, checkpoint) in scope.files {
+            for r in &checkpoint.parse.counts {
+                index.last_window_ms = index.last_window_ms.max(r.generation >> 21);
+            }
             if checkpoint
                 .parse
                 .counts
@@ -691,7 +700,11 @@ pub(super) fn run_source_inner(
         upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
+        let start = thread_cpu_micros();
         window_upload::send(run, source, &mut index, target, &mut stats);
+        if let Some((start, end)) = start.zip(thread_cpu_micros()) {
+            stats.session_writes.upload_us = end.saturating_sub(start);
+        }
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
@@ -784,6 +797,9 @@ fn process_scope(
     let prior = index.gate.counting().then(|| scope.shards.clone());
     let mut changed = false;
     let mut ack = None;
+    let mut rolled = BTreeMap::new();
+    let mut stale = 0;
+    let now = (run.now.unix_timestamp_nanos() / 1_000_000) as u64;
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
         if stats.cut || Instant::now() >= run.deadline {
@@ -798,6 +814,14 @@ fn process_scope(
         }
         for cp in scope.files.values_mut() {
             index.gate.erase(&mut cp.parse.counts);
+            for r in &mut cp.parse.counts {
+                let saved =
+                    ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
+                if let Some(n) = index.roll(r, saved, now) {
+                    rolled.insert(r.generation, n);
+                    changed = true;
+                }
+            }
         }
         let held = scope.accounted_bytes();
         stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held);
@@ -900,6 +924,9 @@ fn process_scope(
             {
                 compacted += 1;
             }
+            for r in &checkpoint.parse.counts {
+                stale += rolled.remove(&r.generation).unwrap_or(0);
+            }
             changed |= checkpoint
                 .parse
                 .counts
@@ -951,7 +978,7 @@ fn process_scope(
         return None;
     }
     // Held until the scope is published, so a logout or switch waits for it.
-    let _fence = index
+    let (_fence, restored) = index
         .gate
         .fence_commit(run, source, &mut scope, &path, generation, prior, stats)?;
     if save_scope(&path, source, &scope, &mut stats.state_bytes).is_err() {
@@ -965,7 +992,12 @@ fn process_scope(
         stats.scopes_failed += 1;
         return None;
     }
-    if !window_upload::mark_committed(&path, generation, stats) {
+    if !restored {
+        stats.session_writes.stale_before_roll += stale;
+    }
+    if !index.scope_generations.contains_key(scope_id)
+        && !window_upload::mark_committed(&path, generation, stats)
+    {
         return None;
     }
     if changed {
@@ -1315,7 +1347,9 @@ fn read_file(
     }
     stats.cut |= end.cut;
     state.open.retain(|(day, _, _)| *day >= window.floor);
-    window_upload::finish(&mut state.counts, generation, false);
+    if window_upload::finish(&mut state.counts, generation, false) && mode == Mode::Forward {
+        stats.session_writes.counted_bytes += end.offset.saturating_sub(checkpoint.offset);
+    }
     if let Some(r) = state.counts.last_mut() {
         r.through = r.through.max(end.offset);
     }
