@@ -27,10 +27,10 @@ fn counts(page: &Page, session: &str) -> serde_json::Value {
 }
 
 /// Per (hour, model, context bucket): requests, uncached input, read, 5m
-/// and 1h writes.
-type Sums = BTreeMap<(String, String, Option<String>), [u64; 5]>;
+/// and 1h writes. Size cells also carry billed output.
+type Sums = BTreeMap<(String, String, Option<String>), [u64; 6]>;
 
-fn add(sums: &mut Sums, key: (String, String, Option<String>), values: [u64; 5]) {
+fn add(sums: &mut Sums, key: (String, String, Option<String>), values: [u64; 6]) {
     let sum = sums.entry(key).or_default();
     for (total, value) in sum.iter_mut().zip(values) {
         *total += value;
@@ -39,6 +39,20 @@ fn add(sums: &mut Sums, key: (String, String, Option<String>), values: [u64; 5])
 
 /// The emitted money rows, read from the body's own usage buckets.
 fn money_sums(page: &Page, session: &str) -> Sums {
+    let mut sums = billed(page, session);
+    for values in sums.values_mut() {
+        values[5] = 0;
+    }
+    sums
+}
+
+fn sizes(page: &Page, session: &str) -> serde_json::Value {
+    let value = serde_json::to_value(&body(page, session).unwrap().context_size_counts).unwrap();
+    assert_eq!(cell_sums(&value), billed(page, session));
+    value
+}
+
+fn billed(page: &Page, session: &str) -> Sums {
     let item = serde_json::to_value(body(page, session).unwrap()).unwrap();
     let mut sums = Sums::new();
     for bucket in item["usage_buckets"].as_array().unwrap() {
@@ -59,6 +73,7 @@ fn money_sums(page: &Page, session: &str) -> Sums {
                     field("cache_read_tokens"),
                     field("cache_creation_5m_tokens"),
                     field("cache_creation_1h_tokens"),
+                    field("output_tokens"),
                 ],
             );
         }
@@ -86,6 +101,7 @@ fn cell_sums(member: &serde_json::Value) -> Sums {
                 field("cache_read_tokens"),
                 field("write_5m_tokens"),
                 field("write_1h_tokens"),
+                cell["output_tokens"].as_u64().unwrap_or(0),
             ],
         );
     }
@@ -200,6 +216,9 @@ fn clean_file_cells_equal_its_money_rows() {
             )
         );
         assert_eq!(cell_sums(&counted), money_sums(&page, ROOT));
+        let sizes = sizes(&page, ROOT);
+        assert_eq!(sizes["bust_requests"], 1);
+        assert_eq!(sizes["cells"].as_array().unwrap().len(), 3);
     });
 }
 
@@ -219,6 +238,7 @@ fn attached_telemetry_keeps_money_keys_and_a_modelless_request_is_partial() {
         let counted = counts(&clean, ROOT);
         assert_eq!(counted["coverage"], "complete");
         assert_eq!(cell_sums(&counted), money_sums(&clean, ROOT));
+        sizes(&clean, ROOT);
 
         let mut c = corpus("pause-counts-attached-modelless");
         let modelless = line(ROOT, "c", "2026-08-02T07:02:00Z", 30)
@@ -236,6 +256,7 @@ fn attached_telemetry_keeps_money_keys_and_a_modelless_request_is_partial() {
             &[],
         );
         let partial = page(&c, ScanIndex::default(), 100, false);
+        assert!(body(&partial, ROOT).unwrap().context_size_counts.is_none());
         let counted = counts(&partial, ROOT);
         assert_eq!(counted["coverage"], "partial");
         let cells = cell_sums(&counted);
@@ -294,6 +315,10 @@ fn coverage_is_partial_when_a_request_may_be_missing() {
             );
             let page = page(&c, ScanIndex::default(), 100, false);
             assert_eq!(counts(&page, ROOT), expected, "{name}");
+            assert!(serde_json::to_value(body(&page, ROOT).unwrap())
+                .unwrap()
+                .get("context_size_counts")
+                .is_none());
         }
     });
 }
@@ -356,6 +381,7 @@ fn resumed_copy_is_counted_only_where_money_counts_it() {
         );
         assert_eq!(body(&both, COPY).unwrap().request_count, 2);
         assert_eq!(counts(&both, COPY), own_cells());
+        assert_eq!(sizes(&both, COPY), sizes(&later, COPY));
     });
 }
 
@@ -369,6 +395,7 @@ fn unproven_copy_counts_in_cells_as_in_money() {
         c.write_at(&file(COPY), &resumed(COPY, &[A, B_LATE, C, D]), COPY_BIRTH);
         let page = page(&c, ScanIndex::default(), 100, false);
         assert_eq!(body(&page, COPY).unwrap().request_count, 4);
+        assert!(body(&page, COPY).unwrap().context_size_counts.is_none());
         assert_eq!(
             counts(&page, COPY),
             member(
@@ -496,6 +523,13 @@ fn subagent_builtin_flag_comes_from_the_sidecar() {
             }
         }
         let page = page(&c, ScanIndex::default(), 100, false);
+        for session in [
+            ROOT,
+            &format!("{ROOT}_agent-000"),
+            &format!("{ROOT}_agent-002"),
+        ] {
+            assert_eq!(sizes(&page, session)["cells"][0]["requests"], 1);
+        }
         let flag = |session: &str| counts(&page, session)["subagent_builtin"].clone();
         assert_eq!(flag(ROOT), serde_json::Value::Null);
         assert_eq!(flag(&format!("{ROOT}_agent-000")), json!(true));
@@ -580,5 +614,133 @@ fn tail_append_across_pauses_matches_cold_full() {
         });
         assert!(quiet.scan.snapshots.is_empty());
         assert_eq!(consumed, 0, "quiet restart: no transcript consumption");
+    });
+}
+
+/// [money] A progressive reply with multiple iterations contributes one peak
+/// but all billed tokens. Without an exact request axis it cannot certify busts.
+#[test]
+fn progressive_reply_uses_largest_prompt_and_terminal_billing() {
+    with_e2(|| {
+        let mut c = corpus("size-progressive");
+        let first = usage_line(ROOT, "a", AT, HAIKU_5_5, [1, 0, 0, 0, 1]);
+        let mut last: serde_json::Value = serde_json::from_str(&usage_line(
+            ROOT,
+            "a",
+            "2026-08-02T07:01:00Z",
+            HAIKU_5_5,
+            [120_000, 0, 0, 0, 4],
+        ))
+        .unwrap();
+        last["message"]["usage"]["iterations"] = json!([
+            {"input_tokens":200_000,"output_tokens":3},
+            {"input_tokens":120_000,"output_tokens":4}
+        ]);
+        c.root(ROOT, &format!("{first}{last}\n"));
+        let full = page(&c, ScanIndex::default(), 100, false);
+        assert_eq!(
+            sizes(&full, ROOT),
+            json!({"schema_version":1,"cells":[{
+                "bucket_start":SEVEN,"model":HAIKU_5_5,"context_bucket":"long",
+                "size_band":"200_300k","requests":1,"prefix_tokens":320_000,
+                "cache_read_tokens":0,"write_5m_tokens":0,"write_1h_tokens":0,"output_tokens":7
+            }]})
+        );
+    });
+}
+
+/// [money] The marker ends the saved interval, even if the response after
+/// it is zero. The next pair spans a model and hour change and still counts.
+#[test]
+fn compaction_and_bust_pairs_survive_tail_restart_and_upgrade() {
+    with_e2(|| {
+        for (mode, upgrade) in [
+            (Mode::Ram, false),
+            (Mode::DiskRestore, false),
+            (Mode::Restart, false),
+            (Mode::Restart, true),
+        ] {
+            let mut c = corpus(&format!("size-tail-{mode:?}-{upgrade}"));
+            let marker = json!({"type":"system","subtype":"compact_boundary","sessionId":ROOT,
+                "timestamp":"2026-08-02T07:01:00Z","compactMetadata":{"trigger":"auto","preTokens":100_000}});
+            let path = c.root(
+                ROOT,
+                &(usage_line(ROOT, "a", AT, HAIKU_5_5, [1, 90_000, 10_000, 0, 3])
+                    + &format!("{marker}\n")),
+            );
+            let (session, index) = StateV2ColdSession::publish(
+                Source::Claude,
+                &ScanIndex::default(),
+                &c.base.join("state"),
+            );
+            let scanner = E2ScanFixture::capturing_identity();
+            let mut first = c.raw(&scanner, index, 100, true, &[]);
+            first.enrich(&c);
+            let mut prior = commit(&session, first);
+            if upgrade {
+                prior = fixture::upgrade_from_legacy_store(&prior, &c.base.join("legacy.json"));
+            }
+            append(
+                &path,
+                &(usage_line(ROOT, "zero", "2026-08-02T07:02:00Z", HAIKU_5_5, [0; 5])
+                    + &usage_line(
+                        ROOT,
+                        "b",
+                        "2026-08-02T07:03:00Z",
+                        HAIKU_5_5,
+                        [1, 0, 50_000, 0, 4],
+                    )
+                    + &usage_line(ROOT, "c", EIGHT, "claude-haiku-4-5", [1, 0, 0, 0, 5])),
+            );
+            let full = page(&c, ScanIndex::default(), 100, false);
+            assert_eq!(sizes(&full, ROOT)["bust_requests"], 1);
+            let mut grown = if mode == Mode::Ram {
+                c.raw(&scanner, prior, 100, true, &[path])
+            } else {
+                c.raw(
+                    &E2ScanFixture::capturing_identity(),
+                    prior,
+                    100,
+                    true,
+                    &[path],
+                )
+            };
+            grown.enrich(&c);
+            if !upgrade {
+                assert!(grown.modes.1 > 0);
+            }
+            money_oracle::assert_equivalent(&result(&full, Mode::ColdFull), &result(&grown, mode));
+            grown.finish();
+        }
+    });
+}
+
+/// [behaviour] A missing flat counter or a contradictory split cannot prove a
+/// cache baseline. Both still have the billed size cells.
+#[test]
+fn incomplete_cache_evidence_omits_only_busts() {
+    with_e2(|| {
+        for missing in [true, false] {
+            let mut c = corpus(if missing {
+                "size-missing"
+            } else {
+                "size-conflict"
+            });
+            let mut a: serde_json::Value =
+                serde_json::from_str(&usage_line(ROOT, "a", AT, HAIKU_5_5, [1, 0, 50_000, 0, 5]))
+                    .unwrap();
+            let usage = &mut a["message"]["usage"];
+            if missing {
+                usage
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("cache_creation_input_tokens");
+            } else {
+                usage["cache_creation_input_tokens"] = json!(1);
+            }
+            c.root(ROOT, &(format!("{a}\n") + &line(ROOT, "b", EIGHT, 10)));
+            let full = page(&c, ScanIndex::default(), 100, false);
+            assert!(sizes(&full, ROOT).get("bust_requests").is_none());
+        }
     });
 }

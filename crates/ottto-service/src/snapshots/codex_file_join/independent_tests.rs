@@ -108,7 +108,11 @@ fn finish_independent(mut job: Box<OwnedActiveFile>) -> Vec<SnapshotItem> {
         .iter()
         .chain(&parsed.snapshots)
         .all(|member| member.context_request_count.is_some()));
+    assert!(contributions
+        .iter()
+        .all(|item| item.context_size_counts.is_some()));
     fold_independent(&mut parsed.snapshots, contributions).unwrap();
+    assert!(parsed.snapshots[0].context_size_counts.is_none());
     parsed.snapshots
 }
 

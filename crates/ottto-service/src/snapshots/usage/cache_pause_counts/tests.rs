@@ -18,6 +18,8 @@ fn row(at: String, input: u64, read: u64, write_5m: u64, write_1h: u64) -> Pause
         model: MODEL.into(),
         context_bucket: None,
         requests: 1,
+        effective_input_context: input,
+        output: 0,
         input,
         read,
         write_5m,

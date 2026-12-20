@@ -10,6 +10,7 @@
 
 pub(crate) mod cache_observations;
 pub(crate) mod cache_pause_counts;
+pub(crate) mod context_size_counts;
 
 use super::{usd_picos_string, SnapshotCost, SnapshotItem, SnapshotModelUsage};
 
