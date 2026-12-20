@@ -849,6 +849,25 @@ Deleted custody selects fresh, under existing first-read/cutoff gates, with no A
 
 ### Session-day counts
 
+Each source pass logs one `session_days` line. Compare `feature_bytes` with
+`state_bytes`, the bytes from successful tracked state saves for that source.
+A later verification failure leaves those writes counted. For each ordinary
+shard save the estimate includes only `counts_shared_uncompressed`, the
+JSON length of its nonempty counts arrays. For each masking or consent
+rewrite it includes only the packed shard size in `session_shards`. It also
+includes `frozen_uncompressed` and `receipts_uncompressed` (the frozen arrays
+and the remaining JSON in the acknowledgement's windows map), plus install
+and clock file lengths. Shared zstd frames have no compressed field boundaries.
+`counts_all_uncompressed` includes counts in both kinds of shard saves and
+`ack_packed` covers whole compressed acknowledgements containing windows.
+Both are diagnostics outside the sum.
+
+Counting off can still charge an install, reset or settings change and
+ordinary saves carrying earlier counts or receipts. The first source reached
+takes the slot's initial clock write. Each source takes its own hint and
+gate samples. If no source takes the initial sample, the worker logs any
+pending clock bytes and errors once under `source=none`, outside product ratios.
+
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
 the current epoch. Both logout and account switch advance the epoch before
