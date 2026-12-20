@@ -233,64 +233,90 @@ fn missing_corrupt_or_exhausted_marker_stops_posts() {
     }
 }
 
+// Saved session-day fields as read by 0.1.291.
+#[derive(Deserialize, Serialize)]
+struct PreviousRecord {
+    destination: String,
+    #[serde(default)]
+    era: Option<u64>,
+    #[serde(default)]
+    labels_on_since: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    labels_confirmed_at: Option<i64>,
+    #[serde(default)]
+    from_zero: bool,
+    epoch: u64,
+    through: u64,
+    generation: u64,
+    start: u64,
+    session: Box<str>,
+    agent: bool,
+    withheld: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_model: Option<Box<str>>,
+    window: Option<Box<Window>>,
+    #[serde(default)]
+    extra_other_loads: u64,
+    units: BTreeMap<i32, (u64, DaySums)>,
+    floor: i32,
+    #[serde(skip)]
+    limit: Option<i32>,
+    #[serde(skip)]
+    clock_unreadable: bool,
+}
+#[derive(Deserialize, Serialize)]
+struct PreviousReceipt {
+    revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wire_revision: Option<u64>,
+    answered: bool,
+    invalid_build: Option<String>,
+    withheld: bool,
+    folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    frozen: Vec<Box<RawValue>>,
+}
+#[derive(Deserialize, Serialize)]
+struct PreviousAck {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    windows: BTreeMap<String, PreviousReceipt>,
+    #[serde(default)]
+    details_enabled: bool,
+    #[serde(default)]
+    names_enabled: Option<bool>,
+    generation: u64,
+    state_sha: String,
+    posted_at: i64,
+    destination: String,
+}
+
+#[derive(Deserialize)]
+struct PreviousShard {
+    schema: u32,
+    generation: u64,
+    files: BTreeMap<String, PreviousCheckpoint>,
+}
+#[derive(Deserialize)]
+struct PreviousCheckpoint {
+    parse: PreviousParse,
+}
+#[derive(Deserialize)]
+struct PreviousParse {
+    #[serde(default)]
+    counts: Vec<PreviousRecord>,
+}
+
+impl PreviousReceipt {
+    fn reusable(&self, revision: u64, withheld: bool, folder: Option<&str>) -> bool {
+        self.revision == revision
+            && !self.frozen.is_empty()
+            && self.withheld == withheld
+            && self.folder.as_deref() == folder
+    }
+}
+
 #[test]
 fn previous_shapes_load_rolled_checkpoint_and_answered_ack() {
-    #[derive(Deserialize, Serialize)]
-    struct PreviousRecord {
-        destination: String,
-        #[serde(default)]
-        era: Option<u64>,
-        #[serde(default)]
-        labels_on_since: Option<i128>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        labels_confirmed_at: Option<i64>,
-        #[serde(default)]
-        from_zero: bool,
-        epoch: u64,
-        through: u64,
-        generation: u64,
-        start: u64,
-        session: Box<str>,
-        agent: bool,
-        withheld: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next_model: Option<Box<str>>,
-        window: Option<Box<Window>>,
-        #[serde(default)]
-        extra_other_loads: u64,
-        units: BTreeMap<i32, (u64, DaySums)>,
-        floor: i32,
-        #[serde(skip)]
-        limit: Option<i32>,
-        #[serde(skip)]
-        clock_unreadable: bool,
-    }
-    #[derive(Deserialize, Serialize)]
-    struct PreviousReceipt {
-        revision: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        wire_revision: Option<u64>,
-        answered: bool,
-        invalid_build: Option<String>,
-        withheld: bool,
-        folder: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        frozen: Vec<Box<RawValue>>,
-    }
-    #[derive(Deserialize, Serialize)]
-    struct PreviousAck {
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        windows: BTreeMap<String, PreviousReceipt>,
-        #[serde(default)]
-        details_enabled: bool,
-        #[serde(default)]
-        names_enabled: Option<bool>,
-        generation: u64,
-        state_sha: String,
-        posted_at: i64,
-        destination: String,
-    }
-
     let mut e = Example::new(|r| {
         let window = r.window.as_mut().unwrap();
         window.measured(crate::context_counter::Usage {
@@ -307,21 +333,6 @@ fn previous_shapes_load_rolled_checkpoint_and_answered_ack() {
     e.index.gate.roll_ok = true;
     e.index.gate.checked_at = OffsetDateTime::now_utc().unix_timestamp();
     assert_eq!(e.index.roll(&mut saved, &e.ack(), 1), Some(0));
-    #[derive(Deserialize)]
-    struct PreviousShard {
-        schema: u32,
-        generation: u64,
-        files: BTreeMap<String, PreviousCheckpoint>,
-    }
-    #[derive(Deserialize)]
-    struct PreviousCheckpoint {
-        parse: PreviousParse,
-    }
-    #[derive(Deserialize)]
-    struct PreviousParse {
-        #[serde(default)]
-        counts: Vec<PreviousRecord>,
-    }
     let path = scope_path(&e.dir, SOURCE, SCOPE);
     let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
         .unwrap()
@@ -766,9 +777,8 @@ fn zero_revision_or_duplicate_unit_keeps_scope_owed_without_reserving() {
     }
 }
 
-#[test]
-fn rollback_after_one_higher_piece_cannot_reuse_legacy_split_cache() {
-    let mut e = Example::new(|r| {
+fn legacy_split_cache() -> (Example, String, PathBuf, PathBuf) {
+    let e = Example::new(|r| {
         r.units.insert(10, (7, rows(11000, 56)));
     });
     let r = saved_record(&e);
@@ -780,23 +790,23 @@ fn rollback_after_one_higher_piece_cannot_reuse_legacy_split_cache() {
     };
     receipt.freeze(&r, &r.units[&10].1, KEY, &info()).unwrap();
     assert!(receipt.frozen.len() > 1);
-    let mut legacy = json!(UploadAck::default());
-    legacy["windows"][&key] = json!(receipt);
-    legacy["windows"][&key]["frozen"] = json!(receipt.frozen);
-    let reusable = |a: &Value| {
-        a["revision"] == 7
-            && a["withheld"] == false
-            && a["folder"].is_null()
-            && a["frozen"]
-                .as_array()
-                .is_some_and(|pieces| !pieces.is_empty())
-    };
-    assert!(reusable(&legacy["windows"][&key]));
+    let mut legacy: PreviousAck = serde_json::from_value(json!(UploadAck::default())).unwrap();
+    let mut previous: PreviousReceipt = serde_json::from_value(json!(receipt)).unwrap();
+    previous.frozen = receipt.frozen;
+    legacy.windows.insert(key.clone(), previous);
     let path = ack_path(&e.dir, SOURCE, SCOPE);
-    write_json(&path, &legacy).unwrap();
+    super::super::super::checkpoint::write_packed(&path, &legacy).unwrap();
     let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
     write_json(&marker, &7u64).unwrap();
 
+    let old = read_json::<PreviousAck>(&path).unwrap().unwrap();
+    assert!(old.windows[&key].reusable(7, false, None));
+    (e, key, path, marker)
+}
+
+#[test]
+fn rollback_after_one_higher_piece_cannot_reuse_legacy_split_cache() {
+    let (mut e, key, path, marker) = legacy_split_cache();
     FAIL_ACK.set(true);
     assert_eq!(e.run(false).windows["scope_failed"], 1);
     assert!(e.relay.bodies.is_empty());
@@ -809,10 +819,67 @@ fn rollback_after_one_higher_piece_cannot_reuse_legacy_split_cache() {
     assert_eq!(e.relay.bodies[0]["units"][0]["revision"], 8);
     let saved = read_json::<Value>(&path).unwrap().unwrap();
     let prior = &saved["windows"][&key];
-    assert!(!reusable(prior));
+    let old = read_json::<PreviousAck>(&path).unwrap().unwrap();
+    assert!(!old.windows[&key].reusable(7, false, None));
     assert!(prior.get("frozen").is_none());
     assert_eq!(prior["wire_revision"], 7);
     assert_eq!(prior["answered"], false);
+}
+
+#[test]
+fn rollback_after_partial_higher_split_keeps_the_day_owed_without_reusing_pieces() {
+    let (mut e, key, path, marker) = legacy_split_cache();
+    // Accept piece zero, then time out before the rest under unchanged consent.
+    e.relay.fail_after = Some(1);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["stored"], 1);
+    assert!(e.index.owed_windows.contains(SCOPE));
+    assert_eq!(e.relay.bodies.len(), 1);
+    let posted = e.relay.bodies[0]["units"].as_array().unwrap();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0]["piece"], 0);
+    assert!(posted[0]["pieces"].as_u64().unwrap() > 1);
+    assert_eq!(posted[0]["revision"], 8);
+
+    let manifest = scope_path(&e.dir, SOURCE, SCOPE);
+    let scope = super::super::super::scope::load_scope(&manifest, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    let id = shard_id(KEY);
+    let generation = scope.shards[&id].generation;
+    let file = manifest.with_extension(format!("s{id:03}.{generation}.zst"));
+    let shard = read_json::<PreviousShard>(&file).unwrap().unwrap();
+    let record = &shard.files[KEY].parse.counts[0];
+    let revision = record.units[&10].0;
+    assert_eq!(
+        key,
+        format!("{}/{}/10", record.destination, record.generation)
+    );
+    assert_eq!(revision, 7);
+
+    let ack = read_json::<PreviousAck>(&path).unwrap().unwrap();
+    let receipt = &ack.windows[&key];
+    // The old clear and stage checks use the day revision, not the wire sequence.
+    let settled = receipt.answered && receipt.revision == revision;
+    assert!(!settled);
+    let build =
+        ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
+    let owed = receipt.invalid_build.as_deref() != Some(build.as_str())
+        && (!receipt.answered || revision > receipt.revision);
+    assert!(owed);
+    assert!(receipt.frozen.is_empty());
+    let withheld = record.clock_unreadable || record.withheld || receipt.withheld;
+    assert!(!receipt.reusable(revision, withheld, None));
+
+    // With a fresh hint the old sender rebuilds above the reserved attempt.
+    let reserved = read_json::<u64>(&marker).unwrap().unwrap();
+    assert_eq!(reserved, 8);
+    let last = receipt.wire_revision.unwrap_or(receipt.revision);
+    let next = (reserved + 1)
+        .max(scope.generation)
+        .max(revision)
+        .max(last + 1);
+    assert_eq!(next, 9);
 }
 
 #[test]
