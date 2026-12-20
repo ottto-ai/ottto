@@ -448,6 +448,12 @@ registered folder when the server requests it. Delivery metadata includes
 capture time, contract and software versions, generation, starting byte offset,
 revision, piece numbers and whether names were withheld.
 
+For Claude Code, daily counts can include cache change types, reply counts
+and reported missed input tokens. Each reply is counted once per file by
+the money code's own key. Reply keys stay local. Skill rows may include
+checked skill names. With readable labels off, only bundled skill names
+are sent and other skills appear as `Skill`.
+
 Rows identify the context part, checked model ID, tool and approved command
 names, and a file extension from a closed list, `none` or `other`. Non-built-in
 tool names become `other` unless the line is dated at or after both the

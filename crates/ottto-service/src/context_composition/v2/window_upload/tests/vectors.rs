@@ -171,6 +171,7 @@ fn session_day_lists_match_sender() {
             "contract": relay.bodies[0]["contract"],
             "file_types": file_types,
             "commands": commands,
+            "builtin_skills": crate::composition_kinds::names::BUILTIN_SKILLS,
             "builtin_tools": WINDOW_BUILTINS.split_ascii_whitespace().collect::<Vec<_>>(),
         })
     );

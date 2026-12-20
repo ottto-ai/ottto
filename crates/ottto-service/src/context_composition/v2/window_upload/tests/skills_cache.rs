@@ -1,0 +1,738 @@
+//! Synthetic Claude lines, diagnostic parity and session-day projection.
+use super::*;
+use crate::context_composition::v2::claude;
+use crate::context_counter::CacheChange;
+use crate::snapshots::claude_request_money::e2::cache_oracle as money;
+
+fn change(id: &str, kind: &str, tokens: u64) -> Value {
+    json!({"type":"assistant","timestamp":"1970-01-11T00:00:00Z","requestId":id,
+        "message":{"id":id,"model":"claude-haiku-4-5","usage":{"input_tokens":10},
+        "diagnostics":{"cache_miss_reason":{"type":kind,"cache_missed_input_tokens":tokens}}}})
+}
+
+fn feed(out: &mut LineSink, s: &mut ParseState, v: &Value) {
+    claude::handle_line(out, s, v.to_string().as_bytes());
+}
+
+fn resume(index: &mut Index, state: &mut ParseState, n: u64) {
+    *state = save(state, n, n);
+    index
+        .begin_counts(state, Mode::Forward, n, n + 1, None, n + 1, 100)
+        .unwrap();
+}
+
+type Trace = Vec<(usize, Option<String>)>;
+
+fn counter(lines: &[Value], chunked: bool, before: Option<i64>) -> (Trace, DaySums) {
+    let (mut index, mut s) = enabled();
+    let mut trace = Vec::new();
+    with_sink(|out| {
+        out.copied_before = before;
+        for (i, line) in lines.iter().enumerate() {
+            feed(out, &mut s, line);
+            if let Some(key) = s.cache_credit.take() {
+                trace.push((i, key));
+            }
+            if chunked {
+                resume(&mut index, &mut s, i as u64 + 1);
+            }
+        }
+        assert_eq!(out.stats.bad_lines, 0);
+    });
+    finish(&mut s.counts, 100, true);
+    let mut sums = DaySums::default();
+    for (_, day) in s.counts[0].units.values() {
+        sums.merge(day);
+    }
+    (trace, sums)
+}
+
+fn resolved(lines: &[Value], conflicts: usize) -> Trace {
+    let (slots, lost) = money::resolve(lines);
+    assert_eq!(lost, conflicts);
+    let mut expected = Vec::new();
+    for (key, ordinals) in slots {
+        if let Some(i) = ordinals.into_iter().find(|&i| {
+            matches!(
+                lines[i]["message"]["diagnostics"]["cache_miss_reason"]["type"].as_str(),
+                Some("messages_changed" | "model_changed" | "system_changed" | "tools_changed")
+            )
+        }) {
+            let keyed = !key.starts_with("u\u{1f}");
+            expected.push((i, keyed.then_some(key)));
+        }
+    }
+    expected.sort();
+    expected
+}
+
+fn parity(lines: &[Value], expected: Value) {
+    let money = resolved(lines, 0);
+    for chunked in [false, true] {
+        let (trace, sums) = counter(lines, chunked, None);
+        assert_eq!(trace, money);
+        assert_eq!(json!(sums.cache), expected);
+    }
+}
+
+#[test]
+fn progressive_response_and_duplicate_request_ids() {
+    // O1, O2
+    let a = change("a", "messages_changed", 1000);
+    let mut lines = vec![a; 4];
+    for (i, v) in lines.iter_mut().enumerate() {
+        v["message"]["usage"]["output_tokens"] = json!(i + 1);
+    }
+    parity(&lines, json!([["messages_changed", 1, 1000, 0]]));
+    let a = change("a", "system_changed", 50);
+    let mut b = a.clone();
+    b["message"]["id"] = json!("b");
+    parity(&[a, b], json!([["system_changed", 2, 100, 0]]));
+}
+
+#[test]
+fn unmarked_aba_rewrite_and_checkpoint() {
+    // O3, O4
+    let a = change("a", "model_changed", 700);
+    let mut b = change("b", "unused", 1);
+    b["message"]["diagnostics"] = Value::Null;
+    parity(&[a.clone(), b, a], json!([["model_changed", 1, 700, 0]]));
+}
+
+#[test]
+fn restart_mid_reply_compaction_and_restart_at_end() {
+    // O5, O22
+    let a = change("a", "model_changed", 17);
+    parity(
+        &[a.clone(), a.clone(), a.clone()],
+        json!([["model_changed", 1, 17, 0]]),
+    );
+    for mode in [Mode::Forward, Mode::RestartAtEnd, Mode::Full] {
+        let (mut index, mut s) = enabled();
+        with_sink(|out| {
+            feed(out, &mut s, &a);
+            s = save(&mut s, 1, 1);
+            s = StoredParse::from_state(&s).restart_state();
+            let offset = if mode == Mode::RestartAtEnd { 99 } else { 1 };
+            index
+                .begin_counts(&mut s, mode, offset, 99, None, 2, 101)
+                .unwrap();
+            if mode != Mode::Forward {
+                assert!(s.counts.last().unwrap().window.is_none());
+                assert_eq!(s.counts.last().unwrap().start, 99);
+                index
+                    .begin_counts(&mut s, Mode::Forward, 99, 100, None, 3, 102)
+                    .unwrap();
+            }
+            feed(
+                out,
+                &mut s,
+                &json!({"type":"system","subtype":"compact_boundary","uuid":"break"}),
+            );
+            assert!(s.counts.last().unwrap().window.is_some());
+            for _ in 0..2 {
+                feed(out, &mut s, &a);
+            }
+            finish(&mut s.counts, 4, false);
+            assert_eq!(s.cache_counted.len(), 1);
+            assert_eq!(
+                s.counts
+                    .iter()
+                    .flat_map(|r| r.units.values())
+                    .flat_map(|(_, d)| &d.cache)
+                    .map(|row| row.1)
+                    .sum::<u64>(),
+                1
+            );
+        });
+    }
+}
+
+#[test]
+fn idless_copied_other_types_and_missing_number() {
+    // O6-O9
+    let mut a = change("a", "tools_changed", 10);
+    a.as_object_mut().unwrap().remove("requestId");
+    a["message"].as_object_mut().unwrap().remove("id");
+    parity(
+        &[a.clone(), a.clone()],
+        json!([["tools_changed", 2, 20, 0]]),
+    );
+    let mut copy = a.clone();
+    copy["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"});
+    parity(&[a, copy], json!([["tools_changed", 1, 10, 0]]));
+    let mut null = change("c", "other", 10);
+    null["message"]["diagnostics"]["cache_miss_reason"] = Value::Null;
+    parity(
+        &[
+            change("a", "previous_message_not_found", 10),
+            change("b", "unavailable", 10),
+            null,
+        ],
+        json!([]),
+    );
+    let a = change("a", "messages_changed", 42);
+    let mut missing = a.clone();
+    missing["message"]["diagnostics"]["cache_miss_reason"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_missed_input_tokens");
+    parity(
+        &[missing.clone(), missing.clone()],
+        json!([["messages_changed", 1, 0, 1]]),
+    );
+    parity(
+        &[missing.clone(), a],
+        json!([["messages_changed", 1, 42, 0]]),
+    );
+    let (_, mut s) = enabled();
+    with_sink(|out| {
+        feed(out, &mut s, &missing);
+        assert_eq!(out.stats.cache_missing_sizes, 1);
+        assert!(s.cache_counted.is_empty());
+    });
+}
+
+#[test]
+fn resolver_conflict_only_removes_the_conflicting_money_key() {
+    // O10
+    let a = change("a", "model_changed", 10);
+    let mut b = a.clone();
+    b["message"]["model"] = json!("other-model");
+    let lines = [a.clone(), b, change("clean", "tools_changed", 11)];
+    let money = resolved(&lines, 1);
+    assert_eq!(money.len(), 1);
+    assert_eq!(money[0].0, 2);
+    let mut expected = resolved(&[a], 0);
+    expected.extend(money);
+    for chunked in [false, true] {
+        let (trace, sums) = counter(&lines, chunked, None);
+        assert_eq!(trace, expected);
+        assert_eq!(
+            json!(sums.cache),
+            json!([["model_changed", 1, 10, 0], ["tools_changed", 1, 11, 0]])
+        );
+    }
+}
+
+#[test]
+fn same_message_new_request_single_ids_alias_and_blanks() {
+    // O11-O13
+    let a = change("a", "system_changed", 20);
+    let mut b = a.clone();
+    b["requestId"] = json!("b");
+    parity(&[a.clone(), b], json!([["system_changed", 2, 40, 0]]));
+    let mut m = a.clone();
+    m.as_object_mut().unwrap().remove("requestId");
+    let mut r = a;
+    r["message"].as_object_mut().unwrap().remove("id");
+    let mut alias = r.clone();
+    alias["requestId"] = json!("  ");
+    alias["request_id"] = json!(" a ");
+    parity(
+        &[m.clone(), m, r, alias],
+        json!([["system_changed", 2, 40, 0]]),
+    );
+    let mut blank = change(" ", "system_changed", 20);
+    let mut lines = vec![blank.clone(); 2];
+    blank["message"].as_object_mut().unwrap().remove("id");
+    lines.push(blank);
+    parity(&lines, json!([["system_changed", 3, 60, 0]]));
+}
+
+#[test]
+fn late_only_reason_changed_reason_and_provider_clock_order() {
+    // O14-O16
+    let a = change("a", "system_changed", 20);
+    let mut early = a.clone();
+    early["message"]["diagnostics"] = Value::Null;
+    parity(&[early, a.clone()], json!([["system_changed", 1, 20, 0]]));
+    for time in [
+        json!("1970-01-10T23:59:00Z"),
+        a["timestamp"].clone(),
+        Value::Null,
+    ] {
+        let mut b = change("a", "tools_changed", 42);
+        b["timestamp"] = time;
+        parity(&[a.clone(), b], json!([["system_changed", 1, 20, 0]]));
+    }
+}
+
+#[test]
+fn midnight_credits_request_start_even_for_late_diagnostics() {
+    // O17
+    let mut a = change("a", "system_changed", 20);
+    let mut b = a.clone();
+    a["timestamp"] = json!("1970-01-11T23:59:59Z");
+    a["message"]["diagnostics"] = Value::Null;
+    b["timestamp"] = json!("1970-01-12T00:00:00Z");
+    parity(
+        &[a.clone(), b.clone()],
+        json!([["system_changed", 1, 20, 0]]),
+    );
+    let (mut index, mut s) = enabled();
+    with_sink(|out| {
+        feed(out, &mut s, &a);
+        resume(&mut index, &mut s, 1);
+        feed(out, &mut s, &b);
+    });
+    finish(&mut s.counts, 2, true);
+    assert_eq!(s.counts[0].units[&10].1.cache[0].2, 20);
+    assert!(!s.counts[0].units.contains_key(&11));
+}
+
+#[test]
+fn usage_admission_and_copied_then_owned() {
+    // O18, O19
+    let mut missing = change("a", "tools_changed", 12);
+    missing["message"].as_object_mut().unwrap().remove("usage");
+    let mut zero = change("b", "tools_changed", 13);
+    zero["message"]["usage"]["input_tokens"] = json!(0);
+    parity(
+        &[missing.clone(), zero],
+        json!([["tools_changed", 1, 13, 0]]),
+    );
+    missing["payload"]["usage"] = json!({"outputTokens":1});
+    parity(
+        std::slice::from_ref(&missing),
+        json!([["tools_changed", 1, 12, 0]]),
+    );
+    missing["usage"] = json!({"input_tokens":"bad"});
+    parity(&[missing], json!([]));
+    let a = change("a", "tools_changed", 10);
+    let mut copy = a.clone();
+    copy["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"});
+    parity(&[copy, a], json!([["tools_changed", 1, 10, 0]]));
+}
+
+#[test]
+fn prefix_copy_proof_two_vs_sixty_second_birth_margin() {
+    // O20
+    for age in [1, 30, 90] {
+        let mut control = money::change(1);
+        control["requestId"] = json!("own");
+        control["message"]["id"] = json!("own");
+        control["message"]["diagnostics"] = Value::Null;
+        let lines = [money::change(-age), control];
+        let keys = resolved(&lines, 0);
+        assert_eq!(keys.len(), 1);
+        for proved in [false, true] {
+            let removed = u64::from(proved && age > 2);
+            assert_eq!(
+                money::prefix(&lines, proved),
+                (2 - removed, removed, false),
+                "{age} {proved}"
+            );
+        }
+        for chunked in [false, true] {
+            let (trace, sums) = counter(&lines, chunked, Some(money::birth() - 60));
+            if age > 60 {
+                assert!(trace.is_empty() && sums.cache.is_empty());
+            } else {
+                assert_eq!(trace, keys);
+                assert_eq!(json!(sums.cache), json!([["tools_changed", 1, 10, 0]]));
+            }
+        }
+    }
+}
+
+#[test]
+fn main_path_twins_kept_on_conflict_and_dropped_on_agreement() {
+    // O21
+    let a = [money::change(10)];
+    for conflict in [false, true] {
+        let mut b = a.clone();
+        if conflict {
+            b[0]["message"]["usage"] = json!({"input_tokens":9,"output_tokens":2});
+        }
+        let decisions = money::twins(&a, &b, false);
+        assert_eq!(decisions[0], (1, 0, false));
+        assert_eq!(
+            decisions[1],
+            if conflict {
+                (1, 0, false)
+            } else {
+                (0, 1, false)
+            }
+        );
+        for file in [&a, &b] {
+            parity(file, json!([["tools_changed", 1, 10, 0]]));
+        }
+    }
+}
+
+#[test]
+fn subagent_first_reply_removed_only_by_money() {
+    // O21
+    let root = [money::change(10)];
+    let mut child = root.clone();
+    child[0]["isSidechain"] = json!(true);
+    child[0]["agentId"] = json!("abc");
+    assert_eq!(
+        money::twins(&root, &child, true),
+        [(1, 0, false), (0, 1, false)]
+    );
+    for file in [&root, &child] {
+        parity(file, json!([["tools_changed", 1, 10, 0]]));
+    }
+}
+
+fn call(id: &str, name: &str) -> Value {
+    json!({"type":"assistant","timestamp":"1970-01-11T00:00:01Z","message":{"id":"first",
+        "usage":{"input_tokens":100},"content":[{"type":"tool_use","id":id,"name":"Skill","input":{"skill":name}}]}})
+}
+fn result(id: &str) -> Value {
+    json!({"type":"user","timestamp":"1970-01-11T00:00:02Z","toolUseResult":{"success":true},
+        "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"note"}]}})
+}
+fn body(id: &str) -> Value {
+    json!({"type":"user","timestamp":"1970-01-11T00:00:03Z","isMeta":true,
+        "sourceToolUseID":id,"message":{"content":"instructions"}})
+}
+fn cells(sums: &DaySums, part: &str, tool: &str) -> [u64; 11] {
+    sums.windows
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .find_map(|(k, _, c)| {
+            (k.0.as_ref() == part && k.1.as_deref() == Some(tool) && k.2.is_none()).then_some(*c)
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn only_linked_instructions_grow_the_named_call_even_across_checkpoints() {
+    let mut next = change("b", "unused", 0);
+    next["message"]["usage"]["input_tokens"] = json!(200);
+    let mut receipt = result("x");
+    receipt["toolUseResult"]["commandName"] = json!("Demo");
+    let mut copy = body("x");
+    copy["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"});
+    let mut copied_result = receipt.clone();
+    copied_result["forkedFrom"] = copy["forkedFrom"].clone();
+    let mut blob = call("x", "wrong");
+    blob["type"] = json!("api-request-blob");
+    let lines = [
+        call("x", " /Demo "),
+        blob,
+        copied_result,
+        receipt,
+        copy,
+        body("x"),
+        body("x"),
+        next,
+    ];
+    for chunked in [false, true] {
+        let (_, sums) = counter(&lines, chunked, None);
+        let named = cells(&sums, "skill_file", "Skill/Demo");
+        assert_eq!((named[0], named[2], named[4]), (1, 3, 0));
+        assert!(named[1] > 0);
+        let generic = cells(&sums, "skill_file", "Skill");
+        assert_eq!((generic[0], generic[2]), (0, 1));
+        assert!(cells(&sums, "tool_call_text", "Skill")[2] > 0);
+        assert_eq!(cells(&sums, "tool_call_text", "Skill/Demo"), [0; 11]);
+    }
+}
+
+#[test]
+fn explicit_failure_rejection_contradiction_and_unclear_results() {
+    for (success, error, rejected, command, named, failed) in [
+        (json!(true), false, false, "demo", true, 0),
+        (json!(false), false, false, "demo", true, 1),
+        (Value::Null, true, false, "demo", true, 1),
+        (json!(true), true, false, "demo", false, 1),
+        (json!(true), false, false, "other", false, 0),
+        (json!(false), true, true, "demo", false, 0),
+        (Value::Null, false, false, "demo", false, 0),
+        (json!("true"), false, false, "demo", false, 0),
+    ] {
+        let mut r = result("x");
+        r["toolUseResult"] = json!({"success":success,"commandName":command});
+        r["message"]["content"][0]["is_error"] = json!(error);
+        if rejected {
+            r["permissionDecision"] = json!({"decision":"reject"});
+        }
+        let (_, sums) = counter(&[call("x", "demo"), r, body("x")], true, None);
+        let c = cells(
+            &sums,
+            "skill_file",
+            if named { "Skill/demo" } else { "Skill" },
+        );
+        assert_eq!((c[0], c[4]), (1, failed));
+        let specific = cells(&sums, "skill_file", "Skill/demo");
+        assert_eq!(specific[0], u64::from(named));
+        assert_eq!(specific[2], if named && failed == 0 { 3 } else { 0 });
+    }
+    let (_, fork) = counter(&[call("x", "demo"), result("x")], true, None);
+    let c = cells(&fork, "skill_file", "Skill/demo");
+    assert_eq!((c[0], c[1], c[2]), (1, 0, 0));
+}
+
+#[test]
+fn interleaved_links_clear_on_request_compaction_close_restart_and_gap() {
+    let (mut index, mut s) = enabled();
+    with_sink(|out| {
+        for v in [
+            call("a", "demo"),
+            call("b", "review"),
+            result("b"),
+            result("a"),
+            body("b"),
+        ] {
+            feed(out, &mut s, &v);
+        }
+        resume(&mut index, &mut s, 1);
+        assert_eq!(s.skill_links.len(), 1);
+        assert_eq!(&*s.skill_links["a"], "Skill/demo");
+        for boundary in [
+            change("next", "unused", 1),
+            json!({"type":"system","subtype":"compact_boundary"}),
+        ] {
+            let mut branch = s.clone();
+            feed(out, &mut branch, &boundary);
+            assert!(branch.skill_links.is_empty());
+        }
+        let mut cold = checkpoint(&s);
+        assert!(cold.parse.restart_state().skill_links.is_empty());
+        cold.compact(2);
+        assert!(cold.parse.skill_links.is_empty());
+        index
+            .begin_counts(&mut s, Mode::Forward, 30, 40, None, 3, 110)
+            .unwrap();
+        assert!(s.skill_links.is_empty());
+    });
+}
+
+#[test]
+fn checked_at_call_result_body_and_projection_with_labels_off() {
+    use crate::composition_kinds::names::skill_name;
+    assert!(skill_name(&"a".repeat(58), true).is_some());
+    for bad in [
+        "",
+        "/",
+        "a/b",
+        "//x",
+        "bearer token",
+        "0123456789abcdef0123456789abcdef",
+        &"a".repeat(59),
+    ] {
+        assert_eq!(skill_name(bad, true), None);
+    }
+    for name in ["review", "test", "Bash", "foo", "anthropic-skills:demo"] {
+        for withheld in 0..3 {
+            let mut lines = [call("x", name), result("x"), body("x")];
+            lines[withheld].as_object_mut().unwrap().remove("timestamp");
+            let (_, sums) = counter(&lines, true, None);
+            let named = cells(&sums, "skill_file", &format!("Skill/{name}"));
+            if name == "review" {
+                assert_eq!((named[0], named[2]), (1, 3));
+            } else if withheld == 2 {
+                assert_eq!((named[0], named[2]), (1, 0));
+            } else {
+                assert_eq!(named, [0; 11]);
+            }
+        }
+    }
+    let mut sums = rows(5, 1);
+    let mut w = Window::default();
+    for ((key, _, _), tool) in sums.windows[0]
+        .1
+        .iter_mut()
+        .zip(["review", "test", "Bash", "foo", "review"])
+    {
+        key.0 = "skill_file".into();
+        key.1 = Some(format!("Skill/{tool}").into());
+    }
+    sums.windows[0].1[4].0 .0 = "addon".into();
+    for (key, _, _) in &sums.windows[0].1 {
+        w.entered(key.clone(), 1);
+    }
+    mask_window(&mut w, true).unwrap();
+    let saved = json!(w);
+    assert_eq!(saved["rows"][0]["k"][1], "Skill/review");
+    assert_eq!(saved["rows"][1]["k"][1], "Skill");
+    assert_eq!(saved["rows"][4]["k"][1], "other");
+    let masked = projected_sums(&sums, true, true, true);
+    assert_eq!(cells(&masked, "skill_file", "Skill")[0], 3);
+    assert_eq!(cells(&masked, "skill_file", "Skill/review")[0], 1);
+    assert_eq!(cells(&masked, "addon", "other")[0], 1);
+    assert_eq!(
+        cells(
+            &projected_sums(&sums, false, true, true),
+            "skill_file",
+            "other"
+        )[0],
+        4
+    );
+    assert_eq!(withheld_window_tool("Skill/review"), "other");
+}
+
+fn wire(sums: &DaySums, claude: bool, skills_cache: bool) -> Vec<Value> {
+    let (_, state) = counted();
+    let mut receipt = Receipt {
+        revision: 7,
+        claude,
+        skills_cache,
+        ..Default::default()
+    };
+    receipt
+        .freeze(&state.counts[0], sums, KEY, &info())
+        .unwrap();
+    receipt
+        .frozen
+        .iter()
+        .map(|v| serde_json::from_str(v.get()).unwrap())
+        .collect()
+}
+
+#[test]
+fn fresh_renamed_old_mixed_and_split_piece_zero() {
+    // O23
+    let mut sums = rows(5001, 3);
+    assert_eq!(wire(&sums, true, true)[0]["cache_changes"], json!([]));
+    let mut w = Window::default();
+    w.cache_change(CacheChange::Tools, Some(u64::MAX));
+    w.cache_change(CacheChange::Messages, None);
+    sums.merge(&w.drain()[0]);
+    let projected = sums.renamed(Clone::clone, |s| s.into());
+    let pieces = wire(&projected, true, true);
+    assert_eq!(
+        pieces[0]["cache_changes"],
+        json!([
+            ["messages_changed", 1, 0, 1],
+            ["tools_changed", 1, i64::MAX, 0]
+        ])
+    );
+    assert!(pieces.len() > 1 && pieces[1..].iter().all(|p| p.get("cache_changes").is_none()));
+    for p in [wire(&sums, true, false), wire(&sums, false, true)] {
+        assert!(p[0].get("cache_changes").is_none());
+    }
+    let old: DaySums =
+        serde_json::from_value(json!({"day":10,"head":vec![0;9],"windows":[],"tools":[]})).unwrap();
+    sums.merge(&old);
+    assert!(!sums.cache_counted);
+    assert!(wire(&sums, true, true)[0].get("cache_changes").is_none());
+}
+
+#[test]
+fn flag_loss_rebuilds_rich_retry_merging_names() {
+    let mut e = Example::new(|r| {
+        let sums = &mut r.units.get_mut(&10).unwrap().1;
+        *sums = rows(2, 1);
+        for ((k, _, _), tool) in sums.windows[0]
+            .1
+            .iter_mut()
+            .zip(["Skill/review", "Skill/demo"])
+        {
+            k.0 = "skill_file".into();
+            k.1 = Some(tool.into());
+        }
+    });
+    e.relay.live = Some(Hint {
+        skills_cache: true,
+        ..hint("a", 12)
+    });
+    e.relay.status = 500;
+    e.run(false);
+    let rich = &e.relay.bodies[0]["units"][0];
+    assert_eq!(rich["cache_changes"], json!([]));
+    assert_eq!(rich["rows"].as_array().unwrap().len(), 2);
+    e.relay.status = 200;
+    e.relay.live = Some(hint("a", 12));
+    e.run(false);
+    let plain = &e.relay.bodies[1]["units"][0];
+    assert!(plain.get("cache_changes").is_none());
+    assert_eq!(plain["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(plain["rows"][0][1], "Skill");
+    assert_eq!(plain["rows"][0][5], 2);
+}
+
+#[test]
+fn rollback_loses_multiple_keys_while_roll_preserves_file_history() {
+    // O23. Simulate the generation boundary by draining the old units.
+    let (mut index, mut s) = enabled();
+    let lines = [
+        change("a", "model_changed", 1),
+        change("b", "model_changed", 2),
+    ];
+    with_sink(|out| {
+        for v in &lines {
+            feed(out, &mut s, v);
+        }
+        resume(&mut index, &mut s, 1);
+        let mut saved = json!(StoredParse::from_state(&s));
+        saved.as_object_mut().unwrap().remove("cache_counted");
+        let mut old = serde_json::from_value::<StoredParse>(saved)
+            .unwrap()
+            .into_state()
+            .unwrap();
+        index
+            .begin_counts(&mut old, Mode::Forward, 1, 2, None, 2, 101)
+            .unwrap();
+        for state in [&mut s, &mut old] {
+            state.counts[0].units.clear();
+            state.counts[0].generation += 1;
+            for v in &lines {
+                feed(out, state, v);
+            }
+            finish(&mut state.counts, 3, false);
+        }
+        assert!(s.counts[0].units[&10].1.cache.is_empty());
+        assert_eq!(old.counts[0].units[&10].1.cache[0].1, 2);
+        index.gate.erased_all_through = index.gate.epoch;
+        let mut parsed = StoredParse::from_state(&s);
+        assert!(index.gate.erase_parse(&mut parsed));
+        assert!(parsed.cache_counted.is_empty() && parsed.counts.is_empty());
+    });
+}
+
+#[test]
+fn restoring_the_counts_restores_only_the_corresponding_keys() {
+    let (_, mut prior) = enabled();
+    with_sink(|out| feed(out, &mut prior, &change("a", "tools_changed", 1)));
+    let mut later = prior.clone();
+    with_sink(|out| feed(out, &mut later, &change("b", "tools_changed", 1)));
+    later.skill_links.insert("x".into(), "Skill/demo".into());
+    let mut saved = StoredParse::from_state(&later);
+    saved.restore_counts(StoredParse::from_state(&prior));
+    assert_eq!(saved.cache_counted, prior.cache_counted);
+    assert!(saved.skill_links.is_empty());
+}
+
+#[test]
+fn previous_nested_shapes_load_named_rows_and_withhold_them() {
+    #[derive(Deserialize)]
+    struct PreviousDay {
+        head: [u64; 9],
+        windows: Vec<(i64, crate::context_counter::WindowRows)>,
+    }
+    #[derive(Deserialize)]
+    struct PreviousRecord {
+        window: Window,
+        units: BTreeMap<i32, (u64, PreviousDay)>,
+    }
+    let (_, mut s) = enabled();
+    with_sink(|out| {
+        for line in [
+            call("a", "demo"),
+            result("a"),
+            body("a"),
+            change("b", "model_changed", 1),
+        ] {
+            feed(out, &mut s, &line);
+        }
+    });
+    finish(&mut s.counts, 2, false);
+    let saved = json!(s.counts[0]);
+    let previous: PreviousRecord = serde_json::from_value(saved).unwrap();
+    assert!(json!(previous.window).to_string().contains("Skill/demo"));
+    let day = &previous.units[&10].1;
+    assert_eq!(day.head[0], 2);
+    assert!(day
+        .windows
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .any(|(key, _, _)| {
+            key.1.as_deref() == Some("Skill/demo")
+                && withheld_window_tool(key.1.as_deref().unwrap()) == "other"
+        }));
+}

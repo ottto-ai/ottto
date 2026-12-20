@@ -169,6 +169,14 @@ pub(super) struct ClaudeLine<'a> {
     #[serde(borrow)]
     pub(super) subtype: Raw<'a>,
     #[serde(borrow)]
+    pub(super) usage: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) payload: Raw<'a>,
+    #[serde(rename = "requestId", borrow)]
+    pub(super) request_id: Raw<'a>,
+    #[serde(rename = "request_id", borrow)]
+    pub(super) request_alias: Raw<'a>,
+    #[serde(borrow)]
     pub(super) message: Raw<'a>,
     #[serde(borrow)]
     pub(super) attachment: Raw<'a>,
@@ -197,6 +205,8 @@ pub(super) struct MessageView<'a> {
     pub(super) model: Raw<'a>,
     #[serde(borrow)]
     pub(super) usage: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) diagnostics: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]

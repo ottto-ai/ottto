@@ -1223,6 +1223,12 @@ fn system_time_unix_nanos_i128(value: SystemTime) -> Option<i128> {
         .and_then(|duration| i128::try_from(duration.as_nanos()).ok())
 }
 
+/// Share response identity and numeric usage admission with the context reader.
+/// A qualifying record with neither ID is a distinct reply on every line.
+pub(crate) fn claude_cache_reply(value: &Value) -> Option<Option<String>> {
+    claude_code_delta_usage(value).map(|_| claude_code_usage_dedup_key(value))
+}
+
 fn claude_response_key(value: &Value, sequence: u64) -> String {
     match claude_code_usage_dedup_key(value) {
         Some(key) => key,

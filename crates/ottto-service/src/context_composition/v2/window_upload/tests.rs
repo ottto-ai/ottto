@@ -2710,10 +2710,15 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     let mut second = cp.parse.counts[0].clone();
     second.destination = "b".into();
     cp.parse.counts.push(second);
+    cp.parse.cache_counted.insert("prior".into());
     scope.save_shard(&path, id, 2, |_, _| {}).unwrap();
     let original = scope.shards.clone();
     let cp = scope.files.get_mut(KEY).unwrap();
     cp.offset = 120;
+    cp.parse.cache_counted.insert("discarded".into());
+    cp.parse
+        .skill_links
+        .insert("call".into(), "Skill/demo".into());
     cp.parse.counts[1].units.get_mut(&10).unwrap().1.head[0] = 4;
     scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
     logout(&e.dir);
@@ -2747,6 +2752,8 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     scope.load_shard(&path, id).unwrap();
     let cp = &scope.files[KEY];
     assert_eq!(cp.offset, 120);
+    assert!(cp.parse.cache_counted.is_empty());
+    assert!(cp.parse.skill_links.is_empty());
     assert_eq!(cp.parse.counts.len(), 1);
     assert_eq!(cp.parse.counts[0].destination, "b");
     assert_eq!(cp.parse.counts[0].units[&10].1.head[0], 1);
@@ -2985,3 +2992,5 @@ fn failed_presend_hint_cannot_freeze_names_from_the_start_hint() {
         json!([["other", 7, 1]])
     );
 }
+
+mod skills_cache;

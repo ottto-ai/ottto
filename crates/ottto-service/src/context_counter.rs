@@ -90,15 +90,48 @@ impl Serialize for WireRow<'_> {
 /// One window's rows: key, model and cells.
 pub(crate) type WindowRows = Vec<(Key, Model, Cells)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum CacheChange {
+    #[serde(rename = "messages_changed")]
+    Messages,
+    #[serde(rename = "model_changed")]
+    Model,
+    #[serde(rename = "system_changed")]
+    System,
+    #[serde(rename = "tools_changed")]
+    Tools,
+}
+
+// Type, replies, missed input tokens, replies with no reported size.
+type CacheRow = (CacheChange, u64, u64, u64);
+
 /// What one UTC day was credited with: its own numbers, the rows of each
 /// window (by the window's start, unix milliseconds) and the listed tools
 /// (name, latest definition size, windows that first listed it this day).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DaySums {
     pub(crate) day: Day,
     pub(crate) head: [u64; 9],
     pub(crate) windows: Vec<(i64, WindowRows)>,
     pub(crate) tools: Vec<(Box<str>, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cache: Vec<CacheRow>,
+    // Absent in older checkpoints, where coverage is unknown.
+    #[serde(default)]
+    pub(crate) cache_counted: bool,
+}
+
+impl Default for DaySums {
+    fn default() -> Self {
+        Self {
+            day: 0,
+            head: [0; 9],
+            windows: Vec::new(),
+            tools: Vec::new(),
+            cache: Vec::new(),
+            cache_counted: true,
+        }
+    }
 }
 
 /// The entry `found` picks, added with `new` when missing.
@@ -126,6 +159,30 @@ fn add_cells(mine: &mut Cells, more: &Cells) {
 }
 
 impl DaySums {
+    fn add_cache(&mut self, (kind, replies, tokens, missing): CacheRow) {
+        let i = self
+            .cache
+            .binary_search_by_key(&kind, |row| row.0)
+            .unwrap_or_else(|i| {
+                self.cache.insert(i, (kind, 0, 0, 0));
+                i
+            });
+        let row = &mut self.cache[i];
+        let sum = |a: u64, b| a.saturating_add(b).min(i64::MAX as u64);
+        row.1 = sum(row.1, replies);
+        row.2 = sum(row.2, tokens);
+        row.3 = sum(row.3, missing);
+    }
+
+    pub(crate) fn supply_size(&mut self, kind: CacheChange, tokens: u64) -> bool {
+        let Some(row) = self.cache.iter_mut().find(|row| row.0 == kind && row.3 > 0) else {
+            return false;
+        };
+        row.3 -= 1;
+        self.add_cache((kind, 0, tokens, 0));
+        true
+    }
+
     fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
         let rows = &mut slot(
             &mut self.windows,
@@ -170,6 +227,10 @@ impl DaySums {
         tool: impl Fn(&str) -> Box<str>,
         sizes_add: bool,
     ) {
+        self.cache_counted &= more.cache_counted;
+        for row in &more.cache {
+            self.add_cache(*row);
+        }
         for (a, b) in self.head.iter_mut().zip(more.head) {
             *a = a.saturating_add(b);
         }
@@ -200,7 +261,8 @@ impl DaySums {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        let mut bytes = self.windows.capacity() * size_of::<(i64, WindowRows)>()
+        let mut bytes = self.cache.capacity() * size_of::<CacheRow>()
+            + self.windows.capacity() * size_of::<(i64, WindowRows)>()
             + self.tools.capacity() * size_of::<(Box<str>, u64, u64)>()
             + self
                 .tools
@@ -366,6 +428,29 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 impl Window {
+    pub(crate) fn cache_change(&mut self, kind: CacheChange, tokens: Option<u64>) -> Day {
+        // A copied or synthetic predecessor can suppress the first owned
+        // request start. Its diagnostic still belongs to this line's day.
+        let day = if self.requests == 0 {
+            self.request_day(self.latest.unwrap_or_default())
+        } else {
+            self.day
+        };
+        day_sums(&mut self.out, day).add_cache((
+            kind,
+            1,
+            tokens.unwrap_or_default(),
+            u64::from(tokens.is_none()),
+        ));
+        day
+    }
+
+    pub(crate) fn supply_size(&mut self, day: Day, kind: CacheChange, tokens: u64) -> bool {
+        self.out
+            .iter_mut()
+            .any(|s| s.day == day && s.supply_size(kind, tokens))
+    }
+
     pub(crate) fn model(&self) -> Option<&str> {
         self.model.as_deref()
     }
@@ -386,6 +471,16 @@ impl Window {
 
     fn head(&mut self, slot: usize, by: u64) {
         bump(&mut day_sums(&mut self.out, self.day).head[slot], by);
+    }
+
+    fn request_day(&self, at: i64) -> Day {
+        // Time never runs backwards inside a file's count, and never runs
+        // past the day limit.
+        let day = at.div_euclid(DAY_MS).clamp(0, i64::from(Day::MAX));
+        let day = Day::try_from(day).unwrap_or(Day::MAX);
+        self.day_limit
+            .map_or(day, |last| day.min(last))
+            .max(self.day)
     }
 
     /// A request to the model starts. `model` of `None` keeps the previous
@@ -410,14 +505,7 @@ impl Window {
             self.previous_thinking =
                 Some(add(self.previous_thinking, thinking).unwrap_or_default());
         }
-        // Time never runs backwards inside a file's count, and never runs
-        // past the day limit.
-        let day = at.div_euclid(DAY_MS).clamp(0, i64::from(Day::MAX));
-        let day = Day::try_from(day).unwrap_or(Day::MAX);
-        let day = self
-            .day_limit
-            .map_or(day, |last| day.min(last))
-            .max(self.day);
+        let day = self.request_day(at);
         let model = model.filter(|model| self.model.as_deref() != Some(*model));
         if self.requests > 0 && (day != self.day || model.is_some()) {
             self.credit_reads();

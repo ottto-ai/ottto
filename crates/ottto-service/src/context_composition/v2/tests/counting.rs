@@ -306,3 +306,63 @@ fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
     assert_eq!(posted["units"][0]["requests"], 2);
     env.cleanup();
 }
+
+#[test]
+fn skills_cache_full_repair_and_restart_at_end_retain_the_file_keys() {
+    let env = Env::new("cache-repair");
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    let mut uploader = enabled();
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(Source::Claude, now, Some(&mut uploader));
+    let mut lines = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"start"})];
+    lines.extend(claude_turn(&env.cwd(), now.date(), 2));
+    lines[2]["message"]["usage"] = json!({"input_tokens":10});
+    lines[2]["message"]["diagnostics"] = json!({"cache_miss_reason":{
+        "type":"model_changed","cache_missed_input_tokens":10
+    }});
+    append_records(&path, &lines);
+    env.run(Source::Claude, now, Some(&mut uploader));
+    let keys = || {
+        env.scope(Source::Claude).files["session.jsonl"]
+            .parse
+            .cache_counted
+            .clone()
+    };
+    let original = keys();
+    assert_eq!(original.len(), 1);
+    rewrite_by_rename(&path, &claude_turn(&env.cwd(), now.date(), 3));
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
+    assert_eq!(stats.bytes_repair, fs::metadata(&path).unwrap().len());
+    assert_eq!(keys(), original);
+
+    let mut scope = env.scope(Source::Claude);
+    let manifest = scope_path(&env.state, Source::Claude, &scope.scope_id);
+    let cp = scope.files.get_mut("session.jsonl").unwrap();
+    let mut encoded = json!(&cp.parse);
+    encoded["open"] = json!([[1, "future", "future", null, 1]]);
+    cp.parse = serde_json::from_value(encoded).unwrap();
+    scope.generation += 1;
+    scope
+        .save_shard(
+            &manifest,
+            super::super::scope::shard_id("session.jsonl"),
+            scope.generation,
+            |_, _| {},
+        )
+        .unwrap();
+    super::super::scope::save_scope(&manifest, Source::Claude, &scope, &mut 0).unwrap();
+    lines[2]["message"]["id"] = json!("skipped");
+    append_records(&path, &lines);
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
+    assert_eq!(
+        (
+            stats.checkpoint_restarts,
+            stats.bytes_new,
+            stats.bytes_repair
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(keys(), original);
+    env.cleanup();
+}

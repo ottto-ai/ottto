@@ -21,8 +21,9 @@ use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
-use crate::context_counter::{CallStatus, Key, Usage};
+use crate::context_counter::{CacheChange, CallStatus, Key, Usage};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
@@ -131,6 +132,116 @@ fn split_weight(text: u64, images: u64, tool_search: bool) -> u64 {
     u64::try_from(weight).unwrap_or(text.saturating_add(images))
 }
 
+/// Each reply counted once per file by the money code's own key. Diagnostic
+/// sizes never enter usage. Only materialize the small fields money reads.
+fn cache_change(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    line: &ClaudeLine,
+    message: &MessageView,
+) {
+    let Some(diagnostics) = message.diagnostics.value() else {
+        return;
+    };
+    let reason = &diagnostics["cache_miss_reason"];
+    let Some(kind) = reason
+        .get("type")
+        .filter(|v| v.is_string())
+        .and_then(|v| CacheChange::deserialize(v).ok())
+    else {
+        return;
+    };
+    let usage = if message.usage.is_present() {
+        message.usage.value()
+    } else if line.usage.is_present() {
+        line.usage.value()
+    } else {
+        line.payload
+            .value()
+            .and_then(|mut payload| payload.get_mut("usage").map(Value::take))
+    };
+    let fields = serde_json::json!({
+        "message": {"id": message.id.str(), "usage": usage},
+        "requestId": line.request_id.str(),
+        "request_id": line.request_alias.str(),
+    });
+    let Some(key) = crate::snapshots::claude_cache_reply(&fields) else {
+        return;
+    };
+    let tokens = reason["cache_missed_input_tokens"].as_u64();
+    let record = state.counts.last_mut().unwrap();
+    if let Some(id) = key.as_ref() {
+        if state.cache_counted.contains(id) {
+            return;
+        }
+        if let Some(&pending) = state.cache_missing.get(id) {
+            if let Some(tokens) = tokens {
+                record.supply_size(pending, tokens, out.sink.generation);
+                state.cache_missing.remove(id);
+                state.cache_counted.insert(id.clone());
+            }
+            return;
+        }
+    }
+    let (generation, day) = record.cache_change(kind, tokens);
+    #[cfg(test)]
+    {
+        state.cache_credit = Some(key.clone());
+    }
+    if tokens.is_none() {
+        out.stats.cache_missing_sizes += 1;
+    }
+    if let Some(key) = key {
+        if tokens.is_some() {
+            state.cache_counted.insert(key);
+        } else {
+            state.cache_missing.insert(key, (generation, day, kind));
+        }
+    }
+}
+
+fn skill_key(tool: &str) -> Key {
+    Key("skill_file".into(), Some(tool.into()), None, None)
+}
+
+/// Only explicit, consistent evidence can name a call. Rejections and
+/// ambiguous results stay in the generic Skill total.
+fn skill_result(
+    skill: &str,
+    result: Raw,
+    error: Raw,
+    rejected: bool,
+    labels: bool,
+) -> (Option<Key>, CallStatus) {
+    let result = result.value().unwrap_or_default();
+    let success = result["success"].as_bool();
+    let failed = error.bool() == Some(true) || success == Some(false);
+    let status = if failed && !rejected {
+        CallStatus::Failed
+    } else {
+        CallStatus::Ok
+    };
+    let mismatch = result.get("commandName").is_some_and(|command| {
+        command
+            .as_str()
+            .and_then(|s| kinds::names::skill_name(s, true))
+            .as_deref()
+            != Some(skill)
+    });
+    if rejected
+        || mismatch
+        || (error.is_present() && error.bool().is_none())
+        || (failed && success == Some(true))
+        || (!failed && success != Some(true))
+    {
+        return (None, status);
+    }
+    (
+        Some(skill_key(kinds::names::skill_tool(skill, labels))),
+        status,
+    )
+}
+
 /// Handle one Claude Code line.
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     if claude_never_counted(line) {
@@ -228,7 +339,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     if compacted || line_type == "summary" {
         state.open.clear();
     }
-    if compacted {
+    if compacted && !copied {
         out.stats.unanswered_calls += state.close_calls();
         let pre_tokens = view
             .compact_metadata
@@ -255,6 +366,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             new_request = true;
         }
         state.last_assistant = LastAssistant::Id(id);
+        if reply && counted {
+            state.skill_links.clear();
+        }
         if reply && let Some(w) = out.counter(state, copied) {
             if counted {
                 let model = message.as_ref().and_then(|m| m.model.str());
@@ -271,6 +385,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         if reply {
             out.suspect_request(state, copied);
         }
+    }
+    if reply && let Some(message) = &message {
+        cache_change(out, state, &view, message);
     }
     let author = if state.agent_author || view.is_sidechain.bool() == Some(true) {
         Author::Agent
@@ -333,7 +450,30 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             w.reply_item(key, tokens_for_chars(chars));
         }
         let Some(id) = id else { continue };
+        if (copied || synthetic || line_type == "api-request-blob" || (window && !reply))
+            && (name == "Skill"
+                || state
+                    .open_calls
+                    .get(id.as_ref())
+                    .is_some_and(|c| c.skill.is_some()))
+        {
+            continue;
+        }
+        if reply {
+            state.skill_links.remove(id.as_ref());
+        }
         state.open_call(id.as_ref().into(), class, labels);
+        if reply
+            && name == "Skill"
+            && let Some(call) = state.open_calls.get_mut(id.as_ref())
+        {
+            call.skill = Some(
+                input["skill"]
+                    .as_str()
+                    .and_then(|s| kinds::names::skill_name(s, labels))
+                    .unwrap_or_else(|| "Skill".into()),
+            );
+        }
         if let Some(command) = command
             && let Some(call) = state.open_calls.get_mut(id.as_ref())
         {
@@ -367,18 +507,28 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 has_result = true;
                 // A result whose call is not in the file: the classifier's
                 // class for a call with no name.
-                let (call, command, origin_labels) = block
-                    .tool_use_id
-                    .str()
-                    .and_then(|id| state.open_calls.remove(id.as_ref()))
-                    .map(|call| (call.class, call.command, call.labels))
-                    .unwrap_or_else(|| (kinds::claude_tool(&ctx, "", &Value::Null), None, false));
+                let id = block.tool_use_id.str();
+                let (call, command, origin_labels, skill) = id
+                    .as_deref()
+                    .filter(|id| {
+                        window || state.open_calls.get(*id).is_none_or(|c| c.skill.is_none())
+                    })
+                    .and_then(|id| state.open_calls.remove(id))
+                    .map(|call| (call.class, call.command, call.labels, call.skill))
+                    .unwrap_or_else(|| {
+                        (
+                            kinds::claude_tool(&ctx, "", &Value::Null),
+                            None,
+                            false,
+                            None,
+                        )
+                    });
                 let (chars, images) = content_chars_and_images(block.content, rule);
                 let tokens = tokens_for_chars(chars);
                 // Split over the call's shares (a command's segments, a read
                 // of several files).
                 let cells = kinds::codex_cell(&call, &[], tokens);
-                if window && let Some(w) = out.counter(state, copied) {
+                if window {
                     // Not failed: the user turned the call down (second form: typed).
                     let rejected = view
                         .permission_decision
@@ -390,17 +540,44 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         Some(true) if !rejected => CallStatus::Failed,
                         _ => CallStatus::Ok,
                     };
-                    let search = call.tool.as_str() == "ToolSearch";
-                    let weight = split_weight(tokens, images.tokens, search);
                     let key = result_key(&call, labels && origin_labels, command, images.count);
-                    w.tool_result_weighted(
-                        None,
-                        [(key, tokens.saturating_add(images.tokens), weight)],
-                        status,
-                        persisted_output(block.content, tokens),
-                        false,
-                        images.count,
-                    );
+                    let hidden = persisted_output(block.content, tokens);
+                    let length = tokens.saturating_add(images.tokens);
+                    if let (Some(skill), Some(id)) = (skill, id) {
+                        let (named, status) = skill_result(
+                            &skill,
+                            view.tool_use_result,
+                            block.is_error,
+                            rejected,
+                            labels && origin_labels,
+                        );
+                        if status == CallStatus::Ok
+                            && let Some(Key(_, Some(tool), ..)) = &named
+                        {
+                            state.skill_links.insert(id.as_ref().into(), tool.clone());
+                        }
+                        if let Some(w) = out.counter(state, copied) {
+                            w.tool_result_keyed(
+                                named,
+                                [(key, length)],
+                                status,
+                                hidden,
+                                false,
+                                images.count,
+                            );
+                        }
+                    } else if let Some(w) = out.counter(state, copied) {
+                        let search = call.tool.as_str() == "ToolSearch";
+                        let weight = split_weight(tokens, images.tokens, search);
+                        w.tool_result_weighted(
+                            None,
+                            [(key, length, weight)],
+                            status,
+                            hidden,
+                            false,
+                            images.count,
+                        );
+                    }
                 }
                 out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
             }
@@ -434,16 +611,25 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     None => user_text.chars(),
                 };
                 let slot = Slot::plain(kind, part);
-                out.record(
-                    state,
-                    day,
-                    slot,
-                    tokens_for_chars(chars),
-                    0,
-                    None,
-                    ts_secs,
-                    copied,
-                );
+                let tokens = tokens_for_chars(chars);
+                let linked = if window
+                    && line_value["isMeta"] == true
+                    && !view.is_compact_summary.truthy()
+                {
+                    line_value["sourceToolUseID"]
+                        .as_str()
+                        .and_then(|id| state.skill_links.remove(id))
+                } else {
+                    None
+                };
+                if let Some(tool) = linked
+                    && let Some(w) = out.counter(state, copied)
+                {
+                    w.entered(skill_key(kinds::names::skill_tool(&tool, labels)), tokens);
+                    out.composition(state, day, slot, tokens, 0, None, ts_secs, copied);
+                } else {
+                    out.record(state, day, slot, tokens, 0, None, ts_secs, copied);
+                }
             }
         }
     }

@@ -57,6 +57,8 @@ pub(super) struct LineStats {
     /// Claude requests an hour or more older than the newest time read in
     /// their file: history written into it again (`replay`). Counted only.
     pub(super) replay_suspect_requests: u64,
+    #[cfg_attr(test, serde(default, skip))]
+    pub(super) cache_missing_sizes: u64,
 }
 
 /// How the file paths a transcript names become the names kept in state:
