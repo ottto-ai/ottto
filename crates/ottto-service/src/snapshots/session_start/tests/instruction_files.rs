@@ -133,18 +133,20 @@ fn real_opening_files_never_use_the_empty_key() {
     assert!(!state.files.contains_key(""));
 }
 
-/// [behaviour] The first request closes the window even before its response.
+/// [regress] Only the list closes at request one. The other fields match
+/// the v0.1.292 fixture even if the attachment follows the request.
 #[test]
 fn late_and_duplicate_instruction_attachments_are_ignored() {
     let dir = crate::test_scratch::ScratchDir::new("late-list");
     let path = dir.join("opening.jsonl");
-    for early in [false, true] {
+    let mut legacy = Value::Null;
+    for early in [true, false] {
         let mut rows = claude_fixture_lines();
         let mut late = rows.remove(0);
         if early {
             rows.insert(0, late.clone());
         }
-        late["attachment"]["files"] = json!([{"path":"AGENTS.md"}]);
+        late["attachment"]["files"][0]["path"] = json!("AGENTS.md");
         let first = rows.iter().position(|r| r["type"] == "assistant").unwrap();
         rows.insert(first, late.clone());
         rows.insert(first + 2, late);
@@ -161,8 +163,15 @@ fn late_and_duplicate_instruction_attachments_are_ignored() {
                 wire["instruction_files"]["entries"],
                 json!([{"role":"project"},{"role":"unknown"}])
             );
+            legacy = wire;
+            legacy.as_object_mut().unwrap().remove("instruction_files");
         } else {
             assert!(wire.get("instruction_files").is_none());
+            assert_eq!(wire["instruction_load_cut"], false);
+            assert_eq!(wire["start_chars_memory"], 8);
+            assert_eq!(wire["start_chars_instructions"], 75);
+            assert_eq!(wire["opening_files"][0]["instruction_segments"], 2);
+            assert_eq!(wire, legacy);
         }
     }
 }

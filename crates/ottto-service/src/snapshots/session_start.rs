@@ -1132,12 +1132,12 @@ impl SessionStartState {
     ) {
         let request = responses as u8 + 1;
         match str_at(attachment, "type") {
-            Some("instructions")
-                if responses == 0 && !self.parts_closed && self.memory_units.is_none() =>
-            {
+            Some("instructions") if responses == 0 && self.memory_units.is_none() => {
                 let list = attachment.get("files").and_then(Value::as_array);
                 let files = list.map_or(&[][..], Vec::as_slice);
-                let mut entries = Vec::with_capacity(files.len());
+                // Only the list closes at request one. The text, memory and
+                // cut flag still accept the first attachment until response one.
+                let mut entries = (!self.parts_closed).then(|| Vec::with_capacity(files.len()));
                 let total = files
                     .iter()
                     .map(|file| str_at(file, "content").map_or(0, str::len) + 1)
@@ -1146,7 +1146,9 @@ impl SessionStartState {
                 let mut memory = 0;
                 let mut cut = false;
                 for file in files {
-                    entries.push(Entry::from_file(file));
+                    if let Some(entries) = &mut entries {
+                        entries.push(Entry::from_file(file));
+                    }
                     let content = str_at(file, "content").unwrap_or("");
                     if str_at(file, "type") == Some("AutoMem") {
                         memory += units(content);
@@ -1154,8 +1156,10 @@ impl SessionStartState {
                     }
                     self.instructions_capped |= !push_capped(&mut held, content);
                 }
-                if list.is_some() {
-                    self.files.insert(String::new(), Entry::fact(&entries));
+                if let Some(entries) = entries {
+                    // A missing array on an early attachment means not_recorded.
+                    let fact = list.map(|_| Entry::fact(&entries)).unwrap_or_default();
+                    self.files.insert(String::new(), fact);
                 }
                 self.instructions = Some(held);
                 self.memory_units = Some(memory);
@@ -2216,9 +2220,7 @@ impl SessionStartState {
         // Only beside a start that is sent without them: neither a chart
         // position, a token field nor roster-only evidence makes one.
         if start != SnapshotSessionStart::default() {
-            // An attachment or a prelude is evidence about instructions.
-            // Leave starts with neither (including version-only starts) alone.
-            if self.instruction_load_cut.is_some() || self.codex_prelude.is_some() {
+            if instructions.is_some() || self.codex_prelude.is_some() {
                 start.instruction_files = Some(InstructionFiles::pending(instructions));
             }
             // A later build's sealed start, kept opaque, is that build's to
