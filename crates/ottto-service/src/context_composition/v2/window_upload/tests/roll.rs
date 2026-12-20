@@ -403,3 +403,24 @@ fn reservations_belong_to_one_gate_and_one_published_record() {
     assert!(ack.ids.is_empty());
     assert!(ack.id_gate.is_none());
 }
+
+#[test]
+fn inactive_reads_do_not_cover_a_reserved_tail() {
+    for mode in [Mode::Forward, Mode::Full, Mode::RestartAtEnd] {
+        let (mut index, mut state) = counted();
+        let r = &mut state.counts[0];
+        r.window = None;
+        let mut ack = UploadAck {
+            ids: vec![(file_key(KEY), r.generation, r.start, 8, 60)],
+            id_gate: Some(index.gate.binding()),
+            ..Default::default()
+        };
+        index
+            .begin_counts(Some((&ack, KEY)), &mut state, mode, 30, 60, None, 2, 101)
+            .unwrap();
+        state.counts.last_mut().unwrap().advance(60);
+        assert_eq!(state.counts[0].through, 30);
+        ack.cover(KEY, &state.counts);
+        assert_eq!(ack.ids.len(), 1);
+    }
+}

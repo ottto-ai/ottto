@@ -643,3 +643,51 @@ fn published_successor_cleans_up_after_a_crash_before_final_ack_and_index() {
     assert!(index.owed_windows.is_empty());
     env.cleanup();
 }
+
+#[test]
+fn absent_short_prefix_keeps_its_window_when_a_shard_neighbour_changes() {
+    let (env, mut receiver, now, path) = setup("cold-short-prefix");
+    let prefix = fs::metadata(&path).unwrap().len();
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now.unix_timestamp() as u64))
+        .unwrap();
+    harvest::tests::set_fail_scope_commit(true);
+    env.run(SOURCE, now, Some(&mut receiver));
+    harvest::tests::set_fail_scope_commit(false);
+    assert_eq!(receiver.unit(0)["requests"], 2);
+    window_upload::tests::roll::limit_next_read(prefix);
+    env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(record(&env, KEY)["through"], prefix);
+    let away = env.state.join("absent");
+    fs::rename(&path, &away).unwrap();
+    let later = now + time::Duration::days(3);
+    let other = (0..10000)
+        .map(|n| format!("neighbour-{n}.jsonl"))
+        .find(|name| scope::shard_id(name) == scope::shard_id(KEY))
+        .unwrap();
+    write_records(
+        &env.root.join("p").join(other),
+        &as_session(claude_turn(&env.cwd(), later.date(), 4), "other"),
+    );
+    let neighbour = env.run(SOURCE, later, Some(&mut receiver));
+    assert_eq!(neighbour.files_read, 1);
+    assert!(env.scope(SOURCE).files[KEY].cold.is_none());
+    assert!(!record(&env, KEY)["window"].is_null());
+    fs::rename(&away, &path).unwrap();
+    let returned = env.run(SOURCE, later, Some(&mut receiver));
+    assert_eq!(returned.files_read, 1);
+    assert_eq!(returned.windows["duplicate"], 1);
+    let retry = receiver
+        .posts
+        .last()
+        .unwrap()
+        .iter()
+        .find(|u| u["file_key"] == receiver.unit(0)["file_key"])
+        .unwrap();
+    assert_eq!(retry["generation"], receiver.unit(0)["generation"]);
+    assert_eq!(retry["requests"], 2);
+    assert_eq!(receiver.requests(), 3);
+    env.cleanup();
+}

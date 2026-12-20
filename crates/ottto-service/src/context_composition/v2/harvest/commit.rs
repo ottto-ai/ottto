@@ -936,6 +936,7 @@ fn process_scope(
                     .clear(&mut checkpoint.parse.counts, &ack, caught_up);
             }
             if checkpoint.mtime.0 < cold_before
+                && !checkpoint.parse.counts.iter().any(|r| r.protected(&ack))
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
                 && checkpoint.compact(generation)
@@ -1412,7 +1413,7 @@ fn read_file(
         stats.session_writes.counted_bytes += end.offset.saturating_sub(checkpoint.offset);
     }
     if let Some(r) = state.counts.last_mut() {
-        r.through = r.through.max(end.offset);
+        r.advance(end.offset);
     }
     checkpoint.offset = end.offset;
     checkpoint.head = head;

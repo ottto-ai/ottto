@@ -1097,6 +1097,18 @@ impl Record {
         Ok(true)
     }
 
+    pub(super) fn protected(&self, ack: &UploadAck) -> bool {
+        ack.holds.contains_key(&self.generation) || ack.ids.iter().any(|id| id.1 == self.generation)
+    }
+
+    pub(super) fn advance(&mut self, offset: u64) {
+        // Repair, restart and disabled reads may retain an old generation
+        // without counting into it. Their parse cursor proves no coverage.
+        if self.limit.is_some() {
+            self.through = self.through.max(offset);
+        }
+    }
+
     pub(super) fn short(&self, key: &str, ack: &UploadAck, stats: &mut SourceStats) -> bool {
         let short = ack
             .holds
@@ -1185,7 +1197,7 @@ impl Index {
             }
             let start = if from_zero { 0 } else { end };
             let reserved = recovery.and_then(|(ack, file)| {
-                if ack.ids.is_empty() || ack.id_gate != Some(gate.binding()) {
+                if !forward || ack.ids.is_empty() || ack.id_gate != Some(gate.binding()) {
                     return None;
                 }
                 let file = file_key(file);
@@ -1233,6 +1245,11 @@ impl Index {
         if !r.from_zero && r.start == 0 && r.through == 0 && r.units.is_empty() {
             r.start = end;
             r.through = end;
+            return Ok(());
+        }
+        // A previously closed window cannot recount a reserved tail, even
+        // if a later compaction could start a new window in this read.
+        if r.window.is_none() && recovery.is_some_and(|(ack, _)| r.protected(ack)) {
             return Ok(());
         }
         let limit = gate.day(&r.destination) + 1;
