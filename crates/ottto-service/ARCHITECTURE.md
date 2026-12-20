@@ -882,12 +882,18 @@ A later verification failure leaves those writes counted. For each ordinary
 shard save the estimate includes only `counts_shared_uncompressed`, the
 JSON length of its nonempty counts arrays. For each masking or consent
 rewrite it includes only the packed shard size in `session_shards`. It also
-includes `frozen_uncompressed` and `receipts_uncompressed` (the frozen arrays
-and the remaining JSON in the acknowledgement's windows map), plus install
-and clock file lengths. Shared zstd frames have no compressed field boundaries.
+includes `receipts_uncompressed` (the JSON in the acknowledgement's windows
+map), plus install and clock file lengths. `frozen_uncompressed` stays zero
+because projected pieces live only in memory. Shared zstd frames have no
+compressed field boundaries.
 `counts_all_uncompressed` includes counts in both kinds of shard saves and
 `ack_packed` covers whole compressed acknowledgements containing windows.
 Both are diagnostics outside the sum.
+
+`upload_cpu_ms` covers the sender through its final receipt save.
+`counted_bytes` measures the forward byte range on reads that fed the
+counter, including any prefix before the window opened. `read_cpu_ms_est`
+estimates read CPU at 0.5 ms per MB of that range.
 
 Counting off can still charge an install, reset or settings change and
 ordinary saves carrying earlier counts or receipts. The first source reached
@@ -950,9 +956,9 @@ read, write, cleanup and sync errors. An unreadable mark stays untouched.
 Ordinary composition and sampling continue. For the rest of the run, even
 if a later sample succeeds, both products defer new label confirmations
 and mask custom names on session-day reads and uploads.
-If an earlier attempt froze readable names, the sender waits for a fresh
-hint and freezes a higher revision with those names masked. Existing
-confirmation times survive the sampling error.
+Before sending under an unreadable clock, the sender persists the mask in
+the affected checkpoints so a lost response cannot expose names on retry.
+The installation keeps its confirmation times.
 
 At first confirmation, the worker caps the mark in memory at the confirming
 hint's server time plus 24 hours after checking the source, binding and gate.
@@ -979,6 +985,8 @@ regardless of readable labels. Counting continues
 at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
+A withheld receipt from an older writer invalidates the record's label
+confirmation before counting or sending, including on subsequent days.
 Before staging replacements under the worker lease, it removes unpublished
 shards newer than every generation referenced by the current manifest.
 
@@ -986,11 +994,44 @@ The discovery index tracks scopes with outstanding units, including absent
 files. A manifest ahead of the index rebuilds this obligation. Only a proven
 first read from byte zero after consent can replace lower generations. Other
 generations start at a positive boundary and join at an owned compaction.
-Each scope's committed marker also reserves the highest wire revision used
-by a pass before the upload receipt freezes projected pieces. A lost receipt
-or a change in masking or folder proof gets a higher revision. Receipts settle
-only when every piece has a final answer. Seven-day detail lists stop on the
-next pass after a complete accepted revision.
+
+Each publication adds changed session-day shards to the scope's outstanding
+set. The sender loads the manifest without totals and reads only those
+shards. A missing, empty or invalid set, a generation or label mismatch,
+or an unknown or conflicting receipt owner triggers a scan of every shard
+in that scope and increments `full_scan` once. The label check includes
+the destination and both confirmation timestamps. A change also brings
+settled scopes back for masking.
+
+Receipts in unvisited shards survive a partial scan. Unresolved receipts
+keep their owning shards in the next set. The sender narrows the set only
+after saving any receipt changes. It skips revisions outside the positive
+signed 64-bit range and every copy of a duplicate day key. Each skipped key
+counts once in `bad_day` per visit. Its receipt retains withholding and wire
+history without scheduling another visit.
+
+Before the first POST, the sender removes any legacy cached pieces from the
+saved acknowledgement and reserves the highest outgoing revision in the
+scope's committed marker. Each new attempt uses a fresh hint and rebuilds
+every piece above the marker and all saved wire revisions.
+Transport retries within a POST reuse the same bytes.
+Receipts settle only when every piece has a final answer. A pending reply
+keeps its request day available for later measurement or close. Seven-day detail
+lists stop on the next pass after a complete accepted revision.
+
+Ordinary pins and upload debt recover even if creating the first marker
+fails. `markers_created` counts successful first writes. The sender waits
+for a marker, and recovery checks for prior uploads before creating one.
+A failed first-marker check or write on an indexed scope is recorded before
+publishing new counts. The next pass retries without rebuilding matching pins.
+With a valid index, an isolated directory entry error allows pinned files and
+new files resolved to known scopes to proceed. Files with uncertain ownership
+count in `files_deferred` and the discovery boundary stays in place.
+An incomplete directory listing cannot establish a first install or reset.
+During session-day upload, an unreadable shard increments `shard_failed`
+and stays owed with its receipts intact. Eligible days in readable shards
+still send. If a readable shard claims a key owned by the unreadable shard,
+that key waits until both copies can be checked.
 
 ## Hot and cold state
 
