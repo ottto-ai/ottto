@@ -394,6 +394,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let weight = split_weight(tokens, images.tokens, search);
                     let key = result_key(&call, labels && origin_labels, command, images.count);
                     w.tool_result_weighted(
+                        None,
                         [(key, tokens.saturating_add(images.tokens), weight)],
                         status,
                         persisted_output(block.content, tokens),
