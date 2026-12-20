@@ -423,7 +423,15 @@ impl Drop for Lend {
     fn drop(&mut self) {
         let slot = LENT.take();
         if self.park {
-            PARKED.set(slot);
+            // The next read gets the retry budget a fresh slot has; a healthy
+            // meter stays built.
+            PARKED.set(slot.map(|mut slot| {
+                slot.rebuilds = 0;
+                if matches!(slot.state, SlotState::Failed) {
+                    slot.state = SlotState::Unbuilt;
+                }
+                slot
+            }));
         }
     }
 }

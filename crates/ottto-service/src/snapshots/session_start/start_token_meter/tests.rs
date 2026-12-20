@@ -297,6 +297,30 @@ fn a_composition_pass_builds_one_meter_for_all_its_reads() {
     assert_eq!(with_built(|built| built[0].load(Relaxed)), 0);
 }
 
+#[test]
+fn a_failed_read_does_not_disable_later_reads_of_the_pass() {
+    let pass = PassMeter::open();
+    let read = Lend::for_composition().expect("no lend is open");
+    LENT.with(|lent| {
+        let mut lent = lent.borrow_mut();
+        let slot = lent.as_mut().expect("the pass slot is lent");
+        slot.state = SlotState::Failed;
+        slot.rebuilds = MAX_REBUILDS;
+    });
+    assert_eq!(count("hello world"), None);
+    drop(read);
+    let read = Lend::for_composition().expect("no lend is open");
+    LENT.with(|lent| assert_eq!(lent.borrow().as_ref().map(|slot| slot.rebuilds), Some(0)));
+    assert_eq!(
+        count("hello world"),
+        Some(2),
+        "the next read counts as fresh"
+    );
+    drop(read);
+    drop(pass);
+    assert_eq!(with_built(|built| built[0].load(Relaxed)), 0);
+}
+
 const DEFERRED_BLOCK: &str =
     "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>";
 
