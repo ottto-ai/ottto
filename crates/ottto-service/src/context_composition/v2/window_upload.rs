@@ -1753,6 +1753,14 @@ impl SourceStats {
     }
 }
 
+fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
+    #[cfg(test)]
+    if tests::roll::FAIL_ACK.take() {
+        return Err(io::Error::other("receipt save"));
+    }
+    ack.save(file)
+}
+
 struct Delivery {
     ack: UploadAck,
     queue: Vec<(String, usize)>,
@@ -1882,7 +1890,10 @@ impl Sender<'_> {
             .values()
             .map(|a| a.wire_revision.unwrap_or(a.revision))
             .fold(read_json::<u64>(&marker)?.ok_or(())?, u64::max);
-        let dirty = ack.windows.values().any(|a| a.legacy.is_some());
+        // A rollback after the first higher piece must not reuse an older split.
+        if ack.windows.values().any(|a| a.legacy.is_some()) {
+            stats.record_ack(save_receipts(&ack, &file).map_err(|_| ())?);
+        }
         let mut staged = Projections {
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
@@ -1891,7 +1902,7 @@ impl Sender<'_> {
                 queue: Vec::new(),
                 owed: BTreeSet::new(),
                 waiting: false,
-                dirty,
+                dirty: false,
             },
         };
         let mut replacement = None;
@@ -2170,14 +2181,7 @@ pub(super) fn send(
             }
         }
         if delivery.dirty {
-            let save = || {
-                #[cfg(test)]
-                if tests::roll::FAIL_ACK.take() {
-                    return Err(io::Error::other("receipt save"));
-                }
-                delivery.ack.save(&ack_path(&run.state_dir, source, &id))
-            };
-            match save() {
+            match save_receipts(&delivery.ack, &ack_path(&run.state_dir, source, &id)) {
                 Ok(write) => {
                     stats.record_ack(write);
                     #[cfg(test)]

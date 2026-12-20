@@ -764,3 +764,52 @@ fn zero_revision_or_duplicate_unit_keeps_scope_owed_without_reserving() {
         assert_eq!(read_json::<u64>(&marker).unwrap(), Some(1));
     }
 }
+
+#[test]
+fn rollback_after_one_higher_piece_cannot_reuse_legacy_split_cache() {
+    let mut e = Example::new(|r| {
+        r.units.insert(10, (7, rows(11000, 56)));
+    });
+    let r = saved_record(&e);
+    let key = format!("a/{}/10", r.generation);
+    let mut receipt = Receipt {
+        revision: 7,
+        wire_revision: Some(7),
+        ..Default::default()
+    };
+    receipt.freeze(&r, &r.units[&10].1, KEY, &info()).unwrap();
+    assert!(receipt.frozen.len() > 1);
+    let mut legacy = json!(UploadAck::default());
+    legacy["windows"][&key] = json!(receipt);
+    legacy["windows"][&key]["frozen"] = json!(receipt.frozen);
+    let reusable = |a: &Value| {
+        a["revision"] == 7
+            && a["withheld"] == false
+            && a["folder"].is_null()
+            && a["frozen"]
+                .as_array()
+                .is_some_and(|pieces| !pieces.is_empty())
+    };
+    assert!(reusable(&legacy["windows"][&key]));
+    let path = ack_path(&e.dir, SOURCE, SCOPE);
+    write_json(&path, &legacy).unwrap();
+    let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+    write_json(&marker, &7u64).unwrap();
+
+    FAIL_ACK.set(true);
+    assert_eq!(e.run(false).windows["scope_failed"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert_eq!(read_json::<u64>(&marker).unwrap(), Some(7));
+    // Interrupt after the first POST, before settlement can save anything.
+    SWITCH.set(Some(true));
+    assert_eq!(e.run(false).windows["fenced"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert_eq!(e.relay.bodies[0]["units"].as_array().unwrap().len(), 1);
+    assert_eq!(e.relay.bodies[0]["units"][0]["revision"], 8);
+    let saved = read_json::<Value>(&path).unwrap().unwrap();
+    let prior = &saved["windows"][&key];
+    assert!(!reusable(prior));
+    assert!(prior.get("frozen").is_none());
+    assert_eq!(prior["wire_revision"], 7);
+    assert_eq!(prior["answered"], false);
+}
