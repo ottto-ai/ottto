@@ -695,7 +695,9 @@ pub(super) fn run_source_inner(
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
-        stats.first_install_saved = first_run;
+        // A forward-only install can spend its deadline in discovery
+        // without reaching a timed read that would set cut.
+        stats.first_install_saved_in_time = first_run && Instant::now() < run.deadline;
         // Keep the durable installation witness: a missing index is a reset.
     }
 

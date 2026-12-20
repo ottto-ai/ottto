@@ -904,6 +904,33 @@ fn no_source_run_cannot_arm_a_followup() {
 }
 
 #[test]
+fn last_index_saved_after_deadline_cannot_arm_a_followup_even_without_a_cut() {
+    let env = Env::uninstalled("composition-late-index");
+    let now = base_now();
+    let mut pass = reserve(&env, now, "a").unwrap();
+    let mut run = Run {
+        clock: &env.clock,
+        state_dir: env.state.clone(),
+        now,
+        deadline: Instant::now(),
+        resolver: &mut FolderResolver::default(),
+        repair_left: 0,
+        repair_budget: REPAIR_BYTES_PER_DAY,
+        large_turn: None,
+        large_set_aside: None,
+        start_verdicts: Default::default(),
+    };
+    let stats = run_source(&mut run, Source::Claude, &[], None);
+    assert!(harvest::index_path(&env.state, Source::Claude).is_file());
+    assert!(!stats.cut);
+    assert!(!stats.first_install_finished());
+    pass.source_finished(&stats);
+    pass.finish(&env.state).unwrap();
+    assert!(saved_run(&env).first_followup.is_none());
+    env.cleanup();
+}
+
+#[test]
 fn a_cut_or_failed_source_prevents_a_followup_in_either_order() {
     let at = base_now();
     for failed_first in [true, false] {
