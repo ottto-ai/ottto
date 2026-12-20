@@ -225,9 +225,6 @@ impl RegistrationWake {
     pub(super) fn wait(&self, dir: &Path, deadline: Instant, floor: Instant) -> Wake {
         let mut pending = self.pending.lock().unwrap();
         let wake = loop {
-            if std::mem::take(&mut pending.history) {
-                return Wake::History;
-            }
             if std::mem::take(&mut pending.registration) {
                 drop(pending);
                 let missing = matches!(dir.join("run.json").try_exists(), Ok(false));
@@ -240,6 +237,9 @@ impl RegistrationWake {
             if now >= deadline {
                 break Wake::Hourly;
             }
+            if std::mem::take(&mut pending.history) {
+                return Wake::History;
+            }
             let mut next = deadline;
             if let Some(started) = pending.early {
                 if now >= floor {
@@ -247,7 +247,7 @@ impl RegistrationWake {
                 }
                 next = floor.min(deadline);
             }
-            if !pending.registration && !pending.history {
+            if !pending.registration {
                 pending = self.ready.wait_timeout(pending, next - now).unwrap().0;
             }
         };
@@ -911,9 +911,6 @@ pub(super) fn run_for_device(
         ));
         print_metrics(source, &stats, now);
     }
-    if worktrees.history {
-        return Ok(());
-    }
     reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
     match reservation.finish(&dir, namespace) {
         Ok(install) => worktrees.install = install,
@@ -943,6 +940,7 @@ pub(super) fn history_cutoff(
 
 pub(super) struct Reservation {
     pub(super) record: RunRecord,
+    save: bool,
     // Only the worker that created run.json can arm a follow-up.
     first_binding: Option<String>,
     installed: Vec<SnapshotSource>,
@@ -964,6 +962,9 @@ impl Reservation {
         dir: &Path,
         namespace: String,
     ) -> std::io::Result<Option<Install>> {
+        if !self.save {
+            return Ok(None);
+        }
         if !self.installed.is_empty() {
             self.record.first_followup = self.first_binding;
         }
@@ -1097,6 +1098,7 @@ pub(super) fn begin_run_for_binding(
     }
     Ok(Some(Reservation {
         record,
+        save: true,
         installed: Vec::new(),
         first_binding: if first_run {
             binding.map(str::to_owned)
@@ -1224,6 +1226,7 @@ impl WorktreeCache {
             record.repair_used = REPAIR_BYTES_PER_DAY;
             return Ok(Some(Reservation {
                 record,
+                save: false,
                 first_binding: None,
                 installed: Vec::new(),
             }));
@@ -1612,6 +1615,7 @@ fn walk(
                 && pin.start == pin.size
                 && metadata.len() >= pin.start
                 && pin.head.len == 0
+                && !pin.unscoped
                 && !pin.waiting
                 && !pin.restart_at_end
                 && !pin.quarantined

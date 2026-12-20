@@ -1284,8 +1284,8 @@ fn read_file(
     let size = metadata.len();
     let identity = file_identity(&metadata);
     let file_stamp = stamp(&metadata);
-    let history = item.found.history_end;
-    if history.is_some_and(|end| identity != item.found.identity || size < end) {
+    let history_end = item.found.history_end;
+    if history_end.is_some_and(|end| identity != item.found.identity || size < end) {
         return Ok(None);
     }
     // The scope keeps this checkpoint until the read succeeds.
@@ -1376,7 +1376,7 @@ fn read_file(
             let offset = match mode {
                 Mode::Full => 0,
                 Mode::RestartAtEnd => size,
-                Mode::Forward if history.is_some() => 0,
+                Mode::Forward if history_end.is_some() => 0,
                 Mode::Forward => pin_start.min(size),
             };
             let mut counts = Vec::new();
@@ -1398,7 +1398,7 @@ fn read_file(
             }
             let (mut state, head_bytes) = match restart_state {
                 Some(state) => (state, 0),
-                None if history.is_some() => {
+                None if history_end.is_some() => {
                     super::new_parse_state_before(source, &item.found.path, run.deadline)
                         .map_err(|_| ReadFailed)?
                 }
@@ -1429,7 +1429,7 @@ fn read_file(
         }
     };
 
-    if history.is_some()
+    if history_end.is_some()
         && run
             .start_verdicts
             .lookup(source.label(), &state.session, run.now.unix_timestamp())
@@ -1468,6 +1468,7 @@ fn read_file(
             window,
             generation,
         },
+        // Without a birth time (available on APFS), older Claude lines may count only as residency.
         copied_before: Some(checkpoint.created - COPIED_SLACK_SECS),
         fallback_day: window.today,
         stats: &mut stats.lines,
@@ -1498,7 +1499,7 @@ fn read_file(
             return Err(ReadFailed);
         }
     };
-    if let Some(required) = history {
+    if let Some(required) = history_end {
         // Only a complete prefix can hand off to forward reading. A partial
         // line beyond the original boundary can wait for the next pass.
         if end.cut

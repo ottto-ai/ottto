@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 use std::time::{Duration, Instant};
 use time::{Date, Month, OffsetDateTime};
 
@@ -829,13 +830,7 @@ impl Env {
             names_withheld: false,
         });
         fs::create_dir_all(&self.root).unwrap();
-        run_source(
-            &mut run,
-            source,
-            std::slice::from_ref(&self.root),
-            target,
-            None,
-        )
+        run_source(&mut run, source, from_ref(&self.root), target, None)
     }
 
     fn scope(&self, source: Source) -> super::scope::Scope {
@@ -1151,13 +1146,7 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
             large_set_aside: None,
             start_verdicts: Default::default(),
         };
-        let stats = run_source(
-            &mut run,
-            source,
-            std::slice::from_ref(&env.root),
-            None,
-            None,
-        );
+        let stats = run_source(&mut run, source, from_ref(&env.root), None, None);
         assert!(stats.cut);
         assert_eq!(
             (
@@ -1930,13 +1919,7 @@ fn scope_key_is_stable_across_worktrees() {
             large_turn: Some(Source::Claude),
             large_set_aside: None,
         };
-        run_source(
-            &mut run,
-            Source::Claude,
-            std::slice::from_ref(&env_root),
-            None,
-            None,
-        )
+        run_source(&mut run, Source::Claude, from_ref(&env_root), None, None)
     };
     // Installed before the session starts, so its transcript is new bytes.
     fs::create_dir_all(&env_root).unwrap();
@@ -2405,13 +2388,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
             large_turn: Some(Source::Claude),
             large_set_aside: None,
         };
-        run_source(
-            &mut run,
-            Source::Claude,
-            std::slice::from_ref(&root),
-            None,
-            None,
-        )
+        run_source(&mut run, Source::Claude, from_ref(&root), None, None)
     };
     // Installed before the main checkout's session starts (new bytes).
     fs::create_dir_all(&root).unwrap();
@@ -4524,13 +4501,7 @@ impl Env {
             large_turn: None,
             large_set_aside: None,
         };
-        run_source(
-            &mut run,
-            source,
-            std::slice::from_ref(&self.root),
-            None,
-            Some(cutoff),
-        )
+        run_source(&mut run, source, from_ref(&self.root), None, Some(cutoff))
     }
 }
 

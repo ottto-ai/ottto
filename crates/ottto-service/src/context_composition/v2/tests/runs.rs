@@ -1514,8 +1514,8 @@ fn history_wakes_coalesce_without_consuming_install_or_early_activity() {
         Wake::Early(at.unix_timestamp())
     );
     wake.history();
-    assert_eq!(wake.wait(&dir, start, start), Wake::History);
     assert_eq!(wake.wait(&dir, start, start), Wake::Hourly);
+    assert_eq!(wake.wait(&dir, deadline, start), Wake::History);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1549,6 +1549,7 @@ fn history_uses_saved_backlog_without_reserving_or_spending_the_followup() {
     );
     assert_eq!(pass.record.backlog["codex"], streak);
     pass.source_finished(Codex, &env.run(Source::Codex, at, None));
+    assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
     assert_eq!(fs::read(path).unwrap(), before);
     assert!(reserve(&env, at + time::Duration::hours(1), "a").is_some());
     env.cleanup();
@@ -1580,6 +1581,21 @@ fn history_follows_the_last_finished_tier_then_the_full_census_window() {
         Some((anchor - 60 * 86400, 123_000_000))
     );
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn history_skips_an_unchanged_pin_that_named_no_folder() {
+    let env = Env::uninstalled("composition-history-unscoped");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/s1.jsonl");
+    write_records(&path, &claude_turn("", now.date(), 1));
+    env.run(source, now, None);
+    record_opening_verdict(&env, source, &path, now, false);
+    let history = || env.history(source, now, "synthetic-destination", (0, 0));
+    assert_eq!(history().unscoped, 1);
+    assert_eq!(history().bytes_head, 0);
+    env.cleanup();
 }
 
 #[test]
