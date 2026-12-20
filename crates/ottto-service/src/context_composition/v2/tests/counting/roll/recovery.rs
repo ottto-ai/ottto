@@ -244,3 +244,20 @@ fn unreadable_scope_directory_does_not_advance_discovery() {
     assert_eq!(receiver.requests(), 1);
     env.cleanup();
 }
+
+#[test]
+fn obstructed_first_marker_recovers_without_rereading() {
+    let (env, mut receiver, now, _) = setup("blocked-marker");
+    let path = marker(&env);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let blocked = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(blocked.files_read, 1);
+    assert!(receiver.posts.is_empty());
+    fs::remove_dir(&path).unwrap();
+    let retry = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(retry.files_read, 0);
+    assert_eq!(retry.windows["markers_created"], 1);
+    assert_eq!(receiver.unit(0)["requests"], 1);
+    env.cleanup();
+}

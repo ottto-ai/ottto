@@ -462,6 +462,10 @@ pub(super) fn mark_committed(path: &Path, generation: u64, stats: &mut SourceSta
             stats.scopes_failed += 1;
             return false;
         }
+        if !matches!(fs::symlink_metadata(&committed), Err(e) if e.kind() == ErrorKind::NotFound) {
+            stats.scopes_failed += 1;
+            return false;
+        }
         match write_json(&committed, &generation) {
             Ok(bytes) => {
                 stats.state_bytes += bytes;

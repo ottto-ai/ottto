@@ -122,7 +122,7 @@ fn reconcile_pins(
                 || (!index.owed_windows.contains(&scope_id)
                     && !index.window_masks.contains_key(&scope_id)
                     && scope.files.values().all(|cp| cp.parse.counts.is_empty()));
-            if first && unused && matches!(marker.try_exists(), Ok(false)) {
+            if first && unused {
                 initialize_marker(index, &scope, &path, stats);
             } else {
                 index.owed_windows.insert(scope_id.clone());
