@@ -67,12 +67,23 @@ fn legacy_frozen_retry_rebuilds_above_every_wire_revision_and_strips_arrays() {
     let file = ack_path(&e.dir, SOURCE, SCOPE);
     let mut legacy = json!(UploadAck::default());
     legacy["windows"] = json!({
-        (key):{"answered":false,"revision":7,"wire_revision":7,"folder":null,"withheld":false,"invalid_build":null,"frozen":[{"old":true}]},
-        "a/other/11":{"answered":false,"revision":5,"wire_revision":99,"folder":null,"withheld":false,"invalid_build":"older"}
+        (key.clone()):{"answered":false,"revision":7,"wire_revision":7,"folder":null,"withheld":false,"invalid_build":null,"frozen":[{"old":true}]},
+        "a/other/11":{"answered":false,"revision":5,"wire_revision":99,"folder":null,"withheld":true,"invalid_build":"older"}
     });
     write_json(&file, &legacy).unwrap();
     let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
     write_json(&marker, &8u64).unwrap();
+    // Interrupt between the durable cache strip and the higher reservation.
+    FAIL_MARKER.set(true);
+    assert_eq!(e.run(false).windows["scope_failed"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert_eq!(read_json::<u64>(&marker).unwrap(), Some(8));
+    let mut expected = legacy;
+    expected["windows"][&key]
+        .as_object_mut()
+        .unwrap()
+        .remove("frozen");
+    assert_eq!(read_json::<Value>(&file).unwrap().unwrap(), expected);
     e.relay.fail_after = Some(1);
     e.run(false);
     let first = &e.relay.bodies[0]["units"][0];
@@ -289,6 +300,31 @@ fn owed_scope_reads_every_shard_without_totals() {
 
 #[test]
 fn previous_reader_loads_marker_and_metadata_only_receipt() {
+    use crate::context_composition::v2::{aggregate::Day, checkpoint::Pin};
+    #[derive(Default, Deserialize, Serialize)]
+    #[serde(default)]
+    struct PreviousIndex {
+        #[serde(skip)]
+        gate: Gate,
+        last_window_ms: u64,
+        #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+        owed_windows: std::collections::BTreeSet<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_check: Option<(u64, i64)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        window_check_era: Option<u64>,
+        schema: u32,
+        created: i64,
+        last_scan_started: Option<i64>,
+        files: BTreeMap<String, Pin>,
+        cwd_scopes: BTreeMap<String, String>,
+        scope_info: BTreeMap<String, ScopeInfo>,
+        scope_generations: BTreeMap<String, u64>,
+        scope_last_pinned: BTreeMap<String, Day>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        quarantined_scopes: BTreeMap<String, Day>,
+    }
+
     #[derive(Deserialize, Serialize)]
     struct PreviousReceipt {
         revision: u64,
@@ -325,4 +361,18 @@ fn previous_reader_loads_marker_and_metadata_only_receipt() {
     assert!(a.answered && a.frozen.is_empty());
     assert_eq!(a.wire_revision, Some(reserved));
     assert_eq!(reserved, 2);
+
+    // A reader without the pending-marker field still sees the scope's debt.
+    e.index.initializing_windows.insert("pending".into());
+    e.index.owed_windows.insert("pending".into());
+    let index = index_path(&e.dir, SOURCE);
+    write_json(&index, &e.index).unwrap();
+    let previous = read_json::<PreviousIndex>(&index).unwrap().unwrap();
+    assert!(!previous.gate.counting());
+    let mut expected = json!(e.index);
+    expected
+        .as_object_mut()
+        .unwrap()
+        .remove("initializing_windows");
+    assert_eq!(json!(previous), expected);
 }
