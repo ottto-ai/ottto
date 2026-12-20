@@ -3,6 +3,7 @@
 use super::super::checkpoint::{Backlog, RunRecord};
 use super::super::health::{self, HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
 use super::*;
+use crate::snapshots::SnapshotSource::{ClaudeCode, Codex};
 
 fn begin_run(dir: &Path, now: OffsetDateTime) -> anyhow::Result<Option<RunRecord>> {
     harvest::begin_run(dir, now, &Default::default())
@@ -860,8 +861,14 @@ fn first_install(env: &Env, at: OffsetDateTime) {
     assert_eq!(stats.files_checked, 0);
     assert!(stats.first_install_finished());
     reservation.record.repair_used = 123;
-    reservation.source_finished(&stats);
-    assert!(reservation.finish(&env.state).unwrap());
+    reservation.source_finished(ClaudeCode, &stats);
+    let install = reservation
+        .finish(&env.state, "here".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(install.started, at.unix_timestamp());
+    assert_eq!(install.namespace, "here");
+    assert_eq!(install.sources, [ClaudeCode]);
     assert_eq!(saved_run(env).first_followup.as_deref(), Some("a"));
 }
 
@@ -874,8 +881,8 @@ fn missing_account_prevents_arming_and_cancels_a_saved_followup() {
         .unwrap();
     let stats = env.run(Source::Claude, at, None);
     assert!(stats.first_install_finished());
-    pass.source_finished(&stats);
-    pass.finish(&env.state).unwrap();
+    pass.source_finished(ClaudeCode, &stats);
+    assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
     assert!(saved_run(&env).first_followup.is_none());
     env.cleanup();
 
@@ -895,10 +902,8 @@ fn missing_account_prevents_arming_and_cancels_a_saved_followup() {
 #[test]
 fn no_source_run_cannot_arm_a_followup() {
     let env = Env::uninstalled("composition-no-source");
-    reserve(&env, base_now(), "a")
-        .unwrap()
-        .finish(&env.state)
-        .unwrap();
+    let pass = reserve(&env, base_now(), "a").unwrap();
+    assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
     assert!(saved_run(&env).first_followup.is_none());
     env.cleanup();
 }
@@ -924,8 +929,8 @@ fn last_index_saved_after_deadline_cannot_arm_a_followup_even_without_a_cut() {
     assert!(harvest::index_path(&env.state, Source::Claude).is_file());
     assert!(!stats.cut);
     assert!(!stats.first_install_finished());
-    pass.source_finished(&stats);
-    pass.finish(&env.state).unwrap();
+    pass.source_finished(ClaudeCode, &stats);
+    assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
     assert!(saved_run(&env).first_followup.is_none());
     env.cleanup();
 }
@@ -949,14 +954,14 @@ fn a_cut_or_failed_source_prevents_a_followup_in_either_order() {
         partial.cut = true;
         assert!(!partial.first_install_finished());
         let order = if failed_first {
-            [&partial, &clean]
+            [(Codex, &partial), (ClaudeCode, &clean)]
         } else {
-            [&clean, &partial]
+            [(ClaudeCode, &clean), (Codex, &partial)]
         };
-        for stats in order {
-            pass.source_finished(stats);
+        for (source, stats) in order {
+            pass.source_finished(source, stats);
         }
-        pass.finish(&env.state).unwrap();
+        assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
         assert!(saved_run(&env).first_followup.is_none());
         assert!(reserve(&env, at + time::Duration::hours(1), "a").is_none());
         env.cleanup();
@@ -964,24 +969,29 @@ fn a_cut_or_failed_source_prevents_a_followup_in_either_order() {
 }
 
 #[test]
-fn empty_install_gets_one_hourly_pass_even_if_another_source_installs_then() {
-    let env = Env::uninstalled("composition-first-hour");
+fn neither_early_nor_hourly_followup_rearms_when_another_source_installs() {
     let at = base_now() + time::Duration::hours(1);
-    first_install(&env, at);
-    for minutes in [-120, -1, 0, 59] {
-        assert!(reserve(&env, at + time::Duration::minutes(minutes), "a").is_none());
+    for (minutes, early) in [(10, Some(at.unix_timestamp())), (60, None)] {
+        let env = Env::uninstalled("composition-first-hour");
+        first_install(&env, at);
+        for minutes in [-120, -1, 0, 59] {
+            assert!(reserve(&env, at + time::Duration::minutes(minutes), "a").is_none());
+        }
+        let next = at + time::Duration::minutes(minutes);
+        let mut pass =
+            harvest::begin_run_for_binding(&env.state, next, &env.clock, Some("a"), early)
+                .unwrap()
+                .unwrap();
+        assert_eq!(pass.record.repair_used, 123);
+        assert!(pass.record.first_followup.is_none());
+        let stats = env.run(Source::Codex, next, None);
+        assert!(stats.first_install_finished());
+        pass.source_finished(Codex, &stats);
+        assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
+        assert!(saved_run(&env).first_followup.is_none());
+        assert!(reserve(&env, next + time::Duration::hours(1), "a").is_none());
+        env.cleanup();
     }
-    let next = at + time::Duration::hours(1);
-    let mut pass = reserve(&env, next, "a").unwrap();
-    assert_eq!(pass.record.repair_used, 123);
-    assert!(pass.record.first_followup.is_none());
-    let stats = env.run(Source::Codex, next, None);
-    assert!(stats.first_install_finished());
-    pass.source_finished(&stats);
-    pass.finish(&env.state).unwrap();
-    assert!(saved_run(&env).first_followup.is_none());
-    assert!(reserve(&env, next + time::Duration::hours(1), "a").is_none());
-    env.cleanup();
 }
 
 #[test]
@@ -1027,8 +1037,8 @@ fn upgrade_and_corrupt_record_never_arm_even_for_a_new_source() {
         let mut pass = reserve(&env, at, "a").unwrap();
         let stats = env.run(Source::Claude, at, None);
         assert!(stats.first_install_finished());
-        pass.source_finished(&stats);
-        pass.finish(&env.state).unwrap();
+        pass.source_finished(ClaudeCode, &stats);
+        assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
         assert!(saved_run(&env).first_followup.is_none());
         env.cleanup();
     }
@@ -1043,8 +1053,8 @@ fn reset_cannot_arm_a_followup_when_run_record_is_missing() {
     let stats = env.run(Source::Claude, at, None);
     assert_eq!(stats.agent_resets, 1);
     assert!(!stats.first_install_finished());
-    pass.source_finished(&stats);
-    pass.finish(&env.state).unwrap();
+    pass.source_finished(ClaudeCode, &stats);
+    assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
     assert!(saved_run(&env).first_followup.is_none());
     env.cleanup();
 }
@@ -1077,16 +1087,82 @@ fn previous_run_reader_ignores_and_drops_the_optional_followup() {
 
 fn install_notice(at: OffsetDateTime) -> harvest::Install {
     harvest::Install {
-        started_ns: at.unix_timestamp_nanos(),
+        started: at.unix_timestamp(),
         finished_ns: (at + time::Duration::minutes(1)).unix_timestamp_nanos(),
         namespace: "here".into(),
-        sources: vec![crate::snapshots::SnapshotSource::Codex],
+        sources: vec![Codex],
+    }
+}
+
+#[test]
+fn install_reply_requires_a_successful_save_and_lists_every_finished_source() {
+    let at = base_now();
+    for fail in [false, true] {
+        let env = Env::uninstalled("composition-install-reply");
+        let mut pass = reserve(&env, at, "a").unwrap();
+        pass.source_finished(Codex, &env.run(Source::Codex, at, None));
+        pass.source_finished(ClaudeCode, &env.run(Source::Claude, at, None));
+        if fail {
+            // The existing record is a file, so saving under it must fail.
+            assert!(pass
+                .finish(&env.state.join("run.json"), "here".into())
+                .is_err());
+            assert!(saved_run(&env).first_followup.is_none());
+        } else {
+            let install = pass.finish(&env.state, "here".into()).unwrap().unwrap();
+            assert_eq!(install.sources, [Codex, ClaudeCode]);
+        }
+        env.cleanup();
+    }
+}
+
+#[test]
+fn worker_discards_a_stale_reply_and_skips_mapping_on_a_refused_early_request() {
+    let at = base_now();
+    let dir = scratch("composition-refused-request");
+    begin_run(&dir, at).unwrap().unwrap();
+    let input = serde_json::to_vec(&json!({
+        "seen": {}, "early": at.unix_timestamp(), "install": install_notice(at)
+    }))
+    .unwrap();
+    let mut cache = harvest::WorktreeCache::read_request(input.as_slice()).unwrap();
+    assert!(serde_json::to_value(&cache).unwrap()["install"].is_null());
+    let clock = Default::default();
+    let now = at + time::Duration::minutes(10);
+    assert!(cache
+        .reserve_or_map(&dir, now, &clock, Some("a"), |_| panic!("unexpected map"))
+        .unwrap()
+        .is_none());
+    // The request is consumed. The next ordinary idle wake still maps.
+    let mut mapped = false;
+    assert!(cache
+        .reserve_or_map(&dir, now, &clock, Some("a"), |_| mapped = true)
+        .unwrap()
+        .is_none());
+    assert!(mapped);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hourly_worker_needs_ten_minutes_of_margin_before_slot_end() {
+    let at = base_now() + time::Duration::hours(6);
+    let limit = at + time::Duration::minutes(50);
+    for (now, armed) in [
+        (limit - time::Duration::seconds(1), true),
+        (limit, false),
+        (at + time::Duration::minutes(59), false),
+    ] {
+        let wake = harvest::RegistrationWake::default();
+        assert_eq!(
+            wake.arm(install_notice(at), now, Instant::now()).is_some(),
+            armed
+        );
     }
 }
 
 #[test]
 fn only_activity_after_install_on_the_imported_destination_latches_until_ten_minutes() {
-    use crate::snapshots::SnapshotSource::{ClaudeCode, Codex, Pi};
+    use crate::snapshots::SnapshotSource::Pi;
     let dir = scratch("composition-latch");
     let at = base_now();
     begin_run(&dir, at).unwrap().unwrap();
@@ -1100,11 +1176,6 @@ fn only_activity_after_install_on_the_imported_destination_latches_until_ten_min
     for (source, destination, timestamp) in [
         (Codex, "here", at),
         (Codex, "here", at + time::Duration::minutes(1)),
-        (
-            Codex,
-            "here",
-            OffsetDateTime::now_utc() + time::Duration::hours(1),
-        ),
         (Codex, "away", active),
         (Pi, "here", active),
         (ClaudeCode, "here", active),
@@ -1150,7 +1221,6 @@ fn only_activity_after_install_on_the_imported_destination_latches_until_ten_min
 
 #[test]
 fn activity_before_tier_advance_is_not_replayed_when_the_tier_changes() {
-    use crate::snapshots::SnapshotSource::Codex;
     let dir = scratch("composition-tier");
     let at = base_now();
     let wake = harvest::RegistrationWake::default();
@@ -1176,12 +1246,15 @@ fn activity_before_tier_advance_is_not_replayed_when_the_tier_changes() {
     assert!(!harvest::first_day_imported(&dir, "away", Codex));
     let deadline = Instant::now() + Duration::from_millis(10);
     assert_eq!(wake.wait(&dir, deadline, floor), harvest::Wake::Hourly);
+
+    crate::backfill::record_first_read_tier_stop(&dir, Codex, "here").unwrap();
+    assert!(!imported());
+    assert!(harvest::first_day_imported(&dir, "here", ClaudeCode));
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn restart_or_hourly_slot_crossover_leaves_activity_inert_and_the_normal_run_due() {
-    use crate::snapshots::SnapshotSource::Codex;
     for hour in [0, 7] {
         let at = base_now() + time::Duration::hours(hour);
         let env = Env::uninstalled("composition-restart");
