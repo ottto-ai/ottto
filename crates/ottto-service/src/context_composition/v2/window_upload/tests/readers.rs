@@ -6,6 +6,7 @@ use crate::context_composition::v2::{
     claude, codex,
 };
 use crate::context_counter::CallStatus;
+use crate::start_token_meter as meter;
 use serde_json::{json, Value};
 
 fn read(
@@ -1540,4 +1541,207 @@ fn checkpointed_partial_line_resumes_once() {
             if n == 2 { 2 } else { 1 }
         );
     }
+}
+
+fn codex_pages(lines: &[String], split: usize) -> DaySums {
+    use crate::context_composition::v2::file::read_lines;
+    let dir = ScratchDir::new("codex-weights");
+    let path = dir.join(KEY);
+    let text = lines.join("\n") + "\n";
+    fs::write(&path, &text).unwrap();
+    let (mut index, mut state) = enabled();
+    let mut offset = 0;
+    let boundary: u64 = lines[..split].iter().map(|s| s.len() as u64 + 1).sum();
+    for end in [boundary, text.len() as u64] {
+        if end == offset {
+            continue;
+        }
+        if offset > 0 {
+            index
+                .begin_counts(&mut state, Mode::Forward, offset, end, None, 2, 100)
+                .unwrap();
+        }
+        offset = with_sink(|out| {
+            read_lines(
+                File::open(&path).unwrap(),
+                offset,
+                end,
+                Source::Codex,
+                &mut state,
+                out,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+            .offset
+        });
+        assert_eq!(offset, end);
+        assert!(!meter::lent_for_test());
+        state = save(&mut state, 1, offset);
+    }
+    finish(&mut state.counts, 3, true);
+    state.counts.remove(0).units.pop_first().unwrap().1 .1
+}
+
+#[test]
+fn codex_wrappers_apply_once_per_record_and_survive_resume() {
+    let lines = [
+        cell(1, "c"),
+        usage(2, 1, 100, 0, 0),
+        inner(3, command("git status", "ok")),
+        cell_output(4, "c", &["ok"]),
+        item(
+            5,
+            json!({"type":"message","role":"user","content":[
+                {"type":"input_text","text":"ok"},{"type":"input_text","text":"ok"}],
+                "internal_chat_message_metadata_passthrough":{"content_item_kinds":["user","hooks"]}}),
+        ),
+        item(
+            6,
+            json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"ok"}]}),
+        ),
+        usage(7, 2, 124, 0, 0),
+    ];
+    let plain = codex_days(lines.clone());
+    let weighted = codex_pages(&lines, 0);
+    assert_eq!(weighted, codex_pages(&lines, 6));
+    assert_eq!(plain.head, weighted.head);
+    for i in [0, 1, 2, 3, 9] {
+        assert_eq!(cell_sum(&plain, i), cell_sum(&weighted, i));
+    }
+    assert_eq!(cell_sum(&weighted, 1), 124);
+    for (part, share) in [("git", 11), ("by_you", 7), ("hook_output", 1), ("other", 5)] {
+        assert_eq!(row(&plain, part).2[1], 6);
+        let cells = row(&weighted, part).2;
+        assert_eq!((cells[1], cells[2]), (share, 1));
+    }
+}
+
+#[test]
+fn codex_whole_cell_counts_only_contained_tokens_in_original_item_order() {
+    // The token " two" crosses the start of "two". Encoding the slice
+    // separately would give that command a token.
+    let lines = [
+        cell(1, "c"),
+        usage(2, 1, 100, 0, 0),
+        inner(3, command("git status", "two")),
+        inner(3, command("rg needle", "one")),
+        cell_output(4, "c", &["one two"]),
+        usage(5, 2, 112, 0, 0),
+    ];
+    let weighted = codex_pages(&lines, 4);
+    assert_eq!(weighted, codex_pages(&lines, 0));
+    let git = row(&weighted, "git").2;
+    let search = row(&weighted, "search").2;
+    assert_eq!((git[1], search[1], search[9]), (0, 12, 12));
+    assert_eq!((git[2], search[2]), (1, 1));
+    assert_eq!(row(&codex_days(lines), "git").2[1], 6);
+}
+
+#[test]
+fn codex_only_builds_on_owned_supported_visible_input() {
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    let (_, mut state) = enabled();
+    let before = counts();
+    meter::with_test_lend(|| {
+        with_sink(|out| {
+            let result =
+                |output: Value| item(1, json!({"type":"function_call_output","output":output}));
+            for output in [
+                json!(""),
+                json!("data:image/png;base64,AAAA"),
+                json!([{"type":"unknown","text":"ok"}]),
+            ] {
+                codex::handle_line(out, &mut state, result(output).as_bytes());
+            }
+            let line = result(json!("ok"));
+            state.copied = CopiedMode::UntilTrigger;
+            codex::handle_line(out, &mut state, line.as_bytes());
+            state.copied = CopiedMode::Own;
+            codex::handle_line(out, &mut state, says(2, "ok").as_bytes());
+            codex::handle_line(out, &mut ParseState::default(), line.as_bytes());
+            assert_eq!(counts()[0], before[0]);
+            codex::handle_line(out, &mut state, line.as_bytes());
+        });
+    });
+    assert_eq!(counts()[0], before[0] + 1);
+    assert_eq!(counts()[2], before[2] + 1);
+    assert_eq!(meter::take_high_water(), 1);
+}
+
+#[test]
+fn codex_read_lend_ends_on_cut_error_and_unwind_and_respects_outer_owner() {
+    use crate::context_composition::v2::file::read_lines;
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    let dir = ScratchDir::new("codex-lend");
+    let path = dir.join(KEY);
+    let text = cell_output(1, "c", &["ok"]) + "\n";
+    fs::write(&path, &text).unwrap();
+    let page = |file, deadline| {
+        let (_, mut state) = enabled();
+        with_sink(|out| {
+            read_lines(
+                file,
+                0,
+                text.len() as u64,
+                Source::Codex,
+                &mut state,
+                out,
+                deadline,
+            )
+        })
+    };
+    let open = || File::open(&path).unwrap();
+    let later = || Instant::now() + Duration::from_secs(30);
+    assert!(page(open(), Instant::now()).unwrap().cut);
+    assert!(!meter::lent_for_test());
+    let write_only = File::options().write(true).open(&path).unwrap();
+    assert!(page(write_only, later()).is_err());
+    assert!(!meter::lent_for_test());
+    let before = counts();
+    let unwind = std::panic::catch_unwind(|| {
+        let _guard = meter::Lend::for_composition().unwrap();
+        assert_eq!(meter::count("ok"), Some(1));
+        panic!("interrupted read");
+    });
+    assert!(unwind.is_err());
+    assert!(!meter::lent_for_test());
+    assert_eq!(counts()[2], before[2] + 1);
+    meter::with_test_lend(|| {
+        assert_eq!(meter::count("ok"), Some(1));
+        let built = counts();
+        page(open(), later()).unwrap();
+        assert!(meter::lent_for_test());
+        assert_eq!(counts()[0], built[0]);
+        assert_eq!(counts()[2], built[2]);
+    });
+}
+
+#[test]
+fn codex_unavailable_counts_keep_length_without_a_wrapper() {
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    // One piece over the merge limit. The second result is an inline image
+    // string and therefore also keeps its length.
+    let before = counts();
+    let large = "q".repeat(1024 * 1024 + 1);
+    let lines = [
+        cell(1, "c"),
+        usage(2, 1, 100, 0, 0),
+        inner(3, command("git status", "ok")),
+        item(
+            4,
+            json!({"type":"function_call_output","call_id":"c","output":large}),
+        ),
+        item(
+            5,
+            json!({"type":"message","role":"user","content":[
+                {"type":"input_text","text":"data:image/png;base64,AAAA"}]}),
+        ),
+        usage(6, 2, 1_000_100, 0, 0),
+    ];
+    let metered = codex_pages(&lines, 0);
+    assert_eq!(counts()[10], before[10] + 1);
+    assert_eq!(
+        json!(metered.wire_rows()),
+        json!(codex_days(lines).wire_rows())
+    );
 }

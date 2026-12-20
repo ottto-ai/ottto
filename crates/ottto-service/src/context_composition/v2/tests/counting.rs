@@ -31,10 +31,12 @@ impl Uploader for Flip {
         ))
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
+        assert!(!crate::start_token_meter::lent_for_test());
         self.payloads.push(request.clone());
         Ok(UploadReceipt::default())
     }
     fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+        assert!(!crate::start_token_meter::lent_for_test());
         self.session_days.push(body.to_vec());
         anyhow::bail!("not answered")
     }
@@ -374,6 +376,46 @@ fn skills_cache_full_repair_and_restart_at_end_retain_the_file_keys() {
 }
 
 #[test]
+fn codex_meter_ends_before_checkpoint_and_upload_even_after_a_failed_read() {
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    let env = Env::new("composition-codex-meter");
+    let now = base_now();
+    let mut uploader = Flip {
+        hints: 4,
+        ..Default::default()
+    };
+    let (path, _) = write_session(&env, Source::Codex, "c1", now.date());
+    env.run(Source::Codex, now, Some(&mut uploader));
+    uploader.payloads.clear();
+    let stamp = ts(now.date(), 10);
+    append_records(
+        &path,
+        &[
+            json!({"timestamp":stamp,"type":"compacted","payload":{"replacement_history":[]}}),
+            json!({"timestamp":stamp,"type":"response_item","payload":{
+                "type":"function_call_output","output":"ok"}}),
+            json!({"timestamp":stamp,"type":"token_usage_record","payload":{
+                "usage":{"input_tokens":100,"output_tokens":1}}}),
+        ],
+    );
+    let before = counts();
+    harvest::tests::set_fail_read(Some(&path));
+    let failed = env.run(Source::Codex, now, Some(&mut uploader));
+    harvest::tests::set_fail_read(None);
+    assert_eq!(failed.files_failed, 1);
+    assert_eq!(counts()[2], before[2] + 1);
+    let retried = env.run(Source::Codex, now, Some(&mut uploader));
+    assert_eq!(retried.scopes_committed, 1);
+    assert!(!uploader.payloads.is_empty());
+    assert!(!uploader.session_days.is_empty());
+    let after = counts();
+    assert_eq!(after[0], before[0] + 2);
+    assert_eq!(after[2], before[2] + 2);
+    assert_eq!(&after[8..10], &before[8..10]);
+    env.cleanup();
+}
+
+#[test]
 fn harvest_erases_unread_file_in_a_touched_shard() {
     let env = Env::new("unread-erase");
     let now = base_now();
@@ -407,5 +449,23 @@ fn harvest_erases_unread_file_in_a_touched_shard() {
     assert!(saved.parse.counts.is_empty());
     assert!(saved.parse.cache_counted.is_empty());
     assert!(saved.parse.cache_numberless.is_empty());
+    env.cleanup();
+}
+
+#[test]
+fn codex_token_weights_preserve_daily_composition_and_session_totals() {
+    let env = Env::new("codex-composition");
+    let (path, _) = write_session(&env, Source::Codex, "c1", base_now().date());
+    let plain = read_whole(Source::Codex, &[&path]);
+    let metered = read_whole_as(
+        || Reading {
+            window_index: Some(window_upload::tests::enabled().0),
+            ..Default::default()
+        },
+        Source::Codex,
+        &[&path],
+    );
+    assert!(!v2_sessions(&plain.agg).is_empty());
+    assert_eq!(metered.agg, plain.agg);
     env.cleanup();
 }

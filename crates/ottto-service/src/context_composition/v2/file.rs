@@ -427,6 +427,12 @@ pub(super) fn read_lines(
     deadline: Instant,
 ) -> Result<ReadEnd, ReadError> {
     let mut reader = LineReader::open(file, offset, end).map_err(|_| ReadError { bytes: 0 })?;
+    // A compaction can activate the window partway through this page.
+    let _meter = if source == Source::Codex && !state.counts.is_empty() {
+        crate::start_token_meter::Lend::for_composition()
+    } else {
+        None
+    };
     let mut cut = false;
     let mut count = 0u64;
     let mut buffer_bytes = 0usize;

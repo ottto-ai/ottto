@@ -22,6 +22,7 @@ use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
 use crate::context_counter::{CallStatus, Key, Usage, Window};
+use crate::start_token_meter;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::path::Path;
@@ -427,14 +428,19 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 .map(|(item, parsed)| inner_item(item, parsed))
                 .collect();
             if let Some(w) = out.counter(state, copied) {
-                let (hidden, whole) = inspect_output(payload.output, &items);
+                let (hidden, whole, weight, within) = inspect_output(payload.output, &items, chars);
+                let lengths = kinds::codex_item_tokens(&inner, tokens);
+                let weights = if within.iter().any(|&n| n > 0) {
+                    kinds::split_tokens(weight, &within)
+                } else if weight == tokens {
+                    lengths.clone()
+                } else {
+                    kinds::codex_item_tokens(&inner, weight)
+                };
                 let mut shares = Vec::new();
                 let mut status = CallStatus::Unknown;
-                for ((item, part), length) in items
-                    .iter()
-                    .zip(&inner)
-                    .zip(kinds::codex_item_tokens(&inner, tokens))
-                {
+                let parts = lengths.into_iter().zip(weights);
+                for ((item, part), (length, weight)) in items.iter().zip(&inner).zip(parts) {
                     let labels = labels && item.labels();
                     let class = part.class(&class);
                     let command = match item {
@@ -462,17 +468,21 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         status = *s;
                     }
                     if screen {
-                        shares.insert(0, (key, length));
+                        shares.insert(0, (key, length, weight));
                     } else {
-                        shares.push((key, length));
+                        shares.push((key, length, weight));
                     }
                 }
                 if let Some(ext) = view_type.filter(|_| images.count > 0) {
                     let mut key = Key::part("file_tool");
                     key.1 = Some("view_image".into());
                     key.3 = Some(ext);
-                    let length = if shares.is_empty() { tokens } else { 0 };
-                    shares.insert(0, (key, length));
+                    let (len, share) = if shares.is_empty() {
+                        (tokens, weight)
+                    } else {
+                        (0, 0)
+                    };
+                    shares.insert(0, (key, len, share));
                     status = CallStatus::Unknown;
                 }
                 if shares.is_empty() {
@@ -485,10 +495,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                             .unwrap_or_else(|| name.into_owned());
                         key.1 = Some(kinds::names::visible(&tool, labels));
                     }
-                    shares.push((key, tokens));
+                    shares.push((key, tokens, weight));
                 }
                 shares[0].1 = shares[0].1.saturating_add(images.tokens);
-                w.tool_result(shares, status, hidden, whole, images.count);
+                shares[0].2 = shares[0].2.saturating_add(images.tokens);
+                w.tool_result_weighted(None, shares, status, hidden, whole, images.count);
             }
             // Split over the inner items (a code cell's commands, add-on
             // calls and searches), else the call's own shares; an add-on
@@ -642,18 +653,42 @@ const CUT_MARKER: &str = "Warning: truncated output (original token count: ";
 /// The marker counts only within this many bytes of a block's start.
 const CUT_MARKER_WITHIN: usize = 512;
 
-/// Tokens a cut-short output left out: the original count each cut block
-/// states, less what that block still holds. `None` when nothing was cut.
-fn inspect_output(output: Raw, items: &[SavedItem]) -> (Option<u64>, bool) {
-    let mut text_blocks = String::new();
+const MAX_WEIGHT_BYTES: usize = 1024 * 1024;
+
+fn supported_text(text: &str) -> bool {
+    !text.match_indices(':').any(|(at, _)| {
+        at >= 4
+            && text.as_bytes()[at - 4..]
+                .get(..11)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"data:image/"))
+    })
+}
+
+/// Fingerprints are in item order, but the meter needs spans in byte order.
+fn output_weight(text: &str, ranges: &[(usize, usize)]) -> Option<(u64, Vec<u64>)> {
+    // Bound the index, span and two count vectors together.
+    if ranges.is_empty() || ranges.len() > MAX_WEIGHT_BYTES / 40 {
+        return Some((start_token_meter::count(text)? + 10, Vec::new()));
+    }
+    let mut order: Vec<_> = (0..ranges.len()).collect();
+    order.sort_unstable_by_key(|&i| ranges[i].0);
+    let spans: Vec<_> = order.iter().map(|&i| ranges[i].0..ranges[i].1).collect();
+    let (total, counts) = start_token_meter::count_within(text, &spans)?;
+    let mut within = vec![0; ranges.len()];
+    for (i, count) in order.into_iter().zip(counts) {
+        within[i] = count;
+    }
+    Some((total + 10, within))
+}
+
+/// Preserve the cut scan and whole-output proof independently of weighting.
+fn inspect_output(
+    output: Raw,
+    items: &[SavedItem],
+    chars: usize,
+) -> (Option<u64>, bool, u64, Vec<u64>) {
     let mut hidden = None;
-    let mut block = |text: &str| {
-        if items.len() > 1 {
-            if !text_blocks.is_empty() {
-                text_blocks.push('\n');
-            }
-            text_blocks.push_str(text);
-        }
+    let mut scan_cut = |text: &str| {
         let head = &text[..text.floor_char_boundary(CUT_MARKER_WITHIN)];
         let at = head
             .match_indices(CUT_MARKER)
@@ -671,21 +706,67 @@ fn inspect_output(output: Raw, items: &[SavedItem]) -> (Option<u64>, bool) {
             hidden = Some(hidden.unwrap_or(0u64).saturating_add(left));
         }
     };
-    if let Some(text) = output.str() {
-        block(&text);
+    let direct = output.str();
+    if let Some(text) = &direct {
+        scan_cut(text);
     }
-    for raw in output.elements().unwrap_or_default() {
+    let mut supported = chars > 0;
+    let mut joined = String::new();
+    // Reuse the original multi-item fingerprint buffer and separator rule.
+    let proof = items.len() > 1 && output.is_array();
+    let mut separator = false;
+    let mut append = |text: &str| {
+        if proof || joined.len() + text.len() + usize::from(separator) <= MAX_WEIGHT_BYTES {
+            if separator {
+                joined.push('\n');
+            }
+            joined.push_str(text);
+            separator = !proof || !joined.is_empty();
+        }
+    };
+    let blocks = if output.is_object() && output.raw_len() <= MAX_WEIGHT_BYTES {
+        vec![output]
+    } else {
+        output.elements().unwrap_or_default()
+    };
+    for raw in blocks {
         let Some(raw_text) = raw.text() else {
             continue;
         };
+        // Plain array strings contribute length but no fingerprint evidence.
+        if raw_text.starts_with('"') {
+            if !proof
+                && raw.raw_len() <= MAX_WEIGHT_BYTES
+                && let Some(text) = raw.str()
+            {
+                append(&text);
+            } else {
+                supported = false;
+            }
+            continue;
+        }
         let owned: Option<String>;
-        let text = decode_view!(raw_text, owned, BlockView).and_then(|view| view.text.str());
+        let Some(view) = decode_view!(raw_text, owned, BlockView) else {
+            supported = false;
+            continue;
+        };
+        let text = view.text.str();
+        supported &= match view.kind.str().as_deref() {
+            Some("text" | "input_text" | "output_text") => text.is_some(),
+            Some("image" | "input_image" | "output_image") => text.is_none(),
+            _ => false,
+        };
         if let Some(text) = text {
-            block(&text);
+            if output.is_array() {
+                scan_cut(&text);
+            }
+            append(&text);
         }
     }
+    let text = direct.as_deref().unwrap_or(&joined);
     let mut ranges = Vec::new();
     let whole = items.len() > 1
+        && !output.is_object()
         && items.iter().all(|item| match item {
             SavedItem::Command {
                 fingerprint: Some(f),
@@ -694,10 +775,16 @@ fn inspect_output(output: Raw, items: &[SavedItem]) -> (Option<u64>, bool) {
             | SavedItem::Mcp {
                 fingerprint: Some(f),
                 ..
-            } => f.find(&text_blocks, &mut ranges),
+            } => f.find(text, &mut ranges),
             _ => false,
         });
-    (hidden, whole)
+    let counted = if supported && text.chars().count() == chars && supported_text(text) {
+        output_weight(text, if whole { &ranges } else { &[] })
+    } else {
+        None
+    };
+    let (weight, within) = counted.unwrap_or_else(|| (tokens_for_chars(chars), Vec::new()));
+    (hidden, whole, weight, within)
 }
 
 /// Match a complete output across a checkpoint without keeping its text.
@@ -868,15 +955,15 @@ fn compaction_message(
     if !matches!(role, "developer" | "user") {
         return (chars, images);
     }
-    let groups = text_groups(ctx, role, payload);
+    let groups = text_groups(ctx, role, payload, false);
     // Split the whole message estimate so rounding each group cannot change it.
     let weights: Vec<_> = groups
         .iter()
-        .map(|(_, _, text)| text.chars() as u64)
+        .map(|(_, _, text, _)| text.chars() as u64)
         .collect();
     let shares = kinds::split_tokens(tokens_for_chars(chars), &weights);
     let unclassified_chars = if groups.is_empty() { chars } else { 0 };
-    for ((kind, part, _), tokens) in groups.into_iter().zip(shares) {
+    for ((kind, part, ..), tokens) in groups.into_iter().zip(shares) {
         if tokens > 0 {
             let slot = Slot::plain(kind, part);
             out.record(state, day, slot, tokens, 0, None, ts, copied);
@@ -937,19 +1024,21 @@ fn message(
     let rule = image_rule(out, state, copied);
     let (_, images) = content_chars_and_images(payload.content, rule);
     // Every text block of both roles is classified.
-    for (kind, part, joined) in text_groups(ctx, role, payload) {
+    let counting = out.counter(state, copied).is_some();
+    let mut wrapper = if role == "user" { 6 } else { 4 };
+    for (kind, part, joined, text) in text_groups(ctx, role, payload, counting) {
         if !joined.is_empty() {
             let slot = Slot::plain(kind, part);
-            out.record(
-                state,
-                day,
-                slot,
-                tokens_for_chars(joined.chars()),
-                0,
-                None,
-                ts,
-                copied,
-            );
+            let length = tokens_for_chars(joined.chars());
+            if let Some(w) = out.counter(state, copied) {
+                let weight = text
+                    .as_deref()
+                    .filter(|s| supported_text(s))
+                    .and_then(start_token_meter::count)
+                    .map_or(length, |n| n + std::mem::take(&mut wrapper));
+                w.entered_weighted(Key::part(part.as_str()), length, weight);
+            }
+            out.composition(state, day, slot, length, 0, None, ts, copied);
         }
     }
     if images.count > 0 {
@@ -961,10 +1050,12 @@ fn message(
     }
 }
 
+type Group = (Kind, Part, Joined, Option<String>);
+
 /// The counted text blocks of a message, joined per kind and part in
 /// first-seen order. Codex's per-block `content_item_kinds` labels apply only
 /// when they line up with the blocks.
-fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload) -> Vec<(Kind, Part, Joined)> {
+fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload, counting: bool) -> Vec<Group> {
     let Some(blocks) = payload.content.elements() else {
         return Vec::new();
     };
@@ -981,7 +1072,8 @@ fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload) -> Vec<(Kind, 
             )
         })
         .filter(|labels: &Vec<Option<String>>| labels.len() == blocks.len());
-    let mut groups: Vec<(Kind, Part, Joined)> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut remaining = MAX_WEIGHT_BYTES;
     for (index, block) in blocks.iter().enumerate() {
         let Some(block_text) = block.text() else {
             continue;
@@ -1000,17 +1092,32 @@ fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload) -> Vec<(Kind, 
         let Verdict::Count { kind, part } = kinds::codex_message(ctx, role, label, &text) else {
             continue;
         };
-        match groups
-            .iter_mut()
-            .find(|(group, group_part, _)| *group == kind && *group_part == part)
-        {
-            Some((_, _, joined)) => joined.push(&text),
-            None => {
-                let mut joined = Joined::default();
-                joined.push(&text);
-                groups.push((kind, part, joined));
+        let prior = groups
+            .iter()
+            .position(|(k, p, ..)| (*k, *p) == (kind, part));
+        let i = prior.unwrap_or_else(|| {
+            groups.push((kind, part, Joined::default(), counting.then(String::new)));
+            groups.len() - 1
+        });
+        let (_, _, joined, visible) = &mut groups[i];
+        if let Some(buf) = visible {
+            let bytes = text.len() + usize::from(prior.is_some());
+            if bytes > remaining
+                || !matches!(
+                    view.kind.str().as_deref(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            {
+                *visible = None;
+            } else {
+                remaining -= bytes;
+                if prior.is_some() {
+                    buf.push('\n');
+                }
+                buf.push_str(&text);
             }
         }
+        joined.push(&text);
     }
     groups
 }

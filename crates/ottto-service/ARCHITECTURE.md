@@ -106,8 +106,12 @@ file-system hint / periodic listing → select file → read new bytes from save
   budget. Exact plaintext siblings win before either header opens. Decoder memory is funded
   inside the shared state-memory allowance; a refusal requeues the ordinary candidate with its
   census and watcher flags. The start-token meter (`start_token_meter`) is not charged there:
-  it is its own fixed MeterBound line (build at most 48 MiB, held at most 40 MiB, at most two
-  per process: the sync lane and the continuation worker). Its o200k rank table is generated
+  each meter has its own fixed MeterBound allowance outside the cache, at most 48 MiB
+  during build and 40 MiB while held. The main process has at most two meters
+  (sync lane and continuation worker). The locked composition worker has at most one,
+  built lazily for owned Codex text with window counting enabled. Each synchronous
+  file read drops its lend before save, upload, wait or return, including on a
+  deadline cut, error or unwind. The o200k rank table is generated
   at build time, its token bytes stored transformed (XORed with a key of their offset), and linked as
   static bytes read in place; a lent meter holds only the
   compiled pre-tokenizer pattern. A scan page lends it to each step, builds it on the first
@@ -117,7 +121,7 @@ file-system hint / periodic listing → select file → read new bytes from save
   a parked frame is this line, not PARKED_BUDGET or `heap_bound`. A count's merge scratch
   (about 28 bytes per piece byte, reserved up front) is freed after each piece, but after a
   long piece the allocator keeps and reuses it: at most about 20 MiB per meter under the 1 MiB
-  bound, with at most two meters. A piece
+  bound, with at most three meters across both processes. A piece
   is merged only up to 1 MiB (about 28 MiB of scratch); a longer piece fails the count closed
   (`meter_unavailable`) before anything is reserved for it; scratch the allocator refuses
   fails it the same way (never an abort). A build or pattern failure
@@ -890,6 +894,17 @@ ordinary saves carrying earlier counts or receipts. The first source reached
 takes the slot's initial clock write. Each source takes its own hint and
 gate samples. If no source takes the initial sample, the worker logs any
 pending clock bytes and errors once under `source=none`, outside product ratios.
+
+For Codex, incoming text shares measured growth by estimated token count
+where available. The first counted group in a user or developer message
+includes an allowance of six or four tokens respectively. A nonempty tool
+result includes ten tokens once. For whole cells, a single encoding of the
+visible result counts tokens wholly inside each matched inner output.
+These counts divide the result weight in item order. Without usable spans
+the existing proportions apply. Images keep their original estimates.
+Unsupported or uncountable text keeps its length with no allowance. This
+changes attribution only. Lengths, measured totals and the evidence for
+whole cells stay the same.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through

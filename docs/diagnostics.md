@@ -317,6 +317,14 @@ pass:
   an abort), the longest pre-tokenizer piece a count saw in bytes
   (`longest_piece_bytes`, a refused piece included), and the process's
   `alive_high_water`.
+
+The separate composition worker reports one `context_composition_meter` line
+per Codex pass in the service error log. Sum `builds` by the UTC date of
+`at` for daily builds. The line includes total native build time in
+`build_ms`, `drops`, `build_failed`, `alive_high_water`, `lent_at_boundary`
+and `alive_at_boundary`. The peak should be at most one, with both boundary
+counts zero. The main process reports its own peak separately.
+
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census
 flags are part of the binding, so every reached head moves with no real
