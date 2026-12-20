@@ -307,9 +307,40 @@ fn previous_shapes_load_rolled_checkpoint_and_answered_ack() {
     e.index.gate.roll_ok = true;
     e.index.gate.checked_at = OffsetDateTime::now_utc().unix_timestamp();
     assert_eq!(e.index.roll(&mut saved, &e.ack(), 1), Some(0));
-    let file = e.dir.join("rolled");
-    write_json(&file, &saved).unwrap();
-    let previous = read_json::<PreviousRecord>(&file).unwrap().unwrap();
+    #[derive(Deserialize)]
+    struct PreviousShard {
+        schema: u32,
+        generation: u64,
+        files: BTreeMap<String, PreviousCheckpoint>,
+    }
+    #[derive(Deserialize)]
+    struct PreviousCheckpoint {
+        parse: PreviousParse,
+    }
+    #[derive(Deserialize)]
+    struct PreviousParse {
+        #[serde(default)]
+        counts: Vec<PreviousRecord>,
+    }
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    let id = shard_id(KEY);
+    scope.load_shard(&path, id).unwrap();
+    scope.files.get_mut(KEY).unwrap().parse.counts[0] = saved.clone();
+    scope.save_shard(&path, id, 2, |_, _| {}).unwrap();
+    let file = path.with_extension(format!("s{id:03}.2.zst"));
+    let raw = read_json::<Value>(&file).unwrap().unwrap();
+    assert_eq!(
+        raw["files"][KEY]["parse"]["counts"][0]["continues"],
+        before.generation
+    );
+    let mut shard = read_json::<PreviousShard>(&file).unwrap().unwrap();
+    assert_eq!(shard.schema, raw["schema"].as_u64().unwrap() as u32);
+    assert_eq!(shard.generation, 2);
+    let previous = shard.files.remove(KEY).unwrap().parse.counts.remove(0);
+    assert!(json!(previous).get("continues").is_none());
     assert_eq!((previous.limit, previous.clock_unreadable), (None, false));
     assert_eq!(previous.start, 30);
     assert_eq!(previous.through, 30);

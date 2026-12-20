@@ -160,14 +160,33 @@ fn crash_before_publication_never_sends_an_orphan_successor() {
     env.cleanup();
 }
 
-#[test]
-fn published_manifest_recovers_debt_and_generation_before_clock_back_growth() {
+fn crash_after_manifest() -> (Env, Receiver, OffsetDateTime, PathBuf, u64) {
     let (env, mut receiver, now, path) = setup("ahead");
     harvest::tests::set_crash_after(Some(1));
     env.run(SOURCE, now, Some(&mut receiver));
     harvest::tests::set_crash_after(None);
     assert!(receiver.posts.is_empty());
     let g = record(&env, KEY)["generation"].as_u64().unwrap();
+    (env, receiver, now, path, g)
+}
+
+#[test]
+fn published_manifest_recovers_unsent_debt_before_revision_reservation() {
+    let (env, mut receiver, now, _, g) = crash_after_manifest();
+    let path = scope::scope_path(&env.state, SOURCE, &env.scope(SOURCE).scope_id);
+    let marker = path.with_extension("committed");
+    let before = checkpoint::read_json::<u64>(&marker).unwrap().unwrap();
+    let replay = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(replay.files_read, 0);
+    assert_eq!(receiver.unit(0)["generation"], g);
+    assert!(receiver.unit(0)["revision"].as_u64().unwrap() > before);
+    assert_eq!(receiver.requests(), 1);
+    env.cleanup();
+}
+
+#[test]
+fn manifest_ahead_restores_generation_floor_before_clock_back_growth() {
+    let (env, mut receiver, now, path, g) = crash_after_manifest();
     let earlier = now - time::Duration::hours(1);
     let replay = env.run(SOURCE, earlier, Some(&mut receiver));
     assert_eq!(replay.files_read, 0);
@@ -210,7 +229,16 @@ fn answered_day_rolls_before_growth_and_empty_successor_survives_recovery() {
 }
 
 #[test]
-fn lost_reply_reuses_published_generation_even_after_clock_step() {
+fn lost_reply_retries_published_generation_at_higher_revision() {
+    retry_lost_reply(time::Duration::ZERO);
+}
+
+#[test]
+fn clock_step_back_after_post_keeps_published_generation() {
+    retry_lost_reply(time::Duration::hours(1));
+}
+
+fn retry_lost_reply(step_back: time::Duration) {
     for append in [false, true] {
         let (env, mut receiver, now, path) = setup_scope("lost", false);
         receiver.replies.push_back(None);
@@ -219,7 +247,7 @@ fn lost_reply_reuses_published_generation_even_after_clock_step() {
         if append {
             grow(&env, &path, now, 2);
         }
-        env.run(SOURCE, now - time::Duration::hours(1), Some(&mut receiver));
+        env.run(SOURCE, now - step_back, Some(&mut receiver));
         assert_eq!(
             receiver.unit(1)["generation"],
             receiver.unit(0)["generation"]
@@ -492,30 +520,37 @@ fn retired_receipts_survive_failed_publication_then_prune_on_idle_retry() {
 }
 
 #[test]
-fn account_switch_before_admission_or_after_post_keeps_both_published_requests() {
-    for after in [false, true] {
-        let (env, mut receiver, now, path) = setup("switch");
-        receiver.replies.push_back(None);
-        env.run(SOURCE, now, Some(&mut receiver));
-        grow(&env, &path, now, 2);
-        window_upload::tests::roll::SWITCH.set(Some(after));
-        let pass = env.run(SOURCE, now, Some(&mut receiver));
-        assert_eq!(pass.windows["fenced"], 1);
-        assert_eq!(receiver.posts.len(), 1 + usize::from(after));
-        assert_eq!(receiver.requests(), 1 + u64::from(after));
-        assert_eq!(
-            record(&env, KEY)["through"],
-            fs::metadata(&path).unwrap().len()
-        );
-        let back = env.run(SOURCE, now, Some(&mut receiver));
-        assert_eq!(back.files_read, 0);
-        assert_eq!(receiver.requests(), 2);
-        let retry = receiver.unit(1 + usize::from(after));
-        assert_eq!(retry["generation"], receiver.unit(0)["generation"]);
-        assert_eq!(retry["requests"], 2);
-        assert!(retry.get("continues").is_none());
-        env.cleanup();
-    }
+fn account_switch_before_admission_fences_published_requests() {
+    switch_account(false);
+}
+
+#[test]
+fn account_switch_after_post_fences_answer_and_preserves_published_requests() {
+    switch_account(true);
+}
+
+fn switch_account(after: bool) {
+    let (env, mut receiver, now, path) = setup("switch");
+    receiver.replies.push_back(None);
+    env.run(SOURCE, now, Some(&mut receiver));
+    grow(&env, &path, now, 2);
+    window_upload::tests::roll::SWITCH.set(Some(after));
+    let pass = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(pass.windows["fenced"], 1);
+    assert_eq!(receiver.posts.len(), 1 + usize::from(after));
+    assert_eq!(receiver.requests(), 1 + u64::from(after));
+    assert_eq!(
+        record(&env, KEY)["through"],
+        fs::metadata(&path).unwrap().len()
+    );
+    let back = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(back.files_read, 0);
+    assert_eq!(receiver.requests(), 2);
+    let retry = receiver.unit(1 + usize::from(after));
+    assert_eq!(retry["generation"], receiver.unit(0)["generation"]);
+    assert_eq!(retry["requests"], 2);
+    assert!(retry.get("continues").is_none());
+    env.cleanup();
 }
 
 #[test]
