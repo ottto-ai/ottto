@@ -290,6 +290,57 @@ fn cache_pending_head_lifecycle_survives_finish_and_targets_only_accepted_head()
     crate::snapshots::state_v2::close_removed_routes_for_test();
 }
 
+/// The walk gate's `cache_heads` counts: a headless row on an old file, the
+/// same row once its session holds a head and the file is selected again, and
+/// a row whose file left the index.
+#[test]
+fn pending_cache_head_counts_split_rows_and_bound_the_file_age() {
+    let (mut index, item) = pending_head_index_item();
+    let mut progress = test_upload_progress();
+    assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
+    let modified = index.files["synthetic/deferred.jsonl"].modified_unix_seconds;
+    let mut expected = serde_json::json!({
+        "pending_cache_heads_total": 1,
+        "pending_cache_heads_unindexed": 0,
+        "pending_cache_heads_bound": 1,
+        "pending_cache_heads_headless": 1,
+        "pending_cache_head_entities": 1,
+        "pending_cache_head_entities_settled": 0,
+        "pending_cache_heads_unchanged_over_day": 1,
+        "pending_cache_heads_oldest_unchanged_hours": 49,
+        "cache_observations_enabled": true,
+    });
+    assert_eq!(
+        progress.pending_cache_head_counts(&index, modified + 49 * 3600 + 5, true),
+        expected
+    );
+    progress
+        .accepted_cache_heads
+        .insert(cache_session_key(&item.source_session_id), "e".repeat(64));
+    assert_eq!(progress.reselect_pending_cache_heads(&mut index, true), 1);
+    for (field, value) in [
+        ("pending_cache_heads_bound", 0),
+        ("pending_cache_heads_headless", 0),
+        ("pending_cache_heads_unchanged_over_day", 0),
+        ("pending_cache_heads_oldest_unchanged_hours", 23),
+    ] {
+        expected[field] = value.into();
+    }
+    assert_eq!(
+        progress.pending_cache_head_counts(&index, modified + 24 * 3600 - 1, true),
+        expected,
+        "a file selected for another read is no longer bound"
+    );
+    expected["pending_cache_heads_unindexed"] = 1.into();
+    expected["pending_cache_heads_oldest_unchanged_hours"] = 0.into();
+    expected["cache_observations_enabled"] = false.into();
+    assert_eq!(
+        progress.pending_cache_head_counts(&ScanIndex::default(), modified, false),
+        expected,
+        "a row whose file is not indexed has no age"
+    );
+}
+
 #[test]
 fn cache_pending_head_retirement_requires_exact_cache_body_not_ordinary_ack() {
     let (index, item) = pending_head_index_item();
