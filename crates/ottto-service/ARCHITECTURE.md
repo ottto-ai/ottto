@@ -872,12 +872,14 @@ A later verification failure leaves those writes counted. For each ordinary
 shard save the estimate includes only `counts_shared_uncompressed`, the
 JSON length of its nonempty counts arrays. For each masking or consent
 rewrite it includes only the packed shard size in `session_shards`. It also
-includes `frozen_uncompressed` and `receipts_uncompressed` (the frozen arrays
-and the remaining JSON in the acknowledgement's windows map), plus install
+includes `frozen_uncompressed` (now zero) and `receipts_uncompressed`
+(the JSON in the acknowledgement's windows map), plus install
 and clock file lengths. Shared zstd frames have no compressed field boundaries.
 `counts_all_uncompressed` includes counts in both kinds of shard saves and
 `ack_packed` covers whole compressed acknowledgements containing windows.
-Both are diagnostics outside the sum.
+Both are diagnostics outside the sum. `upload_cpu_ms` covers the end-of-pass
+send through receipt settlement. `read_cpu_ms_est` estimates 0.5 ms per MB
+of `counted_bytes`, including any forward prefix before a window starts.
 
 Counting off can still charge an install, reset or settings change and
 ordinary saves carrying earlier counts or receipts. The first source reached
@@ -940,9 +942,9 @@ read, write, cleanup and sync errors. An unreadable mark stays untouched.
 Ordinary composition and sampling continue. For the rest of the run, even
 if a later sample succeeds, both products defer new label confirmations
 and mask custom names on session-day reads and uploads.
-If an earlier attempt froze readable names, the sender waits for a fresh
-hint and freezes a higher revision with those names masked. Existing
-confirmation times survive the sampling error.
+Before a POST with an unreadable clock, the sender persists withholding in
+the selected checkpoints. A later successful sample cannot undo that mask.
+The install record keeps existing confirmation times.
 
 At first confirmation, the worker caps the mark in memory at the confirming
 hint's server time plus 24 hours after checking the source, binding and gate.
@@ -976,11 +978,26 @@ The discovery index tracks scopes with outstanding units, including absent
 files. A manifest ahead of the index rebuilds this obligation. Only a proven
 first read from byte zero after consent can replace lower generations. Other
 generations start at a positive boundary and join at an owned compaction.
-Each scope's committed marker also reserves the highest wire revision used
-by a pass before the upload receipt freezes projected pieces. A lost receipt
-or a change in masking or folder proof gets a higher revision. Receipts settle
-only when every piece has a final answer. Seven-day detail lists stop on the
-next pass after a complete accepted revision.
+At pass end the sender loads the published manifest and outstanding shards,
+skipping totals. A missing or uncertain shard selection or a change in the
+label boundary triggers a full sweep. The sender keeps receipts for unvisited
+shards and drops settled debt only after saving the corresponding receipts.
+
+Each logical attempt builds all pieces under a fresh hint and reserves the
+highest wire revision in the committed marker before the first POST.
+Transport retries reuse the same bytes. Receipts save metadata only.
+Seven-day detail lists stop on the next pass after a complete accepted revision.
+
+At the next ordinary shard write, before reading new lines or closing a cold
+window, a fresh roll hint permits an answered record to start a new generation
+at its covered offset. Every resident day needs an answer for all pieces of
+its own revision. Empty records and windows awaiting measurement cannot roll.
+The open window continues across this boundary. Piece zero names the previous
+generation only with a fresh affirmative send hint. If permission changes
+between publication and sending, the additive generation keeps its offset and
+sends without a link. An accepted unlinked unit can remain unmeasured.
+`stale_recount` counts stale zero-offset answers when received.
+`stale_before_roll` counts stale days when the successor is published.
 
 ## Hot and cold state
 
