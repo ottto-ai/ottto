@@ -71,6 +71,7 @@ pub(super) fn codex_parity_fixtures() -> Vec<(&'static str, Vec<Value>)> {
 /// sess_a, sess_b and sess_c read together.
 const CLAUDE_SESS_ABC: &str = r#"{"files":{"/Users/x/.claude/projects/-p/memory/MEMORY.md":[1,2],"/proj/app/main.py":[1,2],"/proj/docs/readme.md":[1,2],"/proj/efforts.html":[1,2]},"rows":[[2461241,"automatic_additions",6,10,28,0],[2461241,"command_output",2,5,8,0],[2461241,"files_read",4,8,14,0],[2461241,"other_tools",2,3,2,0],[2461241,"web_and_browser",2,65,65,1]],"sessions":{"sessA":71,"sessB":8,"sessC":12}}"#;
 const SESS_A: &str = r#"{"files":{"/proj/app/main.py":[1,2]},"rows":[[2461241,"automatic_additions",1,1,4,0],[2461241,"command_output",1,3,6,0],[2461241,"files_read",1,2,6,0],[2461241,"web_and_browser",2,65,65,1]],"sessions":{"sessA":71}}"#;
+const SESS_A_DAILY: &str = r#"{"files":{"/proj/app/main.py":[1,2]},"rows":[[2461241,"automatic_additions",1,1,4,0],[2461241,"command_output",1,3,6,0],[2461241,"files_read",1,2,6,0],[2461241,"web_and_browser",2,521,521,1]],"sessions":{"sessA":527}}"#;
 /// Also sess_b read in two pieces across a stored checkpoint.
 const SESS_B: &str = r#"{"files":{"/Users/x/.claude/projects/-p/memory/MEMORY.md":[1,2]},"rows":[[2461241,"automatic_additions",2,3,6,0],[2461241,"command_output",1,2,2,0],[2461241,"files_read",1,2,2,0],[2461241,"other_tools",1,1,0,0]],"sessions":{"sessB":8}}"#;
 const SESS_C: &str = r#"{"files":{"/proj/docs/readme.md":[1,2],"/proj/efforts.html":[1,2]},"rows":[[2461241,"automatic_additions",3,6,18,0],[2461241,"files_read",2,4,6,0],[2461241,"other_tools",1,2,2,0]],"sessions":{"sessC":12}}"#;
@@ -184,6 +185,11 @@ fn fixture_readings_match_frozen_values() {
     };
     let paths = claude_fixture_paths(&dir);
     let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    assert_frozen(
+        "sess_a daily only",
+        &read_whole(Source::Claude, &refs[..1]),
+        SESS_A_DAILY,
+    );
     assert_split_parity(with_window, Source::Claude, &refs[..1]);
     assert_frozen(
         "sess_a, sess_b and sess_c",

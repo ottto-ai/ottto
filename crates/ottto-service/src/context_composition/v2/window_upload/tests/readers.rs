@@ -326,9 +326,9 @@ fn image(data: &str) -> Value {
     json!({"type":"image","source":{"type":"base64","data":data}})
 }
 
-fn image_result(data: &str) -> Value {
+fn image_result(data: &str, second: &str) -> Value {
     let mut output = result("");
-    output["message"]["content"][0]["content"] = json!([image(data), image(PNG)]);
+    output["message"]["content"][0]["content"] = json!([image(data), image(second)]);
     output
 }
 
@@ -336,7 +336,7 @@ fn image_result(data: &str) -> Value {
 fn images_counted_once_per_key_and_kept_by_producing_tool() {
     let mut call = read_file("/work/sample.png");
     call["message"]["model"] = json!("claude-opus-5-5");
-    let output = image_result(PNG);
+    let output = image_result(PNG, PNG);
     let mut copy = output.clone();
     copy["type"] = json!("api-request-blob");
     let r = finish_claude([call, output, copy, reply("two", 4000), reply("three", 4100)]);
@@ -354,22 +354,29 @@ fn images_counted_once_per_key_and_kept_by_producing_tool() {
         .all(|r| r.as_array().unwrap().len() == 16));
 }
 
+fn cell_sum(sums: &DaySums, index: usize) -> u64 {
+    sums.windows
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .map(|(_, _, cells)| cells[index])
+        .sum()
+}
+
 #[test]
 fn image_weights_conserve_each_window_and_session_across_checkpoint_and_model_change() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let read_images = |data: &str| {
+    let read_images = |first: &str, second: &str, pasted: &str| {
         let mut call = read_file("/work/sample.png");
         call["message"]["model"] = json!("claude-opus-4-6");
         let mut next = reply("two", 4000);
         next["message"]["model"] = json!("claude-fable-5-2");
         let mut last = reply("four", 90);
         last["timestamp"] = json!("2026-01-01T00:00:02Z");
-        let large = STANDARD.encode(b"GIF89a\x80\x07\x38\x04");
         let lines = [
             call,
-            image_result(data),
+            image_result(first, second),
             next,
-            json!({"type":"user","message":{"content":[image(&large)]}}),
+            json!({"type":"user","message":{"content":[image(pasted)]}}),
             reply("three", 7100),
             json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"}),
             last,
@@ -384,22 +391,42 @@ fn image_weights_conserve_each_window_and_session_across_checkpoint_and_model_ch
             1,
             false,
         );
-        assert_eq!(resumed, whole);
-        assert_eq!(row(&resumed, "by_you").2[2], 2691);
+        // A checkpoint can credit reads sooner. Compare all rows in upload order.
+        assert_eq!(resumed.day, whole.day);
+        assert_eq!(resumed.head, whole.head);
+        assert_eq!(resumed.tools, whole.tools);
         assert_eq!(
-            row(&resumed, "file_tool").1.as_deref(),
-            Some("claude-fable-5-2")
+            serde_json::to_vec(&resumed.wire_rows()).unwrap(),
+            serde_json::to_vec(&whole.wire_rows()).unwrap()
         );
         resumed
     };
-    // 1,920 x 1,080 uses the previous tier before the switch.
-    let old = read_images(&STANDARD.encode(b"GIF89a\x80\x07\x38\x04"));
-    let small = read_images(PNG);
-    assert_eq!(row(&old, "file_tool").2[2], 1560 + 64);
-    assert_eq!(row(&small, "file_tool").2[2], 128);
-    assert_ne!(row(&old, "file_tool").2[1], row(&small, "file_tool").2[1]);
-    assert_eq!(old.head, small.head);
-    for sums in [old, small] {
+    // A 1,400 x 728 header yields 50 x 26 patches in either tier, reproducing
+    // the previous fixed weight for all three images through the same reader.
+    let fixed = STANDARD.encode(b"GIF89a\x78\x05\xd8\x02");
+    let baseline = read_images(&fixed, &fixed, &fixed);
+    let large = STANDARD.encode(b"GIF89a\x80\x07\x38\x04");
+    let switched = read_images(&large, PNG, &large);
+    let small = read_images(PNG, PNG, &large);
+    let placed = |s: &DaySums| row(s, "file_tool").2[1];
+    assert_ne!(placed(&baseline), placed(&switched));
+    assert_ne!(placed(&switched), placed(&small));
+    for (sums, result_length, pasted_length) in [
+        (baseline, 2600, 1300),
+        (switched, 1560 + 64, 2691),
+        (small, 128, 2691),
+    ] {
+        let (key, model, cells) = row(&sums, "file_tool");
+        assert_eq!(key.1.as_deref(), Some("Read"));
+        assert_eq!(model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!((cells[0], cells[2]), (1, result_length));
+        assert_eq!(&cells[4..], &[0, 0, 0, 0, 2, 0, 2]);
+        assert_eq!(row(&sums, "by_you").2[2], pasted_length);
+        assert_eq!(sums.head, [4, 0, 2, 150, 1, 7100, 0, 0, 0]);
+        assert!(sums.tools.is_empty());
+        assert_eq!(cell_sum(&sums, 3), 4060);
+        assert_eq!(cell_sum(&sums, 9), 3250);
+        assert_eq!(cell_sum(&sums, 10), 2);
         let windows: Vec<u64> = sums
             .windows
             .iter()
@@ -665,6 +692,45 @@ fn codex_inner_outputs_whole_are_exact() {
 }
 
 #[test]
+fn codex_whole_cell_images_shift_shares_and_conserve_exact_tokens() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let large = STANDARD.encode(b"GIF89a\x00\x04\x00\x04");
+    let mut shares = Vec::new();
+    for (format, body, weight) in [("png", PNG, 59), ("gif", large.as_str(), 1229)] {
+        let r = codex_days([
+            json!({"type":"turn_context","payload":{"model":"gpt-6-astra"}}).to_string(),
+            cell(1, "c1"),
+            usage(2, 1, 100, 10, 0),
+            inner(3, command("git status", "abcd")),
+            inner(3, command("rg needle", "efgh")),
+            item(
+                4,
+                json!({"type":"custom_tool_call_output","call_id":"c1","output":[
+                {"type":"input_text","text":"abcd efgh"},
+                {"type":"input_image","image_url":format!("data:image/{format};base64,{body}")}]}),
+            ),
+            says(5, "done"),
+            usage(6, 2, 2000, 0, 0),
+            usage(7, 3, 2000, 0, 0),
+        ]);
+        let (git_key, _, git) = row(&r, "git");
+        let (search_key, _, search) = row(&r, "search");
+        assert_eq!(git_key.2.as_deref(), Some("git status"));
+        assert_eq!(search_key.2.as_deref(), Some("rg"));
+        assert_eq!((git[0], git[2], git[10]), (1, 2 + weight, 1));
+        assert_eq!((search[0], search[2], search[10]), (0, 1, 0));
+        assert_eq!((git[9], search[9]), (git[1], search[1]));
+        assert_eq!(git[1] + search[1], 1890);
+        assert_eq!(r.head, [3, 0, 1, 100, 0, 0, 0, 0, 0]);
+        assert_eq!(cell_sum(&r, 1), 2000);
+        assert_eq!(cell_sum(&r, 3), 2100);
+        assert_eq!(cell_sum(&r, 9), 2000);
+        shares.push(git[1]);
+    }
+    assert_ne!(shares[0], shares[1]);
+}
+
+#[test]
 fn overlapping_inner_outputs_are_not_whole() {
     let r = codex_days([
         cell(1, "c1"),
@@ -818,6 +884,57 @@ fn codex_image_view_keeps_images_after_an_inner_command() {
 }
 
 #[test]
+fn codex_missing_turn_model_keeps_pending_request_attribution_across_restore() {
+    let missing = json!({"type":"turn_context","payload":{}}).to_string();
+    let r = codex_days([
+        json!({"type":"turn_context","payload":{"model":"model-a"}}).to_string(),
+        missing.clone(),
+        usage(1, 1, 100, 0, 0),
+        json!({"type":"turn_context","payload":{"model":"model-b"}}).to_string(),
+        missing,
+        item(
+            2,
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}),
+        ),
+        usage(3, 2, 120, 0, 0),
+    ]);
+    assert_eq!(row(&r, "opening").1.as_deref(), Some("model-a"));
+    let (_, model, cells) = row(&r, "by_you");
+    assert_eq!(model.as_deref(), Some("model-b"));
+    assert_eq!(cells[1], 20);
+}
+
+#[test]
+fn codex_closed_record_cannot_size_daily_images_after_restore() {
+    let (mut index, mut state) = enabled();
+    with_sink(|out| {
+        for line in [
+            json!({"type":"turn_context","payload":{"model":"gpt-6-astra"}}).to_string(),
+            usage(1, 1, 100, 0, 0),
+        ] {
+            codex::handle_line(out, &mut state, line.as_bytes());
+        }
+    });
+    let mut state = save(&mut state, 1, 30);
+    index.gate = Gate::default();
+    index
+        .begin_counts(None, &mut state, Mode::Forward, 30, 60, None, 2, 101)
+        .unwrap();
+    let record = &state.counts[0];
+    assert!(record.has_units() && record.window.is_none());
+    assert_eq!(record.next_model.as_deref(), Some("gpt-6-astra"));
+    let line = json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_image","image_url":format!("data:image/png;base64,{PNG}")}]}});
+    with_sink(|out| {
+        codex::handle_line(out, &mut state, line.to_string().as_bytes());
+        assert_eq!(out.sink.agg.days.len(), 1);
+        let bucket = out.sink.agg.days.values().next().unwrap();
+        assert_eq!((bucket.events, bucket.tokens, bucket.images), (1, 1040, 1));
+        assert_eq!(out.sink.agg.sessions.len(), 1);
+    });
+}
+
+#[test]
 fn codex_missing_turn_model_falls_back_without_reusing_the_last_image_rule() {
     let r = codex_days([
         json!({"type":"turn_context","payload":{"model":"gpt-6-astra"}}).to_string(),
@@ -836,6 +953,7 @@ fn codex_missing_turn_model_falls_back_without_reusing_the_last_image_rule() {
         .flat_map(|(_, rows)| rows)
         .find(|(_, _, c)| c[10] == 1)
         .unwrap();
+    assert_eq!(image.1.as_deref(), Some("gpt-6-astra"));
     assert_eq!(image.2[2], 1040);
 }
 
