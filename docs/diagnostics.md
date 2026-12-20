@@ -325,6 +325,12 @@ per Codex pass in the service error log. Sum `builds` by the UTC date of
 and `alive_at_boundary`. The peak should be at most one, with both boundary
 counts zero. The main process reports its own peak separately.
 
+The same line reports total milliseconds holding built meters (`held_ms`).
+It counts overflows (`count_failed`), caught counting panics (`panicked`),
+calls without a lend (`out_of_scope`), pieces exceeding the merge limit
+(`piece_over_bound`) and refused scratch allocations (`alloc_failed`).
+A single failed build can leave multiple items using length for the rest of a read.
+
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census
 flags are part of the binding, so every reached head moves with no real

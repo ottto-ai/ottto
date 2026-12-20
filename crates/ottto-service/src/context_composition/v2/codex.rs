@@ -3,7 +3,9 @@
 //! Resumable like the Claude handler. The inner items Codex writes while a
 //! call runs (`item_completed`: commands with their parsed reads, add-on
 //! calls, web searches) are kept with the open call and handed to the
-//! classifier with the call's output.
+//! classifier with the call's output. Resuming preserves the same shares as
+//! an uninterrupted read given the same meter outcomes. A fresh page can
+//! retry a failed build. Earlier length fallbacks stay committed.
 //! A compaction checkpoint ends the previous window and enters the measured
 //! replacement history, classifying retained messages by content.
 

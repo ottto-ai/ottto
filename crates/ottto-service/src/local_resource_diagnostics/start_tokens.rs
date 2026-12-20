@@ -161,11 +161,12 @@ fn emit<const N: usize>(stage: &'static str, keys: [&str; N], counts: [u64; N], 
 /// One locked worker pass per process. Sum builds by UTC date across workers.
 pub(crate) fn report_composition_meter(at: &str) {
     crate::start_token_meter::assert_no_meter("composition pass end");
-    let [builds, us, drops, _, failed, _, _, _, lent, alive, ..] = with_meter(take_counts);
+    let [builds, us, drops, held, failed, overflow, panics, outside, lent, alive, over, alloc] =
+        with_meter(take_counts);
     let peak = crate::start_token_meter::take_high_water();
     let ms = us as f64 / 1000.0;
     eprintln!(
-        "context_composition_meter at={at} source=codex builds={builds} build_ms={ms:.3} drops={drops} build_failed={failed} alive_high_water={peak} lent_at_boundary={lent} alive_at_boundary={alive}"
+        "context_composition_meter at={at} source=codex builds={builds} build_ms={ms:.3} drops={drops} build_failed={failed} alive_high_water={peak} lent_at_boundary={lent} alive_at_boundary={alive} held_ms={held} count_failed={overflow} panicked={panics} out_of_scope={outside} piece_over_bound={over} alloc_failed={alloc}"
     );
 }
 

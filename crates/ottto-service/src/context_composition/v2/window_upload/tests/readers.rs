@@ -1600,19 +1600,25 @@ fn codex_wrappers_apply_once_per_record_and_survive_resume() {
             json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"ok"}]}),
         ),
         usage(7, 2, 124, 0, 0),
+        usage(8, 3, 124, 0, 0),
     ];
     let plain = codex_days(lines.clone());
     let weighted = codex_pages(&lines, 0);
-    assert_eq!(weighted, codex_pages(&lines, 6));
+    for split in [6, 7] {
+        assert_eq!(weighted, codex_pages(&lines, split));
+    }
     assert_eq!(plain.head, weighted.head);
     for i in [0, 1, 2, 3, 9] {
         assert_eq!(cell_sum(&plain, i), cell_sum(&weighted, i));
     }
     assert_eq!(cell_sum(&weighted, 1), 124);
+    assert_eq!(cell_sum(&weighted, 3), 224);
+    assert_eq!(cell_sum(&weighted, 9), 100);
     for (part, share) in [("git", 11), ("by_you", 7), ("hook_output", 1), ("other", 5)] {
-        assert_eq!(row(&plain, part).2[1], 6);
+        let old = row(&plain, part).2;
+        assert_eq!((old[1], old[3]), (6, 6));
         let cells = row(&weighted, part).2;
-        assert_eq!((cells[1], cells[2]), (share, 1));
+        assert_eq!((cells[1], cells[2], cells[3]), (share, 1, share));
     }
 }
 
@@ -1627,14 +1633,26 @@ fn codex_whole_cell_counts_only_contained_tokens_in_original_item_order() {
         inner(3, command("rg needle", "one")),
         cell_output(4, "c", &["one two"]),
         usage(5, 2, 112, 0, 0),
+        usage(6, 3, 112, 0, 0),
     ];
-    let weighted = codex_pages(&lines, 4);
-    assert_eq!(weighted, codex_pages(&lines, 0));
-    let git = row(&weighted, "git").2;
-    let search = row(&weighted, "search").2;
-    assert_eq!((git[1], search[1], search[9]), (0, 12, 12));
-    assert_eq!((git[2], search[2]), (1, 1));
-    assert_eq!(row(&codex_days(lines), "git").2[1], 6);
+    let plain = codex_days(lines.clone());
+    let weighted = codex_pages(&lines, 0);
+    // Resume with pending fingerprints, pending shares or placed shares.
+    for split in [4, 5, 6] {
+        assert_eq!(weighted, codex_pages(&lines, split));
+    }
+    for sums in [&plain, &weighted] {
+        assert_eq!(cell_sum(sums, 1), 112);
+        assert_eq!(cell_sum(sums, 3), 212);
+        assert_eq!(cell_sum(sums, 9), 112);
+    }
+    for (part, share) in [("git", 0), ("search", 12)] {
+        let old = row(&plain, part).2;
+        assert_eq!((old[1], old[3]), (6, 6));
+        let cells = row(&weighted, part).2;
+        assert_eq!((cells[1], cells[3], cells[9]), (share, share, share));
+        assert_eq!(cells[2], 1);
+    }
 }
 
 #[test]
@@ -1666,6 +1684,36 @@ fn codex_only_builds_on_owned_supported_visible_input() {
     assert_eq!(counts()[0], before[0] + 1);
     assert_eq!(counts()[2], before[2] + 1);
     assert_eq!(meter::take_high_water(), 1);
+}
+
+#[test]
+fn codex_read_error_after_a_count_drops_the_built_meter() {
+    use crate::context_composition::v2::{file::read_lines, reader::FAIL_LINE_AT};
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    let dir = ScratchDir::new("codex-read-error");
+    let path = dir.join(KEY);
+    let first = cell_output(1, "c", &["ok"]) + "\n";
+    let text = format!("{first}{}\n", usage(2, 1, 100, 0, 0));
+    fs::write(&path, &text).unwrap();
+    let (_, mut state) = enabled();
+    let before = counts();
+    FAIL_LINE_AT.set(Some(first.len() as u64));
+    let error = with_sink(|out| {
+        read_lines(
+            File::open(&path).unwrap(),
+            0,
+            text.len() as u64,
+            Source::Codex,
+            &mut state,
+            out,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap_err()
+    });
+    assert_eq!(error.bytes, first.len() as u64);
+    assert_eq!(counts()[0], before[0] + 1);
+    assert_eq!(counts()[2], before[2] + 1);
+    assert!(!meter::lent_for_test());
 }
 
 #[test]
