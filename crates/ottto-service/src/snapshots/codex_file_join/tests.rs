@@ -3497,3 +3497,4 @@ fn missing_owner_or_native_fields_are_not_accepted() {
 
 #[cfg(unix)]
 mod fresh_probe;
+mod unavailable;

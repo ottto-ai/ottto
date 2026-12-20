@@ -73,7 +73,7 @@ impl Capture<'_> {
             config_root_id: folder.id.clone(),
             fallback_reads_claude_md: fallback,
             root_claude_md_bytes: sizes,
-            home_label: labels
+            home_label: (labels || (self.labels && folder.kind == Kind::Confirmed))
                 .then(|| {
                     checked_home_label(codex_home, home, |word| word == folder.id)
                         .ok()?

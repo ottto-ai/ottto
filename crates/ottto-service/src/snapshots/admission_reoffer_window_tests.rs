@@ -236,3 +236,74 @@ fn admission_window_persisted_retry_is_seen_after_reload() {
         );
     }
 }
+
+#[test]
+fn unavailable_retry_remains_unknown_and_missing_empty_record_stays_owed() {
+    let source = SnapshotSource::ClaudeCode;
+    let (dir, mut index) = fixture(source);
+    let path = dir.join("member.jsonl");
+    let key = local_index_key(&path);
+    assert!(!index.snapshot_admission_reoffer_pending_for_scan(source, 183));
+    index.admission.exclude_for_test(dir.as_ref());
+    assert!(index.snapshot_admission_reoffer_pending_for_scan(source, 183));
+    fs::remove_file(&path).unwrap();
+    index.confirmed_empty_files.insert(key);
+    index.activate_file_upload_context(source, "test-context".into());
+    let owed = index.upload_context_owed_counts(source);
+    assert_eq!((owed.empty_files, owed.owed_files), (0, 1));
+    index.admission = Default::default();
+    assert_eq!(index.upload_context_owed_counts(source).empty_files, 1);
+}
+
+#[test]
+fn first_load_filters_queued_and_orphaned_keys_before_recovery_probes() {
+    use crate::snapshot_roots::confirmed::{Registry, Scope};
+    use scan_index::admission::probes::deny_probes;
+    let dir = crate::test_scratch::ScratchDir::canonical("first-load");
+    let source = SnapshotSource::ClaudeCode;
+    let old = dir.join("old");
+    let tree = old.join("projects");
+    let live = dir.join("live");
+    let mut walk = super::tests::terminal_unhealthy_traversal(String::new());
+    walk.counts = Default::default();
+    walk.scan_roots = vec![tree.clone(), live.clone()];
+    for root in [&tree, &live] {
+        fs::create_dir_all(root).unwrap();
+        for name in ["queued.jsonl", "orphan.jsonl"] {
+            let path = root.join(name);
+            fs::write(&path, b"{}\n").unwrap();
+            let key = local_index_key(&path);
+            walk.observed_index_keys.insert(key.clone());
+            if name == "queued.jsonl" {
+                discovery::traversal::requeue_observed_keys(source, &mut walk, vec![key], "load");
+            }
+        }
+    }
+    assert_eq!(walk.pending_candidates.len(), 2);
+    let path = dir.join("index.json");
+    e2_pipeline_scan_fixture::bind_source_for_test(&path, source);
+    let index = ScanIndex {
+        traversal: Some(walk),
+        ..Default::default()
+    };
+    state_v2::money_test_support::write_index_fixture(&index, &path, &Default::default(), 0);
+    let mut registry = Registry::load(&dir).unwrap();
+    registry.add(&dir, source, &old).unwrap();
+    fs::rename(&old, dir.join("moved")).unwrap();
+    std::os::unix::fs::symlink(dir.join("moved"), &old).unwrap();
+    registry.save(&dir).unwrap();
+    let scope = Scope::capture(&dir, &dir, source).unwrap();
+    deny_probes(Some(tree));
+    for expected in [2, 1] {
+        let (loaded, _) = ScanIndex::load_admitted(&path, source, None, |index| {
+            index.admit_folders(source, &scope, &mut vec![dir.join("other")])
+        })
+        .unwrap();
+        let queue = loaded.traversal.unwrap().pending_candidates;
+        assert_eq!(queue.len(), expected);
+        assert!(queue
+            .iter()
+            .all(|candidate| candidate.path.starts_with(&live)));
+    }
+    deny_probes(None);
+}

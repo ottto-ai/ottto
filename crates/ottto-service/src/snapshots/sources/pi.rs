@@ -837,6 +837,7 @@ impl Pi {
         _cwds: &Arc<CwdProjection>,
         _preludes: &Arc<CodexPreludeFeed>,
         _roots: &[PathBuf],
+        _scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
         scan
     }

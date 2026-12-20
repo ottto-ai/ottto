@@ -1544,6 +1544,7 @@ impl Example {
 
     fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
         let run = Run {
+            roster: None,
             clock: &Default::default(),
             state_dir: self.dir.to_path_buf(),
             now: self.now,
@@ -2205,6 +2206,7 @@ fn model_ids_follow_the_shared_list() {
 
 pub(in crate::context_composition::v2) mod marker;
 mod readers;
+mod registration;
 mod shards;
 mod vectors;
 mod write_bytes;
@@ -2665,6 +2667,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     write_json(&path, &e.index).unwrap();
     e.relay.status = 200;
     let mut run = Run {
+        roster: None,
         clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
         now: e.now,
@@ -2723,6 +2726,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
     logout(&e.dir);
     let run = Run {
+        roster: None,
         clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
         now: e.now,

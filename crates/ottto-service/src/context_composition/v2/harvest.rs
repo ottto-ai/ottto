@@ -646,6 +646,7 @@ pub(super) fn run_for_device(
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
+        roster: None,
         start_verdicts: crate::snapshots::start_verdict_store::load(
             support_dir,
             &start_destination,
@@ -672,7 +673,13 @@ pub(super) fn run_for_device(
             reservation.first_binding = None;
             continue;
         }
-        let roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
+        let Ok(roster) =
+            crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, snapshot_source)
+        else {
+            reservation.first_binding = None;
+            continue;
+        };
+        let mut roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
             Ok(roots) => roots,
             Err(error) => {
                 reservation.first_binding = None;
@@ -685,6 +692,8 @@ pub(super) fn run_for_device(
                 continue;
             }
         };
+        roster.append(&mut roots);
+        run.roster = Some(roster);
         // The shared context-harvest activity gate (org opt-out, labels).
         let relay_token = client
             .issue_relay_token(&device, &device_secret, snapshot_source)
@@ -1122,6 +1131,7 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 
 pub(super) struct Run<'a> {
     pub(super) clock: &'a window_upload::PassClock,
+    pub(super) roster: Option<crate::snapshot_roots::confirmed::Scope>,
     pub(super) state_dir: PathBuf,
     pub(super) now: OffsetDateTime,
     pub(super) deadline: Instant,
@@ -1298,6 +1308,7 @@ fn stored_keys_by_copy_key(index: &Index) -> BTreeMap<String, String> {
 /// Stream directory entries. Unchanged files update their pin in place;
 /// only files needing work retain a path/metadata row after the visit.
 fn walk(
+    roster: Option<&crate::snapshot_roots::confirmed::Scope>,
     source: Source,
     roots: &[PathBuf],
     index: &mut Index,
@@ -1377,6 +1388,7 @@ fn walk(
             // still contains the committed prefix (checked below).
             if (pin.dev, pin.ino) != identity
                 && pin.path != path.to_string_lossy()
+                && roster.is_none_or(|r| r.admits_pin(roots, Path::new(&pin.path)))
                 && Path::new(&pin.path).is_file()
             {
                 let larger = metadata.len() > pin.size
