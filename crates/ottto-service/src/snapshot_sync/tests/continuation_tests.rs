@@ -1726,7 +1726,13 @@ fn terminal_retry_eligibility_dominates_followup_debt_and_nonmember_rereads() {
         earlier_store["claude_usage_authority_quarantine"]["family"]["retry_after_unix_seconds"] =
             serde_json::json!(now);
         let index: ScanIndex = serde_json::from_value(earlier_store).unwrap();
-        assert!(!index.runnable_walk_or_followup(&scan, &Default::default(), false, true, WALK_NOW));
+        assert!(!index.runnable_walk_or_followup(
+            &scan,
+            &Default::default(),
+            false,
+            true,
+            WALK_NOW
+        ));
     }
 }
 

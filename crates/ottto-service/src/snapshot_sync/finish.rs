@@ -2,6 +2,7 @@
 
 use super::ack_retention;
 use super::anyhow;
+use super::apply_backfill_cutoff;
 
 use super::apply_bootstrapped_cache_heads;
 use super::apply_claude_local_evidence_to_scan_with_ledger_and_budget;
@@ -121,7 +122,7 @@ use self::steps::{
 /// A hold that owes a clean follow-up (`progress_blocking`) keeps the
 /// conservative partial commit and marks the sweep unsettled, so the
 /// generation needs one clean follow-up. Otherwise every hold is
-/// non-progressing: held keys keep their committed revision,
+/// non-progressing: held keys keep their
 /// committed revision, every other key commits as the no-hold save would, and
 /// the traversal may settle. The caller keeps backfill and replay completion
 /// pending, and the durable hold disclosure keeps health red.
