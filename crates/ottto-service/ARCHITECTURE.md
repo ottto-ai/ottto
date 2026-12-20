@@ -988,16 +988,17 @@ generations start at a positive boundary and join at an owned compaction.
 Each publication adds changed session-day shards to the scope's outstanding
 set. The sender loads the manifest without totals and reads only those
 shards. A missing, empty or invalid set, a generation or label mismatch,
-or an unknown receipt owner triggers a scan of every shard in that scope
-and increments `full_scan` once. The label check includes the destination
-and both confirmation timestamps. A change also brings settled scopes
-back for masking.
+or an unknown or conflicting receipt owner triggers a scan of every shard
+in that scope and increments `full_scan` once. The label check includes
+the destination and both confirmation timestamps. A change also brings
+settled scopes back for masking.
 
 Receipts in unvisited shards survive a partial scan. Unresolved receipts
 keep their owning shards in the next set. The sender narrows the set only
 after saving any receipt changes. It skips revisions outside the positive
 signed 64-bit range and every copy of a duplicate day key. Each skipped key
-counts once in `bad_day` per visit and cannot by itself trigger another visit.
+counts once in `bad_day` per visit. Its receipt retains withholding and wire
+history without scheduling another visit.
 
 Before the first POST, the sender removes any legacy cached pieces from the
 saved acknowledgement and reserves the highest outgoing revision in the
@@ -1017,7 +1018,10 @@ With a valid index, an isolated directory entry error allows pinned files and
 new files resolved to known scopes to proceed. Files with uncertain ownership
 count in `files_deferred` and the discovery boundary stays in place.
 An incomplete directory listing cannot establish a first install or reset.
-A failed shard read during upload defers that scope to preserve unseen receipts.
+During session-day upload, an unreadable shard increments `shard_failed`
+and stays owed with its receipts intact. Eligible days in readable shards
+still send. If a readable shard claims a key owned by the unreadable shard,
+that key waits until both copies can be checked.
 
 ## Hot and cold state
 

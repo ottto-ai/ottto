@@ -2511,43 +2511,82 @@ fn lost_ack_or_changed_mask_uses_higher_revision_without_source() {
 
 #[test]
 fn damaged_later_shard_bounds_mask_retries_without_touching_receipts() {
-    let mut e = Example::new(|_| {});
-    e.relay.status = 500;
-    e.pass(true);
-    let path = scope_path(&e.dir, SOURCE, SCOPE);
-    let ack = ack_path(&e.dir, SOURCE, SCOPE);
-    let receipt = std::fs::read(&ack).unwrap();
-    let mut scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
-        .unwrap()
-        .unwrap();
-    let other = (0..100)
-        .map(|i| format!("absent-{i}.jsonl"))
-        .find(|name| shard_id(name) != shard_id(KEY))
-        .unwrap();
-    assert!(!e.dir.join(KEY).exists() && !e.dir.join(&other).exists());
-    let id = shard_id(&other);
-    let (_, state) = counted();
-    scope.files.insert(other, checkpoint(&state));
-    scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
-    save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
-    let manifest = std::fs::read(&path).unwrap();
-    let first = path.with_extension(format!("s{:03}.1.zst", id.min(shard_id(KEY))));
-    let healthy = std::fs::read(&first).unwrap();
-    let last = path.with_extension(format!("s{:03}.1.zst", id.max(shard_id(KEY))));
-    std::fs::write(&last, b"damaged").unwrap();
-    let files = || super::super::scope::scope_files(&path).len();
-    let initial = files();
-    e.relay.live.as_mut().unwrap().labels_on_since = None;
-    for _ in 0..5 {
-        let stats = e.run(false);
-        assert_eq!(stats.windows["scope_failed"], 1);
-        assert_eq!(files(), initial + 1);
-        assert_eq!(std::fs::read(&first).unwrap(), healthy);
-        assert_eq!(std::fs::read(&last).unwrap(), b"damaged");
-        assert_eq!(std::fs::read(&path).unwrap(), manifest);
-        assert_eq!(std::fs::read(&ack).unwrap(), receipt);
-        assert_eq!(e.relay.bodies.len(), 1);
-        assert!(e.index.owed_windows.contains(SCOPE));
+    for existing in [false, true] {
+        let mut e = Example::new(|_| {});
+        e.relay.status = 500;
+        if existing {
+            e.pass(true);
+        } else {
+            e.run(false);
+        }
+        let path = scope_path(&e.dir, SOURCE, SCOPE);
+        let ack = ack_path(&e.dir, SOURCE, SCOPE);
+        let read_receipt = || match fs::read(&ack) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => panic!("{err}"),
+        };
+        let receipt = read_receipt();
+        assert_eq!(receipt.is_some(), existing);
+        let mut scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+            .unwrap()
+            .unwrap();
+        let other = (0..100)
+            .map(|i| format!("absent-{i}.jsonl"))
+            .find(|name| shard_id(name) != shard_id(KEY))
+            .unwrap();
+        assert!(!e.dir.join(KEY).exists() && !e.dir.join(&other).exists());
+        let id = shard_id(&other);
+        let (_, state) = counted();
+        scope.files.insert(other, checkpoint(&state));
+        scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
+        save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+        let first = path.with_extension(format!("s{:03}.1.zst", id.min(shard_id(KEY))));
+        let healthy = std::fs::read(&first).unwrap();
+        let last = path.with_extension(format!("s{:03}.1.zst", id.max(shard_id(KEY))));
+        let original = fs::read(&last).unwrap();
+        fs::write(&last, b"damaged").unwrap();
+        let files = || super::super::scope::scope_files(&path).len();
+        let initial = files();
+        e.relay.live.as_mut().unwrap().labels_on_since = None;
+        let mut published = None;
+        for attempt in 0..5 {
+            let stats = e.run(false);
+            assert_eq!(stats.windows["shard_failed"], 1);
+            assert!(!stats.windows.contains_key("scope_failed"));
+            assert_eq!(files(), initial);
+            assert_eq!(fs::read(&last).unwrap(), b"damaged");
+            assert_eq!(read_receipt(), receipt);
+            assert_eq!(e.relay.bodies.len(), attempt + 2);
+            let units = e.relay.bodies.last().unwrap()["units"].as_array().unwrap();
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0]["names_withheld"], true);
+            assert!(e.index.owed_windows.contains(SCOPE));
+
+            // The healthy mask publishes once. Retries create no extra versions.
+            let current = fs::read(&path).unwrap();
+            assert_eq!(*published.get_or_insert_with(|| current.clone()), current);
+            let saved = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+                .unwrap()
+                .unwrap();
+            let good = id.min(shard_id(KEY));
+            let generation = saved.shards[&good].generation;
+            assert!(generation > 1);
+            assert_ne!(
+                fs::read(path.with_extension(format!("s{good:03}.{generation}.zst"))).unwrap(),
+                healthy
+            );
+            assert_eq!(saved.shards[&id.max(shard_id(KEY))].generation, 1);
+        }
+        e.relay.status = 200;
+        assert_eq!(e.run(false).windows["stored"], 1);
+        assert_eq!(
+            e.index.owed_shards[SCOPE],
+            BTreeSet::from([id.max(shard_id(KEY))])
+        );
+        fs::write(last, original).unwrap();
+        assert_eq!(e.run(false).windows["stored"], 1);
+        assert!(!e.index.owed_windows.contains(SCOPE));
     }
 }
 
@@ -2567,7 +2606,7 @@ fn damaged_scope_does_not_block_healthy_debt_or_prune_receipts() {
     let bytes = std::fs::read(&file).unwrap();
     let stats = e.run(false);
     assert_eq!(stats.windows["scopes_loaded"], 2);
-    assert_eq!(stats.windows["scope_failed"], 1);
+    assert_eq!(stats.windows["shard_failed"], 1);
     assert_eq!(std::fs::read(file).unwrap(), bytes);
     assert_eq!(e.relay.bodies.len(), 1);
     assert_eq!(e.run(false).windows["scopes_loaded"], 1);

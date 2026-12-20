@@ -1854,6 +1854,7 @@ impl Sender<'_> {
             scope.shards.keys().copied().collect()
         });
         let mut visited = BTreeSet::new();
+        let mut failed = BTreeSet::new();
         // The existing committed marker is a scope-local sequence independent
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
@@ -1887,7 +1888,11 @@ impl Sender<'_> {
             labels.labels_confirmed_at = None;
         }
         while let Some(shard) = pending.pop_first() {
-            scope.load_shard(&path, shard)?;
+            if scope.load_shard(&path, shard).is_err() {
+                stats.count("shard_failed", 1);
+                failed.insert(shard);
+                continue;
+            }
             visited.insert(shard);
             let mut masked = false;
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
@@ -1895,7 +1900,7 @@ impl Sender<'_> {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
                     record.inherit_mask(&staged.prior);
-                    if mask_changed {
+                    if mask_changed && !record.withheld {
                         masked |= record.apply_labels(&index.gate).map_err(|_| ())?;
                     }
                     masked |= record.apply_labels(&labels).map_err(|_| ())?;
@@ -1905,11 +1910,15 @@ impl Sender<'_> {
             if staged.owner_conflict && !full_scan {
                 full_scan = true;
                 stats.count("full_scan", 1);
-                pending.extend(scope.shards.keys().filter(|id| !visited.contains(*id)));
+                pending.extend(
+                    scope
+                        .shards
+                        .keys()
+                        .filter(|id| !visited.contains(*id) && !failed.contains(*id)),
+                );
             }
             if masked {
-                // Stage immutable replacements. Until the entire scope has
-                // loaded successfully the old manifest remains authoritative.
+                // Only replace readable shards. Failed shards keep their references.
                 let generation = match replacement {
                     Some(n) => n,
                     None => {
@@ -1929,12 +1938,21 @@ impl Sender<'_> {
         let full = visited.len() == scope.shards.len();
         let mut delivery = staged.delivery;
         delivery.owed.extend(staged.held_days.into_values());
-        if !staged.bad_days.is_empty() {
-            delivery
-                .queue
-                .retain(|(key, _)| !staged.bad_days.contains(key));
-        }
+        // Drop placeholders for new held days before restoring unvisited receipts.
+        delivery
+            .ack
+            .windows
+            .retain(|_, receipt| receipt.revision != 0);
         for (key, mut prior) in staged.prior {
+            if prior.shard.is_some_and(|id| failed.contains(&id)) {
+                // If another shard claims this key, wait for both copies
+                // before either replacing its receipt or sending it.
+                if let Some(other) = delivery.ack.windows.insert(key.clone(), prior) {
+                    delivery.owed.extend(other.shard);
+                    staged.bad_days.insert(key);
+                }
+                continue;
+            }
             if delivery.ack.windows.contains_key(&key) {
                 continue;
             }
@@ -1949,15 +1967,17 @@ impl Sender<'_> {
                 delivery.dirty = true;
             } else {
                 if !prior.skipped && (!prior.answered || prior.invalid_build.is_some()) {
-                    delivery.owed.insert(prior.shard.ok_or(())?);
+                    delivery.owed.extend(prior.shard);
                 }
                 delivery.ack.windows.insert(key, prior);
             }
         }
-        delivery
-            .ack
-            .windows
-            .retain(|_, receipt| receipt.revision != 0);
+        delivery.owed.extend(failed);
+        if !staged.bad_days.is_empty() {
+            delivery
+                .queue
+                .retain(|(key, _)| !staged.bad_days.contains(key));
+        }
         if !delivery.queue.is_empty() {
             #[cfg(test)]
             if tests::marker::FAIL_MARKER.take() {

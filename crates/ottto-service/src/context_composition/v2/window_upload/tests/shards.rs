@@ -217,3 +217,48 @@ fn conflicting_receipt_owner_scans_once_and_skips_both_copies() {
     assert_eq!(later[0]["day"], "1970-01-14");
     assert!(!e.index.owed_windows.contains(SCOPE));
 }
+
+#[test]
+fn unreadable_shard_keeps_receipts_while_healthy_work_settles() {
+    for conflict in [false, true] {
+        let (mut e, other) = two_shards(10);
+        if conflict {
+            edit_shard(&e, shard_id(KEY), |r| {
+                r.generation = 77;
+                let (revision, mut sums) = r.units[&10].clone();
+                sums.day = 9;
+                r.units.insert(9, (revision, sums));
+            });
+        } else {
+            e.index.owed_shards.clear();
+        }
+        let mut prior = receipt(other);
+        prior.withheld = true;
+        save_receipt(&e, 10, prior.clone());
+        let file = scope_path(&e.dir, SOURCE, SCOPE).with_extension(format!("s{other:03}.1.zst"));
+        let original = fs::read(&file).unwrap();
+        fs::write(&file, b"damaged").unwrap();
+        let stats = e.run(false);
+        assert_eq!(stats.windows["shard_failed"], 1);
+        assert_eq!(stats.windows["full_scan"], 1);
+        assert_eq!(stats.windows["stored"], 1);
+        let unit = &e.relay.bodies[0]["units"][0];
+        assert_eq!(
+            unit["day"],
+            if conflict { "1970-01-10" } else { "1970-01-11" }
+        );
+        assert_eq!(json!(e.ack().windows["a/77/10"]), json!(prior));
+        assert!(e.index.owed_shards[SCOPE].contains(&other));
+        fs::write(file, original).unwrap();
+        let retry = e.run(false);
+        if conflict {
+            assert_eq!(retry.windows["bad_day"], 1);
+            assert_eq!(e.relay.bodies.len(), 1);
+        } else {
+            assert_eq!(retry.windows["stored"], 1);
+            assert_eq!(e.relay.bodies[1]["units"][0]["generation"], 77);
+            assert_eq!(e.relay.bodies[1]["units"][0]["names_withheld"], true);
+        }
+        assert!(!e.index.owed_windows.contains(SCOPE));
+    }
+}
