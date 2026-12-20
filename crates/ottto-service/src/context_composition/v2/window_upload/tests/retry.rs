@@ -239,3 +239,47 @@ fn failed_post_strips_legacy_pieces_once() {
         .contains("frozen"));
     assert_marker_only(&mut e);
 }
+
+#[test]
+fn empty_repair_regrows_additively_and_preserves_prior_day() {
+    let (mut index, mut state) = counted();
+    index
+        .begin_counts(&mut state, Mode::Full, 0, 0, None, 2, 101)
+        .unwrap();
+    let mut state = save(&mut state, 2, 0);
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 12, None, 3, 102)
+        .unwrap();
+    with_sink(|out| {
+        out.compacted(&mut state, false, None, None);
+        assert!(out.counter(&mut state, false).is_none());
+    });
+    let mut state = save(&mut state, 3, 12);
+    index
+        .begin_counts(&mut state, Mode::Forward, 12, 45, None, 4, 103)
+        .unwrap();
+    with_sink(|out| out.compacted(&mut state, false, None, None));
+    request(&mut state, 12);
+    let state = save(&mut state, 4, 45);
+    let mut e = Example::new(|_| {});
+    rewrite_scope(&mut e, SCOPE, &state);
+    e.pass(true);
+    assert_eq!(e.relay.bodies.len(), 2);
+    let units = e
+        .relay
+        .bodies
+        .iter()
+        .map(|body| {
+            let batch = body["units"].as_array().unwrap();
+            assert_eq!(batch.len(), 1);
+            &batch[0]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(units[0]["start_offset"], 0);
+    assert_eq!(units[1]["requests"], 1);
+    assert_eq!(units[0]["day"], "1970-01-11");
+    assert_eq!(units[0]["requests"], 1);
+    assert_eq!(units[1]["day"], "1970-01-13");
+    assert_eq!(units[1]["start_offset"], 12);
+    assert!(units[1]["generation"].as_u64() > units[0]["generation"].as_u64());
+}
