@@ -66,22 +66,6 @@ pub(crate) const WINDOW_BUILTINS: &str =
     shell shell_command spawn_agent update_plan view view_image wait wait_agent web.run \
     web.search web_fetch web_search write_stdin";
 
-/// Claude Code's bundled skills (the commands reference rows marked Skill, plus
-/// their aliases): product names that may be sent without readable labels.
-pub(crate) const WINDOW_BUILTIN_SKILLS: &str =
-    "artifact-capabilities artifact-diagramming batch checkup claude-api claude-approvals \
-    claude-in-chrome code-review dataviz debug design design-sync doctor eval-builder \
-    fewer-permission-prompts loop motion proactive review run run-skill-generator ship simplify \
-    slides steward update-config verify whiteboard workflow-authoring";
-
-/// A skill name, sent without readable labels only when it is bundled.
-pub(crate) fn withheld_window_skill(name: &str) -> &'static str {
-    WINDOW_BUILTIN_SKILLS
-        .split_ascii_whitespace()
-        .find(|&skill| skill == name)
-        .unwrap_or("other")
-}
-
 pub(crate) fn withheld_window_tool(name: &str) -> &'static str {
     WINDOW_BUILTINS
         .split_ascii_whitespace()

@@ -2188,7 +2188,6 @@ fn model_ids_follow_the_shared_list() {
 
 mod readers;
 pub(in crate::context_composition::v2) mod roll;
-mod skills_rollback;
 mod vectors;
 mod write_bytes;
 
