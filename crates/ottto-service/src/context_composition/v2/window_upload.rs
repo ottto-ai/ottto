@@ -1156,21 +1156,22 @@ impl Record {
         })
     }
 
-    fn settled(&self, receipts: &BTreeMap<String, Receipt>) -> Option<u64> {
-        let mut stale = 0;
-        for (key, revision) in self.day_revisions() {
-            let receipt = receipts.get(&key)?;
-            if !receipt.exact(revision) {
-                return None;
-            }
-            stale += u64::from(receipt.stale);
-        }
-        Some(stale)
-    }
-
     pub(super) fn has_units(&self) -> bool {
         !self.units.is_empty()
     }
+}
+
+// Count stale days only if every day has an exact answer at its own revision.
+fn settled_days(
+    days: impl IntoIterator<Item = (String, u64)>,
+    receipts: &BTreeMap<String, Receipt>,
+) -> Option<u64> {
+    let mut stale = 0;
+    for (key, revision) in days {
+        let receipt = receipts.get(&key).filter(|a| a.exact(revision))?;
+        stale += u64::from(receipt.stale);
+    }
+    Some(stale)
 }
 
 pub(super) fn birth_nanos(metadata: &std::fs::Metadata) -> Option<i64> {
@@ -1185,7 +1186,6 @@ pub(super) fn birth_nanos(metadata: &std::fs::Metadata) -> Option<i64> {
 }
 
 impl Index {
-    // Only the receipt of this day's complete local revision proves settlement.
     pub(super) fn roll(&mut self, r: &mut Record, ack: &UploadAck, now: u64) -> Option<u64> {
         let gate = &self.gate;
         if !gate.roll_ok
@@ -1200,7 +1200,7 @@ impl Index {
         {
             return None;
         }
-        let stale = r.settled(&ack.windows)?;
+        let stale = settled_days(r.day_revisions(), &ack.windows)?;
         let mut last = self.last_window_ms.max(r.generation >> 21);
         let next = generation(&mut last, now)?;
         self.last_window_ms = last;
@@ -1484,12 +1484,14 @@ impl Gate {
             let today = self.day(&r.destination);
             r.units.retain(|&day, (revision, _)| {
                 let key = format!("{}/{}/{day}", r.destination, r.generation);
-                let confirmed = ack.windows.get(&key).is_some_and(|a| a.exact(*revision));
-                if confirmed && day < today && (caught_up || latest > Some(day)) {
+                if let Some(receipt) = ack.windows.get(&key).filter(|a| a.exact(*revision))
+                    && day < today
+                    && (caught_up || latest > Some(day))
+                {
                     r.floor = r.floor.max(day + 1);
                     // Keep the exact stale unit and its receipt until its
                     // siblings settle, even across a partial receipt sweep.
-                    return ack.windows[&key].stale;
+                    return receipt.stale;
                 }
                 true
             });
@@ -1911,6 +1913,7 @@ impl Sender<'_> {
         // Missing coverage or a consent change requires a complete sweep,
         // including answered siblings and their open windows.
         let stamp = self.gate.mask_stamp();
+        let mask_changed = index.gate.mask_stamp() != stamp;
         let selected = index
             .owed_shards
             .get(id)
@@ -1923,12 +1926,11 @@ impl Sender<'_> {
                         .values()
                         .all(|a| a.shard.is_some_and(|id| scope.shards.contains_key(&id)))
                     && index.window_masks.get(id) == Some(&stamp)
-                    && index.gate.mask_stamp() == stamp
+                    && !mask_changed
             })
             .cloned()
             .unwrap_or_else(|| scope.shards.keys().copied().collect());
         let full = selected.len() == scope.shards.len();
-        let changed = index.gate.mask_stamp() != stamp;
         // The existing committed marker is a scope-local sequence independent
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
@@ -1968,7 +1970,7 @@ impl Sender<'_> {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
                     masked |= record.inherit_mask(&staged.prior).map_err(|_| ())?;
-                    if changed {
+                    if mask_changed {
                         masked |= record.apply_labels(&index.gate).map_err(|_| ())?;
                     }
                     masked |= record.apply_labels(&labels).map_err(|_| ())?;
@@ -1977,7 +1979,7 @@ impl Sender<'_> {
                 // overtake unresolved start-zero debt for this file and session.
                 let mut roots = BTreeMap::new();
                 for r in &cp.parse.counts {
-                    if r.start == 0 && r.settled(&staged.prior).is_none() {
+                    if r.start == 0 && settled_days(r.day_revisions(), &staged.prior).is_none() {
                         let root = roots.entry((&r.destination, &r.session)).or_insert(r);
                         if r.generation < root.generation {
                             *root = r;
@@ -1990,7 +1992,7 @@ impl Sender<'_> {
                         .filter(|root| root.generation < r.generation);
                     if let Some(root) = root
                         && released.is_none()
-                        && r.settled(&staged.prior).is_none()
+                        && settled_days(r.day_revisions(), &staged.prior).is_none()
                     {
                         let debt = staged
                             .delivery
@@ -2270,13 +2272,7 @@ pub(super) fn send(
         if released.is_none() && !delivery.waiting.is_empty() {
             let mut ready = BTreeSet::new();
             for debt in delivery.waiting.into_values() {
-                if debt.days.iter().all(|(key, revision)| {
-                    delivery
-                        .ack
-                        .windows
-                        .get(key)
-                        .is_some_and(|a| a.exact(*revision))
-                }) {
+                if settled_days(debt.days, &delivery.ack.windows).is_some() {
                     ready.extend(debt.successors);
                 }
             }

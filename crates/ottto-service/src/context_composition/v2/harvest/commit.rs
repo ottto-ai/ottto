@@ -587,11 +587,7 @@ pub(super) fn run_source_inner(
             continue;
         }
         // The pending reset owns the replacement, even across another crash.
-        index.scope_generations.remove(&scope_id);
-        index.initializing_windows.remove(&scope_id);
-        index.owed_windows.remove(&scope_id);
-        index.owed_shards.remove(&scope_id);
-        index.window_masks.remove(&scope_id);
+        clear_scope_tracking(&mut index, &scope_id);
         if index
             .quarantined_scopes
             .insert(scope_id.clone(), day)
@@ -1083,6 +1079,14 @@ fn process_scope(
     Some(scope)
 }
 
+fn clear_scope_tracking(index: &mut Index, scope_id: &str) {
+    index.scope_generations.remove(scope_id);
+    index.initializing_windows.remove(scope_id);
+    index.owed_windows.remove(scope_id);
+    index.owed_shards.remove(scope_id);
+    index.window_masks.remove(scope_id);
+}
+
 /// Persist a reset decision before moving state; never read quarantined history.
 fn quarantine_scope(
     run: &Run,
@@ -1122,11 +1126,7 @@ fn quarantine_scope(
         .filter(|pin| pin.scope.as_deref() == Some(scope_id))
         .count() as u64;
     index.quarantined_scopes.insert(scope_id.to_string(), today);
-    index.scope_generations.remove(scope_id);
-    index.initializing_windows.remove(scope_id);
-    index.owed_windows.remove(scope_id);
-    index.owed_shards.remove(scope_id);
-    index.window_masks.remove(scope_id);
+    clear_scope_tracking(index, scope_id);
     stats.scopes_quarantined += 1;
 }
 
