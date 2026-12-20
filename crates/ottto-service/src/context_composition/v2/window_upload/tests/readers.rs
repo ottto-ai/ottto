@@ -743,6 +743,27 @@ fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
     assert_eq!(row(&r, "background_reports").2[2], 64);
 }
 
+#[test]
+fn queued_prompt_scales_only_the_combined_image_tokens_when_sharing_growth() {
+    let mut first = reply("one", 10);
+    first["message"]["model"] = json!("claude-opus-5-5");
+    let text = json!({"type":"text","text":"abcd".repeat(4)});
+    let queued = json!({"type":"attachment","attachment":{
+        "type":"queued_command","commandMode":"prompt",
+        "prompt":[text, image(PNG), image(PNG), image(PNG)]}});
+    let mut other = reminder();
+    other["rendered"][0]["content"] = json!("x".repeat(480));
+    // The prompt weighs 4 + round(192 / 1.65) = 120, the same as the reminder.
+    let sums = finish_claude([first, queued, other, reply("two", 490), reply("three", 490)]);
+    for (part, length) in [("by_you", 196), ("reminders", 120)] {
+        let cells = row(&sums, part).2;
+        assert_eq!((cells[1], cells[2], cells[3], cells[9]), (240, length, 240, 0));
+    }
+    assert_eq!(sums.head, [3, 0, 1, 10, 0, 0, 0, 0, 0]);
+    assert_eq!(cell_sum(&sums, 1), 490);
+    assert_eq!(cell_sum(&sums, 3), 500);
+}
+
 fn reminder_with_rendering(rendered: bool) -> Value {
     let mut line = reminder();
     if !rendered {

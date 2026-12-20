@@ -527,7 +527,8 @@ fn attachment(
             } else {
                 rendered.unwrap_or_else(|| serialize_attachment(&att).chars().count())
             };
-            let tokens = tokens_for_chars(chars).saturating_add(images.tokens);
+            let text = tokens_for_chars(chars);
+            let tokens = text.saturating_add(images.tokens);
             if att_type == "instructions" {
                 if let Some(shares) = instruction_shares(&ctx, &att, &facts) {
                     let weights: Vec<u64> = shares.iter().map(|(_, _, weight)| *weight).collect();
@@ -545,7 +546,15 @@ fn attachment(
             // or changed file is context, not a read.
             let file = filename.filter(|_| kind == Kind::FilesRead);
             let slot = Slot::plain(kind, part);
-            out.record(state, day, slot, tokens, images.count, file, ts, copied);
+            if images.count == 0 {
+                out.record(state, day, slot, tokens, 0, file, ts, copied);
+                return;
+            }
+            if let Some(w) = out.counter(state, copied) {
+                let weight = split_weight(text, images.tokens, false);
+                w.entered_weighted(Key::part(part.as_str()), tokens, weight);
+            }
+            out.composition(state, day, slot, tokens, images.count, file, ts, copied);
         }
         Verdict::Skip(_) => out.stats.classifier_skipped += 1,
     }
