@@ -850,6 +850,11 @@ pub(super) fn run_source_inner(
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
+        stats.first_install_finished = first_run
+            && !stats.cut
+            && stats.scan_errors == 0
+            && stats.scopes_failed == 0
+            && stats.files_failed == 0;
         // Keep the durable installation witness: a missing index is a reset.
     }
 
