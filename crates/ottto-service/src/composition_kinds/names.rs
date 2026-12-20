@@ -30,6 +30,61 @@ pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
     })
 }
 
+// Exact public spellings only. An MCP server named Skill is an ordinary tool.
+pub(crate) const BUILTIN_SKILLS: [&str; 29] = [
+    "artifact-capabilities",
+    "artifact-diagramming",
+    "batch",
+    "checkup",
+    "claude-api",
+    "claude-approvals",
+    "claude-in-chrome",
+    "code-review",
+    "dataviz",
+    "debug",
+    "design",
+    "design-sync",
+    "doctor",
+    "eval-builder",
+    "fewer-permission-prompts",
+    "loop",
+    "motion",
+    "proactive",
+    "review",
+    "run",
+    "run-skill-generator",
+    "ship",
+    "simplify",
+    "slides",
+    "steward",
+    "update-config",
+    "verify",
+    "whiteboard",
+    "workflow-authoring",
+];
+
+pub(crate) fn skill_name(raw: &str, labels: bool) -> Option<Box<str>> {
+    let raw = raw.trim();
+    let name = raw.strip_prefix('/').unwrap_or(raw);
+    if !labels && !BUILTIN_SKILLS.contains(&name) || name.chars().count() > 58 {
+        return None;
+    }
+    let tool = format!("Skill/{name}");
+    tool_name(&tool).filter(|checked| checked.as_ref() == tool)
+}
+
+pub(crate) fn skill_tool(tool: &str, labels: bool) -> &str {
+    if labels
+        || tool
+            .strip_prefix("Skill/")
+            .is_some_and(|name| BUILTIN_SKILLS.contains(&name))
+    {
+        tool
+    } else {
+        "Skill"
+    }
+}
+
 pub(crate) fn visible(raw: &str, labels: bool) -> Box<str> {
     if labels {
         tool_name(raw).unwrap_or_else(|| "other".into())

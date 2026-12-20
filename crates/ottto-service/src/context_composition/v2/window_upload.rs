@@ -1,4 +1,7 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
+mod skills_cache;
+use skills_cache::{project_key, projected_sums};
+
 use super::checkpoint::{
     file_identity, install_path, read_json, write_json, Index, InstallRecord, ParseState,
 };
@@ -33,6 +36,9 @@ pub(super) struct Hint {
     labels_on_since: Option<i128>,
     at: i64,
     folders: bool,
+    // Retain the counting decision across failed fetches. Sending still needs a fresh hint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skills_cache: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -100,6 +106,7 @@ impl FetchedHint {
                 .map(OffsetDateTime::unix_timestamp_nanos),
             at,
             folders: h.config_root_enabled,
+            skills_cache: h.session_days_skills_cache_ok,
         });
         Ok(fetched)
     }
@@ -126,6 +133,8 @@ pub(super) struct Gate {
     checked_at: i64,
     #[serde(skip)]
     fresh_hint: bool,
+    #[serde(skip)]
+    claude: bool,
     // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
@@ -868,6 +877,7 @@ impl Gate {
             return pass.is_none().then(Self::default);
         };
         let gate = &mut saved.gate;
+        gate.claude = source == Source::Claude;
         let expected = hint.settings.as_ref().unwrap_or(&gate.current);
         if pass.is_some_and(|p| !gate.same_pass(p))
             || target.is_some_and(|t| !t.uploader.binding_current(&expected.destination))
@@ -904,6 +914,7 @@ impl Gate {
                     gate.confirmed,
                     gate.day(destination),
                     gate.current.folders,
+                    gate.current.skills_cache,
                     gate.active(),
                 )
             };
@@ -972,6 +983,9 @@ pub(super) struct Record {
     withheld: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_model: Option<Box<str>>,
+    // A missing turn model disables sizing but preserves pending request attribution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) turn_model_missing: bool,
     window: Option<Box<Window>>,
     // A merged tool has only one loaded flag. Keep any additional loads
     // until the same request credits the merged definition.
@@ -981,6 +995,8 @@ pub(super) struct Record {
     floor: i32,
     #[serde(skip)]
     limit: Option<i32>,
+    #[serde(skip)]
+    skills_cache: bool,
     #[serde(skip)]
     clock_unreadable: bool,
 }
@@ -1021,6 +1037,16 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
             *loads = loads.saturating_add(std::mem::take(&mut r.extra_other_loads));
         }
         sums.day = sums.day.max(r.floor);
+        // A continuation may add only a diagnostic. With the hint off it
+        // cannot create a plain unit or invalidate an existing receipt.
+        if sums.cache_only() && !r.skills_cache {
+            if let Some((_, saved)) = r.units.get_mut(&sums.day) {
+                saved.merge(&sums);
+            } else if !close {
+                w.defer_cache(&sums);
+            }
+            continue;
+        }
         let unit = r.units.entry(sums.day).or_default();
         unit.0 = revision;
         unit.1.day = sums.day;
@@ -1036,23 +1062,15 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
 
 // Keep row order and indices intact: an unresolved split refers to them.
 // The counter exposes its open rows and tool list only in checkpoint form.
-// Completed sums are drained before the checkpoint is saved.
-fn mask_window(window: &mut Window) -> Result<u64> {
+// Only nameless cache diagnostics can remain in the undrained output.
+fn mask_window(window: &mut Window, claude: bool) -> Result<u64> {
     let mut saved = serde_json::to_value(&*window)?;
-    let mask = |name: &mut serde_json::Value| -> Result<()> {
-        if !name.is_null() {
-            let text = name
-                .as_str()
-                .ok_or_else(|| anyhow!("invalid window tool"))?;
-            *name = json!(withheld_window_tool(text));
-        }
-        Ok(())
-    };
     for row in saved["rows"]
         .as_array_mut()
         .ok_or_else(|| anyhow!("missing window rows"))?
     {
-        mask(&mut row["k"][1])?;
+        let key: crate::context_counter::Key = serde_json::from_value(row["k"].take())?;
+        row["k"] = json!(project_key(&key, claude, true, true));
     }
     // Window::tool_list updates by unique name. Collapse definitions now
     // so a subsequent size change cannot be overwritten by an older entry.
@@ -1111,10 +1129,10 @@ impl Record {
         }
         if !self.withheld {
             if let Some(window) = &mut self.window {
-                self.extra_other_loads = mask_window(window)?;
+                self.extra_other_loads = mask_window(window, gate.claude)?;
             }
             for (_, sums) in self.units.values_mut() {
-                *sums = masked_sums(sums);
+                *sums = projected_sums(sums, gate.claude, true, true);
             }
             self.withheld = true;
         }
@@ -1180,6 +1198,10 @@ impl Index {
                     && r.through == offset
             })
         {
+            s.skill_links.clear();
+            for call in s.open_calls.values_mut() {
+                call.skill = None;
+            }
             finish(records, revision, true);
             records.retain(|r| !r.units.is_empty());
             if !gate.counting() || !plain_session_id(&s.session) {
@@ -1203,11 +1225,13 @@ impl Index {
                 agent: s.agent_author,
                 withheld: gate.current.labels_on_since.is_none(),
                 next_model: None,
+                turn_model_missing: false,
                 window: from_zero.then(Box::default),
                 extra_other_loads: 0,
                 units: BTreeMap::new(),
                 floor: 0,
                 limit: None,
+                skills_cache: false,
                 clock_unreadable: false,
             });
             if !from_zero {
@@ -1224,6 +1248,7 @@ impl Index {
         }
         let limit = gate.day(&r.destination) + 1;
         r.limit = Some(limit);
+        r.skills_cache = gate.claude && gate.current.skills_cache;
         r.clock_unreadable = gate.clock_unreadable;
         if let Some(w) = &mut r.window {
             w.limit_day(limit);
@@ -1313,12 +1338,10 @@ impl Gate {
                 old.load_shard(path, id).ok()?;
                 scope.load_shard(path, id).ok()?;
                 for (key, cp) in &mut scope.files {
-                    cp.parse.counts = old
-                        .files
-                        .remove(key)
-                        .map(|cp| cp.parse.counts)
-                        .unwrap_or_default();
-                    saved.gate.erase(&mut cp.parse.counts);
+                    cp.parse.restore_counts(
+                        old.files.remove(key).map(|cp| cp.parse).unwrap_or_default(),
+                    );
+                    saved.gate.erase_parse(&mut cp.parse);
                 }
                 scope
                     .save_shard(path, id, generation, stats.shard_write(true))
@@ -1381,6 +1404,10 @@ pub(super) struct Receipt {
     invalid_build: Option<String>,
     withheld: bool,
     folder: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skills_cache: bool,
+    #[serde(skip)]
+    claude: bool,
     // Detect a legacy cache without retaining its pieces.
     #[serde(default, rename = "frozen", skip_serializing)]
     legacy: Option<serde::de::IgnoredAny>,
@@ -1463,25 +1490,11 @@ impl Receipt {
             }
         }
         // Nulling unsafe models can also collapse two keys.
-        let projected = if self.withheld {
-            masked_sums(&sums)
-        } else {
-            sums.renamed(Clone::clone, |name| name.into())
-        };
-        (projected, hidden)
+        (
+            projected_sums(&sums, self.claude, self.withheld, self.skills_cache),
+            hidden,
+        )
     }
-}
-
-fn masked_sums(sums: &DaySums) -> DaySums {
-    let tool = |name: &str| Box::<str>::from(withheld_window_tool(name));
-    sums.renamed(
-        |key| {
-            let mut key = key.clone();
-            key.1 = key.1.as_deref().map(tool);
-            key
-        },
-        tool,
-    )
 }
 
 const PIECE_BYTES: usize = 640 * 1024;
@@ -1595,6 +1608,9 @@ impl Receipt {
         if !s.tools.is_empty() {
             piece["tools"] = json!(s.tools);
         }
+        if self.claude && self.skills_cache && s.cache_counted {
+            piece["cache_changes"] = json!(s.cache);
+        }
         let mut pieces = vec![piece];
         let mut size = pieces[0].to_string().len();
         anyhow::ensure!(size <= PIECE_BYTES);
@@ -1704,9 +1720,16 @@ impl SourceStats {
             + receipts_uncompressed
             + install
             + clock;
+        let mut counts = self.windows.clone();
+        if self.lines.cache_ignored_late_numbers > 0 {
+            counts.insert(
+                "cache_ignored_late_numbers".into(),
+                self.lines.cache_ignored_late_numbers,
+            );
+        }
         format!(
             "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} upload_cpu_ms={upload_cpu_ms} counted_bytes={counted_bytes} read_cpu_ms_est={read_cpu_ms_est:.3} counts={:?}",
-            self.state_bytes, self.windows
+            self.state_bytes, counts
         )
     }
 
@@ -1789,6 +1812,8 @@ impl Projections {
             let mut next = Receipt {
                 revision,
                 wire_revision: Some(self.sequence.max(revision)),
+                claude: gate.claude,
+                skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
@@ -1897,7 +1922,7 @@ impl Sender<'_> {
             let mut masked = false;
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
             for (key, cp) in &mut scope.files {
-                self.gate.erase(&mut cp.parse.counts);
+                masked |= self.gate.erase_parse(&mut cp.parse);
                 for record in &mut cp.parse.counts {
                     record.inherit_mask(&staged.prior);
                     if mask_changed && !record.withheld {

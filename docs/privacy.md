@@ -433,9 +433,9 @@ about every eight hours.
 
 When enabled by the server, the daemon also counts daily context use per
 session. If a settings request fails, local counting continues under the last
-confirmed settings. Before preparing a new upload, the daemon must confirm
-the settings again. Previously prepared uploads can be retried for up to
-six hours after the last successful check. Logout discards the account's
+confirmed settings. Each upload pass requires a fresh settings check.
+When a later pass retries an upload, the daemon rebuilds it from saved
+counts using the latest settings. Logout discards the account's
 pending counts from future uploads unless a storage error prevents the device
 from recording which counts to discard. An upload already approved can
 still go out after logout or an account switch if the upload lock fails or
@@ -447,6 +447,17 @@ and a subagent flag. It includes `config_root_id` only for a uniquely matched
 registered folder when the server requests it. Delivery metadata includes
 capture time, contract and software versions, generation, starting byte offset,
 revision, piece numbers and whether names were withheld.
+
+For Claude Code, daily counts can include cache change types, reply counts
+and reported missed input tokens, with each reply counted once per file by
+the same reply key that usage counting uses. If the first qualifying reason
+omits the token count, the reply stays in a separate count of replies
+missing that number. Reply keys stay local. Skill rows may include checked
+skill names. With readable labels off, new uploads keep only bundled
+skill names. Other skills appear as `Skill`. A network retry within the
+same upload pass can still carry a name checked before labels were turned off.
+While labels are off, the server replaces custom skill names with `Skill`
+on receipt.
 
 Rows identify the context part, checked model ID, tool and approved command
 names, and a file extension from a closed list, `none` or `other`. Non-built-in

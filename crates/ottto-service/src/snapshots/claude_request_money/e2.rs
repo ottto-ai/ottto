@@ -2505,6 +2505,8 @@ crate::heap_layout_bound::no_heap!(true; ClaudeMoneyTokens {
 #[cfg(test)]
 #[path = "e2_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::cache_oracle;
 
 #[cfg(test)]
 #[path = "e2_holder_redrift_tests.rs"]

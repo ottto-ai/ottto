@@ -90,15 +90,48 @@ impl Serialize for WireRow<'_> {
 /// One window's rows: key, model and cells.
 pub(crate) type WindowRows = Vec<(Key, Model, Cells)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum CacheChange {
+    #[serde(rename = "messages_changed")]
+    Messages,
+    #[serde(rename = "model_changed")]
+    Model,
+    #[serde(rename = "system_changed")]
+    System,
+    #[serde(rename = "tools_changed")]
+    Tools,
+}
+
+// Type, replies, missed input tokens, replies with no reported size.
+type CacheRow = (CacheChange, u64, u64, u64);
+
 /// What one UTC day was credited with: its own numbers, the rows of each
 /// window (by the window's start, unix milliseconds) and the listed tools
 /// (name, latest definition size, windows that first listed it this day).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DaySums {
     pub(crate) day: Day,
     pub(crate) head: [u64; 9],
     pub(crate) windows: Vec<(i64, WindowRows)>,
     pub(crate) tools: Vec<(Box<str>, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cache: Vec<CacheRow>,
+    // Absent in older checkpoints, where coverage is unknown.
+    #[serde(default)]
+    pub(crate) cache_counted: bool,
+}
+
+impl Default for DaySums {
+    fn default() -> Self {
+        Self {
+            day: 0,
+            head: [0; 9],
+            windows: Vec::new(),
+            tools: Vec::new(),
+            cache: Vec::new(),
+            cache_counted: true,
+        }
+    }
 }
 
 /// The entry `found` picks, added with `new` when missing.
@@ -126,6 +159,28 @@ fn add_cells(mine: &mut Cells, more: &Cells) {
 }
 
 impl DaySums {
+    pub(crate) fn cache_only(&self) -> bool {
+        !self.cache.is_empty()
+            && self.head == [0; 9]
+            && self.windows.is_empty()
+            && self.tools.is_empty()
+    }
+
+    fn add_cache(&mut self, (kind, replies, tokens, missing): CacheRow) {
+        let i = self
+            .cache
+            .binary_search_by_key(&kind, |row| row.0)
+            .unwrap_or_else(|i| {
+                self.cache.insert(i, (kind, 0, 0, 0));
+                i
+            });
+        let row = &mut self.cache[i];
+        let sum = |a: u64, b| a.saturating_add(b).min(i64::MAX as u64);
+        row.1 = sum(row.1, replies);
+        row.2 = sum(row.2, tokens);
+        row.3 = sum(row.3, missing);
+    }
+
     fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
         let rows = &mut slot(
             &mut self.windows,
@@ -170,6 +225,10 @@ impl DaySums {
         tool: impl Fn(&str) -> Box<str>,
         sizes_add: bool,
     ) {
+        self.cache_counted &= more.cache_counted;
+        for row in &more.cache {
+            self.add_cache(*row);
+        }
         for (a, b) in self.head.iter_mut().zip(more.head) {
             *a = a.saturating_add(b);
         }
@@ -200,7 +259,8 @@ impl DaySums {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        let mut bytes = self.windows.capacity() * size_of::<(i64, WindowRows)>()
+        let mut bytes = self.cache.capacity() * size_of::<CacheRow>()
+            + self.windows.capacity() * size_of::<(i64, WindowRows)>()
             + self.tools.capacity() * size_of::<(Box<str>, u64, u64)>()
             + self
                 .tools
@@ -243,7 +303,7 @@ const READ: usize = 2;
 const CALLED: usize = 3;
 // `Row::held`, credited to the next request, and where each lands.
 const HELD: [usize; 6] = [CALLS, FAILED, CUT, HIDDEN, UNKNOWN, IMAGES];
-// `Row::split`: lengths the next measured growth is shared by.
+// `Row::split`: original lengths, in checkpoint order.
 // Frozen at request start until its input is known.
 const INCOMING: usize = 0;
 const PREVIOUS_REPLY: usize = 1;
@@ -261,6 +321,47 @@ struct Row {
     held: [u64; 6],
     #[serde(default, skip_serializing_if = "is_unset")]
     split: [Option<u64>; 4],
+    /// Split weight minus length for incoming and waiting items, respectively.
+    #[serde(default, skip_serializing_if = "no_delta")]
+    w: [i32; 2],
+}
+
+fn no_delta(w: &[i32; 2]) -> bool {
+    *w == [0; 2]
+}
+
+fn delta_index(slot: usize) -> Option<usize> {
+    match slot {
+        INCOMING => Some(0),
+        WAITING => Some(1),
+        _ => None,
+    }
+}
+
+impl Row {
+    fn weight(&self, slot: usize) -> Option<u64> {
+        let length = self.split[slot]?;
+        let delta = delta_index(slot).map_or(0, |i| i64::from(self.w[i]));
+        Some(length.checked_add_signed(delta).unwrap_or(length))
+    }
+
+    fn merge(&mut self, slot: usize, length: u64, weight: u64) {
+        let length = self.split[slot].unwrap_or_default().saturating_add(length);
+        if let Some(i) = delta_index(slot) {
+            let weight = self.weight(slot).unwrap_or(0).saturating_add(weight);
+            // A difference too large to save leaves this aggregate weighted by length.
+            let delta = weight as i128 - length as i128;
+            self.w[i] = i32::try_from(delta).unwrap_or_default();
+        }
+        self.split[slot] = Some(length);
+    }
+
+    fn take_length(&mut self, slot: usize) -> Option<u64> {
+        if let Some(i) = delta_index(slot) {
+            self.w[i] = 0;
+        }
+        self.split[slot].take()
+    }
 }
 
 fn is_zero(held: &[u64; 6]) -> bool {
@@ -325,6 +426,26 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 impl Window {
+    pub(crate) fn cache_change(&mut self, kind: CacheChange, tokens: Option<u64>) {
+        // A copied or synthetic predecessor can suppress the first owned
+        // request start. Its diagnostic still belongs to this line's day.
+        let day = if self.requests == 0 {
+            self.request_day(self.latest.unwrap_or_default())
+        } else {
+            self.day
+        };
+        day_sums(&mut self.out, day).add_cache((
+            kind,
+            1,
+            tokens.unwrap_or_default(),
+            u64::from(tokens.is_none()),
+        ));
+    }
+
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     fn index(&mut self, key: Key) -> usize {
         if let Some(index) = self.rows.iter().position(|row| row.k == key) {
             return index;
@@ -334,12 +455,23 @@ impl Window {
             n: [0; 4],
             held: [0; 6],
             split: [None; 4],
+            w: [0; 2],
         });
         self.rows.len() - 1
     }
 
     fn head(&mut self, slot: usize, by: u64) {
         bump(&mut day_sums(&mut self.out, self.day).head[slot], by);
+    }
+
+    fn request_day(&self, at: i64) -> Day {
+        // Time never runs backwards inside a file's count, and never runs
+        // past the day limit.
+        let day = at.div_euclid(DAY_MS).clamp(0, i64::from(Day::MAX));
+        let day = Day::try_from(day).unwrap_or(Day::MAX);
+        self.day_limit
+            .map_or(day, |last| day.min(last))
+            .max(self.day)
     }
 
     /// A request to the model starts. `model` of `None` keeps the previous
@@ -364,14 +496,7 @@ impl Window {
             self.previous_thinking =
                 Some(add(self.previous_thinking, thinking).unwrap_or_default());
         }
-        // Time never runs backwards inside a file's count, and never runs
-        // past the day limit.
-        let day = at.div_euclid(DAY_MS).clamp(0, i64::from(Day::MAX));
-        let day = Day::try_from(day).unwrap_or(Day::MAX);
-        let day = self
-            .day_limit
-            .map_or(day, |last| day.min(last))
-            .max(self.day);
+        let day = self.request_day(at);
         let model = model.filter(|model| self.model.as_deref() != Some(*model));
         if self.requests > 0 && (day != self.day || model.is_some()) {
             self.credit_reads();
@@ -397,7 +522,10 @@ impl Window {
             self.first[to] = self.first[to].or(take(&mut self.first[from]));
         }
         for row in &mut self.rows {
-            row.split[INCOMING] = add(row.split[INCOMING], row.split[WAITING].take());
+            let weight = row.weight(WAITING);
+            if let Some(length) = row.take_length(WAITING) {
+                row.merge(INCOMING, length, weight.unwrap_or(length));
+            }
             row.split[PREVIOUS_REPLY] = add(row.split[PREVIOUS_REPLY], row.split[REPLY].take());
         }
     }
@@ -459,7 +587,7 @@ impl Window {
             self.first[slot] = None;
         }
         for row in &mut self.rows {
-            let length = slots.iter().filter_map(|&slot| row.split[slot].take());
+            let length = slots.iter().filter_map(|&slot| row.take_length(slot));
             let length = length.fold(0, u64::saturating_add).min(cap);
             if length > 0 {
                 bump(
@@ -503,8 +631,8 @@ impl Window {
         self.split(growth - reserved, &[INCOMING], false);
     }
 
-    /// Shares `total` over the rows by the lengths in `slots`. When every
-    /// length is zero the first key that entered this step takes it all.
+    /// Shares `total` over the rows by the weights in `slots`. When every
+    /// weight is zero the first key that entered this step takes it all.
     /// Exact when one key entered (length 0 included), or the step's one
     /// item was a cell read off whole.
     fn split(&mut self, total: u64, slots: &[usize], reply: bool) {
@@ -514,7 +642,7 @@ impl Window {
         let weight = |row: &Row| {
             slots
                 .iter()
-                .filter_map(|&slot| row.split[slot])
+                .filter_map(|&slot| row.weight(slot))
                 .fold(0, u64::saturating_add)
         };
         let weights: Vec<u64> = self.rows.iter().map(weight).collect();
@@ -538,22 +666,25 @@ impl Window {
     /// Text the model wrote: it enters with the next request.
     pub(crate) fn reply_item(&mut self, key: Key, length: u64) {
         self.items[REPLY] += 1;
-        self.hold(key, length, REPLY);
+        self.hold(key, length, length, REPLY);
     }
 
     /// Anything else that entered since the last request.
     pub(crate) fn entered(&mut self, key: Key, length: u64) {
-        self.items[WAITING] += 1;
-        self.hold(key, length, WAITING);
+        self.entered_weighted(key, length, length);
     }
 
-    fn hold(&mut self, key: Key, length: u64, slot: usize) -> &mut Row {
+    pub(crate) fn entered_weighted(&mut self, key: Key, length: u64, weight: u64) {
+        self.items[WAITING] += 1;
+        self.hold(key, length, weight, WAITING);
+    }
+
+    fn hold(&mut self, key: Key, length: u64, weight: u64, slot: usize) -> usize {
         self.whole[slot] = false;
         let index = self.index(key);
         self.first[slot].get_or_insert(index);
-        let row = &mut self.rows[index];
-        row.split[slot] = add(row.split[slot], Some(length));
-        row
+        self.rows[index].merge(slot, length, weight);
+        index
     }
 
     /// Every share contributes length, but only the first carries the call.
@@ -566,21 +697,49 @@ impl Window {
         whole: bool,
         images: u64,
     ) {
+        self.tool_result_keyed(None, shares, status, hidden, whole, images);
+    }
+
+    /// An explicit call key receives the call without contributing a share.
+    pub(crate) fn tool_result_keyed(
+        &mut self,
+        call: Option<Key>,
+        shares: impl IntoIterator<Item = (Key, u64)>,
+        status: CallStatus,
+        hidden: Option<u64>,
+        whole: bool,
+        images: u64,
+    ) {
+        let shares = shares.into_iter().map(|(key, len)| (key, len, len));
+        self.tool_result_weighted(call, shares, status, hidden, whole, images);
+    }
+
+    pub(crate) fn tool_result_weighted(
+        &mut self,
+        call: Option<Key>,
+        shares: impl IntoIterator<Item = (Key, u64, u64)>,
+        status: CallStatus,
+        hidden: Option<u64>,
+        whole: bool,
+        images: u64,
+    ) {
         self.items[WAITING] += 1;
-        for (i, (key, length)) in shares.into_iter().enumerate() {
-            let row = self.hold(key, length, WAITING);
-            if i == 0 {
-                let call = [
-                    1,
-                    u64::from(status == CallStatus::Failed),
-                    u64::from(hidden.is_some()),
-                    hidden.unwrap_or_default(),
-                    u64::from(status == CallStatus::Unknown),
-                    images,
-                ];
-                for (held, by) in row.held.iter_mut().zip(call) {
-                    bump(held, by);
-                }
+        let mut first = None;
+        for (key, length, weight) in shares {
+            let index = self.hold(key, length, weight, WAITING);
+            first.get_or_insert(index);
+        }
+        if let Some(index) = call.map(|key| self.index(key)).or(first) {
+            let counts = [
+                1,
+                u64::from(status == CallStatus::Failed),
+                u64::from(hidden.is_some()),
+                hidden.unwrap_or_default(),
+                u64::from(status == CallStatus::Unknown),
+                images,
+            ];
+            for (held, by) in self.rows[index].held.iter_mut().zip(counts) {
+                bump(held, by);
             }
         }
         self.whole[WAITING] = whole;
@@ -703,6 +862,12 @@ impl Window {
             row.n[WEIGHTED] = self.requests.saturating_mul(row.n[PLACED]);
             row.n[READ] = 0;
         }
+    }
+
+    /// Keep a diagnostic without an uploadable day until a request supplies it.
+    pub(crate) fn defer_cache(&mut self, sums: &DaySums) {
+        debug_assert!(sums.cache_only());
+        day_sums(&mut self.out, sums.day).merge(sums);
     }
 
     /// Takes what was credited since the last call, reads included.
