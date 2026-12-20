@@ -88,6 +88,9 @@ impl UploadTarget<'_> {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct UploadAck {
+    // File, generation, starting offset and highest revision reserved for the send.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) ids: Vec<(String, u64, u64, u64)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) windows: BTreeMap<String, super::window_upload::Receipt>,
     #[serde(default)]
@@ -126,7 +129,7 @@ impl UploadAck {
     }
 
     pub(super) fn save(&self, path: &Path) -> std::io::Result<AckWrite> {
-        if self.windows.is_empty() {
+        if self.windows.is_empty() && self.ids.is_empty() {
             return Ok(AckWrite {
                 bytes: write_json(path, self)?,
                 ..Default::default()
@@ -140,7 +143,12 @@ impl UploadAck {
             bytes,
             frozen_uncompressed,
             receipts_uncompressed: super::checkpoint::json_bytes(&self.windows)
-                - frozen_uncompressed,
+                - frozen_uncompressed
+                + if self.ids.is_empty() {
+                    0
+                } else {
+                    super::checkpoint::json_bytes(&self.ids)
+                },
         })
     }
 
@@ -268,13 +276,13 @@ pub(super) fn upload_scope(
         ..failed
     };
     let ack = UploadAck {
-        windows: prior.unwrap_or_default().windows,
         details_enabled: target.details_enabled,
         names_enabled: Some(target.policy.names()),
         generation: scope.generation,
         state_sha,
         posted_at: now_secs,
         destination: target.destination.to_string(),
+        ..prior.unwrap_or_default()
     };
     // If this write fails the upload still landed; the next run sends the
     // same days again, which replaces them with the same values.

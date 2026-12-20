@@ -860,7 +860,9 @@ and the remaining JSON in the acknowledgement's windows map), plus install
 and clock file lengths. Shared zstd frames have no compressed field boundaries.
 `counts_all_uncompressed` includes counts in both kinds of shard saves and
 `ack_packed` covers whole compressed acknowledgements containing windows.
-Both are diagnostics outside the sum.
+Both are diagnostics outside the sum. The receipt estimate includes the
+temporary generation reservations. The line also reports thread CPU for
+uploads and estimates read CPU at 0.5 ms per MB of counted bytes.
 
 Counting off can still charge an install, reset or settings change and
 ordinary saves carrying earlier counts or receipts. The first source reached
@@ -949,8 +951,8 @@ Before reading or freezing a projection, a change or missing value in
 either timestamp permanently masks those names in accumulated
 counts and open windows. Command names always use the same closed list,
 regardless of readable labels. Counting continues
-at the same offset and generation. The sender publishes changed checkpoint
-shards through the existing manifest before saving the projection, preserving
+at the same offset and generation. When retrying from disk the sender
+publishes masked shards through the existing manifest before sending, preserving
 the composition totals and generation even when the source file is absent.
 Before staging replacements under the worker lease, it removes unpublished
 shards newer than every generation referenced by the current manifest.
@@ -959,10 +961,16 @@ The discovery index tracks scopes with outstanding units, including absent
 files. A manifest ahead of the index rebuilds this obligation. Only a proven
 first read from byte zero after consent can replace lower generations. Other
 generations start at a positive boundary and join at an owned compaction.
-Each scope's committed marker also reserves the highest wire revision used
-by a pass before the upload receipt freezes projected pieces. A lost receipt
-or a change in masking or folder proof gets a higher revision. Receipts settle
-only when every piece has a final answer. Seven-day detail lists stop on the
+The sender batches changed units from memory before writing the shards.
+It saves each file's generation and start in the acknowledgement and reserves
+the highest wire revision in the committed marker before posting. Recovery
+reuses the file identity with a higher revision. Publishing the manifest
+allows the sender to retire the reservations and save the receipts. Retries
+load only outstanding shards once the index knows them, without the totals.
+With a live roll hint, a final answer for every piece of every unit lets
+the checkpoint start a new generation at its current offset, keeping the
+open window. Piece zero names the previous generation while the hint allows it.
+Seven-day detail lists stop on the
 next pass after a complete accepted revision.
 
 ## Hot and cold state

@@ -67,7 +67,10 @@ fn reconcile_pins(
         let saved = read_json::<Generation>(&path);
         if matches!(&saved, Ok(None))
             && !index.scope_generations.contains_key(&scope_id)
-            && !path.with_extension("committed").exists()
+            && (!path.with_extension("committed").exists()
+                || !window_upload::receipts(run, source, &scope_id)
+                    .ids
+                    .is_empty())
         {
             // Shard writes can precede the first manifest. The intact
             // installation pins still authorize their unfinished first read.
@@ -97,6 +100,7 @@ fn reconcile_pins(
             quarantine_scope(run, source, &scope_id, &path, index, today, stats);
             continue;
         }
+        index.owed_shards.remove(&scope_id);
         for (key, checkpoint) in scope.files {
             if checkpoint
                 .parse
@@ -105,6 +109,11 @@ fn reconcile_pins(
                 .any(window_upload::Record::has_units)
             {
                 index.owed_windows.insert(scope_id.clone());
+                index
+                    .owed_shards
+                    .entry(scope_id.clone())
+                    .or_default()
+                    .insert(shard_id(&key));
             }
             let Some(pin) = index.files.get_mut(&key) else {
                 // Committed by a run that stopped before saving its pins:
@@ -658,8 +667,9 @@ pub(super) fn run_source_inner(
             break;
         }
         let items = by_scope.remove(&scope_id).unwrap_or_default();
+        let upload = target.as_mut();
         let Some(scope) = process_scope(
-            run, source, &scope_id, items, &mut index, window, &mut names, &mut stats,
+            run, source, &scope_id, items, &mut index, window, &mut names, &mut stats, upload,
         ) else {
             continue;
         };
@@ -691,7 +701,9 @@ pub(super) fn run_source_inner(
         upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
-        window_upload::send(run, source, &mut index, target, &mut stats);
+        if !index.owed_windows.is_empty() || !stats.windows.contains_key("units") {
+            window_upload::send(run, source, &mut index, target, &mut stats, None);
+        }
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
@@ -715,6 +727,7 @@ fn process_scope(
     window: Window,
     names: &mut GitRootCache,
     stats: &mut SourceStats,
+    target: Option<&mut UploadTarget>,
 ) -> Option<Scope> {
     let today = window.today;
     let path = scope_path(&run.state_dir, source, scope_id);
@@ -732,6 +745,7 @@ fn process_scope(
     if reset.is_some_and(|day| day >= today) {
         return None;
     }
+    let ack = window_upload::receipts(run, source, scope_id);
     let mut scope = if let Some(day) = reset {
         // Finish moving any files left by a crash after the reset marker.
         if set_aside(
@@ -749,11 +763,13 @@ fn process_scope(
         scope
     } else {
         let known = index.scope_generations.contains_key(scope_id)
-            || path.with_extension("committed").exists();
+            || (ack.ids.is_empty() && path.with_extension("committed").exists());
         match load_scope(&path, source, scope_id) {
             Ok(Some(scope)) => scope,
             Ok(None) if !known => {
-                forget_upload(&run.state_dir, source, scope_id);
+                if ack.ids.is_empty() {
+                    forget_upload(&run.state_dir, source, scope_id);
+                }
                 Scope::new(scope_id, info)
             }
             _ => {
@@ -783,7 +799,7 @@ fn process_scope(
     let mut updates = Vec::new();
     let prior = index.gate.counting().then(|| scope.shards.clone());
     let mut changed = false;
-    let mut ack = None;
+    let mut batch = window_upload::Shards::new();
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
         if stats.cut || Instant::now() >= run.deadline {
@@ -828,7 +844,7 @@ fn process_scope(
             };
             match read_file(
                 run, source, &mut scope, &item, start, first_seen, window, generation, names, held,
-                stats, index,
+                stats, index, &ack,
             ) {
                 Ok(Some(Outcome::Read(checkpoint))) => {
                     if let Some(old) = scope.files.get(&item.key) {
@@ -869,6 +885,7 @@ fn process_scope(
         // A pin with no scope (rebuilt pins that lost it) is pinned here again,
         // never dropped.
         let mut repin = Vec::new();
+        let mut has_units = false;
         scope.files.retain(|key, checkpoint| {
             let Some(pin) = index.files.get(key) else {
                 return false;
@@ -887,11 +904,9 @@ fn process_scope(
             checkpoint.prune(window.floor);
             let caught_up = read_now.contains(key.as_str()) && checkpoint.offset == checkpoint.size;
             if !checkpoint.parse.counts.is_empty() {
-                let receipts =
-                    ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
                 index
                     .gate
-                    .clear(&mut checkpoint.parse.counts, receipts, caught_up);
+                    .clear(&mut checkpoint.parse.counts, &ack, caught_up);
             }
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
@@ -900,6 +915,7 @@ fn process_scope(
             {
                 compacted += 1;
             }
+            has_units |= checkpoint.parse.counts.iter().any(|r| r.has_units());
             changed |= checkpoint
                 .parse
                 .counts
@@ -930,6 +946,10 @@ fn process_scope(
                 updates.push((key, pin));
             }
         }
+        if index.gate.counting() && target.is_some() && has_units {
+            batch.insert(id, std::mem::take(&mut scope.files));
+            continue;
+        }
         if scope
             .save_shard(&path, id, generation, stats.shard_write(false))
             .is_err()
@@ -939,6 +959,9 @@ fn process_scope(
         }
         scope.files.clear();
     }
+    let delivery = target.filter(|_| changed).and_then(|t| {
+        window_upload::send(run, source, index, t, stats, Some((&scope, &mut batch)))
+    });
     update_members(&mut scope.file_sessions, removed, added, window.floor);
     scope.agg.prune(window);
     // Every checkpoint commit advances generation, even when all new lines
@@ -949,6 +972,17 @@ fn process_scope(
     if tests::fail_scope_commit() {
         stats.scopes_failed += 1;
         return None;
+    }
+    for (id, files) in batch {
+        scope.files = files;
+        if scope
+            .save_shard(&path, id, generation, stats.shard_write(false))
+            .is_err()
+        {
+            stats.scopes_failed += 1;
+            return None;
+        }
+        scope.files.clear();
     }
     // Held until the scope is published, so a logout or switch waits for it.
     let _fence = index
@@ -968,7 +1002,11 @@ fn process_scope(
     if !window_upload::mark_committed(&path, generation, stats) {
         return None;
     }
-    if changed {
+    if let Some(delivery) = delivery {
+        let file = super::upload::ack_path(&run.state_dir, source, scope_id);
+        delivery.commit(&file, scope_id, index, stats);
+    } else if changed {
+        index.owed_shards.remove(scope_id);
         index.owed_windows.insert(scope_id.to_owned());
     }
     stats.scopes_committed += 1;
@@ -1024,6 +1062,7 @@ fn quarantine_scope(
     index.quarantined_scopes.insert(scope_id.to_string(), today);
     index.scope_generations.remove(scope_id);
     index.owed_windows.remove(scope_id);
+    index.owed_shards.remove(scope_id);
     stats.scopes_quarantined += 1;
 }
 
@@ -1076,6 +1115,7 @@ fn read_file(
     held: usize,
     stats: &mut SourceStats,
     index: &mut Index,
+    ack: &super::upload::UploadAck,
 ) -> Result<Option<Outcome>, ReadFailed> {
     #[cfg(test)]
     tests::before_open(&item.found.path);
@@ -1226,6 +1266,7 @@ fn read_file(
 
     index
         .begin_counts(
+            Some((ack, &item.key)),
             &mut state,
             mode,
             checkpoint.offset,
@@ -1315,7 +1356,9 @@ fn read_file(
     }
     stats.cut |= end.cut;
     state.open.retain(|(day, _, _)| *day >= window.floor);
-    window_upload::finish(&mut state.counts, generation, false);
+    if window_upload::finish(&mut state.counts, generation, false) {
+        stats.session_writes.counted_bytes += end.offset.saturating_sub(checkpoint.offset);
+    }
     if let Some(r) = state.counts.last_mut() {
         r.through = r.through.max(end.offset);
     }

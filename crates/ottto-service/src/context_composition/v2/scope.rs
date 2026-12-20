@@ -324,16 +324,16 @@ pub(super) fn scope_path(state_dir: &Path, source: Source, scope_id: &str) -> Pa
 
 /// Load only the current committed generation. Bad state is never replayed.
 pub(super) fn load_scope(path: &Path, source: Source, scope_id: &str) -> Result<Option<Scope>, ()> {
-    load_manifest(path, path, source, scope_id)
+    load_manifest(path, source, scope_id, true)
 }
 
-fn load_manifest(
-    manifest: &Path,
+pub(super) fn load_manifest(
     path: &Path,
     source: Source,
     scope_id: &str,
+    with_totals: bool,
 ) -> Result<Option<Scope>, ()> {
-    let Some(stored) = read_json::<StoredScope>(manifest)? else {
+    let Some(stored) = read_json::<StoredScope>(path)? else {
         return Ok(None);
     };
     if stored.schema != STATE_SCHEMA
@@ -341,6 +341,12 @@ fn load_manifest(
         || stored.scope_id != scope_id
     {
         return Err(());
+    }
+    if !with_totals {
+        let mut scope = Scope::new(scope_id, stored.info);
+        scope.generation = stored.generation;
+        scope.shards = stored.shards;
+        return Ok(Some(scope));
     }
     let reference = stored.totals;
     let file = path.with_extension(format!("totals.{}.zst", reference.generation));
