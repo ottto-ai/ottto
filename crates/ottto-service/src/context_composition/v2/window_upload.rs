@@ -972,6 +972,9 @@ pub(super) struct Record {
     withheld: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_model: Option<Box<str>>,
+    // A missing turn model disables sizing but preserves pending request attribution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) turn_model_missing: bool,
     window: Option<Box<Window>>,
     // A merged tool has only one loaded flag. Keep any additional loads
     // until the same request credits the merged definition.
@@ -1203,6 +1206,7 @@ impl Index {
                 agent: s.agent_author,
                 withheld: gate.current.labels_on_since.is_none(),
                 next_model: None,
+                turn_model_missing: false,
                 window: from_zero.then(Box::default),
                 extra_other_loads: 0,
                 units: BTreeMap::new(),

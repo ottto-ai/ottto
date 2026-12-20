@@ -11,6 +11,6 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
-- Context composition estimates for Claude Code images drop to about 66% of
-  their previous level overall. Codex image estimates now use actual image
-  dimensions when available. Measured token totals stay the same.
+- For supported inline images and models, Claude Code and Codex now estimate
+  image tokens from dimensions. In our sample, Claude Code image estimates
+  averaged about 66% of the previous level. Measured token totals stay the same.

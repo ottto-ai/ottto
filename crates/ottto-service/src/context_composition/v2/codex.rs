@@ -265,10 +265,15 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let counting = out.counter(state, copied).is_some();
     let labels = out.counter_labels(state, ts);
     if counting && line_type.as_deref() == Some("turn_context") {
-        state.counts.last_mut().unwrap().next_model = view
+        let record = state.counts.last_mut().unwrap();
+        let model = view
             .payload
             .value()
             .and_then(|v| v["model"].as_str().map(Into::into));
+        record.turn_model_missing = model.is_none() && record.next_model.is_some();
+        if model.is_some() {
+            record.next_model = model;
+        }
     }
     let model = state.counts.last().and_then(|r| r.next_model.clone());
     // An event repeats what a response item already said.
@@ -351,7 +356,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         {
             // Another agent's message to this thread is input to its next
             // request, never a response of its own.
-            let (chars, images) = text_and_image_blocks(payload.content, image_rule(state));
+            let rule = image_rule(out, state, copied);
+            let (chars, images) = text_and_image_blocks(payload.content, rule);
             if chars > 0 {
                 if let Verdict::Count { kind, part } = kinds::codex_agent_message(&ctx) {
                     let slot = Slot::plain(kind, part);
@@ -399,7 +405,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 // class for a call with no name.
                 None => (kinds::codex_call(&ctx, None, ""), Vec::new(), None, None),
             };
-            let (chars, images) = content_chars_and_images(payload.output, image_rule(state));
+            let rule = image_rule(out, state, copied);
+            let (chars, images) = content_chars_and_images(payload.output, rule);
             let tokens = tokens_for_chars(chars);
             let parsed: Vec<Vec<ParsedCommand>> = items
                 .iter()
@@ -493,8 +500,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let invocation = payload.invocation.value();
             let class = kinds::codex_mcp(&ctx, invocation.as_ref());
             let result = payload.result.value();
-            let (text, images) =
-                codex_mcp_result_text_and_images(result.as_ref(), image_rule(state));
+            let rule = image_rule(out, state, copied);
+            let (text, images) = codex_mcp_result_text_and_images(result.as_ref(), rule);
             let tokens = estimate_text_tokens(&text);
             let cells = kinds::codex_cell(&class, &[], tokens);
             if let Some(w) = out.counter(state, copied) {
@@ -776,8 +783,12 @@ pub(super) fn agent_message(payload: &CodexPayload, agent_path: Option<&str>) ->
     }
 }
 
-fn image_rule(state: &ParseState) -> ImageRule {
-    ImageRule::codex(state.counts.last().and_then(|r| r.next_model.as_deref()))
+fn image_rule(out: &mut LineSink, state: &mut ParseState, copied: bool) -> ImageRule {
+    let active = out.counter(state, copied).is_some();
+    ImageRule::codex(match state.counts.last() {
+        Some(r) if active && !r.turn_model_missing => r.next_model.as_deref(),
+        _ => None,
+    })
 }
 
 /// Enter the installed history, which includes the summary.
@@ -804,6 +815,7 @@ fn compaction(
     };
     let mut tokens = 0u64;
     let mut images = 0;
+    let rule = image_rule(out, state, copied);
     for item in history {
         let Some(text) = item.text() else {
             continue;
@@ -814,9 +826,9 @@ fn compaction(
         };
         let (chars, item_images) = match item.kind.str().as_deref() {
             Some("message") => compaction_message(out, state, ctx, &item, day, ts, copied),
-            Some("agent_message") => text_and_image_blocks(item.content, image_rule(state)),
+            Some("agent_message") => text_and_image_blocks(item.content, rule),
             Some("function_call_output" | "custom_tool_call_output") => {
-                content_chars_and_images(item.output, image_rule(state))
+                content_chars_and_images(item.output, rule)
             }
             Some("compaction" | "context_compaction") => {
                 // Codex's estimate_compaction_content_length divides out the
@@ -849,7 +861,8 @@ fn compaction_message(
     ts: Option<i64>,
     copied: bool,
 ) -> (usize, Images) {
-    let (chars, mut images) = text_and_image_blocks(payload.content, image_rule(state));
+    let rule = image_rule(out, state, copied);
+    let (chars, mut images) = text_and_image_blocks(payload.content, rule);
     let role = payload.role.str();
     let role = role.as_deref().unwrap_or("");
     if !matches!(role, "developer" | "user") {
@@ -921,7 +934,8 @@ fn message(
     if role != "developer" && role != "user" {
         return;
     }
-    let (_, images) = content_chars_and_images(payload.content, image_rule(state));
+    let rule = image_rule(out, state, copied);
+    let (_, images) = content_chars_and_images(payload.content, rule);
     // Every text block of both roles is classified.
     for (kind, part, joined) in text_groups(ctx, role, payload) {
         if !joined.is_empty() {
