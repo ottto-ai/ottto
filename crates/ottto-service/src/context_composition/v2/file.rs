@@ -294,7 +294,8 @@ impl LineSink<'_> {
         if images > 0
             && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
         {
-            image_tokens = images * super::super::IMAGE_NOMINAL_TOKENS;
+            use crate::start_token_meter::sizer::{nominal_image, Family};
+            image_tokens = images * nominal_image(Family::Unknown);
             let slot = Slot::new(kind, part, call.tool.as_str());
             self.composition(state, day, slot, image_tokens, images, None, ts, copied);
         }

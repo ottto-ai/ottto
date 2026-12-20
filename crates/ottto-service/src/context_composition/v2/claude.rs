@@ -9,7 +9,6 @@
 //! by its `forkedFrom` marker, else by its timestamp, not its record id.
 
 use super::super::measure::{basename_stem, python_json_dumps, serialize_attachment};
-use super::super::IMAGE_NOMINAL_TOKENS;
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
@@ -23,6 +22,7 @@ use crate::composition_kinds::{
 };
 use crate::context_counter::{CallStatus, Key, Usage};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
+use crate::start_token_meter::sizer::{nominal_image, size, Family, Item};
 use serde_json::Value;
 use std::path::Path;
 
@@ -290,7 +290,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     && let Some(text) = block.text.str()
                 {
                     let key = Key::part("reply_text");
-                    w.reply_item(key, tokens_for_chars(text.chars().count()));
+                    w.reply_item(key, size(Family::Claude, Item::Reply(&text)).tokens);
                 }
                 continue;
             }
@@ -375,7 +375,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     };
                     let key = result_key(&call, labels && origin_labels, command, images);
                     w.tool_result(
-                        [(key, tokens + images * IMAGE_NOMINAL_TOKENS)],
+                        [(key, tokens + images * nominal_image(Family::Claude))],
                         status,
                         persisted_output(block.content, tokens),
                         false,
@@ -388,13 +388,13 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {
                     let slot = Slot::plain(kind, part);
                     if window && let Some(w) = out.counter(state, copied) {
-                        w.entered(Key::part(part.as_str()), IMAGE_NOMINAL_TOKENS);
+                        w.entered(Key::part(part.as_str()), nominal_image(Family::Claude));
                     }
                     out.composition(
                         state,
                         day,
                         slot,
-                        IMAGE_NOMINAL_TOKENS,
+                        nominal_image(Family::Claude),
                         1,
                         None,
                         ts_secs,
@@ -479,7 +479,7 @@ fn attachment(
     match kinds::claude_attachment(&ctx, &facts) {
         Verdict::Count { kind, part } => {
             let text = serialize_attachment(&att);
-            let tokens = tokens_for_chars(text.chars().count());
+            let tokens = size(Family::Claude, Item::Attachment(&text)).tokens;
             if att_type == "instructions" {
                 if let Some(shares) = instruction_shares(&ctx, &att, &facts) {
                     let weights: Vec<u64> = shares.iter().map(|(_, _, weight)| *weight).collect();

@@ -1,6 +1,6 @@
 //! Session-start token counters: Codex prelude facts staged, sealed starts by
 //! outcome, Full re-derivations, size sheds and the start-token meter. Each
-//! flush writes the nonzero ones as `codex` records (`docs/diagnostics.md`).
+//! flush writes the nonzero ones by source (`docs/diagnostics.md`).
 
 use super::traversal_point;
 use std::collections::BTreeMap;
@@ -60,6 +60,34 @@ const SEALED_KEYS: [&str; 10] = [
 /// One sealed start: 0 a group, else the reason id.
 pub(crate) fn codex_start_sealed(outcome: usize) {
     with_sealed(|counts| saturating_add(&counts[outcome.min(9)], 1));
+}
+
+// Counts only. No input, path or model name is kept.
+process_static!(fn with_oversize: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]);
+
+pub(crate) fn sizer_over_bound(family: crate::start_token_meter::sizer::Family) {
+    use crate::start_token_meter::sizer::Family;
+    let index = match family {
+        Family::Codex => 0,
+        Family::Claude => 1,
+        Family::Unknown => 2,
+    };
+    with_oversize(|counts| saturating_add(&counts[index], 1));
+}
+
+pub(crate) fn flush_sizer() {
+    for (source, count) in ["codex", "claude_code", "unknown"]
+        .into_iter()
+        .zip(with_oversize(take_counts))
+    {
+        if count != 0 {
+            traversal_point(
+                "token_sizer",
+                source,
+                &BTreeMap::from([("text_over_bound", count)]),
+            );
+        }
+    }
 }
 
 // Start-token meter since the last flush: builds, build microseconds, drops,
@@ -160,6 +188,7 @@ fn emit<const N: usize>(stage: &'static str, keys: [&str; N], counts: [u64; N], 
 
 /// Writes the nonzero counters since the last flush and resets them.
 pub(super) fn flush() {
+    flush_sizer();
     let facts = with_facts(take_counts);
     emit("codex_start_fact", ["v1", "v2"], facts, true);
     let restored = with_restored_v1(take_counts);

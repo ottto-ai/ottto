@@ -1,6 +1,6 @@
 //! Shared text and token measurement.
 
-use super::CHARS_PER_TOKEN;
+use crate::start_token_meter::sizer::{size, Family, Item};
 use serde_json::Value;
 use std::path::Path;
 use time::Date;
@@ -11,11 +11,7 @@ use time::Date;
 
 /// `ceil(chars / 4)`. Uses Unicode scalar count (Python `len`), not bytes.
 pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
-    let chars = text.chars().count();
-    if chars == 0 {
-        return 0;
-    }
-    chars.div_ceil(CHARS_PER_TOKEN) as u64
+    size(Family::Unknown, Item::Characters(text.chars().count())).tokens
 }
 
 /// Python-compatible `json.dumps(x, ensure_ascii=False)` LENGTH. Only the

@@ -10,7 +10,7 @@
 //!
 //! Lifetime (the memory decision for this meter): the scan page owner holds
 //! one [`MeterSlot`] and lends it for each step ([`Lend`]); the meter is
-//! built lazily inside a lend on the first count, at most once per page, and
+//! built lazily on the first count, reused until the family changes, and
 //! dropped when the page completes, before any save, upload or wait. A meter
 //! is never stored in shared caches, cursors, Tail heads or facts, or any
 //! stored row: it is not `Clone` and appears in no heap-bound field list.
@@ -20,6 +20,7 @@
 //! `start_tokens_unavailable = meter_unavailable`. Nothing else in the parse
 //! changes.
 
+pub(crate) mod sizer;
 mod table_format;
 
 use std::cell::RefCell;
@@ -302,6 +303,16 @@ pub(crate) struct MeterSlot {
 }
 
 impl MeterSlot {
+    // Leave failed builds and the page's panic budget intact.
+    fn discard_counter(&mut self) {
+        if let SlotState::Built(_, built) = &self.state {
+            let held = built.elapsed();
+            self.state = SlotState::Unbuilt;
+            with_built(|built| built[0].fetch_sub(1, Relaxed));
+            crate::local_resource_diagnostics::start_token_meter_dropped(held);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self.state, SlotState::Unbuilt)
@@ -310,10 +321,7 @@ impl MeterSlot {
 
 impl Drop for MeterSlot {
     fn drop(&mut self) {
-        if let SlotState::Built(_, built) = std::mem::take(&mut self.state) {
-            with_built(|built| built[0].fetch_sub(1, Relaxed));
-            crate::local_resource_diagnostics::start_token_meter_dropped(built.elapsed());
-        }
+        self.discard_counter();
     }
 }
 
@@ -393,6 +401,11 @@ pub(crate) fn count(text: &str) -> Option<u64> {
 /// (ascending, disjoint byte ranges of `text`), in their order. A token that
 /// crosses a span's edge is in the total and in no span.
 pub(crate) fn count_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, Vec<u64>)> {
+    let size = sizer::size(sizer::Family::Codex, sizer::Item::Start(text, spans));
+    (size.quality == sizer::Quality::Exact).then_some((size.tokens, size.within))
+}
+
+fn o200k(text: &str, spans: &[Range<usize>]) -> Option<(u64, Vec<u64>)> {
     let mut within = vec![0; spans.len()];
     LENT.with(|lent| {
         let mut lent = lent.borrow_mut();
@@ -438,11 +451,7 @@ pub(crate) fn count_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, V
                 // The meter may be inconsistent: drop it. The next count
                 // rebuilds it, so this text's failure never changes another
                 // start's outcome.
-                let built = std::mem::take(&mut slot.state);
-                drop(MeterSlot {
-                    state: built,
-                    rebuilds: 0,
-                });
+                slot.discard_counter();
                 slot.rebuilds = slot.rebuilds.saturating_add(1);
                 if slot.rebuilds > MAX_REBUILDS {
                     slot.state = SlotState::Failed;

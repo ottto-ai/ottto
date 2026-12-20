@@ -32,11 +32,7 @@ pub use v2::run_context_composition_worker;
 // Methodology knobs.
 // -------------------------------------------------------------------------
 
-/// Tokenizer proxy: ~4 chars per token. ESTIMATE ONLY.
-const CHARS_PER_TOKEN: usize = 4;
-/// Images bill by DIMENSIONS, never by base64 byte length. A single image block
-/// is charged a nominal cost (real range ~1,100-1,600, capped near ~1,600).
-const IMAGE_NOMINAL_TOKENS: u64 = 1300;
+use crate::start_token_meter::sizer::{CHARS_PER_TOKEN, IMAGE_NOMINAL_TOKENS};
 
 const COUNTER_SOURCE: &str = "context_composition_v1";
 /// Aggregate rows bucket by the UTC calendar day. `time` in this crate has no

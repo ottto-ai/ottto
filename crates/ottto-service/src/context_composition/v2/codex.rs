@@ -9,7 +9,6 @@
 
 use super::super::codex::codex_mcp_result_text_and_images;
 use super::super::measure::{basename_stem, estimate_text_tokens, python_json_dumps};
-use super::super::IMAGE_NOMINAL_TOKENS;
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{CopiedMode, ParseState, SavedItem};
 use super::decode::{
@@ -22,6 +21,7 @@ use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
 use crate::context_counter::{CallStatus, Key, Usage, Window};
+use crate::start_token_meter::sizer::{nominal_image, Family};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::path::Path;
@@ -373,7 +373,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if images > 0 {
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {
                     let slot = Slot::plain(kind, part);
-                    let tokens = images * IMAGE_NOMINAL_TOKENS;
+                    let tokens = images * nominal_image(Family::Codex);
                     out.record(state, day, slot, tokens, images, None, ts_secs, copied);
                 }
             }
@@ -483,7 +483,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     }
                     shares.push((key, tokens));
                 }
-                shares[0].1 += images * IMAGE_NOMINAL_TOKENS;
+                shares[0].1 += images * nominal_image(Family::Codex);
                 w.tool_result(shares, status, hidden, whole, images);
             }
             // Split over the inner items (a code cell's commands, add-on
@@ -502,7 +502,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if let Some(w) = out.counter(state, copied) {
                 let key = result_key(&class, labels, None, images);
                 w.tool_result(
-                    [(key, tokens + images * IMAGE_NOMINAL_TOKENS)],
+                    [(key, tokens + images * nominal_image(Family::Codex))],
                     CallStatus::Unknown,
                     None,
                     false,
@@ -824,7 +824,7 @@ fn compaction(
             }
             _ => continue,
         };
-        tokens += tokens_for_chars(chars) + item_images * IMAGE_NOMINAL_TOKENS;
+        tokens += tokens_for_chars(chars) + item_images * nominal_image(Family::Codex);
         images += item_images;
     }
     if tokens > 0 {
@@ -866,7 +866,7 @@ fn compaction_message(
         && let Verdict::Count { kind, part } = kinds::image(ctx, None)
     {
         let slot = Slot::plain(kind, part);
-        let tokens = images * IMAGE_NOMINAL_TOKENS;
+        let tokens = images * nominal_image(Family::Codex);
         out.record(state, day, slot, tokens, images, None, ts, copied);
         images = 0;
     }
@@ -935,7 +935,7 @@ fn message(
     if images > 0 {
         if let Verdict::Count { kind, part } = kinds::image(ctx, None) {
             let slot = Slot::plain(kind, part);
-            let tokens = images * IMAGE_NOMINAL_TOKENS;
+            let tokens = images * nominal_image(Family::Codex);
             out.record(state, day, slot, tokens, images, None, ts, copied);
         }
     }

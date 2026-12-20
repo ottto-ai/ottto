@@ -446,6 +446,7 @@ pub fn run_context_composition_worker() -> Result<()> {
             crate::snapshot_sync::safe_error(&error)
         );
     }
+    crate::local_resource_diagnostics::start_tokens::flush_sizer();
     write_worker_reply(&worktrees)
 }
 

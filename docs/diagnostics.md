@@ -317,6 +317,10 @@ pass:
   an abort), the longest pre-tokenizer piece a count saw in bytes
   (`longest_piece_bytes`, a refused piece included), and the process's
   `alive_high_water`.
+The separate `token_sizer` stage reports nonzero `text_over_bound` counts
+by source for text over 2 MiB. These items use length estimates. Exact-only
+start fields remain unavailable on fallback.
+
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census
 flags are part of the binding, so every reached head moves with no real

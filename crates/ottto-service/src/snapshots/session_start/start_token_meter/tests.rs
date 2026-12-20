@@ -7,7 +7,9 @@ fn reference() -> tiktoken_rs::CoreBPE {
 
 #[cfg(target_os = "linux")]
 fn ours(text: &str) -> u64 {
-    count_for_test(text).expect("the meter counts")
+    let direct = count_for_test(text).expect("the meter counts");
+    assert_eq!(with_test_lend(|| count(text)), Some(direct));
+    direct
 }
 
 #[cfg(target_os = "linux")]

@@ -399,7 +399,8 @@ impl Joined {
 
 /// `ceil(chars / 4)` (the v1 token estimate over a character count).
 pub(super) fn tokens_for_chars(chars: usize) -> u64 {
-    chars.div_ceil(super::super::CHARS_PER_TOKEN) as u64
+    use crate::start_token_meter::sizer::{size, Family, Item};
+    size(Family::Unknown, Item::Characters(chars)).tokens
 }
 
 /// Characters and image count of a tool result or message content, as
