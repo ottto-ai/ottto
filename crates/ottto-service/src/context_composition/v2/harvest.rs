@@ -1127,7 +1127,7 @@ pub(super) struct Run<'a> {
 #[cfg_attr(test, derive(Serialize, Deserialize))]
 pub(super) struct SourceStats {
     #[cfg_attr(test, serde(skip))]
-    pub(super) first_install_saved: bool,
+    pub(super) first_install_saved_in_time: bool,
     pub(super) windows: BTreeMap<String, usize>,
     pub(super) session_writes: window_upload::SessionWrites,
     pub(super) bytes_new: u64,
@@ -1212,7 +1212,7 @@ pub(super) struct SourceStats {
 
 impl SourceStats {
     pub(super) fn first_install_finished(&self) -> bool {
-        self.first_install_saved
+        self.first_install_saved_in_time
             && !self.cut
             && self.scan_errors == 0
             && self.scopes_failed == 0
