@@ -27,6 +27,19 @@ enum Event {
     Close,
 }
 
+impl Window {
+    // The shared counter fixtures supply displayed names and size fragments.
+    pub(crate) fn tool_list(&mut self, list: impl IntoIterator<Item = (Box<str>, u64)>) {
+        let mut named = DaySums::default();
+        for (name, size) in list {
+            bump(&mut named.tool(&name).1, size);
+        }
+        for (name, size, _) in named.tools {
+            self.listed(crate::start_token_meter::fnv1a(name.as_bytes()), name, size);
+        }
+    }
+}
+
 fn apply(w: &mut Window, event: &Event) {
     match event {
         Event::ToolList(list) => w.tool_list(list.iter().cloned()),

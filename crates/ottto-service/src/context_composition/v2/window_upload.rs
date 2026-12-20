@@ -9,11 +9,11 @@ use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
+use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window};
 use crate::snapshot_client::{
     gzip, relay_sent, relay_token_upload_response, SnapshotApiClient, SNAPSHOT_HTTP_READ_TIMEOUT,
 };
-use crate::upload_policy::withheld_window_tool;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -987,8 +987,7 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) turn_model_missing: bool,
     window: Option<Box<Window>>,
-    // A merged tool has only one loaded flag. Keep any additional loads
-    // until the same request credits the merged definition.
+    // Only older checkpoints kept excess loads outside the open window.
     #[serde(default)]
     extra_other_loads: u64,
     units: BTreeMap<i32, (u64, DaySums)>,
@@ -1028,14 +1027,6 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
         w.idle();
     }
     for mut sums in w.drain() {
-        if r.extra_other_loads > 0
-            && let Some((_, _, loads)) = sums
-                .tools
-                .iter_mut()
-                .find(|(name, ..)| name.as_ref() == "other")
-        {
-            *loads = loads.saturating_add(std::mem::take(&mut r.extra_other_loads));
-        }
         sums.day = sums.day.max(r.floor);
         // A continuation may add only a diagnostic. With the hint off it
         // cannot create a plain unit or invalidate an existing receipt.
@@ -1055,47 +1046,13 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
     if close {
         r.limit = None;
         r.window = None;
-        r.extra_other_loads = 0;
     }
     true
 }
 
 // Keep row order and indices intact: an unresolved split refers to them.
-// The counter exposes its open rows and tool list only in checkpoint form.
-// Only nameless cache diagnostics can remain in the undrained output.
-fn mask_window(window: &mut Window, claude: bool) -> Result<u64> {
-    let mut saved = serde_json::to_value(&*window)?;
-    for row in saved["rows"]
-        .as_array_mut()
-        .ok_or_else(|| anyhow!("missing window rows"))?
-    {
-        let key: crate::context_counter::Key = serde_json::from_value(row["k"].take())?;
-        row["k"] = json!(project_key(&key, claude, true, true));
-    }
-    // Window::tool_list updates by unique name. Collapse definitions now
-    // so a subsequent size change cannot be overwritten by an older entry.
-    let mut tools: Vec<(Box<str>, u64, bool)> = serde_json::from_value(saved["tools"].take())?;
-    let mut size = 0_u64;
-    let mut pending = 0_u64;
-    let mut first = None;
-    let mut kept = 0;
-    tools.retain(|(name, bytes, loaded)| {
-        if withheld_window_tool(name) == "other" {
-            first.get_or_insert(kept);
-            size = size.saturating_add(*bytes);
-            pending += u64::from(!loaded);
-            false
-        } else {
-            kept += 1;
-            true
-        }
-    });
-    if let Some(index) = first {
-        tools.insert(index, ("other".into(), size, pending == 0));
-    }
-    saved["tools"] = serde_json::to_value(tools)?;
-    *window = serde_json::from_value(saved)?;
-    Ok(pending.saturating_sub(1))
+fn mask_window(window: &mut Window, claude: bool) {
+    window.mask_tools(|key| project_key(key, claude, true, true), masked);
 }
 
 impl Record {
@@ -1116,20 +1073,20 @@ impl Record {
         }
     }
 
-    fn apply_labels(&mut self, gate: &Gate) -> Result<bool> {
+    fn apply_labels(&mut self, gate: &Gate) -> bool {
         if self.destination != gate.current.destination {
-            return Ok(false);
+            return false;
         }
         let stamp = gate.current.labels_on_since;
         if self.labels_on_since == stamp
             && self.labels_confirmed_at == gate.labels_confirmed_at
             && (self.withheld || (stamp.is_some() && self.labels_confirmed_at.is_some()))
         {
-            return Ok(false);
+            return false;
         }
         if !self.withheld {
             if let Some(window) = &mut self.window {
-                self.extra_other_loads = mask_window(window, gate.claude)?;
+                mask_window(window, gate.claude);
             }
             for (_, sums) in self.units.values_mut() {
                 *sums = projected_sums(sums, gate.claude, true, true);
@@ -1138,7 +1095,7 @@ impl Record {
         }
         self.labels_on_since = stamp;
         self.labels_confirmed_at = gate.labels_confirmed_at;
-        Ok(true)
+        true
     }
 
     pub(super) fn changed(&self, generation: u64) -> bool {
@@ -1182,7 +1139,13 @@ impl Index {
         let gate = &self.gate;
         let records = &mut s.counts;
         for record in &mut *records {
-            record.apply_labels(gate)?;
+            record.apply_labels(gate);
+            if record.extra_other_loads > 0
+                && let Some(w) = &mut record.window
+            {
+                let loads = std::mem::take(&mut record.extra_other_loads);
+                w.legacy_loads = Some(("other".into(), loads));
+            }
         }
         let forward = mode == Mode::Forward && gate.counting();
         // Only the first checkpoint gets a birth witness from the reader.
@@ -1290,12 +1253,6 @@ impl LineSink<'_> {
     ) {
         if let Some(w) = self.counter(state, copied) {
             w.compacted(input, at);
-            // A window compacted without a request can discard pending
-            // definitions. Settle any credited loads before the next window.
-            if state.counts.last().is_some_and(|r| r.extra_other_loads > 0) {
-                finish(&mut state.counts, self.sink.generation, false);
-                state.counts.last_mut().unwrap().extra_other_loads = 0;
-            }
         } else if let Some(r) = state.counts.last_mut().filter(|_| !copied) {
             if let Some(limit) = r.limit {
                 r.window.get_or_insert_with(Box::default).limit_day(limit);
@@ -1495,6 +1452,11 @@ impl Receipt {
             hidden,
         )
     }
+}
+
+#[cfg(test)]
+fn masked_sums(sums: &DaySums) -> DaySums {
+    projected_sums(sums, false, true, true)
 }
 
 const PIECE_BYTES: usize = 640 * 1024;
@@ -1926,9 +1888,9 @@ impl Sender<'_> {
                 for record in &mut cp.parse.counts {
                     record.inherit_mask(&staged.prior);
                     if mask_changed && !record.withheld {
-                        masked |= record.apply_labels(&index.gate).map_err(|_| ())?;
+                        masked |= record.apply_labels(&index.gate);
                     }
-                    masked |= record.apply_labels(&labels).map_err(|_| ())?;
+                    masked |= record.apply_labels(&labels);
                     staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats);
                 }
             }

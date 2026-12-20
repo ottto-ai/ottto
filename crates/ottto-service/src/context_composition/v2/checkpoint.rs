@@ -560,6 +560,12 @@ pub(super) enum SavedItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface: Option<crate::composition_kinds::Surface>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        image: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remote: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<super::codex::Fingerprint>,
         server: String,
         tool: String,

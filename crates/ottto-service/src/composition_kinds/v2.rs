@@ -7,14 +7,14 @@
 //!   text, an attachment without it never reached the model.
 //! - Request 1: skipped when the session-start facts measured that start,
 //!   else counted as `automatic_additions` / `start_not_measured`.
-//! - Everything else by what it is. Add-on servers decide computer use and
-//!   browser by server name, never by tool name (browser servers have a tool
-//!   called `computer`).
+//! - Everything else by what it is. A Codex surface tag can identify a browser.
+//!   Otherwise use the server name after unwrapping remote devices. Browser
+//!   servers themselves have a tool called `computer`.
 
 use super::shell::{classify_shell, is_script_flag, join_to, ShellClass, ShellSegment, SHELLS};
 use super::{
     is_memory_path, split_mcp_name, Author, CallClass, CallShare, ContentLabel, InnerItem, Kind,
-    LineCtx, Part, Request1, SkipReason, ToolKey, Verdict,
+    LineCtx, Part, Request1, SkipReason, Surface, ToolKey, Verdict,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -164,10 +164,18 @@ const BROWSER_SERVER_WORDS: [&str; 2] = ["chrome_devtools", "playwright"];
 /// Computer-use add-on servers, same form.
 const COMPUTER_SERVERS: [&str; 3] = ["computer_use", "cua_repl", "remote_devices"];
 
-/// Kind and part of an add-on (MCP) server's results, by server name.
-pub(super) fn server_part(server: &str, tool: &str) -> Part {
+/// Kind and part of an add-on (MCP) result, shared by calls and inner items.
+fn server_part(server: &str, tool: &str, surface: Option<Surface>) -> Part {
     let server = server.to_ascii_lowercase().replace('-', "_");
-    if COMPUTER_SERVERS.iter().any(|name| server.ends_with(name)) {
+    if matches!(surface, Some(Surface::InApp | Surface::Chrome))
+        || server.ends_with("remote_devices")
+            && super::provider(&format!("{server}/{tool}")) == Some("in_app_browser")
+    {
+        return Part::Browser;
+    }
+    if surface == Some(Surface::Computer)
+        || COMPUTER_SERVERS.iter().any(|name| server.ends_with(name))
+    {
         let tool = tool.to_ascii_lowercase();
         return if tool.contains("screenshot") || tool.contains("zoom") {
             Part::Screenshots
@@ -189,11 +197,10 @@ pub(super) fn server_part(server: &str, tool: &str) -> Part {
     Part::Addon
 }
 
-fn server_call(server: &str, tool: &str) -> CallClass {
-    CallClass::from_shares(
-        ToolKey::new(&format!("{server}/{tool}")),
-        vec![server_share(server, tool, server_part(server, tool))],
-    )
+pub(super) fn server_call(server: &str, tool: &str, surface: Option<Surface>) -> CallClass {
+    let part = server_part(server, tool, surface);
+    let share = server_share(server, tool, part);
+    CallClass::from_shares(ToolKey::new(&format!("{server}/{tool}")), vec![share])
 }
 
 // -------------------------------------------------------------------------
@@ -368,7 +375,7 @@ pub(super) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
 pub(super) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass {
     let text = |key| input.get(key).and_then(Value::as_str);
     if let Some((server, tool)) = split_mcp_name(name) {
-        return server_call(server, tool);
+        return server_call(server, tool, None);
     }
     let tool = ToolKey::new(name);
     let shares = match name {
@@ -458,10 +465,10 @@ pub(super) fn codex_call(ctx: &LineCtx, name: Option<&str>, input: &str) -> Call
 fn codex_function(name: &str, input: &str, cwd: Option<&Path>, depth: u8) -> Vec<CallShare> {
     let (namespace, base) = name.split_once('/').unwrap_or(("", name));
     if let Some(server) = namespace.strip_prefix("mcp__") {
-        return vec![server_share(server, base, server_part(server, base))];
+        return vec![server_share(server, base, server_part(server, base, None))];
     }
     if let Some((server, tool)) = split_mcp_name(base) {
-        return vec![server_share(server, tool, server_part(server, tool))];
+        return vec![server_share(server, tool, server_part(server, tool, None))];
     }
     if CODEX_AGENT_NAMESPACES.contains(&namespace) {
         return vec![share(Part::AgentReports, 1)];
@@ -473,7 +480,7 @@ fn codex_function(name: &str, input: &str, cwd: Option<&Path>, depth: u8) -> Vec
         } else if matches!(server, "clock" | "tool_search") {
             Part::BuiltInOther
         } else {
-            server_part(server, tool)
+            server_part(server, tool, None)
         };
         return vec![server_share(server, tool, part)];
     }
@@ -650,16 +657,6 @@ pub(super) fn js_string_field(args: &str, key: &str) -> Option<String> {
     }
 }
 
-pub(super) fn codex_mcp(_ctx: &LineCtx, invocation: Option<&Value>) -> CallClass {
-    let field = |key| {
-        invocation
-            .and_then(|invocation| invocation.get(key))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    };
-    server_call(field("server"), field("tool"))
-}
-
 /// One inner item's shares of its cell.
 pub(super) fn item_shares(item: &InnerItem) -> Vec<CallShare> {
     match *item {
@@ -691,8 +688,14 @@ pub(super) fn item_shares(item: &InnerItem) -> Vec<CallShare> {
                 })
                 .collect()
         }
-        InnerItem::Mcp { server, tool, .. } => {
-            vec![server_share(server, tool, server_part(server, tool))]
+        InnerItem::Mcp {
+            server,
+            tool,
+            surface,
+            ..
+        } => {
+            let part = server_part(server, tool, surface);
+            vec![server_share(server, tool, part)]
         }
         InnerItem::Extension { name, .. } => codex_function(name, "", None, 1),
         InnerItem::WebSearch { .. } => vec![share(Part::Web, 1)],
@@ -765,3 +768,6 @@ pub(super) fn codex_message(ctx: &LineCtx, role: &str, label: ContentLabel, text
         _ => prompt(ctx, false),
     }
 }
+
+#[cfg(test)]
+mod tests;
