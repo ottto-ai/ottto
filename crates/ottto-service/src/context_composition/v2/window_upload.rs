@@ -2072,6 +2072,7 @@ pub(super) fn send(
     });
     let overhead = body.to_string().len();
     let mut pending = index.owed_windows.clone();
+    let mut rechecked = BTreeSet::new();
     while let Some(id) = pending.pop_first() {
         if index.quarantined_scopes.contains_key(&id) {
             continue;
@@ -2187,8 +2188,8 @@ pub(super) fn send(
                 }
             }
         }
-        // Recheck successors only after saving a new start-zero answer.
-        if delivery.waiting && answered_root {
+        // Recheck once after a durable root answer. Longer chains stay owed.
+        if delivery.waiting && answered_root && rechecked.insert(id.clone()) {
             pending.insert(id.clone());
         }
         index.window_masks.insert(id.clone(), gate.mask_stamp());

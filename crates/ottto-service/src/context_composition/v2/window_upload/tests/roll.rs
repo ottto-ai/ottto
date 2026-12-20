@@ -638,3 +638,47 @@ fn expired_is_final_without_stale_evidence() {
     assert!(receipt.exact(1));
     assert!(!receipt.stale);
 }
+
+#[test]
+fn two_unsettled_roots_allow_only_one_scope_recheck_per_pass() {
+    use super::super::super::checkpoint::IO_BYTES;
+    let mut e = Example::new(|_| {});
+    let (_, mut state) = counted();
+    state.counts[0].generation = 10;
+    let mut second = state.counts[0].clone();
+    second.generation = 11;
+    let mut repair = second.clone();
+    repair.generation = 12;
+    repair.from_zero = false;
+    repair.start = 20;
+    state.counts.extend([second, repair]);
+    rewrite_scope(&mut e, SCOPE, &state);
+    hold_clock_above_passes(&e.dir);
+
+    let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+    assert_eq!(read_json::<u64>(&marker).unwrap(), Some(1));
+    let before = IO_BYTES.with(|io| io.get().1);
+    let first = e.run(false);
+    assert_eq!(first.windows["scopes_loaded"], 2);
+    assert_eq!(e.relay.bodies.len(), 2);
+    for (i, body) in e.relay.bodies.iter().enumerate() {
+        assert_eq!(body["units"].as_array().unwrap().len(), 1);
+        assert_eq!(body["units"][0]["generation"], 10 + i);
+        assert_eq!(body["units"][0]["revision"], 2 + i);
+    }
+    assert_eq!(read_json::<u64>(&marker).unwrap(), Some(3));
+    // Each marker is one JSON digit. Only the install and receipts also changed.
+    let bytes = IO_BYTES.with(|io| io.get().1) - before;
+    assert_eq!(
+        bytes,
+        first.session_writes.install + first.session_writes.ack_packed + 2
+    );
+    assert!(e.index.owed_shards[SCOPE].contains(&shard_id(KEY)));
+
+    let next = e.run(false);
+    assert_eq!(next.windows["scopes_loaded"], 1);
+    assert_eq!(e.relay.bodies.len(), 3);
+    assert_eq!(e.relay.bodies[2]["units"][0]["generation"], 12);
+    assert_eq!(read_json::<u64>(&marker).unwrap(), Some(4));
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
