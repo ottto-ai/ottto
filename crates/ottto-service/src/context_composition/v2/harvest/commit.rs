@@ -950,6 +950,11 @@ fn process_scope(
         }
         for cp in scope.files.values_mut() {
             index.gate.erase(&mut cp.parse.counts);
+            for record in &mut cp.parse.counts {
+                let saved =
+                    ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
+                record.inherit_mask(&saved.windows);
+            }
         }
         let held = scope.accounted_bytes();
         stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held);

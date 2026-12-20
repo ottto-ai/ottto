@@ -1071,6 +1071,23 @@ fn mask_window(window: &mut Window) -> Result<u64> {
 }
 
 impl Record {
+    // Older senders sometimes withheld only in the receipt. Invalidate the
+    // confirmation so apply_labels masks the whole window before reuse, even
+    // when the receipt's day has already been cleared from the record.
+    pub(super) fn inherit_mask(&mut self, receipts: &BTreeMap<String, Receipt>) {
+        if self.withheld || receipts.is_empty() {
+            return;
+        }
+        let prefix = format!("{}/{}/", self.destination, self.generation);
+        if receipts
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .any(|(_, receipt)| receipt.withheld)
+        {
+            self.labels_confirmed_at = None;
+        }
+    }
+
     fn apply_labels(&mut self, gate: &Gate) -> Result<bool> {
         if self.destination != gate.current.destination {
             return Ok(false);
@@ -1812,6 +1829,7 @@ impl Sender<'_> {
             for (key, cp) in &mut scope.files {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
+                    record.inherit_mask(&staged.prior);
                     masked |= record.apply_labels(&labels).map_err(|_| ())?;
                     staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats);
                 }
