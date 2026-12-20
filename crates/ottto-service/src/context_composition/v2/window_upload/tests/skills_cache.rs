@@ -149,8 +149,8 @@ fn restart_mid_reply_compaction_and_restart_at_end() {
 }
 
 #[test]
-fn idless_copied_other_types_and_missing_number() {
-    // O6-O9
+fn idless_copied_and_other_types() {
+    // O6-O8
     let mut a = change("a", "tools_changed", 10);
     a.as_object_mut().unwrap().remove("requestId");
     a["message"].as_object_mut().unwrap().remove("id");
@@ -171,30 +171,45 @@ fn idless_copied_other_types_and_missing_number() {
         ],
         json!([]),
     );
-    let a = change("a", "messages_changed", 42);
-    let mut missing = a.clone();
-    missing["message"]["diagnostics"]["cache_miss_reason"]
+}
+
+fn numberless() -> Value {
+    let mut v = change("a", "messages_changed", 500);
+    v["message"]["diagnostics"]["cache_miss_reason"]
         .as_object_mut()
         .unwrap()
         .remove("cache_missed_input_tokens");
-    parity(
-        &[missing.clone(), missing.clone()],
-        json!([["messages_changed", 1, 0, 1]]),
-    );
-    parity(
-        &[missing.clone(), a],
-        json!([["messages_changed", 1, 42, 0]]),
-    );
+    v
+}
+
+#[test]
+fn missing_number() {
+    // O9
+    parity(&[numberless()], json!([["messages_changed", 1, 0, 1]]));
     let (_, mut s) = enabled();
     with_sink(|out| {
-        feed(out, &mut s, &missing);
-        assert_eq!(out.stats.cache_missing_sizes, 1);
-        assert!(s.cache_counted.is_empty());
+        feed(out, &mut s, &numberless());
+        assert_eq!(s.cache_counted.len(), 1);
+        assert_eq!(out.stats.cache_ignored_late_numbers, 0);
     });
 }
 
 #[test]
-fn resolver_conflict_only_removes_the_conflicting_money_key() {
+fn numberless_then_numbered() {
+    // O24
+    let lines = [numberless(), change("a", "messages_changed", 500)];
+    parity(&lines, json!([["messages_changed", 1, 0, 1]]));
+    let (mut index, mut s) = enabled();
+    with_sink(|out| {
+        feed(out, &mut s, &lines[0]);
+        resume(&mut index, &mut s, 1);
+        feed(out, &mut s, &lines[1]);
+        assert_eq!(out.stats.cache_ignored_late_numbers, 1);
+    });
+}
+
+#[test]
+fn resolver_conflict() {
     // O10
     let a = change("a", "model_changed", 10);
     let mut b = a.clone();
@@ -254,6 +269,12 @@ fn late_only_reason_changed_reason_and_provider_clock_order() {
     ] {
         let mut b = change("a", "tools_changed", 42);
         b["timestamp"] = time;
+        let (_, mut s) = enabled();
+        with_sink(|out| {
+            feed(out, &mut s, &a);
+            feed(out, &mut s, &b);
+            assert_eq!(out.stats.cache_ignored_late_numbers, 1);
+        });
         parity(&[a.clone(), b], json!([["system_changed", 1, 20, 0]]));
     }
 }
@@ -297,6 +318,11 @@ fn usage_admission_and_copied_then_owned() {
         std::slice::from_ref(&missing),
         json!([["tools_changed", 1, 12, 0]]),
     );
+    missing["usage"] = json!({"input_tokens":0});
+    parity(
+        std::slice::from_ref(&missing),
+        json!([["tools_changed", 1, 12, 0]]),
+    );
     missing["usage"] = json!({"input_tokens":"bad"});
     parity(&[missing], json!([]));
     let a = change("a", "tools_changed", 10);
@@ -306,7 +332,30 @@ fn usage_admission_and_copied_then_owned() {
 }
 
 #[test]
-fn prefix_copy_proof_two_vs_sixty_second_birth_margin() {
+fn money_decode_refusal_skips_cache_credit() {
+    // The typed reader can skip an unknown field that a full JSON decode rejects.
+    let raw = br#"{"type":"assistant","message":{"id":"m","usage":{"input_tokens":1},"diagnostics":{"cache_miss_reason":{"type":"model_changed","cache_missed_input_tokens":500}}},"unused":1e999}"#;
+    assert!(serde_json::from_slice::<Value>(raw).is_err());
+    let (_, mut s) = enabled();
+    with_sink(|out| claude::handle_line(out, &mut s, raw));
+    assert!(s.cache_counted.is_empty() && s.cache_credit.is_none());
+}
+
+#[test]
+fn not_from_zero() {
+    // O25. Repair visits the skipped prefix without an active counting window.
+    let (mut index, mut s) = enabled();
+    index
+        .begin_counts(&mut s, Mode::Full, 0, 99, None, 2, 101)
+        .unwrap();
+    with_sink(|out| feed(out, &mut s, &change("a", "tools_changed", 10)));
+    assert_eq!(s.counts.last().unwrap().start, 99);
+    assert!(s.counts.last().unwrap().window.is_none());
+    assert!(s.cache_counted.is_empty() && s.cache_credit.is_none());
+}
+
+#[test]
+fn copy_margin() {
     // O20
     for age in [1, 30, 90] {
         let mut control = money::change(1);
@@ -337,7 +386,7 @@ fn prefix_copy_proof_two_vs_sixty_second_birth_margin() {
 }
 
 #[test]
-fn main_path_twins_kept_on_conflict_and_dropped_on_agreement() {
+fn twins_across_files() {
     // O21
     let a = [money::change(10)];
     for conflict in [false, true] {
@@ -359,11 +408,7 @@ fn main_path_twins_kept_on_conflict_and_dropped_on_agreement() {
             parity(file, json!([["tools_changed", 1, 10, 0]]));
         }
     }
-}
-
-#[test]
-fn subagent_first_reply_removed_only_by_money() {
-    // O21
+    // Only money applies the cross-file subagent decision.
     let root = [money::change(10)];
     let mut child = root.clone();
     child[0]["isSidechain"] = json!(true);
@@ -585,6 +630,46 @@ fn wire(sums: &DaySums, claude: bool, skills_cache: bool) -> Vec<Value> {
 }
 
 #[test]
+fn fresh_unit_via_or_default_is_counted() {
+    let (_, s) = counted();
+    assert!(s.counts[0].units[&10].1.cache_counted);
+}
+
+#[test]
+fn codex_unit() {
+    // O26. Even a rich hint and populated cache rows cannot enable Codex.
+    let (_, sums) = counter(&[change("a", "model_changed", 7)], false, None);
+    assert!(!sums.cache.is_empty());
+    for rich in [false, true] {
+        assert!(wire(&sums, false, rich)
+            .iter()
+            .all(|piece| piece.get("cache_changes").is_none()));
+    }
+}
+
+#[test]
+fn wire_order() {
+    // O27
+    let lines = [
+        change("t", "tools_changed", 4),
+        change("s", "system_changed", 3),
+        change("m", "model_changed", 2),
+        change("a", "messages_changed", 1),
+    ];
+    let expected = json!([
+        ["messages_changed", 1, 1, 0],
+        ["model_changed", 1, 2, 0],
+        ["system_changed", 1, 3, 0],
+        ["tools_changed", 1, 4, 0],
+    ]);
+    parity(&lines, expected.clone());
+    let (_, sums) = counter(&lines, true, None);
+    assert_eq!(wire(&sums, true, true)[0]["cache_changes"], expected);
+    assert!(wire(&sums, true, false)[0].get("cache_changes").is_none());
+    assert!(wire(&sums, false, true)[0].get("cache_changes").is_none());
+}
+
+#[test]
 fn fresh_renamed_old_mixed_and_split_piece_zero() {
     // O23
     let mut sums = rows(5001, 3);
@@ -633,21 +718,42 @@ fn flag_loss_rebuilds_rich_retry_merging_names() {
     });
     e.relay.status = 500;
     e.run(false);
+    let ack = e.ack();
+    let frozen = ack.windows.values().next().unwrap();
+    assert!(frozen.skills_cache && !frozen.answered && !frozen.frozen.is_empty());
     let rich = &e.relay.bodies[0]["units"][0];
+    let revision = rich["revision"].as_u64().unwrap();
     assert_eq!(rich["cache_changes"], json!([]));
     assert_eq!(rich["rows"].as_array().unwrap().len(), 2);
     e.relay.status = 200;
     e.relay.live = Some(hint("a", 12));
-    e.run(false);
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("refused"));
+    assert!(e.ack().windows.values().next().unwrap().answered);
     let plain = &e.relay.bodies[1]["units"][0];
+    assert!(plain["revision"].as_u64().unwrap() > revision);
     assert!(plain.get("cache_changes").is_none());
     assert_eq!(plain["rows"].as_array().unwrap().len(), 1);
     assert_eq!(plain["rows"][0][1], "Skill");
     assert_eq!(plain["rows"][0][5], 2);
+
+    // Dropping the hint only changes the projection. Re-open the saved shard.
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = crate::context_composition::v2::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    scope.load_shard(&path, shard_id(KEY)).unwrap();
+    let saved = &scope.files[KEY].parse.counts[0].units[&10].1;
+    assert_eq!(cells(saved, "skill_file", "Skill/review")[0], 1);
+    assert_eq!(cells(saved, "skill_file", "Skill/demo")[0], 1);
+    assert_eq!(
+        wire(saved, true, true)[0]["rows"].as_array().unwrap().len(),
+        2
+    );
 }
 
 #[test]
-fn rollback_loses_multiple_keys_while_roll_preserves_file_history() {
+fn state_loss_on_rollback() {
     // O23. Simulate the generation boundary by draining the old units.
     let (mut index, mut s) = enabled();
     let lines = [
@@ -683,6 +789,29 @@ fn rollback_loses_multiple_keys_while_roll_preserves_file_history() {
         assert!(index.gate.erase_parse(&mut parsed));
         assert!(parsed.cache_counted.is_empty() && parsed.counts.is_empty());
     });
+}
+
+#[test]
+fn partial_erase_discards_keys_on_read_repair_restart_and_idle_prune() {
+    let (mut index, mut s) = enabled();
+    with_sink(|out| feed(out, &mut s, &change("a", "tools_changed", 1)));
+    s.skill_links.insert("x".into(), "Skill/demo".into());
+    let mut other = s.counts[0].clone();
+    other.epoch += 1;
+    s.counts.push(other);
+    let mut cp: Checkpoint =
+        serde_json::from_slice(&serde_json::to_vec(&checkpoint(&s)).unwrap()).unwrap();
+    index.gate.erased_all_through = index.gate.epoch;
+    index.gate.erase(&mut cp.parse.counts);
+    assert_eq!(cp.parse.counts.len(), 1);
+    assert!(cp.parse.restart_state().cache_counted.is_empty());
+    let forward = cp.parse.clone().into_state().unwrap();
+    assert!(forward.cache_counted.is_empty() && forward.skill_links.is_empty());
+    let mut full = ParseState::default();
+    cp.parse.clone().carry_counts(&mut full);
+    assert!(full.cache_counted.is_empty());
+    cp.prune(0);
+    assert!(cp.parse.cache_counted.is_empty() && cp.parse.skill_links.is_empty());
 }
 
 #[test]

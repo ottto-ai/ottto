@@ -1225,8 +1225,9 @@ fn system_time_unix_nanos_i128(value: SystemTime) -> Option<i128> {
 
 /// Share response identity and numeric usage admission with the context reader.
 /// A qualifying record with neither ID is a distinct reply on every line.
-pub(crate) fn claude_cache_reply(value: &Value) -> Option<Option<String>> {
-    claude_code_delta_usage(value).map(|_| claude_code_usage_dedup_key(value))
+pub(crate) fn claude_cache_reply(line: &[u8]) -> Option<Option<String>> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    claude_code_delta_usage(&value).map(|_| claude_code_usage_dedup_key(&value))
 }
 
 fn claude_response_key(value: &Value, sequence: u64) -> String {

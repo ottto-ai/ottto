@@ -174,15 +174,6 @@ impl DaySums {
         row.3 = sum(row.3, missing);
     }
 
-    pub(crate) fn supply_size(&mut self, kind: CacheChange, tokens: u64) -> bool {
-        let Some(row) = self.cache.iter_mut().find(|row| row.0 == kind && row.3 > 0) else {
-            return false;
-        };
-        row.3 -= 1;
-        self.add_cache((kind, 0, tokens, 0));
-        true
-    }
-
     fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
         let rows = &mut slot(
             &mut self.windows,
@@ -428,7 +419,7 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 impl Window {
-    pub(crate) fn cache_change(&mut self, kind: CacheChange, tokens: Option<u64>) -> Day {
+    pub(crate) fn cache_change(&mut self, kind: CacheChange, tokens: Option<u64>) {
         // A copied or synthetic predecessor can suppress the first owned
         // request start. Its diagnostic still belongs to this line's day.
         let day = if self.requests == 0 {
@@ -442,13 +433,6 @@ impl Window {
             tokens.unwrap_or_default(),
             u64::from(tokens.is_none()),
         ));
-        day
-    }
-
-    pub(crate) fn supply_size(&mut self, day: Day, kind: CacheChange, tokens: u64) -> bool {
-        self.out
-            .iter_mut()
-            .any(|s| s.day == day && s.supply_size(kind, tokens))
     }
 
     pub(crate) fn model(&self) -> Option<&str> {

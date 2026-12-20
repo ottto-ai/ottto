@@ -952,7 +952,7 @@ fn process_scope(
             return None;
         }
         for cp in scope.files.values_mut() {
-            index.gate.erase_parse(&mut cp.parse);
+            index.gate.erase(&mut cp.parse.counts);
             for record in &mut cp.parse.counts {
                 let saved =
                     ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
@@ -1377,9 +1377,7 @@ fn read_file(
                 None => new_parse_state(source, &item.found.path, offset),
             };
             if let Some(old) = history {
-                state.counts = old.counts;
-                state.cache_counted = old.cache_counted;
-                state.cache_missing = old.cache_missing;
+                old.carry_counts(&mut state);
             }
             stats.bytes_head += head_bytes;
             (

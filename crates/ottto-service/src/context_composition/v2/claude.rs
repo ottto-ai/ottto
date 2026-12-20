@@ -133,13 +133,8 @@ fn split_weight(text: u64, images: u64, tool_search: bool) -> u64 {
 }
 
 /// Each reply counted once per file by the money code's own key. Diagnostic
-/// sizes never enter usage. Only materialize the small fields money reads.
-fn cache_change(
-    out: &mut LineSink,
-    state: &mut ParseState,
-    line: &ClaudeLine,
-    message: &MessageView,
-) {
+/// sizes never enter usage. Decode the full line only for known reasons.
+fn cache_change(out: &mut LineSink, state: &mut ParseState, line: &[u8], message: &MessageView) {
     let Some(diagnostics) = message.diagnostics.value() else {
         return;
     };
@@ -151,52 +146,25 @@ fn cache_change(
     else {
         return;
     };
-    let usage = if message.usage.is_present() {
-        message.usage.value()
-    } else if line.usage.is_present() {
-        line.usage.value()
-    } else {
-        line.payload
-            .value()
-            .and_then(|mut payload| payload.get_mut("usage").map(Value::take))
-    };
-    let fields = serde_json::json!({
-        "message": {"id": message.id.str(), "usage": usage},
-        "requestId": line.request_id.str(),
-        "request_id": line.request_alias.str(),
-    });
-    let Some(key) = crate::snapshots::claude_cache_reply(&fields) else {
+    let Some(key) = crate::snapshots::claude_cache_reply(line) else {
         return;
     };
     let tokens = reason["cache_missed_input_tokens"].as_u64();
-    let record = state.counts.last_mut().unwrap();
-    if let Some(id) = key.as_ref() {
-        if state.cache_counted.contains(id) {
-            return;
+    // A missing number is final too. Later blocks never amend a saved day.
+    if let Some(id) = &key
+        && !state.cache_counted.insert(id.clone())
+    {
+        if tokens.is_some() {
+            out.stats.cache_ignored_late_numbers += 1;
         }
-        if let Some(&pending) = state.cache_missing.get(id) {
-            if let Some(tokens) = tokens {
-                record.supply_size(pending, tokens, out.sink.generation);
-                state.cache_missing.remove(id);
-                state.cache_counted.insert(id.clone());
-            }
-            return;
-        }
+        return;
     }
-    let (generation, day) = record.cache_change(kind, tokens);
+    if let Some(window) = out.counter(state, false) {
+        window.cache_change(kind, tokens);
+    }
     #[cfg(test)]
     {
-        state.cache_credit = Some(key.clone());
-    }
-    if tokens.is_none() {
-        out.stats.cache_missing_sizes += 1;
-    }
-    if let Some(key) = key {
-        if tokens.is_some() {
-            state.cache_counted.insert(key);
-        } else {
-            state.cache_missing.insert(key, (generation, day, kind));
-        }
+        state.cache_credit = Some(key);
     }
 }
 
@@ -387,7 +355,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
     }
     if reply && let Some(message) = &message {
-        cache_change(out, state, &view, message);
+        cache_change(out, state, line, message);
     }
     let author = if state.agent_author || view.is_sidechain.bool() == Some(true) {
         Author::Agent

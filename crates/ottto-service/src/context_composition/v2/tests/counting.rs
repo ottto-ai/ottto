@@ -319,10 +319,14 @@ fn skills_cache_full_repair_and_restart_at_end_retain_the_file_keys() {
     lines.extend(claude_turn(&env.cwd(), now.date(), 2));
     lines[2]["message"]["usage"] = json!({"input_tokens":10});
     lines[2]["message"]["diagnostics"] = json!({"cache_miss_reason":{
-        "type":"model_changed","cache_missed_input_tokens":10
+        "type":"model_changed"
     }});
+    let mut later = lines[2].clone();
+    later["message"]["diagnostics"]["cache_miss_reason"]["cache_missed_input_tokens"] = json!(500);
+    lines.insert(3, later);
     append_records(&path, &lines);
-    env.run(Source::Claude, now, Some(&mut uploader));
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
+    assert_eq!(stats.windows["cache_ignored_late_numbers"], 1);
     let keys = || {
         env.scope(Source::Claude).files["session.jsonl"]
             .parse

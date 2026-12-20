@@ -2040,6 +2040,12 @@ pub(super) fn send(
     target: &mut UploadTarget,
     stats: &mut SourceStats,
 ) -> Option<()> {
+    if stats.lines.cache_ignored_late_numbers > 0 {
+        stats.count(
+            "cache_ignored_late_numbers",
+            stats.lines.cache_ignored_late_numbers,
+        );
+    }
     let pass = &index.gate;
     (pass.counting() && !stats.cut).then_some(())?;
     let hint = target.uploader.window_hint().ok()?;

@@ -692,3 +692,13 @@ fn a_far_future_time_lands_on_the_limit_day() {
     w.close();
     assert_eq!(w.drain()[0].day, 20_001);
 }
+
+#[test]
+fn day_sums_and_renamed_start_with_cache_coverage() {
+    let mut days = Vec::new();
+    let day = day_sums(&mut days, 10);
+    assert!(day.cache_counted);
+    assert!(day.renamed(Clone::clone, |name| name.into()).cache_counted);
+    day.cache_counted = false;
+    assert!(!day.renamed(Clone::clone, |name| name.into()).cache_counted);
+}

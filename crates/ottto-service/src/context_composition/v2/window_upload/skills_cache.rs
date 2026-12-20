@@ -1,6 +1,6 @@
 //! Per-file diagnostic state and the Claude-only skill row projection.
-use super::{Gate, Record};
-use crate::context_counter::{CacheChange, DaySums, Key};
+use super::Gate;
+use crate::context_counter::{DaySums, Key};
 use crate::upload_policy::withheld_window_tool;
 
 impl Gate {
@@ -15,34 +15,7 @@ impl Gate {
         }
         parse.clear_skills();
         parse.cache_counted.clear();
-        parse.cache_missing.clear();
         true
-    }
-}
-
-impl Record {
-    pub(in crate::context_composition::v2) fn cache_change(
-        &mut self,
-        kind: CacheChange,
-        tokens: Option<u64>,
-    ) -> (u64, i32) {
-        let day = self.window.as_mut().unwrap().cache_change(kind, tokens);
-        (self.generation, day.max(self.floor))
-    }
-
-    pub(in crate::context_composition::v2) fn supply_size(
-        &mut self,
-        (generation, day, kind): (u64, i32, CacheChange),
-        tokens: u64,
-        revision: u64,
-    ) {
-        if self.generation == generation
-            && !self.window.as_mut().unwrap().supply_size(day, kind, tokens)
-            && let Some((rev, sums)) = self.units.get_mut(&day)
-            && sums.supply_size(kind, tokens)
-        {
-            *rev = revision;
-        }
     }
 }
 

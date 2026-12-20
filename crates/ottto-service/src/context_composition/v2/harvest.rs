@@ -800,13 +800,6 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.peak_accounted_bytes,
         stats.state_bytes,
     );
-    if lines.cache_missing_sizes > 0 {
-        eprintln!(
-            "session_days source={} cache_missing_sizes={}",
-            source.label(),
-            lines.cache_missing_sizes
-        );
-    }
     // The alarm: any run, so any day, above zero. Claude Code history written
     // into its transcript again counts its requests twice (`replay`). Full
     // re-reads of old history (`replay_suspect_reread`) never raise it.
