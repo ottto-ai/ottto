@@ -133,14 +133,10 @@ impl UploadAck {
             });
         }
         let bytes = super::checkpoint::write_packed(path, self)?;
-        // One zstd frame also contains ordinary composition fields. Split the
-        // windows map in JSON bytes, including each frozen array only once.
-        let frozen_uncompressed = self.windows.values().map(|r| r.frozen_bytes()).sum();
         Ok(AckWrite {
             bytes,
-            frozen_uncompressed,
-            receipts_uncompressed: super::checkpoint::json_bytes(&self.windows)
-                - frozen_uncompressed,
+            frozen_uncompressed: 0,
+            receipts_uncompressed: super::checkpoint::json_bytes(&self.windows),
         })
     }
 
