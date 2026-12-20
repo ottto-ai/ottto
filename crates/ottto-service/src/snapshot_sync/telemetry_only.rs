@@ -1596,7 +1596,6 @@ pub(super) fn apply_claude_local_evidence_chunk(
     }
     evidence_mem.kept_rows = api_report.evidence.values().map(Vec::len).sum::<usize>()
         + trace_report.evidence.values().map(Vec::len).sum::<usize>();
-    evidence_mem.legacy_owners = cross.legacy_request_owners.owner_count();
     evidence_mem.sample(1);
     cross_window.time(|| cross.finish());
     drop(decode_window);

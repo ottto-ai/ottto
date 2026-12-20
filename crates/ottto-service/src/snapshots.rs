@@ -8,7 +8,6 @@ use crate::codex_scan_diagnostics::{
 };
 use crate::local_resource_diagnostics::claude_absence::Parent;
 use crate::local_resource_diagnostics::claude_contract;
-use crate::local_resource_diagnostics::claude_reread::IgnoredVeto;
 use crate::local_resource_diagnostics::{
     line_delivery_unselected, page_selection, CapCounts, PageSelection, UnselectedReason,
 };
@@ -464,11 +463,6 @@ fn codex_index_file_body_accepted(index: &ScanIndex, key: &str, entry: &ScanInde
         && claude_index_file_body_accepted(index, key, entry)
 }
 
-#[derive(Debug, Clone)]
-struct ReducedClaudeUsageLedger<R = crate::claude_local_otel::ClaudeLocalOtelEvidence> {
-    rows_by_member: BTreeMap<String, Vec<R>>,
-}
-
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanParseOutcome {
@@ -881,7 +875,7 @@ use sources::claude::census::usage_ledger::{
 pub(crate) use sources::claude::census::usage_ledger::{
     claude_api_cache_creation_rejection_count, claude_api_evidence_fingerprint_is_valid,
     claude_api_matches_transcript_occurrence, claude_trace_evidence_fingerprint_is_valid,
-    validate_claude_api_row, ClaudeLegacyRequestOwners,
+    validate_claude_api_row,
 };
 
 /// Borrow exactly the identity used by the canonical index resolver. No path

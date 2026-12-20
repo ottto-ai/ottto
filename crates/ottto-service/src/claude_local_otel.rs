@@ -3414,14 +3414,13 @@ mod tests {
     }
 
     /// [behaviour] The evidence_read record carries its memory checkpoints:
-    /// the kept rows, the largest root with its actual keep bit, and the
-    /// legacy owners; allocator in-use bytes only where the system reports them.
+    /// kept rows, the largest root with its actual keep bit, and allocator
+    /// in-use bytes where the system reports them.
     #[cfg(unix)]
     #[test]
     fn evidence_read_reports_memory_checkpoints() {
         let (dir, _, mut index, mut scan) = mixed_scan_fixture("ottto-evidence-mem");
-        // Canonical trace fingerprints, so the legacy owner graph takes both
-        // requests instead of refusing the root.
+        // Use valid fingerprints so the strict reader retains both traces.
         let traces = load_claude_trace_ownership_evidence(&dir, ["sess-mixed".into()])
             .evidence
             .remove("sess-mixed")
@@ -3447,7 +3446,6 @@ mod tests {
         assert_eq!(mem["kept_rows"], 4);
         assert_eq!(mem["largest_root_rows"], 4);
         assert_eq!(mem["largest_root_kept"], true);
-        assert_eq!(mem["legacy_owners"], 2);
         assert_eq!(mem["groups"], 1);
         assert!(mem["side_file_bytes"].as_u64().unwrap() > 0);
         let in_use = mem["in_use_bytes"].as_array().unwrap();

@@ -108,16 +108,6 @@ pub(crate) fn held_reason(reason: HeldReason) {
     });
 }
 
-/// Why a family's locally reported usage evidence was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IgnoredVeto {
-    EvidenceGap,
-    InvalidRows,
-    DuplicateRows,
-    ClientMismatch,
-    MultiRootClaims,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Rearm {
     #[serde(skip_serializing_if = "super::is_zero")]

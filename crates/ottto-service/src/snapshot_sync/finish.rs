@@ -277,10 +277,8 @@ pub(super) fn settle_completed_upload(
         holds.progress_blocking,
     );
     eprintln!(
-        "local snapshot sync retained {} Claude usage family/families and {} revised \
-         entity/entities with unproven authority or session ownership; healthy siblings settled \
-         and the retained revisions remain pending for bounded retry",
-        0, holds.held_entity_count
+        "local snapshot sync retained {} held entity/entities. Healthy siblings settled.",
+        holds.held_entity_count
     );
     UploadIndexSettlement {
         index,

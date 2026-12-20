@@ -747,7 +747,7 @@ after the cross-root finish; `null` off macOS), `footprint_bytes` (physical
 footprint at the first two points; the third is `stage_end_footprint_bytes`),
 `kept_rows` (API plus trace rows the pass keeps for the fold),
 `largest_root_rows` with `largest_root_kept` (the root with the most rows and
-whether the pass kept it), `legacy_owners` (legacy request owners), and
+whether the pass kept it), and
 `groups` with `side_file_bytes` (the chunk's families and their side-file
 bytes, `null` when a size could not be read). `kept_rows` is the chunk's; the
 page total is the sum over its chunks. Compare

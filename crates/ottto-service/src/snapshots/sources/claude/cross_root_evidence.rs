@@ -10,7 +10,7 @@ use crate::snapshots::claude_request_census::claude_request_hash;
 use crate::snapshots::sources::claude::context_file_birth::{
     ClaudeTelemetryTripwire, TelemetryRow,
 };
-use crate::snapshots::{ClaudeLegacyRequestOwners, ScanIndex, SnapshotItem};
+use crate::snapshots::{ScanIndex, SnapshotItem};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A tripwire row whose session is not its sidecar root: no single owner.
@@ -169,8 +169,6 @@ pub(crate) struct CrossRootEvidence {
     roots: Vec<String>,
     /// (a) Exact cross-root answers for the page's possible request lookups.
     pub(crate) request_roots: RequestRootJoins,
-    /// (c) Legacy request owners, added in sorted root order.
-    pub(crate) legacy_request_owners: ClaudeLegacyRequestOwners,
     /// (d) Every loaded API (healthy or vetoing) and healthy trace row: its
     /// request hash and owner ordinal.
     tripwire_rows: Vec<(u64, u32)>,
@@ -183,14 +181,12 @@ impl CrossRootEvidence {
             roots: Vec::new(),
             // Includes copied/excluded ids and occurrence-only keys. These
             // cover transcript grouping, reconciliation and activity inputs.
-            // Reported rebuild and later side-call additions come from API
-            // rows: their local row bypasses the cross-root lookup entirely.
+            // Later side-call additions use their local API row directly.
             request_roots: RequestRootJoins::new(
                 items
                     .iter()
                     .flat_map(crate::snapshots::claude_request_money::e2::item_request_ids),
             ),
-            legacy_request_owners: ClaudeLegacyRequestOwners::default(),
             tripwire_rows: Vec::new(),
         }
     }
@@ -238,9 +234,6 @@ impl CrossRootEvidence {
         let api_rows = api.map_or(&[][..], Vec::as_slice);
         let trace_rows = trace.map_or(&[][..], Vec::as_slice);
         self.request_roots.add_root(ordinal, api_ids, trace_ids);
-        if let Some(api) = api {
-            self.legacy_request_owners.add_root(root, api, trace);
-        }
         self.add_tripwire_rows(
             ordinal,
             root,

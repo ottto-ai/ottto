@@ -1844,7 +1844,7 @@ pub(crate) struct StageWindow {
 /// Evidence-read memory checkpoints, scalars only. Raw allocator in-use bytes
 /// at A (API evidence attached), B (root loop done) and C (cross-root finish
 /// done), footprint at A and B (C is `stage_end`), and at B the rows the pass
-/// keeps, the largest root's rows with its keep bit, and legacy owners; and
+/// keeps, the largest root's rows with its keep bit, and
 /// the evidence chunk's families and their side-file bytes (`None`: a size
 /// could not be read).
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -1854,7 +1854,6 @@ pub(crate) struct EvidenceMem {
     pub(crate) kept_rows: usize,
     largest_root_rows: usize,
     largest_root_kept: bool,
-    pub(crate) legacy_owners: usize,
     groups: usize,
     side_file_bytes: Option<u64>,
 }
