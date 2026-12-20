@@ -310,6 +310,9 @@ pub(super) struct Index {
     #[serde(skip)]
     pub(super) gate: super::window_upload::Gate,
     pub(super) last_window_ms: u64,
+    // A first marker still awaiting its history check or durable write.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(super) initializing_windows: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(super) owed_windows: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

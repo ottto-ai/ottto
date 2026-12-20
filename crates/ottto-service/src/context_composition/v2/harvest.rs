@@ -1483,6 +1483,7 @@ pub(super) mod tests {
     }
 
     thread_local! {
+        pub(in super::super) static FAIL_SCOPE_ENTRY: Cell<bool> = const { Cell::new(false) };
         static FAIL_SCOPE_COMMIT: Cell<bool> = const { Cell::new(false) };
         static FAIL_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static CRASH_AFTER: Cell<Option<u64>> = const { Cell::new(None) };

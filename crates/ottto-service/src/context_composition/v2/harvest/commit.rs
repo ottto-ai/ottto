@@ -55,11 +55,13 @@ fn reconcile_pins(
     index: &mut Index,
     today: Day,
     stats: &mut SourceStats,
+    scopes: BTreeSet<String>,
 ) -> u64 {
     let state_dir = &run.state_dir;
     let mut rebuilt = 0;
-    for scope_id in disk_scopes(state_dir, source) {
+    for scope_id in scopes {
         let path = scope_path(state_dir, source, &scope_id);
+        let marker = path.with_extension("committed");
         #[derive(Deserialize)]
         struct Generation {
             generation: u64,
@@ -67,14 +69,27 @@ fn reconcile_pins(
         let saved = read_json::<Generation>(&path);
         if matches!(&saved, Ok(None))
             && !index.scope_generations.contains_key(&scope_id)
-            && !path.with_extension("committed").exists()
+            && !marker.exists()
         {
             // Shard writes can precede the first manifest. The intact
             // installation pins still authorize their unfinished first read.
             continue;
         }
         if let Ok(Some(saved)) = saved {
-            if index.scope_generations.get(&scope_id) == Some(&saved.generation) {
+            let indexed = index.scope_generations.get(&scope_id) == Some(&saved.generation);
+            if marker.is_file() {
+                index.initializing_windows.remove(&scope_id);
+                if indexed {
+                    continue;
+                }
+            } else if indexed && index.initializing_windows.contains(&scope_id) {
+                // Only the marker write failed. The pins already match this manifest.
+                if !initialize_marker(run, source, index, &scope_id, saved.generation, stats) {
+                    index.scope_generations.remove(&scope_id);
+                }
+                continue;
+            } else if indexed && index.owed_windows.contains(&scope_id) {
+                // Unexplained marker loss. Only restoration can authorize a retry.
                 continue;
             }
         } else {
@@ -97,6 +112,22 @@ fn reconcile_pins(
             quarantine_scope(run, source, &scope_id, &path, index, today, stats);
             continue;
         }
+        // Never guess a lost wire revision. Older indexes can predate marker
+        // creation on scopes that had no session-day activity.
+        let mut retry_ack = false;
+        if !marker.is_file() {
+            let first = !index.scope_generations.contains_key(&scope_id)
+                || index.initializing_windows.contains(&scope_id)
+                || (!index.owed_windows.contains(&scope_id)
+                    && scope.files.values().all(|cp| cp.parse.counts.is_empty()));
+            if first {
+                retry_ack =
+                    !initialize_marker(run, source, index, &scope_id, scope.generation, stats);
+            } else {
+                index.owed_windows.insert(scope_id.clone());
+            }
+        }
+        // Restore ordinary pins and upload debt independently of the marker.
         for (key, checkpoint) in scope.files {
             if checkpoint
                 .parse
@@ -159,27 +190,83 @@ fn reconcile_pins(
         }
         index.scope_info.insert(scope_id.clone(), scope.info);
         index.scope_last_pinned.insert(scope_id.clone(), today);
-        index.scope_generations.insert(scope_id, scope.generation);
+        if retry_ack {
+            // Preserve the first-publication check even if the file grows this pass.
+            index.scope_generations.remove(&scope_id);
+        } else {
+            index.scope_generations.insert(scope_id, scope.generation);
+        }
     }
     rebuilt
 }
 
-fn disk_scopes(state_dir: &Path, source: Source) -> BTreeSet<String> {
+// Return false only when history is unknown. Keep that generation unindexed
+// so the next pass repeats the check before authorizing its first marker.
+fn initialize_marker(
+    run: &Run,
+    source: Source,
+    index: &mut Index,
+    id: &str,
+    generation: u64,
+    stats: &mut SourceStats,
+) -> bool {
+    let ack = super::upload::ack_path(&run.state_dir, source, id);
+    let path = scope_path(&run.state_dir, source, id);
+    match read_json::<super::upload::UploadAck>(&ack) {
+        Err(()) => {
+            stats.count("marker_ack_failed", 1);
+            index.initializing_windows.insert(id.to_owned());
+            index.owed_windows.insert(id.to_owned());
+            return false;
+        }
+        Ok(Some(saved)) if !saved.windows.is_empty() => {
+            // A missing high-water mark cannot be inferred from receipts.
+            index.initializing_windows.remove(id);
+            index.owed_windows.insert(id.to_owned());
+        }
+        _ if window_upload::mark_committed(&path, generation, stats) => {
+            index.initializing_windows.remove(id);
+        }
+        _ => {
+            index.initializing_windows.insert(id.to_owned());
+            index.owed_windows.insert(id.to_owned());
+        }
+    }
+    true
+}
+
+fn disk_scopes(
+    state_dir: &Path,
+    source: Source,
+    stats: &mut SourceStats,
+) -> std::io::Result<BTreeSet<String>> {
     let prefix = format!("{}-", source.label());
-    fs::read_dir(state_dir.join("scopes"))
+    let mut scopes = BTreeSet::new();
+    let entries = match fs::read_dir(state_dir.join("scopes")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(scopes),
+        Err(e) => return Err(e),
+    };
+    #[cfg(test)]
+    let entries = tests::FAIL_SCOPE_ENTRY
+        .take()
+        .then(|| Err(std::io::Error::other("scope entry")))
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()?
-                .strip_prefix(&prefix)?
-                .split('.')
-                .next()
-                .map(str::to_string)
-        })
-        .collect()
+        .chain(entries);
+    for entry in entries {
+        let Ok(entry) = entry else {
+            stats.scan_errors += 1;
+            continue;
+        };
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+        {
+            scopes.insert(id.split('.').next().unwrap_or_default().to_owned());
+        }
+    }
+    Ok(scopes)
 }
 
 pub(super) fn run_source_inner(
@@ -197,9 +284,17 @@ pub(super) fn run_source_inner(
     let path = index_path(&run.state_dir, source);
     let install_file = install_path(&run.state_dir, source.label());
     let saved = read_json::<Index>(&path);
-    let scopes_on_disk = disk_scopes(&run.state_dir, source);
+    let Ok(mut scopes_on_disk) = disk_scopes(&run.state_dir, source, &mut stats) else {
+        stats.scan_errors += 1;
+        return stats;
+    };
     let prior_install = install_file.exists();
     let valid = matches!(&saved, Ok(Some(index)) if index.schema == STATE_SCHEMA);
+    let incomplete = stats.scan_errors != 0;
+    if incomplete && !valid {
+        // A partial listing cannot establish a first install or a complete reset.
+        return stats;
+    }
     let first_run = matches!(&saved, Ok(None)) && !prior_install && scopes_on_disk.is_empty();
     let agent_reset = !valid && !first_run;
     let mut index = match saved {
@@ -236,13 +331,27 @@ pub(super) fn run_source_inner(
     };
     index.gate = gate;
     if valid {
-        stats.pins_rebuilt = reconcile_pins(run, source, &mut index, today, &mut stats);
+        if incomplete {
+            // Probe known manifests directly even if their directory entry was lost.
+            scopes_on_disk.extend(index.scope_generations.keys().cloned());
+            scopes_on_disk.extend(index.initializing_windows.iter().cloned());
+        }
+        stats.pins_rebuilt = reconcile_pins(
+            run,
+            source,
+            &mut index,
+            today,
+            &mut stats,
+            std::mem::take(&mut scopes_on_disk),
+        );
     }
     // The last saved discovery boundary, held at a deferred opening's birth
     // until it can be read. Files born at or after it are new bytes unless
     // pins or crash-recovered checkpoints already account for them.
     let previous_scan = index.last_scan_started.filter(|_| valid);
-    index.last_scan_started = Some(now_secs);
+    if !incomplete {
+        index.last_scan_started = Some(now_secs);
+    }
 
     // Discovery: pick one copy per key and decide what needs reading.
     let (found, archived, seen) = walk(source, roots, &mut index, today, &mut stats);
@@ -282,9 +391,12 @@ pub(super) fn run_source_inner(
         present.insert(key, chosen);
     }
     retire_install_backlog(&mut index, &present, &mut stats);
-    let mut pending_openings = false;
+    let mut pending_openings = incomplete;
     for (key, file) in &present {
         let needs = match index.files.get_mut(key) {
+            // An unseen manifest could already own this transcript.
+            None if incomplete => continue,
+            Some(pin) if incomplete && pin.scope.is_none() => continue,
             None => {
                 // Born after the last saved scan: new bytes, read from zero.
                 // An unknown birth time is never taken as new. An install or
@@ -529,6 +641,8 @@ pub(super) fn run_source_inner(
             index.quarantined_scopes.remove(&scope_id);
             continue;
         }
+        // The pending reset owns the replacement, even across another crash.
+        clear_scope_tracking(&mut index, &scope_id);
         if index
             .quarantined_scopes
             .insert(scope_id.clone(), day)
@@ -965,9 +1079,9 @@ fn process_scope(
         stats.scopes_failed += 1;
         return None;
     }
-    if !window_upload::mark_committed(&path, generation, stats) {
-        return None;
-    }
+    let retry_ack = !index.scope_generations.contains_key(scope_id)
+        && (index.initializing_windows.contains(scope_id)
+            || !initialize_marker(run, source, index, scope_id, generation, stats));
     if changed {
         index.owed_windows.insert(scope_id.to_owned());
     }
@@ -977,10 +1091,18 @@ fn process_scope(
     for (key, pin) in updates {
         index.files.insert(key, pin);
     }
-    index
-        .scope_generations
-        .insert(scope_id.to_string(), scope.generation);
+    if !retry_ack {
+        index
+            .scope_generations
+            .insert(scope_id.to_owned(), generation);
+    }
     Some(scope)
+}
+
+fn clear_scope_tracking(index: &mut Index, scope_id: &str) {
+    index.scope_generations.remove(scope_id);
+    index.initializing_windows.remove(scope_id);
+    index.owed_windows.remove(scope_id);
 }
 
 /// Persist a reset decision before moving state; never read quarantined history.
@@ -1022,8 +1144,7 @@ fn quarantine_scope(
         .filter(|pin| pin.scope.as_deref() == Some(scope_id))
         .count() as u64;
     index.quarantined_scopes.insert(scope_id.to_string(), today);
-    index.scope_generations.remove(scope_id);
-    index.owed_windows.remove(scope_id);
+    clear_scope_tracking(index, scope_id);
     stats.scopes_quarantined += 1;
 }
 

@@ -2,6 +2,7 @@
 use super::*;
 
 thread_local! {
+    pub(in crate::context_composition::v2) static FAIL_INITIAL: Cell<bool> = const { Cell::new(false) };
     pub(in crate::context_composition::v2::window_upload) static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
     pub(in crate::context_composition::v2::window_upload) static FAIL_MARKER: Cell<bool> = const { Cell::new(false) };
 }

@@ -452,8 +452,20 @@ pub(super) fn install(dir: &Path, source: Source, cutoff: i64, reset: bool) -> R
 pub(super) fn mark_committed(path: &Path, generation: u64, stats: &mut SourceStats) -> bool {
     let committed = path.with_extension("committed");
     if !committed.is_file() {
+        #[cfg(test)]
+        if tests::marker::FAIL_INITIAL.take() {
+            stats.scopes_failed += 1;
+            return false;
+        }
+        if !matches!(fs::symlink_metadata(&committed), Err(e) if e.kind() == ErrorKind::NotFound) {
+            stats.scopes_failed += 1;
+            return false;
+        }
         match write_json(&committed, &generation) {
-            Ok(bytes) => stats.state_bytes += bytes,
+            Ok(bytes) => {
+                stats.state_bytes += bytes;
+                stats.count("markers_created", 1);
+            }
             Err(_) => {
                 stats.scopes_failed += 1;
                 return false;
@@ -1640,7 +1652,7 @@ impl SourceStats {
         )
     }
 
-    fn count(&mut self, key: &str, n: usize) {
+    pub(super) fn count(&mut self, key: &str, n: usize) {
         *self.windows.entry(key.to_owned()).or_default() += n;
     }
 }
@@ -1935,7 +1947,7 @@ pub(super) fn send(
     });
     let overhead = body.to_string().len();
     for id in index.owed_windows.clone() {
-        if index.quarantined_scopes.contains_key(&id) {
+        if index.quarantined_scopes.contains_key(&id) || index.initializing_windows.contains(&id) {
             continue;
         }
         stats.count("scopes_loaded", 1);
