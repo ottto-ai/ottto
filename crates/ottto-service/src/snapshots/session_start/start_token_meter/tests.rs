@@ -277,6 +277,26 @@ fn a_lend_builds_once_and_drops_at_close() {
     assert_eq!(after[2] - before[2], 1, "one drop");
 }
 
+#[test]
+fn a_composition_pass_builds_one_meter_for_all_its_reads() {
+    let before = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    let pass = PassMeter::open();
+    for _ in 0..3 {
+        let read = Lend::for_composition().expect("no lend is open");
+        assert_eq!(count("hello world"), Some(2));
+        drop(read);
+        assert!(!lent_for_test(), "nothing is lent between reads");
+        assert_no_meter("between reads");
+    }
+    drop(pass);
+    assert_no_meter("pass end");
+    let after = crate::local_resource_diagnostics::start_token_meter_counts_for_test();
+    assert_eq!(after[0] - before[0], 1, "one build for the pass");
+    assert_eq!(after[2] - before[2], 1, "dropped once, at the pass end");
+    assert_eq!(&after[8..10], &before[8..10], "no boundary event");
+    assert_eq!(with_built(|built| built[0].load(Relaxed)), 0);
+}
+
 const DEFERRED_BLOCK: &str =
     "<tools>\nDeferred tool namespaces:\n- mcp__docs: Read docs.\n- mcp__mail\n</tools>";
 

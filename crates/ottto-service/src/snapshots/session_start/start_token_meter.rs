@@ -325,6 +325,27 @@ impl Drop for MeterSlot {
 thread_local! {
     /// The slot lent to the step running on this thread, if any.
     static LENT: RefCell<Option<MeterSlot>> = const { RefCell::new(None) };
+    /// A composition pass's slot between its file reads (see [`PassMeter`]).
+    static PARKED: RefCell<Option<MeterSlot>> = const { RefCell::new(None) };
+}
+
+/// One composition meter for a whole pass: each file read borrows the parked
+/// slot and parks it again, so the pattern compiles and warms up once per
+/// pass, not per read. Dropping this drops the meter.
+pub(crate) struct PassMeter(());
+
+impl PassMeter {
+    pub(crate) fn open() -> Self {
+        let previous = PARKED.replace(Some(MeterSlot::default()));
+        debug_assert!(previous.is_none(), "composition passes do not nest");
+        Self(())
+    }
+}
+
+impl Drop for PassMeter {
+    fn drop(&mut self) {
+        drop(PARKED.take());
+    }
 }
 
 /// Built meters alive in the process (a parked page can move threads, so
@@ -364,19 +385,29 @@ pub(crate) fn take_high_water() -> usize {
 }
 
 /// One step's lend of the page owner's slot to this thread.
-pub(crate) struct Lend(());
+pub(crate) struct Lend {
+    /// Park the slot again at the end (a composition pass owns it).
+    park: bool,
+}
 
 impl Lend {
-    /// Borrow a caller's lend in place, otherwise own this read's lazy slot.
+    /// Borrow a caller's lend in place, otherwise the pass's parked slot, or
+    /// own this read's lazy slot.
     pub(crate) fn for_composition() -> Option<Self> {
         let vacant = LENT.with(|lent| lent.borrow().is_none());
-        vacant.then(|| Self::open(MeterSlot::default()))
+        vacant.then(|| {
+            let parked = PARKED.take();
+            let park = parked.is_some();
+            let mut lend = Self::open(parked.unwrap_or_default());
+            lend.park = park;
+            lend
+        })
     }
 
     pub(crate) fn open(slot: MeterSlot) -> Self {
         let previous = LENT.replace(Some(slot));
         debug_assert!(previous.is_none(), "start-token lends do not nest");
-        Self(())
+        Self { park: false }
     }
 
     /// Ends the lend and hands the slot back for the next step of the page.
@@ -390,7 +421,10 @@ impl Drop for Lend {
     /// A lend that was not closed (the page completed, failed or unwound)
     /// drops its meter here.
     fn drop(&mut self) {
-        drop(LENT.take());
+        let slot = LENT.take();
+        if self.park {
+            PARKED.set(slot);
+        }
     }
 }
 
@@ -491,7 +525,14 @@ pub(crate) fn assert_no_meter(boundary: &'static str) {
     if lent {
         crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::LentAtBoundary);
     }
-    if with_built(|built| built[0].load(Relaxed)) != 0 {
+    // This thread's parked pass meter is allowed between reads.
+    let parked = PARKED.with(|parked| {
+        parked
+            .borrow()
+            .as_ref()
+            .is_some_and(|slot| matches!(slot.state, SlotState::Built(..)))
+    });
+    if with_built(|built| built[0].load(Relaxed)) > usize::from(parked) {
         crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::AliveAtBoundary);
     }
 }
