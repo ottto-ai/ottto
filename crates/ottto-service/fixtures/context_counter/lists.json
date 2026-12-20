@@ -428,6 +428,7 @@
   "close_agent",
   "computer",
   "container.exec",
+  "exec",
   "exec_command",
   "fetch",
   "followup_task",
