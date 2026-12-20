@@ -673,49 +673,26 @@ impl SnapshotUploadProgress {
         selected
     }
 
-    /// Counts only, for the walk gate's `cache_heads` point: how many files
-    /// still owe a head, which of them the retire step can settle, and how
-    /// long the oldest has sat unchanged on disk. The ledger keeps no
+    /// Counts for the walk gate's pending cache head point: the rows, those
+    /// with no accepted head for any session, and the whole hours since the
+    /// oldest row's indexed file last changed. The ledger keeps no
     /// pending-since time; a file's last change bounds its row's age from above.
-    pub(super) fn pending_cache_head_counts(
-        &self,
-        index: &ScanIndex,
-        now: u64,
-        reselect_enabled: bool,
-    ) -> serde_json::Value {
-        let (mut indexed, mut bound, mut over_day, mut oldest) = (0_usize, 0_usize, 0_usize, 0_u64);
-        for (key, entry) in &index.files {
-            let Some(pending) = self.pending_cache_heads.get(&cache_head_index_key(key)) else {
-                continue;
-            };
-            indexed += 1;
-            bound += usize::from(
-                entry.source_file_fingerprint == pending.source_file_fingerprint
-                    && entry.last_snapshot_fingerprint.as_ref() == Some(&pending.group_fingerprint),
-            );
-            let hours = now.saturating_sub(entry.modified_unix_seconds) / 3600;
-            over_day += usize::from(hours >= 24);
-            oldest = oldest.max(hours);
-        }
-        let (mut headless, mut entities, mut settled) = (0_usize, 0_usize, 0_usize);
-        for row in self.pending_cache_heads.values() {
+    pub(super) fn pending_head_counts(&self, index: &ScanIndex, now: u64) -> serde_json::Value {
+        let rows = &self.pending_cache_heads;
+        let oldest = index
+            .files
+            .iter()
+            .filter(|(key, _)| rows.contains_key(&cache_head_index_key(key)))
+            .map(|(_, entry)| now.saturating_sub(entry.modified_unix_seconds) / 3600)
+            .max();
+        let headed = |row: &&PendingCacheHeadFile| {
             let mut sessions = row.entities.values();
-            headless +=
-                usize::from(!sessions.any(|key| self.accepted_cache_heads.contains_key(key)));
-            entities += row.entities.len();
-            settled += row.settled_entities.len();
-        }
-        let total = self.pending_cache_heads.len();
+            sessions.any(|key| self.accepted_cache_heads.contains_key(key))
+        };
         serde_json::json!({
-            "pending_cache_heads_total": total,
-            "pending_cache_heads_unindexed": total.saturating_sub(indexed),
-            "pending_cache_heads_bound": bound,
-            "pending_cache_heads_headless": headless,
-            "pending_cache_head_entities": entities,
-            "pending_cache_head_entities_settled": settled,
-            "pending_cache_heads_unchanged_over_day": over_day,
-            "pending_cache_heads_oldest_unchanged_hours": oldest,
-            "cache_observations_enabled": reselect_enabled,
+            "pending_cache_heads_total": rows.len(),
+            "pending_cache_heads_headless": rows.len() - rows.values().filter(headed).count(),
+            "pending_cache_heads_oldest_unchanged_hours": oldest.unwrap_or(0),
         })
     }
 

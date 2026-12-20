@@ -1204,22 +1204,27 @@ pub(super) fn prepare_sync_source_inner(
     };
     let cycle_owes_nothing = cycle_owes.is_none();
     let now = crate::scan_clock::utc_seconds();
-    let outside_owes = cycle_owes.or_else(|| {
-        upload_owes(
-            source,
-            &upload_progress,
-            support_dir,
-            &activity_hint,
-            &index,
-            now,
-        )
-    });
-    let walk_idle =
-        crate::snapshots::walk_idle::gate(source, &walk_idle_pass, &index, outside_owes, now);
-    if outside_owes == Some("cache_heads") {
-        crate::snapshots::walk_idle::report_owed_counts(source, &index, || {
-            upload_progress.pending_cache_head_counts(&index, now, cache_observations_enabled)
-        });
+    let walk_idle = crate::snapshots::walk_idle::gate(
+        source,
+        &walk_idle_pass,
+        &index,
+        cycle_owes.or_else(|| {
+            upload_owes(
+                source,
+                &upload_progress,
+                support_dir,
+                &activity_hint,
+                &index,
+                now,
+            )
+        }),
+        now,
+    );
+    if !upload_progress.pending_cache_heads.is_empty()
+        && crate::snapshots::walk_idle::between_walks(&index)
+    {
+        let counts = upload_progress.pending_head_counts(&index, now);
+        crate::local_resource_diagnostics::traversal_point("walk_gate", source.api_slug(), &counts);
     }
     let scan = crate::snapshots::OwnedSourceScan::new_with_recovery_priority(
         source,

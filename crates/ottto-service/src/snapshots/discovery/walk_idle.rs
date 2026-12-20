@@ -96,20 +96,9 @@ fn report(source: SnapshotSource, field: &str, value: &str) {
     );
 }
 
-/// The counts behind an `upload:<kind>` veto, as a second point on a pass
-/// that starts a walk. Passes inside a walk report nothing and count nothing.
-pub(crate) fn report_owed_counts(
-    source: SnapshotSource,
-    index: &ScanIndex,
-    counts: impl FnOnce() -> serde_json::Value,
-) {
-    if index.traversal.is_none() {
-        crate::local_resource_diagnostics::traversal_point(
-            "walk_gate",
-            source.api_slug(),
-            &counts(),
-        );
-    }
+/// No walk is in progress, so a pass that cannot rest starts one.
+pub(crate) fn between_walks(index: &ScanIndex) -> bool {
+    index.traversal.is_none()
 }
 
 /// The health check in the scan refused a rest the gate allowed.

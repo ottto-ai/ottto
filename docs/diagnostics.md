@@ -1875,19 +1875,15 @@ walk, or `generation`; a retiring finish that exits before arming reports
 receipt read a zero window reports `window_zero` and clears the record).
 Counts and enum names only.
 
-A pass that starts a walk while pending cache heads are the first owed upload
-work emits a second `walk_gate` point with counts of those rows, one row per
-file: `pending_cache_heads_total`; `pending_cache_heads_unindexed` (the file is
-not in the index); `pending_cache_heads_bound` (the index still holds the file
-revision and group the row was recorded for; an indexed row that is not bound
-waits for another read of its file); `pending_cache_heads_headless` (no session
-of the row holds an accepted head yet); `pending_cache_head_entities` and
-`pending_cache_head_entities_settled`; `pending_cache_heads_unchanged_over_day`
-and `pending_cache_heads_oldest_unchanged_hours` (whole hours since the indexed
-file last changed); and `cache_observations_enabled`. The ledger keeps no
-pending-since time, so a file's last change bounds its row's age from above:
-rows that stay pending across readings show the hours rising by the time
-between the readings, while a steady flow of new rows keeps them low.
+A pass that starts a walk while cache heads are pending emits a second
+`walk_gate` point with counts of those rows, one row per file:
+`pending_cache_heads_total`; `pending_cache_heads_headless` (no session of the
+row holds an accepted head yet); and
+`pending_cache_heads_oldest_unchanged_hours` (whole hours since the oldest
+row's indexed file last changed; 0 when no row's file is indexed). The ledger
+keeps no pending-since time, so a file's last change bounds its row's age from
+above: rows that stay pending across readings show the hours rising by the
+time between the readings, while a steady flow of new rows keeps them low.
 
 `bounded_traversal_transition` rows carry the walk's counts, including
 `listing_changes_without_hint`: changed files a listing queued that no watcher
