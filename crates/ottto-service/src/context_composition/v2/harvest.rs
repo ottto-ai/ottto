@@ -1,8 +1,9 @@
 //! The run: gate, discovery, budgets, reading, commit per scope and upload.
 //!
 //! The loop wakes hourly and runs once per 8-hour UTC slot (`RUN_SLOT_SECS`),
-//! after the daemon has been up for `MIN_UPTIME`, at utility QoS. The run's
-//! start is saved before it reads, so a crash never repeats a slot. New bytes
+//! after the daemon has been up for `MIN_UPTIME`, at utility QoS. The only
+//! exception is one follow-up on the hourly wake after first install.
+//! Each start is saved before reading, so a crash never repeats it. New bytes
 //! are read without a cap; full reads (files rewritten in place) share
 //! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
 //! size when granted, and the rest wait for a later day (counted). A run
@@ -63,7 +64,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 mod client_uploader;
@@ -79,25 +81,71 @@ pub(super) fn state_dir(support_dir: &Path) -> PathBuf {
 // Loop and gate.
 // -------------------------------------------------------------------------
 
+// A registration during a worker run must survive until the scheduler waits.
+// Multiple registrations before that wait need only one more local check.
+#[derive(Default)]
+pub(super) struct RegistrationWake {
+    pending: Mutex<bool>,
+    ready: Condvar,
+}
+
+static REGISTRATION: LazyLock<RegistrationWake> = LazyLock::new(RegistrationWake::default);
+
+impl crate::LocalDaemon {
+    pub(crate) fn wake_composition_after_registration(&self) {
+        REGISTRATION.signal();
+    }
+}
+
+impl RegistrationWake {
+    pub(super) fn signal(&self) {
+        *self.pending.lock().unwrap() = true;
+        self.ready.notify_one();
+    }
+
+    /// Only tests use the return value to distinguish a registration from a timeout.
+    pub(super) fn wait(&self, dir: &Path, interval: Duration) -> bool {
+        let deadline = Instant::now() + interval;
+        loop {
+            let (mut pending, _) = self
+                .ready
+                .wait_timeout_while(
+                    self.pending.lock().unwrap(),
+                    deadline.saturating_duration_since(Instant::now()),
+                    |pending| !*pending,
+                )
+                .unwrap();
+            if !std::mem::take(&mut *pending) {
+                return false;
+            }
+            drop(pending);
+            // Ignore even a registration latched during the install itself.
+            // An ignored signal must not postpone the hourly wake.
+            if matches!(dir.join("run.json").try_exists(), Ok(false)) {
+                return true;
+            }
+        }
+    }
+}
+
 pub(in crate::context_composition) fn spawn_v2_sync() -> Result<()> {
     std::thread::Builder::new()
         .name("ottto-context-composition-v2".to_string())
         .spawn(move || {
             set_utility_qos();
-            let started = Instant::now();
+            let dir = state_dir(&ottto_core::default_support_dir());
+            std::thread::sleep(MIN_UPTIME);
             let mut worktrees = WorktreeCache::default();
             loop {
-                let wait = MIN_UPTIME.saturating_sub(started.elapsed());
-                if !wait.is_zero() {
-                    std::thread::sleep(wait);
-                }
+                // This worker covers any signal received before it starts.
+                *REGISTRATION.pending.lock().unwrap() = false;
                 if let Err(error) = run_wake(&mut worktrees) {
                     eprintln!(
                         "context composition run skipped: {}",
                         crate::snapshot_sync::safe_error(&error)
                     );
                 }
-                std::thread::sleep(WAKE_INTERVAL);
+                REGISTRATION.wait(&dir, WAKE_INTERVAL);
             }
         })
         .map_err(|error| anyhow!("spawn context composition reader: {error}"))?;
@@ -511,7 +559,16 @@ pub(super) fn large_turn(today: Day, repair_used: u64) -> Option<Source> {
     (repair_used == 0).then(|| source_order(today.into())[0].1)
 }
 
-/// Run once if this slot's run has not started yet.
+/// A missing account can never authorize the extra pass. Ordinary composition
+/// keeps its existing device-based gate.
+fn followup_binding(device_id: &str, machine_id: &str, api: &str) -> Option<String> {
+    let account = ottto_core::FileAccountStore::default().load().ok()?;
+    let (org, user) = account.organization.zip(account.user)?;
+    Some(crate::context_footprint::sha256_hex(&[
+        &org.id, &user.id, api, device_id, machine_id,
+    ]))
+}
+
 fn run_if_due(
     home: &Path,
     support_dir: &Path,
@@ -521,23 +578,45 @@ fn run_if_due(
     if local_harvest_disabled(support_dir) {
         return Ok(());
     }
-    let now = OffsetDateTime::now_utc();
-    let dir = state_dir(support_dir);
-    let today = day_of(now.date());
-    let slot = run_slot(now.unix_timestamp());
-    let record = begin_run(&dir, now, clock)?;
-    // Read only the non-secret destination metadata needed to fence health.
-    // Keychain access and all scanning setup follow the durable attempts.
-    let device = ottto_core::FileDeviceStore::default()
-        .load()?
-        .ok_or_else(|| anyhow!("relay device binding is missing"))?;
+    run_for_device(
+        home,
+        support_dir,
+        worktrees,
+        clock,
+        ottto_core::FileDeviceStore::default().load()?,
+    )
+}
+
+pub(super) fn run_for_device(
+    home: &Path,
+    support_dir: &Path,
+    worktrees: &mut WorktreeCache,
+    clock: &window_upload::PassClock,
+    device: Option<ottto_core::LocalDeviceBinding>,
+) -> Result<()> {
+    // Only local metadata before reservation. No binding or a Pi-only
+    // grant leaves the entire slot available for registration.
+    let Some(device) = device else {
+        return Ok(());
+    };
+    let enabled = crate::snapshot_sync::enabled_snapshot_sources_in(&device, support_dir);
+    if !source_order(0)
+        .iter()
+        .any(|(source, _)| enabled.contains(source))
+    {
+        return Ok(());
+    }
     let Some(machine_id) = crate::snapshot_sync::snapshot_machine_id(&device)? else {
         return Err(anyhow!("machine identity is missing"));
     };
     let api_base_url = crate::snapshot_sync::snapshot_api_base_url()?;
-    let enabled = crate::snapshot_sync::enabled_snapshot_sources(&device);
+    let binding = followup_binding(&device.device_id, &machine_id, &api_base_url);
     let destination = destination_identity(&device, &machine_id, &api_base_url);
-    let Some(mut record) = record else {
+    let now = OffsetDateTime::now_utc();
+    let dir = state_dir(support_dir);
+    let today = day_of(now.date());
+    let slot = run_slot(now.unix_timestamp());
+    let Some(mut reservation) = begin_run_for_binding(&dir, now, clock, binding.as_deref())? else {
         map_worktrees(support_dir, &destination, &enabled, today, worktrees);
         return Ok(());
     };
@@ -549,6 +628,14 @@ fn run_if_due(
     if current_device != device {
         return Err(anyhow!("relay device binding changed during setup"));
     }
+    // Account metadata governs only the extra pass. Losing it during
+    // credential loading must not discard an already reserved run.
+    if reservation.first_binding.is_some()
+        && reservation.first_binding
+            != followup_binding(&device.device_id, &machine_id, &api_base_url)
+    {
+        reservation.first_binding = None;
+    }
     let client = SnapshotApiClient::new(api_base_url.clone());
     let mut resolver = GitScopeResolver;
     let start_destination = crate::snapshots::start_verdict_store::destination(
@@ -556,6 +643,7 @@ fn run_if_due(
         &api_base_url,
         &machine_id,
     );
+    let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
         start_verdicts: crate::snapshots::start_verdict_store::load(
@@ -567,9 +655,9 @@ fn run_if_due(
         now,
         deadline: Instant::now() + RUN_WALL_CAP,
         resolver: &mut resolver,
-        repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
+        repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(repair_used),
         repair_budget: REPAIR_BYTES_PER_DAY,
-        large_turn: large_turn(today, record.repair_used),
+        large_turn: large_turn(today, repair_used),
         large_set_aside: None,
     };
     for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
@@ -577,12 +665,17 @@ fn run_if_due(
         if n == 1 && run.large_turn.is_some() {
             run.large_turn = Some(source);
         }
-        if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
+        if !enabled.contains(&snapshot_source) {
+            continue;
+        }
+        if Instant::now() >= run.deadline {
+            reservation.first_binding = None;
             continue;
         }
         let roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
             Ok(roots) => roots,
             Err(error) => {
+                reservation.first_binding = None;
                 // A partial root list would start missing transcripts over.
                 eprintln!(
                     "context composition run skipped for {}: {}",
@@ -646,7 +739,9 @@ fn run_if_due(
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let mut stats = run_source(&mut run, source, &roots, target);
         clock.finish_source(&mut stats);
-        let growth_days = record
+        reservation.source_finished(&stats);
+        let growth_days = reservation
+            .record
             .backlog
             .entry(source.label().to_string())
             .or_default()
@@ -659,9 +754,43 @@ fn run_if_due(
         ));
         print_metrics(source, &stats, now);
     }
-    record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
-    let _ = write_json(&dir.join("run.json"), &record);
+    reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
+    if let Err(error) = reservation.finish(&dir) {
+        eprintln!(
+            "context composition final run.json save failed: {}",
+            error.kind()
+        );
+    }
     Ok(())
+}
+
+pub(super) struct Reservation {
+    pub(super) record: RunRecord,
+    // Only the worker that created run.json can arm a follow-up.
+    first_binding: Option<String>,
+    ran_source: bool,
+}
+
+impl Reservation {
+    // At least one source must run, and every source that runs must
+    // complete a first install. A later success cannot undo a failure.
+    pub(super) fn source_finished(&mut self, stats: &SourceStats) {
+        self.ran_source = true;
+        if !stats.first_install_finished() {
+            self.first_binding = None;
+        }
+    }
+
+    pub(super) fn finish(mut self, dir: &Path) -> std::io::Result<()> {
+        if self.ran_source {
+            self.record.first_followup = self.first_binding;
+        }
+        write_json(&dir.join("run.json"), &self.record)?;
+        if self.record.first_followup.is_some() {
+            eprintln!("context_composition_v2_followup event=armed");
+        }
+        Ok(())
+    }
 }
 
 /// Seed enabled attempts in the run's source order, excluding the
@@ -685,21 +814,33 @@ pub(super) fn begin_run_health(
     HealthLog::begin_attempts(dir, day_of(now.date()), destination, entries)
 }
 
-/// Start this slot's run: `None` when it already started. The start is saved
+#[cfg(test)]
+pub(super) fn begin_run(
+    dir: &Path,
+    now: OffsetDateTime,
+    clock: &window_upload::PassClock,
+) -> Result<Option<RunRecord>> {
+    Ok(begin_run_for_binding(dir, now, clock, None)?.map(|reservation| reservation.record))
+}
+
+/// Reserve a due pass. The start is saved
 /// before any reading, with the day's whole full-read budget marked spent;
 /// that stands until the run's end writes the budget it granted, so a run
 /// that dies first leaves the day's later runs no full reads. With no record
 /// the run starts fresh; a record that does not read or has another schema
 /// counts the day's budget as spent. `last_run_day` is still written, so a
 /// build with the once-a-day gate runs no more that day.
-pub(super) fn begin_run(
+pub(super) fn begin_run_for_binding(
     dir: &Path,
     now: OffsetDateTime,
     clock: &window_upload::PassClock,
-) -> Result<Option<RunRecord>> {
+    binding: Option<&str>,
+) -> Result<Option<Reservation>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
-    let mut record = match read_json::<RunRecord>(&path) {
+    let saved = read_json::<RunRecord>(&path);
+    let first_run = matches!(saved, Ok(None));
+    let mut record = match saved {
         Ok(None) => RunRecord::default(),
         Ok(Some(record)) if record.schema == STATE_SCHEMA => record,
         // A record that does not read may hold today's spend: count the
@@ -711,14 +852,31 @@ pub(super) fn begin_run(
         },
     };
     let slot = run_slot(now.unix_timestamp());
-    if record
+    // Consume the exception in both the working copy and its reservation.
+    // A newer slot always takes the ordinary path. A clock rollback or
+    // daemon restart cannot bring the hourly pass forward.
+    let pending = record.first_followup.take();
+    if let Some(started) = record
         .last_run_started
-        .is_some_and(|started| run_slot(started) >= slot)
+        .filter(|&start| run_slot(start) >= slot)
     {
-        return Ok(None);
+        if pending.is_none() {
+            return Ok(None);
+        }
+        if pending.as_deref() != binding {
+            write_json(&path, &record)?;
+            eprintln!("context_composition_v2_followup event=cleared reason=mismatch");
+            return Ok(None);
+        }
+        if run_slot(started) != slot
+            || now.unix_timestamp() - started < WAKE_INTERVAL.as_secs() as i64
+        {
+            return Ok(None);
+        }
     }
     record.schema = STATE_SCHEMA;
     record.last_run_day = Some(today);
+    let previous_start = record.last_run_started;
     record.last_run_started = Some(now.unix_timestamp());
     super::checkpoint::create_dir_durable(dir)?;
     clock.sample_clock(dir, now);
@@ -732,7 +890,24 @@ pub(super) fn begin_run(
     };
     write_json(&path, &reserved)
         .map_err(|error| anyhow!("save composition run day failed: {error}"))?;
-    Ok(Some(record))
+    if pending.is_some() {
+        // A rollback returns above. A missing start leaves no slot to compare.
+        let event = match previous_start {
+            Some(start) if run_slot(start) == slot => "used",
+            Some(_) => "cleared reason=newer_slot",
+            None => "cleared reason=clock",
+        };
+        eprintln!("context_composition_v2_followup event={event}");
+    }
+    Ok(Some(Reservation {
+        record,
+        ran_source: false,
+        first_binding: if first_run {
+            binding.map(str::to_owned)
+        } else {
+            None
+        },
+    }))
 }
 
 fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
@@ -968,6 +1143,8 @@ pub(super) struct Run<'a> {
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(test, derive(Serialize, Deserialize))]
 pub(super) struct SourceStats {
+    #[cfg_attr(test, serde(skip))]
+    pub(super) first_install_saved_in_time: bool,
     pub(super) windows: BTreeMap<String, usize>,
     pub(super) session_writes: window_upload::SessionWrites,
     pub(super) bytes_new: u64,
@@ -1048,6 +1225,16 @@ pub(super) struct SourceStats {
     pub(super) wall_micros: u64,
     pub(super) peak_accounted_bytes: usize,
     pub(super) state_bytes: u64,
+}
+
+impl SourceStats {
+    pub(super) fn first_install_finished(&self) -> bool {
+        self.first_install_saved_in_time
+            && !self.cut
+            && self.scan_errors == 0
+            && self.scopes_failed == 0
+            && self.files_failed == 0
+    }
 }
 
 /// A transcript found on disk.
