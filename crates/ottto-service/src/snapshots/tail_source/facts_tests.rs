@@ -439,3 +439,53 @@ fn other_unknown_facts_still_hold() {
         assert_eq!(counters::total("tail_held_newer_build", "fact"), before + 1);
     }
 }
+
+/// [format] The previous opening fact reader is unchanged. It restores the
+/// list as a zero-read map entry even after the window has frozen. The
+/// display step alone interprets it. No hold, reconstruction or file read.
+#[test]
+fn previous_opening_reader_reuses_a_start_with_instruction_files() {
+    use crate::snapshots::session_start::CLAUDE_PARTS_METHOD;
+    use serde_json::json;
+
+    let mut route = route();
+    let mut rows = lines(3);
+    let files = vec![json!({"type":"Project","path":"CLAUDE.md","content":"rules"}); 70];
+    rows.insert(
+        1,
+        json!({"type":"attachment","attachment":{
+            "type":"instructions","files":files
+        }})
+        .to_string(),
+    );
+    let name = "instructions.jsonl";
+    let (tail, native) = route.complete(name, &rows, None, |_| {});
+    let key = tail.key_for_test().to_owned();
+    let page = &tail.staged_for_test().unwrap().pages[&(Collection::SessionFacts, 3)];
+    assert_eq!(page[..2], [3, 1]);
+    assert!(tail.publish(&native));
+    route.save(false);
+    let path = route.dir.join(name);
+    let (load, records) = loaded(&route, &path, &key);
+    assert_eq!(counted(&records), ("hit".into(), vec![]));
+    let Load::Reused(taken, _) = load else {
+        panic!("expected an intact checkpoint")
+    };
+    let (acc, _, _) = taken.state.finish_view();
+    let mut start = acc
+        .session_start
+        .as_ref()
+        .clone()
+        .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
+        .unwrap();
+    start.apply_upload_policy(true, true);
+    start.apply_instruction_policy(true, "not_recorded");
+    assert!(start.opening_files.is_empty());
+    assert_eq!(start.opening_file_overflow, Some(0));
+    let list = &serde_json::to_value(start).unwrap()["instruction_files"];
+    assert_eq!(list["state"], "recorded");
+    assert_eq!(list["entries"].as_array().unwrap().len(), 70);
+    let (parser, mode, _) = read(&route, &path, Some(taken));
+    assert!(matches!(mode, ReadMode::Unchanged));
+    assert_eq!(parser.reader.consumed_bytes(), 0);
+}
