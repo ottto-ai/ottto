@@ -1434,10 +1434,9 @@ impl Gate {
 
     pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) {
         for r in records {
-            // A later measurement or close still credits the owning day.
-            if r.pending_measurement() {
-                continue;
-            }
+            // Request days never decrease, including across compactions.
+            // Only the latest can receive a deferred measurement or close.
+            let caught_up = caught_up && !r.pending_measurement();
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
             r.units.retain(|&day, (revision, _)| {
