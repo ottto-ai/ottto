@@ -639,3 +639,41 @@ fn unreadable_home_and_subtree_keep_the_census_open_while_readable_siblings_scan
     assert_eq!((modes.0, modes.1), (0, 0));
     assert!(index.files.contains_key(path.to_str().unwrap()));
 }
+
+#[test]
+fn linked_default_retains_a_rollout_between_listing_pages() {
+    use crate::snapshot_roots::confirmed::Registry;
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    for unrelated in [false, true] {
+        let mut c = Corpus::new("linked-default");
+        c.root = c.base.join(".codex/sessions");
+        fs::create_dir_all(c.root.parent().unwrap()).unwrap();
+        let target = c.base.join("data/sessions");
+        codex_file(&target, COPY, 30, false);
+        fs::create_dir(target.join("empty")).unwrap();
+        std::os::unix::fs::symlink(&target, &c.root).unwrap();
+        if unrelated {
+            let projects = c.base.join("extra/projects");
+            fs::create_dir_all(&projects).unwrap();
+            register(&c, &projects, SnapshotSource::ClaudeCode);
+        } else {
+            Registry::load(&c.support)
+                .unwrap()
+                .save(&c.support)
+                .unwrap();
+        }
+        let scanner = E2ScanFixture::default();
+        crate::snapshots::with_test_directory_entries(2, || {
+            let (index, first, _) = registered_page(&mut c, &scanner, ScanIndex::default());
+            assert!(!first.census_complete);
+            assert!(first.snapshots.is_empty());
+            let (_, second, modes) = registered_page(&mut c, &scanner, index);
+            assert_eq!(modes, (1, 0, 0));
+            assert_eq!(second.snapshots.len(), 1);
+            assert_eq!(second.snapshots[0].source_session_id, COPY);
+            assert_eq!(second.snapshots[0].input_tokens, 30);
+        });
+    }
+}

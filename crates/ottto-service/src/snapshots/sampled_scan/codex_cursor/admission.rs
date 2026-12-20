@@ -10,7 +10,7 @@ pub(in crate::snapshots) fn job_files(job: &OwnedActiveFile) -> Vec<&CandidateFi
 }
 
 pub(super) fn allowed(job: &OwnedActiveFile, index: &ScanIndex) -> bool {
-    let allowed = |file: &CandidateFile| index.admission.hint(&file.path);
+    let allowed = |file: &CandidateFile| !index.admission.excluded(&file.path);
     match &job.group {
         Some(group) => group.members.iter().all(allowed),
         None => allowed(&job.candidate),

@@ -296,7 +296,7 @@ fn first_load_filters_queued_and_orphaned_keys_before_recovery_probes() {
     deny_probes(Some(tree));
     for expected in [2, 1] {
         let (loaded, _) = ScanIndex::load_admitted(&path, source, None, |index| {
-            index.admit_folders(source, &scope, &mut vec![live.clone()])
+            index.admit_folders(source, &scope, &mut vec![dir.join("other")])
         })
         .unwrap();
         let queue = loaded.traversal.unwrap().pending_candidates;

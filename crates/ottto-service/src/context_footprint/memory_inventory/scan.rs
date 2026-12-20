@@ -63,6 +63,7 @@ pub(super) struct RootSpec {
     /// Claude Code's default folder keeps its config file in home
     /// (`~/.claude.json`); any other keeps it inside the folder.
     pub(super) config_in_home: bool,
+    pub(super) unavailable: Option<SkipReason>,
 }
 
 /// A folder's device and inode, as admitted.
@@ -144,7 +145,11 @@ pub(super) fn scan(
             facts: FolderFacts::default(),
             skipped: None,
         };
-        match open_root(&spec.dir, &home) {
+        let opened = match spec.unavailable {
+            Some(reason) => Err((reason, !spec.dir.starts_with(&home))),
+            None => open_root(&spec.dir, &home),
+        };
+        match opened {
             Ok(opened) if names_on && !opened.outside_home && opened.home_relative.is_none() => {
                 root.skipped = Some(SkipReason::UnsupportedPath);
             }

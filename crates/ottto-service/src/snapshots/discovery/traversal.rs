@@ -629,7 +629,7 @@ fn checked_hints(
         .and_then(|walk| rfc3339_unix_seconds(&walk.census_window_end));
     hinted_paths
         .iter()
-        .filter(|path| index.admission.hint(path))
+        .filter(|path| !index.admission.excluded(path))
         .filter(|path| {
             index.reason_reoffer_leased(&local_index_key(path))
                 || index.quarantine_retry_leased(&local_index_key(path))
@@ -957,7 +957,6 @@ pub(in crate::snapshots) fn requeue_unindexed_observed(
                 && !index.terminal_jsonl_dispositions.contains_key(*key)
                 && !index.claude_account_deferred_holds.contains_key(*key)
                 && !index.decode_holds_file(key)
-                && index.admission.hint(Path::new(key))
                 && index.admission.probe(Path::new(key), |path| {
                     #[cfg(test)]
                     scan_index::admission::probes::check_probe(path);
@@ -1177,6 +1176,11 @@ fn unavailable_hint_never_reaches_stat_or_the_open_queue() {
     index.admit_folders(source, &scope, &mut vec![dir.join("live/sessions")]);
     let hints = [dir.join("removed/sessions/a.jsonl")];
     assert!(checked_hints(&index, &hints, |_| panic!("stat while unavailable")).is_empty());
+    let other = [dir.join("process/sessions/b.jsonl")];
+    assert_eq!(
+        checked_hints(&index, &other, |path| fs::symlink_metadata(path)),
+        other
+    );
     let mut registry = confirmed::Registry::load(&dir).unwrap();
     let id = registry.rows[0].id.clone();
     registry.remove(source, &id).unwrap();
@@ -1187,6 +1191,8 @@ fn unavailable_hint_never_reaches_stat_or_the_open_queue() {
         &confirmed::Scope::capture(&dir, &dir, source).unwrap(),
         &mut vec![dir.join("live/sessions")],
     );
-    let queue = checked_hints(&index, &hints, |_| panic!("stat after removal"));
-    assert!(queue.is_empty());
+    assert_eq!(
+        checked_hints(&index, &hints, |path| fs::symlink_metadata(path)),
+        hints
+    );
 }

@@ -347,18 +347,21 @@ impl Scope {
         self.stale.set(true);
         false
     }
+    #[cfg(test)]
     pub(crate) fn incomplete(&self) -> bool {
         self.entries.iter().any(|e| e.invalid)
     }
+    pub(crate) fn registrations(&self) -> impl ExactSizeIterator<Item = (&Row, bool)> {
+        self.entries.iter().map(|e| (&e.row, !e.trees.is_empty()))
+    }
     pub(crate) fn folders(&self) -> impl Iterator<Item = Folder> + '_ {
-        self.entries
-            .iter()
-            .filter(|e| !e.trees.is_empty())
-            .map(|e| Folder {
+        self.registrations()
+            .filter(|(_, readable)| *readable)
+            .map(|(row, _)| Folder {
                 source: self.source,
                 kind: Kind::Confirmed,
-                dir: e.row.path.clone(),
-                id: e.row.id.clone(),
+                dir: row.path.clone(),
+                id: row.id.clone(),
             })
     }
     pub(crate) fn registration(&self, root: &Path) -> Option<[u8; 39]> {

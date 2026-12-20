@@ -261,10 +261,10 @@ fn scheduled_task_id_stays_out_of_debug_output() {
 }
 
 #[test]
-fn parked_copy_makes_parent_window_unknown_even_with_a_warm_window() {
+fn unavailable_copy_makes_parent_window_unknown_even_with_a_warm_window() {
     let dir = crate::test_scratch::ScratchDir::new("lineage-window");
     let mut index = ScanIndex::default();
-    let paths = ["live", "stopped"].map(|name| {
+    let paths = ["live", "unavailable"].map(|name| {
         let root = dir.join(name);
         fs::create_dir_all(&root).unwrap();
         let path = root.join("parent.jsonl");
@@ -274,6 +274,6 @@ fn parked_copy_makes_parent_window_unknown_even_with_a_warm_window() {
     let window =
         |index: &ScanIndex| claude_transcript_live_window(index, paths.iter().map(|p| p.as_path()));
     assert!(window(&index).is_some());
-    index.admission.exclude_for_test(&dir.join("stopped"));
+    index.admission.exclude_for_test(&dir.join("unavailable"));
     assert!(window(&index).is_none());
 }

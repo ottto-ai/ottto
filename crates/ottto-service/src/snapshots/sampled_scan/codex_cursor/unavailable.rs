@@ -82,3 +82,26 @@ fn unavailable_job_releases_slot_and_keeps_progress_and_pacing_in_one_cache() {
         assert!(quiet.snapshots.is_empty());
     });
 }
+
+#[test]
+fn a_paused_process_rollout_survives_outside_the_current_roots() {
+    use crate::snapshot_roots::confirmed;
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let fixture = ScanRoot::new(80);
+    let cache = Arc::new(SharedCache::default());
+    let dir = crate::test_scratch::ScratchDir::canonical("paused-process");
+    let source = SnapshotSource::Codex;
+    confirmed::tests::change_roster(&dir, source);
+    let scope = confirmed::Scope::capture(&dir, &dir, source).unwrap();
+    with_test_limits(2048, 1024, 64, || {
+        let (mut index, _) = paused_singleton(&fixture, &cache);
+        index.admit_folders(source, &scope, &mut vec![dir.join("default/sessions")]);
+        let resumed = cache.cursor_resume(&Scope("cursor-fixture".into()), false, |job| {
+            admission::allowed(job, &index)
+        });
+        assert!(resumed.is_some());
+        assert_eq!(counter(&cache, |c| c.jobs_lost), 0);
+    });
+}

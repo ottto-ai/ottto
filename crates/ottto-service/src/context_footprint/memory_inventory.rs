@@ -350,9 +350,9 @@ fn pass_steps(
     let Some(Ok(roster)) = roster else {
         return Outcome::status("registry_unavailable");
     };
-    if roster.incomplete()
-        || (!pass.hint.agent_memory_inventory_folders && roster.folders().next().is_some())
-    {
+    let registrations = roster.registrations();
+    let has_folders = registrations.len() != 0;
+    if has_folders && !pass.hint.agent_memory_inventory_folders {
         return Outcome::status("registry_unavailable");
     }
     if tasks_on {
@@ -373,15 +373,22 @@ fn pass_steps(
     let Ok(mut specs) = roots() else {
         return Outcome::status("registry_unavailable");
     };
-    specs.extend(roster.folders().map(|f| RootSpec {
-        root_id: f.id,
+    specs.extend(registrations.map(|(row, readable)| RootSpec {
+        root_id: row.id.clone(),
         kind: RootKind::CustomEnv,
-        dir: f.dir,
+        dir: row.path.clone(),
         config_in_home: false,
+        unavailable: (!readable).then(|| {
+            if row.require_missing().is_ok() {
+                wire::SkipReason::Missing
+            } else {
+                wire::SkipReason::Unreadable
+            }
+        }),
     }));
     let count = specs.len();
     let specs = within_receiver_bounds(specs);
-    if count != specs.len() && roster.folders().next().is_some() {
+    if count != specs.len() && has_folders {
         return Outcome::status("registry_unavailable");
     }
     // A folder the registry no longer lists (forgotten while its prune could
@@ -590,6 +597,7 @@ fn roots_at(home: &Path, store: &FileClaudeConfigSlotSettingsStore) -> Result<Ve
             kind: folder.kind,
             dir: folder.dir,
             config_in_home: folder.kind == RootKind::Default,
+            unavailable: None,
         })
         .collect())
 }

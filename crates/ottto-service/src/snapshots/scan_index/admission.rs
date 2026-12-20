@@ -6,12 +6,11 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Default)]
 pub(crate) struct Admission {
-    readable: Option<Vec<PathBuf>>,
     pub(in crate::snapshots) unavailable: Vec<PathBuf>,
     incomplete: bool,
-    legacy: usize,
+    legacy: Option<usize>,
 }
-crate::heap_layout_bound::fields!(Admission; readable,unavailable,incomplete,legacy);
+crate::heap_layout_bound::fields!(Admission; unavailable,incomplete,legacy);
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Admission")
@@ -31,21 +30,11 @@ impl Admission {
     ) -> Option<T> {
         (!self.excluded(path)).then(|| read(path))
     }
-    pub(in crate::snapshots) fn hint(&self, path: &Path) -> bool {
-        self.readable
-            .as_ref()
-            .is_none_or(|roots| roots.iter().any(|root| path.starts_with(root)))
-            && !self.excluded(path)
-    }
     pub(in crate::snapshots) fn incomplete(&self) -> bool {
         self.incomplete
     }
     pub(in crate::snapshots) fn desktop<'a>(&self, roots: &'a [PathBuf]) -> &'a [PathBuf] {
-        if self.readable.is_some() {
-            &roots[..self.legacy]
-        } else {
-            roots
-        }
+        self.legacy.map_or(roots, |count| &roots[..count])
     }
     pub(in crate::snapshots) fn has_exclusions(&self) -> bool {
         !self.unavailable.is_empty()
@@ -59,10 +48,7 @@ impl Admission {
 
 impl ScanIndex {
     pub(crate) fn legacy_root_count(&self) -> Option<usize> {
-        self.admission
-            .readable
-            .as_ref()
-            .map(|_| self.admission.legacy)
+        self.admission.legacy
     }
     pub(crate) fn admit_folders(
         &mut self,
@@ -72,7 +58,7 @@ impl ScanIndex {
     ) {
         let mut admission = Admission::default();
         if scope.registered_source {
-            admission.legacy = roots.len();
+            admission.legacy = Some(roots.len());
             scope.append(roots);
             for (tree, invalid) in scope.unavailable_trees() {
                 // A running process can independently admit the same home.
@@ -89,9 +75,11 @@ impl ScanIndex {
                         .any(|key| Path::new(key).starts_with(&tree));
                 admission.unavailable.push(tree);
             }
-            admission.readable = Some(roots.clone());
-            if let Some(walk) = self.traversal.as_mut() {
-                walk.pending_candidates.retain(|c| admission.hint(&c.path));
+            if admission.has_exclusions()
+                && let Some(walk) = self.traversal.as_mut()
+            {
+                walk.pending_candidates
+                    .retain(|c| !admission.excluded(&c.path));
             }
         }
         self.admission = admission;
