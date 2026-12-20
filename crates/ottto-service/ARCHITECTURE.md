@@ -975,6 +975,8 @@ regardless of readable labels. Counting continues
 at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
+A withheld receipt from an older writer invalidates the record's label
+confirmation before counting or sending, including on subsequent days.
 Before staging replacements under the worker lease, it removes unpublished
 shards newer than every generation referenced by the current manifest.
 
@@ -984,21 +986,28 @@ first read from byte zero after consent can replace lower generations. Other
 generations start at a positive boundary and join at an owned compaction.
 
 The sender loads the manifest and all shards of each owed scope, skipping
-the totals file. It skips a zero revision or every copy of a duplicate day
-key and counts each bad key once in `bad_day`. Before the first POST, it
+the totals file. It skips revisions outside the positive signed 64-bit
+range and every copy of a duplicate day key. Each skipped key counts once
+in `bad_day` per visit and cannot by itself trigger another visit.
+Before the first POST, it
 removes any legacy cached pieces from the saved acknowledgement and reserves
 the highest outgoing revision in the scope's committed marker. Each new
 attempt uses a fresh hint and rebuilds every piece above the marker and all
 saved wire revisions. Transport retries within a POST reuse the same bytes.
-Receipts settle only when every piece has a final answer. Seven-day detail
+Receipts settle only when every piece has a final answer. A pending reply
+keeps its request day available for later measurement or close. Seven-day detail
 lists stop on the next pass after a complete accepted revision.
 
 Ordinary pins and upload debt recover even if creating the first marker
 fails. `markers_created` counts successful first writes. The sender waits
 for a marker, and recovery checks for prior uploads before creating one.
-An unreadable acknowledgement leaves this check pending for the next pass.
-An isolated directory entry error leaves known scopes active and holds
-the scan boundary until discovery can safely resume.
+A failed first-marker check or write on an indexed scope is recorded before
+publishing new counts. The next pass retries without rebuilding matching pins.
+With a valid index, an isolated directory entry error allows pinned files and
+new files resolved to known scopes to proceed. Files with uncertain ownership
+count in `files_deferred` and the discovery boundary stays in place.
+An incomplete directory listing cannot establish a first install or reset.
+A failed shard read during upload defers that scope to preserve unseen receipts.
 
 ## Hot and cold state
 
