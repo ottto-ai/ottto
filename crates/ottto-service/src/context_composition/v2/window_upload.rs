@@ -457,8 +457,16 @@ pub(super) fn install(dir: &Path, source: Source, cutoff: i64, reset: bool) -> R
 pub(super) fn mark_committed(path: &Path, generation: u64, stats: &mut SourceStats) -> bool {
     let committed = path.with_extension("committed");
     if !committed.is_file() {
+        #[cfg(test)]
+        if tests::roll::FAIL_INITIAL.take() {
+            stats.scopes_failed += 1;
+            return false;
+        }
         match write_json(&committed, &generation) {
-            Ok(bytes) => stats.state_bytes += bytes,
+            Ok(bytes) => {
+                stats.state_bytes += bytes;
+                stats.count("markers_created", 1);
+            }
             Err(_) => {
                 stats.scopes_failed += 1;
                 return false;
@@ -2012,6 +2020,7 @@ impl Sender<'_> {
                 return Err(());
             }
             stats.state_bytes += write_json(&marker, &staged.sequence).map_err(|_| ())?;
+            stats.count("reservations", 1);
         }
         Ok(delivery)
     }
@@ -2113,7 +2122,7 @@ pub(super) fn send(
     let mut pending = index.owed_windows.clone();
     let mut rechecked = BTreeSet::new();
     while let Some(id) = pending.pop_first() {
-        if index.quarantined_scopes.contains_key(&id) {
+        if index.quarantined_scopes.contains_key(&id) || index.initializing_windows.contains(&id) {
             continue;
         }
         stats.count("scopes_loaded", 1);

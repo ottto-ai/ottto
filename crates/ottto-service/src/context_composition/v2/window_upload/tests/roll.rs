@@ -468,6 +468,7 @@ fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
 thread_local! {
     pub(in crate::context_composition::v2) static UPLOAD_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
     pub(in crate::context_composition::v2) static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
+    pub(in crate::context_composition::v2) static FAIL_INITIAL: Cell<bool> = const { Cell::new(false) };
     pub(in crate::context_composition::v2) static FAIL_MARKER: Cell<bool> = const { Cell::new(false) };
     pub(in crate::context_composition::v2) static SWITCH: Cell<Option<bool>> = const { Cell::new(None) };
 }
