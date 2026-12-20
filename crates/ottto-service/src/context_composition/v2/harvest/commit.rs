@@ -268,6 +268,7 @@ pub(super) fn run_source_inner(
     source: Source,
     roots: &[PathBuf],
     mut target: Option<UploadTarget>,
+    cutoff: Option<Stamp>,
 ) -> SourceStats {
     let started = Instant::now();
     let cpu_started = thread_cpu_micros();
@@ -361,7 +362,7 @@ pub(super) fn run_source_inner(
     }
 
     // Discovery: pick one copy per key and decide what needs reading.
-    let (found, archived, seen) = walk(source, roots, &mut index, today, &mut stats);
+    let (found, archived, seen) = walk(source, roots, &mut index, today, cutoff, &mut stats);
     stats.files_checked = seen.len() as u64 + stats.duplicates;
     let mut work: Vec<Work> = Vec::new();
     let mut present: BTreeMap<String, Found> = BTreeMap::new();
@@ -538,7 +539,11 @@ pub(super) fn run_source_inner(
                     || (pin.start < file.size && (pin.scope.is_some() || !pin.unscoped))
             }
         };
-        if needs {
+        // Only an explicit answer for this destination permits a prefix read.
+        // The ordinary six-hour fallback still applies only to new openings.
+        let history = file.history_end.is_some()
+            && super::probe_opening(run, source, file, &mut stats) == Some(true);
+        if needs || history {
             if let Some(scope) = resolved
                 && let Some(pin) = index.files.get_mut(key)
             {
@@ -550,7 +555,11 @@ pub(super) fn run_source_inner(
             } else {
                 Mode::Forward
             };
-            work.push(Work::new(key.clone(), file.clone(), mode));
+            let mut item = Work::new(key.clone(), file.clone(), mode);
+            if !history {
+                item.found.history_end = None;
+            }
+            work.push(item);
         }
     }
     for key in &archived {
@@ -977,7 +986,7 @@ fn process_scope(
                 .then_with(|| a.found.path.cmp(&b.found.path))
         });
         let mut read_files: Vec<(String, Checkpoint)> = Vec::new();
-        for item in items {
+        for mut item in items {
             if Instant::now() >= run.deadline {
                 stats.cut = true;
                 break;
@@ -989,6 +998,11 @@ fn process_scope(
             else {
                 continue;
             };
+            // A shard can have committed before the pins were saved. Always
+            // resume its checkpoint, even when the index still looks untouched.
+            if item.mode != Mode::Forward || scope.files.contains_key(&item.key) {
+                item.found.history_end = None;
+            }
             match read_file(
                 run, source, &mut scope, &item, start, first_seen, window, generation, names, held,
                 stats, index,
@@ -1006,6 +1020,8 @@ fn process_scope(
                     }
                 }
                 Ok(None) => {}
+                // A missed optional prefix must never quarantine the file.
+                Err(ReadFailed) if item.found.history_end.is_some() => {}
                 Err(ReadFailed) => {
                     // Nothing of this read counted; the rest of the scope
                     // commits. Retried the next run, then quarantined.
@@ -1268,6 +1284,10 @@ fn read_file(
     let size = metadata.len();
     let identity = file_identity(&metadata);
     let file_stamp = stamp(&metadata);
+    let history = item.found.history_end;
+    if history.is_some_and(|end| identity != item.found.identity || size < end) {
+        return Ok(None);
+    }
     // The scope keeps this checkpoint until the read succeeds.
     let mut existing = scope.files.get(&item.key).cloned();
     let mut mode = item.mode;
@@ -1356,6 +1376,7 @@ fn read_file(
             let offset = match mode {
                 Mode::Full => 0,
                 Mode::RestartAtEnd => size,
+                Mode::Forward if history.is_some() => 0,
                 Mode::Forward => pin_start.min(size),
             };
             let mut counts = Vec::new();
@@ -1377,6 +1398,10 @@ fn read_file(
             }
             let (mut state, head_bytes) = match restart_state {
                 Some(state) => (state, 0),
+                None if history.is_some() => {
+                    super::new_parse_state_before(source, &item.found.path, run.deadline)
+                        .map_err(|_| ReadFailed)?
+                }
                 None => new_parse_state(source, &item.found.path, offset),
             };
             state.counts.extend(counts);
@@ -1404,6 +1429,14 @@ fn read_file(
         }
     };
 
+    if history.is_some()
+        && run
+            .start_verdicts
+            .lookup(source.label(), &state.session, run.now.unix_timestamp())
+            .is_none()
+    {
+        return Ok(None);
+    }
     index
         .begin_counts(
             &mut state,
@@ -1444,6 +1477,9 @@ fn read_file(
             repository_hash: scope.info.identity.repository_hash.as_deref(),
         },
     };
+    let deadline = run.deadline;
+    #[cfg(test)]
+    let deadline = tests::read_deadline(&item.found.path, deadline);
     let end = match read_lines(
         reader_file,
         checkpoint.offset,
@@ -1451,7 +1487,7 @@ fn read_file(
         source,
         &mut state,
         &mut out,
-        run.deadline,
+        deadline,
     ) {
         Ok(end) => end,
         Err(failed) => {
@@ -1462,6 +1498,20 @@ fn read_file(
             return Err(ReadFailed);
         }
     };
+    if let Some(required) = history {
+        // Only a complete prefix can hand off to forward reading. A partial
+        // line beyond the original boundary can wait for the next pass.
+        if end.cut
+            || end.offset < required
+            || !fs::metadata(&item.found.path)
+                .is_ok_and(|m| file_identity(&m) == identity && m.len() >= required)
+        {
+            stats.cut |= end.cut;
+            stats.lines.replay_suspect_requests = replays_before;
+            stats.bytes_failed += end.bytes;
+            return Ok(None);
+        }
+    }
     out.sink.session_start(&state.session, state.min_ts);
     settle_replays(stats, mode, replays_before);
     #[cfg(test)]

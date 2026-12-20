@@ -2684,7 +2684,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         details_enabled: true,
         names_withheld: false,
     };
-    let stats = run_source(&mut run, SOURCE, &[], Some(target));
+    let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
     assert_eq!(stats.files_read, 0);
     assert_eq!(stats.windows["scopes_loaded"], 1);
     assert_eq!(e.relay.bodies.len(), 2);

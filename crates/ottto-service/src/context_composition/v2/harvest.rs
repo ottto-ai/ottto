@@ -1,13 +1,14 @@
 //! The run: gate, discovery, budgets, reading, commit per scope and upload.
 //!
 //! The loop wakes hourly and runs once per 8-hour UTC slot (`RUN_SLOT_SECS`),
-//! after the daemon has been up for `MIN_UPTIME`, at utility QoS. The only
-//! exception is one follow-up after first install. Activity after the first
+//! after the daemon has been up for `MIN_UPTIME`, at utility QoS. It allows
+//! one follow-up after first install. Activity after the first
 //! day imports can bring that hourly pass forward to ten minutes after start.
 //! We leave ten minutes for the hourly worker to start in the same slot.
 //! A Mac asleep across the slot boundary can still take the ordinary next-slot
 //! run after an early pass, up to the run count of an awake hourly schedule.
-//! Each start is saved before reading, so a crash never repeats it. New bytes
+//! Scheduled starts are saved before reading. First-import advances can also
+//! wake an unscheduled pass without taking a slot or a repair grant. New bytes
 //! are read without a cap; full reads (files rewritten in place) share
 //! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
 //! size when granted, and the rest wait for a later day (counted). A run
@@ -21,7 +22,8 @@
 //!
 //! First run (no pins yet) is strictly forward-only: every file it finds,
 //! even one still being written, starts at its current size (counted as
-//! `install_forward_only`); nothing written before the install is read. An
+//! `install_forward_only`); only an import wake can later read the pinned prefix
+//! of an accepted session with no checkpoint. An
 //! install record is saved before any scope commits. If the first run stops
 //! before its pins are saved, the next run finds the record without pins and
 //! resets the agent the same way (counted). Later, a file with no pin that
@@ -98,6 +100,7 @@ pub(super) struct Install {
 #[derive(Default)]
 struct Pending {
     registration: bool,
+    history: bool,
     install: Option<Install>,
     early: Option<i64>,
 }
@@ -105,6 +108,7 @@ struct Pending {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Wake {
     Registration,
+    History,
     Hourly,
     Early(i64),
 }
@@ -126,7 +130,25 @@ pub(super) fn first_day_imported(support: &Path, namespace: &str, source: Snapsh
         .is_some_and(|tier| tier.days > 1 && !tier.stopped.contains(source.api_slug()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static HISTORY_WAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl crate::LocalDaemon {
+    // A later tier offers untouched pins again. A restart after the last
+    // wake or a final pass cut by the 30-minute deadline can leave gaps.
+    pub(crate) fn wake_composition_history(&self) {
+        #[cfg(test)]
+        HISTORY_WAKES.set(HISTORY_WAKES.get() + 1);
+        REGISTRATION.history();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_history_wakes(&self) -> usize {
+        HISTORY_WAKES.replace(0)
+    }
+
     pub(crate) fn wake_composition_after_registration(&self) {
         REGISTRATION.signal();
     }
@@ -145,6 +167,11 @@ impl crate::LocalDaemon {
 }
 
 impl RegistrationWake {
+    pub(super) fn history(&self) {
+        self.pending.lock().unwrap().history = true;
+        self.ready.notify_one();
+    }
+
     pub(super) fn signal(&self) {
         self.pending.lock().unwrap().registration = true;
         self.ready.notify_one();
@@ -198,6 +225,9 @@ impl RegistrationWake {
     pub(super) fn wait(&self, dir: &Path, deadline: Instant, floor: Instant) -> Wake {
         let mut pending = self.pending.lock().unwrap();
         let wake = loop {
+            if std::mem::take(&mut pending.history) {
+                return Wake::History;
+            }
             if std::mem::take(&mut pending.registration) {
                 drop(pending);
                 let missing = matches!(dir.join("run.json").try_exists(), Ok(false));
@@ -217,7 +247,7 @@ impl RegistrationWake {
                 }
                 next = floor.min(deadline);
             }
-            if !pending.registration {
+            if !pending.registration && !pending.history {
                 pending = self.ready.wait_timeout(pending, next - now).unwrap().0;
             }
         };
@@ -236,8 +266,12 @@ pub(in crate::context_composition) fn spawn_v2_sync() -> Result<()> {
             let dir = state_dir(&ottto_core::default_support_dir());
             std::thread::sleep(MIN_UPTIME);
             let mut worktrees = WorktreeCache::default();
-            let mut dispatch = |early| {
-                worktrees.early = early;
+            let mut dispatch = |reason| {
+                worktrees.history = reason == Wake::History;
+                worktrees.early = match reason {
+                    Wake::Early(started) => Some(started),
+                    _ => None,
+                };
                 if let Err(error) = run_wake(&mut worktrees) {
                     eprintln!(
                         "context composition run skipped: {}",
@@ -249,15 +283,17 @@ pub(in crate::context_composition) fn spawn_v2_sync() -> Result<()> {
             loop {
                 // This worker covers any signal received before it starts.
                 REGISTRATION.pending.lock().unwrap().registration = false;
-                let install = dispatch(None);
+                let install = dispatch(Wake::Hourly);
                 let start = Instant::now();
                 let deadline = start + WAKE_INTERVAL;
                 let floor = install
                     .and_then(|i| REGISTRATION.arm(i, OffsetDateTime::now_utc(), start))
                     .unwrap_or(deadline);
-                // Even a failed early dispatch leaves the hourly deadline intact.
-                while let Wake::Early(started) = REGISTRATION.wait(&dir, deadline, floor) {
-                    dispatch(Some(started));
+                // Extra passes leave both deadlines intact, even on failure.
+                while let wake @ (Wake::Early(_) | Wake::History) =
+                    REGISTRATION.wait(&dir, deadline, floor)
+                {
+                    dispatch(wake);
                 }
             }
         })
@@ -758,6 +794,9 @@ pub(super) fn run_for_device(
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
     let start_destination =
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
+    let history = worktrees
+        .history
+        .then(|| crate::backfill::load_backfill_state(support_dir));
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
@@ -852,7 +891,10 @@ pub(super) fn run_for_device(
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
-        let mut stats = run_source(&mut run, source, &roots, target);
+        let cutoff = history
+            .as_ref()
+            .and_then(|state| history_cutoff(state, &namespace, snapshot_source));
+        let mut stats = run_source(&mut run, source, &roots, target, cutoff);
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);
         let growth_days = reservation
@@ -869,6 +911,9 @@ pub(super) fn run_for_device(
         ));
         print_metrics(source, &stats, now);
     }
+    if worktrees.history {
+        return Ok(());
+    }
     reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
     match reservation.finish(&dir, namespace) {
         Ok(install) => worktrees.install = install,
@@ -878,6 +923,22 @@ pub(super) fn run_for_device(
         ),
     }
     Ok(())
+}
+
+pub(super) fn history_cutoff(
+    state: &crate::backfill::BackfillState,
+    namespace: &str,
+    source: SnapshotSource,
+) -> Option<Stamp> {
+    let slug = source.api_slug();
+    let (full, ready) = state.first_read_cutoffs(namespace, slug);
+    let cutoff = if state.destination_completed(slug, namespace) {
+        full
+    } else {
+        ready
+    }?;
+    let at = OffsetDateTime::parse(&cutoff, &Rfc3339).ok()?;
+    Some((at.unix_timestamp(), at.nanosecond()))
 }
 
 pub(super) struct Reservation {
@@ -1131,6 +1192,8 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct WorktreeCache {
     seen: BTreeMap<Source, SeenIndex>,
+    #[serde(default)]
+    history: bool,
     // The early request carries the expected start second. The reply may arm once.
     early: Option<i64>,
     install: Option<Install>,
@@ -1151,6 +1214,20 @@ impl WorktreeCache {
         binding: Option<&str>,
         map: impl FnOnce(&mut Self),
     ) -> Result<Option<Reservation>> {
+        if self.history {
+            clock.sample_clock(dir, now);
+            // Keep the health streak in memory. This pass never writes run.json
+            // and has neither a repair balance nor an oversized turn.
+            let Ok(Some(mut record)) = read_json::<RunRecord>(&dir.join("run.json")) else {
+                return Ok(None);
+            };
+            record.repair_used = REPAIR_BYTES_PER_DAY;
+            return Ok(Some(Reservation {
+                record,
+                first_binding: None,
+                installed: Vec::new(),
+            }));
+        }
         let early = self.early.take();
         let reservation = begin_run_for_binding(dir, now, clock, binding, early)?;
         if early.is_none() && reservation.is_none() {
@@ -1408,6 +1485,8 @@ struct Found {
     /// Birth time where the file system records one: decides whether a
     /// file with no pin is new.
     born: Option<i64>,
+    // Original installation boundary, before discovery can adopt a replacement.
+    history_end: Option<u64>,
 }
 
 impl Found {
@@ -1419,6 +1498,7 @@ impl Found {
             stamp: stamp(metadata),
             birth: birth_secs(metadata),
             born: born_secs(metadata),
+            history_end: None,
         }
     }
 }
@@ -1461,6 +1541,7 @@ fn walk(
     roots: &[PathBuf],
     index: &mut Index,
     today: Day,
+    cutoff: Option<Stamp>,
     stats: &mut SourceStats,
 ) -> (
     BTreeMap<String, Vec<Found>>,
@@ -1516,6 +1597,7 @@ fn walk(
         if !seen.insert(hash) {
             stats.duplicates += 1;
         }
+        let mut history_end = None;
         if let Some(pin) = index.files.get_mut(&key) {
             pin.last_seen = today;
             let identity = file_identity(&metadata);
@@ -1523,7 +1605,22 @@ fn walk(
                 pin.path = path.to_string_lossy().into_owned();
                 stats.moved += 1;
             }
-            if (pin.dev, pin.ino) == identity
+            if cutoff.is_some_and(|since| stamp(&metadata) >= since)
+                && (pin.dev, pin.ino) == identity
+                && pin.first_seen == index.created
+                && pin.start > 0
+                && pin.start == pin.size
+                && metadata.len() >= pin.start
+                && pin.head.len == 0
+                && !pin.waiting
+                && !pin.restart_at_end
+                && !pin.quarantined
+                && !pin.done
+            {
+                history_end = Some(pin.start);
+            }
+            if history_end.is_none()
+                && (pin.dev, pin.ino) == identity
                 && metadata.len() == pin.size
                 && stamp(&metadata) == pin.mtime
                 && !pin.waiting
@@ -1547,10 +1644,9 @@ fn walk(
                 stats.switched += 1;
             }
         }
-        found
-            .entry(key)
-            .or_default()
-            .push(Found::new(path, &metadata));
+        let mut file = Found::new(path, &metadata);
+        file.history_end = history_end;
+        found.entry(key).or_default().push(file);
     };
     for root in roots {
         visit(root, &mut callback);
@@ -1596,6 +1692,7 @@ pub(super) fn run_source(
     source: Source,
     roots: &[PathBuf],
     target: Option<UploadTarget>,
+    cutoff: Option<Stamp>,
 ) -> SourceStats {
     let _read_window = crate::local_resource_diagnostics::StageWindow::begin_jsonl(
         match source {
@@ -1606,7 +1703,7 @@ pub(super) fn run_source(
     );
     let started = Instant::now();
     let cpu_started = thread_cpu_micros();
-    let mut stats = run_source_inner(run, source, roots, target);
+    let mut stats = run_source_inner(run, source, roots, target, cutoff);
     finish(&mut stats, started, cpu_started);
     stats
 }
@@ -1781,6 +1878,10 @@ fn opening_verdict_pending(
     {
         return Some(false);
     }
+    probe_opening(run, source, file, stats).map(|accepted| !accepted)
+}
+
+fn probe_opening(run: &Run, source: Source, file: &Found, stats: &mut SourceStats) -> Option<bool> {
     let (state, bytes) = match new_parse_state_before(source, &file.path, run.deadline) {
         Ok(head) => head,
         Err(error) => {
@@ -1795,8 +1896,8 @@ fn opening_verdict_pending(
     stats.bytes_head += bytes;
     Some(
         run.start_verdicts
-            .lookup(source.label(), &state.session, now)
-            .is_none(),
+            .lookup(source.label(), &state.session, run.now.unix_timestamp())
+            .is_some(),
     )
 }
 
@@ -1834,6 +1935,7 @@ pub(super) mod tests {
     thread_local! {
         pub(in super::super) static FAIL_SCOPE_ENTRY: Cell<bool> = const { Cell::new(false) };
         static FAIL_SCOPE_COMMIT: Cell<bool> = const { Cell::new(false) };
+        static CUT_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FAIL_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static CRASH_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
         static GROW: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
@@ -1866,6 +1968,18 @@ pub(super) mod tests {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
             file.write_all(&bytes).unwrap();
+        }
+    }
+
+    pub(in super::super) fn cut_read(path: &Path) {
+        CUT_READ.with(|cell| *cell.borrow_mut() = Some(path.to_path_buf()));
+    }
+
+    pub(super) fn read_deadline(path: &Path, deadline: std::time::Instant) -> std::time::Instant {
+        if CUT_READ.with(|cell| cell.borrow_mut().take_if(|p| p.as_path() == path).is_some()) {
+            std::time::Instant::now()
+        } else {
+            deadline
         }
     }
 
