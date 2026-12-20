@@ -262,6 +262,9 @@ fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator, 
 
 fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, raw: Option<&str>) {
     let first_turn_unset = accumulator.first_turn_context_tokens.is_none();
+    if accumulator.origin.originator.as_deref() == Some("codex_sdk_ts") {
+        crate::snapshots::scan::host_dispatch::conductor::user_item(accumulator, value);
+    }
     codex_opening_content(value, accumulator, raw);
     if string_eq_at(value, &["type"], "turn_context") {
         if let Some(payload) = value.get("payload").and_then(Value::as_object) {

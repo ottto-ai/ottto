@@ -469,6 +469,16 @@ impl SnapshotAccumulator {
             }
             SnapshotSource::Pi => (None, None),
         };
+        let host_dispatch = facts.host_dispatch.or_else(|| {
+            crate::snapshots::scan::host_dispatch::conductor::dispatch(
+                self.source,
+                &self.origin,
+                &self.session_start,
+                &source_session_id,
+                self.started_at.as_deref(),
+                !self.codex_is_fork,
+            )
+        });
         let session_start = match self.source {
             SnapshotSource::ClaudeCode => std::mem::take(&mut *self.session_start).finish(
                 true,
@@ -556,15 +566,15 @@ impl SnapshotAccumulator {
             },
             context_request_count,
             claude_counted_request_candidates,
-            // Codex only, and each only beside its own emitted watermark.
+            // Emit each window only beside its own emitted watermark.
             first_turn_context_window_tokens: self.first_turn_context_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.first_turn_context_tokens.is_some()
+                self.source.emits_context_windows() && self.first_turn_context_tokens.is_some()
             }),
             peak_context_fill_window_tokens: self.peak_context_fill_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.peak_context_fill_tokens > 0
+                self.source.emits_context_windows() && self.peak_context_fill_tokens > 0
             }),
             last_turn_context_window_tokens: self.last_turn_context_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.last_turn_context_tokens.is_some()
+                self.source.emits_context_windows() && self.last_turn_context_tokens.is_some()
             }),
             compaction_count: self
                 .source
@@ -674,7 +684,7 @@ impl SnapshotAccumulator {
                 SnapshotSource::Codex => self.origin.originator.clone(),
                 SnapshotSource::ClaudeCode | SnapshotSource::Pi => None,
             },
-            host_dispatch: facts.host_dispatch,
+            host_dispatch,
             attribution_facts,
         };
         item.snapshot_fingerprint = snapshot_fingerprint(self.source, &item);

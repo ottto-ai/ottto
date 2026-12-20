@@ -210,6 +210,12 @@ impl Page {
         Self::capture(source, home, &unknown).is_ok_and(|now| self.bindings == now.bindings)
     }
 
+    pub(crate) fn transcript_id(&self, path: &Path) -> Option<String> {
+        let mut matches = path.ancestors().filter_map(|root| self.unique(root));
+        let id = self.bindings[matches.next()?].id.clone();
+        id.filter(|_| matches.next().is_none())
+    }
+
     fn unique(&self, root: &Path) -> Option<usize> {
         let mut matches = self
             .bindings

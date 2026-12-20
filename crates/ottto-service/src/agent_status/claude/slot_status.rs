@@ -821,7 +821,8 @@ pub(in crate::agent_status) fn retain_registered_claude_slot_binding(
 /// account, or why it did not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::agent_status) enum ClaudeBindingRetention {
-    /// The current login is the last verified account; it was kept.
+    /// The current login is the last verified account, or the account this
+    /// pass proved when none was saved; it was kept.
     Retained,
     /// The current login is proven to be a different account.
     OtherOwner,
@@ -835,8 +836,11 @@ pub(in crate::agent_status) enum ClaudeBindingRetention {
 /// A `ConcurrentMutation` is a benign retry only while the slot keeps its last
 /// verified account. When the account file now names a different owner (A
 /// read first, B read last) the race is reported as `IdentityMismatch`, and
-/// with no provable owner as `IdentityUnknown`; B is never adopted. Every
+/// with no provable owner as `IdentityUnknown`; that pass never adopts B. Every
 /// consumer (attention, setup check, companion) then keys on the state alone.
+///
+/// Such a pass saves the slot without an account. The next pass that proves
+/// the current login's account adopts it, exactly as a first pass does.
 pub(in crate::agent_status) fn retain_verified_claude_binding(
     slot_id: &str,
     current_binding: Option<(String, String)>,
@@ -875,28 +879,19 @@ pub(in crate::agent_status) fn retain_or_clear_verified_claude_binding(
         .get(slot_id)
         .cloned()
     else {
-        if status
-            .account_identifier_hash
-            .as_deref()
-            .zip(status.organization_identifier_hash.as_deref())
-            != current_binding
-                .as_ref()
-                .map(|(account, organization)| (account.as_str(), organization.as_str()))
-        {
-            clear_claude_slot_binding(status);
-        }
-        return if claude_slot_status_binding(status).is_some() {
-            ClaudeBindingRetention::Retained
-        } else {
-            ClaudeBindingRetention::OwnerUnknown
-        };
+        return keep_newly_proven_claude_binding(current_binding, status);
     };
     let (Some(previous_account), Some(previous_organization)) = (
         previous.account_identifier_hash.as_deref(),
         previous.organization_identifier_hash.as_deref(),
     ) else {
-        clear_claude_slot_binding(status);
-        return ClaudeBindingRetention::OwnerUnknown;
+        // A saved entry without an account proves as little as no entry.
+        // Clearing here every time would keep the slot without one forever.
+        let retention = keep_newly_proven_claude_binding(current_binding, status);
+        if retention != ClaudeBindingRetention::Retained {
+            clear_claude_slot_binding(status);
+        }
+        return retention;
     };
     let Some((current_account, current_organization)) = current_binding else {
         clear_claude_slot_binding(status);
@@ -922,6 +917,29 @@ pub(in crate::agent_status) fn retain_or_clear_verified_claude_binding(
     inherit_claude_slot_account_profile(status, Some(&previous));
     retain_previous_complete_claude_read(status, previous);
     ClaudeBindingRetention::Retained
+}
+
+/// With no saved account to compare against, keep the status's pair only when
+/// this pass proved it and the current login names the same pair.
+fn keep_newly_proven_claude_binding(
+    current_binding: Option<(String, String)>,
+    status: &mut ClaudeConfigSlotCollectionStatusV1,
+) -> ClaudeBindingRetention {
+    if status
+        .account_identifier_hash
+        .as_deref()
+        .zip(status.organization_identifier_hash.as_deref())
+        != current_binding
+            .as_ref()
+            .map(|(account, organization)| (account.as_str(), organization.as_str()))
+    {
+        clear_claude_slot_binding(status);
+    }
+    if claude_slot_status_binding(status).is_some() {
+        ClaudeBindingRetention::Retained
+    } else {
+        ClaudeBindingRetention::OwnerUnknown
+    }
 }
 
 /// Keep the same account's last complete reading, marked stale, when the

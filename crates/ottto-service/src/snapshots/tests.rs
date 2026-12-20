@@ -14297,6 +14297,10 @@ fn claude_desktop_all_profiles_identity_preserves_money_and_refuses_conflicts() 
             usage_totals_from_item(&item),
             usage_totals_from_item(&untagged)
         );
+        let entity =
+            |it: &SnapshotItem| format!("{:?}", it.claude_money.as_ref().expect("fold").entity);
+        // Finalize money first so the desktop login cannot set the fold's account.
+        assert_eq!(entity(&item), entity(&untagged));
         assert!(!item.model_usage.is_empty());
         assert!(item
             .model_usage
@@ -15948,6 +15952,7 @@ const PROVIDER_PRICE_LINE_ALIAS_CASES: &[&str] = &[
     "gpt-6.1-sol-2026-09-30",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "openai/gpt-6.2-sol-2026-11-17",
     "gpt-5.4-mini",
     "gpt-5.4-nano",
@@ -15962,6 +15967,7 @@ const PROVIDER_PRICE_LINE_ALIAS_CASES: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-4-6",
     "claude-fable-5-1",
+    "claude-fable-5-2",
     "claude-opus-4-5-20251101",
     "claude-sonnet-4-5",
     "claude-haiku-4-5-20251001",
@@ -16059,6 +16065,7 @@ fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
         "gpt-6-rosalind",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
+        "gpt-6.3-astra",
     ] {
         for (prompt, bucket) in [(0, None), (272_000, Some("short")), (272_001, Some("long"))] {
             assert_eq!(
@@ -16072,6 +16079,9 @@ fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
         provider_context_bucket("claude-opus-4-8", 250_000),
         Some("long")
     );
+
+    let fable = "claude-fable-5-2";
+    assert_eq!(provider_context_bucket(fable, 0), Some("short"));
 
     // The bounded revisit still selects by rollout modification time.
     let from = CODEX_CONTEXT_BUCKET_REVISIT_FROM_UNIX_NANOS;

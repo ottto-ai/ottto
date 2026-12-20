@@ -24,6 +24,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 mod activity_hint;
 pub(crate) use activity_hint::decode_activity_hint;
 mod relay_inventory_uploads;
+mod session_days;
 
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_SESSION_ACCOUNT_VERSION: u64 = 7;
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_EXCLUSIVE_SESSION_ACCOUNT_VERSION: u64 = 8;
@@ -167,7 +168,7 @@ fn disable_snapshot_upload_gzip() {
 
 /// gzip `body`, or `None` if the encoder failed (in which case the caller sends
 /// identity encoding rather than nothing).
-fn gzip(body: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn gzip(body: &[u8]) -> Option<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(body).ok()?;
     encoder.finish().ok()
@@ -803,6 +804,10 @@ pub struct ActivityHintResponse {
     /// Only names in this live response enable folder labels.
     #[serde(skip)]
     pub config_root_enabled: bool,
+    #[serde(skip)]
+    pub(crate) session_days: Option<bool>,
+    #[serde(skip)]
+    pub(crate) window_labels_on_since: Option<String>,
     #[serde(skip)]
     pub agent_memory_inventory_folders: bool,
     #[serde(skip)]
@@ -2925,6 +2930,7 @@ impl SnapshotApiClient {
             .set("Accept", "application/json")
             .set("Authorization", &format!("Bearer {relay_token}"))
     }
+
     /// Upload one `cloud_session_changes.v3` request with the same
     /// source-scoped relay principal as local snapshots. Only the parsed ACK,
     /// or a refusal's typed code, is returned.
@@ -5573,7 +5579,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

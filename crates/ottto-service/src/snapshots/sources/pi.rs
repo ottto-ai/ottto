@@ -846,9 +846,9 @@ impl Pi {
 mod native_lines {
     use super::Pi;
     use crate::snapshots::{
-        apply_pi_line, claude_request_census, pi_message_usage, pi_usage_event, pi_usage_value,
-        CodexTitleMetadata, FinishCapture, FinishFacts, FinishInputs, NativeLines,
-        SnapshotAccumulator, UsageEvidence, UsageShape,
+        apply_pi_line, pi_message_usage, pi_usage_event, pi_usage_value, FinishCapture,
+        FinishFacts, FinishInputs, NativeLines, OpenFacts, SnapshotAccumulator, UsageEvidence,
+        UsageShape,
     };
     use serde_json::Value;
     use std::fs::File;
@@ -870,13 +870,15 @@ mod native_lines {
     impl NativeLines for Pi {
         const REVISION: u32 = 1;
 
+        type Open<'a> = ();
+
         fn prepare_open(
             _acc: &mut SnapshotAccumulator,
             _held: &File,
             _path: &Path,
-            _title: Option<&CodexTitleMetadata>,
-        ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>> {
-            Ok(None)
+            _title: Self::Open<'_>,
+        ) -> std::io::Result<OpenFacts> {
+            Ok(OpenFacts::default())
         }
 
         /// A fork's copied usage line is no evidence of this file's usage.
@@ -892,9 +894,11 @@ mod native_lines {
             apply_pi_line(value, acc);
         }
 
+        type Finish<'a> = ();
+
         fn finish_facts(
             acc: &mut SnapshotAccumulator,
-            mut input: FinishInputs<'_>,
+            mut input: FinishInputs<'_, Self::Finish<'_>>,
         ) -> (FinishFacts, FinishCapture) {
             acc.apply_first_prompt_fallback();
             let conflicts = acc

@@ -1419,6 +1419,18 @@ impl Durable for McpRoster {
 }
 
 impl SessionStartState {
+    pub(in crate::snapshots) fn has_tool(&self, name: &str) -> bool {
+        self.mcp_roster.as_ref().is_some_and(|roster| {
+            !roster.names_saturated && roster.hashes.binary_search(&name_hash(name)).is_ok()
+        })
+    }
+
+    pub(in crate::snapshots) fn has_opening_namespace(&self, name: &str) -> bool {
+        self.mcp_roster.as_ref().is_some_and(|roster| {
+            roster.world_tools && !roster.names_saturated && roster.listed(name)
+        })
+    }
+
     pub(in crate::snapshots) fn enable_mcp_roster(&mut self) {
         self.mcp_roster = Some(Box::default());
     }

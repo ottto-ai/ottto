@@ -309,8 +309,13 @@ fn full_reads_stop_at_their_granted_end() {
 /// budget spent leaves it waiting.
 #[test]
 fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
-    fn run(resolver: &mut FolderResolver, repair_left: u64) -> Run<'_> {
+    fn run<'a>(
+        resolver: &'a mut FolderResolver,
+        repair_left: u64,
+        clock: &'a window_upload::PassClock,
+    ) -> Run<'a> {
         Run {
+            clock,
             roster: None,
             start_verdicts: Default::default(),
             state_dir: PathBuf::new(),
@@ -337,7 +342,8 @@ fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
     };
     let (claude, codex) = (Source::Claude, Source::Codex);
     let (full, wait) = (Mode::Full, Mode::Forward);
-    let mut day_start = run(&mut resolver, 100);
+    let clock = Default::default();
+    let mut day_start = run(&mut resolver, 100, &clock);
     // Not Codex's turn; Claude's larger file is read after Codex took 40;
     // then nothing more in full that day.
     let modes = [
@@ -359,7 +365,7 @@ fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
     assert_eq!(day_start.repair_left, 60);
     assert_eq!(grants(&mut day_start, &[(claude, 200)]), [full]);
     assert_eq!(day_start.repair_left, 0);
-    let mut later = run(&mut resolver, 60);
+    let mut later = run(&mut resolver, 60, &clock);
     assert_eq!(
         grants(&mut later, &[(claude, 150), (claude, 60)]),
         [wait, full]

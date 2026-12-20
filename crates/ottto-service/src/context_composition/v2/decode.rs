@@ -175,6 +175,14 @@ pub(super) struct ClaudeLine<'a> {
     pub(super) cwd: Raw<'a>,
     #[serde(rename = "forkedFrom", borrow)]
     pub(super) forked_from: Raw<'a>,
+    #[serde(rename = "compactMetadata", borrow)]
+    pub(super) compact_metadata: Raw<'a>,
+    #[serde(rename = "permissionDecision", borrow)]
+    pub(super) permission_decision: Raw<'a>,
+    #[serde(rename = "toolUseResult", borrow)]
+    pub(super) tool_use_result: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) shape: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -184,6 +192,10 @@ pub(super) struct MessageView<'a> {
     pub(super) id: Raw<'a>,
     #[serde(borrow)]
     pub(super) content: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) model: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) usage: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -203,6 +215,8 @@ pub(super) struct BlockView<'a> {
     pub(super) content: Raw<'a>,
     #[serde(borrow)]
     pub(super) text: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) is_error: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -266,6 +280,19 @@ pub(super) struct CodexPayload<'a> {
     pub(super) recipient: Raw<'a>,
 }
 
+/// An `additional_tools` record, or one entry of its list: a group with its
+/// tools, or a tool.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, bound(deserialize = "'de: 'a"))]
+pub(super) struct ToolView<'a> {
+    #[serde(rename = "type")]
+    pub(super) kind: Raw<'a>,
+    pub(super) name: Raw<'a>,
+    pub(super) tools: Raw<'a>,
+    /// Listed for search only: its definition is not in the window.
+    pub(super) defer_loading: Raw<'a>,
+}
+
 /// The fields of a `session_meta` payload the reader needs.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -295,6 +322,12 @@ pub(super) struct SessionMetaView<'a> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ItemView<'a> {
+    #[serde(borrow)]
+    pub(super) status: Raw<'a>,
+    #[serde(rename = "appName", borrow)]
+    pub(super) app_name: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) path: Raw<'a>,
     #[serde(rename = "type", borrow)]
     pub(super) kind: Raw<'a>,
     #[serde(borrow)]
@@ -327,6 +360,11 @@ pub(super) fn line_timestamp(timestamp: Raw, ts: Raw) -> Option<OffsetDateTime> 
     OffsetDateTime::parse(&text, &Rfc3339)
         .ok()
         .map(|value| value.to_offset(UtcOffset::UTC))
+}
+
+pub(super) fn line_timestamp_ms(ts: OffsetDateTime) -> Option<i64> {
+    let nanos = ts.unix_timestamp_nanos();
+    i64::try_from(nanos.div_euclid(1_000_000)).ok()
 }
 
 // -------------------------------------------------------------------------
@@ -505,6 +543,12 @@ pub(super) fn claude_never_counted_type(att_type: &str) -> bool {
     CLAUDE_NEVER_COUNTED
         .iter()
         .any(|kind| kind.strip_suffix(b"\"") == Some(att_type.as_bytes()))
+}
+
+/// A never-counted line that is a request's measured record.
+pub(super) fn codex_usage_record(line: &[u8]) -> bool {
+    top_level_key(line, b"\"type\":\"")
+        .is_some_and(|after| line[after..].starts_with(CODEX_NEVER_COUNTED_TYPES[1]))
 }
 
 pub(super) fn codex_never_counted(line: &[u8]) -> bool {

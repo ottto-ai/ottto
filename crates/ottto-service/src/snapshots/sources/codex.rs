@@ -77,9 +77,8 @@ impl Codex {
 mod native_lines {
     use super::{line::apply_codex_line_with_raw, Codex};
     use crate::snapshots::{
-        claude_request_census, codex_archive_path, codex_total_usage, CodexTitleMetadata,
-        FinishCapture, FinishFacts, FinishInputs, NativeLines, SnapshotAccumulator, UsageEvidence,
-        UsageShape,
+        codex_archive_path, codex_total_usage, CodexTitleMetadata, FinishCapture, FinishFacts,
+        FinishInputs, NativeLines, OpenFacts, SnapshotAccumulator, UsageEvidence, UsageShape,
     };
     use serde_json::Value;
     use std::fs::File;
@@ -106,17 +105,19 @@ mod native_lines {
         /// with them unknown, and they stay unknown as that file continues.
         const REVISION: u32 = 2;
 
+        type Open<'a> = Option<&'a CodexTitleMetadata>;
+
         fn prepare_open(
             acc: &mut SnapshotAccumulator,
             held: &File,
             path: &Path,
-            title: Option<&CodexTitleMetadata>,
-        ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>> {
+            title: Self::Open<'_>,
+        ) -> std::io::Result<OpenFacts> {
             acc.session_start.enable_mcp_roster();
             if let Some(metadata) = title {
                 acc.seed_codex_sidecar_parent(path, &held.metadata()?, metadata);
             }
-            Ok(None)
+            Ok(OpenFacts::default())
         }
 
         /// A complete row the start never sees (bad JSON or bytes) cannot be
@@ -138,11 +139,13 @@ mod native_lines {
             apply_codex_line_with_raw(value, acc, Some(raw));
         }
 
+        type Finish<'a> = Option<&'a CodexTitleMetadata>;
+
         fn finish_facts(
             acc: &mut SnapshotAccumulator,
-            mut input: FinishInputs<'_>,
+            mut input: FinishInputs<'_, Self::Finish<'_>>,
         ) -> (FinishFacts, FinishCapture) {
-            if let Some(metadata) = input.codex_title_metadata {
+            if let Some(metadata) = input.source {
                 acc.apply_codex_title_metadata(input.path, metadata);
             }
             acc.apply_first_prompt_fallback();
@@ -179,7 +182,7 @@ mod native_lines {
                 acc.codex_creator_evidence_conflicted = true;
             }
             let facts = FinishFacts {
-                host_dispatch: input.codex_title_metadata.and_then(|metadata| {
+                host_dispatch: input.source.and_then(|metadata| {
                     acc.t3_dispatch(input.path, metadata.t3_dispatch.as_deref())
                 }),
                 ownership_incomplete,

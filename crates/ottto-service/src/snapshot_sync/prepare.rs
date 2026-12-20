@@ -764,6 +764,10 @@ pub(super) fn prepare_sync_source_inner(
     let relay_token = client.issue_status_relay_token(device, device_secret, source)?;
     let hint_issued_at = std::time::SystemTime::now();
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
+    // Even a deferred pass can withdraw consent for in-memory sender evidence.
+    daemon
+        .transcript_cache
+        .observe_conductor_hint(source, &activity_hint);
     // The MCP tool-name catalog sees every pass's hint, before any early
     // return: a closed gate or a local stop ends its consent within a pass.
     crate::mcp_inventory::tool_catalog::observe_hint(

@@ -14,12 +14,14 @@ use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
     claude_never_counted, claude_never_counted_type, content_chars_and_images, decode_view,
-    line_timestamp, tokens_for_chars, BlockView, ClaudeLine, Joined, MessageView, Raw,
+    line_timestamp, line_timestamp_ms, tokens_for_chars, BlockView, ClaudeLine, Joined,
+    MessageView, Raw,
 };
-use super::file::LineSink;
+use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
+use crate::context_counter::{CallStatus, Key, Usage};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
 use serde_json::Value;
 use std::path::Path;
@@ -65,6 +67,54 @@ fn fork_provenance(marker: Raw) -> ClaudeForkLineProvenance {
         value,
     )]));
     claude_fork_line_provenance(&record)
+}
+
+fn usage(raw: Raw) -> Option<Usage> {
+    let value = raw.value().filter(Value::is_object)?;
+    let number = |key: &str| value[key].as_u64();
+    let cache_read = number("cache_read_input_tokens");
+    let cache_write = number("cache_creation_input_tokens");
+    let cached = u64::saturating_add(cache_read.unwrap_or(0), cache_write.unwrap_or(0));
+    Some(Usage {
+        input: number("input_tokens").map(|tokens| tokens.saturating_add(cached)),
+        output: number("output_tokens"),
+        thinking: value["output_tokens_details"]["thinking_tokens"].as_u64(),
+    })
+}
+
+/// Claude puts a size notice near the start of a saved result preview.
+fn persisted_output(content: Raw, tokens: u64) -> Option<u64> {
+    let raw = content.text().unwrap_or_default();
+    let head = &raw[..raw.floor_char_boundary(256)];
+    if head.find("<persisted-output>").is_none_or(|at| at >= 40) {
+        return None;
+    }
+    let full = || {
+        let (_, size) = head.split_once("Output too large (")?;
+        let (number, suffix) = size.split_at(size.find(|c: char| !c.is_ascii_digit() && c != '.')?);
+        let (whole, tenth) = match number.split_once('.') {
+            Some((whole, digits)) if digits.bytes().all(|c| c.is_ascii_digit()) => {
+                (whole, u64::from(digits.bytes().next()? - b'0'))
+            }
+            Some(_) => return None,
+            None => (number, 0),
+        };
+        let tenths = whole
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(10)?
+            .checked_add(tenth)?;
+        let unit = suffix.strip_prefix(' ').unwrap_or(suffix);
+        let bytes = if unit.starts_with("KB") {
+            1024
+        } else if unit.starts_with("MB") {
+            1024 * 1024
+        } else {
+            return None;
+        };
+        Some(tenths.checked_mul(bytes)? / 40)
+    };
+    Some(full().unwrap_or_default().saturating_sub(tokens))
 }
 
 /// Handle one Claude Code line.
@@ -122,6 +172,25 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     } else {
         state.own_lines += 1;
     }
+    let message_owned: Option<String>;
+    let message: Option<MessageView> = match view.message.text() {
+        Some(message_text) if view.message.is_object() => {
+            decode_view!(message_text, message_owned, MessageView)
+        }
+        _ => None,
+    };
+    let synthetic = line_type == "assistant"
+        && message.as_ref().and_then(|m| m.model.str()).as_deref() == Some("<synthetic>");
+    let labels = out.counter_labels(state, ts);
+    let window =
+        !synthetic && line_type != "api-request-blob" && out.counter(state, copied).is_some();
+    let ts_ms = ts.and_then(line_timestamp_ms);
+    if window && let Some(w) = out.counter(state, copied) {
+        w.note_time(ts_ms);
+        if line_type == "api-request-shape" {
+            super::file::tool_list(w, [view.shape], labels, Source::Claude);
+        }
+    }
     if let Some(cwd) = view.cwd.str() {
         if state.cwd.as_deref() != Some(cwd.as_ref()) {
             state.cwd = Some(cwd.as_ref().into());
@@ -147,15 +216,15 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
     if compacted {
         out.stats.unanswered_calls += state.close_calls();
+        let pre_tokens = view
+            .compact_metadata
+            .value()
+            .and_then(|meta| meta["preTokens"].as_u64());
+        out.compacted(state, copied, pre_tokens, ts_ms);
     }
 
-    let message_owned: Option<String>;
-    let message: Option<MessageView> = match view.message.text() {
-        Some(message_text) if view.message.is_object() => {
-            decode_view!(message_text, message_owned, MessageView)
-        }
-        _ => None,
-    };
+    let reply = window && line_type == "assistant";
+    let mut new_request = false;
     if line_type == "assistant" {
         state.request1_closed = true;
         let id: Option<Box<str>> = message
@@ -169,10 +238,26 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         // Copied turns were requests of the session that wrote them.
         if counted && !copied {
             out.request(state);
+            new_request = true;
         }
         state.last_assistant = LastAssistant::Id(id);
+        if reply && let Some(w) = out.counter(state, copied) {
+            if counted {
+                let model = message.as_ref().and_then(|m| m.model.str());
+                w.reply_starts(ts_ms, model.as_deref());
+            }
+            if let Some(usage) = message.as_ref().and_then(|m| usage(m.usage)) {
+                w.measured(usage);
+            }
+        }
     }
 
+    if out.replay.line(ts_secs.filter(|_| !copied), new_request) {
+        out.stats.replay_suspect_requests += 1;
+        if reply {
+            out.suspect_request(state, copied);
+        }
+    }
     let author = if state.agent_author || view.is_sidechain.bool() == Some(true) {
         Author::Agent
     } else {
@@ -190,7 +275,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         .as_ref()
         .and_then(|message| message.content.elements())
         .unwrap_or_default();
-    // Calls first, so a result in the same line finds its call.
+    // Keep reply items in block order. Open calls before handling any results.
     for block in &blocks {
         let Some(block_text) = block.text() else {
             continue;
@@ -199,14 +284,47 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         let Some(block) = decode_view!(block_text, block_owned, BlockView) else {
             continue;
         };
-        if block.kind.str().as_deref() != Some("tool_use") {
+        match block.kind.str().as_deref() {
+            Some("text") if reply => {
+                if let Some(w) = out.counter(state, copied)
+                    && let Some(text) = block.text.str()
+                {
+                    let key = Key::part("reply_text");
+                    w.reply_item(key, tokens_for_chars(text.chars().count()));
+                }
+                continue;
+            }
+            Some("tool_use") => {}
+            _ => continue,
+        }
+        let id = block.id.str();
+        if id.is_none() && !reply {
             continue;
         }
-        let Some(id) = block.id.str() else { continue };
         let name = block.name.str();
+        let name = name.as_deref().unwrap_or("");
         let input = block.input.value().unwrap_or(Value::Null);
-        let class = kinds::claude_tool(&ctx, name.as_deref().unwrap_or(""), &input);
-        state.open_call(id.as_ref().into(), class);
+        let class = kinds::claude_tool(&ctx, name, &input);
+        let command = if window && name == "Bash" {
+            input["command"].as_str().map(kinds::names::command_name)
+        } else {
+            None
+        };
+        if reply && let Some(w) = out.counter(state, copied) {
+            let mut key = result_key(&class, labels, command.clone(), 0);
+            key.0 = "tool_call_text".into();
+            key.3 = None;
+            let chars =
+                name.chars().count() + block.input.text().unwrap_or_default().chars().count();
+            w.reply_item(key, tokens_for_chars(chars));
+        }
+        let Some(id) = id else { continue };
+        state.open_call(id.as_ref().into(), class, labels);
+        if let Some(command) = command
+            && let Some(call) = state.open_calls.get_mut(id.as_ref())
+        {
+            call.command = Some(command);
+        }
     }
 
     if line_type == "attachment" {
@@ -232,40 +350,47 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 has_result = true;
                 // A result whose call is not in the file: the classifier's
                 // class for a call with no name.
-                let call = block
+                let (call, command, origin_labels) = block
                     .tool_use_id
                     .str()
                     .and_then(|id| state.open_calls.remove(id.as_ref()))
-                    .map(|call| call.class)
-                    .unwrap_or_else(|| kinds::claude_tool(&ctx, "", &Value::Null));
+                    .map(|call| (call.class, call.command, call.labels))
+                    .unwrap_or_else(|| (kinds::claude_tool(&ctx, "", &Value::Null), None, false));
                 let (chars, images) = content_chars_and_images(block.content);
                 let tokens = tokens_for_chars(chars);
                 // Split over the call's shares (a command's segments, a read
                 // of several files).
                 let cells = kinds::codex_cell(&call, &[], tokens);
-                out.result(state, day, &call, cells, ts_secs, copied);
-                if images > 0 {
-                    if let Verdict::Count { kind, part } = kinds::image(&ctx, Some(&call)) {
-                        let tokens = images * IMAGE_NOMINAL_TOKENS;
-                        let slot = Slot::new(kind, part, call.tool.as_str());
-                        out.record(state, day, slot, tokens, images, None, ts_secs, copied);
-                        if !copied {
-                            out.tool(
-                                day,
-                                call.tool.as_str(),
-                                call.kind,
-                                &state.session,
-                                tokens,
-                                false,
-                            );
-                        }
-                    }
+                if window && let Some(w) = out.counter(state, copied) {
+                    // Not failed: the user turned the call down (second form: typed).
+                    let rejected = view
+                        .permission_decision
+                        .value()
+                        .is_some_and(|permission| permission["decision"] == "reject")
+                        || view.tool_use_result.text() == Some(r#""User rejected tool use""#);
+                    // Claude Code leaves `is_error` off a result that did not fail.
+                    let status = match block.is_error.bool() {
+                        Some(true) if !rejected => CallStatus::Failed,
+                        _ => CallStatus::Ok,
+                    };
+                    let key = result_key(&call, labels && origin_labels, command, images);
+                    w.tool_result(
+                        [(key, tokens + images * IMAGE_NOMINAL_TOKENS)],
+                        status,
+                        persisted_output(block.content, tokens),
+                        false,
+                        images,
+                    );
                 }
+                out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
             }
             "image" => {
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {
                     let slot = Slot::plain(kind, part);
-                    out.record(
+                    if window && let Some(w) = out.counter(state, copied) {
+                        w.entered(Key::part(part.as_str()), IMAGE_NOMINAL_TOKENS);
+                    }
+                    out.composition(
                         state,
                         day,
                         slot,
@@ -277,7 +402,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     );
                 }
             }
-            "text" => {
+            "text" if !reply => {
                 if let Some(text) = block.text.str() {
                     user_text.push(&text);
                 }

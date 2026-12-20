@@ -30,6 +30,16 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .get("codex_footprint_login_contract")
         .and_then(Value::as_str)
         == Some("codex_footprint_login.v1");
+    // A malformed v2 hint cannot authorize a projection or withdraw an
+    // already confirmed counting decision. Absence is an explicit stop.
+    hint.session_days = match value.get("context_composition_session_days_contract") {
+        Some(Value::String(contract)) if contract == "context_composition_session_days:v2" => {
+            Some(true)
+        }
+        None | Some(Value::Null | Value::String(_)) => Some(false),
+        _ => None,
+    };
+    hint.window_labels_on_since = text("window_labels_on_since");
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -69,6 +79,48 @@ mod tests {
             let cached = serde_json::to_value(hint).unwrap();
             assert!(cached.get("config_root_sources").is_none());
             assert!(cached.get("config_root_enabled").is_none());
+        }
+    }
+
+    #[test]
+    fn window_hint_distinguishes_disabled_from_undecodable() {
+        let mut value = json!({
+            "source":"codex", "server_time":"2026-01-01T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"2026-01-01T00:05:00Z"
+        });
+        assert_eq!(
+            decode_activity_hint(value.clone()).unwrap().session_days,
+            Some(false)
+        );
+        value["context_composition_session_days_contract"] = json!(42);
+        assert_eq!(
+            decode_activity_hint(value.clone()).unwrap().session_days,
+            None
+        );
+        value["context_composition_session_days_contract"] =
+            json!("context_composition_session_days:v2");
+        let older = decode_activity_hint(value.clone()).unwrap();
+        assert_eq!(older.session_days, Some(true));
+        assert_eq!(older.window_labels_on_since, None);
+        for stamp in [Value::Null, json!(42)] {
+            value["window_labels_on_since"] = stamp;
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            assert_eq!(hint.session_days, Some(true));
+            assert_eq!(hint.window_labels_on_since, None);
+        }
+        let since = "2025-12-31T23:59:59.123456Z";
+        value["window_labels_on_since"] = json!(since);
+        for changed in ["2025-12-31T23:59:59Z", "2026-01-01T00:00:00Z"] {
+            value["window_counts_changed_at"] = json!(changed);
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            assert_eq!(hint.session_days, Some(true));
+            assert_eq!(hint.window_labels_on_since.as_deref(), Some(since));
+            assert!(serde_json::to_value(hint)
+                .unwrap()
+                .get("window_labels_on_since")
+                .is_none());
         }
     }
 }
