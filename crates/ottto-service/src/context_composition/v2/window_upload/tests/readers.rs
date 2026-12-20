@@ -757,7 +757,10 @@ fn queued_prompt_scales_only_the_combined_image_tokens_when_sharing_growth() {
     let sums = finish_claude([first, queued, other, reply("two", 490), reply("three", 490)]);
     for (part, length) in [("by_you", 196), ("reminders", 120)] {
         let cells = row(&sums, part).2;
-        assert_eq!((cells[1], cells[2], cells[3], cells[9]), (240, length, 240, 0));
+        assert_eq!(
+            (cells[1], cells[2], cells[3], cells[9]),
+            (240, length, 240, 0)
+        );
     }
     assert_eq!(sums.head, [3, 0, 1, 10, 0, 0, 0, 0, 0]);
     assert_eq!(cell_sum(&sums, 1), 490);
