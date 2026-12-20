@@ -1098,12 +1098,16 @@ impl Record {
     }
 
     pub(super) fn short(&self, key: &str, ack: &UploadAck, stats: &mut SourceStats) -> bool {
-        let short = ack.ids.iter().any(|(file, g, start, _, through)| {
-            *g == self.generation
-                && *start == self.start
-                && self.through < *through
-                && *file == file_key(key)
-        });
+        let short = ack
+            .holds
+            .get(&self.generation)
+            .is_some_and(|x| self.through < *x)
+            || ack.ids.iter().any(|(file, g, start, _, through)| {
+                *g == self.generation
+                    && *start == self.start
+                    && self.through < *through
+                    && *file == file_key(key)
+            });
         if short {
             stats.session_writes.short.insert(self.generation);
         }
@@ -1406,7 +1410,11 @@ impl UploadAck {
     pub(super) fn for_pass(file: &Path, gate: &Gate, stats: &mut SourceStats) -> Result<Self, ()> {
         let mut ack = Self::load(file).map_err(|_| ())?.unwrap_or_default();
         if !ack.ids.is_empty() && ack.id_gate != Some(gate.binding()) {
-            ack.ids.clear();
+            // A switch can restore an older, unanswered checkpoint after a
+            // longer sum landed. Discard the identity but keep its lower bound.
+            for (_, generation, _, _, through) in ack.ids.drain(..) {
+                ack.holds.insert(generation, through);
+            }
             ack.id_gate = None;
             stats.record_ack(ack.save(file).map_err(|_| ())?);
         }

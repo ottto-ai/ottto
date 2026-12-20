@@ -93,6 +93,9 @@ pub(super) struct UploadAck {
     pub(super) ids: Vec<(String, u64, u64, u64, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) id_gate: Option<(Option<u64>, u64, String)>,
+    // Generation -> minimum covered offset. Never a source of new identities.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) holds: BTreeMap<u64, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) windows: BTreeMap<String, super::window_upload::Receipt>,
     #[serde(default)]
@@ -131,7 +134,7 @@ impl UploadAck {
     }
 
     pub(super) fn save(&self, path: &Path) -> std::io::Result<AckWrite> {
-        if self.windows.is_empty() && self.ids.is_empty() {
+        if self.windows.is_empty() && self.ids.is_empty() && self.holds.is_empty() {
             return Ok(AckWrite {
                 bytes: write_json(path, self)?,
                 ..Default::default()
@@ -146,6 +149,11 @@ impl UploadAck {
             frozen_uncompressed,
             receipts_uncompressed: super::checkpoint::json_bytes(&self.windows)
                 - frozen_uncompressed
+                + if self.holds.is_empty() {
+                    0
+                } else {
+                    super::checkpoint::json_bytes(&self.holds)
+                }
                 + if self.ids.is_empty() {
                     0
                 } else {

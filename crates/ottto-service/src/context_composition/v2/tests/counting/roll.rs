@@ -555,31 +555,51 @@ fn shorter_recount_waits_for_the_accepted_prefix_across_an_unrelated_commit() {
 
 #[test]
 fn account_switch_after_answer_restores_prior_counts_without_rolling() {
-    let (env, mut receiver, now, path) = setup("switch-after-answer");
-    receiver.roll = false;
-    env.run(SOURCE, now, Some(&mut receiver));
-    let before = record(&env, KEY);
-    let prior = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
-        .unwrap()
-        .unwrap();
-    receiver.roll = true;
-    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
-    window_upload::tests::roll::interrupt_after_post(true);
-    let pass = env.run(SOURCE, now, Some(&mut receiver));
-    assert_eq!(receiver.posts.len(), 2);
-    assert_eq!(receiver.unit(1)["requests"], 2);
-    assert_eq!(pass.windows["fenced"], 1);
-    assert_eq!(pass.scopes_committed, 1);
-    assert_eq!(record(&env, KEY), before);
-    assert_eq!(
-        env.scope(SOURCE).files[KEY].offset,
-        fs::metadata(path).unwrap().len()
-    );
-    let saved = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
-        .unwrap()
-        .unwrap();
-    assert_eq!(json!(saved.windows), json!(prior.windows));
-    env.cleanup();
+    for lost in [false, true] {
+        let (env, mut receiver, now, path) = setup("switch-after-answer");
+        receiver.roll = false;
+        if lost {
+            receiver.replies.push_back(None);
+        }
+        env.run(SOURCE, now, Some(&mut receiver));
+        let before = record(&env, KEY);
+        let prior = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+            .unwrap()
+            .unwrap();
+        receiver.roll = true;
+        append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+        window_upload::tests::roll::interrupt_after_post(true);
+        let pass = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(receiver.posts.len(), 2);
+        assert_eq!(receiver.unit(1)["requests"], 2);
+        assert_eq!(pass.windows["fenced"], 1);
+        assert_eq!(pass.scopes_committed, 1);
+        assert_eq!(record(&env, KEY), before);
+        assert_eq!(
+            env.scope(SOURCE).files[KEY].offset,
+            fs::metadata(&path).unwrap().len()
+        );
+        let saved = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+            .unwrap()
+            .unwrap();
+        assert_eq!(json!(saved.windows), json!(prior.windows));
+        // Return to the first destination in a new epoch, without new bytes.
+        let back = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(back.files_read, 0);
+        assert_eq!(receiver.requests(), 2);
+        assert_eq!(receiver.posts.len(), 2);
+        let discarded = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+            .unwrap()
+            .unwrap();
+        assert!(discarded.ids.is_empty());
+        assert_eq!(
+            discarded.holds[&before["generation"].as_u64().unwrap()],
+            fs::metadata(&path).unwrap().len()
+        );
+        env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(receiver.requests(), 2);
+        env.cleanup();
+    }
 }
 
 #[test]
