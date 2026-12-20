@@ -577,12 +577,15 @@ fn census_continuation_rejects_unproven_native_bases() {
                 assert!(claude_request_census::forced_member_needs_native(
                     &prior, &key
                 ));
+                // A second home forces the growing original through the
+                // family scheduler even though its saved Tail is intact.
+                let second = root.join("second");
+                fs::create_dir_all(&second).unwrap();
+                let twin = second.join("quiet.jsonl");
+                fs::write(&twin, &prefix).unwrap();
                 prior
                     .files
-                    .get_mut(&key)
-                    .unwrap()
-                    .source_file_fingerprint
-                    .clear();
+                    .insert(local_index_key(&twin), manifest_index_entry(None));
             }
             "unverified" | "lossy-prefix" => {
                 let old = prior
@@ -630,6 +633,16 @@ fn census_continuation_rejects_unproven_native_bases() {
                 .unwrap(),
         }
         let (mut next, _, modes) = scan(prior);
+        if case == "missing" {
+            assert!(
+                scanner.acquisitions.lock().unwrap().iter().any(|read| {
+                    read.path == path
+                        && matches!(read.mode, crate::transcript_acquisition::ReadMode::Full(_))
+                        && read.start == 0
+                }),
+                "the original must read natively without a census record"
+            );
+        }
         if matches!(case, "missing" | "shrink" | "edit" | "replace" | "sample") {
             assert!(modes.0 > 0, "{case}: certificate refuses continuation");
         } else if case == "quiet" {

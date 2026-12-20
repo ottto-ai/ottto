@@ -589,6 +589,18 @@ fn claude_deleted_audit_debt_member_of_forced_family_is_removal() {
         .contains_key(&member_key));
     assert!(index.files[&member_key].has_sampled_tag());
     for (at, now) in [(LATER, 1_600), (RETRY, 2_200)] {
+        // Change both homes each time. A settled twin would narrow the
+        // reread to the roots and skip the missing child in the index.
+        let line = claude_line(FORCED_ROOT, &format!("request-{now}"));
+        for home in [fixture.dir.to_path_buf(), fixture.dir.join("second")] {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(home.join(format!("{FORCED_ROOT}.jsonl")))
+                .unwrap()
+                .write_all(line.as_bytes())
+                .unwrap();
+        }
         super::super::sampled_scan::set_test_now(Some(now));
         let (result, rows) = crate::local_resource_diagnostics::capture(|| {
             observe_vanished(|| {
