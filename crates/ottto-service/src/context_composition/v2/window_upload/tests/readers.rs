@@ -442,6 +442,93 @@ fn reminder() -> Value {
         "rendered":[{"content":"synthetic-marker"}]})
 }
 
+#[test]
+fn only_tool_search_text_uses_the_search_rate_before_masking() {
+    for (name, expected) in [("ToolSearch", 41), ("ToolSearchExtra", 2)] {
+        let mut call = bash();
+        call["message"]["content"][0]["name"] = json!(name);
+        call["message"]["usage"]["output_tokens"] = json!(0);
+        let prompt = json!({"type":"user","message":{"content":"x".repeat(164)}});
+        let lines = [
+            call,
+            result("abcd"),
+            prompt,
+            reply("two", 142),
+            reply("three", 142),
+        ];
+        for labels in [false, true] {
+            let sums = read(
+                Source::Claude,
+                lines.iter().map(Value::to_string),
+                labels,
+                CopiedMode::Own,
+            );
+            let cells = row(&sums, "built_in_other").2;
+            assert_eq!((cells[0], cells[1], cells[2]), (1, expected, 1));
+            assert_eq!((cells[3], cells[9]), (expected, 0));
+            assert_eq!(row(&sums, "by_you").2[1], 82 - expected);
+            assert_eq!(row(&sums, "by_you").2[2], 41);
+            assert_eq!(sums.head[0], 3);
+            assert_eq!(cell_sum(&sums, 1), 142);
+            assert_eq!(cell_sum(&sums, 3), 202);
+        }
+    }
+}
+
+#[test]
+fn image_weights_share_growth_with_text_and_keep_full_lengths_after_resume() {
+    let mut call = bash();
+    call["message"]["model"] = json!("claude-opus-5-5");
+    call["message"]["usage"]["output_tokens"] = json!(0);
+    call["message"]["content"][0]["name"] = json!("ToolSearch");
+    let mut output = result("");
+    let text = json!({"type":"text","text":"abcd"});
+    output["message"]["content"][0]["content"] = json!([text, image(PNG)]);
+    // The result weighs 41 + 39, the pasted image 39 and the reminder 4.
+    let lines = [
+        call,
+        output,
+        json!({"type":"user","message":{"content":[image(PNG)]}}),
+        reminder(),
+        reply("two", 183),
+        reply("three", 183),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"}),
+        with(reply("four", 50), "timestamp", json!("2026-01-01T00:00:02Z")),
+    ];
+    let whole = read_since(
+        Source::Claude,
+        lines.iter().map(Value::to_string),
+        true,
+        CopiedMode::Own,
+        0,
+        1,
+        false,
+    );
+    let sums = finish_claude(lines);
+    assert_eq!(json!(whole.wire_rows()), json!(sums.wire_rows()));
+    assert_eq!(whole.head, sums.head);
+    let result = row(&sums, "built_in_other").2;
+    assert_eq!((result[0], result[10]), (1, 1));
+    for (part, weight, length) in [
+        ("built_in_other", 80, 65),
+        ("by_you", 39, 64),
+        ("reminders", 4, 4),
+    ] {
+        let c = row(&sums, part).2;
+        assert_eq!((c[1], c[2], c[3], c[9]), (weight, length, weight, 0));
+    }
+    let windows: Vec<u64> = sums
+        .windows
+        .iter()
+        .map(|(_, rows)| rows.iter().map(|(_, _, cells)| cells[1]).sum())
+        .collect();
+    assert_eq!(windows, [183, 50]);
+    assert_eq!(sums.head[0], 4);
+    assert_eq!(cell_sum(&sums, 1), 233);
+    assert_eq!(cell_sum(&sums, 3), 243);
+    assert_eq!(cell_sum(&sums, 9), 110);
+}
+
 fn cancelled() -> Value {
     json!({"type":"attachment","attachment":{"type":"hook_cancelled","command":"stop",
         "hookEvent":"Stop","hookName":"test","toolUseID":"a","durationMs":3,

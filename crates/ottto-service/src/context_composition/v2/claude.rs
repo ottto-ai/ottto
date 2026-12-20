@@ -117,6 +117,20 @@ fn persisted_output(content: Raw, tokens: u64) -> Option<u64> {
     Some(full().unwrap_or_default().saturating_sub(tokens))
 }
 
+// Estimated tokens per text length unit. Refit after format or model changes.
+fn split_weight(text: u64, images: u64, tool_search: bool) -> u64 {
+    const TEXT_HUNDREDTHS: u128 = 165;
+    const TOOL_SEARCH: u128 = 67;
+    let scale = |tokens: u128| (tokens * 100 + TEXT_HUNDREDTHS / 2) / TEXT_HUNDREDTHS;
+    let text_weight = if tool_search {
+        scale(u128::from(text) * TOOL_SEARCH)
+    } else {
+        u128::from(text)
+    };
+    let weight = text_weight + scale(u128::from(images));
+    u64::try_from(weight).unwrap_or(text.saturating_add(images))
+}
+
 /// Handle one Claude Code line.
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     if claude_never_counted(line) {
@@ -376,9 +390,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         Some(true) if !rejected => CallStatus::Failed,
                         _ => CallStatus::Ok,
                     };
+                    let search = call.tool.as_str() == "ToolSearch";
+                    let weight = split_weight(tokens, images.tokens, search);
                     let key = result_key(&call, labels && origin_labels, command, images.count);
-                    w.tool_result(
-                        [(key, tokens.saturating_add(images.tokens))],
+                    w.tool_result_weighted(
+                        [(key, tokens.saturating_add(images.tokens), weight)],
                         status,
                         persisted_output(block.content, tokens),
                         false,
@@ -392,7 +408,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let slot = Slot::plain(kind, part);
                     let tokens = raw_block.image_tokens(rule);
                     if window && let Some(w) = out.counter(state, copied) {
-                        w.entered(Key::part(part.as_str()), tokens);
+                        let weight = split_weight(0, tokens, false);
+                        w.entered_weighted(Key::part(part.as_str()), tokens, weight);
                     }
                     out.composition(state, day, slot, tokens, 1, None, ts_secs, copied);
                 }

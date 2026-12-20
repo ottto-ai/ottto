@@ -243,7 +243,7 @@ const READ: usize = 2;
 const CALLED: usize = 3;
 // `Row::held`, credited to the next request, and where each lands.
 const HELD: [usize; 6] = [CALLS, FAILED, CUT, HIDDEN, UNKNOWN, IMAGES];
-// `Row::split`: lengths the next measured growth is shared by.
+// `Row::split`: original lengths, in checkpoint order.
 // Frozen at request start until its input is known.
 const INCOMING: usize = 0;
 const PREVIOUS_REPLY: usize = 1;
@@ -261,6 +261,47 @@ struct Row {
     held: [u64; 6],
     #[serde(default, skip_serializing_if = "is_unset")]
     split: [Option<u64>; 4],
+    /// Split weight minus length for incoming and waiting items, respectively.
+    #[serde(default, skip_serializing_if = "no_delta")]
+    w: [i32; 2],
+}
+
+fn no_delta(w: &[i32; 2]) -> bool {
+    *w == [0; 2]
+}
+
+fn delta_index(slot: usize) -> Option<usize> {
+    match slot {
+        INCOMING => Some(0),
+        WAITING => Some(1),
+        _ => None,
+    }
+}
+
+impl Row {
+    fn weight(&self, slot: usize) -> Option<u64> {
+        let length = self.split[slot]?;
+        let delta = delta_index(slot).map_or(0, |i| i64::from(self.w[i]));
+        Some(length.checked_add_signed(delta).unwrap_or(length))
+    }
+
+    fn merge(&mut self, slot: usize, length: u64, weight: u64) {
+        let length = self.split[slot].unwrap_or_default().saturating_add(length);
+        if let Some(i) = delta_index(slot) {
+            let weight = self.weight(slot).unwrap_or(0).saturating_add(weight);
+            // A difference too large to save leaves this aggregate weighted by length.
+            let delta = weight as i128 - length as i128;
+            self.w[i] = i32::try_from(delta).unwrap_or_default();
+        }
+        self.split[slot] = Some(length);
+    }
+
+    fn take_length(&mut self, slot: usize) -> Option<u64> {
+        if let Some(i) = delta_index(slot) {
+            self.w[i] = 0;
+        }
+        self.split[slot].take()
+    }
 }
 
 fn is_zero(held: &[u64; 6]) -> bool {
@@ -338,6 +379,7 @@ impl Window {
             n: [0; 4],
             held: [0; 6],
             split: [None; 4],
+            w: [0; 2],
         });
         self.rows.len() - 1
     }
@@ -401,7 +443,10 @@ impl Window {
             self.first[to] = self.first[to].or(take(&mut self.first[from]));
         }
         for row in &mut self.rows {
-            row.split[INCOMING] = add(row.split[INCOMING], row.split[WAITING].take());
+            let weight = row.weight(WAITING);
+            if let Some(length) = row.take_length(WAITING) {
+                row.merge(INCOMING, length, weight.unwrap_or(length));
+            }
             row.split[PREVIOUS_REPLY] = add(row.split[PREVIOUS_REPLY], row.split[REPLY].take());
         }
     }
@@ -463,7 +508,7 @@ impl Window {
             self.first[slot] = None;
         }
         for row in &mut self.rows {
-            let length = slots.iter().filter_map(|&slot| row.split[slot].take());
+            let length = slots.iter().filter_map(|&slot| row.take_length(slot));
             let length = length.fold(0, u64::saturating_add).min(cap);
             if length > 0 {
                 bump(
@@ -507,8 +552,8 @@ impl Window {
         self.split(growth - reserved, &[INCOMING], false);
     }
 
-    /// Shares `total` over the rows by the lengths in `slots`. When every
-    /// length is zero the first key that entered this step takes it all.
+    /// Shares `total` over the rows by the weights in `slots`. When every
+    /// weight is zero the first key that entered this step takes it all.
     /// Exact when one key entered (length 0 included), or the step's one
     /// item was a cell read off whole.
     fn split(&mut self, total: u64, slots: &[usize], reply: bool) {
@@ -518,7 +563,7 @@ impl Window {
         let weight = |row: &Row| {
             slots
                 .iter()
-                .filter_map(|&slot| row.split[slot])
+                .filter_map(|&slot| row.weight(slot))
                 .fold(0, u64::saturating_add)
         };
         let weights: Vec<u64> = self.rows.iter().map(weight).collect();
@@ -542,21 +587,25 @@ impl Window {
     /// Text the model wrote: it enters with the next request.
     pub(crate) fn reply_item(&mut self, key: Key, length: u64) {
         self.items[REPLY] += 1;
-        self.hold(key, length, REPLY);
+        self.hold(key, length, length, REPLY);
     }
 
     /// Anything else that entered since the last request.
     pub(crate) fn entered(&mut self, key: Key, length: u64) {
-        self.items[WAITING] += 1;
-        self.hold(key, length, WAITING);
+        self.entered_weighted(key, length, length);
     }
 
-    fn hold(&mut self, key: Key, length: u64, slot: usize) -> &mut Row {
+    pub(crate) fn entered_weighted(&mut self, key: Key, length: u64, weight: u64) {
+        self.items[WAITING] += 1;
+        self.hold(key, length, weight, WAITING);
+    }
+
+    fn hold(&mut self, key: Key, length: u64, weight: u64, slot: usize) -> &mut Row {
         self.whole[slot] = false;
         let index = self.index(key);
         self.first[slot].get_or_insert(index);
         let row = &mut self.rows[index];
-        row.split[slot] = add(row.split[slot], Some(length));
+        row.merge(slot, length, weight);
         row
     }
 
@@ -570,9 +619,22 @@ impl Window {
         whole: bool,
         images: u64,
     ) {
+        let shares = shares.into_iter().map(|(key, len)| (key, len, len));
+        self.tool_result_weighted(shares, status, hidden, whole, images);
+    }
+
+    /// Each share carries its key, original length and estimated split weight.
+    pub(crate) fn tool_result_weighted(
+        &mut self,
+        shares: impl IntoIterator<Item = (Key, u64, u64)>,
+        status: CallStatus,
+        hidden: Option<u64>,
+        whole: bool,
+        images: u64,
+    ) {
         self.items[WAITING] += 1;
-        for (i, (key, length)) in shares.into_iter().enumerate() {
-            let row = self.hold(key, length, WAITING);
+        for (i, (key, length, weight)) in shares.into_iter().enumerate() {
+            let row = self.hold(key, length, weight, WAITING);
             if i == 0 {
                 let call = [
                     1,
