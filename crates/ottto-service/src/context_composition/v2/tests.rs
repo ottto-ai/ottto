@@ -8,6 +8,7 @@
 //! first read, copied history, failed reads, changed-days upload, the
 //! server's field rules and bad state.
 
+use super::super::image_size::{ImageRule, Images};
 use super::super::measure::extract_blocks_text_and_images;
 use super::super::tests::{codex_sess, sess_a, sess_b, sess_c};
 use super::aggregate::{
@@ -76,6 +77,7 @@ fn wide() -> Window {
 #[derive(Default)]
 struct Reading {
     agg: Aggregate,
+    window_index: Option<Index>,
     stats: LineStats,
     contributions: BTreeMap<u32, Contribution>,
     /// Per file id: Claude records dated before this are copied history.
@@ -106,6 +108,19 @@ impl Reading {
         let mut cache = GitRootCache::v2();
         for end in cuts.iter().copied().chain([len]) {
             state = StoredParse::from_state(&state).into_state().unwrap();
+            if let Some(index) = &mut self.window_index {
+                index
+                    .begin_counts(
+                        &mut state,
+                        harvest::Mode::Forward,
+                        offset,
+                        end,
+                        Some(2),
+                        1,
+                        100,
+                    )
+                    .unwrap();
+            }
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
                 replay_seed: None,
@@ -145,6 +160,10 @@ impl Reading {
             .unwrap();
             out.sink.session_start(&state.session, state.min_ts);
             offset = read.offset;
+            if self.window_index.is_some() {
+                window_upload::finish(&mut state.counts, 1, false);
+                state.counts.last_mut().unwrap().through = offset;
+            }
         }
         assert_eq!(offset, len, "every complete line is consumed");
     }
@@ -271,6 +290,8 @@ fn claude_fixture_paths(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn content_measure_matches_the_block_extractor() {
+    use super::super::tests::PNG;
+    let rule = ImageRule::codex(Some("gpt-6-astra"));
     let cases = [
         Value::Null,
         json!("שלום🙂 \"quoted\" \\ back\nslash"),
@@ -280,6 +301,9 @@ fn content_measure_matches_the_block_extractor() {
         json!({"type":"text","text":"one"}),
         json!({"type":"text","text":17}),
         json!({"type":"image","data":"ignored"}),
+        json!([{"type":"image","source":{"type":"base64","data":PNG}},
+            {"type":"input_image","image_url":{"url":format!("data:image/png;base64,{PNG}")}},
+            {"type":"image","data":PNG,"detail":"other"}]),
         json!(["a", null, 2, {"type":"input_text","text":"b"},
             {"type":"input_image"}, {"type":"output_image"},
             {"type":"output_text","text":"c"}, {"unknown":[1,2]},
@@ -289,20 +313,23 @@ fn content_measure_matches_the_block_extractor() {
     for case in cases {
         let text = serde_json::to_string(&case).unwrap();
         let raw: Box<serde_json::value::RawValue> = serde_json::from_str(&text).unwrap();
-        let (chars, images) = content_chars_and_images(Raw(Some(&raw)));
-        let (blocks_text, blocks_images) = extract_blocks_text_and_images(Some(&case));
+        let (chars, images) = content_chars_and_images(Raw(Some(&raw)), rule);
+        let (blocks_text, blocks_images) = extract_blocks_text_and_images(Some(&case), rule);
         assert_eq!(
             (chars, images),
             (blocks_text.chars().count(), blocks_images),
             "{text}"
         );
     }
-    assert_eq!(content_chars_and_images(Raw(None)), (0, 0));
+    assert_eq!(
+        content_chars_and_images(Raw(None), rule),
+        (0, Images::default())
+    );
     // A block with a duplicate key: the last value wins, as in `Value`.
     let raw: Box<serde_json::value::RawValue> =
         serde_json::from_str(r#"[{"type":"text","text":"short","text":"the longer one"}]"#)
             .unwrap();
-    assert_eq!(content_chars_and_images(Raw(Some(&raw))).0, 14);
+    assert_eq!(content_chars_and_images(Raw(Some(&raw)), rule).0, 14);
 }
 
 #[test]

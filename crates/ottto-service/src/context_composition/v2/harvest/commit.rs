@@ -964,7 +964,7 @@ fn process_scope(
             return None;
         }
         for cp in scope.files.values_mut() {
-            index.gate.erase(&mut cp.parse.counts);
+            index.gate.erase_parse(&mut cp.parse);
             for record in &mut cp.parse.counts {
                 let saved =
                     ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
@@ -1379,13 +1379,13 @@ fn read_file(
                 Mode::Forward if history_end.is_some() => 0,
                 Mode::Forward => pin_start.min(size),
             };
-            let mut counts = Vec::new();
+            let mut history = None;
             let mut contribution = StoredContribution::default();
             if let Some(old) = existing {
                 if matches!(mode, Mode::Full) {
                     // Replaced once the read succeeds (the days still in the
                     // window; older days stay in all-history totals).
-                    counts = old.parse.counts;
+                    history = Some(old.parse);
                     let mut share = old.contribution;
                     share.prune(window.floor);
                     old_share = share.into_share();
@@ -1404,7 +1404,9 @@ fn read_file(
                 }
                 None => new_parse_state(source, &item.found.path, offset),
             };
-            state.counts.extend(counts);
+            if let Some(old) = history {
+                old.carry_counts(&mut state);
+            }
             stats.bytes_head += head_bytes;
             (
                 Checkpoint {
