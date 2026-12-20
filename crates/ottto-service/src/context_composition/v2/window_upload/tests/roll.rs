@@ -418,7 +418,11 @@ fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
             e.index
                 .owed_shards
                 .insert(SCOPE.into(), BTreeSet::from([shard_id(KEY)]));
-            fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();
+            fs::rename(
+                path.with_extension(format!("s{id:03}.1.zst")),
+                e.dir.join("unvisited"),
+            )
+            .unwrap();
         }
         e.relay.live.as_mut().unwrap().labels_on_since = None;
         e.run(false);
@@ -431,9 +435,23 @@ fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
         assert!(!held.owed(2, held.invalid_build.as_deref().unwrap()));
         assert!(held.withheld);
         assert_eq!(held.wire_revision, Some(47));
-        if !partial {
-            assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([id]));
+        assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([id]));
+        assert!(e.index.owed_windows.contains(SCOPE));
+        if partial {
+            fs::rename(
+                e.dir.join("unvisited"),
+                path.with_extension(format!("s{id:03}.1.zst")),
+            )
+            .unwrap();
         }
+        let mut ack = kept;
+        ack.windows.get_mut("a/77/10").unwrap().invalid_build = Some("previous-build".into());
+        ack.save(&ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), 2);
+        assert_eq!(e.relay.bodies[1]["units"][0]["generation"], 77);
+        assert!(e.relay.bodies[1]["units"][0]["revision"].as_u64().unwrap() > 47);
+        assert!(!e.index.owed_windows.contains(SCOPE));
         e.relay.bodies.remove(0)
     }
     let full = run(false);

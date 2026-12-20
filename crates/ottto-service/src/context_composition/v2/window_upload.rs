@@ -1966,6 +1966,9 @@ impl Sender<'_> {
             if full || prior.shard.is_some_and(|id| selected.contains(&id)) {
                 delivery.dirty = true;
             } else {
+                if !prior.answered || prior.invalid_build.is_some() {
+                    delivery.owed.insert(prior.shard.ok_or(())?);
+                }
                 delivery.ack.windows.insert(key, prior);
             }
         }
