@@ -443,6 +443,93 @@ fn opened_window() -> Window {
 }
 
 #[test]
+fn naming_the_first_share_preserves_checkpoint_and_wire_bytes() {
+    let run = |call| {
+        let mut w = opened_window();
+        w.entered(Key::part("earlier"), 5);
+        let shares = [(Key::part("a"), 10), (Key::part("b"), 15)];
+        w.tool_result_keyed(call, shares, CallStatus::Failed, Some(7), false, 2);
+        let saved = serde_json::to_vec(&w).unwrap();
+        let mut w: Window = serde_json::from_slice(&saved).unwrap();
+        w.reply_starts(None, None);
+        apply(&mut w, &Event::Measured(Some(160), None, None));
+        let wire = serde_json::to_vec(&w.drain()[0].wire_rows()).unwrap();
+        (saved, wire)
+    };
+    assert_eq!(run(Some(Key::part("a"))), run(None));
+}
+
+#[test]
+fn separate_call_key_keeps_growth_exact_across_save_and_drain() {
+    let run = |call: Option<Key>| {
+        let mut w = opened_window();
+        let mut day = w.drain().remove(0);
+        for (length, status) in [(10, CallStatus::Failed), (20, CallStatus::Unknown)] {
+            let shares = [(Key::part("growth"), length)];
+            w.tool_result_keyed(call.clone(), shares, status, Some(7), false, 1);
+        }
+        w.idle();
+        assert!(w.drain().is_empty());
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        if let Some(key) = call {
+            let row = w.rows.iter().find(|row| row.k == key).unwrap();
+            assert_eq!(row.split, [None; 4]);
+            assert_eq!(row.held, [2, 1, 2, 14, 1, 2]);
+        }
+        w.reply_starts(None, None);
+        day.merge(&w.drain().remove(0));
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        apply(&mut w, &Event::Measured(Some(150), Some(0), None));
+        w.reply_starts(None, None);
+        apply(&mut w, &Event::Measured(Some(150), None, None));
+        w.close();
+        day.merge(&w.drain().remove(0));
+        day
+    };
+    let mut keyed = run(Some(Key::part("call")));
+    let plain = run(None);
+    assert_eq!(keyed.head, plain.head);
+    assert_eq!(
+        *keyed.cells(1, &Key::part("call"), &None),
+        [2, 0, 0, 0, 1, 2, 14, 1, 2, 0, 2]
+    );
+    assert_eq!(
+        *keyed.cells(1, &Key::part("growth"), &None),
+        [0, 50, 30, 50, 0, 0, 0, 0, 0, 50, 0]
+    );
+    let merged = keyed.renamed(
+        |key| match key.0.as_ref() {
+            "call" => Key::part("growth"),
+            _ => key.clone(),
+        },
+        |name| name.into(),
+    );
+    assert_eq!(merged, plain);
+}
+
+#[test]
+fn close_credits_an_uncarried_call_without_a_length_or_first_request() {
+    let mut w = opened_window();
+    w.tool_result_keyed(
+        Some(Key::part("call")),
+        [(Key::part("growth"), 12)],
+        CallStatus::Failed,
+        None,
+        false,
+        0,
+    );
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(
+        *day.cells(1, &Key::part("call"), &None),
+        [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(day.cells(1, &Key::part("growth"), &None)[LENGTH], 12);
+    assert!(w.drain().is_empty());
+}
+
+#[test]
 fn delayed_usage_consumes_only_the_frozen_weight() {
     let mut w = opened_window();
     let a = Key::part("a");
@@ -539,6 +626,7 @@ fn zero_weights_keep_presence_and_zero_length_can_have_weight() {
     assert_eq!(day.cells(1, &b, &None)[LENGTH], 10);
 
     w.tool_result_weighted(
+        None,
         [(a.clone(), 0, 3), (b.clone(), 4, 1)],
         CallStatus::Ok,
         None,

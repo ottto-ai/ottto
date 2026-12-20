@@ -600,13 +600,12 @@ impl Window {
         self.hold(key, length, weight, WAITING);
     }
 
-    fn hold(&mut self, key: Key, length: u64, weight: u64, slot: usize) -> &mut Row {
+    fn hold(&mut self, key: Key, length: u64, weight: u64, slot: usize) -> usize {
         self.whole[slot] = false;
         let index = self.index(key);
         self.first[slot].get_or_insert(index);
-        let row = &mut self.rows[index];
-        row.merge(slot, length, weight);
-        row
+        self.rows[index].merge(slot, length, weight);
+        index
     }
 
     /// Every share contributes length, but only the first carries the call.
@@ -619,13 +618,26 @@ impl Window {
         whole: bool,
         images: u64,
     ) {
-        let shares = shares.into_iter().map(|(key, len)| (key, len, len));
-        self.tool_result_weighted(shares, status, hidden, whole, images);
+        self.tool_result_keyed(None, shares, status, hidden, whole, images);
     }
 
-    /// Each share carries its key, original length and estimated split weight.
+    /// An explicit call key receives the call without contributing a share.
+    pub(crate) fn tool_result_keyed(
+        &mut self,
+        call: Option<Key>,
+        shares: impl IntoIterator<Item = (Key, u64)>,
+        status: CallStatus,
+        hidden: Option<u64>,
+        whole: bool,
+        images: u64,
+    ) {
+        let shares = shares.into_iter().map(|(key, len)| (key, len, len));
+        self.tool_result_weighted(call, shares, status, hidden, whole, images);
+    }
+
     pub(crate) fn tool_result_weighted(
         &mut self,
+        call: Option<Key>,
         shares: impl IntoIterator<Item = (Key, u64, u64)>,
         status: CallStatus,
         hidden: Option<u64>,
@@ -633,20 +645,22 @@ impl Window {
         images: u64,
     ) {
         self.items[WAITING] += 1;
-        for (i, (key, length, weight)) in shares.into_iter().enumerate() {
-            let row = self.hold(key, length, weight, WAITING);
-            if i == 0 {
-                let call = [
-                    1,
-                    u64::from(status == CallStatus::Failed),
-                    u64::from(hidden.is_some()),
-                    hidden.unwrap_or_default(),
-                    u64::from(status == CallStatus::Unknown),
-                    images,
-                ];
-                for (held, by) in row.held.iter_mut().zip(call) {
-                    bump(held, by);
-                }
+        let mut first = None;
+        for (key, length, weight) in shares {
+            let index = self.hold(key, length, weight, WAITING);
+            first.get_or_insert(index);
+        }
+        if let Some(index) = call.map(|key| self.index(key)).or(first) {
+            let counts = [
+                1,
+                u64::from(status == CallStatus::Failed),
+                u64::from(hidden.is_some()),
+                hidden.unwrap_or_default(),
+                u64::from(status == CallStatus::Unknown),
+                images,
+            ];
+            for (held, by) in self.rows[index].held.iter_mut().zip(counts) {
+                bump(held, by);
             }
         }
         self.whole[WAITING] = whole;
