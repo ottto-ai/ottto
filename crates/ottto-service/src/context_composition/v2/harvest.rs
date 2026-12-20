@@ -1212,7 +1212,7 @@ fn walk(
             // still contains the committed prefix (checked below).
             if (pin.dev, pin.ino) != identity
                 && pin.path != path.to_string_lossy()
-                && roster.is_none_or(|r| r.admits_pin(Path::new(&pin.path)))
+                && roster.is_none_or(|r| r.admits_pin(roots, Path::new(&pin.path)))
                 && Path::new(&pin.path).is_file()
             {
                 let larger = metadata.len() > pin.size
@@ -1821,7 +1821,7 @@ fn run_source_inner(
             } else if run
                 .roster
                 .as_ref()
-                .is_none_or(|r| r.admits_pin(Path::new(&pin.path)))
+                .is_none_or(|r| r.admits_pin(roots, Path::new(&pin.path)))
                 && let Ok(metadata) = fs::metadata(&pin.path)
             {
                 work.push(Work::new(
@@ -2857,9 +2857,6 @@ fn upload_other_scopes(
         });
         if !due {
             continue;
-        }
-        if run.roster.as_ref().is_some_and(|r| !r.current()) {
-            break;
         }
         let path = scope_path(&run.state_dir, source, scope_id);
         // An upload is built from the totals, whose hash `load_scope`

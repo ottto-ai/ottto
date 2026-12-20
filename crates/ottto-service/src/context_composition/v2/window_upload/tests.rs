@@ -2156,6 +2156,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod readers;
+mod registration;
 mod vectors;
 
 fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {

@@ -375,14 +375,9 @@ impl Scope {
             }
         }
     }
-    pub(crate) fn admits_pin(&self, path: &Path) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.trees.iter().any(|(t, _)| path.starts_with(t)))
-            || !self
-                .entries
-                .iter()
-                .any(|e| folder_roots(self.source, &e.row.path).any(|t| path.starts_with(t)))
+    pub(crate) fn admits_pin(&self, roots: &[PathBuf], path: &Path) -> bool {
+        // Even an empty saved registry may have lost the pin's registration.
+        !self.registered_source || roots.iter().any(|root| path.starts_with(root))
     }
 }
 

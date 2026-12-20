@@ -147,14 +147,33 @@ impl std::fmt::Debug for Page {
 
 impl Page {
     pub(crate) fn capture(source: SnapshotSource, home: &Path, roots: &[PathBuf]) -> Result<Self> {
-        let mut folders = match source {
+        let folders = match source {
             SnapshotSource::ClaudeCode => claude(home, &Default::default())?,
             SnapshotSource::Codex => codex(home, &Default::default())?.collect::<Result<_>>()?,
             SnapshotSource::Pi => return Ok(Self::default()),
         };
-        let scope = confirmed::Scope::capture(&ottto_core::default_support_dir(), home, source)?;
-        folders.extend(scope.folders());
-        Self::bind_readable(folders, roots, Some(&scope))
+        Self::with_registry(
+            folders,
+            roots,
+            &ottto_core::default_support_dir(),
+            home,
+            source,
+        )
+    }
+
+    pub(crate) fn with_registry(
+        mut folders: Vec<Folder>,
+        roots: &[PathBuf],
+        support: &Path,
+        home: &Path,
+        source: SnapshotSource,
+    ) -> Result<Self> {
+        // An unreadable optional registry cannot invalidate legacy labels.
+        let scope = confirmed::Scope::capture(support, home, source).ok();
+        if let Some(registered) = &scope {
+            folders.extend(registered.folders());
+        }
+        Self::bind_readable(folders, roots, scope.as_ref())
     }
 
     #[cfg(test)]
@@ -213,7 +232,9 @@ impl Page {
     pub(crate) fn transcript_id(&self, path: &Path) -> Option<String> {
         let mut matches = path.ancestors().filter_map(|root| self.unique(root));
         let id = self.bindings[matches.next()?].id.clone();
-        id.filter(|_| matches.next().is_none())
+        // A delayed day retry can outlive the registration that labelled
+        // its session. Only default and slot labels survive that boundary.
+        id.filter(|id| !id.starts_with("folder_") && matches.next().is_none())
     }
 
     fn unique(&self, root: &Path) -> Option<usize> {

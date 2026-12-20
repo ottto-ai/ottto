@@ -279,7 +279,10 @@ file-system hint / periodic listing → select file → read new bytes from save
   and keeps their previous watches. A missing or invalid required tree prevents
   a complete census. Only validated trees enter discovery and watch lists.
   The memory inventory and Codex prelude check ids and paths again before
-  sending. Composition and the tool catalog keep their existing permissions.
+  sending. Composition checks the registration list at publication and before
+  each post. Session-day rows keep default and account-slot labels only, so a
+  delayed retry cannot assign a new registration id to an older session.
+  Composition and the tool catalog keep their existing permissions.
   Folder selection grants no account, launch or quota authority.
 - **Removing a registration.** Only an absent home can be removed. The daemon
   checks the saved path without following its last component. A dangling link

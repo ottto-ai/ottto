@@ -1682,6 +1682,9 @@ impl Sender<'_> {
                 }
             }
             if masked {
+                if run.roster.as_ref().is_some_and(|r| !r.current()) {
+                    return Err(());
+                }
                 // Stage immutable replacements. Until the entire scope has
                 // loaded successfully the old manifest remains authoritative.
                 let generation = match replacement {
@@ -1694,6 +1697,11 @@ impl Sender<'_> {
                 };
                 stats.state_bytes += scope.save_shard(&path, shard, generation).map_err(|_| ())?;
             }
+        }
+        if (replacement.is_some() || staged.frozen)
+            && run.roster.as_ref().is_some_and(|r| !r.current())
+        {
+            return Err(());
         }
         if let Some(generation) = replacement {
             stats.state_bytes += scope.publish_masks(&path, source, generation)?;
@@ -1728,6 +1736,9 @@ impl Sender<'_> {
         uninterrupted(|| file.lock_shared()).ok()?;
         let _lease = UploadLease(file);
         if !admission_current(&path, &handle).ok()? || !self.permitted(&saved, target) {
+            return None;
+        }
+        if run.roster.as_ref().is_some_and(|r| !r.current()) {
             return None;
         }
         drop(guard);

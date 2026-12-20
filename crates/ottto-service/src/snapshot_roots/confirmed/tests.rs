@@ -93,7 +93,7 @@ fn present_links_and_uncheckable_paths_cannot_be_removed() {
     assert_eq!(db.remove(app, &id), Err("folder_present"));
     assert!(!Scope::capture(&dir, &dir, app)
         .unwrap()
-        .admits_pin(&home.join("sessions/f.jsonl")));
+        .admits_pin(&[], &home.join("sessions/f.jsonl")));
     fs::remove_dir_all(&parent).unwrap();
     fs::write(&parent, b"x").unwrap();
     assert_eq!(db.remove(app, &id), Err("not_permitted"));
@@ -110,6 +110,10 @@ fn present_links_and_uncheckable_paths_cannot_be_removed() {
         &mut roots,
     );
     assert_eq!(roots, [home.join("sessions")]);
+    let empty = Scope::capture(&dir, &dir, app).unwrap();
+    let pin = home.join("sessions/f.jsonl");
+    assert!(!empty.admits_pin(&[], &pin));
+    assert!(empty.admits_pin(&roots, &pin));
 }
 
 #[test]
