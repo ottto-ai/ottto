@@ -954,7 +954,7 @@ pub(super) struct Record {
     from_zero: bool,
     epoch: u64,
     pub(super) through: u64,
-    generation: u64,
+    pub(super) generation: u64,
     start: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continues: Option<u64>,
@@ -1126,8 +1126,7 @@ impl Record {
         short
     }
 
-    pub(super) fn recover(&self, last: &mut u64, ack: &UploadAck) -> bool {
-        *last = (*last).max(self.generation >> 21);
+    pub(super) fn needs_upload(&self, ack: &UploadAck) -> bool {
         self.units.iter().any(|(day, (rev, _))| {
             let id = format!("{}/{}/{day}", self.destination, self.generation);
             !ack.windows
@@ -1825,6 +1824,7 @@ pub(super) fn resident_budget() -> usize {
 #[derive(Default)]
 pub(super) struct Batch {
     pub(super) shards: Shards,
+    pub(super) changes: BTreeSet<u16>,
     pub(super) buffered: usize,
     pub(super) delivery: Option<Delivery>,
     remaining: Option<BTreeSet<u16>>,
@@ -1832,7 +1832,6 @@ pub(super) struct Batch {
 
 pub(super) struct Delivery {
     pub(super) owed: BTreeSet<u16>,
-
     stale: u64,
     ack: UploadAck,
     queue: Vec<(String, usize)>,
@@ -1864,7 +1863,7 @@ impl Projections {
             let prior = self.prior.remove(&id).unwrap_or_default();
             let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
             receipt.shard = Some(super::scope::shard_id(key));
-            if short || (receipt.answered && receipt.revision == revision) {
+            if receipt.answered && receipt.revision == revision {
                 continue;
             }
             if record.destination != gate.current.destination
@@ -1876,36 +1875,39 @@ impl Projections {
             // Rebuild even frozen readable pieces before a retry.
             let withheld = gate.clock_unreadable || record.withheld || receipt.withheld;
             let folder = sender.folders.as_ref().and_then(|p| p.transcript_id(file));
-            let last = receipt.wire_revision.unwrap_or(receipt.revision);
-            self.sequence = self
-                .sequence
-                .max(revision)
-                .max(last.checked_add(1).ok_or(())?);
-            let mut next = Receipt {
-                revision,
-                wire_revision: Some(self.sequence),
-                shard: receipt.shard,
-                parent: record.continues.filter(|_| gate.roll_ok),
-                zero_start: record.start == 0,
-                withheld,
-                folder,
-                ..Default::default()
-            };
-            let Ok(hidden) = next.freeze(record, sums, key, info) else {
-                stats.count("oversize", 1);
+            if !short {
+                let last = receipt.wire_revision.unwrap_or(receipt.revision);
+                self.sequence = self
+                    .sequence
+                    .max(revision)
+                    .max(last.checked_add(1).ok_or(())?);
+                let mut next = Receipt {
+                    revision,
+                    wire_revision: Some(self.sequence),
+                    shard: receipt.shard,
+                    parent: record.continues.filter(|_| gate.roll_ok),
+                    zero_start: record.start == 0,
+                    withheld,
+                    folder,
+                    ..Default::default()
+                };
+                let Ok(hidden) = next.freeze(record, sums, key, info) else {
+                    stats.count("oversize", 1);
+                    continue;
+                };
+                stats.count("nulled", hidden);
+                *receipt = next;
+            } else {
                 continue;
-            };
-            stats.count("nulled", hidden);
-            *receipt = next;
+            }
             self.delivery
                 .queue
                 .extend((0..receipt.frozen.len()).map(|i| (id.clone(), i)));
         }
         if self.delivery.queue.len() != before {
-            let generation = record.generation;
             self.ids.push((
                 file_key(key),
-                generation,
+                record.generation,
                 record.start,
                 self.sequence,
                 record.through,
@@ -2285,20 +2287,10 @@ impl Delivery {
         short: &BTreeSet<u64>,
     ) -> BTreeSet<u16> {
         let mut rolled = BTreeSet::new();
-        let receipts = &mut self.ack.windows;
         for (&id, files) in shards {
             self.owed.remove(&id);
             for r in files.values_mut().flat_map(|cp| &mut cp.parse.counts) {
-                let keys = r.units.iter().map(|(day, (rev, _))| {
-                    (format!("{}/{}/{day}", r.destination, r.generation), *rev)
-                });
-                if short.contains(&r.generation)
-                    || !keys.clone().all(|(key, rev)| {
-                        receipts
-                            .get(&key)
-                            .is_some_and(|a| a.answered && a.revision == rev)
-                    })
-                {
+                if short.contains(&r.generation) || r.needs_upload(&self.ack) {
                     self.owed.insert(id);
                 } else if gate.roll_ok
                     && r.has_units()
@@ -2310,8 +2302,9 @@ impl Delivery {
                     let Some(next) = generation(last, now) else {
                         continue;
                     };
-                    for (key, _) in keys {
-                        self.stale += u64::from(receipts.remove(&key).unwrap().stale);
+                    for day in r.units.keys() {
+                        let key = format!("{}/{}/{day}", r.destination, r.generation);
+                        self.stale += u64::from(self.ack.windows.remove(&key).unwrap().stale);
                     }
                     r.continues = Some(r.generation);
                     r.generation = next;
@@ -2344,6 +2337,36 @@ pub(super) fn send(
     stats.timed_upload(|stats| send_inner(run, source, index, target, stats, pending))
 }
 
+fn send_gate(
+    run: &Run,
+    source: Source,
+    index: &mut Index,
+    target: &mut UploadTarget,
+    stats: &mut SourceStats,
+) -> Option<Gate> {
+    if let Some(gate) = &stats.session_writes.send_gate {
+        return Some(gate.clone());
+    }
+    let pass = &index.gate;
+    let hint = target.uploader.window_hint().ok()?;
+    let Some(mut gate) = Gate::refresh(
+        (&run.state_dir, run.clock),
+        OffsetDateTime::now_utc,
+        source,
+        hint,
+        Some(target),
+        Some(pass),
+        stats,
+    ) else {
+        stats.count("fenced", 1);
+        return None;
+    };
+    gate.restore_check(index);
+    index.gate.clock_unreadable |= gate.clock_unreadable;
+    stats.session_writes.send_gate = Some(gate.clone());
+    Some(gate)
+}
+
 fn send_inner(
     run: &Run,
     source: Source,
@@ -2353,28 +2376,7 @@ fn send_inner(
     mut pending: Option<(&Scope, &mut Batch)>,
 ) -> Option<Delivery> {
     stats.session_writes.stopped = true;
-    let gate = if let Some(saved) = &stats.session_writes.send_gate {
-        saved.clone()
-    } else {
-        let pass = &index.gate;
-        let hint = target.uploader.window_hint().ok()?;
-        let Some(mut gate) = Gate::refresh(
-            (&run.state_dir, run.clock),
-            OffsetDateTime::now_utc,
-            source,
-            hint,
-            Some(target),
-            Some(pass),
-            stats,
-        ) else {
-            stats.count("fenced", 1);
-            return None;
-        };
-        gate.restore_check(index);
-        index.gate.clock_unreadable |= gate.clock_unreadable;
-        stats.session_writes.send_gate = Some(gate.clone());
-        gate
-    };
+    let gate = send_gate(run, source, index, target, stats)?;
     let pass = &index.gate;
     if !gate.same_pass(pass)
         || !gate.active()
@@ -2428,18 +2430,15 @@ fn send_inner(
             (scope, &mut **batch)
         } else {
             stats.count("scopes_loaded", 1);
-            let Ok(Some(scope)) = super::scope::load_manifest(&path, source, &id, false) else {
+            let expected = index.scope_generations.get(&id);
+            let Some(scope) = super::scope::load_manifest(&path, source, &id, false)
+                .ok()
+                .flatten()
+                .filter(|s| expected.is_none_or(|g| *g == s.generation))
+            else {
                 stats.count("scope_failed", 1);
                 continue;
             };
-            if index
-                .scope_generations
-                .get(&id)
-                .is_some_and(|g| *g != scope.generation)
-            {
-                stats.count("scope_failed", 1);
-                continue;
-            }
             loaded.remaining = Some(
                 index
                     .owed_shards
@@ -2465,13 +2464,8 @@ fn send_inner(
                 delivery.owed.extend(s.shards.keys());
             }
             let now = (run.now.unix_timestamp_nanos() / 1_000_000) as u64;
-            let rolled = delivery.settle(
-                shards,
-                &mut index.last_window_ms,
-                now,
-                &gate,
-                &stats.session_writes.short,
-            );
+            let last = &mut index.last_window_ms;
+            let rolled = delivery.settle(shards, last, now, &gate, &stats.session_writes.short);
             if current.is_some() {
                 return Some(delivery);
             }

@@ -9,9 +9,7 @@ use super::super::scope::{
     checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
     scope_path, set_aside, shard_id, update_members, verify_commit, Scope, ScopeInfo,
 };
-use super::super::upload::{
-    ack_path, upload_scope, UploadAck, UploadOutcome, UploadResult, UploadTarget,
-};
+use super::super::upload::{upload_scope, UploadOutcome, UploadResult, UploadTarget};
 use super::super::window_upload::{self, Gate};
 use super::super::{COPIED_SLACK_SECS, FORGET_MISSING_DAYS, PARSER_VERSION, STATE_SCHEMA};
 #[cfg(test)]
@@ -99,8 +97,8 @@ fn reconcile_pins(
             quarantine_scope(run, source, &scope_id, &path, index, today, stats);
             continue;
         }
-        let file = ack_path(state_dir, source, &scope_id);
-        let Ok(mut ack) = UploadAck::for_pass(&file, &index.gate, stats) else {
+        let file = super::upload::ack_path(state_dir, source, &scope_id);
+        let Ok(mut ack) = super::upload::UploadAck::for_pass(&file, &index.gate, stats) else {
             stats.cleanup_debt(&scope_id, index);
             continue;
         };
@@ -109,11 +107,10 @@ fn reconcile_pins(
         index.owed_windows.remove(&scope_id);
         for (key, checkpoint) in scope.files {
             ack.cover(&key, &checkpoint.parse.counts);
-            let mut owed = false;
             for record in &checkpoint.parse.counts {
-                owed |= record.recover(&mut index.last_window_ms, &ack);
+                index.last_window_ms = index.last_window_ms.max(record.generation >> 21);
             }
-            if owed {
+            if checkpoint.parse.counts.iter().any(|r| r.needs_upload(&ack)) {
                 index.owed_windows.insert(scope_id.clone());
                 index
                     .owed_shards
@@ -790,8 +787,8 @@ fn process_scope(
             }
         }
     };
-    let file = ack_path(&run.state_dir, source, scope_id);
-    let Ok(mut ack) = UploadAck::for_pass(&file, &index.gate, stats) else {
+    let file = super::upload::ack_path(&run.state_dir, source, scope_id);
+    let Ok(mut ack) = super::upload::UploadAck::for_pass(&file, &index.gate, stats) else {
         stats.scopes_failed += 1;
         return None;
     };
@@ -819,7 +816,6 @@ fn process_scope(
     let mut added = Vec::new();
     let mut updates = Vec::new();
     let prior = index.gate.counting().then(|| scope.shards.clone());
-    let mut changed = BTreeSet::new();
     let mut batch = window_upload::Batch::default();
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
@@ -912,6 +908,7 @@ fn process_scope(
         // never dropped.
         let mut repin = Vec::new();
         let mut has_units = false;
+        let mut changed = false;
         scope.files.retain(|key, checkpoint| {
             let Some(pin) = index.files.get(key) else {
                 return false;
@@ -929,18 +926,12 @@ fn process_scope(
             }
             checkpoint.prune(window.floor);
             let caught_up = read_now.contains(key.as_str()) && checkpoint.offset == checkpoint.size;
-            let short = checkpoint
-                .parse
-                .counts
-                .iter()
-                .any(|r| r.short(key, &ack, stats));
-            if !short && !checkpoint.parse.counts.is_empty() {
-                index
-                    .gate
-                    .clear(&mut checkpoint.parse.counts, &ack, caught_up);
+            let records = &mut checkpoint.parse.counts;
+            if !records.iter().any(|r| r.short(key, &ack, stats)) {
+                index.gate.clear(records, &ack, caught_up);
             }
             if checkpoint.mtime.0 < cold_before
-                && !checkpoint.parse.counts.iter().any(|r| r.protected(&ack))
+                && !records.iter().any(|r| r.protected(&ack))
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
                 && checkpoint.compact(generation)
@@ -948,14 +939,11 @@ fn process_scope(
                 compacted += 1;
             }
             has_units |= checkpoint.parse.counts.iter().any(|r| r.has_units());
-            if checkpoint
+            changed |= checkpoint
                 .parse
                 .counts
                 .iter()
-                .any(|r| r.changed(generation))
-            {
-                changed.insert(id);
-            }
+                .any(|r| r.changed(generation));
             ack.cover(key, &checkpoint.parse.counts);
             true
         });
@@ -982,6 +970,9 @@ fn process_scope(
                 updates.push((key, pin));
             }
         }
+        if changed {
+            batch.changes.insert(id);
+        }
         if early && has_units {
             let bytes = scope.file_bytes();
             stats.peak_accounted_bytes = stats
@@ -990,15 +981,7 @@ fn process_scope(
             if !batch.shards.is_empty() && bytes + batch.buffered > window_upload::resident_budget()
             {
                 let current = std::mem::take(&mut scope.files);
-                batch.post(
-                    run,
-                    source,
-                    &scope,
-                    index,
-                    target.as_deref_mut(),
-                    stats,
-                    &mut changed,
-                );
+                batch.post(run, source, &scope, index, target.as_deref_mut(), stats);
                 batch.save(&mut scope, &path, generation, stats)?;
                 scope.files = current;
             }
@@ -1016,15 +999,7 @@ fn process_scope(
         scope.files.clear();
     }
     if early {
-        batch.post(
-            run,
-            source,
-            &scope,
-            index,
-            target.as_deref_mut(),
-            stats,
-            &mut changed,
-        );
+        batch.post(run, source, &scope, index, target.as_deref_mut(), stats);
     }
     update_members(&mut scope.file_sessions, removed, added, window.floor);
     scope.agg.prune(window);
@@ -1059,8 +1034,9 @@ fn process_scope(
     if !window_upload::mark_committed(&path, generation, stats) {
         return None;
     }
+    let changes = batch.changes;
     if let Some(mut delivery) = batch.delivery {
-        delivery.owed.extend(changed);
+        delivery.owed.extend(changes);
         stats.timed_upload(|s| delivery.commit(&file, scope_id, index, s))?;
     } else {
         if !restored
@@ -1070,11 +1046,11 @@ fn process_scope(
             stats.cleanup_debt(scope_id, index);
             return None;
         }
-        if !changed.is_empty() {
+        if !changes.is_empty() {
             if index.owed_windows.insert(scope_id.to_owned()) {
-                index.owed_shards.insert(scope_id.to_owned(), changed);
+                index.owed_shards.insert(scope_id.to_owned(), changes);
             } else if let Some(owed) = index.owed_shards.get_mut(scope_id) {
-                owed.extend(changed);
+                owed.extend(changes);
             }
         }
     }
@@ -1091,10 +1067,6 @@ fn process_scope(
 }
 
 impl window_upload::Batch {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one scope's source pass and pending shard debt"
-    )]
     fn post(
         &mut self,
         run: &Run,
@@ -1103,14 +1075,13 @@ impl window_upload::Batch {
         index: &mut Index,
         target: Option<&mut UploadTarget>,
         stats: &mut SourceStats,
-        changes: &mut BTreeSet<u16>,
     ) {
-        if self.shards.keys().any(|id| changes.contains(id))
+        if self.shards.keys().any(|id| self.changes.contains(id))
             && let Some(target) = target
             && let Some(delivery) =
                 window_upload::send(run, source, index, target, stats, Some((scope, self)))
         {
-            changes.retain(|id| !self.shards.contains_key(id));
+            self.changes.retain(|id| !self.shards.contains_key(id));
             self.delivery = Some(delivery);
         }
     }
