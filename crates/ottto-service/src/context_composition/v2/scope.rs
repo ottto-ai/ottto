@@ -488,6 +488,7 @@ impl Scope {
             .sum();
         record(bytes, counts);
         let sha = file_sha(&file)?;
+        self.verified.remove(&id);
         self.shards.insert(id, self::ShardRef { generation, sha });
         Ok(())
     }
@@ -547,7 +548,10 @@ impl Scope {
         let saved = read_json::<StoredScope>(path)?.ok_or(())?;
         if saved.shards != self.shards
             || saved.totals != manifest.totals
-            || !verify_commit(path, source, self)
+            || saved.schema != STATE_SCHEMA
+            || saved.agent != source.label()
+            || saved.scope_id != self.scope_id
+            || saved.generation != self.generation
         {
             return Err(());
         }
