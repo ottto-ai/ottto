@@ -375,6 +375,12 @@ loading holds no cache lock. Census, refusal, pruning and retry rules are unchan
 and callers without a shared cache load cold. The status lane keeps its separate
 Desktop metadata cache.
 
+Claude Code's first instructions attachment lists files in load order,
+including repeats. These belong to the owned session start, separate from
+files opened in requests two and three. Codex supplies combined text.
+Readable labels control paths and custom file names. With labels off,
+only exact product file names can accompany the file roles.
+
 The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
