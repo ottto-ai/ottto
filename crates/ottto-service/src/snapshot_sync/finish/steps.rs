@@ -78,6 +78,33 @@ pub(super) struct ProgressRetirement<'a> {
     pub(super) identity_503_this_pass: Option<BTreeSet<String>>,
 }
 
+/// Preserve a dispatch that fit before instruction files were added. Only
+/// the old fallback changes the fingerprint. Both checks reserve the same bytes.
+pub(in crate::snapshot_sync) fn fit_host_dispatch(
+    source: SnapshotSource,
+    item: &mut crate::snapshots::SnapshotItem,
+    reserve: usize,
+    cap: usize,
+) {
+    let fits = |item: &crate::snapshots::SnapshotItem| {
+        crate::snapshots::claude_request_identity::item_bytes(item).saturating_add(reserve) <= cap
+    };
+    if fits(item) {
+        return;
+    }
+    if item
+        .session_start
+        .as_mut()
+        .and_then(|s| s.instruction_files.take())
+        .is_some()
+        && fits(item)
+    {
+        return;
+    }
+    item.host_dispatch = None;
+    item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
+}
+
 /// The first phase of a finish: turns local evidence into the bodies this pass may
 /// upload. In order: the source's usage-authority fold (Claude only, see
 /// `finish/claude.rs`), the history-upgrade emission veto, session account binding,
@@ -254,12 +281,7 @@ pub(super) fn fold_local_evidence(
         } else {
             0
         };
-        if crate::snapshots::claude_request_identity::item_bytes(item).saturating_add(reserve)
-            > env.identity_item_cap
-        {
-            item.host_dispatch = None;
-            item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
-        }
+        fit_host_dispatch(source, item, reserve, env.identity_item_cap);
     }
 
     // Account-switch backfill cutoff (server-issued at claim completion): a
