@@ -40,7 +40,9 @@ use std::path::Path;
 
 mod catalog_replay;
 mod codex_full_tools;
+mod instruction_files;
 mod mcp_roster;
+use instruction_files::{Entry, InstructionFiles};
 
 pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, CatalogOpening};
 pub(crate) use mcp_roster::McpServerRow;
@@ -520,7 +522,7 @@ struct OpeningCall {
     truncated: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct OpeningFileState {
     ordinal: u64,
     /// The first observation's tool.
@@ -533,6 +535,14 @@ struct OpeningFileState {
     chars: [u64; 2],
     client_loaded: [bool; 2],
     truncated: [bool; 2],
+}
+
+impl std::fmt::Debug for OpeningFileState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpeningFileState")
+            .field("reads", &self.reads)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Index of an opening request (2 or 3) in per-request arrays.
@@ -1035,6 +1045,8 @@ impl SessionStartState {
         self.held_bytes = self
             .files
             .iter()
+            // The start list has its own heap charge, outside the read budget.
+            .filter(|(key, _)| !key.is_empty())
             .map(|(key, file)| file_bytes(key, file))
             .sum::<usize>()
             + self
@@ -1120,10 +1132,9 @@ impl SessionStartState {
         let request = responses as u8 + 1;
         match str_at(attachment, "type") {
             Some("instructions") if responses == 0 && self.memory_units.is_none() => {
-                let files = attachment
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .map_or(&[][..], Vec::as_slice);
+                let list = attachment.get("files").and_then(Value::as_array);
+                let files = list.map_or(&[][..], Vec::as_slice);
+                let mut entries = Vec::with_capacity(files.len());
                 let total = files
                     .iter()
                     .map(|file| str_at(file, "content").map_or(0, str::len) + 1)
@@ -1132,12 +1143,16 @@ impl SessionStartState {
                 let mut memory = 0;
                 let mut cut = false;
                 for file in files {
+                    entries.push(Entry::from_file(file, cwd));
                     let content = str_at(file, "content").unwrap_or("");
                     if str_at(file, "type") == Some("AutoMem") {
                         memory += units(content);
                         cut |= content.contains(MEMORY_CUT_MARKER);
                     }
                     self.instructions_capped |= !push_capped(&mut held, content);
+                }
+                if list.is_some() {
+                    self.files.insert(String::new(), Entry::fact(&entries));
                 }
                 self.instructions = Some(held);
                 self.memory_units = Some(memory);
@@ -2017,7 +2032,7 @@ impl SessionStartState {
     /// transcript has not reached yet is not sent (nor counted as overflow).
     /// `counted_sizes` are the sizes at counted positions 10, 20 and 50.
     pub(in crate::snapshots) fn finish(
-        self,
+        mut self,
         fresh_start: bool,
         first_turn_context_tokens: Option<u64>,
         method: &'static str,
@@ -2047,6 +2062,7 @@ impl SessionStartState {
             }
             return Some(start);
         }
+        let instructions = self.files.remove("");
         start.user_turn_count = (self.user_turns > 0).then_some(u64::from(self.user_turns));
         start.instruction_load_cut = self.instruction_load_cut;
         // Collapsed responses leave no request index: keep only request-1
@@ -2197,6 +2213,7 @@ impl SessionStartState {
         // Only beside a start that is sent without them: neither a chart
         // position, a token field nor roster-only evidence makes one.
         if start != SnapshotSessionStart::default() {
+            start.instruction_files = Some(InstructionFiles::pending(instructions));
             // A later build's sealed start, kept opaque, is that build's to
             // state: this build sends no token field for it.
             if method == CODEX_PARTS_METHOD && self.codex_sealed_start.is_none() {
@@ -2677,6 +2694,8 @@ pub struct SnapshotSessionStart {
     pub opening_truncated_outputs: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub opening_files: Vec<SnapshotOpeningFile>,
+    #[serde(skip_serializing_if = "InstructionFiles::skip")]
+    pub(crate) instruction_files: Option<Box<InstructionFiles>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opening_file_overflow: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2765,7 +2784,7 @@ pub struct SnapshotSessionStart {
 
 crate::heap_layout_bound::fields!(SnapshotOpeningFile; request, tool, repo_path, path_hash, ext, chars, reads, instruction_segments, client_loaded, truncated);
 crate::heap_layout_bound::fields!(OpeningFileCandidate; row, repo_path, path_hash, ext);
-crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_prompt_media_blocks, start_tokens_method, start_tokens_system, start_tokens_instructions, start_tokens_skills, start_tokens_mcp_names, start_tokens_hooks_env, start_tokens_prompt, start_tokens_other, start_tokens_unavailable, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
+crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, instruction_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_prompt_media_blocks, start_tokens_method, start_tokens_system, start_tokens_instructions, start_tokens_skills, start_tokens_mcp_names, start_tokens_hooks_env, start_tokens_prompt, start_tokens_other, start_tokens_unavailable, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
 
 impl SnapshotSessionStart {
     /// Picks each entry's identity under the current consent: a plain path
@@ -2858,6 +2877,7 @@ pub(crate) fn session_start_verdict(item: &crate::snapshots::SnapshotItem) -> St
         mcp_roster_rows: _,
         mcp_roster_changed: _,
         opening_files: _,
+        instruction_files: _,
         file_candidates: _,
         files_over_guard: _,
         policy_applied: _,
@@ -2962,6 +2982,7 @@ pub(crate) fn uploaded_start_verdict(item: &crate::snapshots::SnapshotItem) -> S
                     "client_version"
                         | "start_config_fingerprint"
                         | "opening_files"
+                        | "instruction_files"
                         | "start_mcp_servers"
                         | "start_mcp_servers_method"
                         | "counted_request_10_context_tokens"
