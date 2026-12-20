@@ -2101,103 +2101,6 @@ impl Sender<'_> {
         drop(guard);
         Some(post(target))
     }
-
-    fn transmit(
-        &self,
-        run: &Run,
-        source: Source,
-        target: &mut UploadTarget,
-        stats: &mut SourceStats,
-        delivery: &mut Delivery,
-        body: &mut serde_json::Value,
-    ) -> Option<File> {
-        body["units"] = json!([]);
-        let overhead = body.to_string().len();
-        stats.session_writes.stopped = true;
-        let mut queue = delivery.queue.as_slice();
-        let mut results = Vec::new();
-        let mut stop = false;
-        while !queue.is_empty() {
-            let units = batch(&delivery.ack, queue, overhead);
-            let (keys, rest) = queue.split_at(units.len());
-            queue = rest;
-            body["units"] = json!(units);
-            let bytes = serde_json::to_vec(body).ok()?;
-            #[cfg(test)]
-            tests::body_prepared(run);
-            let Some(reply) = self.admitted(run, source, target, |target| {
-                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
-                stats.count("pieces", keys.len());
-                stats.count("bytes", bytes.len());
-                target.uploader.post_windows(&bytes)
-            }) else {
-                stats.count("fenced", 1);
-                return None;
-            };
-            let Ok(reply) = reply else {
-                stop = true;
-                break;
-            };
-            let Some((mut saved, _guard)) =
-                Gate::locked(run, source).filter(|(saved, _)| self.gate.permitted(saved, target))
-            else {
-                stats.count("fenced", 1);
-                return None;
-            };
-            let before = saved.gate.confirmed;
-            match reply {
-                Reply::Refused => {
-                    stats.count("refused", 1);
-                    saved.gate.confirmed = false;
-                    stop = true;
-                }
-                Reply::Answers(words) => {
-                    let Some(valid) = answers(&words, keys.len()) else {
-                        results.clear();
-                        continue;
-                    };
-                    for ((k, piece), (word, answer)) in keys.iter().zip(words.iter().zip(valid)) {
-                        stats.count(word, 1);
-                        let a = delivery.ack.windows.get_mut(k)?;
-                        if *piece == 0 {
-                            results.clear();
-                        }
-                        results.push(answer);
-                        let pieces = a.frozen.len();
-                        if *piece + 1 == pieces && results.len() == pieces {
-                            saved.gate.confirmed |= a.answer(&results, pieces, self.build);
-                            stats.session_writes.stale_recount +=
-                                u64::from(a.stale && a.zero_start);
-                            delivery.dirty = true;
-                            results.clear();
-                        }
-                    }
-                }
-            }
-            if saved.gate.confirmed != before {
-                let path = install_path(&run.state_dir, source.label());
-                stats.record_install(write_json(&path, &saved).ok()?);
-            }
-            if stop {
-                break;
-            }
-        }
-        #[cfg(test)]
-        if !delivery.queue.is_empty() {
-            tests::roll::after_post(run)?;
-        }
-        for r in delivery.ack.windows.values_mut() {
-            r.frozen.clear();
-        }
-        let Some((_, guard)) =
-            Gate::locked(run, source).filter(|(saved, _)| self.gate.permitted(saved, target))
-        else {
-            stats.count("fenced", 1);
-            return None;
-        };
-        stats.session_writes.stopped = stop;
-        Some(guard)
-    }
 }
 
 impl SourceStats {
@@ -2497,6 +2400,105 @@ fn send_inner(
         }
     }
     None
+}
+
+impl Sender<'_> {
+    fn transmit(
+        &self,
+        run: &Run,
+        source: Source,
+        target: &mut UploadTarget,
+        stats: &mut SourceStats,
+        delivery: &mut Delivery,
+        body: &mut serde_json::Value,
+    ) -> Option<File> {
+        body["units"] = json!([]);
+        let overhead = body.to_string().len();
+        stats.session_writes.stopped = true;
+        let mut queue = delivery.queue.as_slice();
+        let mut results = Vec::new();
+        let mut stop = false;
+        while !queue.is_empty() {
+            let units = batch(&delivery.ack, queue, overhead);
+            let (keys, rest) = queue.split_at(units.len());
+            queue = rest;
+            body["units"] = json!(units);
+            let bytes = serde_json::to_vec(body).ok()?;
+            #[cfg(test)]
+            tests::body_prepared(run);
+            let Some(reply) = self.admitted(run, source, target, |target| {
+                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
+                stats.count("pieces", keys.len());
+                stats.count("bytes", bytes.len());
+                target.uploader.post_windows(&bytes)
+            }) else {
+                stats.count("fenced", 1);
+                return None;
+            };
+            let Ok(reply) = reply else {
+                stop = true;
+                break;
+            };
+            let Some((mut saved, _guard)) =
+                Gate::locked(run, source).filter(|(saved, _)| self.gate.permitted(saved, target))
+            else {
+                stats.count("fenced", 1);
+                return None;
+            };
+            let before = saved.gate.confirmed;
+            match reply {
+                Reply::Refused => {
+                    stats.count("refused", 1);
+                    saved.gate.confirmed = false;
+                    stop = true;
+                }
+                Reply::Answers(words) => {
+                    let Some(valid) = answers(&words, keys.len()) else {
+                        results.clear();
+                        continue;
+                    };
+                    for ((k, piece), (word, answer)) in keys.iter().zip(words.iter().zip(valid)) {
+                        stats.count(word, 1);
+                        let a = delivery.ack.windows.get_mut(k)?;
+                        if *piece == 0 {
+                            results.clear();
+                        }
+                        results.push(answer);
+                        let pieces = a.frozen.len();
+                        if *piece + 1 == pieces && results.len() == pieces {
+                            saved.gate.confirmed |= a.answer(&results, pieces, self.build);
+                            stats.session_writes.stale_recount +=
+                                u64::from(a.stale && a.zero_start);
+                            delivery.dirty = true;
+                            results.clear();
+                        }
+                    }
+                }
+            }
+            if saved.gate.confirmed != before {
+                let path = install_path(&run.state_dir, source.label());
+                stats.record_install(write_json(&path, &saved).ok()?);
+            }
+            if stop {
+                break;
+            }
+        }
+        #[cfg(test)]
+        if !delivery.queue.is_empty() {
+            tests::roll::after_post(run)?;
+        }
+        for r in delivery.ack.windows.values_mut() {
+            r.frozen.clear();
+        }
+        let Some((_, guard)) =
+            Gate::locked(run, source).filter(|(saved, _)| self.gate.permitted(saved, target))
+        else {
+            stats.count("fenced", 1);
+            return None;
+        };
+        stats.session_writes.stopped = stop;
+        Some(guard)
+    }
 }
 #[cfg(test)]
 pub(super) mod tests;
