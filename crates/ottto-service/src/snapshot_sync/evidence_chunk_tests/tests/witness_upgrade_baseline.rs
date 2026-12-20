@@ -21,19 +21,34 @@ fn assert_no_hydrated_witnesses(index: &ScanIndex, rows: &[(&str, &str)]) {
 
 #[test]
 fn listed_family_reopens_without_saved_usage() {
-    use crate::snapshots::e2_pipeline_scan_fixture::{cold_restart, route_of};
+    use crate::snapshots::e2_pipeline_scan_fixture::route_of;
     if !crate::heap_layout_bound::layout_supported() {
         return;
     }
     with_e2(|| {
-        let (_c, _restart, mut prior) =
+        let (c, _restart, mut prior) =
             cold_store(listed_corpus("listed-witness-baseline"), LISTED_ROWS);
-        assert_no_hydrated_witnesses(&prior, LISTED_ROWS);
+        let check_listing = |index: &mut ScanIndex| {
+            assert_no_hydrated_witnesses(index, LISTED_ROWS);
+            // Claude preparation reads the local list on every cycle.
+            let source = SnapshotSource::ClaudeCode;
+            let revision = crate::snapshot_sync::cycle_body_witness_revision(source);
+            index.activate_effective_upload_body_witness_revision(revision);
+            source
+                .claude_prepare()
+                .unwrap()
+                .apply_witness_rules(index, &c.support);
+            assert!(!e2::family_applies(index, ROOT, None));
+            assert!(e2::family_applies(index, COPY, None));
+        };
+        check_listing(&mut prior);
         let route = route_of(&prior).unwrap();
         prior.save(&route).unwrap();
-        let reopened = cold_restart(prior);
-        assert_no_hydrated_witnesses(&reopened, LISTED_ROWS);
-        assert!(!e2::family_applies(&reopened, ROOT, None));
+        // Avoid cold_restart's in-memory copy of the previous cycle's exclusions.
+        drop(prior);
+        crate::snapshots::state_v2::cold_close_for_test(&route).unwrap();
+        let mut reopened = ScanIndex::load(&route).unwrap();
+        check_listing(&mut reopened);
     });
 }
 
