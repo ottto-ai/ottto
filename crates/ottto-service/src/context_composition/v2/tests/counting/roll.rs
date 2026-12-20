@@ -1,4 +1,4 @@
-//! Exercise the source pass, including the manifest and both acknowledgement writes.
+//! Exercise lazy rollover, publication and retry through the full source pass.
 use super::*;
 use std::collections::VecDeque;
 use window_upload::Reply;
@@ -404,6 +404,7 @@ fn lower_zero_offset_recount_counts_stale_at_answer_and_on_published_roll() {
         .contains(" stale_before_roll=1 stale_recount=0 "));
     env.cleanup();
 }
+
 #[test]
 fn missing_committed_shard_is_forward_only_and_new_opening_replaces_lower_generations() {
     let (env, mut receiver, now, path) = setup("missing-counts");
@@ -541,5 +542,65 @@ fn changed_shard_joins_held_debt_and_settles_independently() {
         std::collections::BTreeSet::from([scope::shard_id(KEY)])
     );
     assert_eq!(receiver.posts.len(), 3);
+    env.cleanup();
+}
+
+#[test]
+fn malformed_reply_never_rolls_before_an_exact_complete_answer() {
+    for words in [
+        vec![],
+        vec!["unknown".into()],
+        vec!["stored".into(), "duplicate".into()],
+    ] {
+        let (env, mut receiver, now, path) = setup("malformed");
+        receiver.replies.push_back(Some(words));
+        env.run(SOURCE, now, Some(&mut receiver));
+        grow(&env, &path, now, 2);
+        env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(
+            receiver.unit(1)["generation"],
+            receiver.unit(0)["generation"]
+        );
+        assert_eq!(receiver.requests(), 2);
+        grow(&env, &path, now, 3);
+        env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(
+            receiver.unit(2)["continues"],
+            receiver.unit(1)["generation"]
+        );
+        assert_eq!(receiver.requests(), 3);
+        env.cleanup();
+    }
+}
+
+#[test]
+fn deferred_reply_and_next_day_credit_stay_in_the_same_generation() {
+    let (env, mut receiver, now, path) = setup("pending-day");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(SOURCE, now, Some(&mut receiver));
+    append_records(&path, &[json!({"type":"ignored"})]);
+    env.run(SOURCE, now, Some(&mut receiver));
+    let next = now + time::Duration::days(1);
+    grow(&env, &path, next, 2);
+    env.run(SOURCE, next, Some(&mut receiver));
+    assert_eq!(receiver.posts.len(), 2);
+    assert_eq!(receiver.posts[1].len(), 2);
+    let first = &receiver.posts[1][0];
+    assert_eq!(first["generation"], receiver.unit(0)["generation"]);
+    assert_eq!(first["day"], receiver.unit(0)["day"]);
+    assert_eq!(first["requests"], 1);
+    assert_eq!(first["unmeasured_requests"], 1);
+    assert_eq!(receiver.requests(), 2);
+    env.cleanup();
+}
+
+#[test]
+fn upload_cpu_includes_the_final_receipt_once() {
+    let (env, mut receiver, now, _) = setup("send-clock");
+    window_upload::tests::roll::UPLOAD_CLOCK.set(Some(0));
+    let stats = env.run(SOURCE, now, Some(&mut receiver));
+    window_upload::tests::roll::UPLOAD_CLOCK.set(None);
+    assert!(stats.session_days(SOURCE).contains(" upload_cpu_ms=7 "));
+    assert_eq!(receiver.posts.len(), 1);
     env.cleanup();
 }

@@ -232,6 +232,7 @@ fn missing_corrupt_or_exhausted_marker_stops_posts() {
         assert!(e.relay.bodies.is_empty());
     }
 }
+
 #[test]
 fn previous_shapes_load_rolled_checkpoint_and_answered_ack() {
     #[derive(Deserialize, Serialize)]
@@ -265,9 +266,21 @@ fn previous_shapes_load_rolled_checkpoint_and_answered_ack() {
         clock_unreadable: bool,
     }
     #[derive(Deserialize, Serialize)]
+    struct PreviousReceipt {
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wire_revision: Option<u64>,
+        answered: bool,
+        invalid_build: Option<String>,
+        withheld: bool,
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        frozen: Vec<Box<RawValue>>,
+    }
+    #[derive(Deserialize, Serialize)]
     struct PreviousAck {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        windows: BTreeMap<String, Receipt>,
+        windows: BTreeMap<String, PreviousReceipt>,
         #[serde(default)]
         details_enabled: bool,
         #[serde(default)]
@@ -278,15 +291,25 @@ fn previous_shapes_load_rolled_checkpoint_and_answered_ack() {
         destination: String,
     }
 
-    let mut e = Example::new(|r| r.window = None);
+    let mut e = Example::new(|r| {
+        let window = r.window.as_mut().unwrap();
+        window.measured(crate::context_counter::Usage {
+            input: Some(40),
+            ..Default::default()
+        });
+        for sums in window.drain() {
+            r.units.get_mut(&10).unwrap().1.merge(&sums);
+        }
+    });
     let before = saved_record(&e);
     e.run(false);
     let mut saved = before.clone();
     e.index.gate.roll_ok = true;
     e.index.gate.checked_at = OffsetDateTime::now_utc().unix_timestamp();
     assert_eq!(e.index.roll(&mut saved, &e.ack(), 1), Some(0));
-    let previous: PreviousRecord =
-        serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    let file = e.dir.join("rolled");
+    write_json(&file, &saved).unwrap();
+    let previous = read_json::<PreviousRecord>(&file).unwrap().unwrap();
     assert_eq!((previous.limit, previous.clock_unreadable), (None, false));
     assert_eq!(previous.start, 30);
     assert_eq!(previous.through, 30);
@@ -294,9 +317,24 @@ fn previous_shapes_load_rolled_checkpoint_and_answered_ack() {
     assert_eq!(json!(previous.window), json!(before.window));
     let path = ack_path(&e.dir, SOURCE, SCOPE);
     let old = read_json::<PreviousAck>(&path).unwrap().unwrap();
-    assert_eq!(json!(old), json!(e.ack()));
+    let a = old.windows.values().next().unwrap();
+    assert!(a.answered && a.frozen.is_empty());
+    assert_eq!(
+        a.wire_revision,
+        e.ack().windows.values().next().unwrap().wire_revision
+    );
+    let (_, mut state) = counted();
+    state.counts[0] = serde_json::from_value(json!(previous)).unwrap();
+    e.index
+        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
+        .unwrap();
+    request(&mut state, 10);
+    let state = save(&mut state, 2, 60);
+    assert_eq!(state.counts[0].generation, saved.generation);
+    assert_eq!(state.counts[0].units[&10].1.head[0], 1);
     assert!(path.is_file());
 }
+
 #[test]
 fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
     fn run(partial: bool) -> Value {
@@ -379,6 +417,7 @@ fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
 }
 
 thread_local! {
+    pub(in crate::context_composition::v2) static UPLOAD_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
     pub(in crate::context_composition::v2) static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
     pub(in crate::context_composition::v2) static FAIL_MARKER: Cell<bool> = const { Cell::new(false) };
     pub(in crate::context_composition::v2) static SWITCH: Cell<Option<bool>> = const { Cell::new(None) };
@@ -485,4 +524,61 @@ fn clock_failure_mask_survives_loss_of_the_final_ack() {
         assert!(!body.to_string().contains("private_tool"));
         assert_eq!(body["units"][0]["names_withheld"], true);
     }
+}
+
+#[test]
+fn changed_consent_masks_an_idle_scope_without_reposting_it() {
+    let mut e = Example::new(|r| {
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("sensitive".into(), 7, 1))
+    });
+    e.run(false);
+    assert!(e.index.owed_windows.is_empty());
+    e.relay.live.as_mut().unwrap().labels_on_since = None;
+    e.run(false);
+    assert!(saved_record(&e).withheld);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(e.index.owed_windows.is_empty());
+}
+
+#[test]
+fn mismatched_manifest_coverage_rebuilds_missing_shard_debt() {
+    let mut e = Example::new(|_| {});
+    let key = (0..100)
+        .map(|i| format!("other-{i}"))
+        .find(|k| shard_id(k) != shard_id(KEY))
+        .unwrap();
+    let id = shard_id(&key);
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    scope.save_shard(&path, id, 2, |_, _| {}).unwrap();
+    scope.generation = 2;
+    save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+    e.index
+        .owed_shards
+        .insert(SCOPE.into(), BTreeSet::from([id]));
+    e.index
+        .window_masks
+        .insert(SCOPE.into(), e.index.gate.mask_stamp());
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(e.index.owed_windows.is_empty());
+}
+
+#[test]
+fn expired_is_final_without_stale_evidence() {
+    let mut receipt = Receipt {
+        revision: 1,
+        ..Default::default()
+    };
+    let words = answers(&["expired".into()], 1).unwrap();
+    assert!(!receipt.answer(&words, 1, "build"));
+    assert!(receipt.exact(1));
+    assert!(!receipt.stale);
 }

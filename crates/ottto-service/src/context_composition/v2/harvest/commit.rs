@@ -708,9 +708,16 @@ pub(super) fn run_source_inner(
         upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
-        let start = thread_cpu_micros();
+        let upload_clock = || {
+            #[cfg(test)]
+            if let Some(t) = window_upload::tests::roll::UPLOAD_CLOCK.get() {
+                return Some(t);
+            }
+            thread_cpu_micros()
+        };
+        let start = upload_clock();
         window_upload::send(run, source, &mut index, target, &mut stats);
-        if let Some((start, end)) = start.zip(thread_cpu_micros()) {
+        if let Some((start, end)) = start.zip(upload_clock()) {
             stats.session_writes.upload_us = end.saturating_sub(start);
         }
     }

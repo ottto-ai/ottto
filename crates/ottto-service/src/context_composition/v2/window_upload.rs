@@ -784,6 +784,16 @@ impl Gate {
     // The index is saved at pass end anyway. Keep the newest successful
     // observation there without rewriting the install file on every GET.
     fn restore_check(&mut self, index: &mut Index) {
+        if self.fresh_hint && self.active() {
+            // A previously settled scope can still own a readable window.
+            let stamp = self.mask_stamp();
+            for (id, previous) in &index.window_masks {
+                if previous.0 == stamp.0 && *previous != stamp {
+                    index.owed_windows.insert(id.clone());
+                    index.owed_shards.remove(id);
+                }
+            }
+        }
         if self.counting() {
             if !self.fresh_hint
                 && index.window_check_era == self.era
@@ -1766,7 +1776,9 @@ impl Projections {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.remove(&id).unwrap_or_default();
             let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
-            receipt.shard = Some(shard);
+            if receipt.shard.replace(shard).is_none() && receipt.revision != 0 {
+                self.delivery.dirty = true;
+            }
             if receipt.exact(revision) {
                 continue;
             }
@@ -1845,6 +1857,7 @@ impl Sender<'_> {
             .cloned()
             .unwrap_or_else(|| scope.shards.keys().copied().collect());
         let full = selected.len() == scope.shards.len();
+        let changed = index.gate.mask_stamp() != stamp;
         let file = ack_path(&run.state_dir, source, id);
         let mut ack = UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default();
         // The existing committed marker is a scope-local sequence independent
@@ -1880,6 +1893,9 @@ impl Sender<'_> {
             for (key, cp) in &mut scope.files {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
+                    if changed {
+                        masked |= record.apply_labels(&index.gate).map_err(|_| ())?;
+                    }
                     masked |= record.apply_labels(&labels).map_err(|_| ())?;
                     staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats)?;
                 }
@@ -2117,7 +2133,12 @@ pub(super) fn send(
                 delivery.ack.save(&ack_path(&run.state_dir, source, &id))
             };
             match save() {
-                Ok(write) => stats.record_ack(write),
+                Ok(write) => {
+                    stats.record_ack(write);
+                    #[cfg(test)]
+                    tests::roll::UPLOAD_CLOCK
+                        .set(tests::roll::UPLOAD_CLOCK.get().map(|t| t + 7000));
+                }
                 Err(_) => {
                     stats.count("scope_failed", 1);
                     if stop {
