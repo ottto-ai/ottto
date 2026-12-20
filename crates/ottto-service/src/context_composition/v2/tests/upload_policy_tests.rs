@@ -37,6 +37,25 @@ fn scope_with_file() -> Scope {
 }
 
 #[test]
+fn rendered_additions_change_only_the_claude_methodology_hash() {
+    use super::super::upload::config_hash_v2;
+
+    assert_eq!(
+        config_hash_v2(Source::Claude.label()),
+        "ef4066b1b98cd928a9616e1c5101828cd7cc40ad91cea9ababb18d72a659e22b"
+    );
+    // Keep the previous fingerprints for other sources.
+    assert_eq!(
+        config_hash_v2(Source::Codex.label()),
+        "94aa8d04354660dfc8efabf852fab5064b1b9bcab4e616fc028f78ca5d671735"
+    );
+    assert_eq!(
+        config_hash_v2("pi"),
+        "06571f6086042ff99792e239eb44cbf781ccdb00781bb8eb122395b7e0d6e4cc"
+    );
+}
+
+#[test]
 fn names_off_omits_file_rows_and_keeps_the_same_body_otherwise() {
     let scope = scope_with_file();
     let on = super::details::payload(&scope, true, true);
