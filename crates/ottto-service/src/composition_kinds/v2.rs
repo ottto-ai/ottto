@@ -424,7 +424,7 @@ const CODEX_AGENT_TOOLS: [&str; 9] = [
 ];
 const CODEX_COMMAND_POLLS: [&str; 5] =
     ["write_stdin", "wait", "read_stdout", "kill", "kill_command"];
-const CODEX_SHELLS: [&str; 6] = [
+pub(super) const CODEX_SHELLS: [&str; 6] = [
     "shell",
     "local_shell",
     "shell_command",
@@ -517,17 +517,21 @@ fn codex_shell_call(input: &str, cwd: Option<&Path>) -> Vec<CallShare> {
         .and_then(|arguments| arguments.get("workdir"))
         .and_then(Value::as_str)
         .map(Path::new);
-    let command = match arguments
-        .as_ref()
-        .and_then(|arguments| arguments.get("cmd").or_else(|| arguments.get("command")))
+    shell_shares(&classify_shell(
+        &shell_script(input, arguments.as_ref()),
+        workdir.or(cwd),
+    ))
+}
+
+pub(super) fn shell_script(input: &str, arguments: Option<&Value>) -> String {
+    match arguments.and_then(|arguments| arguments.get("cmd").or_else(|| arguments.get("command")))
     {
         Some(Value::String(command)) => command.clone(),
         Some(Value::Array(words)) => command_words_script(words),
         Some(_) => String::new(),
         None if arguments.is_some() => String::new(),
         None => input.to_string(),
-    };
-    shell_shares(&classify_shell(&command, workdir.or(cwd)))
+    }
 }
 
 /// `["bash", "-lc", "script", ...]` -> `script` (a shell executable and its
@@ -568,12 +572,7 @@ fn shell_quote(word: &str) -> String {
 
 /// A code cell with no inner items: its first `tools.<name>(` call decides.
 fn codex_code_cell(input: &str, cwd: Option<&Path>) -> Vec<CallShare> {
-    let mut end = input.len().min(MAX_FALLBACK_SCAN);
-    while !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    let code = &input[..end];
-    let Some((name, args)) = first_tool_call(code) else {
+    let Some((name, args)) = first_tool_call(input) else {
         return vec![share(Part::BuiltInOther, 1)];
     };
     if name == "exec_command" {
@@ -590,8 +589,8 @@ fn codex_code_cell(input: &str, cwd: Option<&Path>) -> Vec<CallShare> {
 }
 
 /// The first `tools.<name>(` in a code cell: the name and the text after `(`.
-fn first_tool_call(code: &str) -> Option<(&str, &str)> {
-    let mut rest = code;
+pub(super) fn first_tool_call(code: &str) -> Option<(&str, &str)> {
+    let mut rest = &code[..code.floor_char_boundary(MAX_FALLBACK_SCAN)];
     while let Some(at) = rest.find("tools.") {
         let after = &rest[at + "tools.".len()..];
         let end = after
@@ -615,7 +614,7 @@ fn first_tool_call(code: &str) -> Option<(&str, &str)> {
 
 /// The string value of `key` in a JavaScript object literal's text
 /// (`key: "..."`, `"key": '...'` or a template string without `${`).
-fn js_string_field(args: &str, key: &str) -> Option<String> {
+pub(super) fn js_string_field(args: &str, key: &str) -> Option<String> {
     let mut rest = args;
     loop {
         let at = rest.find(key)?;

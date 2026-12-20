@@ -134,6 +134,40 @@ impl SnapshotSource {
         }
     }
 
+    /// Whether this source reports a context window beside a watermark when
+    /// available. Only Codex records the window from a matching observation.
+    /// A later observation that ties the peak can supply a window the first lacked.
+    pub(super) const fn emits_context_windows(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
+    /// Whether this source can report the activity summary's tool total.
+    /// Codex counts all ordinary tool calls it recognizes by name plus MCP
+    /// calls and reports web searches and subagent starts separately.
+    /// Claude Code's capability classifier covers only an allowlisted subset,
+    /// so Claude Code reports zero to avoid a partial total, while Pi omits
+    /// the summary.
+    pub(super) const fn has_complete_tool_total(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
+    /// Whether this source reports a capability collection version.
+    /// Codex and Claude Code run a capability and skill detector and report
+    /// its version even when it counts nothing. Pi collects no capability
+    /// calls or skills.
+    pub(super) const fn emits_capability_collection_version(self) -> bool {
+        match self {
+            Self::Codex | Self::ClaudeCode => true,
+            Self::Pi => false,
+        }
+    }
+
     /// Whether this source may negotiate the server's session cache
     /// observation contract. The capability alone grants nothing: the hint must
     /// still name the exact contract. Every source answers explicitly, so a new

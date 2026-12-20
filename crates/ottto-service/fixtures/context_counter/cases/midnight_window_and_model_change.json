@@ -1,0 +1,199 @@
+{
+ "about": "One window over UTC midnight with a model change: rows on both days carry the window's one start time; reads follow the request that read.",
+ "events": [
+  {
+   "tool_list": [
+    [
+     "Read",
+     600
+    ],
+    [
+     "Bash",
+     1100
+    ]
+   ]
+  },
+  {
+   "reply": [
+    1797551990000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    1000,
+    null,
+    null
+   ]
+  },
+  {
+   "tool_result": [
+    [
+     [
+      [
+       "shell_read",
+       "Bash",
+       "cat",
+       null
+      ],
+      80
+     ]
+    ],
+    "unknown",
+    null,
+    false,
+    0
+   ]
+  },
+  {
+   "reply": [
+    1797552010000,
+    "model-b"
+   ]
+  },
+  {
+   "measured": [
+    1100,
+    null,
+    null
+   ]
+  },
+  {
+   "tool_result": [
+    [
+     [
+      [
+       "shell_read",
+       "Bash",
+       "cat",
+       null
+      ],
+      40
+     ]
+    ],
+    "failed",
+    500,
+    false,
+    0
+   ]
+  },
+  {
+   "reply": [
+    1797552015000,
+    "model-b"
+   ]
+  },
+  {
+   "measured": [
+    1150,
+    null,
+    null
+   ]
+  },
+  {
+   "compacted": [
+    1200,
+    1797552020000
+   ]
+  }
+ ],
+ "expect": {
+  "units": [
+   {
+    "day": "2026-12-17",
+    "requests": 1,
+    "unmeasured_requests": 0,
+    "windows_started": 1,
+    "start_input_sum": 1000,
+    "compactions": 0,
+    "compaction_input_sum": 0,
+    "unplaced_tokens": 0,
+    "removed_tokens": 0,
+    "suspect_requests": 0,
+    "rows": [
+     [
+      "opening",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      1000,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797551990000,
+      1000
+     ]
+    ],
+    "tools": [
+     [
+      "Bash",
+      1100,
+      1
+     ],
+     [
+      "Read",
+      600,
+      1
+     ]
+    ]
+   },
+   {
+    "day": "2026-12-18",
+    "requests": 3,
+    "unmeasured_requests": 0,
+    "windows_started": 0,
+    "start_input_sum": 0,
+    "compactions": 1,
+    "compaction_input_sum": 1200,
+    "unplaced_tokens": 50,
+    "removed_tokens": 0,
+    "suspect_requests": 0,
+    "rows": [
+     [
+      "opening",
+      null,
+      null,
+      null,
+      "model-b",
+      0,
+      0,
+      0,
+      3000,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797551990000,
+      0
+     ],
+     [
+      "shell_read",
+      "Bash",
+      "cat",
+      null,
+      "model-b",
+      2,
+      150,
+      120,
+      250,
+      1,
+      1,
+      500,
+      1,
+      2,
+      1797551990000,
+      150
+     ]
+    ],
+    "tools": []
+   }
+  ]
+ }
+}

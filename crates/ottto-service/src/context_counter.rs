@@ -1,0 +1,767 @@
+//! Counts what entered an agent's context window, per window and key, and
+//! credits every number to the UTC day and model of the request that carried
+//! it. Knows no reader, no name list and no upload: it imports `std` and
+//! `serde` only, and a test keeps it so.
+
+use serde::ser::{SerializeTuple, Serializer};
+use serde::{Deserialize, Serialize};
+use std::mem::{size_of, take};
+
+/// UTC days since 1970-01-01.
+pub(crate) type Day = i32;
+pub(crate) type Model = Option<Box<str>>;
+const DAY_MS: i64 = 86_400_000;
+
+/// Part, tool, command and file type. Saved as an array: it repeats on every saved row.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Key(
+    pub(crate) Box<str>,
+    pub(crate) Option<Box<str>>,
+    pub(crate) Option<Box<str>>,
+    pub(crate) Option<Box<str>>,
+);
+
+impl Key {
+    pub(crate) fn part(part: &str) -> Self {
+        Self(part.into(), None, None, None)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.0.len()
+            + self.1.as_deref().map_or(0, str::len)
+            + self.2.as_deref().map_or(0, str::len)
+            + self.3.as_deref().map_or(0, str::len)
+    }
+}
+
+/// A row's numbers in wire order: calls, tokens, length, token reads, failed
+/// calls, cut calls, hidden tokens, status-unknown calls, first call request,
+/// tokens measured alone and images.
+pub(crate) type Cells = [u64; 11];
+const CALLS: usize = 0;
+const TOKENS: usize = 1;
+const LENGTH: usize = 2;
+const READS: usize = 3;
+const FAILED: usize = 4;
+const CUT: usize = 5;
+const HIDDEN: usize = 6;
+const UNKNOWN: usize = 7;
+const FIRST: usize = 8;
+const EXACT: usize = 9;
+const IMAGES: usize = 10;
+
+// A day's own numbers, in wire order.
+const REQUESTS: usize = 0;
+const UNMEASURED: usize = 1;
+const STARTED: usize = 2;
+const START_INPUT: usize = 3;
+const COMPACTIONS: usize = 4;
+const COMPACTION_INPUT: usize = 5;
+const UNPLACED: usize = 6;
+const REMOVED: usize = 7;
+/// Requests that may repeat earlier ones (counted, never removed).
+const SUSPECT: usize = 8;
+
+/// One row in wire order: part, tool, command, file type, model, the first nine cells,
+/// the window's start, then tokens measured alone and optional images.
+pub(crate) struct WireRow<'a>(i64, &'a Key, &'a Model, &'a Cells);
+
+impl Serialize for WireRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let WireRow(window, Key(part, tool, command, file_type), model, cells) = self;
+        let mut row = serializer.serialize_tuple(16 + usize::from(cells[IMAGES] != 0))?;
+        row.serialize_element(part)?;
+        row.serialize_element(tool)?;
+        row.serialize_element(command)?;
+        row.serialize_element(file_type)?;
+        row.serialize_element(model)?;
+        for cell in &cells[..EXACT] {
+            row.serialize_element(cell)?;
+        }
+        row.serialize_element(window)?;
+        row.serialize_element(&cells[EXACT])?;
+        if cells[IMAGES] != 0 {
+            row.serialize_element(&cells[IMAGES])?;
+        }
+        row.end()
+    }
+}
+
+/// One window's rows: key, model and cells.
+pub(crate) type WindowRows = Vec<(Key, Model, Cells)>;
+
+/// What one UTC day was credited with: its own numbers, the rows of each
+/// window (by the window's start, unix milliseconds) and the listed tools
+/// (name, latest definition size, windows that first listed it this day).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DaySums {
+    pub(crate) day: Day,
+    pub(crate) head: [u64; 9],
+    pub(crate) windows: Vec<(i64, WindowRows)>,
+    pub(crate) tools: Vec<(Box<str>, u64, u64)>,
+}
+
+/// The entry `found` picks, added with `new` when missing.
+fn slot<T>(list: &mut Vec<T>, found: impl Fn(&T) -> bool, new: impl FnOnce() -> T) -> &mut T {
+    let index = match list.iter().position(found) {
+        Some(index) => index,
+        None => {
+            list.push(new());
+            list.len() - 1
+        }
+    };
+    &mut list[index]
+}
+
+fn add_cells(mine: &mut Cells, more: &Cells) {
+    for (i, (a, b)) in mine.iter_mut().zip(more).enumerate() {
+        if i != FIRST {
+            *a = a.saturating_add(*b);
+        }
+    }
+    // One window names its first call once; merged rows keep the earliest.
+    if more[FIRST] > 0 && (mine[FIRST] == 0 || more[FIRST] < mine[FIRST]) {
+        mine[FIRST] = more[FIRST];
+    }
+}
+
+impl DaySums {
+    fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
+        let rows = &mut slot(
+            &mut self.windows,
+            |w| w.0 == window,
+            || (window, Vec::new()),
+        )
+        .1;
+        let found = |r: &(Key, Model, Cells)| r.0 == *key && r.1 == *model;
+        &mut slot(rows, found, || (key.clone(), model.clone(), [0; 11])).2
+    }
+
+    fn tool(&mut self, name: &str) -> &mut (Box<str>, u64, u64) {
+        slot(&mut self.tools, |t| &*t.0 == name, || (name.into(), 0, 0))
+    }
+
+    /// Adds later counts of the same day.
+    pub(crate) fn merge(&mut self, more: &DaySums) {
+        self.add(more, Key::clone, |tool| tool.into(), false);
+    }
+
+    /// The same sums under other names (labels off). Rows and tools that
+    /// become one key are added.
+    pub(crate) fn renamed(
+        &self,
+        key: impl Fn(&Key) -> Key,
+        tool: impl Fn(&str) -> Box<str>,
+    ) -> DaySums {
+        let mut out = DaySums {
+            day: self.day,
+            ..DaySums::default()
+        };
+        out.add(self, key, tool, true);
+        out
+    }
+
+    /// `sizes_add`: names that become one add their sizes; otherwise `more`
+    /// is later and carries the latest size.
+    fn add(
+        &mut self,
+        more: &DaySums,
+        key: impl Fn(&Key) -> Key,
+        tool: impl Fn(&str) -> Box<str>,
+        sizes_add: bool,
+    ) {
+        for (a, b) in self.head.iter_mut().zip(more.head) {
+            *a = a.saturating_add(b);
+        }
+        for (window, rows) in &more.windows {
+            for (k, model, cells) in rows {
+                add_cells(self.cells(*window, &key(k), model), cells);
+            }
+        }
+        for (name, size, loaded) in &more.tools {
+            let entry = self.tool(&tool(name));
+            entry.1 = if sizes_add {
+                entry.1.saturating_add(*size)
+            } else {
+                *size
+            };
+            entry.2 = entry.2.saturating_add(*loaded);
+        }
+    }
+
+    /// Rows in wire shape, sorted by (window, part, tool, command, file type, model).
+    pub(crate) fn wire_rows(&self) -> Vec<WireRow<'_>> {
+        let mut rows: Vec<WireRow<'_>> = (self.windows.iter())
+            .flat_map(|(w, keyed)| keyed.iter().map(move |(k, m, c)| WireRow(*w, k, m, c)))
+            .filter(|row| *row.3 != [0; 11])
+            .collect();
+        rows.sort_unstable_by_key(|row| (row.0, row.1, row.2));
+        rows
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = self.windows.capacity() * size_of::<(i64, WindowRows)>()
+            + self.tools.capacity() * size_of::<(Box<str>, u64, u64)>()
+            + self
+                .tools
+                .iter()
+                .map(|(name, ..)| name.len())
+                .sum::<usize>();
+        for (_, rows) in &self.windows {
+            bytes += rows.capacity() * size_of::<(Key, Model, Cells)>();
+            for (key, model, _) in rows {
+                bytes += key.heap_bytes() + model.as_deref().map_or(0, str::len);
+            }
+        }
+        bytes
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Usage {
+    pub(crate) input: Option<u64>,
+    pub(crate) output: Option<u64>,
+    pub(crate) thinking: Option<u64>,
+}
+
+/// What the transcript itself says about how a call ended. Nothing is
+/// inferred from output text or an exit code.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum CallStatus {
+    /// No statement either way.
+    #[default]
+    Unknown,
+    Ok,
+    Failed,
+}
+
+// `Row::n`: tokens placed, tokens times the request that placed them, reads
+// already credited, and whether a call was already credited.
+const PLACED: usize = 0;
+const WEIGHTED: usize = 1;
+const READ: usize = 2;
+const CALLED: usize = 3;
+// `Row::held`, credited to the next request, and where each lands.
+const HELD: [usize; 6] = [CALLS, FAILED, CUT, HIDDEN, UNKNOWN, IMAGES];
+// `Row::split`: lengths the next measured growth is shared by.
+// Frozen at request start until its input is known.
+const INCOMING: usize = 0;
+const PREVIOUS_REPLY: usize = 1;
+// Items arriving after that boundary belong to the next split.
+const WAITING: usize = 2;
+const REPLY: usize = 3;
+
+/// One key of the open window. Saved as arrays under short names: it is
+/// written for every open file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Row {
+    k: Key,
+    n: [u64; 4],
+    #[serde(default, skip_serializing_if = "is_zero")]
+    held: [u64; 6],
+    #[serde(default, skip_serializing_if = "is_unset")]
+    split: [Option<u64>; 4],
+}
+
+fn is_zero(held: &[u64; 6]) -> bool {
+    *held == [0; 6]
+}
+
+fn is_unset(split: &[Option<u64>; 4]) -> bool {
+    split.iter().all(Option::is_none)
+}
+
+fn day_sums(out: &mut Vec<DaySums>, day: Day) -> &mut DaySums {
+    let new = || DaySums {
+        day,
+        ..DaySums::default()
+    };
+    slot(out, |sums| sums.day == day, new)
+}
+
+fn bump(slot: &mut u64, by: u64) {
+    *slot = slot.saturating_add(by);
+}
+
+/// One context window: from the session's start or a compaction to the next
+/// compaction or the last line.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Window {
+    /// Unix milliseconds of the first request: the window's name.
+    start: i64,
+    latest: Option<i64>,
+    /// Day and model of the current request.
+    day: Day,
+    model: Model,
+    requests: u64,
+    measured: bool,
+    last_input: Option<u64>,
+    output: Option<u64>,
+    thinking: Option<u64>,
+    previous_output: Option<u64>,
+    previous_thinking: Option<u64>,
+    rows: Vec<Row>,
+    /// Listed tools: name, definition size, already counted as loaded.
+    tools: Vec<(Box<str>, u64, bool)>,
+    tools_changed: bool,
+    /// Items in each `Row::split` slot this step, and whether the one item
+    /// there is a cell whose inner outputs were all found whole.
+    items: [u64; 4],
+    whole: [bool; 4],
+    /// The first key held in each `Row::split` slot this step.
+    first: [Option<usize>; 4],
+    /// The latest day a request may be credited to (the server's day plus
+    /// one). Set by the reader on every read; never saved.
+    #[serde(skip)]
+    day_limit: Option<Day>,
+    /// Credited and not yet taken by `drain`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    out: Vec<DaySums>,
+}
+
+fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.into_iter().chain(b).reduce(u64::saturating_add)
+}
+
+impl Window {
+    fn index(&mut self, key: Key) -> usize {
+        if let Some(index) = self.rows.iter().position(|row| row.k == key) {
+            return index;
+        }
+        self.rows.push(Row {
+            k: key,
+            n: [0; 4],
+            held: [0; 6],
+            split: [None; 4],
+        });
+        self.rows.len() - 1
+    }
+
+    fn head(&mut self, slot: usize, by: u64) {
+        bump(&mut day_sums(&mut self.out, self.day).head[slot], by);
+    }
+
+    /// A request to the model starts. `model` of `None` keeps the previous
+    /// request's model; a line with no time uses the latest time seen.
+    pub(crate) fn reply_starts(&mut self, ts_ms: Option<i64>, model: Option<&str>) {
+        let output = self.output.take();
+        let thinking = self.thinking.take();
+        self.note_time(ts_ms);
+        let at = ts_ms.or(self.latest).unwrap_or(0);
+        if self.requests == 0 {
+            self.start = at.max(1);
+        } else if self.measured {
+            self.previous_output = output;
+            self.previous_thinking = thinking;
+        } else {
+            // The next growth also holds the reply before this one.
+            self.head(UNMEASURED, 1);
+            self.previous_output = self
+                .previous_output
+                .zip(output)
+                .map(|(a, b)| a.saturating_add(b));
+            self.previous_thinking =
+                Some(add(self.previous_thinking, thinking).unwrap_or_default());
+        }
+        // Time never runs backwards inside a file's count, and never runs
+        // past the day limit.
+        let day = at.div_euclid(DAY_MS).clamp(0, i64::from(Day::MAX));
+        let day = Day::try_from(day).unwrap_or(Day::MAX);
+        let day = self
+            .day_limit
+            .map_or(day, |last| day.min(last))
+            .max(self.day);
+        let model = model.filter(|model| self.model.as_deref() != Some(*model));
+        if self.requests > 0 && (day != self.day || model.is_some()) {
+            self.credit_reads();
+        }
+        self.day = day;
+        if let Some(model) = model {
+            self.model = Some(model.into());
+        }
+        self.requests += 1;
+        self.measured = false;
+        self.head(REQUESTS, 1);
+        if self.requests == 1 {
+            self.head(STARTED, 1);
+        }
+        self.credit_items(true);
+        for (to, from) in [(INCOMING, WAITING), (PREVIOUS_REPLY, REPLY)] {
+            // An empty slot moves nothing: a whole cell already waiting stays whole.
+            let moved = take(&mut self.items[from]);
+            if moved > 0 {
+                self.whole[to] = take(&mut self.whole[from]);
+            }
+            self.items[to] += moved;
+            self.first[to] = self.first[to].or(take(&mut self.first[from]));
+        }
+        for row in &mut self.rows {
+            row.split[INCOMING] = add(row.split[INCOMING], row.split[WAITING].take());
+            row.split[PREVIOUS_REPLY] = add(row.split[PREVIOUS_REPLY], row.split[REPLY].take());
+        }
+    }
+
+    pub(crate) fn note_time(&mut self, ts_ms: Option<i64>) {
+        self.latest = self.latest.max(ts_ms);
+    }
+
+    /// The limit only rises: a lower one later never undoes a day credited.
+    pub(crate) fn limit_day(&mut self, last: Day) {
+        self.day_limit = Some(self.day_limit.map_or(last, |known| known.max(last)));
+    }
+
+    /// The current request may repeat an earlier one (the shared replay
+    /// check flagged it). It stays counted; its day says so.
+    pub(crate) fn suspect_request(&mut self) {
+        self.head(SUSPECT, 1);
+    }
+
+    /// Before the first reply the next item also needs a request boundary.
+    pub(crate) fn current_reply_measured(&self) -> bool {
+        self.requests == 0 || self.measured
+    }
+
+    pub(crate) fn measured(&mut self, usage: Usage) {
+        if self.requests == 0 {
+            return;
+        }
+        self.output = self.output.max(usage.output);
+        self.thinking = self.thinking.max(usage.thinking);
+        let Some(input) = usage.input.filter(|_| !self.measured) else {
+            return;
+        };
+        self.measured = true;
+        // A key's length on this step is never above what the step grew;
+        // when input went down, no key gains length.
+        let cap = match self.last_input {
+            None => input,
+            Some(last) => input.saturating_sub(last),
+        };
+        match self.last_input.replace(input) {
+            None => {
+                self.head(START_INPUT, input);
+                self.place_part("opening", input);
+            }
+            Some(last) if input < last => self.head(REMOVED, last - input),
+            Some(last) => self.growth(input - last),
+        }
+        self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING]);
+    }
+
+    /// Lengths land on the request that measured them, capped at `cap`; at
+    /// the window's end, on its last request, uncapped.
+    fn credit_lengths(&mut self, cap: u64, slots: &[usize]) {
+        let today = day_sums(&mut self.out, self.day);
+        for &slot in slots {
+            self.items[slot] = 0;
+            self.whole[slot] = false;
+            self.first[slot] = None;
+        }
+        for row in &mut self.rows {
+            let length = slots.iter().filter_map(|&slot| row.split[slot].take());
+            let length = length.fold(0, u64::saturating_add).min(cap);
+            if length > 0 {
+                bump(
+                    &mut today.cells(self.start, &row.k, &self.model)[LENGTH],
+                    length,
+                );
+            }
+        }
+    }
+
+    fn place(&mut self, index: usize, tokens: u64, exact: bool) {
+        if tokens == 0 {
+            return;
+        }
+        let row = &mut self.rows[index];
+        bump(&mut row.n[PLACED], tokens);
+        bump(&mut row.n[WEIGHTED], tokens.saturating_mul(self.requests));
+        let cells = day_sums(&mut self.out, self.day).cells(self.start, &row.k, &self.model);
+        bump(&mut cells[TOKENS], tokens);
+        if exact {
+            bump(&mut cells[EXACT], tokens);
+        }
+    }
+
+    fn place_part(&mut self, part: &str, tokens: u64) {
+        let index = self.index(Key::part(part));
+        self.place(index, tokens, true);
+    }
+
+    fn growth(&mut self, growth: u64) {
+        let Some(output) = self.previous_output else {
+            self.split(growth, &[PREVIOUS_REPLY, INCOMING], false);
+            return;
+        };
+        let reserved = output.min(growth);
+        let thinking = self.previous_thinking.unwrap_or_default().min(reserved);
+        if thinking > 0 {
+            self.place_part("thinking", thinking);
+        }
+        self.split(reserved - thinking, &[PREVIOUS_REPLY], true);
+        self.split(growth - reserved, &[INCOMING], false);
+    }
+
+    /// Shares `total` over the rows by the lengths in `slots`. When every
+    /// length is zero the first key that entered this step takes it all.
+    /// Exact when one key entered (length 0 included), or the step's one
+    /// item was a cell read off whole.
+    fn split(&mut self, total: u64, slots: &[usize], reply: bool) {
+        if total == 0 {
+            return;
+        }
+        let weight = |row: &Row| {
+            slots
+                .iter()
+                .filter_map(|&slot| row.split[slot])
+                .fold(0, u64::saturating_add)
+        };
+        let weights: Vec<u64> = self.rows.iter().map(weight).collect();
+        let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
+        let whole = items == 1 && slots.iter().any(|&slot| self.whole[slot]);
+        let entered = |row: &&Row| slots.iter().any(|&slot| row.split[slot].is_some());
+        let exact = self.rows.iter().filter(entered).count() == 1 || whole;
+        if weights.iter().all(|&weight| weight == 0) {
+            match slots.iter().find_map(|&slot| self.first[slot]) {
+                Some(index) => self.place(index, total, exact),
+                None if reply => self.place_part("reply_text", total),
+                None => self.head(UNPLACED, total),
+            }
+            return;
+        }
+        for (index, tokens) in split_tokens(total, &weights).into_iter().enumerate() {
+            self.place(index, tokens, exact);
+        }
+    }
+
+    /// Text the model wrote: it enters with the next request.
+    pub(crate) fn reply_item(&mut self, key: Key, length: u64) {
+        self.items[REPLY] += 1;
+        self.hold(key, length, REPLY);
+    }
+
+    /// Anything else that entered since the last request.
+    pub(crate) fn entered(&mut self, key: Key, length: u64) {
+        self.items[WAITING] += 1;
+        self.hold(key, length, WAITING);
+    }
+
+    fn hold(&mut self, key: Key, length: u64, slot: usize) -> &mut Row {
+        self.whole[slot] = false;
+        let index = self.index(key);
+        self.first[slot].get_or_insert(index);
+        let row = &mut self.rows[index];
+        row.split[slot] = add(row.split[slot], Some(length));
+        row
+    }
+
+    /// Every share contributes length, but only the first carries the call.
+    /// `whole`: the shares are inner outputs each found whole in the result.
+    pub(crate) fn tool_result(
+        &mut self,
+        shares: impl IntoIterator<Item = (Key, u64)>,
+        status: CallStatus,
+        hidden: Option<u64>,
+        whole: bool,
+        images: u64,
+    ) {
+        self.items[WAITING] += 1;
+        for (i, (key, length)) in shares.into_iter().enumerate() {
+            let row = self.hold(key, length, WAITING);
+            if i == 0 {
+                let call = [
+                    1,
+                    u64::from(status == CallStatus::Failed),
+                    u64::from(hidden.is_some()),
+                    hidden.unwrap_or_default(),
+                    u64::from(status == CallStatus::Unknown),
+                    images,
+                ];
+                for (held, by) in row.held.iter_mut().zip(call) {
+                    bump(held, by);
+                }
+            }
+        }
+        self.whole[WAITING] = whole;
+    }
+
+    /// The tools the product says are loaded, with each definition's size.
+    /// The same name twice adds up.
+    pub(crate) fn tool_list(&mut self, list: impl IntoIterator<Item = (Box<str>, u64)>) {
+        let mut named: Vec<(Box<str>, u64)> = Vec::new();
+        for (name, size) in list {
+            match named.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, total)) => bump(total, size),
+                None => named.push((name, size)),
+            }
+        }
+        for (name, size) in named {
+            match self.tools.iter_mut().find(|(known, ..)| *known == name) {
+                Some(entry) if entry.1 == size => continue,
+                Some(entry) => entry.1 = size,
+                None => self.tools.push((name, size, false)),
+            }
+            self.tools_changed = true;
+        }
+    }
+
+    /// What entered since the last request is credited to this one (or, at
+    /// the window's end, to the last one, which never carried it).
+    fn credit_items(&mut self, carried: bool) {
+        let today = day_sums(&mut self.out, self.day);
+        for row in &mut self.rows {
+            if row.held == [0; 6] {
+                continue;
+            }
+            let cells = today.cells(self.start, &row.k, &self.model);
+            if row.held[CALLS] > 0 && row.n[CALLED] == 0 {
+                row.n[CALLED] = 1;
+                if carried {
+                    cells[FIRST] = self.requests;
+                }
+            }
+            for (held, slot) in row.held.iter_mut().zip(HELD) {
+                bump(&mut cells[slot], take(held));
+            }
+        }
+        if take(&mut self.tools_changed) {
+            for (name, size, counted) in &mut self.tools {
+                let entry = today.tool(name);
+                entry.1 = *size;
+                entry.2 += u64::from(!take(counted));
+                *counted = true;
+            }
+        }
+    }
+
+    /// Every request after the one that placed tokens read them again.
+    fn credit_reads(&mut self) {
+        for row in &mut self.rows {
+            let reads = self
+                .requests
+                .saturating_mul(row.n[PLACED])
+                .saturating_sub(row.n[WEIGHTED]);
+            if reads > row.n[READ] {
+                let cells =
+                    day_sums(&mut self.out, self.day).cells(self.start, &row.k, &self.model);
+                bump(&mut cells[READS], reads - row.n[READ]);
+                row.n[READ] = reads;
+            }
+        }
+    }
+
+    /// The window ends here without a compaction (its file went idle).
+    pub(crate) fn close(&mut self) {
+        if self.requests == 0 {
+            return;
+        }
+        if !take(&mut self.measured) {
+            self.head(UNMEASURED, 1);
+        }
+        self.measured = true;
+        self.credit_items(false);
+        self.credit_lengths(u64::MAX, &[PREVIOUS_REPLY, INCOMING, WAITING, REPLY]);
+        self.credit_reads();
+    }
+
+    /// The window was compacted; the next one starts empty. `input` is the
+    /// size the product reports for the compacted window, when it does.
+    pub(crate) fn compacted(&mut self, input: Option<u64>, ts_ms: Option<i64>) {
+        if input.is_some() {
+            self.reply_starts(ts_ms, None);
+            self.measured(Usage {
+                input,
+                ..Usage::default()
+            });
+        }
+        self.note_time(ts_ms);
+        if self.requests > 0 {
+            self.head(COMPACTIONS, 1);
+            self.head(COMPACTION_INPUT, self.last_input.unwrap_or_default());
+        }
+        self.close();
+        *self = Self {
+            latest: self.latest,
+            day: self.day,
+            model: self.model.take(),
+            day_limit: self.day_limit,
+            out: take(&mut self.out),
+            ..Self::default()
+        };
+    }
+
+    /// The smaller form kept between passes: reads due are credited, and a
+    /// key with nothing waiting keeps only its key, tokens placed and whether
+    /// it was called. The last measured input and replies stay, so the next
+    /// growth is measured from them. Counts never change.
+    pub(crate) fn idle(&mut self) {
+        if self.requests > 0 {
+            self.credit_reads();
+        }
+        for row in &mut self.rows {
+            row.n[WEIGHTED] = self.requests.saturating_mul(row.n[PLACED]);
+            row.n[READ] = 0;
+        }
+    }
+
+    /// Takes what was credited since the last call, reads included.
+    pub(crate) fn drain(&mut self) -> Vec<DaySums> {
+        if self.requests > 0 {
+            self.credit_reads();
+        }
+        take(&mut self.out)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.rows.capacity() * size_of::<Row>()
+            + self
+                .rows
+                .iter()
+                .map(|row| row.k.heap_bytes())
+                .sum::<usize>()
+            + self.tools.capacity() * size_of::<(Box<str>, u64, bool)>()
+            + self
+                .tools
+                .iter()
+                .map(|(name, ..)| name.len())
+                .sum::<usize>()
+            + self.model.as_deref().map_or(0, str::len)
+            + self.out.capacity() * size_of::<DaySums>()
+            + self.out.iter().map(DaySums::heap_bytes).sum::<usize>()
+    }
+}
+
+/// `total` split in proportion to `weights`, summing to `total` exactly
+/// (largest remainders first, earlier shares on ties). All weights zero: the
+/// first share takes everything.
+pub(crate) fn split_tokens(total: u64, weights: &[u64]) -> Vec<u64> {
+    let sum: u128 = weights.iter().map(|weight| u128::from(*weight)).sum();
+    if sum == 0 {
+        let mut even = vec![0; weights.len()];
+        if let Some(first) = even.first_mut() {
+            *first = total;
+        }
+        return even;
+    }
+    let mut shares: Vec<u64> = Vec::with_capacity(weights.len());
+    let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(weights.len());
+    for (index, weight) in weights.iter().enumerate() {
+        let exact = u128::from(total) * u128::from(*weight);
+        shares.push((exact / sum) as u64);
+        remainders.push((exact % sum, index));
+    }
+    let mut left = total - shares.iter().sum::<u64>();
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    for (_, index) in remainders {
+        if left == 0 {
+            break;
+        }
+        shares[index] += 1;
+        left -= 1;
+    }
+    shares
+}
+
+#[cfg(test)]
+mod tests;

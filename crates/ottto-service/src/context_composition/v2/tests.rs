@@ -19,6 +19,7 @@ use super::decode::{claude_never_counted, codex_never_counted, content_chars_and
 use super::file::{new_parse_state, read_lines, LineSink, LineStats, Names, Source};
 use super::harvest::{begin_run, run_source, Run, SourceStats};
 use super::reader::{LineEvent, LineReader};
+use super::replay::ReplayWatch;
 use super::scope::{load_scope, scope_path, ScopeInfo, ScopeResolver};
 use super::upload::{UploadReceipt, UploadTarget, Uploader};
 use super::*;
@@ -106,6 +107,7 @@ impl Reading {
             state = StoredParse::from_state(&state).into_state().unwrap();
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
+                replay_seed: None,
                 sink: Sink {
                     base: &base,
                     agg: &mut self.agg,
@@ -123,6 +125,10 @@ impl Reading {
                         repository_hash: None,
                     },
                     None => Names::Raw,
+                },
+                replay: match source {
+                    Source::Claude => ReplayWatch::before(&File::open(path).unwrap(), offset).0,
+                    Source::Codex => ReplayWatch::default(),
                 },
             };
             let file = File::open(path).unwrap();
@@ -715,6 +721,7 @@ impl Uploader for Capture {
 }
 
 struct Env {
+    clock: window_upload::PassClock,
     root: PathBuf,
     state: PathBuf,
     workspace: PathBuf,
@@ -733,10 +740,11 @@ impl Env {
     /// No state yet: the test's first run is the install.
     fn uninstalled(name: &str) -> Self {
         let root = scratch(name);
-        let state = root.join("state");
+        let state = harvest::state_dir(&root);
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         Self {
+            clock: Default::default(),
             root: root.join("transcripts"),
             state,
             workspace,
@@ -797,6 +805,7 @@ impl Env {
         resolver: &mut dyn ScopeResolver,
     ) -> SourceStats {
         let mut run = Run {
+            clock: &self.clock,
             start_verdicts: crate::snapshots::start_verdict_store::load(
                 &self.state,
                 "synthetic-destination",
@@ -1125,6 +1134,7 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
         );
         let mut resolver = FolderResolver::default();
         let mut run = Run {
+            clock: &Default::default(),
             state_dir: env.state.clone(),
             now: born,
             deadline,
@@ -1897,6 +1907,7 @@ fn scope_key_is_stable_across_worktrees() {
     let now = base_now();
     let run = |now: OffsetDateTime, resolver: &mut dyn ScopeResolver| {
         let mut run = Run {
+            clock: &Default::default(),
             start_verdicts: Default::default(),
             state_dir: state.clone(),
             now,
@@ -2370,6 +2381,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
     let run = |now: OffsetDateTime| {
         let mut resolver = super::scope::GitScopeResolver;
         let mut run = Run {
+            clock: &Default::default(),
             start_verdicts: Default::default(),
             state_dir: state.clone(),
             now,
@@ -2598,7 +2610,7 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
         )
     };
     for n in 4096..5000 {
-        state.open_call(format!("c{n:05}").into(), class());
+        state.open_call(format!("c{n:05}").into(), class(), false);
     }
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
     assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));
@@ -4469,9 +4481,12 @@ fn shard_checkpoint_and_scope_hashes_keep_their_stored_values() {
 mod session_ids_and_openings;
 
 mod claude_copies;
+mod claude_replays;
 mod codex_compaction;
 mod details;
 mod fixture_readings;
 mod full_reads;
 mod runs;
 mod upload_policy_tests;
+
+mod counting;
