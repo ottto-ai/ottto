@@ -17,7 +17,7 @@ use serde_json::json;
 use serde_json::value::{to_raw_value, RawValue};
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -1333,7 +1333,10 @@ pub(super) struct Receipt {
     invalid_build: Option<String>,
     withheld: bool,
     folder: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Detect a legacy cache without retaining its pieces.
+    #[serde(default, rename = "frozen", skip_serializing)]
+    legacy: Option<serde::de::IgnoredAny>,
+    #[serde(skip)]
     frozen: Vec<Box<RawValue>>,
 }
 
@@ -1366,19 +1369,6 @@ impl Gate {
 }
 
 impl Receipt {
-    // Frozen pieces are already compact JSON. Include brackets and separators
-    // for a present array. Empty arrays are omitted from the receipt.
-    pub(super) fn frozen_bytes(&self) -> u64 {
-        if self.frozen.is_empty() {
-            return 0;
-        }
-        1 + self
-            .frozen
-            .iter()
-            .map(|piece| piece.get().len() as u64 + 1)
-            .sum::<u64>()
-    }
-
     // Only complete revisions settle. A stale or expired revision is final
     // but is not evidence that the server has started serving these rows.
     fn answer(&mut self, results: &[Answer], pieces: usize, build: &str) -> bool {
@@ -1655,6 +1645,14 @@ impl SourceStats {
     }
 }
 
+fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
+    #[cfg(test)]
+    if tests::marker::FAIL_ACK.take() {
+        return Err(io::Error::other("receipt save"));
+    }
+    ack.save(file)
+}
+
 struct Delivery {
     ack: UploadAck,
     queue: Vec<(String, usize)>,
@@ -1665,7 +1663,7 @@ struct Delivery {
 struct Projections {
     prior: BTreeMap<String, Receipt>,
     sequence: u64,
-    frozen: bool,
+    bad_days: BTreeSet<String>,
     delivery: Delivery,
 }
 
@@ -1678,11 +1676,23 @@ impl Projections {
         key: &str,
         info: &ScopeInfo,
         stats: &mut SourceStats,
-    ) -> Result<(), ()> {
+    ) {
         let gate = sender.gate;
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
-            let prior = self.prior.remove(&id).unwrap_or_default();
+            if revision == 0
+                || self.delivery.ack.windows.contains_key(&id)
+                || self.bad_days.contains(&id)
+            {
+                // Exclude the first copy too, even if it was in another shard.
+                self.delivery.ack.windows.remove(&id);
+                self.delivery.held = true;
+                if self.bad_days.insert(id) {
+                    stats.count("bad_day", 1);
+                }
+                continue;
+            }
+            let prior = self.prior.get(&id).cloned().unwrap_or_default();
             let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
             if receipt.answered && receipt.revision == revision {
                 continue;
@@ -1694,44 +1704,24 @@ impl Projections {
                 self.delivery.held = true;
                 continue;
             }
-            // Rebuild even frozen readable pieces before a retry.
-            let withheld = gate.clock_unreadable || record.withheld || receipt.withheld;
-            let folder = sender.folders.as_ref().and_then(|p| p.transcript_id(file));
-            if receipt.revision != revision
-                || receipt.frozen.is_empty()
-                || receipt.withheld != withheld
-                || receipt.folder != folder
-            {
-                if !gate.fresh_hint {
-                    self.delivery.held = true;
-                    continue;
-                }
-                let last = receipt.wire_revision.unwrap_or(receipt.revision);
-                self.sequence = self
-                    .sequence
-                    .max(revision)
-                    .max(last.checked_add(1).ok_or(())?);
-                let mut next = Receipt {
-                    revision,
-                    wire_revision: Some(self.sequence),
-                    withheld,
-                    folder,
-                    ..Default::default()
-                };
-                let Ok(hidden) = next.freeze(record, sums, key, info) else {
-                    stats.count("oversize", 1);
-                    self.delivery.held = true;
-                    continue;
-                };
-                stats.count("nulled", hidden);
-                self.frozen = true;
-                *receipt = next;
-            }
+            let mut next = Receipt {
+                revision,
+                wire_revision: Some(self.sequence.max(revision)),
+                withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
+                folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
+                ..Default::default()
+            };
+            let Ok(hidden) = next.freeze(record, sums, key, info) else {
+                stats.count("oversize", 1);
+                self.delivery.held = true;
+                continue;
+            };
+            stats.count("nulled", hidden);
+            *receipt = next;
             self.delivery
                 .queue
                 .extend((0..receipt.frozen.len()).map(|i| (id.clone(), i)));
         }
-        Ok(())
     }
 }
 
@@ -1742,8 +1732,8 @@ struct Sender<'a> {
 }
 
 impl Sender<'_> {
-    // Stage an entire scope before changing either its receipts or the
-    // durable sequence. A damaged shard must never look like a removal.
+    // Visit all published shards before retiring receipts or reserving a
+    // revision. A damaged shard must never look like a removal.
     fn prepare(
         &self,
         run: &Run,
@@ -1752,18 +1742,26 @@ impl Sender<'_> {
         stats: &mut SourceStats,
     ) -> Result<Delivery, ()> {
         let path = scope_path(&run.state_dir, source, id);
-        let mut scope = super::scope::load_scope(&path, source, id)?.ok_or(())?;
+        let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
         let mut ack = UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default();
         // The existing committed marker is a scope-local sequence independent
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
         let marker = path.with_extension("committed");
-        let previous = read_json::<u64>(&marker)?.unwrap_or_default();
+        let previous = ack
+            .windows
+            .values()
+            .map(|a| a.wire_revision.unwrap_or(a.revision))
+            .fold(read_json::<u64>(&marker)?.ok_or(())?, u64::max);
+        // Retire cached pieces durably before any higher revision can be sent.
+        if ack.windows.values().any(|a| a.legacy.is_some()) {
+            stats.record_ack(save_receipts(&ack, &file).map_err(|_| ())?);
+        }
         let mut staged = Projections {
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
-            frozen: false,
+            bad_days: BTreeSet::new(),
             delivery: Delivery {
                 ack,
                 queue: Vec::new(),
@@ -1772,6 +1770,11 @@ impl Sender<'_> {
             },
         };
         let mut replacement = None;
+        // A retry has no saved projection to carry a clock failure's mask.
+        let mut labels = self.gate.clone();
+        if labels.clock_unreadable {
+            labels.labels_confirmed_at = None;
+        }
         for shard in scope.shards.keys().copied().collect::<Vec<_>>() {
             scope.load_shard(&path, shard)?;
             let mut masked = false;
@@ -1779,8 +1782,8 @@ impl Sender<'_> {
             for (key, cp) in &mut scope.files {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
-                    masked |= record.apply_labels(self.gate).map_err(|_| ())?;
-                    staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats)?;
+                    masked |= record.apply_labels(&labels).map_err(|_| ())?;
+                    staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats);
                 }
             }
             if masked {
@@ -1803,15 +1806,36 @@ impl Sender<'_> {
             scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
         }
         let mut delivery = staged.delivery;
+        if !staged.bad_days.is_empty() {
+            delivery
+                .queue
+                .retain(|(key, _)| !staged.bad_days.contains(key));
+        }
+        for (key, prior) in staged.prior {
+            if staged.bad_days.contains(&key) {
+                delivery.ack.windows.insert(key, prior);
+            } else if !delivery.ack.windows.contains_key(&key) {
+                delivery.dirty = true;
+            }
+        }
         delivery
             .ack
             .windows
             .retain(|_, receipt| receipt.revision != 0);
-        if staged.frozen {
-            stats.state_bytes += write_json(&marker, &staged.sequence).map_err(|_| ())?;
-            stats.record_ack(delivery.ack.save(&file).map_err(|_| ())?);
-        } else {
-            delivery.dirty = !staged.prior.is_empty();
+        if !delivery.queue.is_empty() {
+            #[cfg(test)]
+            if tests::marker::FAIL_MARKER.take() {
+                return Err(());
+            }
+            // Only surviving projections can raise the reservation.
+            let sequence = delivery
+                .queue
+                .iter()
+                .fold(staged.sequence, |seq, (key, _)| {
+                    seq.max(delivery.ack.windows[key].revision)
+                });
+            stats.state_bytes += write_json(&marker, &sequence).map_err(|_| ())?;
+            stats.count("reservations", 1);
         }
         Ok(delivery)
     }
@@ -1876,6 +1900,7 @@ pub(super) fn send(
     gate.restore_check(index);
     let pass = &index.gate;
     if !gate.same_pass(pass)
+        || !gate.fresh_hint
         || !gate.active()
         || !gate.recent()
         || gate.current.folders != pass.current.folders
@@ -1989,7 +2014,7 @@ pub(super) fn send(
             }
         }
         if delivery.dirty {
-            match delivery.ack.save(&ack_path(&run.state_dir, source, &id)) {
+            match save_receipts(&delivery.ack, &ack_path(&run.state_dir, source, &id)) {
                 Ok(write) => stats.record_ack(write),
                 Err(_) => {
                     stats.count("scope_failed", 1);

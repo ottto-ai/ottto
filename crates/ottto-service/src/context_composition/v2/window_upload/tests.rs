@@ -239,7 +239,7 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
     e.pass(true);
     assert_eq!(e.index.gate.epoch, 1);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert_eq!(
         e.relay.bodies[1]["units"][0]["tools"],
         json!([["visible_tool", 5, 1]])
@@ -1013,7 +1013,7 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
 }
 
 #[test]
-fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
+fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_only_the_marker() {
     use super::super::checkpoint::{IO_BYTES, SYNCED_DIRS};
     let now = 1_800_000_000_000_000_000;
     let dir = ScratchDir::new("clock-sync");
@@ -1036,12 +1036,7 @@ fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
     e.pass(true);
     let mark = saved_mark(&e.dir);
     for _ in 0..3 {
-        let before = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
-        assert_eq!(e.execute(false, Some(true)).0.state_bytes, 0);
-        assert_eq!(
-            super::super::checkpoint::IO_BYTES.with(|io| io.get().1),
-            before
-        );
+        marker::assert_marker_only(&mut e);
         assert_eq!(saved_mark(&e.dir), mark);
     }
 }
@@ -1371,7 +1366,7 @@ pub(super) fn before_transport(attempt: u32) {
 pub(super) fn body_prepared(run: &Run) {
     if LOGOUT.replace(false) {
         let ack = receipts(run, SOURCE, SCOPE);
-        assert!(!ack.windows.values().next().unwrap().frozen.is_empty());
+        assert!(ack.windows.is_empty());
         logout(&run.state_dir);
     }
 }
@@ -1498,6 +1493,7 @@ impl Example {
             .save_shard(&path, shard_id(KEY), 1, |_, _| {})
             .unwrap();
         save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+        write_json(&path.with_extension("committed"), &1u64).unwrap();
         index.scope_generations.insert(SCOPE.into(), 1);
         index.owed_windows.insert(SCOPE.into());
         let relay = Relay {
@@ -1848,7 +1844,7 @@ fn changed_stamp_masks_before_freezing() {
 }
 
 #[test]
-fn retry_resends_identical_pieces() {
+fn retry_resends_identical_rows_with_a_new_revision() {
     let mut e = Example::new(|r| {
         let mut s = rows(3, 5);
         s.windows[0].1[0].1 = Some("bad\nmodel".into());
@@ -1859,9 +1855,9 @@ fn retry_resends_identical_pieces() {
         .push_back(json!({"accepted":true,"results":[]}));
     assert_eq!(e.run(false).windows["nulled"], 1);
     let ack = e.ack();
-    assert!(!ack.windows.values().next().unwrap().answered);
-    assert!(!e.run(false).windows.contains_key("nulled"));
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    assert!(ack.windows.is_empty());
+    assert_eq!(e.run(false).windows["nulled"], 1);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(!e.relay.bodies[1].to_string().contains("bad"));
     assert!(e.ack().windows.values().next().unwrap().frozen.is_empty());
 }
@@ -1876,7 +1872,7 @@ fn owed_unit_retries_with_file_absent() {
     std::fs::remove_file(file).unwrap();
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert_eq!(
         e.relay.bodies[1]["contract"],
         "context_composition_session_days:v2"
@@ -1965,11 +1961,14 @@ fn split_pieces_share_revision_and_resend_whole() {
         assert_eq!(u["piece"], i);
         assert_eq!(u.get("pieces").is_some(), i == 0);
     }
-    assert!(!e.ack().windows.values().next().unwrap().answered);
+    assert!(e.ack().windows.is_empty());
     assert!(e.pass(true));
-    assert_eq!(e.relay.bodies, first);
+    assert_eq!(e.relay.bodies.len(), first.len());
+    for (original, retry) in first.iter().zip(&e.relay.bodies) {
+        marker::assert_retry(original, retry);
+    }
     assert!(!e.pass(true));
-    assert_eq!(e.relay.bodies, first);
+    assert_eq!(e.relay.bodies.len(), first.len());
 }
 
 fn days(r: &mut Record) {
@@ -2192,6 +2191,7 @@ fn model_ids_follow_the_shared_list() {
     }
 }
 
+pub(in crate::context_composition::v2) mod marker;
 mod readers;
 mod vectors;
 mod write_bytes;
@@ -2205,6 +2205,7 @@ fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
         .save_shard(&path, shard_id(KEY), 1, |_, _| {})
         .unwrap();
     save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+    assert!(mark_committed(&path, 1, &mut SourceStats::default()));
     e.index.scope_generations.insert(id.into(), 1);
     e.index.owed_windows.insert(id.into());
 }
@@ -2419,11 +2420,35 @@ fn split_timeout_keeps_details_until_complete() {
     e.relay.fail_after = Some(1);
     assert!(e.pass(true));
     assert_eq!(e.relay.bodies.len(), 1);
-    assert!(!e.ack().windows.values().next().unwrap().answered);
+    assert!(e.ack().windows.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+
+    // The next pass starts a fresh revision, even for the first POST
+    // whose pieces reached the server before the timeout.
     e.relay.fail_after = None;
     assert!(e.pass(true));
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
+    let pieces: Vec<_> = e.relay.bodies[1..]
+        .iter()
+        .flat_map(|body| body["units"].as_array().unwrap())
+        .collect();
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces[0]["pieces"], pieces.len());
+    for (i, piece) in pieces.iter().enumerate() {
+        assert_eq!(piece["piece"], i);
+        assert_eq!(piece["revision"], pieces[0]["revision"]);
+    }
+    let ack = e.ack();
+    let receipt = ack.windows.values().next().unwrap();
+    assert!(receipt.answered && receipt.revision == 7);
+    let uploads = &e.relay.compositions;
+    assert!(uploads.last().unwrap().get("sessions_7d").is_some());
+
+    let posts = e.relay.bodies.len();
     assert!(!e.pass(true));
+    let uploads = &e.relay.compositions;
+    assert!(uploads.last().unwrap().get("sessions_7d").is_none());
+    assert_eq!(e.relay.bodies.len(), posts);
 }
 
 #[test]
@@ -2561,22 +2586,18 @@ fn counted_writes_match_atomic_bytes_on_retry_and_refresh() {
         if pass == 3 {
             e.relay.status = 200;
         }
+        if pass == 1 {
+            marker::assert_marker_only(&mut e);
+            continue;
+        }
         let before = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         let stats = e.execute(false, Some(true)).0;
         let after = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         assert_eq!(stats.state_bytes, after - before);
-        if pass == 2 {
-            // The ordinary stale upload rewrites an existing frozen ack.
-            assert_eq!(stats.session_writes.ack_packed, stats.state_bytes);
-            assert!(stats.session_writes.frozen_uncompressed > 0);
-            assert!(stats.session_writes.receipts_uncompressed > 0);
-        }
-        if pass == 1 {
-            assert!(stats.session_days(SOURCE).contains(" feature_bytes=0 "));
-            assert_eq!(stats.state_bytes, 0);
-        } else {
-            assert!(stats.state_bytes > 0);
-        }
+        assert!(stats.state_bytes > 0);
+        assert_eq!(stats.session_writes.frozen_uncompressed, 0);
+        assert_eq!(stats.session_writes.ack_packed > 0, pass == 3);
+        assert_eq!(stats.session_writes.receipts_uncompressed > 0, pass == 3);
     }
     assert!(!e.run(false).windows.contains_key("scopes_loaded"));
 }
@@ -2615,7 +2636,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     assert_eq!(stats.files_read, 0);
     assert_eq!(stats.windows["scopes_loaded"], 1);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(read_json::<Index>(&path)
         .unwrap()
         .unwrap()

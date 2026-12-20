@@ -1,0 +1,326 @@
+//! Durable reservations, whole-scope loading and logical retries.
+use super::*;
+
+thread_local! {
+    pub(in crate::context_composition::v2::window_upload) static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
+    pub(in crate::context_composition::v2::window_upload) static FAIL_MARKER: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn assert_retry(first: &Value, retry: &Value) {
+    let mut normalized = retry.clone();
+    for (i, unit) in normalized["units"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let old = &first["units"][i]["revision"];
+        assert!(unit["revision"].as_u64().unwrap() > old.as_u64().unwrap());
+        unit["revision"] = old.clone();
+    }
+    assert_eq!(first, &normalized);
+}
+
+pub(super) fn assert_marker_only(e: &mut Example) {
+    use super::super::super::checkpoint::{IO_BYTES, SYNCED_DIRS};
+    let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+    let previous = read_json::<u64>(&marker).unwrap().unwrap();
+    SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
+    let before = IO_BYTES.with(|io| io.get().1);
+    let stats = e.execute(false, Some(true)).0;
+    let bytes = fs::metadata(&marker).unwrap().len();
+    assert_eq!(stats.state_bytes, bytes);
+    assert_eq!(IO_BYTES.with(|io| io.get().1) - before, bytes);
+    assert_eq!(
+        SYNCED_DIRS.with(|dirs| dirs.take()),
+        [marker.parent().unwrap().to_path_buf()]
+    );
+    assert_eq!(stats.session_writes.clock, 0);
+    assert_eq!(stats.session_writes.ack_packed, 0);
+    assert_eq!(stats.session_writes.frozen_uncompressed, 0);
+    assert_eq!(stats.session_writes.receipts_uncompressed, 0);
+    let reserved = read_json::<u64>(&marker).unwrap().unwrap();
+    assert!(reserved > previous);
+    assert_eq!(
+        e.relay.bodies.last().unwrap()["units"][0]["revision"],
+        reserved
+    );
+}
+
+fn saved_record(e: &Example) -> Record {
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    scope.load_shard(&path, shard_id(KEY)).unwrap();
+    scope.files.remove(KEY).unwrap().parse.counts.remove(0)
+}
+
+#[test]
+fn legacy_frozen_retry_rebuilds_above_every_wire_revision_and_strips_arrays() {
+    let mut e = Example::new(|r| {
+        r.units.insert(10, (7, rows(11000, 56)));
+    });
+    let key = format!("a/{}/10", saved_record(&e).generation);
+    let file = ack_path(&e.dir, SOURCE, SCOPE);
+    let mut legacy = json!(UploadAck::default());
+    legacy["windows"] = json!({
+        (key):{"answered":false,"revision":7,"wire_revision":7,"folder":null,"withheld":false,"invalid_build":null,"frozen":[{"old":true}]},
+        "a/other/11":{"answered":false,"revision":5,"wire_revision":99,"folder":null,"withheld":false,"invalid_build":"older"}
+    });
+    write_json(&file, &legacy).unwrap();
+    let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+    write_json(&marker, &8u64).unwrap();
+    e.relay.fail_after = Some(1);
+    e.run(false);
+    let first = &e.relay.bodies[0]["units"][0];
+    assert!(first["pieces"].as_u64().unwrap() > 1);
+    assert_eq!(first["revision"], 100);
+    assert_eq!(read_json::<u64>(&marker).unwrap(), Some(100));
+    assert!(!read_json::<Value>(&file)
+        .unwrap()
+        .unwrap()
+        .to_string()
+        .contains("frozen"));
+    e.relay.fail_after = None;
+    e.run(false);
+    assert_eq!(e.relay.bodies[1]["units"][0]["revision"], 101);
+    assert!(e.ack().windows.values().all(|a| a.answered));
+}
+
+#[test]
+fn missing_corrupt_or_exhausted_marker_stops_posts() {
+    for bytes in [None, Some("{"), Some("18446744073709551615")] {
+        let mut e = Example::new(|_| {});
+        let path = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+        if let Some(value) = bytes {
+            fs::write(&path, value).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(e.run(false).windows["scope_failed"], 1);
+        assert!(e.index.owed_windows.contains(SCOPE));
+        assert!(e.relay.bodies.is_empty());
+    }
+}
+
+#[test]
+fn marker_write_failure_keeps_debt_without_a_post() {
+    let mut e = Example::new(|_| {});
+    FAIL_MARKER.set(true);
+    assert_eq!(e.run(false).windows["scope_failed"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
+fn clock_failure_mask_survives_loss_of_the_final_ack() {
+    let mut e = Example::new(|r| {
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("private_tool".into(), 7, 1))
+    });
+    let path = e.dir.join(CLOCK_FILE);
+    let _ = fs::remove_file(&path);
+    std::os::unix::fs::symlink(CLOCK_FILE, &path).unwrap();
+    FAIL_ACK.set(true);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["scope_failed"], 1);
+    assert!(saved_record(&e).withheld);
+    fs::remove_file(&path).unwrap();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 2);
+    for body in &e.relay.bodies {
+        assert!(!body.to_string().contains("private_tool"));
+        assert_eq!(body["units"][0]["names_withheld"], true);
+    }
+}
+
+#[test]
+fn zero_revision_or_duplicate_unit_keeps_scope_owed_without_reserving() {
+    for duplicate in [false, true] {
+        for healthy in [false, true] {
+            let mut e = Example::new(|_| {});
+            let (_, mut state) = counted();
+            state.counts[0].generation = 10;
+            if duplicate {
+                // Neither copy may raise the marker for the healthy day.
+                state.counts[0].units.get_mut(&10).unwrap().0 = u64::MAX;
+                state.counts.push(state.counts[0].clone());
+            } else {
+                state.counts[0].units.get_mut(&10).unwrap().0 = 0;
+            }
+            if healthy {
+                let mut sibling = rows(1, 1);
+                sibling.day = 9;
+                state.counts[0].units.insert(9, (1, sibling));
+            }
+            rewrite_scope(&mut e, SCOPE, &state);
+            let mut prior = UploadAck::default();
+            if healthy {
+                prior.windows.insert(
+                    "a/10/10".into(),
+                    Receipt {
+                        revision: 1,
+                        wire_revision: Some(1),
+                        withheld: true,
+                        invalid_build: Some("previous-build".into()),
+                        ..Default::default()
+                    },
+                );
+                prior.save(&ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+            }
+            let stats = e.run(false);
+            assert_eq!(stats.windows["bad_day"], 1);
+            assert!(!stats.windows.contains_key("scope_failed"));
+            assert!(e.index.owed_windows.contains(SCOPE));
+            assert_eq!(e.relay.bodies.len(), usize::from(healthy));
+            let ack = e.ack();
+            assert_eq!(
+                ack.windows.len(),
+                prior.windows.len() + usize::from(healthy)
+            );
+            if healthy {
+                assert_eq!(
+                    json!(ack.windows["a/10/10"]),
+                    json!(prior.windows["a/10/10"])
+                );
+                let units = e.relay.bodies[0]["units"].as_array().unwrap();
+                assert_eq!(units.len(), 1);
+                assert_eq!(units[0]["day"], "1970-01-10");
+                assert!(ack.windows["a/10/9"].answered);
+            }
+            let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+            let reserved = 1 + u64::from(healthy);
+            assert_eq!(read_json::<u64>(&marker).unwrap(), Some(reserved));
+            e.run(false);
+            assert_eq!(e.relay.bodies.len(), usize::from(healthy));
+            assert_eq!(read_json::<u64>(&marker).unwrap(), Some(reserved));
+        }
+    }
+}
+
+#[test]
+fn failed_post_strips_legacy_pieces_once() {
+    let mut e = Example::new(|_| {});
+    hold_clock_above_passes(&e.dir);
+    e.relay.status = 500;
+    e.pass(true);
+    let file = ack_path(&e.dir, SOURCE, SCOPE);
+    let mut legacy = json!(e.ack());
+    let key = format!("a/{}/10", e.relay.bodies[0]["units"][0]["generation"]);
+    legacy["windows"] = json!({(key): {
+        "revision":1, "answered":false, "withheld":false,
+        "invalid_build":null, "folder":null, "frozen":[{"old":true}]
+    }});
+    write_json(&file, &legacy).unwrap();
+    let stats = e.execute(false, Some(true)).0;
+    assert!(stats.session_writes.ack_packed > 0);
+    assert!(!read_json::<Value>(&file)
+        .unwrap()
+        .unwrap()
+        .to_string()
+        .contains("frozen"));
+    assert_marker_only(&mut e);
+}
+
+#[test]
+fn failed_legacy_strip_skips_only_its_scope_before_reservation() {
+    let mut e = Example::new(|_| {});
+    let (_, state) = counted();
+    rewrite_scope(&mut e, "blocked", &state);
+    let path = ack_path(&e.dir, SOURCE, "blocked");
+    let mut ack = json!(UploadAck::default());
+    ack["windows"] = json!({"a/1/10":{
+        "revision":1,"wire_revision":12,"answered":false,"withheld":true,
+        "folder":null,"invalid_build":"previous","frozen":[{"old":true}]
+    }});
+    write_json(&path, &ack).unwrap();
+    FAIL_ACK.set(true);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["scope_failed"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+    assert!(e.index.owed_windows.contains("blocked"));
+    let marker = scope_path(&e.dir, SOURCE, "blocked").with_extension("committed");
+    assert_eq!(read_json::<u64>(&marker).unwrap(), Some(1));
+    assert_eq!(read_json::<Value>(&path).unwrap().unwrap(), ack);
+    e.run(false);
+    assert_eq!(e.relay.bodies[1]["units"][0]["revision"], 13);
+}
+
+#[test]
+fn owed_scope_reads_every_shard_without_totals() {
+    let mut e = Example::new(|r| r.generation = 41);
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    let other = (0..100)
+        .map(|i| format!("other-{i}.jsonl"))
+        .find(|k| shard_id(k) != shard_id(KEY))
+        .unwrap();
+    let id = shard_id(&other);
+    let (_, mut state) = counted();
+    state.counts[0].generation = 42;
+    scope.files.insert(other, checkpoint(&state));
+    scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
+    save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+    fs::remove_file(path.with_extension("totals.1.zst")).unwrap();
+    e.relay.live.as_mut().unwrap().labels_on_since = None;
+    e.run(false);
+    let units = e.relay.bodies[0]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 2);
+    for gen_id in [41, 42] {
+        assert!(units
+            .iter()
+            .any(|u| u["generation"] == gen_id && u["names_withheld"] == true));
+    }
+    assert!(!e.index.owed_windows.contains(SCOPE));
+    assert!(!e.run(false).windows.contains_key("scopes_loaded"));
+}
+
+#[test]
+fn previous_reader_loads_marker_and_metadata_only_receipt() {
+    #[derive(Deserialize, Serialize)]
+    struct PreviousReceipt {
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wire_revision: Option<u64>,
+        answered: bool,
+        invalid_build: Option<String>,
+        withheld: bool,
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        frozen: Vec<Box<RawValue>>,
+    }
+    #[derive(Deserialize, Serialize)]
+    struct PreviousAck {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        windows: BTreeMap<String, PreviousReceipt>,
+        #[serde(default)]
+        details_enabled: bool,
+        #[serde(default)]
+        names_enabled: Option<bool>,
+        generation: u64,
+        state_sha: String,
+        posted_at: i64,
+        destination: String,
+    }
+
+    let mut e = Example::new(|_| {});
+    e.run(false);
+    let path = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+    let reserved = read_json::<u64>(&path).unwrap().unwrap();
+    let file = ack_path(&e.dir, SOURCE, SCOPE);
+    let old = read_json::<PreviousAck>(&file).unwrap().unwrap();
+    let a = old.windows.values().next().unwrap();
+    assert!(a.answered && a.frozen.is_empty());
+    assert_eq!(a.wire_revision, Some(reserved));
+    assert_eq!(reserved, 2);
+}
