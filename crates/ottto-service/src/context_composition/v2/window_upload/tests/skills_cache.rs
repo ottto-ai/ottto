@@ -797,28 +797,78 @@ fn plain_hint_diagnostic_alone_neither_creates_a_day_nor_reopens_a_receipt() {
 }
 
 #[test]
-fn failed_hint_holds_frozen_rich_receipt() {
+fn stale_hint_keeps_late_diagnostic_owed_until_fresh_retry() {
+    let (_, mut s) = enabled();
+    let reason = change("late", "model_changed", 7);
+    let mut first = reason.clone();
+    first["message"]["diagnostics"] = Value::Null;
+    with_sink(|out| feed(out, &mut s, &first));
+    let mut s = save(&mut s, 1, 30);
     let mut e = Example::new(|_| {});
-    e.relay.live = Some(Hint {
+    rewrite_scope(&mut e, SCOPE, &s);
+    let rich = Hint {
         skills_cache: true,
         ..hint("a", 12)
-    });
-    e.relay.status = 500;
+    };
+    e.relay.live = Some(rich.clone());
     e.run(false);
-    let ack = e.ack();
-    let receipt = ack.windows.values().next().unwrap();
-    assert!(receipt.skills_cache && !receipt.frozen.is_empty());
-    assert_eq!(e.relay.bodies.len(), 1);
+    let first = &e.relay.bodies[0]["units"][0];
+    assert_eq!(first["cache_changes"], json!([]));
+    let revision = first["revision"].as_u64().unwrap();
+    assert!(e.ack().windows.values().next().unwrap().skills_cache);
+
+    // Reload the saved settings without a fresh hint, then finish the same reply.
     e.relay.live = None;
-    e.relay.status = 200;
-    e.run(false);
+    e.pass(true);
+    assert!(!e.index.gate.fresh_hint && e.index.gate.current.skills_cache);
+    e.index
+        .begin_counts(&mut s, Mode::Forward, 30, 60, None, 2, 101)
+        .unwrap();
+    with_sink(|out| feed(out, &mut s, &reason));
+    let s = save(&mut s, 2, 60);
+    assert!(s.counts[0].changed(2));
+    rewrite_scope(&mut e, SCOPE, &s);
+    assert_eq!(e.run(false).windows["fenced"], 1);
     assert_eq!(e.relay.bodies.len(), 1);
     assert!(e.index.owed_windows.contains(SCOPE));
-    let held = e.ack();
-    let saved = held.windows.values().next().unwrap();
-    assert!(saved.skills_cache && !saved.answered);
-    assert_eq!(saved.wire_revision, receipt.wire_revision);
-    assert_eq!(saved.frozen[0].get(), receipt.frozen[0].get());
+
+    e.relay.live = Some(rich);
+    e.run(false);
+    let updated = &e.relay.bodies[1]["units"][0];
+    assert!(updated["revision"].as_u64().unwrap() > revision);
+    assert_eq!(
+        updated["cache_changes"],
+        json!([["model_changed", 1, 7, 0]])
+    );
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn failed_hint_holds_rich_retry_at_reserved_revision() {
+    let mut e = Example::new(|_| {});
+    let rich = Hint {
+        skills_cache: true,
+        ..hint("a", 12)
+    };
+    e.relay.live = Some(rich.clone());
+    e.relay.status = 500;
+    e.run(false);
+    let path = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+    let reserved = read_json::<u64>(&path).unwrap().unwrap();
+    assert_eq!(e.relay.bodies[0]["units"][0]["revision"], reserved);
+    assert_eq!(e.relay.bodies[0]["units"][0]["cache_changes"], json!([]));
+    assert!(e.ack().windows.is_empty());
+
+    e.relay.live = None;
+    e.relay.status = 200;
+    assert_eq!(e.run(false).windows["fenced"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(e.index.owed_windows.contains(SCOPE));
+    assert_eq!(read_json::<u64>(&path).unwrap(), Some(reserved));
+
+    e.relay.live = Some(rich);
+    e.run(false);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
 }
 
 #[test]
@@ -841,18 +891,20 @@ fn flag_loss_rebuilds_rich_retry_merging_names() {
     });
     e.relay.status = 500;
     e.run(false);
-    let ack = e.ack();
-    let frozen = ack.windows.values().next().unwrap();
-    assert!(frozen.skills_cache && !frozen.answered && !frozen.frozen.is_empty());
+    assert!(e.ack().windows.is_empty());
     let rich = &e.relay.bodies[0]["units"][0];
     let revision = rich["revision"].as_u64().unwrap();
+    let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+    assert_eq!(read_json::<u64>(&marker).unwrap(), Some(revision));
     assert_eq!(rich["cache_changes"], json!([]));
     assert_eq!(rich["rows"].as_array().unwrap().len(), 2);
     e.relay.status = 200;
     e.relay.live = Some(hint("a", 12));
     let stats = e.run(false);
     assert!(!stats.windows.contains_key("refused"));
-    assert!(e.ack().windows.values().next().unwrap().answered);
+    let ack = e.ack();
+    let receipt = ack.windows.values().next().unwrap();
+    assert!(receipt.answered && !receipt.skills_cache && receipt.frozen.is_empty());
     let plain = &e.relay.bodies[1]["units"][0];
     assert!(plain["revision"].as_u64().unwrap() > revision);
     assert!(plain.get("cache_changes").is_none());

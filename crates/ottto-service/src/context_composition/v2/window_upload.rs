@@ -36,7 +36,8 @@ pub(super) struct Hint {
     labels_on_since: Option<i128>,
     at: i64,
     folders: bool,
-    #[serde(skip)]
+    // Retain the counting decision across failed fetches. Sending still needs a fresh hint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills_cache: bool,
 }
 
@@ -913,6 +914,7 @@ impl Gate {
                     gate.confirmed,
                     gate.day(destination),
                     gate.current.folders,
+                    gate.current.skills_cache,
                     gate.active(),
                 )
             };
@@ -1246,7 +1248,7 @@ impl Index {
         }
         let limit = gate.day(&r.destination) + 1;
         r.limit = Some(limit);
-        r.skills_cache = gate.claude && gate.fresh_hint && gate.current.skills_cache;
+        r.skills_cache = gate.claude && gate.current.skills_cache;
         r.clock_unreadable = gate.clock_unreadable;
         if let Some(w) = &mut r.window {
             w.limit_day(limit);
