@@ -62,6 +62,31 @@ impl Entry {
     }
 }
 
+// Only the list closes at request one: the text, memory and cut flag still
+// accept the first attachment until response one. A missing array on an
+// early attachment means not_recorded.
+pub(super) fn opening_fact(list: Option<&Vec<Value>>) -> OpeningFileState {
+    list.map(|files| Entry::fact(&files.iter().map(Entry::from_file).collect::<Vec<_>>()))
+        .unwrap_or_default()
+}
+
+/// Beside a start that is sent: the saved list (its own heap charge, outside
+/// the read budget), or a marker for a source that reports the list combined.
+pub(super) fn instruction_list(
+    fact: Option<OpeningFileState>,
+    codex: bool,
+) -> Option<Box<InstructionFiles>> {
+    (fact.is_some() || codex).then(|| InstructionFiles::pending(fact))
+}
+
+impl std::fmt::Debug for OpeningFileState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpeningFileState")
+            .field("reads", &self.reads)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InstructionFiles {
     state: &'static str,

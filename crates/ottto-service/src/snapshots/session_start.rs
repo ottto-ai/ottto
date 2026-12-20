@@ -42,7 +42,7 @@ mod catalog_replay;
 mod codex_full_tools;
 mod instruction_files;
 mod mcp_roster;
-use instruction_files::{Entry, InstructionFiles};
+use instruction_files::{instruction_list, opening_fact, InstructionFiles};
 
 pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, CatalogOpening};
 pub(crate) use mcp_roster::McpServerRow;
@@ -57,9 +57,8 @@ pub(crate) const MAX_OPENING_FILES: usize = 64;
 /// `start_config_fingerprint`: the first 16 hex digits of
 /// `context_file_counts::salted_content_hash` (64-hex SHA-256), copied exactly.
 const CONFIG_FINGERPRINT_LEN: usize = 16;
-/// Budget for matching text and tracking opening reads, calls and blobs.
-/// The ordered instruction list is charged separately in the heap model
-/// and grows with the attachment. Held instruction text (for path matching,
+/// Budget for matching text and opening reads, calls and blobs; the ordered
+/// instruction list is charged separately. Held instruction text (for path matching,
 /// 2x the largest seen) gets half; tracked files, calls, blobs and their keys
 /// share the other half, less 1 KiB for the inline state and small strings.
 /// Over budget a file only counts, a call goes unattributed and request 1's
@@ -536,14 +535,6 @@ struct OpeningFileState {
     chars: [u64; 2],
     client_loaded: [bool; 2],
     truncated: [bool; 2],
-}
-
-impl std::fmt::Debug for OpeningFileState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpeningFileState")
-            .field("reads", &self.reads)
-            .finish_non_exhaustive()
-    }
 }
 
 /// Index of an opening request (2 or 3) in per-request arrays.
@@ -1046,7 +1037,6 @@ impl SessionStartState {
         self.held_bytes = self
             .files
             .iter()
-            // The start list has its own heap charge, outside the read budget.
             .filter(|(key, _)| !key.is_empty())
             .map(|(key, file)| file_bytes(key, file))
             .sum::<usize>()
@@ -1135,9 +1125,6 @@ impl SessionStartState {
             Some("instructions") if responses == 0 && self.memory_units.is_none() => {
                 let list = attachment.get("files").and_then(Value::as_array);
                 let files = list.map_or(&[][..], Vec::as_slice);
-                // Only the list closes at request one. The text, memory and
-                // cut flag still accept the first attachment until response one.
-                let mut entries = (!self.parts_closed).then(|| Vec::with_capacity(files.len()));
                 let total = files
                     .iter()
                     .map(|file| str_at(file, "content").map_or(0, str::len) + 1)
@@ -1146,9 +1133,6 @@ impl SessionStartState {
                 let mut memory = 0;
                 let mut cut = false;
                 for file in files {
-                    if let Some(entries) = &mut entries {
-                        entries.push(Entry::from_file(file));
-                    }
                     let content = str_at(file, "content").unwrap_or("");
                     if str_at(file, "type") == Some("AutoMem") {
                         memory += units(content);
@@ -1156,10 +1140,8 @@ impl SessionStartState {
                     }
                     self.instructions_capped |= !push_capped(&mut held, content);
                 }
-                if let Some(entries) = entries {
-                    // A missing array on an early attachment means not_recorded.
-                    let fact = list.map(|_| Entry::fact(&entries)).unwrap_or_default();
-                    self.files.insert(String::new(), fact);
+                if !self.parts_closed {
+                    self.files.insert(String::new(), opening_fact(list));
                 }
                 self.instructions = Some(held);
                 self.memory_units = Some(memory);
@@ -2220,9 +2202,7 @@ impl SessionStartState {
         // Only beside a start that is sent without them: neither a chart
         // position, a token field nor roster-only evidence makes one.
         if start != SnapshotSessionStart::default() {
-            if instructions.is_some() || self.codex_prelude.is_some() {
-                start.instruction_files = Some(InstructionFiles::pending(instructions));
-            }
+            start.instruction_files = instruction_list(instructions, self.codex_prelude.is_some());
             // A later build's sealed start, kept opaque, is that build's to
             // state: this build sends no token field for it.
             if method == CODEX_PARTS_METHOD && self.codex_sealed_start.is_none() {
