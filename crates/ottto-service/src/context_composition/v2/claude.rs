@@ -328,8 +328,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
 
     if line_type == "attachment" {
-        let outer = serde_json::from_str::<Rendering>(text).ok();
-        let fields = (view.attachment, outer.map(|v| v.rendered));
+        let fields = (view.attachment, text);
         attachment(out, state, &ctx, fields, day, ts_secs, copied);
         return;
     }
@@ -436,7 +435,7 @@ fn attachment(
     out: &mut LineSink,
     state: &mut ParseState,
     ctx: &LineCtx,
-    (raw, outer): (Raw, Option<Raw>),
+    (raw, line): (Raw, &str),
     day: Day,
     ts: Option<i64>,
     copied: bool,
@@ -471,11 +470,12 @@ fn attachment(
         has_rendered,
     };
     // A measured opening can establish the file format even when it owns the weight.
-    let rendered = outer.and_then(rendered_chars);
+    let outer = serde_json::from_str::<Rendering>(line).ok();
+    let rendered = outer.as_ref().and_then(|v| rendered_chars(v.rendered));
     state.has_outer_rendering |= !copied && rendered.is_some();
     let cancelled = state.has_outer_rendering
         && !copied
-        && outer.is_some_and(|r| !r.is_present())
+        && outer.is_some_and(|v| !v.rendered.is_present())
         && att_type == "hook_cancelled"
         && att["command"].as_str().is_some_and(|s| !s.trim().is_empty())
         && att.as_object().is_some_and(|fields| {

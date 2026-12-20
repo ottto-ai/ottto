@@ -596,7 +596,12 @@ fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
     let mut first = reply("one", 10);
     first["message"]["model"] = json!("claude-opus-5-5");
     for role in [false, true] {
-        let cases = [(false, false, 128), (true, false, 130), (true, true, 132)];
+        let cases = [
+            (false, false, 128),
+            (false, true, 132),
+            (true, false, 130),
+            (true, true, 132),
+        ];
         for (text, rendered, length) in cases {
             let mut blocks = vec![image(PNG), image(PNG)];
             if text {
@@ -616,13 +621,29 @@ fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
             assert_eq!(row(&r, "by_you").2[2], length);
             assert_eq!(cell_sum(&r, 2), length);
             assert!(!json!(r).to_string().contains(PNG));
-            let (_, mut state) = enabled();
-            with_sink(|out| {
-                claude::handle_line(out, &mut state, first.to_string().as_bytes());
-                claude::handle_line(out, &mut state, line.to_string().as_bytes());
-                let bucket = out.sink.agg.days.values().next().unwrap();
-                assert_eq!((bucket.events, bucket.tokens, bucket.images), (1, length, 2));
-            });
+            // Only tool results carry calls and the optional session-day image cell.
+            assert_eq!(cell_sum(&r, 0), 0);
+            let rows = json!(r.wire_rows());
+            assert!(rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.as_array().unwrap().len() == 16));
+            // Without a window model, daily composition uses the per-image fallback.
+            for (mut state, expected) in [
+                (enabled().1, length),
+                (ParseState::default(), length - 128 + 2 * 520),
+            ] {
+                with_sink(|out| {
+                    claude::handle_line(out, &mut state, first.to_string().as_bytes());
+                    claude::handle_line(out, &mut state, line.to_string().as_bytes());
+                    let bucket = out.sink.agg.days.values().next().unwrap();
+                    assert_eq!(
+                        (bucket.events, bucket.tokens, bucket.images),
+                        (1, expected, 2)
+                    );
+                });
+            }
         }
     }
     let report = json!({"type":"attachment","attachment":{"type":"queued_command",
@@ -631,18 +652,22 @@ fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
     assert_eq!(row(&r, "background_reports").2[2], 64);
 }
 
+fn reminder_with_rendering(rendered: bool) -> Value {
+    let mut line = reminder();
+    if !rendered {
+        line.as_object_mut().unwrap().remove("rendered");
+    }
+    line
+}
+
 #[test]
 fn rendered_weights_conserve_both_windows_and_session_across_resume() {
     let measure = |rendered: bool, checkpoint: bool| {
-        let mut line = reminder();
-        if !rendered {
-            line.as_object_mut().unwrap().remove("rendered");
-        }
         let prompt = json!({"type":"user","message":{"content":"abcd"}});
         let lines = [
             reply("one", 100),
             prompt.clone(),
-            line,
+            reminder_with_rendering(rendered),
             reply("two", 500),
             json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"}),
             with(reply("c", 50), "timestamp", json!("2026-01-01T00:00:02Z")),
@@ -672,8 +697,10 @@ fn rendered_weights_conserve_both_windows_and_session_across_resume() {
     assert_eq!(row(&whole, "reminders").2[1], 320);
     assert_eq!(row(&fallback, "hook_output").2[2], 1);
     assert!(!json!(whole.wire_rows()).to_string().contains("hook_output"));
-    for sums in [fallback, whole, resumed] {
-        assert_eq!(sums.head[0], 4);
+    for (sums, exact) in [(fallback, 150), (whole, 250), (resumed, 250)] {
+        assert_eq!(sums.head, [4, 0, 2, 150, 1, 500, 0, 0, 0]);
+        assert_eq!(cell_sum(&sums, 3), 150);
+        assert_eq!(cell_sum(&sums, 9), exact);
         let windows: Vec<u64> = sums
             .windows
             .iter()
@@ -681,6 +708,61 @@ fn rendered_weights_conserve_both_windows_and_session_across_resume() {
             .collect();
         assert_eq!(windows, [500, 150]);
         assert_eq!(windows.iter().sum::<u64>(), 650);
+    }
+}
+
+#[test]
+fn cancellation_only_growth_stays_measured_without_crediting_a_later_hook_read() {
+    for (rendered, placed, unplaced, reads) in [(false, 150, 0, 200), (true, 50, 100, 100)] {
+        let mut first = reply("first", 50);
+        first["message"]["usage"]["output_tokens"] = json!(0);
+        let lines = [
+            reminder_with_rendering(rendered),
+            first,
+            cancelled(),
+            reply("second", 150),
+            reply("later", 150),
+        ];
+        let whole = read_since(
+            Source::Claude,
+            lines.iter().map(Value::to_string),
+            true,
+            CopiedMode::Own,
+            0,
+            1,
+            false,
+        );
+        assert_eq!(finish_claude(lines), whole);
+        assert_eq!(whole.head, [3, 0, 1, 50, 0, 0, unplaced, 0, 0]);
+        assert_eq!(cell_sum(&whole, 1), placed);
+        assert_eq!(cell_sum(&whole, 1) + whole.head[6], 150);
+        assert_eq!(cell_sum(&whole, 3), reads);
+        assert_eq!(cell_sum(&whole, 9), placed);
+        if rendered {
+            assert!(!json!(whole.wire_rows()).to_string().contains("hook_output"));
+        } else {
+            assert_eq!(&row(&whole, "hook_output").2[1..4], &[100, 1, 100]);
+        }
+    }
+}
+
+#[test]
+fn rendered_reminder_changes_a_tool_share_but_keeps_call_metadata() {
+    for (rendered, tool_tokens) in [(false, 50), (true, 20)] {
+        let mut call = bash();
+        call["message"]["usage"]["output_tokens"] = json!(10);
+        let r = finish_claude([
+            call,
+            result("abcd"),
+            reminder_with_rendering(rendered),
+            reply("second", 170),
+        ]);
+        let (key, _, cells) = row(&r, "git");
+        assert_eq!(key.1.as_deref(), Some("Bash"));
+        assert_eq!(key.2.as_deref(), Some("git status"));
+        assert_eq!(*cells, [1, tool_tokens, 1, 0, 0, 0, 0, 0, 2, 0, 0]);
+        assert_eq!(row(&r, "reminders").2[1], 100 - tool_tokens);
+        assert_eq!(cell_sum(&r, 1), 170);
     }
 }
 

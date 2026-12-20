@@ -11,7 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
-- Claude Code automatic additions now use the text shown to the model. Queued image prompts are sized per image. Measured totals stay the same.
+- Claude Code now estimates automatic additions from recorded text when the rendering is complete, supported and within size limits. It sizes queued images individually and skips some cancelled hooks with no output. Costs and measured input totals, including unplaced growth, stay the same.
 - For supported inline images and models, Claude Code and Codex now estimate
   image tokens from dimensions. In our sample, Claude Code image estimates
   averaged about 66% of the previous level. Measured token totals stay the same.

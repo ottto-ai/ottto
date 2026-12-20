@@ -490,9 +490,12 @@ pub(super) fn config_hash_v2(agent_source: &str) -> String {
         .map(|kind| kind.as_str())
         .collect::<Vec<_>>()
         .join(",");
-    let descriptor = format!(
+    let mut descriptor = format!(
         "chars_per_token={CHARS_PER_TOKEN};images=vision_v1;fallback=520/1040;bucket_tz={BUCKET_TIMEZONE};kinds={kinds};upload=changed_days"
     );
+    if agent_source == Source::Claude.label() {
+        descriptor += ";attachments=rendered_v1;queued=blocks_v1;skip=bare_hook_cancel_v1";
+    }
     sha256_hex(&[COUNTER_SOURCE, agent_source, COLLECTOR_VERSION, &descriptor])
 }
 
