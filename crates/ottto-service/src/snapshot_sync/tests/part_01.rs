@@ -290,6 +290,40 @@ fn cache_pending_head_lifecycle_survives_finish_and_targets_only_accepted_head()
     crate::snapshots::state_v2::close_removed_routes_for_test();
 }
 
+/// The walk gate's pending cache head counts: a headless row on an old file,
+/// the same row once its session holds a head, and a row whose file left the
+/// index.
+#[test]
+fn pending_head_counts_name_headless_rows_and_bound_the_file_age() {
+    let (index, item) = pending_head_index_item();
+    let mut progress = test_upload_progress();
+    assert!(progress.record_pending_cache_head(&item, &cache_head_file_groups(&index), true));
+    let modified = index.files["synthetic/deferred.jsonl"].modified_unix_seconds;
+    let counts = |headless: u64, hours: u64| {
+        serde_json::json!({
+            "pending_cache_heads_total": 1,
+            "pending_cache_heads_headless": headless,
+            "pending_cache_heads_oldest_unchanged_hours": hours,
+        })
+    };
+    assert_eq!(
+        progress.pending_head_counts(&index, modified + 49 * 3600 + 5),
+        counts(1, 49)
+    );
+    progress
+        .accepted_cache_heads
+        .insert(cache_session_key(&item.source_session_id), "e".repeat(64));
+    assert_eq!(
+        progress.pending_head_counts(&index, modified + 24 * 3600 - 1),
+        counts(0, 23)
+    );
+    assert_eq!(
+        progress.pending_head_counts(&ScanIndex::default(), modified + 49 * 3600),
+        counts(0, 0),
+        "a row whose file is not indexed has no age"
+    );
+}
+
 #[test]
 fn cache_pending_head_retirement_requires_exact_cache_body_not_ordinary_ack() {
     let (index, item) = pending_head_index_item();

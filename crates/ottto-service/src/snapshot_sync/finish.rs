@@ -111,6 +111,8 @@ use crate::local_resource_diagnostics::pass_outcomes;
 
 mod claude;
 mod steps;
+#[cfg(test)]
+pub(super) use steps::fit_host_dispatch;
 
 use self::steps::{
     fold_local_evidence, report_and_arm, retire_upload_progress, settle_pass_and_markers,

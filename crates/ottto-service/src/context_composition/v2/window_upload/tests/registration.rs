@@ -24,24 +24,24 @@ fn delayed_day_keeps_legacy_receipts_and_never_serializes_a_registration_id() {
         let mut stage = Projections {
             prior: old.windows,
             sequence: 12,
-            frozen: false,
+            bad_days: BTreeSet::new(),
+            owner_conflict: false,
+            held_days: BTreeMap::new(),
             delivery: Delivery {
                 ack: UploadAck::default(),
                 queue: vec![],
-                held: false,
+                owed: BTreeSet::new(),
                 dirty: false,
             },
         };
-        stage
-            .stage(
-                &sender,
-                &state.counts[0],
-                file,
-                KEY,
-                &info(),
-                &mut SourceStats::default(),
-            )
-            .unwrap();
+        stage.stage(
+            &sender,
+            &state.counts[0],
+            file,
+            KEY,
+            &info(),
+            &mut SourceStats::default(),
+        );
         assert!(!stage.delivery.queue.is_empty());
         stage.delivery.ack
     };

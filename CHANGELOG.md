@@ -8,3 +8,12 @@ This repository's history begins with the source of Ottto 0.1.262, unchanged.
 Earlier development history is not published here. Release version numbering
 continues across this boundary. Releases up to 0.1.262 can still be verified:
 see "Releases before 0.1.262" in docs/release-verification.md.
+
+## Unreleased
+
+- Codex now splits shared context growth by token count where available. Measured totals stay the same.
+- Claude Code now uses estimated token weights for ToolSearch results and images (in tool results, pasted, or in queued prompts) when dividing shared context growth. Measured input totals and costs stay the same.
+- Claude Code now estimates automatic additions from recorded text when the rendering is complete, supported and within size limits. It sizes queued images individually and skips some cancelled hooks with no output. Costs and measured input totals, including unplaced growth, stay the same.
+- For supported inline images and models, Claude Code and Codex now estimate
+  image tokens from dimensions. In our sample, Claude Code image estimates
+  averaged about 66% of the previous level. Measured token totals stay the same.

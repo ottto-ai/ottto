@@ -17,7 +17,7 @@
 //! One refused field would refuse the whole scope's upload every day.
 
 use super::super::measure::date_ymd;
-use super::super::{BUCKET_TIMEZONE, CHARS_PER_TOKEN, COUNTER_SOURCE, IMAGE_NOMINAL_TOKENS};
+use super::super::{BUCKET_TIMEZONE, CHARS_PER_TOKEN, COUNTER_SOURCE};
 use super::aggregate::{
     date_of, merge_file_totals, AggregateRef, Bucket, Day, FileTotals, Slot, Window,
 };
@@ -133,14 +133,10 @@ impl UploadAck {
             });
         }
         let bytes = super::checkpoint::write_packed(path, self)?;
-        // One zstd frame also contains ordinary composition fields. Split the
-        // windows map in JSON bytes, including each frozen array only once.
-        let frozen_uncompressed = self.windows.values().map(|r| r.frozen_bytes()).sum();
         Ok(AckWrite {
             bytes,
-            frozen_uncompressed,
-            receipts_uncompressed: super::checkpoint::json_bytes(&self.windows)
-                - frozen_uncompressed,
+            frozen_uncompressed: 0,
+            receipts_uncompressed: super::checkpoint::json_bytes(&self.windows),
         })
     }
 
@@ -509,9 +505,12 @@ pub(super) fn config_hash_v2(agent_source: &str) -> String {
         .map(|kind| kind.as_str())
         .collect::<Vec<_>>()
         .join(",");
-    let descriptor = format!(
-        "chars_per_token={CHARS_PER_TOKEN};image_nominal={IMAGE_NOMINAL_TOKENS};bucket_tz={BUCKET_TIMEZONE};kinds={kinds};upload=changed_days"
+    let mut descriptor = format!(
+        "chars_per_token={CHARS_PER_TOKEN};images=vision_v1;fallback=520/1040;bucket_tz={BUCKET_TIMEZONE};kinds={kinds};upload=changed_days"
     );
+    if agent_source == Source::Claude.label() {
+        descriptor += ";attachments=rendered_v1;queued=blocks_v1;skip=bare_hook_cancel_v1";
+    }
     sha256_hex(&[COUNTER_SOURCE, agent_source, COLLECTOR_VERSION, &descriptor])
 }
 

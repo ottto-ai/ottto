@@ -2345,7 +2345,9 @@ fn codex_compaction_events_and_points_match_full_read_at_every_tail_split() {
     for line in &lines {
         whole.append(line);
     }
-    let expected = parse_codex_jsonl_file(&whole.0, NOW, "native-fixture".into()).unwrap();
+    let mut expected = parse_codex_jsonl_file(&whole.0, NOW, "native-fixture".into()).unwrap();
+    // Compare both reads after the same policy as acquire_items_with.
+    apply_upload_policy(source, &mut expected, SnapshotUploadPolicy::default());
     for split in 0..lines.len() {
         let fixture = Fixture::new(source);
         for line in &lines[..split] {

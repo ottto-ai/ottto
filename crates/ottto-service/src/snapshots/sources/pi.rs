@@ -855,6 +855,12 @@ mod native_lines {
     use std::path::Path;
 
     impl Pi {
+        /// Exclude provider bookkeeping files that can never be sessions.
+        /// Pi has no such files under its transcript roots.
+        pub(in crate::snapshots) fn excludes_transcript(_path: &Path) -> bool {
+            false
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let dropped = pi_usage_event(value)
                 && pi_usage_value(value).is_some()

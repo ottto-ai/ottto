@@ -1,6 +1,8 @@
 //! Pass-level consent and upload receipt isolation.
 use super::*;
 
+mod marker;
+
 #[derive(Default)]
 pub(super) struct Flip {
     pub(super) hints: usize,
@@ -29,10 +31,12 @@ impl Uploader for Flip {
         ))
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
+        assert!(!crate::start_token_meter::lent_for_test());
         self.payloads.push(request.clone());
         Ok(UploadReceipt::default())
     }
     fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+        assert!(!crate::start_token_meter::lent_for_test());
         self.session_days.push(body.to_vec());
         anyhow::bail!("not answered")
     }
@@ -302,5 +306,166 @@ fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
     env.run(source, now, Some(&mut uploader));
     let posted: Value = serde_json::from_slice(uploader.session_days.last().unwrap()).unwrap();
     assert_eq!(posted["units"][0]["requests"], 2);
+    env.cleanup();
+}
+
+#[test]
+fn skills_cache_full_repair_and_restart_at_end_retain_the_file_keys() {
+    let env = Env::new("cache-repair");
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    let mut uploader = enabled();
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(Source::Claude, now, Some(&mut uploader));
+    let mut lines = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"start"})];
+    lines.extend(claude_turn(&env.cwd(), now.date(), 2));
+    lines[2]["message"]["usage"] = json!({"input_tokens":10});
+    lines[2]["message"]["diagnostics"] = json!({"cache_miss_reason":{
+        "type":"model_changed"
+    }});
+    let mut later = lines[2].clone();
+    later["message"]["diagnostics"]["cache_miss_reason"]["cache_missed_input_tokens"] = json!(500);
+    lines.insert(3, later);
+    append_records(&path, &lines);
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
+    assert!(stats
+        .session_days(Source::Claude)
+        .contains(r#""cache_ignored_late_numbers": 1"#));
+    let keys = || {
+        env.scope(Source::Claude).files["session.jsonl"]
+            .parse
+            .cache_counted
+            .clone()
+    };
+    let original = keys();
+    assert_eq!(original.len(), 1);
+    rewrite_by_rename(&path, &claude_turn(&env.cwd(), now.date(), 3));
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
+    assert_eq!(stats.bytes_repair, fs::metadata(&path).unwrap().len());
+    assert_eq!(keys(), original);
+
+    let mut scope = env.scope(Source::Claude);
+    let manifest = scope_path(&env.state, Source::Claude, &scope.scope_id);
+    let cp = scope.files.get_mut("session.jsonl").unwrap();
+    let mut encoded = json!(&cp.parse);
+    encoded["open"] = json!([[1, "future", "future", null, 1]]);
+    cp.parse = serde_json::from_value(encoded).unwrap();
+    scope.generation += 1;
+    scope
+        .save_shard(
+            &manifest,
+            super::super::scope::shard_id("session.jsonl"),
+            scope.generation,
+            |_, _| {},
+        )
+        .unwrap();
+    super::super::scope::save_scope(&manifest, Source::Claude, &scope, &mut 0).unwrap();
+    lines[2]["message"]["id"] = json!("skipped");
+    append_records(&path, &lines);
+    let stats = env.run(Source::Claude, now, Some(&mut uploader));
+    assert_eq!(
+        (
+            stats.checkpoint_restarts,
+            stats.bytes_new,
+            stats.bytes_repair
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(keys(), original);
+    env.cleanup();
+}
+
+#[test]
+fn codex_meter_ends_before_checkpoint_and_upload_even_after_a_failed_read() {
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    let env = Env::new("composition-codex-meter");
+    let now = base_now();
+    let mut uploader = Flip {
+        hints: 4,
+        ..Default::default()
+    };
+    let (path, _) = write_session(&env, Source::Codex, "c1", now.date());
+    env.run(Source::Codex, now, Some(&mut uploader));
+    uploader.payloads.clear();
+    let stamp = ts(now.date(), 10);
+    append_records(
+        &path,
+        &[
+            json!({"timestamp":stamp,"type":"compacted","payload":{"replacement_history":[]}}),
+            json!({"timestamp":stamp,"type":"response_item","payload":{
+                "type":"function_call_output","output":"ok"}}),
+            json!({"timestamp":stamp,"type":"token_usage_record","payload":{
+                "usage":{"input_tokens":100,"output_tokens":1}}}),
+        ],
+    );
+    let before = counts();
+    harvest::tests::set_fail_read(Some(&path));
+    let failed = env.run(Source::Codex, now, Some(&mut uploader));
+    harvest::tests::set_fail_read(None);
+    assert_eq!(failed.files_failed, 1);
+    assert_eq!(counts()[2], before[2] + 1);
+    let retried = env.run(Source::Codex, now, Some(&mut uploader));
+    assert_eq!(retried.scopes_committed, 1);
+    assert!(!uploader.payloads.is_empty());
+    assert!(!uploader.session_days.is_empty());
+    let after = counts();
+    assert_eq!(after[0], before[0] + 2);
+    assert_eq!(after[2], before[2] + 2);
+    assert_eq!(&after[8..10], &before[8..10]);
+    env.cleanup();
+}
+
+#[test]
+fn harvest_erases_unread_file_in_a_touched_shard() {
+    let env = Env::new("unread-erase");
+    let now = base_now();
+    let idle = env.root.join("p/a.jsonl");
+    let active = env.root.join("p").join(&same_shard_names(1)[0]);
+    let mut uploader = enabled();
+    for path in [&idle, &active] {
+        write_records(path, &claude_turn(&env.cwd(), now.date(), 1));
+    }
+    env.run(Source::Claude, now, Some(&mut uploader));
+    let mut lines = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"})];
+    lines.extend(claude_turn(&env.cwd(), now.date(), 2));
+    lines[2]["message"]["usage"] = json!({"input_tokens":10});
+    lines[2]["message"]["diagnostics"] = json!({"cache_miss_reason":{"type":"model_changed"}});
+    append_records(&idle, &lines);
+    env.run(Source::Claude, now, Some(&mut uploader));
+    let before = env.scope(Source::Claude);
+    let cp = &before.files["a.jsonl"];
+    assert_eq!(cp.parse.cache_numberless.len(), 1);
+    assert_eq!(cp.parse.cache_counted.len(), 1);
+    assert!(!cp.parse.counts.is_empty());
+
+    window_upload::tests::logout(&env.state);
+    append_records(&active, &claude_turn(&env.cwd(), now.date(), 3));
+    // No sender runs here. Only harvest can erase the sibling checkpoint.
+    let stats = env.run(Source::Claude, now, None);
+    assert_eq!(stats.files_read, 1);
+    let after = env.scope(Source::Claude);
+    let saved = &after.files["a.jsonl"];
+    assert_eq!(saved.offset, cp.offset);
+    assert!(saved.parse.counts.is_empty());
+    assert!(saved.parse.cache_counted.is_empty());
+    assert!(saved.parse.cache_numberless.is_empty());
+    env.cleanup();
+}
+
+#[test]
+fn codex_token_weights_preserve_daily_composition_and_session_totals() {
+    let env = Env::new("codex-composition");
+    let (path, _) = write_session(&env, Source::Codex, "c1", base_now().date());
+    let plain = read_whole(Source::Codex, &[&path]);
+    let metered = read_whole_as(
+        || Reading {
+            window_index: Some(window_upload::tests::enabled().0),
+            ..Default::default()
+        },
+        Source::Codex,
+        &[&path],
+    );
+    assert!(!v2_sessions(&plain.agg).is_empty());
+    assert_eq!(metered.agg, plain.agg);
     env.cleanup();
 }
