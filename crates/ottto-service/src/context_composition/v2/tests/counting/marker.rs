@@ -329,7 +329,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
 }
 
 #[test]
-fn scope_entry_error_keeps_known_work_and_defers_new_discovery() {
+fn scope_entry_error_reads_new_files_in_known_folders_and_counts_uncertain_ones() {
     let (env, mut receiver, now, path) = setup("partial-enumeration");
     env.run(SOURCE, now, Some(&mut receiver));
     let before = read_index(&env.state, SOURCE).last_scan_started;
@@ -337,20 +337,28 @@ fn scope_entry_error_keeps_known_work_and_defers_new_discovery() {
     let new = env.root.join("p/second.jsonl");
     write_records(&new, &as_session(turn(&env.cwd(), now.date(), 3), "second"));
 
+    let unknown = env.workspace.with_file_name("another-workspace");
+    fs::create_dir(&unknown).unwrap();
+    write_records(
+        &env.root.join("p/third.jsonl"),
+        &as_session(turn(&unknown.to_string_lossy(), now.date(), 4), "third"),
+    );
     harvest::tests::FAIL_SCOPE_ENTRY.set(true);
     let later = now + time::Duration::seconds(30);
     let partial = env.run(SOURCE, later, Some(&mut receiver));
     assert_eq!(partial.scan_errors, 1);
-    assert_eq!(partial.files_read, 1);
-    assert_eq!(receiver.requests(), 2);
+    assert_eq!(partial.files_read, 2);
+    assert_eq!(partial.windows["files_deferred"], 1);
+    assert_eq!(receiver.requests(), 3);
     let index = read_index(&env.state, SOURCE);
     assert_eq!(index.last_scan_started, before);
-    assert!(!index.files.contains_key("second.jsonl"));
+    assert_eq!(index.files["second.jsonl"].scope, index.files[KEY].scope);
+    assert!(!index.files.contains_key("third.jsonl"));
     assert_eq!(index.files[KEY].start, fs::metadata(&path).unwrap().len());
 
     let retry = env.run(SOURCE, later, Some(&mut receiver));
     assert_eq!(retry.files_read, 1);
-    assert_eq!(receiver.requests(), 3);
+    assert_eq!(receiver.requests(), 4);
     assert_eq!(
         read_index(&env.state, SOURCE).last_scan_started,
         Some(later.unix_timestamp())

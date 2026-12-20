@@ -397,10 +397,24 @@ pub(super) fn run_source_inner(
     retire_install_backlog(&mut index, &present, &mut stats);
     let mut pending_openings = incomplete;
     for (key, file) in &present {
+        // A missing directory entry might hide an unreconciled manifest.
+        // Known scopes were probed directly, including newly found files in them.
+        let mut resolved = None;
+        if incomplete && index.files.get(key).is_none_or(|pin| pin.scope.is_none()) {
+            if let Ok((cwds, bytes)) = head_cwds(&file.path, run.deadline) {
+                stats.bytes_head += bytes;
+                if let Scoping::Found(id) = find_scope(run.resolver, &mut index, &cwds, today)
+                    && index.scope_generations.contains_key(&id)
+                {
+                    resolved = Some(id);
+                }
+            }
+            if resolved.is_none() {
+                stats.count("files_deferred", 1);
+                continue;
+            }
+        }
         let needs = match index.files.get_mut(key) {
-            // An unseen manifest could already own this transcript.
-            None if incomplete => continue,
-            Some(pin) if incomplete && pin.scope.is_none() => continue,
             None => {
                 // Born after the last saved scan: new bytes, read from zero.
                 // An unknown birth time is never taken as new. An install or
@@ -522,6 +536,12 @@ pub(super) fn run_source_inner(
             }
         };
         if needs {
+            if let Some(scope) = resolved
+                && let Some(pin) = index.files.get_mut(key)
+            {
+                pin.scope = Some(scope);
+                pin.unscoped = false;
+            }
             let mode = if index.files[key].restart_at_end {
                 Mode::RestartAtEnd
             } else {
