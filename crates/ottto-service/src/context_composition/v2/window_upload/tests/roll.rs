@@ -578,6 +578,33 @@ fn changed_consent_masks_an_idle_scope_without_reposting_it() {
 
 #[test]
 fn mismatched_manifest_coverage_rebuilds_missing_shard_debt() {
+    let mut e = partial_coverage();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(e.index.owed_windows.is_empty());
+}
+
+#[test]
+fn unknown_receipt_owner_requires_full_sweep_before_retirement() {
+    let mut e = partial_coverage();
+    e.index.scope_generations.insert(SCOPE.into(), 2);
+    let mut ack = e.ack();
+    ack.windows.insert(
+        "a/retired/10".into(),
+        Receipt {
+            revision: 1,
+            answered: true,
+            ..Default::default()
+        },
+    );
+    ack.save(&ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(!e.ack().windows.contains_key("a/retired/10"));
+    assert!(e.index.owed_windows.is_empty());
+}
+
+fn partial_coverage() -> Example {
     let mut e = Example::new(|_| {});
     let key = (0..100)
         .map(|i| format!("other-{i}"))
@@ -597,9 +624,7 @@ fn mismatched_manifest_coverage_rebuilds_missing_shard_debt() {
     e.index
         .window_masks
         .insert(SCOPE.into(), e.index.gate.mask_stamp());
-    e.run(false);
-    assert_eq!(e.relay.bodies.len(), 1);
-    assert!(e.index.owed_windows.is_empty());
+    e
 }
 
 #[test]

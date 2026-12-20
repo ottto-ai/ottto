@@ -1848,6 +1848,8 @@ impl Sender<'_> {
     ) -> Result<Delivery, ()> {
         let path = scope_path(&run.state_dir, source, id);
         let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
+        let file = ack_path(&run.state_dir, source, id);
+        let mut ack = UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default();
         // Missing coverage or a consent change requires a complete sweep,
         // including answered siblings and their open windows.
         let stamp = self.gate.mask_stamp();
@@ -1858,6 +1860,10 @@ impl Sender<'_> {
                 !ids.is_empty()
                     && ids.iter().all(|id| scope.shards.contains_key(id))
                     && index.scope_generations.get(id) == Some(&scope.generation)
+                    && ack
+                        .windows
+                        .values()
+                        .all(|a| a.shard.is_some_and(|id| scope.shards.contains_key(&id)))
                     && index.window_masks.get(id) == Some(&stamp)
                     && index.gate.mask_stamp() == stamp
             })
@@ -1865,8 +1871,6 @@ impl Sender<'_> {
             .unwrap_or_else(|| scope.shards.keys().copied().collect());
         let full = selected.len() == scope.shards.len();
         let changed = index.gate.mask_stamp() != stamp;
-        let file = ack_path(&run.state_dir, source, id);
-        let mut ack = UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default();
         // The existing committed marker is a scope-local sequence independent
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
