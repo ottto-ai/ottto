@@ -918,7 +918,7 @@ fn codex_closed_record_cannot_size_daily_images_after_restore() {
     let mut state = save(&mut state, 1, 30);
     index.gate = Gate::default();
     index
-        .begin_counts(None, &mut state, Mode::Forward, 30, 60, None, 2, 101)
+        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
         .unwrap();
     let record = &state.counts[0];
     assert!(record.has_units() && record.window.is_none());

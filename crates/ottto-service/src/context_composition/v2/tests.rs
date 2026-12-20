@@ -110,7 +110,6 @@ impl Reading {
             if let Some(index) = &mut self.window_index {
                 index
                     .begin_counts(
-                        None,
                         &mut state,
                         harvest::Mode::Forward,
                         offset,
