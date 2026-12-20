@@ -1,4 +1,6 @@
 {
+ "format": 1,
+ "counting_version": 1,
  "about": "Measured input that went down, a compaction with no reported size, and a second window in the same day's unit.",
  "events": [
   {
