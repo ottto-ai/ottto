@@ -66,7 +66,7 @@ macro_rules! scan_index_fields {
             claude_copy_removals => Misc (misc Field) ["v1_field.claude_copy_removals" => 1] side,
             // Its stamps are one row per entity, as accepted.entity (layout 6).
             upload_context_proof => Misc (misc Field) ["v1_field.upload_context_proof" => 2, "proof.upload_context" => 6, "proof.request_contribution" => 8] side,
-            decode_holds => Misc (hook none) ["v1_field.repair_provenance" => 1, "raw_hold.files" => 1, "raw_hold.growth_retention" => 1, "raw_hold.claude_usage_family_witnesses" => 1, "raw_hold.claude_usage_authority_quarantine" => 1, "raw_hold.quarantined_snapshot_fingerprints" => 1] side,
+            decode_holds => Misc (hook none) ["v1_field.repair_provenance" => 1, "raw_hold.files" => 1, "raw_hold.growth_retention" => 1, "raw_hold.quarantined_snapshot_fingerprints" => 1] side,
             files => Files (map) ["file.progress" => 1] own,
             terminal_jsonl_dispositions => Files (map) ["file.terminal" => 1] side,
             file_snapshot_fingerprints => Files (map) ["file.entities" => 1] side,
@@ -74,8 +74,8 @@ macro_rules! scan_index_fields {
             claude_desktop_title_files => Files (map) ["v1_field.claude_desktop_title_files" => 1] side,
             confirmed_empty_files => Files (hook) ["file.confirmed_empty" => 1] side,
             v2 => Files (hook none) ["file.growth_retention" => 1] own,
-            claude_usage_family_witnesses => Accounts (map) ["proof.usage" => 1] side,
-            claude_usage_authority_quarantine => Accounts (map) ["refusal.authority" => 1] side,
+            claude_usage_family_witnesses => Accounts (runtime none) [] side,
+            claude_usage_authority_quarantine => Accounts (runtime none) [] side,
             claude_account_deferred_holds => Accounts (map) ["proof.deferred_account" => 1] side,
             session_account_bindings => Accounts (map) ["setting.binding" => 1] side,
             claude_request_census => Census (hook) ["file.census" => 1] own,
@@ -128,6 +128,10 @@ macro_rules! scan_index_fields {
             // Retired, but keeps its group: removing a row releases its shared
             // request sets through the group's reference extractor. An earlier
             // store's raw holds of the field retire with it.
+            retired_claude_usage_family_witnesses => Accounts (retired none) ["proof.usage" => 1] side,
+            retired_raw_claude_usage_family_witnesses => Misc (retired none) ["raw_hold.claude_usage_family_witnesses" => 1] side,
+            retired_claude_usage_authority_quarantine => Accounts (retired none) ["refusal.authority" => 1] side,
+            retired_raw_claude_usage_authority_quarantine => Misc (retired none) ["raw_hold.claude_usage_authority_quarantine" => 1] side,
             retired_claude_usage_family_pending => Accounts (retired none) ["usage.pending" => 1, "raw_hold.claude_usage_family_pending" => 1] side,
             retired_claude_account_family_witnesses => Accounts (retired none) ["proof.account" => 1, "raw_hold.claude_account_family_witnesses" => 1] side,
             retired_claude_account_family_pending => Accounts (retired none) ["account_window" => 1, "account.current" => 1, "account.absent_members" => 1, "raw_hold.claude_account_family_pending" => 1] side,
@@ -313,7 +317,18 @@ mod tests {
         ] {
             assert!(retired(kind), "{kind}");
         }
-        assert!(!retired("file.census") && !retired("proof.usage") && !retired("setting.binding"));
+        assert!(!retired("file.census") && !retired("setting.binding"));
+        for kind in ["proof.usage", "refusal.authority"] {
+            assert!(retired(kind));
+            assert_eq!(group(kind), Some(Group::Accounts));
+        }
+        for kind in [
+            "raw_hold.claude_usage_family_witnesses",
+            "raw_hold.claude_usage_authority_quarantine",
+        ] {
+            assert!(retired(kind));
+            assert_eq!(group(kind), Some(Group::Misc));
+        }
         assert!(OWNED.iter().any(|(kind, _)| retired(kind)));
         // Each graph kind is introduced at a supported layout.
         assert!(LAYOUTS.iter().all(|(_, _, l)| (1..=LAYOUT).contains(l)));

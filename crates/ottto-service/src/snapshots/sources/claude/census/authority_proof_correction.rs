@@ -6,9 +6,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::snapshots::{
-    claude_history_upgrade, claude_index_path_family_member, claude_index_path_member_ref,
-    claude_snapshot_family_root, claude_usage_authority_preserves_pending, sha256_hex,
-    snapshot_file_upload_body_set_hex, snapshot_fingerprint, ClaudeUsageAuthorityDisposition,
+    claude_history_upgrade, claude_index_path_family_member, claude_snapshot_family_root,
+    claude_usage_authority_preserves_pending, sha256_hex, snapshot_file_upload_body_set_hex,
+    snapshot_fingerprint, ClaudeUsageAuthorityDisposition,
     ClaudeUsageAuthorityQuarantineDisposition, ClaudeUsageAuthorityQuarantineRecord, ScanIndex,
     SnapshotItem, SnapshotQuarantineDisposition, SnapshotSource, SourceScanResult,
     CLAUDE_USAGE_AUTHORITY_CORRECTION_CONTRACT_VERSION,
@@ -92,39 +92,8 @@ pub(crate) struct ClaudeCutoffCorrectionCandidate {
 
 crate::heap_layout_bound::fields!(ClaudeCutoffCorrectionCandidate; index_key, root, member, proof, revision);
 
-#[cfg(test)]
-impl ClaudeProofCorrectionCandidate {
-    pub(crate) fn member_for_test(&self) -> &str {
-        &self.member
-    }
-
-    pub(crate) fn revision_for_test(&self) -> &str {
-        &self.revision
-    }
-}
-
-/// Content-free counts of unbound Claude authority records dropped on load or
-/// save, of the indexed family members re-armed with them, and of demotions
-/// that found no current witness and so formed no record.
-static CLAUDE_AUTHORITY_DROPS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-static CLAUDE_AUTHORITY_DROP_REARMED_FILES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 static CLAUDE_AUTHORITY_UNWITNESSED_DEMOTIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-const CLAUDE_AUTHORITY_DROP_LOGGED_REFS: usize = 4;
-
-#[cfg(test)]
-thread_local! {
-    static CLAUDE_AUTHORITY_DROPS_FOR_TEST: std::cell::Cell<(usize, usize)> =
-        const { std::cell::Cell::new((0, 0)) };
-}
-
-/// This thread's dropped records and re-armed files.
-#[cfg(test)]
-pub(crate) fn claude_authority_drops_for_test() -> (usize, usize) {
-    CLAUDE_AUTHORITY_DROPS_FOR_TEST.with(std::cell::Cell::get)
-}
 
 pub(in crate::snapshots) fn count_claude_authority_unwitnessed_demotion() {
     CLAUDE_AUTHORITY_UNWITNESSED_DEMOTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -153,76 +122,6 @@ impl ScanIndex {
         self.claude_usage_authority_quarantine
             .values()
             .any(|record| record.proof_correction.is_some())
-    }
-
-    // An unbound or ill-formed record fails closed alone, on
-    // load and on save. Terminal refusals and
-    // the upload ledger stay. Its indexed members are re-armed, bounded by
-    // family size, so the next pass re-reads the family and re-forms the
-    // record against the current witness, or leaves unproven residue.
-    pub(in crate::snapshots) fn drop_unbound_claude_authority_records(&mut self, stage: &str) {
-        let witnesses = &self.claude_usage_family_witnesses;
-        let unbound = self
-            .claude_usage_authority_quarantine
-            .iter()
-            .filter(|(root, record)| {
-                !self.decode_holds_family(root)
-                    && !witnesses.get(*root).is_some_and(|witness| {
-                        claude_usage_authority_preserves_pending(record, witness)
-                    })
-            })
-            .map(|(root, _)| root.clone())
-            .collect::<BTreeSet<_>>();
-        if unbound.is_empty() {
-            return;
-        }
-        for root in &unbound {
-            self.claude_usage_authority_quarantine.remove(root);
-        }
-        let mut rearmed = 0_usize;
-        for (index_key, entry) in self.files.slots_mut() {
-            if claude_index_path_member_ref(Path::new(index_key))
-                .is_some_and(|member| unbound.contains(member.root))
-                && !entry.source_file_fingerprint.is_empty()
-            {
-                entry.make_mut().source_file_fingerprint.clear();
-                rearmed += 1;
-            }
-        }
-        // A pure CAS reread discards this normalized graph. Only the load or
-        // working save applies a rearm, so do not count that same action twice.
-        if stage == "cas" {
-            return;
-        }
-        crate::local_resource_diagnostics::claude_reread::authority_normalization(rearmed as u64);
-        CLAUDE_AUTHORITY_DROPS.fetch_add(unbound.len(), std::sync::atomic::Ordering::Relaxed);
-        CLAUDE_AUTHORITY_DROP_REARMED_FILES
-            .fetch_add(rearmed, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(test)]
-        CLAUDE_AUTHORITY_DROPS_FOR_TEST.with(|cell| {
-            let (drops, files) = cell.get();
-            cell.set((drops + unbound.len(), files + rearmed));
-        });
-        let family_refs = unbound
-            .iter()
-            .take(CLAUDE_AUTHORITY_DROP_LOGGED_REFS)
-            .map(|root| {
-                sha256_hex(&["claude_authority_drop_family_ref:v1", root.as_str()])[..12]
-                    .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        eprintln!(
-            "local snapshot scan index {stage} dropped {} unbound Claude usage authority record(s) \
-             [family_ref_sha256 {family_refs}{}]; authority_drop_rearmed_files={rearmed}; those \
-             families re-prove or stay unproven residue on the next pass",
-            unbound.len(),
-            if unbound.len() > CLAUDE_AUTHORITY_DROP_LOGGED_REFS {
-                ",..."
-            } else {
-                ""
-            }
-        );
     }
 
     // A1: exact completed zero-entity parse advances only its revision pairing.
