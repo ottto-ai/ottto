@@ -355,6 +355,19 @@ pub(crate) fn claude_request_account_mixed_fixture(
     };
     if reported {
         legacy_mixed_contract(&mut items[0]);
+        if count == 2 {
+            // Before the switch, both requests prove the same owner. Bind
+            // that account from the actual rows before testing mixed retries.
+            let qualified = claude_request_accounts::apply(&mut items, &api, &trace);
+            assert_eq!(
+                qualified.coverage,
+                [claude_request_accounts::Coverage::Complete]
+            );
+            assert_eq!(
+                exact_session_account_hash(&items[0]).as_deref(),
+                Some(a.as_str())
+            );
+        }
     }
     items[0].snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &items[0]);
     let mut root_item = items.remove(0);

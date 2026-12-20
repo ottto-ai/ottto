@@ -1138,8 +1138,9 @@ fn purged_store_has_the_roots_required_by_rollback_releases() {
             .iter()
             .map(|name| (name, true))
             .collect::<BTreeMap<_, _>>();
-        mapper::put(&mut tx, &RowKey::Meta("field_presence".into()), &presence).unwrap();
         assert_eq!(tx.commit(1, 2), DurableCommitOutcome::Committed(2));
+        // Controls use plain JSON even when a record of this size would compress.
+        db.control("field_presence", &presence).unwrap();
         let (restored, _) = hydrate(&mut db, identity.binding.clone()).unwrap();
         assert!(restored.claude_usage_authority_quarantine.is_empty());
         assert!(restored.claude_usage_family_witnesses.is_empty());

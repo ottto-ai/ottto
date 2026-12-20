@@ -1727,6 +1727,7 @@ fn claude_mixed_503_lost_ack_restart_preserves_candidate() {
         &[],
     );
     let owner = serde_json::to_value(&index).unwrap()["session_account_bindings"].clone();
+    assert_eq!(owner.as_object().unwrap().len(), 1);
     let proof = crate::snapshots::claude_request_accounts::apply(
         std::slice::from_mut(&mut candidate),
         &api,
@@ -1796,6 +1797,10 @@ fn claude_mixed_503_lost_ack_restart_preserves_candidate() {
     .unwrap();
     let mut restarted = ScanIndex::load(&index_path).unwrap();
     restarted = crate::snapshots::e2_pipeline_scan_fixture::ordinary_index(restarted);
+    assert_eq!(
+        serde_json::to_value(&restarted).unwrap()["session_account_bindings"],
+        owner
+    );
     assert!(restarted
         .bind_session_accounts(
             SnapshotSource::ClaudeCode,
