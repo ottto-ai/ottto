@@ -450,11 +450,14 @@ revision, piece numbers and whether names were withheld.
 
 For Claude Code, daily counts can include cache change types, reply counts
 and reported missed input tokens, with each reply counted once per file by
-the money code's own key. If the first qualifying reason omits the token
-count, the reply stays in a separate count of replies missing that number.
-Reply keys stay local. Skill rows may include
-checked skill names. With readable labels off, only bundled skill names
-are sent and other skills appear as `Skill`.
+the same reply key that usage counting uses. If the first qualifying reason
+omits the token count, the reply stays in a separate count of replies
+missing that number. Reply keys stay local. Skill rows may include checked
+skill names. With readable labels off, only bundled skill names are sent
+and other skills appear as `Skill`. An older Ottto version that predates
+these rules can still send a checked skill name counted before labels were
+turned off; when labels are off, the server replaces such names with
+`Skill` on receipt, as it does for custom tool names.
 
 Rows identify the context part, checked model ID, tool and approved command
 names, and a file extension from a closed list, `none` or `other`. Non-built-in
