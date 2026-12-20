@@ -17,7 +17,7 @@
 //! One refused field would refuse the whole scope's upload every day.
 
 use super::super::measure::date_ymd;
-use super::super::{BUCKET_TIMEZONE, CHARS_PER_TOKEN, COUNTER_SOURCE, IMAGE_NOMINAL_TOKENS};
+use super::super::{BUCKET_TIMEZONE, CHARS_PER_TOKEN, COUNTER_SOURCE};
 use super::aggregate::{
     date_of, merge_file_totals, AggregateRef, Bucket, Day, FileTotals, Slot, Window,
 };
@@ -487,7 +487,7 @@ pub(super) fn config_hash_v2(agent_source: &str) -> String {
         .collect::<Vec<_>>()
         .join(",");
     let descriptor = format!(
-        "chars_per_token={CHARS_PER_TOKEN};image_nominal={IMAGE_NOMINAL_TOKENS};bucket_tz={BUCKET_TIMEZONE};kinds={kinds};upload=changed_days"
+        "chars_per_token={CHARS_PER_TOKEN};images=vision_v1;fallback=520/1040;bucket_tz={BUCKET_TIMEZONE};kinds={kinds};upload=changed_days"
     );
     sha256_hex(&[COUNTER_SOURCE, agent_source, COLLECTOR_VERSION, &descriptor])
 }

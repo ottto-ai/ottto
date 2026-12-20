@@ -2,6 +2,7 @@
 //! line handlers write to, and the head scan that fixes a new checkpoint's
 //! identity.
 
+use super::super::image_size::Images;
 use super::aggregate::{Day, Entered, Sink, Slot};
 use super::checkpoint::ParseState;
 use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
@@ -259,7 +260,7 @@ impl LineSink<'_> {
         ts: Option<i64>,
         copied: bool,
         ctx: &LineCtx<'_>,
-        images: u64,
+        images: Images,
     ) {
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
@@ -291,12 +292,13 @@ impl LineSink<'_> {
             }
         }
         let mut image_tokens = 0;
-        if images > 0
+        let count = images.count;
+        if count > 0
             && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
         {
-            image_tokens = images * super::super::IMAGE_NOMINAL_TOKENS;
+            image_tokens = images.tokens;
             let slot = Slot::new(kind, part, call.tool.as_str());
-            self.composition(state, day, slot, image_tokens, images, None, ts, copied);
+            self.composition(state, day, slot, image_tokens, count, None, ts, copied);
         }
         if copied {
             return;

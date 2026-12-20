@@ -8,6 +8,7 @@
 //! handle (duplicate keys, unusual blocks) fall back to those helpers over a
 //! `Value` of just that part.
 
+use super::super::image_size::{ImageRule, Images};
 use super::super::measure::python_json_dumps;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -402,81 +403,90 @@ pub(super) fn tokens_for_chars(chars: usize) -> u64 {
     chars.div_ceil(super::super::CHARS_PER_TOKEN) as u64
 }
 
-/// Characters and image count of a tool result or message content, as
-/// `measure::extract_blocks_text_and_images` measures them.
-pub(super) fn content_chars_and_images(content: Raw) -> (usize, u64) {
-    let Some(first) = content.first_byte() else {
-        return (0, 0);
-    };
-    let blocks = match first {
-        b'n' => return (0, 0),
-        b'"' => return (content.str().map_or(0, |text| text.chars().count()), 0),
-        b'[' => match content.elements() {
-            Some(blocks) => blocks,
-            None => return (0, 0),
-        },
-        b'{' => vec![content],
-        _ => return (dumps_chars(content), 0),
+// Both block views project image fields only for images. Never run the
+// duplicate-key or owned-string fallback on this projection.
+#[derive(Default, Deserialize)]
+#[serde(default, bound(deserialize = "'de: 'a"))]
+struct ImageView<'a> {
+    #[serde(rename = "type")]
+    kind: Raw<'a>,
+    source: Raw<'a>,
+    data: Raw<'a>,
+    image_url: Raw<'a>,
+    url: Raw<'a>,
+    detail: Raw<'a>,
+}
+
+impl<'a> Raw<'a> {
+    fn quoted(self) -> Option<&'a str> {
+        self.text()?.strip_prefix('"')?.strip_suffix('"')
+    }
+
+    pub(super) fn image_tokens(self, rule: ImageRule) -> u64 {
+        if let ImageRule::Fallback(n) = rule {
+            return n;
+        }
+        let fields = |raw: Raw<'a>| {
+            raw.text()
+                .and_then(|s| serde_json::from_str::<ImageView>(s).ok())
+                .unwrap_or_default()
+        };
+        let block = fields(self);
+        let source = fields(block.source);
+        let data = if source.kind.quoted() == Some("base64") {
+            source.data
+        } else {
+            block.data
+        };
+        let url = block
+            .image_url
+            .quoted()
+            .or_else(|| fields(block.image_url).url.quoted());
+        let detail = block
+            .detail
+            .is_present()
+            .then(|| block.detail.quoted().unwrap_or(""));
+        rule.tokens(data.quoted(), url, detail)
+    }
+}
+
+/// Characters and image totals of a tool result or message content.
+pub(super) fn content_chars_and_images(content: Raw, rule: ImageRule) -> (usize, Images) {
+    let mut images = Images::default();
+    let blocks = match content.first_byte() {
+        None | Some(b'n') => return (0, images),
+        Some(b'"') => return (content.str().map_or(0, |text| text.chars().count()), images),
+        Some(b'[') => content.elements().unwrap_or_default(),
+        Some(b'{') => vec![content],
+        _ => return (dumps_chars(content), images),
     };
     let mut joined = Joined::default();
-    let mut images = 0u64;
     for block in blocks {
-        match block.first_byte() {
-            Some(b'{') => {}
-            Some(b'"') => {
-                joined.push(&block.str().unwrap_or_default());
-                continue;
-            }
-            _ => {
-                joined.push_chars(dumps_chars(block));
-                continue;
-            }
+        if let Some(text) = block.str() {
+            joined.push(&text);
+            continue;
         }
-        let measured = match block.text() {
-            Some(text) => {
-                let owned: Option<String>;
-                match decode_view!(text, owned, BlockKindView) {
-                    Some(view) => measure_block(&view),
-                    None => BlockMeasure::Dump,
+        let owned: Option<String>;
+        let view = if block.is_object() {
+            decode_view!(block.text().unwrap_or_default(), owned, BlockKindView)
+        } else {
+            None
+        };
+        let Some(view) = view else {
+            joined.push_chars(dumps_chars(block));
+            continue;
+        };
+        match view.kind.str().as_deref() {
+            Some("image" | "input_image" | "output_image") => images.add(block.image_tokens(rule)),
+            Some("text" | "input_text" | "output_text") => {
+                if let Some(text) = view.text.str() {
+                    joined.push(&text);
                 }
             }
-            None => BlockMeasure::Dump,
-        };
-        match measured {
-            BlockMeasure::Image => images += 1,
-            BlockMeasure::Text(chars) => joined.push_chars(chars),
-            BlockMeasure::Nothing => {}
-            BlockMeasure::Dump => joined.push_chars(dumps_chars(block)),
+            _ => joined.push_chars(dumps_chars(block)),
         }
     }
     (joined.chars(), images)
-}
-
-/// A string output counts whole; anything else measures as content.
-pub(super) fn output_chars_and_images(output: Raw) -> (usize, u64) {
-    match output.str() {
-        Some(text) => (text.chars().count(), 0),
-        None => content_chars_and_images(output),
-    }
-}
-
-fn measure_block(view: &BlockKindView) -> BlockMeasure {
-    let kind = view.kind.str();
-    match kind.as_deref().unwrap_or("") {
-        "image" | "input_image" | "output_image" => BlockMeasure::Image,
-        "text" | "input_text" | "output_text" => match view.text.str() {
-            Some(text) => BlockMeasure::Text(text.chars().count()),
-            None => BlockMeasure::Nothing,
-        },
-        _ => BlockMeasure::Dump,
-    }
-}
-
-enum BlockMeasure {
-    Image,
-    Text(usize),
-    Nothing,
-    Dump,
 }
 
 #[derive(Debug, Default, Deserialize)]

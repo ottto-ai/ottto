@@ -1,5 +1,6 @@
 //! Shared text and token measurement.
 
+use super::image_size::{ImageRule, Images};
 use super::CHARS_PER_TOKEN;
 use serde_json::Value;
 use std::path::Path;
@@ -91,21 +92,24 @@ pub(super) fn serialize_attachment(att: &Value) -> String {
     }
 }
 
-/// Return `(text, image_count)` for a tool_result / message content value.
-pub(super) fn extract_blocks_text_and_images(content: Option<&Value>) -> (String, u64) {
+/// Return joined text and image totals for a tool_result / message content value.
+pub(super) fn extract_blocks_text_and_images(
+    content: Option<&Value>,
+    rule: ImageRule,
+) -> (String, Images) {
     let content = match content {
-        None | Some(Value::Null) => return (String::new(), 0),
-        Some(Value::String(s)) => return (s.clone(), 0),
+        None | Some(Value::Null) => return (String::new(), Images::default()),
+        Some(Value::String(s)) => return (s.clone(), Images::default()),
         Some(other) => other,
     };
     // Borrow blocks: image bodies are counted, so copying them serves no purpose.
     let blocks: &[Value] = match content {
         Value::Array(items) => items.as_slice(),
         Value::Object(_) => std::slice::from_ref(content),
-        other => return (python_json_dumps(other), 0),
+        other => return (python_json_dumps(other), Images::default()),
     };
     let mut texts: Vec<String> = Vec::new();
-    let mut images: u64 = 0;
+    let mut images = Images::default();
     for block in blocks {
         let Some(obj) = block.as_object() else {
             // Non-dict element: str(block). For a JSON string that is the raw
@@ -119,7 +123,18 @@ pub(super) fn extract_blocks_text_and_images(content: Option<&Value>) -> (String
         };
         let bt = obj.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(bt, "image" | "input_image" | "output_image") {
-            images += 1;
+            let source = &block["source"];
+            let url = &block["image_url"];
+            let data = if source["type"] == "base64" {
+                source["data"].as_str()
+            } else {
+                block["data"].as_str()
+            };
+            images.add(rule.tokens(
+                data,
+                url.as_str().or_else(|| url["url"].as_str()),
+                block.get("detail").map(|v| v.as_str().unwrap_or("")),
+            ));
             continue;
         }
         if matches!(bt, "text" | "input_text" | "output_text") {
