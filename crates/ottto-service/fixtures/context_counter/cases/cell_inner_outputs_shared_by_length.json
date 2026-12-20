@@ -1,4 +1,6 @@
 {
+ "format": 1,
+ "counting_version": 1,
  "about": "The same cell when its inner outputs are not found whole: the same division, shared by length, not exact.",
  "events": [
   {

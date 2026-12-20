@@ -3428,6 +3428,7 @@ fn shard_write_before_manifest_commit_keeps_old_checkpoint_recoverable() {
             &manifest,
             super::scope::shard_id("s.jsonl"),
             scope.generation + 1,
+            |_, _| {},
         )
         .unwrap();
     // Simulate exit after the immutable shard write, before the manifest.
@@ -3495,8 +3496,10 @@ fn unknown_checkpoint_id_restarts_only_that_checkpoint_without_reading_history()
             .files
             .retain(|key, _| super::scope::shard_id(key) == id);
         scope.generation += 1;
-        scope.save_shard(&manifest, id, scope.generation).unwrap();
-        super::scope::save_scope(&manifest, Source::Claude, &scope).unwrap();
+        scope
+            .save_shard(&manifest, id, scope.generation, |_, _| {})
+            .unwrap();
+        super::scope::save_scope(&manifest, Source::Claude, &scope, &mut 0).unwrap();
         let members = env.scope(Source::Claude).file_sessions;
         append_records(&path, &claude_turn(&env.cwd(), now.date(), 3));
         let more = claude_turn(&env.cwd(), now.date(), 4);
@@ -4494,3 +4497,4 @@ mod runs;
 mod upload_policy_tests;
 
 mod counting;
+mod write_bytes;

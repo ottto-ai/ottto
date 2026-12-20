@@ -3,6 +3,7 @@
 //! local API rows, and the family-root helpers they key by.
 
 use crate::snapshots::usage::cache_pause_counts::{CachePauseCounts, PauseRow};
+use crate::snapshots::usage::context_size_counts::{bust, ContextSizeCounts};
 use crate::snapshots::*;
 
 /// The applied reasoning-effort tier recorded on this transcript record.
@@ -372,8 +373,10 @@ fn apply_claude_reported_usage_with_index_and_rows(
             item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted)
                 && !uncertified_roots.contains(&root_session_id)
         });
-        item.cache_pause_counts =
-            owned_birth.and_then(|birth| claude_cache_pause_counts(item, birth));
+        (item.cache_pause_counts, item.context_size_counts) = owned_birth
+            .and_then(|birth| claude_request_counts(item, birth))
+            .map(|(pauses, sizes)| (Some(pauses), sizes))
+            .unwrap_or_default();
         item.cache_observations = owned_birth.map(|birth| {
             cache_wire(
                 &item.source_session_id,
@@ -579,28 +582,35 @@ fn apply_claude_reported_usage_with_index_and_rows(
     disposition
 }
 
-/// One owned file's cache pause counts (`usage/cache_pause_counts.rs`): the
+/// One owned file's pause and context size counts (`usage/cache_pause_counts.rs`): the
 /// requests its cache rows read, less those the money fold does not count (a
 /// set-aside copy, zero usage), keyed by each one's money hour, model and
 /// context bucket. A request whose money key the cells cannot take is left
 /// out and makes the list partial. None without a money fold.
-fn claude_cache_pause_counts(item: &SnapshotItem, birth: i128) -> Option<CachePauseCounts> {
+fn claude_request_counts(
+    item: &SnapshotItem,
+    birth: i128,
+) -> Option<(CachePauseCounts, Option<ContextSizeCounts>)> {
     use crate::snapshots::usage::cache_observations::{comparable, upload::unique_owned};
     let fold = item.claude_money.as_deref()?;
     let owned = unique_owned(item.cache_requests.iter().filter(|request| {
         sources::claude::context_file_birth::cache_owns(birth, &request.slot.occurred_at)
     }));
     let Some(owned) = owned.filter(|_| item.cache_requests_complete) else {
-        return Some(CachePauseCounts::new(
-            false,
-            item.claude_subagent_builtin,
-            &[],
+        return Some((
+            CachePauseCounts::new(false, item.claude_subagent_builtin, &[]),
+            None,
         ));
     };
     let mut complete =
         item.claude_context_curve_identity_complete && fold.entity.resolver_conflicts == 0;
     let mut rows = Vec::new();
-    let mut previous = None;
+    let mut previous: Option<&OwnedRequest> = None;
+    let mut previous_sequence = None;
+    let mut busts = item
+        .claude_context_curve_request_index_complete
+        .then_some(0u64);
+    let markers = &item.claude_context_curve_boundaries;
     for request in &owned {
         let Some(occurrence) = item.claude_usage_occurrences.get(&request.slot.request_ref) else {
             complete = false;
@@ -628,12 +638,44 @@ fn claude_cache_pause_counts(item: &SnapshotItem, birth: i128) -> Option<CachePa
             }
         };
         let usage = &occurrence.usage;
+        let slot = &request.slot;
+        // Iterations can contribute to billing without appearing in the
+        // terminal slot. A missing or contradictory counter is not zero.
+        if !occurrence.event_clock_complete
+            || slot.cache_read_tokens != Some(usage.cache_read_tokens)
+            || slot.cache_creation_tokens.is_none()
+            || slot.cache_creation_tokens
+                != usage
+                    .cache_creation_5m_tokens
+                    .checked_add(usage.cache_creation_1h_tokens)
+            || slot.prompt_tokens != Some(occurrence.effective_input_context)
+        {
+            busts = None;
+        }
+        if let Some((prior, sequence)) = previous.zip(previous_sequence) {
+            // Marker positions refer to all responses, including skipped copies
+            // and zero rows. Only a counted request consumes a marker.
+            let next = markers.partition_point(|marker| marker.response_count_before <= sequence);
+            if sequence >= occurrence.sequence
+                || cache_observations::elapsed(&prior.slot.occurred_at, &slot.occurred_at).is_none()
+            {
+                busts = None;
+            } else if !markers
+                .get(next)
+                .is_some_and(|marker| marker.response_count_before <= occurrence.sequence)
+            {
+                busts = busts.and_then(|count| count.checked_add(bust(&prior.slot, slot)?));
+            }
+        }
+        previous_sequence = Some(occurrence.sequence);
         rows.push(PauseRow {
             at: request.slot.occurred_at.clone(),
             bucket_start,
             model,
             context_bucket,
             requests: usage.request_count,
+            effective_input_context: occurrence.effective_input_context,
+            output: usage.output_tokens,
             input: usage.input_tokens,
             read: usage.cache_read_tokens,
             write_5m: usage.cache_creation_5m_tokens,
@@ -642,10 +684,22 @@ fn claude_cache_pause_counts(item: &SnapshotItem, birth: i128) -> Option<CachePa
         });
         previous = Some(request);
     }
-    Some(CachePauseCounts::new(
-        complete,
-        item.claude_subagent_builtin,
-        &rows,
+    // A pre-birth response outside the cache window can still be billed
+    // when no earlier holder proved a copy. Never send a partial size list.
+    let sizes = (complete
+        && rows.len()
+            == item
+                .claude_usage_occurrences
+                .values()
+                .filter(|occurrence| {
+                    !fold.is_skipped(occurrence.sequence) && !occurrence.usage.is_zero()
+                })
+                .count())
+    .then(|| ContextSizeCounts::new(&rows, busts))
+    .flatten();
+    Some((
+        CachePauseCounts::new(complete, item.claude_subagent_builtin, &rows),
+        sizes,
     ))
 }
 

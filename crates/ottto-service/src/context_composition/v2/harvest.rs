@@ -437,7 +437,10 @@ pub fn run_context_composition_worker() -> Result<()> {
     start_watchdog(WORKER_CAP);
     let mut worktrees: WorktreeCache = serde_json::from_reader(std::io::stdin().lock())?;
     let home = crate::snapshot_sync::home_dir()?;
-    if let Err(error) = run_if_due(&home, &support_dir, &mut worktrees) {
+    if let Err(error) = window_upload::PassClock::run(
+        |clock| run_if_due(&home, &support_dir, &mut worktrees, clock),
+        |line| eprintln!("{line}"),
+    ) {
         eprintln!(
             "context composition run skipped: {}",
             crate::snapshot_sync::safe_error(&error)
@@ -516,7 +519,12 @@ pub(super) fn large_turn(today: Day, repair_used: u64) -> Option<Source> {
 }
 
 /// Run once if this slot's run has not started yet.
-fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) -> Result<()> {
+fn run_if_due(
+    home: &Path,
+    support_dir: &Path,
+    worktrees: &mut WorktreeCache,
+    clock: &window_upload::PassClock,
+) -> Result<()> {
     if local_harvest_disabled(support_dir) {
         return Ok(());
     }
@@ -524,8 +532,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let clock = window_upload::PassClock::default();
-    let record = begin_run(&dir, now, &clock)?;
+    let record = begin_run(&dir, now, clock)?;
     // Read only the non-secret destination metadata needed to fence health.
     // Keychain access and all scanning setup follow the durable attempts.
     let device = ottto_core::FileDeviceStore::default()
@@ -557,7 +564,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         &machine_id,
     );
     let mut run = Run {
-        clock: &clock,
+        clock,
         roster: None,
         start_verdicts: crate::snapshots::start_verdict_store::load(
             support_dir,
@@ -606,7 +613,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             .ok();
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
         let fetched = match relay_token.as_deref() {
-            Some(token) => client_uploader::fetch_hint(&dir, &clock, || {
+            Some(token) => client_uploader::fetch_hint(&dir, clock, || {
                 crate::snapshot_sync::small_source_upload(snapshot_source, || {
                     client.get_activity_hint(token)
                 })
@@ -620,9 +627,12 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
                 .as_ref()
                 .map(|hint| hint.context_footprint_harvest_enabled),
         ) {
+            let mut stats = SourceStats::default();
             if let Some(hint) = fetched {
-                Gate::disable(&run, source, &hint.server_time);
+                Gate::disable(&run, source, &hint.server_time, &mut stats);
             }
+            clock.finish_source(&mut stats);
+            eprintln!("{}", stats.session_days(source));
             health.remove(agent_source_label(snapshot_source));
             continue;
         }
@@ -631,7 +641,7 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
         let mut uploader = relay_token.map(|token| ClientUploader {
-            clock: &clock,
+            clock,
             state_dir: &dir,
             source: snapshot_source,
             first: Some(fetched),
@@ -649,7 +659,8 @@ fn run_if_due(home: &Path, support_dir: &Path, worktrees: &mut WorktreeCache) ->
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
-        let stats = run_source(&mut run, source, &roots, target);
+        let mut stats = run_source(&mut run, source, &roots, target);
+        clock.finish_source(&mut stats);
         let growth_days = record
             .backlog
             .entry(source.label().to_string())
@@ -742,7 +753,7 @@ pub(super) fn begin_run(
 fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
-    eprintln!("session_days source={source:?} counts={:?}", stats.windows);
+    eprintln!("{}", stats.session_days(source));
     eprintln!(
         "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
         source.label(),
@@ -971,6 +982,7 @@ pub(super) struct Run<'a> {
 #[cfg_attr(test, derive(Serialize, Deserialize))]
 pub(super) struct SourceStats {
     pub(super) windows: BTreeMap<String, usize>,
+    pub(super) session_writes: window_upload::SessionWrites,
     pub(super) bytes_new: u64,
     pub(super) bytes_repair: u64,
     /// Head reads: scoping new files, fixing a new checkpoint's identity,
@@ -1453,7 +1465,7 @@ fn run_source_inner(
         // Persist the reset before any state moves. A crash cannot turn a
         // missing index into an installation with permission to read history.
         match window_upload::install(&run.state_dir, source, now_secs, true) {
-            Ok(bytes) => stats.state_bytes += bytes,
+            Ok(bytes) => stats.record_install(bytes),
             Err(_) => {
                 stats.scopes_failed += 1;
                 return stats;
@@ -1462,7 +1474,7 @@ fn run_source_inner(
     } else if first_run {
         // A crash before saving pins must become a reset on the next run.
         match window_upload::install(&run.state_dir, source, now_secs, false) {
-            Ok(bytes) => stats.state_bytes += bytes,
+            Ok(bytes) => stats.record_install(bytes),
             Err(_) => {
                 stats.scan_errors += 1;
                 finish(&mut stats, started, cpu_started);
@@ -2380,12 +2392,12 @@ fn process_scope(
                 updates.push((key, pin));
             }
         }
-        match scope.save_shard(&path, id, generation) {
-            Ok(bytes) => stats.state_bytes += bytes,
-            Err(_) => {
-                stats.scopes_failed += 1;
-                return None;
-            }
+        if scope
+            .save_shard(&path, id, generation, stats.shard_write(false))
+            .is_err()
+        {
+            stats.scopes_failed += 1;
+            return None;
         }
         scope.files.clear();
     }
@@ -2408,17 +2420,12 @@ fn process_scope(
         stats.cut = true;
         return None;
     }
-    match save_scope(&path, source, &scope) {
-        Ok(bytes) => {
-            stats.state_bytes += bytes;
-            // Writing streams the scope to the file.
-            stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
-        }
-        Err(_) => {
-            stats.scopes_failed += 1;
-            return None;
-        }
+    if save_scope(&path, source, &scope, &mut stats.state_bytes).is_err() {
+        stats.scopes_failed += 1;
+        return None;
     }
+    // Writing streams the scope to the file.
+    stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
     if !verify_commit(&path, source, &scope) {
         // Leave failed state for counted quarantine on the next run.
         stats.scopes_failed += 1;
@@ -2462,7 +2469,8 @@ fn quarantine_scope(
     let marked = write_json(
         &scope_quarantine_marker(&run.state_dir, source, scope_id),
         &today,
-    );
+    )
+    .inspect(|bytes| stats.state_bytes += bytes);
     if marked.is_err() || set_aside(&run.state_dir, &label, &scope_files(path)).is_err() {
         stats.scopes_failed += 1;
     }
@@ -2801,7 +2809,7 @@ fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) {
 }
 
 fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
-    stats.state_bytes += result.state_bytes;
+    stats.record_ack(result.ack);
     match result.outcome {
         UploadOutcome::Uploaded => {
             stats.uploaded += 1;

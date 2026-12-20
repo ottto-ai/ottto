@@ -1,4 +1,6 @@
 {
+ "format": 1,
+ "counting_version": 1,
  "about": "A request with no measurement, and a result after the last request: its call counts, no request carried it.",
  "events": [
   {

@@ -152,6 +152,17 @@ pub(super) fn write_packed<T: Serialize>(path: &Path, value: &T) -> std::io::Res
     })
 }
 
+/// Count a shared file's JSON field without allocating a second copy of it.
+/// Only called for nonempty fields that were just successfully serialized.
+pub(super) fn json_bytes(value: &impl Serialize) -> u64 {
+    let mut counter = Counting {
+        inner: std::io::sink(),
+        bytes: 0,
+    };
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.bytes
+}
+
 struct Counting<W> {
     inner: W,
     bytes: u64,
