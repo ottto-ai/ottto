@@ -1,4 +1,6 @@
 {
+ "format": 1,
+ "counting_version": 1,
  "about": "One cell with two inner outputs, each found whole in the cell's output: the measured growth is divided by their lengths and counts as exact. Each key's length is capped at the step's growth, 50.",
  "events": [
   {

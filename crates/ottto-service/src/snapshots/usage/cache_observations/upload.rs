@@ -227,15 +227,20 @@ pub(in crate::snapshots) fn cache_wire<'a>(
     requests: impl IntoIterator<Item = &'a OwnedRequest>,
     complete: bool,
 ) -> CacheObservations {
-    let Some(unique) = unique_owned(requests) else {
+    let unique = unique_owned(requests);
+    cache_wire_from_unique(session, unique.as_deref().filter(|_| complete))
+}
+
+pub(in crate::snapshots) fn cache_wire_from_unique(
+    session: &str,
+    unique: Option<&[OwnedRequest]>,
+) -> CacheObservations {
+    let Some(unique) = unique else {
         return CacheObservations::partial(None);
     };
-    if !complete {
-        return CacheObservations::partial(None);
-    }
     CacheObservations {
         schema_version: 1,
-        operations: cache_observations::detect_unique(session, &unique)
+        operations: cache_observations::detect_unique(session, unique)
             .into_iter()
             .map(|observation| cache_observations::Operation::Upsert {
                 observation: Box::new(observation),
@@ -251,15 +256,23 @@ pub(in crate::snapshots) fn cache_wire<'a>(
 pub(in crate::snapshots) fn unique_owned<'a>(
     requests: impl IntoIterator<Item = &'a OwnedRequest>,
 ) -> Option<Vec<OwnedRequest>> {
+    unique_owned_timed(requests, |_| {})
+}
+
+pub(in crate::snapshots) fn unique_owned_timed<'a>(
+    requests: impl IntoIterator<Item = &'a OwnedRequest>,
+    mut on_unique: impl FnMut(OffsetDateTime),
+) -> Option<Vec<OwnedRequest>> {
     let mut seen = BTreeMap::new();
     let mut unique = Vec::new();
     for request in requests {
-        OffsetDateTime::parse(&request.slot.occurred_at, &Rfc3339).ok()?;
+        let at = OffsetDateTime::parse(&request.slot.occurred_at, &Rfc3339).ok()?;
         match seen.get(&request.slot.request_ref) {
             Some(prior) if prior != &request.slot => return None,
             Some(_) => {}
             None => {
                 seen.insert(request.slot.request_ref.clone(), request.slot.clone());
+                on_unique(at);
                 unique.push(request.clone());
             }
         }

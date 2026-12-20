@@ -303,6 +303,7 @@ impl OwnedSourceScan {
             let mut cursor_certificate = None;
             let mut cursor_publication = None;
             let mut cursor_fragment = None;
+            let mut cursor_whole = true;
             // A certified job's native EOF bit for its Tail write.
             let mut cursor_eof_applied = None;
             if let Some(context) = self.sampling.as_ref().filter(|_| active.cursor.is_some()) {
@@ -365,6 +366,7 @@ impl OwnedSourceScan {
                         cursor_certificate =
                             Some((census_trusted && active.group.is_none()).then_some(checkpoint));
                         cursor_publication = Some(publication);
+                        cursor_whole = !grown && fragment.is_none();
                         cursor_fragment = fragment;
                     }
                     sampled_scan::codex_cursor::JobEnd::Uncertified {
@@ -385,6 +387,7 @@ impl OwnedSourceScan {
                             .cache
                             .cursor_note_next_generation(u64::from(next_generation));
                         cursor_certificate = Some(None);
+                        cursor_whole = false;
                         cursor_publication = Some(publication);
                         cursor_fragment = fragment;
                     }
@@ -654,6 +657,18 @@ impl OwnedSourceScan {
                 }
             }
             let parsed_file = match parsed_file.and_then(|mut parsed| {
+                // Only one whole file can certify the native request book.
+                // A group or a sealed prefix can still publish ordinary usage.
+                if group.is_some()
+                    || !cursor_whole
+                    || grown_prefix
+                    || parsed.report.over_line_cap_count != 0
+                    || parsed.terminal_loss().is_some()
+                {
+                    for item in &mut parsed.snapshots {
+                        item.context_size_counts = None;
+                    }
+                }
                 if !independent_contributions.is_empty() {
                     codex_file_join::fold_independent(
                         &mut parsed.snapshots,

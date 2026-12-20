@@ -35,6 +35,8 @@ pub(crate) struct PauseRow {
     pub(crate) model: String,
     pub(crate) context_bucket: Option<&'static str>,
     pub(crate) requests: u64,
+    pub(crate) effective_input_context: u64,
+    pub(crate) output: u64,
     pub(crate) input: u64,
     pub(crate) read: u64,
     pub(crate) write_5m: u64,
@@ -84,8 +86,8 @@ impl CachePauseCounts {
     }
 }
 
-/// The band of a previous request's prefix.
-fn size_band(prefix: u64) -> &'static str {
+/// The lower-inclusive band of a prompt or prior prefix.
+pub(super) fn size_band(prefix: u64) -> &'static str {
     let band = usize::try_from(prefix / SIZE_BAND_TOKENS).unwrap_or(usize::MAX);
     SIZE_BANDS[band.min(SIZE_BANDS.len() - 1)]
 }

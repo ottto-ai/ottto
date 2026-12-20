@@ -322,6 +322,23 @@ Nothing is stored. The list sits outside the session fingerprint and the body wi
 travels with the session's next upload that changes usage. Coverage is complete or partial, never
 silent, and the schema version changes with any counting rule.
 
+**Context size counts.** The optional session member `context_size_counts` uses the same
+owned Claude Code requests as the pause list. It requires complete coverage of billed
+transcript replies. Each reply contributes once at its largest single prompt, with its
+billed prefix, reads, writes by lifetime and output summed by hour, model, price bucket
+and 100K-token band. Unknown sizes have no band. Codex requires a single file with
+one unique timed slot per fully admitted native request, no pending or published UI
+fallback, one emitted model and price bucket per hour and exact agreement with each
+hour's usage. Its prompt includes cached tokens and the billing column implies no
+cache lifetime. Joined files omit the member.
+
+The optional session bust count compares consecutive requests across hours and models.
+A read below 90 percent of the previous read plus writes, down at least 2,000 tokens,
+counts once. The first request and the first after a compaction start new comparisons.
+Uncertain order, inconsistent or missing counters and unpositioned compactions omit
+the count. Both lists rebuild from the existing saved reductions and travel outside
+the fingerprint and body witness.
+
 Stale-older refusals from current servers mean the server already holds the
 newer usage. Earlier refusals stay counted as owed, with their dispositions
 unchanged. Owed entities never grant an automatic rebuild or re-offer. For
@@ -855,6 +872,25 @@ follow uninterrupted census behavior. Server cutoffs still exclude pre-cutoff de
 Deleted custody selects fresh, under existing first-read/cutoff gates, with no ACKs.
 
 ### Session-day counts
+
+Each source pass logs one `session_days` line. Compare `feature_bytes` with
+`state_bytes`, the bytes from successful tracked state saves for that source.
+A later verification failure leaves those writes counted. For each ordinary
+shard save the estimate includes only `counts_shared_uncompressed`, the
+JSON length of its nonempty counts arrays. For each masking or consent
+rewrite it includes only the packed shard size in `session_shards`. It also
+includes `frozen_uncompressed` and `receipts_uncompressed` (the frozen arrays
+and the remaining JSON in the acknowledgement's windows map), plus install
+and clock file lengths. Shared zstd frames have no compressed field boundaries.
+`counts_all_uncompressed` includes counts in both kinds of shard saves and
+`ack_packed` covers whole compressed acknowledgements containing windows.
+Both are diagnostics outside the sum.
+
+Counting off can still charge an install, reset or settings change and
+ordinary saves carrying earlier counts or receipts. The first source reached
+takes the slot's initial clock write. Each source takes its own hint and
+gate samples. If no source takes the initial sample, the worker logs any
+pending clock bytes and errors once under `source=none`, outside product ratios.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through

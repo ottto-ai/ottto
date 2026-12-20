@@ -1507,9 +1507,27 @@ fn claude_finish_publishes_copy_invalidation_before_upload() {
         .map(|arm| arm.as_object_mut().unwrap().remove("item").unwrap());
     let [retry, control, telemetry] = arms;
     let receipt = json!({"item":items[0],"retry":retry,"control":control,"telemetry":telemetry});
+    let wire = crate::canonical_json::canonicalize(&receipt).unwrap();
+    println!("{}", String::from_utf8(wire).unwrap());
+    // Pin the new display cells independently. The existing receipt still
+    // checks every other wire field and all three arms byte for byte.
+    let mut prior = receipt;
+    let cell = |hour: &str| json!({
+        "bucket_start":hour, "model":"claude-haiku-4-5", "size_band":"lt_100k",
+        "requests":1, "prefix_tokens":20, "cache_read_tokens":3,
+        "write_5m_tokens":5, "write_1h_tokens":2, "output_tokens":10
+    });
+    assert_eq!(
+        prior["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("context_size_counts"),
+        Some(json!({"schema_version":1,"bust_requests":0,"cells":[
+            cell("2026-08-02T07:00:00Z"), cell("2026-08-02T08:00:00Z")
+        ]}))
+    );
     let receipt =
-        String::from_utf8(crate::canonical_json::canonicalize(&receipt).unwrap()).unwrap();
-    println!("{receipt}");
+        String::from_utf8(crate::canonical_json::canonicalize(&prior).unwrap()).unwrap();
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(receipt.as_bytes())),
         FINISH_FOLD_RECEIPT_SHA256,

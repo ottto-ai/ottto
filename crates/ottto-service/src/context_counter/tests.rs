@@ -14,7 +14,10 @@ enum Status {
 #[serde(rename_all = "snake_case")]
 enum Event {
     ToolList(Vec<(Box<str>, u64)>),
+    NoteTime(Option<i64>),
+    LimitDay(Day),
     Reply(Option<i64>, Option<Box<str>>),
+    SuspectRequest,
     Measured(Option<u64>, Option<u64>, Option<u64>),
     Entered(Key, u64),
     ReplyItem(Key, u64),
@@ -26,7 +29,10 @@ enum Event {
 fn apply(w: &mut Window, event: &Event) {
     match event {
         Event::ToolList(list) => w.tool_list(list.iter().cloned()),
+        Event::NoteTime(ts) => w.note_time(*ts),
+        Event::LimitDay(day) => w.limit_day(*day),
         Event::Reply(ts, model) => w.reply_starts(*ts, model.as_deref()),
+        Event::SuspectRequest => w.suspect_request(),
         Event::Measured(input, output, thinking) => w.measured(Usage {
             input: *input,
             output: *output,
@@ -71,14 +77,21 @@ fn replay(events: &[Event], mode: Mode) -> Vec<DaySums> {
     }
     let mut w = Window::default();
     let mut days = Vec::new();
+    let mut limit = None;
     for event in events {
         apply(&mut w, event);
-        if mode == Mode::SavedEachEvent {
-            w = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        if let Event::LimitDay(day) = event {
+            limit = limit.max(Some(*day));
         }
         if mode == Mode::IdleAndSavedEachEvent {
             w.idle();
+        }
+        if matches!(mode, Mode::SavedEachEvent | Mode::IdleAndSavedEachEvent) {
             w = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+            // The reader supplies the limit on each read. It isn't saved in the window.
+            if let Some(day) = limit {
+                w.limit_day(day);
+            }
         }
         if mode == Mode::DrainedEachEvent {
             take_into(&mut w, &mut days);
@@ -129,6 +142,8 @@ fn units(days: &[DaySums]) -> Value {
 
 #[derive(Deserialize)]
 struct Case {
+    format: u32,
+    counting_version: u32,
     events: Vec<Event>,
     expect: Value,
 }
@@ -142,7 +157,15 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
     let mut seen = 0;
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
-        let case: Case = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let case: Case = serde_json::from_slice(&std::fs::read(&path).unwrap())
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        assert_eq!(case.format, 1, "{}: format", path.display());
+        assert_eq!(
+            case.counting_version,
+            1,
+            "{}: counting_version",
+            path.display()
+        );
         for mode in [
             Mode::Straight,
             Mode::SavedEachEvent,
@@ -158,7 +181,7 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
         }
         seen += 1;
     }
-    assert!(seen >= 5);
+    assert!(seen >= 12);
 }
 
 /// Paths in `source` (comments skipped) that start outside std, serde and

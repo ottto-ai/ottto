@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(in crate::snapshots) mod config_defaults;
+pub(in crate::snapshots) mod context_size;
 pub(in crate::snapshots) mod counting;
 pub(crate) mod dictionary_slots;
 pub(crate) mod eof_fragment;
