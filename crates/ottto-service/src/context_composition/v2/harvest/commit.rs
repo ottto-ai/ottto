@@ -736,7 +736,7 @@ fn process_scope(
     window: Window,
     names: &mut GitRootCache,
     stats: &mut SourceStats,
-    target: Option<&mut UploadTarget>,
+    mut target: Option<&mut UploadTarget>,
 ) -> Option<Scope> {
     let today = window.today;
     let path = scope_path(&run.state_dir, source, scope_id);
@@ -815,8 +815,7 @@ fn process_scope(
     let mut updates = Vec::new();
     let prior = index.gate.counting().then(|| scope.shards.clone());
     let mut changed = BTreeSet::new();
-    let mut batch = window_upload::Shards::new();
-    let mut buffered = 0;
+    let mut batch = window_upload::Batch::default();
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
         if stats.cut || Instant::now() >= run.deadline {
@@ -837,7 +836,7 @@ fn process_scope(
                 }
             }
         }
-        let held = scope.accounted_bytes() + buffered;
+        let held = scope.accounted_bytes() + batch.buffered;
         stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held);
         // Oldest transcript first (a stable order).
         items.sort_by(|a, b| {
@@ -979,13 +978,27 @@ fn process_scope(
             }
         }
         if early && has_units {
-            buffered += scope
-                .files
-                .values()
-                .map(Checkpoint::accounted_bytes)
-                .sum::<usize>();
-            stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(buffered);
-            batch.insert(id, std::mem::take(&mut scope.files));
+            let bytes = scope.file_bytes();
+            stats.peak_accounted_bytes = stats
+                .peak_accounted_bytes
+                .max(scope.accounted_bytes() + batch.buffered);
+            if !batch.shards.is_empty() && bytes + batch.buffered > window_upload::resident_budget()
+            {
+                let current = std::mem::take(&mut scope.files);
+                batch.post(
+                    run,
+                    source,
+                    &scope,
+                    index,
+                    target.as_deref_mut(),
+                    stats,
+                    &mut changed,
+                );
+                batch.save(&mut scope, &path, generation, stats)?;
+                scope.files = current;
+            }
+            batch.buffered += bytes;
+            batch.shards.insert(id, std::mem::take(&mut scope.files));
             continue;
         }
         if scope
@@ -997,11 +1010,17 @@ fn process_scope(
         }
         scope.files.clear();
     }
-    let delivery = target
-        .filter(|_| early && !changed.is_empty())
-        .and_then(|t| {
-            window_upload::send(run, source, index, t, stats, Some((&scope, &mut batch)))
-        });
+    if early {
+        batch.post(
+            run,
+            source,
+            &scope,
+            index,
+            target.as_deref_mut(),
+            stats,
+            &mut changed,
+        );
+    }
     update_members(&mut scope.file_sessions, removed, added, window.floor);
     scope.agg.prune(window);
     // Every checkpoint commit advances generation, even when all new lines
@@ -1013,22 +1032,14 @@ fn process_scope(
         stats.scopes_failed += 1;
         return None;
     }
-    for (id, files) in batch {
-        scope.files = files;
-        if scope
-            .save_shard(&path, id, generation, stats.shard_write(false))
-            .is_err()
-        {
-            stats.scopes_failed += 1;
-            return None;
-        }
-        scope.files.clear();
-    }
-    // Held until the scope is published, so a logout or switch waits for it.
-    let prior = prior.filter(|_| delivery.is_none());
-    let (_fence, restored) = index
-        .gate
-        .fence_commit(run, source, &mut scope, &path, generation, prior, stats)?;
+    batch.save(&mut scope, &path, generation, stats)?;
+    let (_fence, restored) = if batch.delivery.is_some() {
+        (Some(stats.publication_guard(run, source, target?)?), false)
+    } else {
+        index
+            .gate
+            .fence_commit(run, source, &mut scope, &path, generation, prior, stats)?
+    };
     if save_scope(&path, source, &scope, &mut stats.state_bytes).is_err() {
         stats.scopes_failed += 1;
         return None;
@@ -1043,7 +1054,8 @@ fn process_scope(
     if !window_upload::mark_committed(&path, generation, stats) {
         return None;
     }
-    if let Some(delivery) = delivery {
+    if let Some(mut delivery) = batch.delivery {
+        delivery.owed.extend(changed);
         delivery.commit(&file, scope_id, index, stats);
     } else {
         if !restored
@@ -1070,6 +1082,52 @@ fn process_scope(
         .scope_generations
         .insert(scope_id.to_string(), scope.generation);
     Some(scope)
+}
+
+impl window_upload::Batch {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one scope's source pass and pending shard debt"
+    )]
+    fn post(
+        &mut self,
+        run: &Run,
+        source: Source,
+        scope: &Scope,
+        index: &mut Index,
+        target: Option<&mut UploadTarget>,
+        stats: &mut SourceStats,
+        changes: &mut BTreeSet<u16>,
+    ) {
+        if self.shards.keys().any(|id| changes.contains(id))
+            && let Some(target) = target
+            && let Some(delivery) =
+                window_upload::send(run, source, index, target, stats, Some((scope, self)))
+        {
+            changes.retain(|id| !self.shards.contains_key(id));
+            self.delivery = Some(delivery);
+        }
+    }
+
+    fn save(
+        &mut self,
+        scope: &mut Scope,
+        path: &Path,
+        generation: u64,
+        stats: &mut SourceStats,
+    ) -> Option<()> {
+        for (id, files) in std::mem::take(&mut self.shards) {
+            scope.files = files;
+            let saved = scope.save_shard(path, id, generation, stats.shard_write(false));
+            if saved.is_err() {
+                stats.scopes_failed += 1;
+                return None;
+            }
+            scope.files.clear();
+        }
+        self.buffered = 0;
+        Some(())
+    }
 }
 
 /// Persist a reset decision before moving state; never read quarantined history.

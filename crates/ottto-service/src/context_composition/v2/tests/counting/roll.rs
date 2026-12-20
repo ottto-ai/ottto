@@ -9,6 +9,7 @@ const KEY: &str = "session.jsonl";
 #[derive(Default)]
 struct Receiver {
     roll: bool,
+    switch_on_post: Option<usize>,
     posts: Vec<Vec<Value>>,
     replies: VecDeque<Option<Vec<String>>>,
     served: BTreeMap<(String, u64, String), Value>,
@@ -73,6 +74,9 @@ impl Uploader for Receiver {
             results.push(word.to_owned());
         }
         self.posts.push(units);
+        if self.switch_on_post == Some(self.posts.len()) {
+            window_upload::tests::roll::interrupt_after_post(true);
+        }
         match reply {
             None => Ok(Reply::Answers(results)),
             Some(Some(words)) => Ok(Reply::Answers(words)),
@@ -726,4 +730,97 @@ fn stale_sibling_survives_an_idle_sweep_and_prior_day_cleanup() {
         .session_days(SOURCE)
         .contains(" stale_before_roll=1 stale_recount=0 "));
     env.cleanup();
+}
+
+#[test]
+fn bounded_groups_share_one_reservation_until_publication() {
+    let (env, mut receiver, now, _) = setup("bounded-groups");
+    let other = (0..100)
+        .map(|n| format!("other-{n}.jsonl"))
+        .find(|k| scope::shard_id(k) != scope::shard_id(KEY))
+        .unwrap();
+    write_records(
+        &env.root.join("p").join(&other),
+        &as_session(claude_turn(&env.cwd(), now.date(), 2), "other"),
+    );
+    let manifest = manifest_of(&env, &env.cwd());
+    let original = fs::read(&manifest).unwrap();
+    window_upload::tests::roll::resident_budget(1);
+    harvest::tests::set_fail_scope_commit(true);
+    let failed = env.run(SOURCE, now, Some(&mut receiver));
+    harvest::tests::set_fail_scope_commit(false);
+    assert_eq!(failed.scopes_failed, 1);
+    assert_eq!(receiver.posts.len(), 2);
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    let ack = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack.ids.len(), 2);
+    for i in 0..2 {
+        assert_eq!(ack.ids[i].1, receiver.unit(i)["generation"]);
+    }
+    assert!(ack
+        .windows
+        .values()
+        .all(|receipt| json!(receipt)["answered"] == false));
+    let retry = env.run(SOURCE, now, Some(&mut receiver));
+    window_upload::tests::roll::resident_budget(0);
+    assert_eq!(retry.windows["duplicate"], 2);
+    assert_eq!(receiver.posts.len(), 4);
+    assert_eq!(receiver.requests(), 2);
+    assert!(read_index(&env.state, SOURCE).owed_windows.is_empty());
+    for key in [KEY, other.as_str()] {
+        let r = record(&env, key);
+        assert!(r["units"].as_object().unwrap().is_empty());
+        assert!(ack.ids.iter().any(|id| r["continues"] == id.1));
+    }
+    assert!(checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+        .unwrap()
+        .unwrap()
+        .ids
+        .is_empty());
+    env.cleanup();
+}
+
+#[test]
+fn only_the_final_fenced_manifest_publishes_group_rolls() {
+    for switch in [false, true] {
+        let (env, mut receiver, now, _) = setup("group-fence");
+        let other = (0..100)
+            .map(|n| format!("other-{n}.jsonl"))
+            .find(|k| scope::shard_id(k) != scope::shard_id(KEY))
+            .unwrap();
+        write_records(
+            &env.root.join("p").join(&other),
+            &as_session(claude_turn(&env.cwd(), now.date(), 2), "other"),
+        );
+        let manifest = manifest_of(&env, &env.cwd());
+        let original = fs::read(&manifest).unwrap();
+        receiver.switch_on_post = switch.then_some(2);
+        window_upload::tests::roll::resident_budget(1);
+        let pass = env.run(SOURCE, now, Some(&mut receiver));
+        window_upload::tests::roll::resident_budget(0);
+        assert_eq!(receiver.posts.len(), 2);
+        let ack = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+            .unwrap()
+            .unwrap();
+        if switch {
+            assert_eq!(fs::read(&manifest).unwrap(), original);
+            assert_eq!(ack.ids.len(), 2);
+            assert_eq!(pass.scopes_committed, 0);
+        } else {
+            assert_eq!(pass.scopes_committed, 1);
+            assert!(ack.ids.is_empty());
+            assert!(read_index(&env.state, SOURCE).owed_windows.is_empty());
+            for key in [KEY, other.as_str()] {
+                let r = record(&env, key);
+                assert!(r["units"].as_object().unwrap().is_empty());
+                assert!(receiver
+                    .posts
+                    .iter()
+                    .any(|units| units[0]["generation"] == r["continues"]));
+            }
+        }
+        env.cleanup();
+    }
 }

@@ -208,11 +208,14 @@ impl Scope {
         self.agg.accounted_bytes()
             + self.file_sessions.capacity() * std::mem::size_of::<FileSession>()
             + self.shards.len() * 128
-            + self
-                .files
-                .iter()
-                .map(|(key, checkpoint)| key.len() + checkpoint.accounted_bytes())
-                .sum::<usize>()
+            + self.file_bytes()
+    }
+
+    pub(super) fn file_bytes(&self) -> usize {
+        self.files
+            .iter()
+            .map(|(key, checkpoint)| key.len() + checkpoint.accounted_bytes())
+            .sum()
     }
 
     pub(super) fn new(scope_id: &str, info: ScopeInfo) -> Self {

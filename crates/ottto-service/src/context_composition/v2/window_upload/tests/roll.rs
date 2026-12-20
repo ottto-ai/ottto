@@ -424,3 +424,11 @@ fn inactive_reads_do_not_cover_a_reserved_tail() {
         assert_eq!(ack.ids.len(), 1);
     }
 }
+
+thread_local! {
+    pub(in crate::context_composition::v2) static BUDGET: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(in crate::context_composition::v2) fn resident_budget(bytes: usize) {
+    BUDGET.set(bytes);
+}

@@ -1806,10 +1806,25 @@ impl SourceStats {
 
 pub(super) type Shards = BTreeMap<u16, BTreeMap<String, super::checkpoint::Checkpoint>>;
 
+pub(super) fn resident_budget() -> usize {
+    #[cfg(test)]
+    if tests::roll::BUDGET.get() != 0 {
+        return tests::roll::BUDGET.get();
+    }
+    POST_BYTES
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    pub(super) shards: Shards,
+    pub(super) buffered: usize,
+    pub(super) delivery: Option<Delivery>,
+    remaining: Option<BTreeSet<u16>>,
+}
+
 pub(super) struct Delivery {
-    owed: BTreeSet<u16>,
-    // Acquired after the last POST and held through local publication.
-    guard: Option<File>,
+    pub(super) owed: BTreeSet<u16>,
+
     stale: u64,
     ack: UploadAck,
     queue: Vec<(String, usize)>,
@@ -1906,52 +1921,65 @@ impl Sender<'_> {
         run: &Run,
         source: Source,
         scope: &mut Scope,
-        shards: &mut Shards,
+        group: &mut Batch,
         index: &Index,
         stats: &mut SourceStats,
     ) -> Result<Option<Delivery>, ()> {
         let id = scope.scope_id.as_str();
         let path = scope_path(&run.state_dir, source, id);
-        let disk = shards.is_empty();
-        let owed = index.owed_shards.get(id);
+        let shards = &mut group.shards;
+        let disk = group.remaining.is_some();
+        let prior = group.delivery.as_ref();
         let file = ack_path(&run.state_dir, source, id);
-        let mut ack = UploadAck::for_pass(&file, self.gate, stats)?;
+        let mut reservation = UploadAck::for_pass(&file, self.gate, stats)?;
+        // Earlier groups have only provisional answers. Extend the durable
+        // reservation from disk, never from their speculative receipts.
+        let mut ack = prior.map_or(&reservation, |d| &d.ack).clone();
+        let owed = prior.map(|d| &d.owed).or_else(|| index.owed_shards.get(id));
         // The existing committed marker is a scope-local sequence independent
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
         let marker = path.with_extension("committed");
-        let previous = ack
+        let previous = reservation
             .ids
             .iter()
             .map(|id| id.3)
             .fold(read_json::<u64>(&marker)?.unwrap_or_default(), u64::max);
-        let mut reservation = ack.clone();
         let mut staged = Projections {
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
             ids: Vec::new(),
             delivery: Delivery {
-                owed: owed.cloned().unwrap_or_default(),
-                guard: None,
-                stale: 0,
+                owed: owed
+                    .or(group.remaining.as_ref())
+                    .cloned()
+                    .unwrap_or_default(),
+                stale: prior.map_or(0, |d| d.stale),
                 ack,
                 queue: Vec::new(),
-                dirty: !reservation.ids.is_empty(),
+                dirty: !reservation.ids.is_empty() || prior.is_some_and(|d| d.dirty),
             },
         };
         let mut replacement = None;
-        let selected: Vec<_> = match (disk, owed) {
-            (false, _) => shards.keys().copied().collect(),
-            (_, Some(ids)) => ids.iter().copied().collect(),
-            _ => scope.shards.keys().copied().collect(),
+        let selected: Vec<_> = match &group.remaining {
+            Some(ids) => ids.iter().copied().collect(),
+            None => shards.keys().copied().collect(),
         };
         let mut defer = false;
         for shard in selected {
             let files = if disk {
                 scope.shards.get(&shard).ok_or(())?;
                 scope.load_shard(&path, shard)?;
-                stats.peak_accounted_bytes =
-                    stats.peak_accounted_bytes.max(scope.accounted_bytes());
+                stats.peak_accounted_bytes = stats
+                    .peak_accounted_bytes
+                    .max(group.buffered + scope.accounted_bytes());
+                let bytes = scope.file_bytes();
+                if !shards.is_empty() && group.buffered + bytes > resident_budget() {
+                    scope.files.clear();
+                    break;
+                }
+                group.buffered += bytes;
+                group.remaining.as_mut().unwrap().remove(&shard);
                 &mut scope.files
             } else {
                 shards.get_mut(&shard).unwrap()
@@ -1985,12 +2013,21 @@ impl Sender<'_> {
             }
             if disk {
                 shards.insert(shard, std::mem::take(&mut scope.files));
+                if group.buffered >= resident_budget() {
+                    break;
+                }
             }
         }
         // A stricter mask must be durable before posting. The ordinary write
         // publishes these maps, then the leftover path can send them.
         if defer {
             return Ok(None);
+        }
+        if let Some(rest) = &group.remaining
+            && (rest.iter().any(|id| !scope.shards.contains_key(id))
+                || !scope.verify_shards(&path, rest.iter().copied()).is_empty())
+        {
+            return Err(());
         }
         if let Some(generation) = replacement {
             scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
@@ -2008,9 +2045,13 @@ impl Sender<'_> {
             }
         }
         if !staged.ids.is_empty() {
-            // A disk retry already has durable identities. Never displace an
-            // interrupted send for a different, still missing file.
-            if delivery.ack.ids.is_empty() {
+            // All early groups share one reservation. A disk retry has a
+            // published identity and the marker reserves its revision. Omit
+            // its IDs when an unrelated interrupted send still needs the list.
+            if !disk {
+                reservation.ids.extend(staged.ids);
+                reservation.id_gate = Some(self.gate.binding());
+            } else if delivery.ack.ids.is_empty() {
                 reservation.ids = staged.ids;
                 reservation.id_gate = Some(self.gate.binding());
             }
@@ -2044,23 +2085,140 @@ impl Sender<'_> {
         let file = handle.file.try_lock().ok()?;
         uninterrupted(|| file.lock_shared()).ok()?;
         let _lease = UploadLease(file);
-        if !admission_current(&path, &handle).ok()? || !self.permitted(&saved, target) {
+        if !admission_current(&path, &handle).ok()? || !self.gate.permitted(&saved, target) {
             return None;
         }
         drop(guard);
         Some(post(target))
     }
 
+    fn transmit(
+        &self,
+        run: &Run,
+        source: Source,
+        target: &mut UploadTarget,
+        stats: &mut SourceStats,
+        delivery: &mut Delivery,
+        body: &mut serde_json::Value,
+    ) -> Option<File> {
+        body["units"] = json!([]);
+        let overhead = body.to_string().len();
+        stats.session_writes.stopped = true;
+        let mut queue = delivery.queue.as_slice();
+        let mut results = Vec::new();
+        let mut stop = false;
+        while !queue.is_empty() {
+            let units = batch(&delivery.ack, queue, overhead);
+            let (keys, rest) = queue.split_at(units.len());
+            queue = rest;
+            body["units"] = json!(units);
+            let bytes = serde_json::to_vec(body).ok()?;
+            #[cfg(test)]
+            tests::body_prepared(run);
+            let Some(reply) = self.admitted(run, source, target, |target| {
+                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
+                stats.count("pieces", keys.len());
+                stats.count("bytes", bytes.len());
+                target.uploader.post_windows(&bytes)
+            }) else {
+                stats.count("fenced", 1);
+                return None;
+            };
+            let Ok(reply) = reply else {
+                stop = true;
+                break;
+            };
+            let Some((mut saved, _guard)) =
+                Gate::locked(run, source).filter(|(saved, _)| self.gate.permitted(saved, target))
+            else {
+                stats.count("fenced", 1);
+                return None;
+            };
+            let before = saved.gate.confirmed;
+            match reply {
+                Reply::Refused => {
+                    stats.count("refused", 1);
+                    saved.gate.confirmed = false;
+                    stop = true;
+                }
+                Reply::Answers(words) => {
+                    let Some(valid) = answers(&words, keys.len()) else {
+                        results.clear();
+                        continue;
+                    };
+                    for ((k, piece), (word, answer)) in keys.iter().zip(words.iter().zip(valid)) {
+                        stats.count(word, 1);
+                        let a = delivery.ack.windows.get_mut(k)?;
+                        if *piece == 0 {
+                            results.clear();
+                        }
+                        results.push(answer);
+                        let pieces = a.frozen.len();
+                        if *piece + 1 == pieces && results.len() == pieces {
+                            saved.gate.confirmed |= a.answer(&results, pieces, self.build);
+                            stats.session_writes.stale_recount +=
+                                u64::from(a.stale && a.zero_start);
+                            delivery.dirty = true;
+                            results.clear();
+                        }
+                    }
+                }
+            }
+            if saved.gate.confirmed != before {
+                let path = install_path(&run.state_dir, source.label());
+                stats.record_install(write_json(&path, &saved).ok()?);
+            }
+            if stop {
+                break;
+            }
+        }
+        #[cfg(test)]
+        if !delivery.queue.is_empty() {
+            tests::roll::after_post(run)?;
+        }
+        for r in delivery.ack.windows.values_mut() {
+            r.frozen.clear();
+        }
+        let Some((_, guard)) =
+            Gate::locked(run, source).filter(|(saved, _)| self.gate.permitted(saved, target))
+        else {
+            stats.count("fenced", 1);
+            return None;
+        };
+        stats.session_writes.stopped = stop;
+        Some(guard)
+    }
+}
+
+impl SourceStats {
+    // Earlier groups released their guards before reading more or posting.
+    // Revalidate all provisional rolls and hold this guard through publication.
+    pub(super) fn publication_guard(
+        &mut self,
+        run: &Run,
+        source: Source,
+        target: &UploadTarget,
+    ) -> Option<File> {
+        let gate = self.session_writes.send_gate.as_ref()?;
+        let (saved, guard) = Gate::locked(run, source)?;
+        if !gate.permitted(&saved, target) {
+            self.count("fenced", 1);
+            self.session_writes.stopped = true;
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+impl Gate {
     fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {
-        saved.gate.same_pass(self.gate)
-            && saved.gate.current.labels_on_since == self.gate.current.labels_on_since
-            && saved.gate.labels_confirmed_at == self.gate.labels_confirmed_at
+        saved.gate.same_pass(self)
+            && saved.gate.current.labels_on_since == self.current.labels_on_since
+            && saved.gate.labels_confirmed_at == self.labels_confirmed_at
             && saved.gate.active()
-            && saved.gate.current.folders == self.gate.current.folders
-            && self.gate.recent()
-            && target
-                .uploader
-                .binding_current(&self.gate.current.destination)
+            && saved.gate.current.folders == self.current.folders
+            && self.recent()
+            && target.uploader.binding_current(&self.current.destination)
     }
 }
 
@@ -2136,7 +2294,7 @@ pub(super) fn send(
     index: &mut Index,
     target: &mut UploadTarget,
     stats: &mut SourceStats,
-    pending: Option<(&Scope, &mut Shards)>,
+    pending: Option<(&Scope, &mut Batch)>,
 ) -> Option<Delivery> {
     if stats.session_writes.stopped
         || !index.gate.counting()
@@ -2159,7 +2317,7 @@ fn send_inner(
     index: &mut Index,
     target: &mut UploadTarget,
     stats: &mut SourceStats,
-    mut pending: Option<(&Scope, &mut Shards)>,
+    mut pending: Option<(&Scope, &mut Batch)>,
 ) -> Option<Delivery> {
     stats.session_writes.stopped = true;
     let gate = if let Some(saved) = &stats.session_writes.send_gate {
@@ -2220,7 +2378,6 @@ fn send_inner(
         "captured_at": run.now.format(&Rfc3339).ok()?,
         "units": []
     });
-    let overhead = body.to_string().len();
     let scopes = pending.as_ref().map_or_else(
         || index.owed_windows.clone(),
         |(s, _)| BTreeSet::from([s.scope_id.clone()]),
@@ -2230,9 +2387,9 @@ fn send_inner(
             continue;
         }
         let path = scope_path(&run.state_dir, source, &id);
-        let mut loaded = Shards::new();
+        let mut loaded = Batch::default();
         let current = pending.as_ref().map(|(s, _)| *s);
-        let (mut scope, shards) = if let Some((s, batch)) = &mut pending {
+        let (mut scope, group) = if let Some((s, batch)) = &mut pending {
             let mut scope = Scope::new(&id, s.info.clone());
             scope.generation = s.generation;
             (scope, &mut **batch)
@@ -2250,129 +2407,63 @@ fn send_inner(
                 stats.count("scope_failed", 1);
                 continue;
             }
+            loaded.remaining = Some(
+                index
+                    .owed_shards
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| scope.shards.keys().copied().collect()),
+            );
             (scope, &mut loaded)
         };
-        let Ok(delivery) = sender.prepare(run, source, &mut scope, shards, index, stats) else {
-            stats.count("scope_failed", 1);
-            continue;
-        };
-        let mut delivery = delivery?;
-        stats.session_writes.stopped = true;
-        let mut queue = delivery.queue.as_slice();
-        let mut results = Vec::new();
-        let mut stop = false;
-        while !queue.is_empty() {
-            let units = batch(&delivery.ack, queue, overhead);
-            let (keys, rest) = queue.split_at(units.len());
-            queue = rest;
-            body["units"] = json!(units);
-            let bytes = serde_json::to_vec(&body).ok()?;
-            #[cfg(test)]
-            tests::body_prepared(run);
-            let Some(reply) = sender.admitted(run, source, target, |target| {
-                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
-                stats.count("pieces", keys.len());
-                stats.count("bytes", bytes.len());
-                target.uploader.post_windows(&bytes)
-            }) else {
-                stats.count("fenced", 1);
-                return None;
-            };
-            let Ok(reply) = reply else {
-                stop = true;
+        loop {
+            let Ok(delivery) = sender.prepare(run, source, &mut scope, group, index, stats) else {
+                stats.count("scope_failed", 1);
                 break;
             };
-            let Some((mut saved, _guard)) =
-                Gate::locked(run, source).filter(|(saved, _)| sender.permitted(saved, target))
-            else {
-                stats.count("fenced", 1);
-                return None;
-            };
-            let before = saved.gate.confirmed;
-            match reply {
-                Reply::Refused => {
-                    stats.count("refused", 1);
-                    saved.gate.confirmed = false;
-                    stop = true;
+            let mut delivery = delivery?;
+            let shards = &mut group.shards;
+            let _guard = sender.transmit(run, source, target, stats, &mut delivery, &mut body)?;
+            if let Some(s) = current
+                && group.delivery.is_none()
+                && index.owed_windows.contains(&id)
+                && !index.owed_shards.contains_key(&id)
+            {
+                delivery.owed.extend(s.shards.keys());
+            }
+            let now = (run.now.unix_timestamp_nanos() / 1_000_000) as u64;
+            let rolled = delivery.settle(
+                shards,
+                &mut index.last_window_ms,
+                now,
+                &gate,
+                &stats.session_writes.short,
+            );
+            if current.is_some() {
+                return Some(delivery);
+            }
+            if !rolled.is_empty() {
+                let next = scope.begin_masks(&path).ok()?;
+                for shard in rolled {
+                    scope.files = shards.remove(&shard)?;
+                    scope
+                        .save_shard(&path, shard, next, stats.shard_write(true))
+                        .ok()?;
                 }
-                Reply::Answers(words) => {
-                    let Some(valid) = answers(&words, keys.len()) else {
-                        results.clear();
-                        continue;
-                    };
-                    for ((k, piece), (word, answer)) in keys.iter().zip(words.iter().zip(valid)) {
-                        stats.count(word, 1);
-                        let a = delivery.ack.windows.get_mut(k)?;
-                        if *piece == 0 {
-                            results.clear();
-                        }
-                        results.push(answer);
-                        let pieces = a.frozen.len();
-                        if *piece + 1 == pieces && results.len() == pieces {
-                            saved.gate.confirmed |= a.answer(&results, pieces, &build);
-                            stats.session_writes.stale_recount +=
-                                u64::from(a.stale && a.zero_start);
-                            delivery.dirty = true;
-                            results.clear();
-                        }
-                    }
-                }
-            }
-            if saved.gate.confirmed != before {
-                let path = install_path(&run.state_dir, source.label());
-                stats.record_install(write_json(&path, &saved).ok()?);
-            }
-            if stop {
-                break;
-            }
-        }
-        #[cfg(test)]
-        if !delivery.queue.is_empty() {
-            tests::roll::after_post(run)?;
-        }
-        for r in delivery.ack.windows.values_mut() {
-            r.frozen.clear();
-        }
-        let Some((_, guard)) =
-            Gate::locked(run, source).filter(|(saved, _)| sender.permitted(saved, target))
-        else {
-            stats.count("fenced", 1);
-            return None;
-        };
-        delivery.guard = Some(guard);
-        stats.session_writes.stopped = stop;
-        if let Some(s) = current
-            && index.owed_windows.contains(&id)
-            && !index.owed_shards.contains_key(&id)
-        {
-            delivery.owed.extend(s.shards.keys());
-        }
-        let now = (run.now.unix_timestamp_nanos() / 1_000_000) as u64;
-        let rolled = delivery.settle(
-            shards,
-            &mut index.last_window_ms,
-            now,
-            &gate,
-            &stats.session_writes.short,
-        );
-        if pending.is_some() {
-            return Some(delivery);
-        }
-        if !rolled.is_empty() {
-            let next = scope.begin_masks(&path).ok()?;
-            for shard in rolled {
-                scope.files = loaded.remove(&shard)?;
                 scope
-                    .save_shard(&path, shard, next, stats.shard_write(true))
+                    .publish_masks(&path, source, next, &mut stats.state_bytes)
                     .ok()?;
             }
-            scope
-                .publish_masks(&path, source, next, &mut stats.state_bytes)
-                .ok()?;
-        }
-        delivery.commit(&ack_path(&run.state_dir, source, &id), &id, index, stats);
-        if stop {
-            return None;
+            delivery.commit(&ack_path(&run.state_dir, source, &id), &id, index, stats);
+            if stats.session_writes.stopped {
+                return None;
+            }
+            if group.remaining.as_ref()?.is_empty() || !index.owed_shards.contains_key(&id) {
+                break;
+            }
+            shards.clear();
+            scope.files.clear();
+            group.buffered = 0;
         }
     }
     None
