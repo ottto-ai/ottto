@@ -786,6 +786,9 @@ impl Reservation {
             self.record.first_followup = self.first_binding;
         }
         write_json(&dir.join("run.json"), &self.record)?;
+        if self.record.first_followup.is_some() {
+            eprintln!("context_composition_v2_followup event=armed");
+        }
         Ok(())
     }
 }
@@ -862,6 +865,7 @@ pub(super) fn begin_run_for_binding(
         }
         if pending.as_deref() != binding {
             write_json(&path, &record)?;
+            eprintln!("context_composition_v2_followup event=cleared reason=mismatch");
             return Ok(None);
         }
         if run_slot(started) != slot
@@ -872,6 +876,7 @@ pub(super) fn begin_run_for_binding(
     }
     record.schema = STATE_SCHEMA;
     record.last_run_day = Some(today);
+    let previous_start = record.last_run_started;
     record.last_run_started = Some(now.unix_timestamp());
     super::checkpoint::create_dir_durable(dir)?;
     clock.sample_clock(dir, now);
@@ -885,6 +890,15 @@ pub(super) fn begin_run_for_binding(
     };
     write_json(&path, &reserved)
         .map_err(|error| anyhow!("save composition run day failed: {error}"))?;
+    if pending.is_some() {
+        // A rollback returns above. A missing start leaves no slot to compare.
+        let event = match previous_start {
+            Some(start) if run_slot(start) == slot => "used",
+            Some(_) => "cleared reason=newer_slot",
+            None => "cleared reason=clock",
+        };
+        eprintln!("context_composition_v2_followup event={event}");
+    }
     Ok(Some(Reservation {
         record,
         ran_source: false,

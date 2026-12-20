@@ -2292,7 +2292,11 @@ enum InventoryOutcome {
 
 fn inventory_interval(result: &Result<InventoryOutcome>) -> Duration {
     match result {
-        Ok(InventoryOutcome::WaitingForGrant) => Duration::from_secs(60 * 60),
+        Ok(InventoryOutcome::WaitingForGrant) => {
+            let interval = Duration::from_secs(60 * 60);
+            eprintln!("mcp_inventory_waiting retry_secs={}", interval.as_secs());
+            interval
+        }
         Ok(InventoryOutcome::Complete) | Err(_) => MCP_HARVEST_INTERVAL,
     }
 }
