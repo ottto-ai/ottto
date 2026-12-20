@@ -205,7 +205,7 @@ fn repeated_invalidations_end_as_member_changed_and_parked_files_wake_on_object_
                 format!("key-{index:03}"),
                 Parked {
                     used,
-                    ..unavailable(None)
+                    ..parked(None)
                 },
             );
         }
