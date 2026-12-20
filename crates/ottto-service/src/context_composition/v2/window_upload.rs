@@ -1478,7 +1478,9 @@ impl Gate {
                     .is_some_and(|a| a.answered && a.revision == *revision);
                 if confirmed && day < today && (caught_up || latest > Some(day)) {
                     r.floor = r.floor.max(day + 1);
-                    return false;
+                    // Keep the exact stale unit and its receipt until its
+                    // siblings settle, even across a partial receipt sweep.
+                    return ack.windows[&key].stale;
                 }
                 true
             });

@@ -691,3 +691,39 @@ fn absent_short_prefix_keeps_its_window_when_a_shard_neighbour_changes() {
     assert_eq!(receiver.requests(), 3);
     env.cleanup();
 }
+
+#[test]
+fn stale_sibling_survives_an_idle_sweep_and_prior_day_cleanup() {
+    let (env, mut receiver, now, path) = setup("stale-sibling");
+    let next = now + time::Duration::days(1);
+    append_records(&path, &claude_turn(&env.cwd(), next.date(), 2));
+    receiver
+        .replies
+        .push_back(Some(vec!["stale".into(), "invalid".into()]));
+    let first = env.run(SOURCE, next, Some(&mut receiver));
+    assert_eq!(receiver.posts[0].len(), 2);
+    assert!(first
+        .session_days(SOURCE)
+        .contains(" stale_before_roll=0 stale_recount=1 "));
+    env.run(SOURCE, next, Some(&mut receiver));
+    assert_eq!(receiver.posts.len(), 1);
+    let file = ack_file(&env);
+    let mut ack = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+    for receipt in ack["windows"].as_object_mut().unwrap().values_mut() {
+        if receipt["invalid_build"].is_string() {
+            receipt["invalid_build"] = json!("prior-build");
+        }
+    }
+    checkpoint::write_json(&file, &ack).unwrap();
+    append_records(&path, &claude_turn(&env.cwd(), next.date(), 3));
+    let settled = env.run(SOURCE, next, Some(&mut receiver));
+    assert_eq!(receiver.unit(1)["day"], receiver.posts[0][1]["day"]);
+    assert_eq!(
+        record(&env, KEY)["continues"],
+        receiver.unit(1)["generation"]
+    );
+    assert!(settled
+        .session_days(SOURCE)
+        .contains(" stale_before_roll=1 stale_recount=0 "));
+    env.cleanup();
+}
