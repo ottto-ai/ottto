@@ -82,12 +82,24 @@ impl Uploader for Receiver {
 }
 
 fn setup(name: &str) -> (Env, Receiver, OffsetDateTime, PathBuf) {
+    setup_scope(name, true)
+}
+
+fn setup_scope(name: &str, published: bool) -> (Env, Receiver, OffsetDateTime, PathBuf) {
     let env = Env::new(name);
     let mut receiver = Receiver {
         roll: true,
         ..Default::default()
     };
     let now = base_now();
+    if published {
+        let prior = env.root.join("p/prior.jsonl");
+        write_records(
+            &prior,
+            &as_session(claude_turn(&env.cwd(), now.date(), 8), "prior"),
+        );
+        assert_eq!(env.run(SOURCE, now, None).scopes_committed, 1);
+    }
     env.run(SOURCE, now, Some(&mut receiver));
     // Make first-confirmation time independent of filesystem birth-time granularity.
     let file = install_path(&env.state, SOURCE.label());
@@ -137,7 +149,13 @@ fn crash_before_write_reuses_new_and_existing_identity_even_after_clock_step() {
             assert_eq!(ack.ids.len(), 1);
             assert_eq!(
                 json!(ack.ids[0]),
-                json!([KEY, first["generation"], 0, first["revision"]])
+                json!([
+                    first["file_key"],
+                    first["generation"],
+                    0,
+                    first["revision"],
+                    fs::metadata(&path).unwrap().len()
+                ])
             );
             assert!(!json!(ack).to_string().contains("frozen"));
             let retry_time = if step_back {
@@ -358,5 +376,167 @@ fn flipping_flag_preserves_epoch_and_suppresses_continuation_while_off() {
         assert_eq!(u.get("continues").is_some(), n == 3);
         assert_eq!(receiver.requests(), n as u64 + 1);
     }
+    env.cleanup();
+}
+
+#[test]
+fn first_scope_publishes_before_post_and_recovers_a_lost_ack() {
+    let (env, mut receiver, now, _) = setup_scope("first-scope", false);
+    let manifest = manifest_of(&env, &env.cwd());
+    assert!(!manifest.exists());
+    window_upload::tests::roll::interrupt_after_post(false);
+    let pass = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(pass.scopes_committed, 1);
+    assert_eq!(pass.windows["scopes_loaded"], 1);
+    assert!(manifest.exists() && manifest.with_extension("committed").exists());
+    let pending = record(&env, KEY);
+    assert_eq!(pending["generation"], receiver.unit(0)["generation"]);
+    assert_eq!(receiver.requests(), 1);
+    let ack = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack.ids.len(), 1);
+    assert!(ack.windows.values().all(|r| json!(r)["answered"] == false));
+    let retry = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(retry.scopes_quarantined, 0);
+    assert_eq!(retry.files_read, 0);
+    assert_eq!(retry.windows["duplicate"], 1);
+    assert_eq!(receiver.requests(), 1);
+    assert_eq!(record(&env, KEY)["continues"], pending["generation"]);
+    assert!(checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+        .unwrap()
+        .unwrap()
+        .ids
+        .is_empty());
+    env.cleanup();
+}
+
+#[test]
+fn shorter_recount_waits_for_the_accepted_prefix_across_an_unrelated_commit() {
+    let (env, mut receiver, now, path) = setup("short-prefix");
+    let prefix = fs::metadata(&path).unwrap().len();
+    let second = claude_turn(&env.cwd(), now.date(), 2);
+    append_records(&path, &second);
+    let x = fs::metadata(&path).unwrap().len();
+    harvest::tests::set_fail_scope_commit(true);
+    let failed = env.run(SOURCE, now, Some(&mut receiver));
+    harvest::tests::set_fail_scope_commit(false);
+    assert_eq!(failed.scopes_failed, 1);
+    let first = receiver.unit(0).clone();
+    assert_eq!(receiver.requests(), 2);
+
+    // Expose just the first complete turn as on a reader cut.
+    window_upload::tests::roll::limit_next_read(prefix);
+    let held = env.run(SOURCE, now, Some(&mut receiver));
+    assert!(held.session_days(SOURCE).contains(" held_short_prefix=1 "));
+    assert_eq!(receiver.posts.len(), 1);
+    assert_eq!(receiver.requests(), 2);
+    let partial = record(&env, KEY);
+    assert_eq!(partial["generation"], first["generation"]);
+    assert_eq!(partial["through"], prefix);
+    assert!(prefix < x);
+    let other = (0..100)
+        .map(|i| format!("other-{i}.jsonl"))
+        .find(|key| scope::shard_id(key) != scope::shard_id(KEY))
+        .unwrap();
+    write_records(
+        &env.root.join("p").join(&other),
+        &as_session(claude_turn(&env.cwd(), now.date(), 4), "other"),
+    );
+    harvest::tests::set_fail_read(Some(&path));
+    let unrelated = env.run(SOURCE, now, Some(&mut receiver));
+    harvest::tests::set_fail_read(None);
+    assert_eq!(unrelated.files_failed, 1);
+    assert_eq!(receiver.posts.len(), 2);
+    assert_ne!(receiver.unit(1)["file_key"], first["file_key"]);
+    let ack = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack.ids.len(), 1);
+    assert_eq!(ack.ids[0].4, x);
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 3));
+    let retry = env.run(SOURCE, now, Some(&mut receiver));
+    assert!(retry.session_days(SOURCE).contains(" held_short_prefix=0 "));
+    let resent = receiver.unit(2);
+    assert_eq!(resent["generation"], first["generation"]);
+    assert!(resent["revision"].as_u64().unwrap() > first["revision"].as_u64().unwrap());
+    assert_eq!(resent["requests"], 3);
+    assert_eq!(receiver.requests(), 4);
+    assert!(checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+        .unwrap()
+        .unwrap()
+        .ids
+        .is_empty());
+    env.cleanup();
+}
+
+#[test]
+fn account_switch_after_answer_restores_prior_counts_without_rolling() {
+    let (env, mut receiver, now, path) = setup("switch-after-answer");
+    receiver.roll = false;
+    env.run(SOURCE, now, Some(&mut receiver));
+    let before = record(&env, KEY);
+    let prior = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+        .unwrap()
+        .unwrap();
+    receiver.roll = true;
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    window_upload::tests::roll::interrupt_after_post(true);
+    let pass = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(receiver.posts.len(), 2);
+    assert_eq!(receiver.unit(1)["requests"], 2);
+    assert_eq!(pass.windows["fenced"], 1);
+    assert_eq!(pass.scopes_committed, 1);
+    assert_eq!(record(&env, KEY), before);
+    assert_eq!(
+        env.scope(SOURCE).files[KEY].offset,
+        fs::metadata(path).unwrap().len()
+    );
+    let saved = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+        .unwrap()
+        .unwrap();
+    assert_eq!(json!(saved.windows), json!(prior.windows));
+    env.cleanup();
+}
+
+#[test]
+fn published_successor_cleans_up_after_a_crash_before_final_ack_and_index() {
+    let (env, mut receiver, now, _) = setup("ahead-rolled");
+    harvest::tests::set_crash_after(Some(1));
+    let pass = env.run(SOURCE, now, Some(&mut receiver));
+    harvest::tests::set_crash_after(None);
+    assert_eq!(pass.scopes_committed, 1);
+    let unit = receiver.unit(0);
+    let rolled = record(&env, KEY);
+    assert_eq!(rolled["continues"], unit["generation"]);
+    // Restore the compact reservation as it was before acknowledgement.
+    let file = ack_file(&env);
+    let mut ack = checkpoint::read_json::<upload::UploadAck>(&file)
+        .unwrap()
+        .unwrap();
+    ack.id_gate = Some((
+        rolled["era"].as_u64(),
+        rolled["epoch"].as_u64().unwrap(),
+        "a".into(),
+    ));
+    ack.ids.push((
+        unit["file_key"].as_str().unwrap().to_owned(),
+        unit["generation"].as_u64().unwrap(),
+        0,
+        unit["revision"].as_u64().unwrap(),
+        rolled["start"].as_u64().unwrap(),
+    ));
+    ack.save(&file).unwrap();
+    let retry = env.run(SOURCE, now - time::Duration::hours(1), Some(&mut receiver));
+    assert_eq!(retry.files_read, 0);
+    assert_eq!(receiver.posts.len(), 1);
+    assert!(checkpoint::read_json::<upload::UploadAck>(&file)
+        .unwrap()
+        .unwrap()
+        .ids
+        .is_empty());
+    let index = read_index(&env.state, SOURCE);
+    assert!(index.last_window_ms >= rolled["generation"].as_u64().unwrap() >> 21);
+    assert!(index.owed_windows.is_empty());
     env.cleanup();
 }
