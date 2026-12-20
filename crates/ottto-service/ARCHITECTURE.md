@@ -981,15 +981,26 @@ generations start at a positive boundary and join at an owned compaction.
 At pass end the sender loads the published manifest and outstanding shards,
 skipping totals. A missing or uncertain shard selection or a change in the
 label boundary triggers a full sweep. The sender keeps receipts for unvisited
-shards and drops settled debt only after saving the corresponding receipts.
+shards and carries their unresolved work into the next selection. It drops
+settled debt only after saving the corresponding receipts. Recovery includes
+open windows with no units in the next label sweep. A restrictive legacy
+receipt masks the saved window and counts before the receipt can retire.
 
 Each logical attempt builds all pieces under a fresh hint and reserves the
 highest wire revision in the committed marker before the first POST.
+Before raising that revision, it removes any cached pieces from older
+releases on disk so a rollback cannot resend them. The index remembers
+failed first marker creation separately from ordinary pin recovery. The
+sender waits for a marker and never recreates a lost revision when there
+is evidence of earlier uploads. `markers_created` counts initialization
+and `reservations` counts subsequent wire revision writes.
 Transport retries reuse the same bytes. A failed attempt with no receipt
 changes writes only the marker. Receipts save metadata only.
 A repair starts without a continuation link. Newer generations for the same
 destination, session and file wait for durable answers to every outstanding
 day of an older zero-offset generation, including days held on this build.
+Each scope gets at most one recheck per pass, limited to successors whose
+blocking generation settled during the first attempt.
 Seven-day detail lists stop on the next pass after a complete accepted revision.
 
 At the next ordinary shard write, before reading new lines or closing a cold
