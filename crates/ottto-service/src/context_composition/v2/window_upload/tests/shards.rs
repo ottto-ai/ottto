@@ -289,4 +289,14 @@ fn send_uses_the_committed_copy_only_while_the_manifest_names_it() {
     edit_shard(&e, id, |r| r.generation = 43);
     assert!(!e.run(false).windows.contains_key("shard_handed"));
     assert_eq!(e.relay.bodies[0]["units"][0]["generation"], 43);
+
+    // Damaged after publication: skipped and counted as on a reload.
+    let mut e = Example::new(|r| r.generation = 41);
+    committed(&mut e);
+    let file = path(&e).with_extension(format!("s{id:03}.1.zst"));
+    fs::write(&file, b"damaged").unwrap();
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("shard_handed"));
+    assert_eq!(stats.windows["shard_failed"], 1);
+    assert!(e.relay.bodies.iter().all(|b| b["units"] == json!([])));
 }

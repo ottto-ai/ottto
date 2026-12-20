@@ -137,18 +137,29 @@ pub(super) fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
 
 /// Stream local state through a bounded compressor, then fsync and rename.
 pub(super) fn write_packed<T: Serialize>(path: &Path, value: &T) -> std::io::Result<u64> {
+    write_packed_sized(path, value).map(|(packed, _)| packed)
+}
+
+/// `write_packed`, also returning the uncompressed JSON length.
+pub(super) fn write_packed_sized<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> std::io::Result<(u64, u64)> {
     write_atomic(path, |file| {
         let out = Counting {
             inner: BufWriter::new(file),
             bytes: 0,
         };
-        let encoder = zstd::stream::write::Encoder::new(out, 1)?;
+        let encoder = Counting {
+            inner: zstd::stream::write::Encoder::new(out, 1)?,
+            bytes: 0,
+        };
         let mut buffer = BufWriter::new(encoder);
         serde_json::to_writer(&mut buffer, value).map_err(std::io::Error::other)?;
-        let encoder = buffer.into_inner().map_err(|error| error.into_error())?;
-        let mut out = encoder.finish()?;
+        let plain = buffer.into_inner().map_err(|error| error.into_error())?;
+        let mut out = plain.inner.finish()?;
         out.inner.flush()?;
-        Ok(out.bytes)
+        Ok((out.bytes, plain.bytes))
     })
 }
 

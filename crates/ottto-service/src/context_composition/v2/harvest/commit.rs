@@ -1107,14 +1107,11 @@ fn process_scope(
             }
         }
         crate::start_token_meter::assert_no_meter("composition shard save");
-        if scope
-            .save_shard(&path, id, generation, stats.shard_write(false))
-            .is_err()
-        {
+        let Ok(json) = scope.save_shard(&path, id, generation, stats.shard_write(false)) else {
             stats.scopes_failed += 1;
             return None;
-        }
-        if prior.is_some() && changes.contains(&id) && handed.reserve(&scope.files) {
+        };
+        if prior.is_some() && changes.contains(&id) && handed.reserve(&scope.files, json) {
             saved.push((
                 id,
                 scope.shards[&id].clone(),

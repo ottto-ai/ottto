@@ -9,7 +9,8 @@
 use super::aggregate::{stable_hash, Day};
 use super::aggregate::{Aggregate, AggregateRef, StoredAggregate};
 use super::checkpoint::{
-    create_dir_durable, read_json, read_shard, sync_dir, write_json, write_packed, Checkpoint,
+    create_dir_durable, read_json, read_shard, sync_dir, write_json, write_packed,
+    write_packed_sized, Checkpoint,
 };
 use super::file::Source;
 use super::STATE_SCHEMA;
@@ -451,12 +452,15 @@ pub(super) struct Handed {
 const HANDED_BYTES: usize = 16 << 20;
 
 impl Handed {
-    /// Reserve room for one saved shard; false past the bound.
-    pub(super) fn reserve(&mut self, files: &BTreeMap<String, Checkpoint>) -> bool {
+    /// Reserve room for one saved shard; false past the bound. Charged at
+    /// its structure estimate plus its JSON length, which holds every string
+    /// it carries.
+    pub(super) fn reserve(&mut self, files: &BTreeMap<String, Checkpoint>, json: u64) -> bool {
         let bytes = files
             .iter()
             .map(|(key, cp)| key.len() + cp.accounted_bytes())
-            .sum::<usize>();
+            .sum::<usize>()
+            .saturating_add(usize::try_from(json).unwrap_or(usize::MAX));
         let fits = self.bytes + bytes <= HANDED_BYTES;
         if fits {
             self.bytes += bytes;
@@ -481,7 +485,7 @@ impl Handed {
 
 impl Scope {
     /// `load_shard`, from the commit's copy while the manifest still names
-    /// the same file.
+    /// the same file and that file still has its hash, as a reload checks.
     pub(super) fn load_handed(
         &mut self,
         path: &Path,
@@ -490,6 +494,7 @@ impl Scope {
     ) -> Result<bool, ()> {
         if let Some((reference, files)) = handed.shards.remove(&(self.scope_id.clone(), id))
             && self.shards.get(&id) == Some(&reference)
+            && file_sha(&shard_path(path, id, reference.generation)).ok() == Some(reference.sha)
         {
             self.files = files;
             return Ok(true);
@@ -522,7 +527,7 @@ impl Scope {
         id: u16,
         generation: u64,
         record: impl FnOnce(u64, u64),
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<u64> {
         let file = shard_path(path, id, generation);
         #[derive(Serialize)]
         struct ShardRef<'a> {
@@ -530,7 +535,7 @@ impl Scope {
             generation: u64,
             files: &'a BTreeMap<String, Checkpoint>,
         }
-        let bytes = write_packed(
+        let (bytes, json) = write_packed_sized(
             &file,
             &ShardRef {
                 schema: STATE_SCHEMA,
@@ -549,7 +554,7 @@ impl Scope {
         let sha = file_sha(&file)?;
         self.verified.remove(&id);
         self.shards.insert(id, self::ShardRef { generation, sha });
-        Ok(())
+        Ok(json)
     }
 
     /// Called under the worker lease before staging the first replacement.
