@@ -185,15 +185,46 @@ fn failed_recovery_marker_restores_pins_and_ordinary_upload_before_idle_catchup(
 }
 
 #[test]
-fn legacy_index_without_day_history_gets_its_first_marker() {
-    let (env, mut receiver, now, _) = setup("unused-marker");
-    assert!(ack(&env).windows.is_empty());
+fn failed_first_marker_survives_crash_after_counted_manifest() {
+    let (env, mut receiver, now, _) = setup("pending-before-publication");
+    let id = env.scope(SOURCE).scope_id;
     fs::remove_file(marker(&env)).unwrap();
-    let stats = env.run(SOURCE, now, Some(&mut receiver));
-    assert_eq!(stats.windows["markers_created"], 1);
-    assert_eq!(stats.windows["reservations"], 1);
+    window_upload::tests::marker::FAIL_INITIAL.set(true);
+    harvest::tests::set_crash_after(Some(1));
+    let first = env.run(SOURCE, now, Some(&mut receiver));
+    harvest::tests::set_crash_after(None);
+    assert_eq!(first.scopes_committed, 1);
+    assert!(!marker(&env).exists());
+    assert!(read_index(&env.state, SOURCE)
+        .initializing_windows
+        .contains(&id));
+    assert!(receiver.posts.is_empty());
+    let retry = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(retry.files_read, 0);
+    assert_eq!(retry.windows["markers_created"], 1);
     assert_eq!(receiver.unit(0)["requests"], 1);
     env.cleanup();
+}
+
+#[test]
+fn legacy_index_without_day_history_gets_its_first_marker() {
+    for open in [false, true] {
+        let (env, mut receiver, now, path) = setup("unused-marker");
+        if open {
+            let events = turn(&env.cwd(), now.date(), 1);
+            write_records(&path, &events[..1]);
+            env.run(SOURCE, now, Some(&mut receiver));
+            assert_eq!(record(&env, KEY)["units"], json!({}));
+            append_records(&path, &events[1..]);
+        }
+        assert!(ack(&env).windows.is_empty());
+        fs::remove_file(marker(&env)).unwrap();
+        let stats = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(stats.windows["markers_created"], 1);
+        assert_eq!(stats.windows["reservations"], 1);
+        assert_eq!(receiver.unit(0)["requests"], 1);
+        env.cleanup();
+    }
 }
 
 #[test]
@@ -278,9 +309,13 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     assert_eq!(first.files_read, 1);
     assert!(!marker(&env).exists());
     assert!(receiver.posts.is_empty());
-    assert!(!read_index(&env.state, SOURCE)
-        .scope_generations
-        .contains_key(&id));
+    let index = read_index(&env.state, SOURCE);
+    assert_eq!(index.scope_generations[&id], env.scope(SOURCE).generation);
+    assert!(index.initializing_windows.contains(&id));
+    let blocked = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(blocked.windows["marker_ack_failed"], 1);
+    assert_eq!(blocked.pins_rebuilt, 0);
+    assert!(receiver.posts.is_empty());
 
     fs::remove_dir(&path).unwrap();
     saved.save(&path).unwrap();

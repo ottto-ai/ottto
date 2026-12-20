@@ -1099,6 +1099,10 @@ impl Record {
     pub(super) fn changed(&self, generation: u64) -> bool {
         self.units.values().any(|(rev, _)| *rev == generation)
     }
+    pub(super) fn unused(&self) -> bool {
+        // A raised floor witnesses previously answered days even after cleanup.
+        self.units.is_empty() && self.floor == 0
+    }
     pub(super) fn has_units(&self) -> bool {
         !self.units.is_empty()
     }

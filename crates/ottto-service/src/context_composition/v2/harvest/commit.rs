@@ -83,10 +83,8 @@ fn reconcile_pins(
                     continue;
                 }
             } else if indexed && index.initializing_windows.contains(&scope_id) {
-                // Only the marker write failed. The pins already match this manifest.
-                if !initialize_marker(run, source, index, &scope_id, saved.generation, stats) {
-                    index.scope_generations.remove(&scope_id);
-                }
+                // The pins already match. Retry just the history check and marker.
+                initialize_marker(run, source, index, &scope_id, saved.generation, stats);
                 continue;
             } else if indexed && index.owed_windows.contains(&scope_id) {
                 // Unexplained marker loss. Only restoration can authorize a retry.
@@ -114,15 +112,17 @@ fn reconcile_pins(
         }
         // Never guess a lost wire revision. Older indexes can predate marker
         // creation on scopes that had no session-day activity.
-        let mut retry_ack = false;
         if !marker.is_file() {
             let first = !index.scope_generations.contains_key(&scope_id)
                 || index.initializing_windows.contains(&scope_id)
                 || (!index.owed_windows.contains(&scope_id)
-                    && scope.files.values().all(|cp| cp.parse.counts.is_empty()));
+                    && scope
+                        .files
+                        .values()
+                        .flat_map(|cp| &cp.parse.counts)
+                        .all(window_upload::Record::unused));
             if first {
-                retry_ack =
-                    !initialize_marker(run, source, index, &scope_id, scope.generation, stats);
+                initialize_marker(run, source, index, &scope_id, scope.generation, stats);
             } else {
                 index.owed_windows.insert(scope_id.clone());
             }
@@ -190,18 +190,11 @@ fn reconcile_pins(
         }
         index.scope_info.insert(scope_id.clone(), scope.info);
         index.scope_last_pinned.insert(scope_id.clone(), today);
-        if retry_ack {
-            // Preserve the first-publication check even if the file grows this pass.
-            index.scope_generations.remove(&scope_id);
-        } else {
-            index.scope_generations.insert(scope_id, scope.generation);
-        }
+        index.scope_generations.insert(scope_id, scope.generation);
     }
     rebuilt
 }
 
-// Return false only when history is unknown. Keep that generation unindexed
-// so the next pass repeats the check before authorizing its first marker.
 fn initialize_marker(
     run: &Run,
     source: Source,
@@ -209,7 +202,7 @@ fn initialize_marker(
     id: &str,
     generation: u64,
     stats: &mut SourceStats,
-) -> bool {
+) {
     let ack = super::upload::ack_path(&run.state_dir, source, id);
     let path = scope_path(&run.state_dir, source, id);
     match read_json::<super::upload::UploadAck>(&ack) {
@@ -217,7 +210,6 @@ fn initialize_marker(
             stats.count("marker_ack_failed", 1);
             index.initializing_windows.insert(id.to_owned());
             index.owed_windows.insert(id.to_owned());
-            return false;
         }
         Ok(Some(saved)) if !saved.windows.is_empty() => {
             // A missing high-water mark cannot be inferred from receipts.
@@ -232,7 +224,6 @@ fn initialize_marker(
             index.owed_windows.insert(id.to_owned());
         }
     }
-    true
 }
 
 fn disk_scopes(
@@ -330,7 +321,9 @@ pub(super) fn run_source_inner(
         return stats;
     };
     index.gate = gate;
+    let mut unsaved = BTreeSet::new();
     if valid {
+        let pending = index.initializing_windows.clone();
         if incomplete {
             // Probe known manifests directly even if their directory entry was lost.
             scopes_on_disk.extend(index.scope_generations.keys().cloned());
@@ -344,6 +337,17 @@ pub(super) fn run_source_inner(
             &mut stats,
             std::mem::take(&mut scopes_on_disk),
         );
+        // Once counts are published, an unexplained missing marker looks
+        // like lost send history. Save the first-marker decision before that.
+        if !index.initializing_windows.is_subset(&pending) {
+            match write_json(&path, &index) {
+                Ok(bytes) => stats.state_bytes += bytes,
+                Err(_) => {
+                    unsaved.extend(index.initializing_windows.difference(&pending).cloned());
+                    stats.scopes_failed += unsaved.len() as u64;
+                }
+            }
+        }
     }
     // The last saved discovery boundary, held at a deferred opening's birth
     // until it can be read. Files born at or after it are new bytes unless
@@ -771,6 +775,9 @@ pub(super) fn run_source_inner(
         if stats.cut {
             break;
         }
+        if unsaved.contains(&scope_id) {
+            continue;
+        }
         let items = by_scope.remove(&scope_id).unwrap_or_default();
         let Some(scope) = process_scope(
             run, source, &scope_id, items, &mut index, window, &mut names, &mut stats,
@@ -1090,9 +1097,9 @@ fn process_scope(
         stats.scopes_failed += 1;
         return None;
     }
-    let retry_ack = !index.scope_generations.contains_key(scope_id)
-        && (index.initializing_windows.contains(scope_id)
-            || !initialize_marker(run, source, index, scope_id, generation, stats));
+    if !index.scope_generations.contains_key(scope_id) {
+        initialize_marker(run, source, index, scope_id, generation, stats);
+    }
     if changed {
         index.owed_windows.insert(scope_id.to_owned());
     }
@@ -1102,11 +1109,9 @@ fn process_scope(
     for (key, pin) in updates {
         index.files.insert(key, pin);
     }
-    if !retry_ack {
-        index
-            .scope_generations
-            .insert(scope_id.to_owned(), generation);
-    }
+    index
+        .scope_generations
+        .insert(scope_id.to_owned(), generation);
     Some(scope)
 }
 
