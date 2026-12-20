@@ -2,7 +2,8 @@
 //!
 //! The loop wakes hourly and runs once per 8-hour UTC slot (`RUN_SLOT_SECS`),
 //! after the daemon has been up for `MIN_UPTIME`, at utility QoS. The only
-//! exception is one follow-up on the hourly wake after first install.
+//! exception is one follow-up after first install. Activity after the first
+//! day imports can bring that hourly pass forward to ten minutes after start.
 //! Each start is saved before reading, so a crash never repeats it. New bytes
 //! are read without a cap; full reads (files rewritten in place) share
 //! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
@@ -64,6 +65,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -81,50 +83,163 @@ pub(super) fn state_dir(support_dir: &Path) -> PathBuf {
 // Loop and gate.
 // -------------------------------------------------------------------------
 
+const EARLY_FLOOR: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Install {
+    pub(super) started_ns: i128,
+    pub(super) finished_ns: i128,
+    pub(super) namespace: String,
+    pub(super) sources: Vec<SnapshotSource>,
+}
+
+#[derive(Default)]
+struct Pending {
+    registration: bool,
+    install: Option<Install>,
+    early: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Wake {
+    Registration,
+    Hourly,
+    Early(i64),
+}
+
 // A registration during a worker run must survive until the scheduler waits.
-// Multiple registrations before that wait need only one more local check.
+// Activity is useful only after the installing worker has replied.
 #[derive(Default)]
 pub(super) struct RegistrationWake {
-    pending: Mutex<bool>,
+    pending: Mutex<Pending>,
+    armed: AtomicBool,
     ready: Condvar,
 }
 
 static REGISTRATION: LazyLock<RegistrationWake> = LazyLock::new(RegistrationWake::default);
 
+pub(super) fn first_day_imported(support: &Path, namespace: &str, source: SnapshotSource) -> bool {
+    crate::backfill::load_backfill_state(support)
+        .first_read_tiers
+        .get(namespace)
+        .is_some_and(|tier| tier.days > 1 && !tier.stopped.contains(source.api_slug()))
+}
+
 impl crate::LocalDaemon {
     pub(crate) fn wake_composition_after_registration(&self) {
         REGISTRATION.signal();
+    }
+
+    pub(crate) fn composition_activity(
+        &self,
+        source: SnapshotSource,
+        namespace: &str,
+        support: &Path,
+        newest: impl FnOnce() -> Option<OffsetDateTime>,
+    ) {
+        REGISTRATION.activity(source, namespace, newest, || {
+            first_day_imported(support, namespace, source)
+        });
     }
 }
 
 impl RegistrationWake {
     pub(super) fn signal(&self) {
-        *self.pending.lock().unwrap() = true;
+        self.pending.lock().unwrap().registration = true;
         self.ready.notify_one();
     }
 
-    /// Only tests use the return value to distinguish a registration from a timeout.
-    pub(super) fn wait(&self, dir: &Path, interval: Duration) -> bool {
-        let deadline = Instant::now() + interval;
-        loop {
-            let (mut pending, _) = self
-                .ready
-                .wait_timeout_while(
-                    self.pending.lock().unwrap(),
-                    deadline.saturating_duration_since(Instant::now()),
-                    |pending| !*pending,
-                )
-                .unwrap();
-            if !std::mem::take(&mut *pending) {
-                return false;
-            }
-            drop(pending);
-            // Ignore even a registration latched during the install itself.
-            // An ignored signal must not postpone the hourly wake.
-            if matches!(dir.join("run.json").try_exists(), Ok(false)) {
-                return true;
-            }
+    // Convert the install floor to the same monotonic clock as the hourly wake.
+    pub(super) fn arm(
+        &self,
+        install: Install,
+        now: OffsetDateTime,
+        start: Instant,
+    ) -> Option<Instant> {
+        let installed = OffsetDateTime::from_unix_timestamp_nanos(install.started_ns).ok()?;
+        // A new slot already gets a run. Never add one before it.
+        if run_slot((now + WAKE_INTERVAL).unix_timestamp()) != run_slot(installed.unix_timestamp())
+        {
+            return None;
         }
+        let delay = Duration::try_from(installed + EARLY_FLOOR - now).unwrap_or_default();
+        self.pending.lock().unwrap().install = Some(install);
+        self.armed.store(true, Ordering::Release);
+        Some(start + delay)
+    }
+
+    pub(super) fn activity(
+        &self,
+        source: SnapshotSource,
+        namespace: &str,
+        newest: impl FnOnce() -> Option<OffsetDateTime>,
+        imported: impl FnOnce() -> bool,
+    ) {
+        if !self.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(at) = newest() else { return };
+        let now = OffsetDateTime::now_utc();
+        let pending = self.pending.lock().unwrap();
+        let Some(install) = pending.install.as_ref() else {
+            return;
+        };
+        if install.namespace != namespace
+            || !install.sources.contains(&source)
+            || at.unix_timestamp_nanos() <= install.finished_ns
+            || at > now
+        {
+            return;
+        }
+        let finished = install.finished_ns;
+        drop(pending);
+        // Sample the saved tier at the hint, never while holding the wake lock.
+        if !imported() {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(install) = pending
+            .install
+            .as_ref()
+            .filter(|i| i.finished_ns == finished)
+        {
+            pending.early = Some(install.started_ns.div_euclid(1_000_000_000) as i64);
+            self.armed.store(false, Ordering::Release);
+            self.ready.notify_one();
+        }
+    }
+
+    pub(super) fn wait(&self, dir: &Path, deadline: Instant, floor: Instant) -> Wake {
+        let mut pending = self.pending.lock().unwrap();
+        let wake = loop {
+            if std::mem::take(&mut pending.registration) {
+                drop(pending);
+                let missing = matches!(dir.join("run.json").try_exists(), Ok(false));
+                pending = self.pending.lock().unwrap();
+                if missing {
+                    break Wake::Registration;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break Wake::Hourly;
+            }
+            let mut next = deadline;
+            if let Some(started) = pending.early {
+                if now >= floor {
+                    break Wake::Early(started);
+                }
+                next = floor.min(deadline);
+            }
+            if !pending.registration {
+                pending = self.ready.wait_timeout(pending, next - now).unwrap().0;
+            }
+        };
+        // Disarm before dispatch, including on a failed worker start.
+        self.armed.store(false, Ordering::Release);
+        pending.install = None;
+        pending.early = None;
+        wake
     }
 }
 
@@ -136,16 +251,29 @@ pub(in crate::context_composition) fn spawn_v2_sync() -> Result<()> {
             let dir = state_dir(&ottto_core::default_support_dir());
             std::thread::sleep(MIN_UPTIME);
             let mut worktrees = WorktreeCache::default();
-            loop {
-                // This worker covers any signal received before it starts.
-                *REGISTRATION.pending.lock().unwrap() = false;
+            let mut dispatch = |early| {
+                worktrees.early = early;
                 if let Err(error) = run_wake(&mut worktrees) {
                     eprintln!(
                         "context composition run skipped: {}",
                         crate::snapshot_sync::safe_error(&error)
                     );
                 }
-                REGISTRATION.wait(&dir, WAKE_INTERVAL);
+                worktrees.install.take()
+            };
+            loop {
+                // This worker covers any signal received before it starts.
+                REGISTRATION.pending.lock().unwrap().registration = false;
+                let install = dispatch(None);
+                let start = Instant::now();
+                let deadline = start + WAKE_INTERVAL;
+                let floor = install
+                    .and_then(|i| REGISTRATION.arm(i, OffsetDateTime::now_utc(), start))
+                    .unwrap_or(deadline);
+                // Even a failed early dispatch leaves the hourly deadline intact.
+                while let Wake::Early(started) = REGISTRATION.wait(&dir, deadline, floor) {
+                    dispatch(Some(started));
+                }
             }
         })
         .map_err(|error| anyhow!("spawn context composition reader: {error}"))?;
@@ -155,7 +283,7 @@ pub(in crate::context_composition) fn spawn_v2_sync() -> Result<()> {
 fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
     let _stage = StageWindow::begin("unknown", "offpass_context_composition");
     // Pin reloads can allocate as much as a scan. Keep both in the worker;
-    // only the hourly folder map returns to the scheduler.
+    // only the folder map and optional install notice return.
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("context-composition-worker");
     let result = run_worker_process(&mut command, worktrees);
@@ -477,6 +605,7 @@ pub fn run_context_composition_worker() -> Result<()> {
     };
     start_watchdog(WORKER_CAP);
     let mut worktrees: WorktreeCache = serde_json::from_reader(std::io::stdin().lock())?;
+    worktrees.install = None;
     let home = crate::snapshot_sync::home_dir()?;
     if let Err(error) = window_upload::PassClock::run(
         |clock| run_if_due(&home, &support_dir, &mut worktrees, clock),
@@ -616,8 +745,12 @@ pub(super) fn run_for_device(
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let Some(mut reservation) = begin_run_for_binding(&dir, now, clock, binding.as_deref())? else {
-        map_worktrees(support_dir, &destination, &enabled, today, worktrees);
+    let early = worktrees.early.take();
+    let Some(mut reservation) = begin_run_for_binding(&dir, now, clock, binding.as_deref(), early)?
+    else {
+        if early.is_none() {
+            map_worktrees(support_dir, &destination, &enabled, today, worktrees);
+        }
         return Ok(());
     };
     // Persist attempts before root discovery, identity-state loading or network
@@ -638,11 +771,11 @@ pub(super) fn run_for_device(
     }
     let client = SnapshotApiClient::new(api_base_url.clone());
     let mut resolver = GitScopeResolver;
-    let start_destination = crate::snapshots::start_verdict_store::destination(
-        &crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret),
-        &api_base_url,
-        &machine_id,
-    );
+    let namespace =
+        crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
+    let mut installed = Vec::new();
+    let start_destination =
+        crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
@@ -740,6 +873,9 @@ pub(super) fn run_for_device(
         let mut stats = run_source(&mut run, source, &roots, target);
         clock.finish_source(&mut stats);
         reservation.source_finished(&stats);
+        if reservation.first_binding.is_some() {
+            installed.push(snapshot_source);
+        }
         let growth_days = reservation
             .record
             .backlog
@@ -755,11 +891,20 @@ pub(super) fn run_for_device(
         print_metrics(source, &stats, now);
     }
     reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
-    if let Err(error) = reservation.finish(&dir) {
-        eprintln!(
+    match reservation.finish(&dir) {
+        Ok(true) => {
+            worktrees.install = Some(Install {
+                started_ns: now.unix_timestamp_nanos(),
+                finished_ns: OffsetDateTime::now_utc().unix_timestamp_nanos(),
+                namespace,
+                sources: installed,
+            })
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!(
             "context composition final run.json save failed: {}",
             error.kind()
-        );
+        ),
     }
     Ok(())
 }
@@ -781,7 +926,7 @@ impl Reservation {
         }
     }
 
-    pub(super) fn finish(mut self, dir: &Path) -> std::io::Result<()> {
+    pub(super) fn finish(mut self, dir: &Path) -> std::io::Result<bool> {
         if self.ran_source {
             self.record.first_followup = self.first_binding;
         }
@@ -789,7 +934,7 @@ impl Reservation {
         if self.record.first_followup.is_some() {
             eprintln!("context_composition_v2_followup event=armed");
         }
-        Ok(())
+        Ok(self.record.first_followup.is_some())
     }
 }
 
@@ -820,7 +965,7 @@ pub(super) fn begin_run(
     now: OffsetDateTime,
     clock: &window_upload::PassClock,
 ) -> Result<Option<RunRecord>> {
-    Ok(begin_run_for_binding(dir, now, clock, None)?.map(|reservation| reservation.record))
+    Ok(begin_run_for_binding(dir, now, clock, None, None)?.map(|reservation| reservation.record))
 }
 
 /// Reserve a due pass. The start is saved
@@ -835,6 +980,7 @@ pub(super) fn begin_run_for_binding(
     now: OffsetDateTime,
     clock: &window_upload::PassClock,
     binding: Option<&str>,
+    early: Option<i64>,
 ) -> Result<Option<Reservation>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
@@ -852,6 +998,13 @@ pub(super) fn begin_run_for_binding(
         },
     };
     let slot = run_slot(now.unix_timestamp());
+    // An early request is never authority for an ordinary run, even if
+    // the file disappeared or a sleep took us across a slot boundary.
+    if let Some(start) = early {
+        if record.last_run_started != Some(start) || run_slot(start) != slot {
+            return Ok(None);
+        }
+    }
     // Consume the exception in both the working copy and its reservation.
     // A newer slot always takes the ordinary path. A clock rollback or
     // daemon restart cannot bring the hourly pass forward.
@@ -868,9 +1021,12 @@ pub(super) fn begin_run_for_binding(
             eprintln!("context_composition_v2_followup event=cleared reason=mismatch");
             return Ok(None);
         }
-        if run_slot(started) != slot
-            || now.unix_timestamp() - started < WAKE_INTERVAL.as_secs() as i64
-        {
+        let minimum = if early.is_some() {
+            EARLY_FLOOR
+        } else {
+            WAKE_INTERVAL
+        };
+        if run_slot(started) != slot || now.unix_timestamp() - started < minimum.as_secs() as i64 {
             return Ok(None);
         }
     }
@@ -893,7 +1049,13 @@ pub(super) fn begin_run_for_binding(
     if pending.is_some() {
         // A rollback returns above. A missing start leaves no slot to compare.
         let event = match previous_start {
-            Some(start) if run_slot(start) == slot => "used",
+            Some(start) if run_slot(start) == slot => {
+                if early.is_some() {
+                    "used trigger=early"
+                } else {
+                    "used trigger=hourly"
+                }
+            }
             Some(_) => "cleared reason=newer_slot",
             None => "cleared reason=clock",
         };
@@ -999,6 +1161,9 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct WorktreeCache {
     seen: BTreeMap<Source, SeenIndex>,
+    // One-way fields on the private worker pipe, taken before reuse.
+    early: Option<i64>,
+    install: Option<Install>,
 }
 
 #[derive(Serialize, Deserialize)]
