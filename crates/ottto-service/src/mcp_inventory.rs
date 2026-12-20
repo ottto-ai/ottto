@@ -1206,6 +1206,8 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
     }
 }
 
+mod grant_wait;
+use grant_wait::InventoryOutcome;
 mod managed_policy;
 pub(crate) mod plugin_origin;
 mod project_config;
@@ -2285,22 +2287,6 @@ fn inventory_harvest_enabled(hint: &ActivityHintResponse) -> bool {
 // Scheduler + per-source harvest
 // ---------------------------------------------------------------------------
 
-enum InventoryOutcome {
-    WaitingForGrant,
-    Complete,
-}
-
-fn inventory_interval(result: &Result<InventoryOutcome>) -> Duration {
-    match result {
-        Ok(InventoryOutcome::WaitingForGrant) => {
-            let interval = Duration::from_secs(60 * 60);
-            eprintln!("mcp_inventory_waiting retry_secs={}", interval.as_secs());
-            interval
-        }
-        Ok(InventoryOutcome::Complete) | Err(_) => MCP_HARVEST_INTERVAL,
-    }
-}
-
 /// Spawn the configured-MCP harvest loop: hourly until connected, then every 6 h.
 ///
 /// Independent of the 5-minute snapshot sync (see `MCP_HARVEST_INTERVAL`).
@@ -2316,20 +2302,7 @@ fn spawn_inventory_sync(feed: Option<Arc<CodexVersionFeed>>) -> Result<()> {
     std::thread::Builder::new()
         .name("ottto-mcp-inventory-sync".to_string())
         .spawn(move || loop {
-            let result = harvest_all_once(
-                &home,
-                &support_dir,
-                feed.as_deref(),
-                &ottto_core::FileDeviceStore::default(),
-                load_snapshot_device_credentials,
-            );
-            let interval = inventory_interval(&result);
-            if let Err(error) = result {
-                eprintln!(
-                    "mcp inventory harvest skipped: {}",
-                    crate::snapshot_sync::safe_error(&error)
-                );
-            }
+            let interval = grant_wait::harvest_once(&home, &support_dir, feed.as_deref());
             project_config::log_refused();
             std::thread::sleep(interval);
         })
@@ -2355,22 +2328,9 @@ fn harvest_all_once(
         return Ok(InventoryOutcome::Complete);
     }
     let _catalog_pass = tool_catalog::begin_pass(support_dir);
-    // Waiting for a grant costs a local read only. A disabled source or
-    // any failure (including a credential failure) keeps the slow cadence.
-    let Some(grant) = devices.load()? else {
+    let Some((device, device_secret)) = grant_wait::granted_device(devices, credentials)? else {
         return Ok(InventoryOutcome::WaitingForGrant);
     };
-    if !grant.sources.iter().any(|source| {
-        source == SnapshotSource::ClaudeCode.api_slug()
-            || source == SnapshotSource::Codex.api_slug()
-    }) {
-        return Ok(InventoryOutcome::WaitingForGrant);
-    }
-    let (device, device_secret) = credentials()?;
-    if device != grant {
-        // Registration overtook the local check before any inventory attempt.
-        return Ok(InventoryOutcome::WaitingForGrant);
-    }
     let Some(machine_id) = crate::snapshot_sync::snapshot_machine_id(&device)? else {
         return Err(anyhow!("machine identity is missing"));
     };
@@ -2780,46 +2740,13 @@ mod tests {
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 0);
     }
 
-    fn test_home(name: &str) -> PathBuf {
+    pub(super) fn test_home(name: &str) -> PathBuf {
         let counter = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir()
             .join("ottto-mcp-inventory-tests")
             .join(format!("{}-{name}-{counter}", std::process::id()));
         fs::create_dir_all(&dir).expect("create test home");
         dir
-    }
-
-    #[test]
-    fn only_waiting_for_an_inventory_grant_retries_hourly() {
-        let home = test_home("inventory-wait");
-        let path = home.join("device.json");
-        let devices = ottto_core::FileDeviceStore::new(path.clone());
-        let local_check = || {
-            harvest_all_once(&home, &home, None, &devices, || {
-                panic!("unexpected credential read")
-            })
-        };
-        let interval = || inventory_interval(&local_check());
-        let hour = Duration::from_secs(3600);
-        assert_eq!(interval(), hour);
-        let mut device = cc_device("synthetic");
-        device.sources = vec!["pi".to_string()];
-        devices.save(&device).unwrap();
-        assert_eq!(interval(), hour);
-        devices.save(&cc_device("original")).unwrap();
-        let changed = harvest_all_once(&home, &home, None, &devices, || {
-            Ok((cc_device("changed"), String::new()))
-        });
-        assert_eq!(inventory_interval(&changed), hour);
-        let failed = harvest_all_once(&home, &home, None, &devices, || Err(anyhow!("unavailable")));
-        assert_eq!(inventory_interval(&failed), 6 * hour);
-        fs::write(path, b"{").unwrap();
-        assert_eq!(interval(), 6 * hour);
-        fs::create_dir_all(home.join("mcp_inventory")).unwrap();
-        fs::write(home.join("mcp_inventory/disabled"), b"").unwrap();
-        assert!(matches!(local_check(), Ok(InventoryOutcome::Complete)));
-        assert_eq!(interval(), 6 * hour);
-        fs::remove_dir_all(home).unwrap();
     }
 
     /// A cheap spawn env for unit tests: the test runner's PATH, no provider env

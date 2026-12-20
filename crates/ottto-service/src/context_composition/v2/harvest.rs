@@ -600,9 +600,9 @@ pub(super) fn run_for_device(
         return Ok(());
     };
     let enabled = crate::snapshot_sync::enabled_snapshot_sources_in(&device, support_dir);
-    if !enabled
+    if !source_order(0)
         .iter()
-        .any(|source| matches!(source, SnapshotSource::ClaudeCode | SnapshotSource::Codex))
+        .any(|(source, _)| enabled.contains(source))
     {
         return Ok(());
     }
