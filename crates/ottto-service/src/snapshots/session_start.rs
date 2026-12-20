@@ -42,7 +42,7 @@ mod catalog_replay;
 mod codex_full_tools;
 mod instruction_files;
 mod mcp_roster;
-use instruction_files::{instruction_list, opening_fact, InstructionFiles};
+use instruction_files::{instruction_list, InstructionFiles};
 
 pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, CatalogOpening};
 pub(crate) use mcp_roster::McpServerRow;
@@ -1123,29 +1123,7 @@ impl SessionStartState {
         let request = responses as u8 + 1;
         match str_at(attachment, "type") {
             Some("instructions") if responses == 0 && self.memory_units.is_none() => {
-                let list = attachment.get("files").and_then(Value::as_array);
-                let files = list.map_or(&[][..], Vec::as_slice);
-                let total = files
-                    .iter()
-                    .map(|file| str_at(file, "content").map_or(0, str::len) + 1)
-                    .sum::<usize>();
-                let mut held = String::with_capacity(total.min(MAX_HELD_INSTRUCTION_BYTES));
-                let mut memory = 0;
-                let mut cut = false;
-                for file in files {
-                    let content = str_at(file, "content").unwrap_or("");
-                    if str_at(file, "type") == Some("AutoMem") {
-                        memory += units(content);
-                        cut |= content.contains(MEMORY_CUT_MARKER);
-                    }
-                    self.instructions_capped |= !push_capped(&mut held, content);
-                }
-                if !self.parts_closed {
-                    self.files.insert(String::new(), opening_fact(list));
-                }
-                self.instructions = Some(held);
-                self.memory_units = Some(memory);
-                self.instruction_load_cut = Some(cut);
+                self.claude_instructions(attachment)
             }
             Some("nested_memory") if responses >= 1 => {
                 if let Some(path) = str_at(attachment, "path") {
