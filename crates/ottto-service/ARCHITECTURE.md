@@ -114,7 +114,8 @@ file-system hint / periodic listing → select file → read new bytes from save
   deadline cut, error or unwind. The o200k rank table is generated
   at build time, its token bytes stored transformed (XORed with a key of their offset), and linked as
   static bytes read in place; a lent meter holds only the
-  compiled pre-tokenizer pattern. A scan page lends it to each step, builds it on the first
+  compiled pre-tokenizer pattern and the token counts of merged pieces it already counted
+  (at most 32K pieces of up to 32 bytes, about 3 MiB, inside the 40 MiB held line). A scan page lends it to each step, builds it on the first
   count and drops it when the page completes. It is never stored in SharedCache, a cursor, a
   Tail head or page, a fact or any stored row, and none is lent at `finish_sync_source`, its
   upload, saves and waits, a continuation return or the end of a snapshot cycle. A meter in
