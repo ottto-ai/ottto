@@ -493,7 +493,11 @@ fn image_weights_share_growth_with_text_and_keep_full_lengths_after_resume() {
         reply("two", 183),
         reply("three", 183),
         json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"}),
-        with(reply("four", 50), "timestamp", json!("2026-01-01T00:00:02Z")),
+        with(
+            reply("four", 50),
+            "timestamp",
+            json!("2026-01-01T00:00:02Z"),
+        ),
     ];
     let whole = read_since(
         Source::Claude,

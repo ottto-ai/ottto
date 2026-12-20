@@ -551,7 +551,10 @@ fn delayed_usage_consumes_only_the_frozen_weight() {
     let mut next = w.drain().remove(0);
     for (key, reads) in [(a, 40), (b, 10)] {
         let cells = next.cells(1, &key, &None);
-        assert_eq!((cells[TOKENS], cells[LENGTH], cells[READS]), (10, 10, reads));
+        assert_eq!(
+            (cells[TOKENS], cells[LENGTH], cells[READS]),
+            (10, 10, reads)
+        );
     }
 }
 
