@@ -175,3 +175,11 @@ fn session_day_lists_match_sender() {
         })
     );
 }
+
+#[test]
+fn session_day_roll_keeps_the_reader_version() {
+    assert_eq!(
+        crate::context_composition::v2::PARSER_VERSION,
+        "context-composition-reader-v2.1"
+    );
+}

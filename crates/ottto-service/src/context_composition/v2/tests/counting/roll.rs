@@ -1,0 +1,362 @@
+//! Exercise the source pass, including the manifest and both acknowledgement writes.
+use super::*;
+use std::collections::VecDeque;
+use window_upload::Reply;
+
+const SOURCE: Source = Source::Claude;
+const KEY: &str = "session.jsonl";
+
+#[derive(Default)]
+struct Receiver {
+    roll: bool,
+    posts: Vec<Vec<Value>>,
+    replies: VecDeque<Option<Vec<String>>>,
+    served: BTreeMap<(String, u64, String), Value>,
+}
+
+impl Receiver {
+    fn requests(&self) -> u64 {
+        self.served
+            .values()
+            .map(|u| u["requests"].as_u64().unwrap())
+            .sum()
+    }
+
+    fn unit(&self, i: usize) -> &Value {
+        assert_eq!(self.posts[i].len(), 1);
+        &self.posts[i][0]
+    }
+}
+
+impl Uploader for Receiver {
+    fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
+        let h: window_upload::Hint = serde_json::from_value(json!({
+            "destination":"a", "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            "labels_on_since":0, "folders":false
+        }))?;
+        Ok(window_upload::FetchedHint::from(h).with_roll_ok(self.roll))
+    }
+    fn upload(&mut self, _: &Value) -> anyhow::Result<UploadReceipt> {
+        Ok(UploadReceipt::default())
+    }
+    fn post_windows(&mut self, bytes: &[u8]) -> anyhow::Result<Reply> {
+        let body: Value = serde_json::from_slice(bytes)?;
+        let units = body["units"].as_array().unwrap().clone();
+        let mut results = Vec::new();
+        let reply = self.replies.pop_front();
+        for (i, u) in units.iter().enumerate() {
+            if let Some(Some(words)) = &reply
+                && words.get(i).is_some_and(|w| w == "invalid")
+            {
+                continue;
+            }
+            assert_eq!(u["pieces"], 1);
+            let file = u["file_key"].as_str().unwrap().to_owned();
+            let generation = u["generation"].as_u64().unwrap();
+            if u["start_offset"] == 0 {
+                self.served
+                    .retain(|(f, g, _), _| f != &file || *g >= generation);
+            }
+            let key = (file, generation, u["day"].as_str().unwrap().to_owned());
+            let word = match self.served.insert(key, u.clone()) {
+                None => "stored",
+                Some(mut old) => {
+                    assert!(old["revision"].as_u64().unwrap() < u["revision"].as_u64().unwrap());
+                    old["revision"] = u["revision"].clone();
+                    if &old == u {
+                        "duplicate"
+                    } else {
+                        "replaced"
+                    }
+                }
+            };
+            results.push(word.to_owned());
+        }
+        self.posts.push(units);
+        match reply {
+            None => Ok(Reply::Answers(results)),
+            Some(Some(words)) => Ok(Reply::Answers(words)),
+            Some(None) => anyhow::bail!("reply lost"),
+        }
+    }
+}
+
+fn setup(name: &str) -> (Env, Receiver, OffsetDateTime, PathBuf) {
+    let env = Env::new(name);
+    let mut receiver = Receiver {
+        roll: true,
+        ..Default::default()
+    };
+    let now = base_now();
+    env.run(SOURCE, now, Some(&mut receiver));
+    // Make first-confirmation time independent of filesystem birth-time granularity.
+    let file = install_path(&env.state, SOURCE.label());
+    let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+    install["gate"]["since_nanos"] = json!(1);
+    checkpoint::write_json(&file, &install).unwrap();
+    let path = env.root.join("p").join(KEY);
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    (env, receiver, now, path)
+}
+
+fn ack_file(env: &Env) -> PathBuf {
+    upload::ack_path(&env.state, SOURCE, &sha256_hex(&[env.cwd().as_str()]))
+}
+
+fn record(env: &Env, key: &str) -> Value {
+    json!(env.scope(SOURCE).files[key].parse.counts[0])
+}
+
+#[test]
+fn crash_before_write_reuses_new_and_existing_identity_even_after_clock_step() {
+    for existing in [false, true] {
+        for step_back in [false, true] {
+            let (env, mut receiver, now, path) = setup("crash-before-shard");
+            if existing {
+                receiver.roll = false;
+                env.run(SOURCE, now, Some(&mut receiver));
+                receiver.roll = true;
+                append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+            }
+            let manifest = manifest_of(&env, &env.cwd());
+            let before = state_files(&manifest);
+            let n = receiver.posts.len();
+            harvest::tests::set_fail_scope_commit(true);
+            let failed = env.run(SOURCE, now, Some(&mut receiver));
+            harvest::tests::set_fail_scope_commit(false);
+            assert_eq!((failed.scopes_failed, failed.scopes_committed), (1, 0));
+            for (file, bytes) in state_files(&manifest) {
+                if file.ends_with(".zst") {
+                    assert_eq!(before.get(&file), Some(&bytes));
+                }
+            }
+            let ack = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+                .unwrap()
+                .unwrap();
+            let first = receiver.unit(n);
+            assert_eq!(ack.ids.len(), 1);
+            assert_eq!(
+                json!(ack.ids[0]),
+                json!([KEY, first["generation"], 0, first["revision"]])
+            );
+            assert!(!json!(ack).to_string().contains("frozen"));
+            let retry_time = if step_back {
+                now - time::Duration::hours(1)
+            } else {
+                now
+            };
+            let retry = env.run(SOURCE, retry_time, Some(&mut receiver));
+            assert_eq!(retry.scopes_quarantined, 0);
+            assert_eq!(retry.windows["duplicate"], 1);
+            let resent = receiver.unit(n + 1);
+            assert_eq!(resent["generation"], receiver.unit(n)["generation"]);
+            assert!(
+                resent["revision"].as_u64().unwrap()
+                    > receiver.unit(n)["revision"].as_u64().unwrap()
+            );
+            assert!(record(&env, KEY)["units"].as_object().unwrap().is_empty());
+            assert_eq!(receiver.requests(), 1 + u64::from(existing));
+            let ack = checkpoint::read_json::<Value>(&ack_file(&env))
+                .unwrap()
+                .unwrap();
+            assert!(ack.get("ids").is_none());
+            append_records(&path, &claude_turn(&env.cwd(), now.date(), 3));
+            env.run(SOURCE, now, Some(&mut receiver));
+            let next = receiver.unit(n + 2);
+            assert_eq!(next["continues"], receiver.unit(n)["generation"]);
+            assert_ne!(next["generation"], next["continues"]);
+            assert!(
+                next["revision"].as_u64().unwrap()
+                    > receiver.unit(n + 1)["revision"].as_u64().unwrap()
+            );
+            assert_eq!(receiver.requests(), 2 + u64::from(existing));
+            env.cleanup();
+        }
+    }
+}
+
+#[test]
+fn lost_answer_then_missing_receipt_retries_only_unanswered_shard() {
+    for delete in [false, true] {
+        let (env, mut receiver, now, _) = setup("lost-answer");
+        receiver.replies.push_back(None);
+        let pass = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(pass.scopes_committed, 1);
+        assert!(!pass.windows.contains_key("scopes_loaded"));
+        assert_eq!(receiver.posts.len(), 1);
+        let pending = record(&env, KEY);
+        assert_eq!(pending["generation"], receiver.unit(0)["generation"]);
+        assert_eq!(pending["units"].as_object().unwrap().len(), 1);
+        let ack = checkpoint::read_json::<Value>(&ack_file(&env))
+            .unwrap()
+            .unwrap();
+        assert!(ack.get("ids").is_none());
+        if delete {
+            fs::remove_file(ack_file(&env)).unwrap();
+        }
+        let retry = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(retry.files_read, 0);
+        assert_eq!(retry.windows["scopes_loaded"], 1);
+        assert_eq!(retry.windows["duplicate"], 1);
+        assert_eq!(receiver.requests(), 1);
+        assert_eq!(record(&env, KEY)["continues"], pending["generation"]);
+        assert!(read_index(&env.state, SOURCE).owed_windows.is_empty());
+        env.cleanup();
+    }
+}
+
+#[test]
+fn missing_committed_shard_is_forward_only_and_new_opening_replaces_lower_generations() {
+    let (env, mut receiver, now, path) = setup("missing-counts");
+    receiver.replies.push_back(None);
+    env.run(SOURCE, now, Some(&mut receiver));
+    damage_shard(&manifest_of(&env, &env.cwd()), KEY, "missing");
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    let stats = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(stats.scopes_quarantined, 1);
+    assert_eq!(receiver.requests(), 1);
+    // A reset pins existing files at their ends. Only a genuinely new
+    // opening under the same key can replace earlier sums from byte zero.
+    fs::remove_file(&path).unwrap();
+    let later = now + time::Duration::days(1);
+    env.run(SOURCE, later, Some(&mut receiver));
+    let mut index = read_index(&env.state, SOURCE);
+    index.files.remove(KEY);
+    checkpoint::write_json(&harvest::index_path(&env.state, SOURCE), &index).unwrap();
+    write_records(&path, &claude_turn(&env.cwd(), later.date(), 3));
+    env.run(SOURCE, later, Some(&mut receiver));
+    assert_eq!(receiver.unit(1)["start_offset"], 0);
+    assert!(
+        receiver.unit(1)["generation"].as_u64().unwrap()
+            > receiver.unit(0)["generation"].as_u64().unwrap()
+    );
+    assert_eq!(receiver.requests(), 1);
+    env.cleanup();
+}
+
+#[test]
+fn mismatched_answer_rolls_nothing_then_complete_retry_rolls_once() {
+    let (env, mut receiver, now, _) = setup("mismatch");
+    receiver.replies.extend([Some(vec![]), None]);
+    env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(receiver.posts.len(), 2);
+    assert_eq!(
+        record(&env, KEY)["generation"],
+        receiver.unit(0)["generation"]
+    );
+    assert_eq!(receiver.requests(), 1);
+    let retry = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(retry.windows["duplicate"], 1);
+    assert_eq!(receiver.requests(), 1);
+    assert_eq!(
+        record(&env, KEY)["continues"],
+        receiver.unit(0)["generation"]
+    );
+    env.cleanup();
+}
+
+#[test]
+fn only_fully_answered_files_roll_when_one_unit_is_invalid() {
+    let (env, mut receiver, now, _) = setup("two-units");
+    let other = "second.jsonl";
+    write_records(
+        &env.root.join("p").join(other),
+        &as_session(claude_turn(&env.cwd(), now.date(), 2), "s2"),
+    );
+    receiver
+        .replies
+        .push_back(Some(vec!["stored".into(), "invalid".into()]));
+    env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(receiver.posts.len(), 1);
+    assert_eq!(receiver.posts[0].len(), 2);
+    let first = &receiver.posts[0][0];
+    let (accepted, invalid) = if first["session_id"] == "s1" {
+        (KEY, other)
+    } else {
+        (other, KEY)
+    };
+    assert_eq!(record(&env, accepted)["continues"], first["generation"]);
+    assert_eq!(
+        record(&env, invalid)["generation"],
+        receiver.posts[0][1]["generation"]
+    );
+    assert_eq!(record(&env, invalid)["units"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        read_index(&env.state, SOURCE)
+            .owed_shards
+            .values()
+            .next()
+            .unwrap(),
+        &BTreeSet::from([scope::shard_id(invalid)])
+    );
+    assert_eq!(receiver.requests(), 1);
+    // Invalid units stay held until a different build can project them.
+    let file = ack_file(&env);
+    let mut ack = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+    for receipt in ack["windows"].as_object_mut().unwrap().values_mut() {
+        receipt["invalid_build"] = json!("earlier-build");
+    }
+    checkpoint::write_json(&file, &ack).unwrap();
+    env.run(SOURCE, now, Some(&mut receiver));
+    let retry = receiver.unit(1);
+    assert_eq!(retry["generation"], receiver.posts[0][1]["generation"]);
+    assert!(
+        retry["revision"].as_u64().unwrap() > receiver.posts[0][1]["revision"].as_u64().unwrap()
+    );
+    assert_eq!(receiver.requests(), 2);
+    assert_eq!(record(&env, invalid)["continues"], retry["generation"]);
+    env.cleanup();
+}
+
+#[test]
+fn rolled_generation_sends_unchanged_list_only_for_a_new_window_load() {
+    for compact in [false, true] {
+        let (env, mut receiver, now, path) = setup("tool-list");
+        let shape = json!({"type":"api-request-shape","shape":{"tools":[{"name":"Read"}]}});
+        let mut records = vec![shape.clone()];
+        records.extend(claude_turn(&env.cwd(), now.date(), 1));
+        write_records(&path, &records);
+        env.run(SOURCE, now, Some(&mut receiver));
+        let first = receiver.unit(0).clone();
+        assert_eq!(first["tools"][0][2], 1);
+        assert!(first.get("continues").is_none());
+        let mut more = Vec::new();
+        if compact {
+            more.push(json!({"type":"system","subtype":"compact_boundary","uuid":"owned"}));
+        }
+        more.push(shape);
+        more.extend(claude_turn(&env.cwd(), now.date(), 2));
+        append_records(&path, &more);
+        env.run(SOURCE, now, Some(&mut receiver));
+        let second = receiver.unit(1);
+        assert_eq!(second["continues"], first["generation"]);
+        assert!(second["start_offset"].as_u64().unwrap() > 0);
+        assert_eq!(second["windows_started"], u64::from(compact));
+        if compact {
+            assert_eq!(second["tools"], first["tools"]);
+        } else {
+            assert!(second.get("tools").is_none());
+        }
+        assert_eq!(receiver.requests(), 2);
+        env.cleanup();
+    }
+}
+
+#[test]
+fn flipping_flag_preserves_epoch_and_suppresses_continuation_while_off() {
+    let (env, mut receiver, now, path) = setup("flag-flip");
+    for (n, roll) in [false, true, false, true].into_iter().enumerate() {
+        if n > 0 {
+            append_records(&path, &claude_turn(&env.cwd(), now.date(), n as u32 + 1));
+        }
+        receiver.roll = roll;
+        env.run(SOURCE, now, Some(&mut receiver));
+        let u = receiver.unit(n);
+        let r = record(&env, KEY);
+        assert_eq!(r["epoch"], 1);
+        assert_eq!(r["generation"] != u["generation"], roll);
+        assert_eq!(u.get("continues").is_some(), n == 3);
+        assert_eq!(receiver.requests(), n as u64 + 1);
+    }
+    env.cleanup();
+}

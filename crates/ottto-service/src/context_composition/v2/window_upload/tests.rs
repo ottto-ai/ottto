@@ -3,21 +3,13 @@ use super::super::aggregate::{self, Sink};
 use super::super::checkpoint::{Checkpoint, Status, StoredParse};
 use super::super::file::Names;
 use super::super::reader::{LineEvent, LineReader};
+use super::Mode::{Forward, RestartAtEnd};
 use super::*;
 use crate::context_counter::Key;
 use serde_json::Value;
 use std::io::Write;
 
 const DAY: i64 = 86_400_000;
-
-impl From<Hint> for FetchedHint {
-    fn from(hint: Hint) -> Self {
-        Self {
-            server_time: Some(hint.at),
-            settings: Some(hint),
-        }
-    }
-}
 
 fn hint(name: &str, day: i64) -> Hint {
     Hint {
@@ -43,7 +35,7 @@ fn enabled() -> (Index, ParseState) {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(2), 1, 100)
+        .begin_counts(None, &mut state, Mode::Forward, 0, 30, Some(2), 1, 100)
         .unwrap();
     (index, state)
 }
@@ -115,7 +107,7 @@ fn generation_unique_after_index_loss_and_same_clock() {
     let (mut index, mut s) = counted();
     let first = s.counts[0].generation;
     index
-        .begin_counts(&mut s, Mode::Full, 0, 0, None, 2, 100)
+        .begin_counts(None, &mut s, Mode::Full, 0, 0, None, 2, 100)
         .unwrap();
     assert!(s.counts[1].generation > first);
     assert!(s.counts[1].window.is_none());
@@ -147,7 +139,7 @@ fn future_line_then_dated_requests_across_restore() {
     request(&mut s, 90);
     let mut s = save(&mut s, 1, 30);
     index
-        .begin_counts(&mut s, Mode::Forward, 30, 60, None, 2, 101)
+        .begin_counts(None, &mut s, Mode::Forward, 30, 60, None, 2, 101)
         .unwrap();
     request(&mut s, 12);
     request(&mut s, 500);
@@ -164,7 +156,7 @@ fn gap(middle: Option<Hint>, last: Hint) {
     index.gate.observe(middle.unwrap_or_default(), 2);
     index.gate.observe(last, 3);
     index
-        .begin_counts(&mut s, Mode::Forward, 30, 70, None, 2, 101)
+        .begin_counts(None, &mut s, Mode::Forward, 30, 70, None, 2, 101)
         .unwrap();
     with_sink(|out| {
         out.compacted(&mut s, false, None, None);
@@ -175,7 +167,7 @@ fn gap(middle: Option<Hint>, last: Hint) {
     assert!(s.counts[0].window.is_none());
     assert_eq!(s.counts[1].start, 70);
     index
-        .begin_counts(&mut s, Mode::Forward, 70, 90, None, 3, 102)
+        .begin_counts(None, &mut s, Mode::Forward, 70, 90, None, 3, 102)
         .unwrap();
     with_sink(|out| {
         assert!(out.counter(&mut s, false).is_none());
@@ -199,23 +191,7 @@ fn account_a_b_a_with_no_read_counts_no_b_period_bytes() {
     gap(Some(hint("b", 12)), hint("a", 12));
 }
 
-fn response(changed: &str, labels: Value) -> Hint {
-    let decoded = crate::snapshot_client::decode_activity_hint(json!({
-        "source":"claude_code", "server_time":"1970-01-13T00:00:00Z",
-        "record_count_15m":0, "record_count_24h":0,
-        "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
-        "recommended_scan_after":"1970-01-13T00:05:00Z",
-        "context_footprint_harvest_enabled":true,
-        "session_titles_enabled":true, "workspace_labels_enabled":true,
-        "context_composition_session_days_contract":"context_composition_session_days:v2",
-        "window_counts_changed_at":changed, "window_labels_on_since":labels,
-    }))
-    .unwrap();
-    FetchedHint::from_response(decoded, || Ok(Some("a".into())))
-        .unwrap()
-        .settings
-        .unwrap()
-}
+use roll::response;
 
 #[test]
 fn unseen_receiver_restart_preserves_names_and_generation() {
@@ -239,7 +215,7 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
     e.pass(true);
     assert_eq!(e.index.gate.epoch, 1);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert_eq!(
         e.relay.bodies[1]["units"][0]["tools"],
         json!([["visible_tool", 5, 1]])
@@ -296,7 +272,7 @@ fn deferred_read(server_since: &str, confirmed: i64) {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
+        .begin_counts(None, &mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
         .unwrap();
     with_sink(|out| {
         // Each subsequent request must grow to credit the preceding call.
@@ -752,7 +728,7 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
         index.gate = refresh_at(&dir, SOURCE, now, on.clone());
         assert_eq!(index.gate.labels_confirmed_at, Some(now + 1));
         index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
+            .begin_counts(None, &mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
@@ -822,7 +798,7 @@ fn failed_clock_write_masks_both_products_even_after_a_successful_sample() {
             ..Default::default()
         };
         index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now + 2), 1, 100)
+            .begin_counts(None, &mut state, Forward, 0, 30, Some(now + 2), 1, 100)
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
@@ -946,7 +922,7 @@ fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last:
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
+        .begin_counts(None, &mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
         .unwrap();
     with_sink(|out| {
         for (name, at, input) in [
@@ -998,7 +974,7 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
+        .begin_counts(None, &mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
         .unwrap();
     with_sink(|out| {
         let visible = |at: i64| {
@@ -1124,7 +1100,7 @@ fn labels_off_period_then_on_masks_uncertain_names() {
                 2,
             );
             index
-                .begin_counts(&mut state, Mode::Forward, 30, 30, None, 2, 101)
+                .begin_counts(None, &mut state, Mode::Forward, 30, 30, None, 2, 101)
                 .unwrap();
             assert!(state.counts[0].withheld);
         }
@@ -1136,7 +1112,7 @@ fn labels_off_period_then_on_masks_uncertain_names() {
             3,
         );
         index
-            .begin_counts(&mut state, Mode::Forward, 30, 70, None, 3, 102)
+            .begin_counts(None, &mut state, Mode::Forward, 30, 70, None, 3, 102)
             .unwrap();
         assert_eq!(index.gate.epoch, epoch);
         assert_eq!(
@@ -1173,7 +1149,7 @@ fn cold_compact_keeps_owed_sums() {
     let generation = cp.parse.counts[0].generation;
     let mut resumed = cp.parse.into_state().unwrap();
     index
-        .begin_counts(&mut resumed, Mode::Forward, cp.offset, 60, None, 4, 102)
+        .begin_counts(None, &mut resumed, Forward, cp.offset, 60, None, 4, 102)
         .unwrap();
     with_sink(|out| out.compacted(&mut resumed, false, None, None));
     request(&mut resumed, 11);
@@ -1195,7 +1171,7 @@ fn restart_at_end_keeps_old_generation_units() {
     let (mut index, s) = counted();
     let mut restarted = checkpoint(&s).parse.restart_state();
     index
-        .begin_counts(&mut restarted, Mode::RestartAtEnd, 100, 100, None, 2, 105)
+        .begin_counts(None, &mut restarted, RestartAtEnd, 100, 100, None, 2, 105)
         .unwrap();
     assert_eq!(restarted.counts[0].generation, s.counts[0].generation);
     assert_eq!(restarted.counts[0].units[&10].1.head[0], 1);
@@ -1220,17 +1196,17 @@ fn switch_keeps_b_debt() {
     let (mut index, mut s) = counted();
     index.gate.observe(hint("b", 12), 2);
     index
-        .begin_counts(&mut s, Mode::Forward, 30, 50, None, 2, 101)
+        .begin_counts(None, &mut s, Mode::Forward, 30, 50, None, 2, 101)
         .unwrap();
     index
-        .begin_counts(&mut s, Mode::Forward, 50, 60, None, 3, 102)
+        .begin_counts(None, &mut s, Mode::Forward, 50, 60, None, 3, 102)
         .unwrap();
     with_sink(|out| out.compacted(&mut s, false, None, None));
     request(&mut s, 12);
     let mut s = save(&mut s, 3, 60);
     index.gate.observe(hint("a", 12), 4);
     index
-        .begin_counts(&mut s, Mode::Forward, 60, 90, None, 4, 103)
+        .begin_counts(None, &mut s, Mode::Forward, 60, 90, None, 4, 103)
         .unwrap();
     assert_eq!(s.counts[1].destination, "b");
     assert_eq!(s.counts[1].units[&12].1.head[0], 1);
@@ -1345,7 +1321,7 @@ fn backlog_read_of_closed_day_is_not_late() {
 fn clock_back_between_passes_keeps_unsent_units() {
     let (mut index, mut s) = counted();
     index
-        .begin_counts(&mut s, Mode::RestartAtEnd, 40, 40, None, 2, 2)
+        .begin_counts(None, &mut s, Mode::RestartAtEnd, 40, 40, None, 2, 2)
         .unwrap();
     index.gate.clear(&mut s.counts, &UploadAck::default(), true);
     assert_eq!(s.counts[0].units[&10].1.head[0], 1);
@@ -1421,7 +1397,8 @@ pub(super) fn before_transport(attempt: u32) {
 pub(super) fn body_prepared(run: &Run) {
     if LOGOUT.replace(false) {
         let ack = receipts(run, SOURCE, SCOPE);
-        assert!(!ack.windows.values().next().unwrap().frozen.is_empty());
+        assert_eq!(ack.ids.len(), 1);
+        assert!(ack.windows.is_empty());
         logout(&run.state_dir);
     }
 }
@@ -1433,6 +1410,7 @@ fn logout(dir: &Path) {
 }
 
 struct Relay {
+    roll: bool,
     live: Option<Hint>,
     replies: VecDeque<Value>,
     bodies: Vec<Value>,
@@ -1446,7 +1424,12 @@ struct Relay {
 
 impl Uploader for Relay {
     fn window_hint(&mut self) -> Result<FetchedHint> {
-        Ok(self.live.clone().map(FetchedHint::from).unwrap_or_default())
+        Ok(self
+            .live
+            .clone()
+            .map(FetchedHint::from)
+            .unwrap_or_default()
+            .with_roll_ok(self.roll))
     }
 
     fn upload(&mut self, body: &Value) -> Result<UploadReceipt> {
@@ -1551,6 +1534,7 @@ impl Example {
         index.scope_generations.insert(SCOPE.into(), 1);
         index.owed_windows.insert(SCOPE.into());
         let relay = Relay {
+            roll: false,
             live: Some(index.gate.current.clone()),
             replies: Default::default(),
             bodies: Vec::new(),
@@ -1630,7 +1614,7 @@ impl Example {
                 .ack,
             );
         }
-        send(&run, SOURCE, &mut self.index, &mut target, &mut stats);
+        send(&run, SOURCE, &mut self.index, &mut target, &mut stats, None);
         (stats, target.details_enabled)
     }
 
@@ -1898,7 +1882,7 @@ fn changed_stamp_masks_before_freezing() {
 }
 
 #[test]
-fn retry_resends_identical_pieces() {
+fn retry_resends_identical_rows_with_a_new_revision() {
     let mut e = Example::new(|r| {
         let mut s = rows(3, 5);
         s.windows[0].1[0].1 = Some("bad\nmodel".into());
@@ -1910,8 +1894,8 @@ fn retry_resends_identical_pieces() {
     assert_eq!(e.run(false).windows["nulled"], 1);
     let ack = e.ack();
     assert!(!ack.windows.values().next().unwrap().answered);
-    assert!(!e.run(false).windows.contains_key("nulled"));
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    assert_eq!(e.run(false).windows["nulled"], 1);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(!e.relay.bodies[1].to_string().contains("bad"));
     assert!(e.ack().windows.values().next().unwrap().frozen.is_empty());
 }
@@ -1926,7 +1910,7 @@ fn owed_unit_retries_with_file_absent() {
     std::fs::remove_file(file).unwrap();
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert_eq!(
         e.relay.bodies[1]["contract"],
         "context_composition_session_days:v2"
@@ -2017,9 +2001,12 @@ fn split_pieces_share_revision_and_resend_whole() {
     }
     assert!(!e.ack().windows.values().next().unwrap().answered);
     assert!(e.pass(true));
-    assert_eq!(e.relay.bodies, first);
+    assert_eq!(e.relay.bodies.len(), first.len());
+    for (original, retry) in first.iter().zip(&e.relay.bodies) {
+        roll::assert_retry(original, retry);
+    }
     assert!(!e.pass(true));
-    assert_eq!(e.relay.bodies, first);
+    assert_eq!(e.relay.bodies.len(), first.len());
 }
 
 fn days(r: &mut Record) {
@@ -2243,6 +2230,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod readers;
+mod roll;
 mod vectors;
 
 fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
@@ -2350,7 +2338,7 @@ fn failed_hint_preserves_counting_and_stale_hint_blocks_retry() {
     assert_eq!(e.index.gate.epoch, epoch);
     let (_, mut state) = counted();
     e.index
-        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
+        .begin_counts(None, &mut state, Mode::Forward, 30, 60, None, 2, 101)
         .unwrap();
     request(&mut state, 10);
     let state = save(&mut state, 2, 60);
@@ -2392,7 +2380,7 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 42, Some(born), 1, 100)
+        .begin_counts(None, &mut state, Mode::Forward, 0, 42, Some(born), 1, 100)
         .unwrap();
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
@@ -2403,7 +2391,7 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
         ..Default::default()
     };
     index
-        .begin_counts(&mut fresh, Mode::Forward, 0, 42, Some(born + 1), 1, 101)
+        .begin_counts(None, &mut fresh, Forward, 0, 42, Some(born + 1), 1, 101)
         .unwrap();
     assert_eq!(fresh.counts[0].start, 0);
     assert!(fresh.counts[0].window.is_some());
@@ -2413,11 +2401,11 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
 fn empty_repair_regrows_additively_and_preserves_prior_day() {
     let (mut index, mut state) = counted();
     index
-        .begin_counts(&mut state, Mode::Full, 0, 0, None, 2, 101)
+        .begin_counts(None, &mut state, Mode::Full, 0, 0, None, 2, 101)
         .unwrap();
     let mut state = save(&mut state, 2, 0);
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 12, None, 3, 102)
+        .begin_counts(None, &mut state, Mode::Forward, 0, 12, None, 3, 102)
         .unwrap();
     with_sink(|out| {
         out.compacted(&mut state, false, None, None);
@@ -2425,7 +2413,7 @@ fn empty_repair_regrows_additively_and_preserves_prior_day() {
     });
     let mut state = save(&mut state, 3, 12);
     index
-        .begin_counts(&mut state, Mode::Forward, 12, 45, None, 4, 103)
+        .begin_counts(None, &mut state, Mode::Forward, 12, 45, None, 4, 103)
         .unwrap();
     with_sink(|out| out.compacted(&mut state, false, None, None));
     request(&mut state, 12);
@@ -2471,7 +2459,7 @@ fn split_timeout_keeps_details_until_complete() {
     assert!(!e.ack().windows.values().next().unwrap().answered);
     e.relay.fail_after = None;
     assert!(e.pass(true));
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(!e.pass(true));
 }
 
@@ -2541,6 +2529,7 @@ fn damaged_later_shard_bounds_mask_retries_without_touching_receipts() {
     scope.files.insert(other, checkpoint(&state));
     scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
     save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+    e.index.owed_shards.clear(); // Legacy index with no shard selection.
     let manifest = std::fs::read(&path).unwrap();
     let first = path.with_extension(format!("s{:03}.1.zst", id.min(shard_id(KEY))));
     let healthy = std::fs::read(&first).unwrap();
@@ -2614,18 +2603,10 @@ fn counted_writes_match_atomic_bytes_on_retry_and_refresh() {
         let stats = e.execute(false, Some(true)).0;
         let after = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         assert_eq!(stats.state_bytes, after - before);
-        if pass == 2 {
-            // The ordinary stale upload rewrites an existing frozen ack.
-            assert_eq!(stats.session_writes.ack_packed, stats.state_bytes);
-            assert!(stats.session_writes.frozen_uncompressed > 0);
-            assert!(stats.session_writes.receipts_uncompressed > 0);
-        }
-        if pass == 1 {
-            assert!(stats.session_days(SOURCE).contains(" feature_bytes=0 "));
-            assert_eq!(stats.state_bytes, 0);
-        } else {
-            assert!(stats.state_bytes > 0);
-        }
+        assert!(stats.state_bytes > 0);
+        assert_eq!(stats.session_writes.frozen_uncompressed, 0);
+        assert!(stats.session_writes.ack_packed > 0);
+        assert!(stats.session_writes.receipts_uncompressed > 0);
     }
     assert!(!e.run(false).windows.contains_key("scopes_loaded"));
 }
@@ -2664,7 +2645,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     assert_eq!(stats.files_read, 0);
     assert_eq!(stats.windows["scopes_loaded"], 1);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(read_json::<Index>(&path)
         .unwrap()
         .unwrap()
@@ -2776,7 +2757,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         .len();
     let counts = serde_json::to_vec(&cp.parse.counts).unwrap().len();
     assert_eq!(stats.session_days(SOURCE), format!(
-        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 counts={{}}"
+        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 counts={{}}"
     ));
     drop(guard);
     std::fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();
@@ -2935,11 +2916,11 @@ fn masking_pending_definitions_keeps_sizes_and_loads() {
         2,
     );
     index
-        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
+        .begin_counts(None, &mut state, Mode::Forward, 30, 60, None, 2, 101)
         .unwrap();
     let mut state = save(&mut state, 2, 60);
     index
-        .begin_counts(&mut state, Mode::Forward, 60, 90, None, 3, 102)
+        .begin_counts(None, &mut state, Mode::Forward, 60, 90, None, 3, 102)
         .unwrap();
     let mut compacted = state.clone();
     with_sink(|out| out.compacted(&mut compacted, false, None, None));
@@ -2962,7 +2943,7 @@ fn masking_pending_definitions_keeps_sizes_and_loads() {
         vec![("other".into(), 50, 2)]
     );
     index
-        .begin_counts(&mut state, Mode::Forward, 90, 120, None, 4, 103)
+        .begin_counts(None, &mut state, Mode::Forward, 90, 120, None, 4, 103)
         .unwrap();
     state.counts[0]
         .window

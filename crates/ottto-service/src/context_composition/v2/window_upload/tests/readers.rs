@@ -45,6 +45,7 @@ fn read_since(
             state = save(&mut state, offset, offset);
             index
                 .begin_counts(
+                    None,
                     &mut state,
                     Mode::Forward,
                     offset,
@@ -841,6 +842,7 @@ fn checkpointed_partial_line_resumes_once() {
         if n > 0 {
             index
                 .begin_counts(
+                    None,
                     &mut state,
                     Mode::Forward,
                     offset,
@@ -871,4 +873,94 @@ fn checkpointed_partial_line_resumes_once() {
             if n == 2 { 2 } else { 1 }
         );
     }
+}
+
+#[test]
+fn roll_preserves_pending_calls_masking_and_idle_input() {
+    fn across(roll: bool) -> DaySums {
+        let mut e = Example::new(|_| {});
+        let (_, mut state) = enabled();
+        state.copied = CopiedMode::Own;
+        let mut call = bash();
+        call["timestamp"] = json!("1970-01-01T00:00:00Z");
+        call["message"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "type":"tool_use","id":"private","name":"private_tool","input":{}
+            }));
+        with_sink(|out| claude::handle_line(out, &mut state, call.to_string().as_bytes()));
+        let state = save(&mut state, 1, 30);
+        let mut total = state.counts[0].units.values().next().unwrap().1.clone();
+        assert_eq!(total.head[3], 60);
+        rewrite_scope(&mut e, SCOPE, &state);
+        e.relay.live = Some(hint("a", 13));
+        e.relay.roll = roll;
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), 1);
+        let path = scope_path(&e.dir, SOURCE, SCOPE);
+        let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+            .unwrap()
+            .unwrap();
+        scope.load_shard(&path, shard_id(KEY)).unwrap();
+        let saved = scope.files.remove(KEY).unwrap().parse;
+        let mut expected = json!(StoredParse::from_state(&state));
+        if roll {
+            let r = &saved.counts[0];
+            assert_eq!(r.continues, Some(state.counts[0].generation));
+            assert!(r.generation > state.counts[0].generation);
+            assert_eq!(r.start, 30);
+            assert!(!r.has_units());
+            let record = &mut expected["counts"][0];
+            record["generation"] = json!(r.generation);
+            record["continues"] = json!(r.continues);
+            record["start"] = json!(30);
+            record["units"] = json!({});
+        }
+        assert_eq!(json!(saved), expected);
+        let mut state = saved.into_state().unwrap();
+        e.index
+            .begin_counts(None, &mut state, Mode::Forward, 30, 60, None, 2, 101)
+            .unwrap();
+        let mut results = result("clean");
+        results["timestamp"] = json!("1970-01-01T00:00:00.124Z");
+        results["message"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "type":"tool_result","tool_use_id":"private","content":"done"
+            }));
+        with_sink(|out| {
+            for line in [
+                results,
+                with(
+                    reply("next", 140),
+                    "timestamp",
+                    json!("1970-01-01T00:00:00.150Z"),
+                ),
+            ] {
+                claude::handle_line(out, &mut state, line.to_string().as_bytes());
+            }
+        });
+        let after = save(&mut state, 2, 60);
+        let next = &after.counts[0].units.values().next().unwrap().1;
+        if roll {
+            total.merge(next);
+            total
+        } else {
+            next.clone()
+        }
+    }
+    let rolled = across(true);
+    assert_eq!(rolled, across(false));
+    assert_eq!(rolled.head[0], 2);
+    assert_eq!(rolled.head[2], 1);
+    assert_eq!(rolled.head[3], 60);
+    assert_eq!(row(&rolled, "git").2[0], 1);
+    assert!(!json!(rolled).to_string().contains("private_tool"));
+    assert!(rolled
+        .windows
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .any(|(key, _, cells)| key.1.as_deref() == Some("other") && cells[0] == 1));
 }
