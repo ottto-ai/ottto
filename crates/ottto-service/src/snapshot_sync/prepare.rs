@@ -1220,6 +1220,12 @@ pub(super) fn prepare_sync_source_inner(
         }),
         now,
     );
+    if !upload_progress.pending_cache_heads.is_empty()
+        && crate::snapshots::walk_idle::between_walks(&index)
+    {
+        let counts = upload_progress.pending_head_counts(&index, now);
+        crate::local_resource_diagnostics::traversal_point("walk_gate", source.api_slug(), &counts);
+    }
     let scan = crate::snapshots::OwnedSourceScan::new_with_recovery_priority(
         source,
         &roots,

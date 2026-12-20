@@ -78,6 +78,12 @@ mod native_lines {
     use std::path::Path;
 
     impl Codex {
+        /// Exclude provider bookkeeping files that can never be sessions.
+        /// Codex has no such files under its transcript roots.
+        pub(in crate::snapshots) fn excludes_transcript(_path: &Path) -> bool {
+            false
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let recognized = value
                 .pointer("/token_count/info/total_token_usage")

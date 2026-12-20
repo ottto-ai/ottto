@@ -134,6 +134,14 @@ impl SnapshotSource {
         }
     }
 
+    /// With no per-file evidence, only a combined prelude proves why.
+    pub(crate) const fn missing_instruction_files(self) -> &'static str {
+        match self {
+            Self::Codex => "combined",
+            Self::ClaudeCode | Self::Pi => "not_recorded",
+        }
+    }
+
     /// Whether this source reports a context window beside a watermark when
     /// available. Only Codex records the window from a matching observation.
     /// A later observation that ties the peak can supply a window the first lacked.
