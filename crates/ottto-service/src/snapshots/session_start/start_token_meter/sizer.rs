@@ -114,6 +114,21 @@ pub(crate) fn size(family: Family, item: Item<'_>) -> Size {
         Item::Start(text, spans) => (text, spans),
         Item::Reply(text) | Item::Attachment(text) => (text, &[][..]),
     };
+    size_text(TextSource::Item(family), text, spans)
+}
+
+// Only the session-start meter can select the existing request-one contract.
+// Even Item::Start takes the normal whole-text limit through size().
+pub(super) enum TextSource {
+    Item(Family),
+    ExistingCodexStart,
+}
+
+pub(super) fn size_text(source: TextSource, text: &str, spans: &[Range<usize>]) -> Size {
+    let family = match source {
+        TextSource::Item(family) => family,
+        TextSource::ExistingCodexStart => Family::Codex,
+    };
     if family != Family::Codex {
         super::LENT.with(|lent| {
             if let Some(slot) = lent.borrow_mut().as_mut() {
@@ -121,7 +136,7 @@ pub(crate) fn size(family: Family, item: Item<'_>) -> Size {
             }
         });
     }
-    let reason = if text.len() > MAX_TEXT_BYTES {
+    let reason = if matches!(source, TextSource::Item(_)) && text.len() > MAX_TEXT_BYTES {
         crate::local_resource_diagnostics::start_tokens::sizer_over_bound(family);
         Reason::TextOverBound
     } else {

@@ -1963,6 +1963,37 @@ fn counted_codex_rows(session: &str, originator: &str) -> Vec<Value> {
     ]
 }
 
+/// [regress] A long opening of short pieces keeps its exact total and span.
+/// The ordinary shared counter must still enforce the whole-text limit.
+#[test]
+fn codex_start_over_two_mib_matches_direct_o200k() {
+    let text = " hello".repeat((2 * 1024 * 1024) / 6 + 1);
+    let direct = start_token_meter::count_for_test(&text).expect("short pieces count exactly");
+    let mut open = codex_tokens::Provisional {
+        counting: true,
+        ..Default::default()
+    };
+    let line = mcp_roster::NamespaceLine {
+        block: &text,
+        span: 6..text.len(),
+        row: 0,
+    };
+    let mut within = Vec::new();
+    start_token_meter::with_test_lend(|| {
+        assert_eq!(start_token_meter::count(&text), None);
+        count_codex_block(
+            &mut open,
+            BlockKind::DeferredTools,
+            &text,
+            &[line],
+            &mut within,
+        );
+    });
+    assert!(!open.meter_failed);
+    assert_eq!(open.parts[codex_tokens::MCP_NAMES], direct);
+    assert_eq!(within, [(0, direct - 1)]);
+}
+
 /// [money] A proven `codex_exec` start sends the exact token group beside
 /// today's breakdown, which it keeps unchanged; a gated one sends today's
 /// breakdown and its reason; an unproven one sends the reason and no

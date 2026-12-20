@@ -112,8 +112,10 @@ file-system hint / periodic listing → select file → read new bytes from save
   static bytes read in place; a lent meter holds only the
   compiled pre-tokenizer pattern. The shared sizer uses the same page slot for
   text and drops a built counter before switching families. Length and nominal
-  image estimates need no counter. Exact-only callers reject estimates, including
-  the length fallback for text over 2 MiB. No sizing metadata is persisted.
+  image estimates need no counter. The sizer falls back to length above 2 MiB.
+  Only the existing Codex request-one meter retains its original per-piece
+  limit alone so long starts keep their exact totals and spans. Exact-only
+  callers reject estimates. No sizing metadata is persisted.
   A scan page lends its slot to each step, builds it on the first
   count and drops it when the page completes. It is never stored in SharedCache, a cursor, a
   Tail head or page, a fact or any stored row, and none is lent at `finish_sync_source`, its

@@ -318,8 +318,9 @@ pass:
   (`longest_piece_bytes`, a refused piece included), and the process's
   `alive_high_water`.
 The separate `token_sizer` stage reports nonzero `text_over_bound` counts
-by source for text over 2 MiB. These items use length estimates. Exact-only
-start fields remain unavailable on fallback.
+by source for text over 2 MiB that falls back to a length estimate. The
+existing Codex session-start meter keeps its 1 MiB per-piece limit and
+does not contribute to this whole-text counter.
 
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census

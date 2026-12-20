@@ -401,7 +401,27 @@ pub(crate) fn count(text: &str) -> Option<u64> {
 /// (ascending, disjoint byte ranges of `text`), in their order. A token that
 /// crosses a span's edge is in the total and in no span.
 pub(crate) fn count_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, Vec<u64>)> {
-    let size = sizer::size(sizer::Family::Codex, sizer::Item::Start(text, spans));
+    exact(sizer::size(
+        sizer::Family::Codex,
+        sizer::Item::Start(text, spans),
+    ))
+}
+
+pub(super) fn count_start(text: &str) -> Option<u64> {
+    count_start_within(text, &[]).map(|(tokens, _)| tokens)
+}
+
+/// Keep existing request-one totals and spans under the original per-piece
+/// limit. Other readers, including composition, use the capped count helpers.
+pub(super) fn count_start_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, Vec<u64>)> {
+    exact(sizer::size_text(
+        sizer::TextSource::ExistingCodexStart,
+        text,
+        spans,
+    ))
+}
+
+fn exact(size: sizer::Size) -> Option<(u64, Vec<u64>)> {
     (size.quality == sizer::Quality::Exact).then_some((size.tokens, size.within))
 }
 
