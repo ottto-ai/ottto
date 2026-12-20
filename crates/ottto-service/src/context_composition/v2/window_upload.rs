@@ -1688,6 +1688,7 @@ struct Projections {
     prior: BTreeMap<String, Receipt>,
     sequence: u64,
     bad_days: BTreeSet<String>,
+    held_days: BTreeSet<String>,
     delivery: Delivery,
 }
 
@@ -1704,13 +1705,13 @@ impl Projections {
         let gate = sender.gate;
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
-            if revision == 0
+            if !(1..=i64::MAX as u64).contains(&revision)
                 || self.delivery.ack.windows.contains_key(&id)
                 || self.bad_days.contains(&id)
             {
                 // Exclude the first copy too, even if it was in another shard.
                 self.delivery.ack.windows.remove(&id);
-                self.delivery.held = true;
+                self.held_days.remove(&id);
                 if self.bad_days.insert(id) {
                     stats.count("bad_day", 1);
                 }
@@ -1725,7 +1726,7 @@ impl Projections {
                 || day > gate.day(&record.destination)
                 || !receipt.owed(revision, sender.build)
             {
-                self.delivery.held = true;
+                self.held_days.insert(id);
                 continue;
             }
             let mut next = Receipt {
@@ -1737,7 +1738,7 @@ impl Projections {
             };
             let Ok(hidden) = next.freeze(record, sums, key, info) else {
                 stats.count("oversize", 1);
-                self.delivery.held = true;
+                self.held_days.insert(id);
                 continue;
             };
             stats.count("nulled", hidden);
@@ -1786,6 +1787,7 @@ impl Sender<'_> {
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
             bad_days: BTreeSet::new(),
+            held_days: BTreeSet::new(),
             delivery: Delivery {
                 ack,
                 queue: Vec::new(),
@@ -1830,6 +1832,7 @@ impl Sender<'_> {
             scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
         }
         let mut delivery = staged.delivery;
+        delivery.held = !staged.held_days.is_empty();
         if !staged.bad_days.is_empty() {
             delivery
                 .queue

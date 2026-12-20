@@ -155,18 +155,16 @@ fn clock_failure_mask_survives_loss_of_the_final_ack() {
 }
 
 #[test]
-fn zero_revision_or_duplicate_unit_keeps_scope_owed_without_reserving() {
-    for duplicate in [false, true] {
+fn bad_days_neither_reserve_nor_keep_settled_siblings_on_the_retry_list() {
+    for (revision, duplicate) in [(0, false), (u64::MAX, false), (3, true)] {
         for healthy in [false, true] {
             let mut e = Example::new(|_| {});
             let (_, mut state) = counted();
             state.counts[0].generation = 10;
+            state.counts[0].units.get_mut(&10).unwrap().0 = revision;
             if duplicate {
-                // Neither copy may raise the marker for the healthy day.
-                state.counts[0].units.get_mut(&10).unwrap().0 = u64::MAX;
+                // Neither copy may raise the marker or keep an invalid-build hold.
                 state.counts.push(state.counts[0].clone());
-            } else {
-                state.counts[0].units.get_mut(&10).unwrap().0 = 0;
             }
             if healthy {
                 let mut sibling = rows(1, 1);
@@ -182,7 +180,10 @@ fn zero_revision_or_duplicate_unit_keeps_scope_owed_without_reserving() {
                         revision: 1,
                         wire_revision: Some(1),
                         withheld: true,
-                        invalid_build: Some("previous-build".into()),
+                        invalid_build: Some(
+                            ottto_core::compiled_build_id()
+                                .unwrap_or_else(ottto_core::compiled_release_version),
+                        ),
                         ..Default::default()
                     },
                 );
@@ -191,7 +192,7 @@ fn zero_revision_or_duplicate_unit_keeps_scope_owed_without_reserving() {
             let stats = e.run(false);
             assert_eq!(stats.windows["bad_day"], 1);
             assert!(!stats.windows.contains_key("scope_failed"));
-            assert!(e.index.owed_windows.contains(SCOPE));
+            assert!(!e.index.owed_windows.contains(SCOPE));
             assert_eq!(e.relay.bodies.len(), usize::from(healthy));
             let ack = e.ack();
             assert_eq!(
@@ -211,7 +212,7 @@ fn zero_revision_or_duplicate_unit_keeps_scope_owed_without_reserving() {
             let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
             let reserved = 1 + u64::from(healthy);
             assert_eq!(read_json::<u64>(&marker).unwrap(), Some(reserved));
-            e.run(false);
+            assert!(!e.run(false).windows.contains_key("scopes_loaded"));
             assert_eq!(e.relay.bodies.len(), usize::from(healthy));
             assert_eq!(read_json::<u64>(&marker).unwrap(), Some(reserved));
         }
