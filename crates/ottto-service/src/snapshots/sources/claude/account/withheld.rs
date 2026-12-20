@@ -739,18 +739,14 @@ impl ScanIndex {
             let Some((root_session_id, _)) = claude_index_path_family_member(Path::new(key)) else {
                 return true;
             };
-            let restorable = [self, previous].iter().all(|index| {
+            [self, previous].iter().all(|index| {
                 !index
                     .claude_usage_family_witnesses
                     .contains_key(&root_session_id)
                     && !index
                         .claude_usage_authority_quarantine
                         .contains_key(&root_session_id)
-            });
-            if !restorable {
-                crate::local_resource_diagnostics::stored_proof::holds(1);
-            }
-            restorable
+            })
         })
     }
 
