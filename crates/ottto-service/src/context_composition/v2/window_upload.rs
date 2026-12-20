@@ -1112,6 +1112,19 @@ impl Record {
     pub(super) fn changed(&self, generation: u64) -> bool {
         self.units.values().any(|(rev, _)| *rev == generation)
     }
+    fn settled(&self, receipts: &BTreeMap<String, Receipt>) -> Option<u64> {
+        let mut stale = 0;
+        for (day, (revision, _)) in &self.units {
+            let key = format!("{}/{}/{day}", self.destination, self.generation);
+            let receipt = receipts.get(&key)?;
+            if !receipt.exact(*revision) {
+                return None;
+            }
+            stale += u64::from(receipt.stale);
+        }
+        Some(stale)
+    }
+
     pub(super) fn has_units(&self) -> bool {
         !self.units.is_empty()
     }
@@ -1144,15 +1157,7 @@ impl Index {
         {
             return None;
         }
-        let mut stale = 0;
-        for (day, (revision, _)) in &r.units {
-            let key = format!("{}/{}/{day}", r.destination, r.generation);
-            let receipt = ack.windows.get(&key)?;
-            if !receipt.exact(*revision) {
-                return None;
-            }
-            stale += u64::from(receipt.stale);
-        }
+        let stale = r.settled(&ack.windows)?;
         let mut last = self.last_window_ms.max(r.generation >> 21);
         let next = generation(&mut last, now)?;
         self.last_window_ms = last;
@@ -1753,6 +1758,7 @@ struct Delivery {
     ack: UploadAck,
     queue: Vec<(String, usize)>,
     owed: BTreeSet<u16>,
+    waiting: bool,
     dirty: bool,
 }
 
@@ -1767,8 +1773,8 @@ impl Projections {
         &mut self,
         sender: &Sender<'_>,
         record: &Record,
-        file: &Path,
-        key: &str,
+        (file, key): (&Path, &str),
+        blocked: bool,
         info: &ScopeInfo,
         stats: &mut SourceStats,
     ) -> Result<(), ()> {
@@ -1782,7 +1788,9 @@ impl Projections {
             if receipt.exact(revision) {
                 continue;
             }
-            if record.destination != gate.current.destination
+            self.delivery.waiting |= blocked;
+            if blocked
+                || record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
                 || !receipt.owed(revision, sender.build)
             {
@@ -1876,6 +1884,7 @@ impl Sender<'_> {
                 ack,
                 queue: Vec::new(),
                 owed: BTreeSet::new(),
+                waiting: false,
                 dirty,
             },
         };
@@ -1897,7 +1906,30 @@ impl Sender<'_> {
                         masked |= record.apply_labels(&index.gate).map_err(|_| ())?;
                     }
                     masked |= record.apply_labels(&labels).map_err(|_| ())?;
-                    staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats)?;
+                }
+                // Repair has no continuation link. A later header must not
+                // overtake unresolved start-zero debt for this file and session.
+                let mut roots = BTreeMap::new();
+                for r in &cp.parse.counts {
+                    if r.start == 0 && r.settled(&staged.prior).is_none() {
+                        let g = roots
+                            .entry((&r.destination, &r.session))
+                            .or_insert(r.generation);
+                        *g = (*g).min(r.generation);
+                    }
+                }
+                for r in &cp.parse.counts {
+                    let blocked = roots
+                        .get(&(&r.destination, &r.session))
+                        .is_some_and(|g| *g < r.generation);
+                    staged.stage(
+                        self,
+                        r,
+                        (cp.path.as_ref(), key),
+                        blocked,
+                        &scope.info,
+                        stats,
+                    )?;
                 }
             }
             if masked {
@@ -2035,7 +2067,8 @@ pub(super) fn send(
         "units": []
     });
     let overhead = body.to_string().len();
-    for id in index.owed_windows.clone() {
+    let mut pending = index.owed_windows.clone();
+    while let Some(id) = pending.pop_first() {
         if index.quarantined_scopes.contains_key(&id) {
             continue;
         }
@@ -2118,8 +2151,10 @@ pub(super) fn send(
                 break;
             }
         }
+        let mut answered_root = false;
         for (key, piece) in &delivery.queue {
             let receipt = &delivery.ack.windows[key];
+            answered_root |= receipt.zero_start && receipt.answered;
             if *piece == 0 && !receipt.answered {
                 delivery.owed.insert(receipt.shard?);
             }
@@ -2147,6 +2182,10 @@ pub(super) fn send(
                     continue;
                 }
             }
+        }
+        // Recheck successors only after saving a new start-zero answer.
+        if delivery.waiting && answered_root {
+            pending.insert(id.clone());
         }
         index.window_masks.insert(id.clone(), gate.mask_stamp());
         if delivery.owed.is_empty() {

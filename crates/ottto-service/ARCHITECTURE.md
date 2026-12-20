@@ -985,7 +985,11 @@ shards and drops settled debt only after saving the corresponding receipts.
 
 Each logical attempt builds all pieces under a fresh hint and reserves the
 highest wire revision in the committed marker before the first POST.
-Transport retries reuse the same bytes. Receipts save metadata only.
+Transport retries reuse the same bytes. A failed attempt with no receipt
+changes writes only the marker. Receipts save metadata only.
+A repair starts without a continuation link. Newer generations for the same
+destination, session and file wait for durable answers to every outstanding
+day of an older zero-offset generation, including days held on this build.
 Seven-day detail lists stop on the next pass after a complete accepted revision.
 
 At the next ordinary shard write, before reading new lines or closing a cold
