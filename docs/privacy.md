@@ -449,8 +449,10 @@ capture time, contract and software versions, generation, starting byte offset,
 revision, piece numbers and whether names were withheld.
 
 For Claude Code, daily counts can include cache change types, reply counts
-and reported missed input tokens. Each reply is counted once per file by
-the money code's own key. Reply keys stay local. Skill rows may include
+and reported missed input tokens, with each reply counted once per file by
+the money code's own key. If the first qualifying reason omits the token
+count, the reply stays in a separate count of replies missing that number.
+Reply keys stay local. Skill rows may include
 checked skill names. With readable labels off, only bundled skill names
 are sent and other skills appear as `Skill`.
 

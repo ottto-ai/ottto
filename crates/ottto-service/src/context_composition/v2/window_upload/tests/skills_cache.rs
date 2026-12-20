@@ -760,6 +760,9 @@ fn state_loss_on_rollback() {
         change("a", "model_changed", 1),
         change("b", "model_changed", 2),
     ];
+    let repeated = [lines.as_slice(), lines.as_slice()].concat();
+    parity(&repeated, json!([["model_changed", 2, 3, 0]]));
+    let expected = resolved(&repeated, 0);
     with_sink(|out| {
         for v in &lines {
             feed(out, &mut s, v);
@@ -783,7 +786,18 @@ fn state_loss_on_rollback() {
             finish(&mut state.counts, 3, false);
         }
         assert!(s.counts[0].units[&10].1.cache.is_empty());
-        assert_eq!(old.counts[0].units[&10].1.cache[0].1, 2);
+        assert_eq!(
+            json!(old.counts[0].units[&10].1.cache),
+            json!([["model_changed", 2, 3, 0]])
+        );
+        assert_eq!(old.cache_counted, s.cache_counted);
+        assert_eq!(
+            s.cache_counted,
+            expected
+                .into_iter()
+                .map(|(_, key)| key.unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        );
         index.gate.erased_all_through = index.gate.epoch;
         let mut parsed = StoredParse::from_state(&s);
         assert!(index.gate.erase_parse(&mut parsed));

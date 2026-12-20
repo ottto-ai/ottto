@@ -1704,9 +1704,16 @@ impl SourceStats {
             + receipts_uncompressed
             + install
             + clock;
+        let mut counts = self.windows.clone();
+        if self.lines.cache_ignored_late_numbers > 0 {
+            counts.insert(
+                "cache_ignored_late_numbers".into(),
+                self.lines.cache_ignored_late_numbers,
+            );
+        }
         format!(
             "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} upload_cpu_ms={upload_cpu_ms} counted_bytes={counted_bytes} read_cpu_ms_est={read_cpu_ms_est:.3} counts={:?}",
-            self.state_bytes, self.windows
+            self.state_bytes, counts
         )
     }
 
@@ -2040,12 +2047,6 @@ pub(super) fn send(
     target: &mut UploadTarget,
     stats: &mut SourceStats,
 ) -> Option<()> {
-    if stats.lines.cache_ignored_late_numbers > 0 {
-        stats.count(
-            "cache_ignored_late_numbers",
-            stats.lines.cache_ignored_late_numbers,
-        );
-    }
     let pass = &index.gate;
     (pass.counting() && !stats.cut).then_some(())?;
     let hint = target.uploader.window_hint().ok()?;

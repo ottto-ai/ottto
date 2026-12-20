@@ -326,7 +326,9 @@ fn skills_cache_full_repair_and_restart_at_end_retain_the_file_keys() {
     lines.insert(3, later);
     append_records(&path, &lines);
     let stats = env.run(Source::Claude, now, Some(&mut uploader));
-    assert_eq!(stats.windows["cache_ignored_late_numbers"], 1);
+    assert!(stats
+        .session_days(Source::Claude)
+        .contains(r#""cache_ignored_late_numbers": 1"#));
     let keys = || {
         env.scope(Source::Claude).files["session.jsonl"]
             .parse
