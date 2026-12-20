@@ -699,18 +699,22 @@ fn absent_short_prefix_keeps_its_window_when_a_shard_neighbour_changes() {
 #[test]
 fn stale_sibling_survives_an_idle_sweep_and_prior_day_cleanup() {
     let (env, mut receiver, now, path) = setup("stale-sibling");
+    // Establish the file's first sight on day one without settling it.
+    receiver.replies.push_back(None);
+    env.run(SOURCE, now, Some(&mut receiver));
     let next = now + time::Duration::days(1);
     append_records(&path, &claude_turn(&env.cwd(), next.date(), 2));
     receiver
         .replies
         .push_back(Some(vec!["stale".into(), "invalid".into()]));
     let first = env.run(SOURCE, next, Some(&mut receiver));
-    assert_eq!(receiver.posts[0].len(), 2);
+    assert_eq!(receiver.posts[1].len(), 2);
+    assert_eq!(receiver.posts[1][0]["day"], receiver.unit(0)["day"]);
     assert!(first
         .session_days(SOURCE)
         .contains(" stale_before_roll=0 stale_recount=1 "));
     env.run(SOURCE, next, Some(&mut receiver));
-    assert_eq!(receiver.posts.len(), 1);
+    assert_eq!(receiver.posts.len(), 2);
     let file = ack_file(&env);
     let mut ack = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
     for receipt in ack["windows"].as_object_mut().unwrap().values_mut() {
@@ -721,10 +725,10 @@ fn stale_sibling_survives_an_idle_sweep_and_prior_day_cleanup() {
     checkpoint::write_json(&file, &ack).unwrap();
     append_records(&path, &claude_turn(&env.cwd(), next.date(), 3));
     let settled = env.run(SOURCE, next, Some(&mut receiver));
-    assert_eq!(receiver.unit(1)["day"], receiver.posts[0][1]["day"]);
+    assert_eq!(receiver.unit(2)["day"], receiver.posts[1][1]["day"]);
     assert_eq!(
         record(&env, KEY)["continues"],
-        receiver.unit(1)["generation"]
+        receiver.unit(2)["generation"]
     );
     assert!(settled
         .session_days(SOURCE)
@@ -859,6 +863,34 @@ fn failed_settlement_and_failed_recovery_keep_cleanup_debt_until_idle_retry() {
         .unwrap()
         .ids
         .is_empty());
+    env.cleanup();
+}
+
+#[test]
+fn failed_prune_after_recount_keeps_the_old_index_until_recovery() {
+    let (env, mut receiver, now, _) = setup("prune-debt");
+    let prior = read_index(&env.state, SOURCE).scope_generations;
+    harvest::tests::set_fail_scope_commit(true);
+    env.run(SOURCE, now, Some(&mut receiver));
+    harvest::tests::set_fail_scope_commit(false);
+    window_upload::tests::roll::fail_next_settlement();
+    let failed = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(failed.windows["scope_failed"], 1);
+    assert_eq!(read_index(&env.state, SOURCE).scope_generations, prior);
+    let file = ack_file(&env);
+    let ack = || {
+        checkpoint::read_json::<upload::UploadAck>(&file)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(ack().ids.len(), 1);
+    assert_eq!(receiver.posts.len(), 1);
+    let recovered = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(recovered.files_read, 0);
+    assert_eq!(recovered.windows["duplicate"], 1);
+    assert_eq!(receiver.requests(), 1);
+    assert!(ack().ids.is_empty());
+    assert!(read_index(&env.state, SOURCE).owed_windows.is_empty());
     env.cleanup();
 }
 
