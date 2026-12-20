@@ -238,13 +238,13 @@ fn admission_window_persisted_retry_is_seen_after_reload() {
 }
 
 #[test]
-fn stopped_retry_remains_unknown_and_missing_empty_record_stays_owed() {
+fn unavailable_retry_remains_unknown_and_missing_empty_record_stays_owed() {
     let source = SnapshotSource::ClaudeCode;
     let (dir, mut index) = fixture(source);
     let path = dir.join("member.jsonl");
     let key = local_index_key(&path);
     assert!(!index.snapshot_admission_reoffer_pending_for_scan(source, 183));
-    index.admission.stop_for_test(dir.as_ref());
+    index.admission.exclude_for_test(dir.as_ref());
     assert!(index.snapshot_admission_reoffer_pending_for_scan(source, 183));
     fs::remove_file(&path).unwrap();
     index.confirmed_empty_files.insert(key);
@@ -256,38 +256,9 @@ fn stopped_retry_remains_unknown_and_missing_empty_record_stays_owed() {
 }
 
 #[test]
-fn no_exclusions_skip_the_queue_and_removed_key_walks() {
-    use scan_index::admission::{FILTER_CALLS, FILTER_WALKS};
-    let dir = crate::test_scratch::ScratchDir::canonical("queue-guards");
-    for excluded in [false, true] {
-        let mut index = ScanIndex::default();
-        if excluded {
-            index.admission.stop_for_test(&dir.join("stopped"));
-        }
-        FILTER_CALLS.set(0);
-        FILTER_WALKS.set(0);
-        let scan = scan_source_roots(
-            SnapshotSource::ClaudeCode,
-            &[dir.to_path_buf()],
-            &mut index,
-            "2026-10-07T12:02:00Z",
-            30,
-        )
-        .unwrap();
-        assert!(scan.census_complete);
-        assert_eq!(
-            FILTER_CALLS.get(),
-            2,
-            "both selection and close must guard their walks"
-        );
-        assert_eq!(FILTER_WALKS.get(), if excluded { 2 } else { 0 });
-    }
-}
-
-#[test]
 fn first_load_filters_queued_and_orphaned_keys_before_recovery_probes() {
     use crate::snapshot_roots::confirmed::{Registry, Scope};
-    use codex_file_join::tests::stopped::deny_probes;
+    use scan_index::admission::probes::deny_probes;
     let dir = crate::test_scratch::ScratchDir::canonical("first-load");
     let source = SnapshotSource::ClaudeCode;
     let old = dir.join("old");
@@ -317,8 +288,9 @@ fn first_load_filters_queued_and_orphaned_keys_before_recovery_probes() {
     };
     state_v2::money_test_support::write_index_fixture(&index, &path, &Default::default(), 0);
     let mut registry = Registry::load(&dir).unwrap();
-    let id = registry.add(&dir, source, &old).unwrap().id;
-    registry.remove(source, &id).unwrap();
+    registry.add(&dir, source, &old).unwrap();
+    fs::rename(&old, dir.join("moved")).unwrap();
+    std::os::unix::fs::symlink(dir.join("moved"), &old).unwrap();
     registry.save(&dir).unwrap();
     let scope = Scope::capture(&dir, &dir, source).unwrap();
     deny_probes(Some(tree));
@@ -334,58 +306,4 @@ fn first_load_filters_queued_and_orphaned_keys_before_recovery_probes() {
             .all(|candidate| candidate.path.starts_with(&live)));
     }
     deny_probes(None);
-}
-
-#[test]
-fn parked_twin_allows_independent_two_walk_deletion() {
-    use crate::snapshot_roots::confirmed::{Registry, Scope};
-    let source = SnapshotSource::ClaudeCode;
-    use crate::snapshots::scan::lines::delivery::tests::next_walk;
-    const NOW: &str = "2026-10-07T12:00:00Z";
-    const SESSION: &str = "5e551011-0000-4000-8000-00000000d1d1";
-    let root = crate::test_scratch::ScratchDir::canonical("parked-absence");
-    let projects = root.join("projects");
-    fs::create_dir_all(&projects).unwrap();
-    let extra = root.join("extra");
-    let tree = extra.join("projects");
-    fs::create_dir_all(&tree).unwrap();
-    let mut registry = Registry::load(&root).unwrap();
-    let id = registry.add(&root, source, &extra).unwrap().id;
-    registry.remove(source, &id).unwrap();
-    registry.save(&root).unwrap();
-    let scope = Scope::capture(&root, &root, source).unwrap();
-    let mut index = ScanIndex::default();
-    let gone = projects.join("unrelated.jsonl");
-    let original = tree.join(format!("{SESSION}.jsonl"));
-    let twin = projects.join(format!("{SESSION}.jsonl"));
-    fs::write(&twin, b"{}\n").unwrap();
-    fs::write(&original, b"{}\n").unwrap();
-    for path in [&original, &gone] {
-        index.files.insert(
-            local_index_key(path),
-            crate::snapshots::tests::manifest_index_entry(None),
-        );
-    }
-    index
-        .claude_account_deferred_holds
-        .insert(local_index_key(&gone), "held-source".into());
-    sampled_scan::set_test_now(Some(1000));
-    withheld_account::support::clock(&index.withheld_memo);
-    for now in [1000, 1600, 2200, 2800] {
-        sampled_scan::set_test_now(Some(now));
-        let mut roots = vec![projects.clone()];
-        index.admit_folders(source, &scope, &mut roots);
-        assert!(index.parked(&local_index_key(&twin)));
-        next_walk(&mut index, &roots, NOW, 7);
-        let traversal = index.traversal.as_ref().unwrap();
-        assert_eq!(traversal.counts.unreadable_path_count, 0);
-        assert!(traversal.pending_candidates.is_empty());
-        index.probe_absent_claude_account_deferred_holds();
-        assert_eq!(
-            index.claude_account_deferred_hold_count(),
-            usize::from(now == 1000)
-        );
-        assert!(index.files.contains_key(&local_index_key(&original)));
-    }
-    sampled_scan::set_test_now(None);
 }

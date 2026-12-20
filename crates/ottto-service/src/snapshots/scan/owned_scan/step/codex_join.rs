@@ -70,14 +70,16 @@ impl OwnedSourceScan {
                         )
                     })
                     .collect::<BTreeMap<_, _>>();
-                // Damage still holds all affected bodies. Only an intact
-                // owner excluded solely by a stop can park without loss.
-                let mut damaged = codex_file_join::OwnerHolds::default();
-                for (key, owner) in self.index.decode_held_codex_files() {
-                    if self.index.admission.protects(Path::new(key)) {
-                        inventory.stopped.remember(owner, None);
+                let mut repurposed_protected_paths = BTreeSet::new();
+                let mut missing_protected_owners = BTreeSet::new();
+                let mut missing_unknown_owner = false;
+                for owner in self.index.decode_held_codex_owners() {
+                    match owner {
+                        Some(owner) => {
+                            missing_protected_owners.insert(owner.to_owned());
+                        }
+                        None => missing_unknown_owner = true,
                     }
-                    damaged.remember(owner, None);
                 }
                 for (key, entry) in &self.index.files {
                     let repurposed = entry.codex_history_is_protected()
@@ -89,25 +91,21 @@ impl OwnedSourceScan {
                                     .get(key)
                                     .is_some_and(|current| current != previous)
                             });
+                    if repurposed {
+                        repurposed_protected_paths.insert(key.clone());
+                    }
                     if entry.codex_history_is_protected()
                         && (!inventoried.contains(key) || repurposed)
                     {
-                        let owner = entry
+                        if let Some(owner) = entry
                             .codex_protected_owner
-                            .as_deref()
-                            .filter(|owner| valid_codex_protected_owner(owner));
-                        let changed = repurposed.then_some(key.as_str());
-                        let path = Path::new(key);
-                        if self.index.admission.protects(path) {
-                            inventory.stopped.remember(owner, changed);
-                            if owner.is_some()
-                                && !repurposed
-                                && self.index.admission.stopped_only(path)
-                            {
-                                continue;
-                            }
+                            .as_ref()
+                            .filter(|owner| valid_codex_protected_owner(owner))
+                        {
+                            missing_protected_owners.insert(owner.clone());
+                        } else {
+                            missing_unknown_owner = true;
                         }
-                        damaged.remember(owner, changed);
                     }
                 }
                 let affected_owners = inventory.affected_owners();
@@ -168,9 +166,8 @@ impl OwnedSourceScan {
                         self.index.mark_bounded_sweep_unsettled();
                         continue;
                     }
-                    let owner = Some(group.owner.as_str());
-                    let protected_history_missing =
-                        damaged.holds_owner(owner) || inventory.stopped.holds_owner(owner);
+                    let protected_history_missing = missing_unknown_owner
+                        || missing_protected_owners.contains(&codex_protected_owner(&group.owner));
                     let previously_joined = group.members.iter().any(|member| {
                         self.index
                             .files
@@ -232,20 +229,14 @@ impl OwnedSourceScan {
                                     })
                             })
                     });
-                    let blocked = !inventory
-                        .membership_complete(&group.owner, affected_owners.as_ref())
+                    if !inventory.membership_complete(&group.owner, affected_owners.as_ref())
                         || malformed_pending
-                        || group
-                            .members
-                            .iter()
-                            .any(|member| damaged.blocks(&member.path, owner));
-                    if !blocked && protected_history_missing {
-                        for member in &group.members {
-                            self.index.admission.park_dependent(&member.path);
-                        }
-                        continue;
-                    }
-                    if blocked || group.members.len() < 2 {
+                        || protected_history_missing
+                        || group.members.iter().any(|member| {
+                            repurposed_protected_paths.contains(&local_index_key(&member.path))
+                        })
+                        || group.members.len() < 2
+                    {
                         let members = group
                             .members
                             .iter()
@@ -353,34 +344,21 @@ impl OwnedSourceScan {
                 }
                 self.identified_candidates
                     .retain(|candidate| !grouped_paths.contains(&local_index_key(&candidate.path)));
-                // Ordinary compressed rollouts leave groups() as singletons.
-                // They owe the same ownership proof as a grouped member.
-                let mut stopped_count = 0;
-                let mut held = BTreeSet::new();
-                self.identified_candidates.retain(|candidate| {
-                    let path = &candidate.path;
-                    if let Some(owner) = inventory.owner_for_path(path) {
-                        let complete =
-                            inventory.membership_complete(owner, affected_owners.as_ref());
-                        if !inventory.stopped.blocks(path, Some(owner)) {
-                            if complete {
-                                return true;
-                            }
-                        } else if complete && !damaged.blocks(path, Some(owner)) {
-                            self.index.admission.park_dependent(path);
-                            return false;
-                        } else {
-                            stopped_count += 1;
-                        }
-                    }
-                    held.insert(local_index_key(path));
-                    false
-                });
+                let held = self
+                    .identified_candidates
+                    .iter()
+                    .filter(|candidate| {
+                        !inventory
+                            .owner_for_path(&candidate.path)
+                            .is_some_and(|owner| {
+                                inventory.membership_complete(owner, affected_owners.as_ref())
+                            })
+                    })
+                    .map(|candidate| local_index_key(&candidate.path))
+                    .collect::<BTreeSet<_>>();
+                self.identified_candidates
+                    .retain(|candidate| !held.contains(&local_index_key(&candidate.path)));
                 if inventory.complete {
-                    if stopped_count != 0 {
-                        self.census
-                            .record_unreadable(UnreadableCause::AliasParser, stopped_count);
-                    }
                     self.census.ownership_incomplete_file_count += held.len();
                     self.census.causes.add(ownership::INVENTORY, held.len());
                     self.residue_index_keys.extend(held);

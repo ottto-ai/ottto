@@ -127,18 +127,16 @@ fn refresh_watches(
     let Ok(registry) = registry else {
         // Keep the last usable coverage for the affected sources only.
         let pi = SnapshotSource::Pi;
-        let mut roots: Vec<_> = prior.iter().filter(|(s, _)| *s != pi).cloned().collect();
-        roots.extend(
-            scan_roots(pi, home, &[])?
-                .into_iter()
-                .map(|root| (pi, root)),
-        );
+        let mut roots = prior.to_vec();
+        if !roots.iter().any(|(s, _)| *s == pi) {
+            roots.extend(pi.default_roots(home).into_iter().map(|root| (pi, root)));
+        }
         return Ok(roots);
     };
     let mut roots = Vec::new();
     let codex = SnapshotSource::Codex;
     let code = SnapshotSource::ClaudeCode;
-    let registrations = !registry.rows.is_empty();
+    let registrations = !registry.absent;
     let codex_roots = read.map(|mut homes| {
         homes.sort();
         compose_roots(codex, home, &homes, &[])
@@ -153,19 +151,15 @@ fn refresh_watches(
     } else {
         Ok(claude_roots?)
     };
+    let pi = SnapshotSource::Pi;
     for (source, fresh) in [(codex, codex_roots), (code, claude_roots)] {
         let current = fresh.unwrap_or_else(|_| {
-            // Any fallback may reuse only independent roots. Registration
-            // watches return below solely through current validation.
+            // Default and slot roots precede Pi. Confirmed watches always
+            // follow Pi so a removed registration cannot return on fallback.
             let kept: Vec<_> = prior
                 .iter()
-                .filter(|(s, path)| {
-                    *s == source
-                        && !registry
-                            .rows
-                            .iter()
-                            .any(|row| row.source == source && path.starts_with(&row.path))
-                })
+                .take_while(|(s, _)| *s != pi)
+                .filter(|(s, _)| *s == source)
                 .map(|(_, path)| path.clone())
                 .collect();
             if kept.is_empty() {
@@ -176,7 +170,6 @@ fn refresh_watches(
         });
         roots.extend(current.into_iter().map(|path| (source, path)));
     }
-    let pi = SnapshotSource::Pi;
     roots.extend(pi.default_roots(home).into_iter().map(|path| (pi, path)));
     for source in [code, codex] {
         confirmed::Scope::extend_watch(&registry, home, source, &mut roots);

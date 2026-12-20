@@ -160,7 +160,7 @@ fn closure(index: &ScanIndex, listed: &Request) -> Result<Option<Request>> {
         &forced,
     );
     closed.extend(holders);
-    if closed.iter().any(|p| index.admission.parked(p)) {
+    if closed.iter().any(|p| index.admission.excluded(p)) {
         return Ok(None);
     }
     plan(
@@ -189,7 +189,7 @@ pub(crate) fn prepare(
     if request
         .members
         .iter()
-        .any(|m| index.admission.parked(&m.path))
+        .any(|m| index.admission.excluded(&m.path))
     {
         return Ok(Vec::new());
     }
@@ -229,7 +229,7 @@ fn prepare_request(
 ) -> Result<Vec<PathBuf>> {
     let mut request = plan(request.members, request.window_days, request.nonce)?;
     let Some(closed) = closure(index, &request)? else {
-        // Keep the request and its nonce while one of its contributors is parked.
+        // Keep the request and its nonce while one of its contributors is unavailable.
         return Ok(Vec::new());
     };
     ensure!(

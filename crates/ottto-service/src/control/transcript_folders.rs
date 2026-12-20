@@ -19,7 +19,14 @@ fn app(version: u16, app: App) -> Checked<SnapshotSource> {
 }
 
 fn view(row: &Row, available: bool) -> Value {
-    json!({"source":row.source,"id":row.id,"path":row.path,"state":if available {"active"} else {"unavailable"}})
+    let state = if available {
+        "active"
+    } else if row.require_missing().is_ok() {
+        "missing"
+    } else {
+        "unavailable"
+    };
+    json!({"source":row.source,"id":row.id,"path":row.path,"state":state})
 }
 
 pub(super) fn run(cmd: Command) -> Checked<Value> {
@@ -49,9 +56,9 @@ pub(super) fn run(cmd: Command) -> Checked<Value> {
         if after_id.is_some() {
             covered.clear();
         } else {
-            covered.extend(rows.clone().filter(|r| r.active).map(|r| r.path.clone()));
+            covered.extend(rows.clone().map(|r| r.path.clone()));
         }
-        let mut rows = rows.filter(|r| r.active);
+        let mut rows = rows;
         if let Some(after) = after_id {
             rows.find(|r| r.id == after.expose_secret())
                 .ok_or("stale_folder")?;
@@ -91,8 +98,9 @@ pub(super) fn run(cmd: Command) -> Checked<Value> {
                 source,
                 id,
             } => {
+                let reply = json!({"schema_version":1,"id":id.expose_secret()});
                 registry.remove(app(schema_version, source)?, id.expose_secret())?;
-                json!({"schema_version":1,"id":id.expose_secret(),"active":false})
+                reply
             }
             _ => return Err("invalid_folder"),
         };

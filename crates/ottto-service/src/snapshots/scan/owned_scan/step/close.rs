@@ -41,11 +41,11 @@ impl OwnedSourceScan {
                 },
             };
         }
-        self.index.admission.filter_if_needed(|scope| {
+        if self.index.admission.has_exclusions() {
             self.census
                 .removed_index_keys
-                .retain(|key| !scope.parked(Path::new(key)));
-        });
+                .retain(|key| !self.index.unavailable(key));
+        }
         // Fold this page's census into the traversal.
         // Current-page metadata/open uncertainty must reach every F4
         // caller before any hold can retire. The remaining census fold
@@ -294,8 +294,7 @@ impl OwnedSourceScan {
                     .files
                     .iter()
                     .filter(|(key, entry)| {
-                        !self.index.parked(key)
-                            && entry.codex_history_is_protected()
+                        entry.codex_history_is_protected()
                             && !self
                                 .index
                                 .traversal
@@ -354,7 +353,8 @@ impl OwnedSourceScan {
                 .pending_candidates
                 .iter()
                 .all(|candidate| candidate.census_member);
-        let traversal_healthy = !traversal_snapshot.has_errors();
+        let traversal_healthy =
+            !traversal_snapshot.has_errors() && !self.index.admission.incomplete();
         let clean_frozen_generation = !traversal_snapshot.watcher_hint_seen;
         let reconciliation_complete = if traversal_discovery_done
             && traversal_healthy
@@ -584,8 +584,7 @@ impl OwnedSourceScan {
             // carried file gone. A raw terminal, another file's census,
             // or an unknown original association cannot retire its ACKs.
             self.index.accepted_rebuild_incidence.retain(|key, _| {
-                self.index.admission.parked(Path::new(key))
-                    || key.is_empty()
+                key.is_empty()
                     || traversal_snapshot.observed_index_keys.contains(key)
                     || traversal_snapshot.residue.index_keys.contains(key)
                     || self.index.files.contains_key(key)

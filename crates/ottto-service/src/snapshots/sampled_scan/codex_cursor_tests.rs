@@ -7,8 +7,8 @@ use crate::transcript_cache::ENTRY_BYTES;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
-#[path = "codex_cursor/stopped.rs"]
-mod stopped;
+#[path = "codex_cursor/unavailable.rs"]
+mod unavailable;
 
 fn plain_path() -> &'static Path {
     Path::new("fixture.jsonl")
@@ -205,7 +205,7 @@ fn repeated_invalidations_end_as_member_changed_and_parked_files_wake_on_object_
                 format!("key-{index:03}"),
                 Parked {
                     used,
-                    ..parked(None)
+                    ..unavailable(None)
                 },
             );
         }

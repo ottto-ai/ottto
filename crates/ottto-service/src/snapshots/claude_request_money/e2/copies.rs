@@ -98,9 +98,6 @@ pub(crate) fn decide_page_copies_planned(
         .map(|(session, _)| session.to_owned())
         .collect::<BTreeSet<_>>();
     for at in 0..items.len() {
-        if index.admission.has_exclusions() && content_held.contains(&items[at].source_session_id) {
-            continue;
-        }
         let page_twin = uncopied.contains(&items[at].source_session_id);
         let Some(fold) = items[at].claude_money.as_deref_mut() else {
             continue;
@@ -1397,14 +1394,18 @@ pub(super) fn scan_evidence(
     key: &str,
     record: &crate::snapshots::claude_request_census::ClaudeRequestCensusRecord,
 ) -> Evidence {
-    if index.parked(key) || !record.proves_scan() {
+    if !record.proves_scan() {
         return Evidence::None;
     }
     let settled = index
         .files
         .get(key)
         .filter(|entry| record.proves_current(entry.source_file_fingerprint.as_str()));
-    let metadata = std::fs::metadata(key).ok().filter(|m| m.is_file());
+    let metadata = index
+        .admission
+        .probe(Path::new(key), |path| std::fs::metadata(path).ok())
+        .flatten()
+        .filter(|m| m.is_file());
     if let Some(metadata) = &metadata {
         let now = metadata
             .modified()
@@ -1450,7 +1451,7 @@ fn holder_order(index: &ScanIndex, root: &str, key: &str) -> Option<(i128, Locat
         .claude_money_birth_store
         .effective_cutoff(root, key)
         .or_else(|| {
-            if index.parked(key) {
+            if index.unavailable(key) {
                 return None;
             }
             probe_opened_birth(key)
@@ -1483,7 +1484,7 @@ fn local_owned(index: &ScanIndex, page: &[SnapshotItem], key: &str, need_census:
     let Some(entry) = index.files.get(key) else {
         return false;
     };
-    if index.parked(key) || copy_held(index, key) || index.claude_family_listed(key) {
+    if copy_held(index, key) || index.claude_family_listed(key) {
         return false;
     }
     let page_body = page.iter().find(|item| {
@@ -1795,7 +1796,7 @@ fn decide_holders(
         page_live().carrier(member.root)
     };
     let owned = |key: &str| {
-        if index.parked(key) || newer_build_held.contains(key) {
+        if newer_build_held.contains(key) {
             None
         } else if held_here.contains(&location_key(key)) {
             let depends_on_held_twin = newer_build_held.iter().any(|twin| {
@@ -2220,7 +2221,7 @@ pub(super) fn restore_uncovered(item: &mut SnapshotItem, uncovered: &[String]) {
 /// No path, account or birth-time preference grants redundancy.
 fn redundant_twin(key: &str, other: &str, folded: &SnapshotItem, index: &ScanIndex) -> bool {
     use std::io::{BufRead, BufReader, Read};
-    if index.parked(key) || index.parked(other) {
+    if index.unavailable(key) || index.unavailable(other) {
         return false;
     }
     let proof = || -> Option<bool> {
@@ -2294,7 +2295,7 @@ fn content_twin_holds(
     for (key, twin) in index
         .claude_request_census
         .records()
-        .filter(|(key, r)| r.is_twin() || index.parked(key))
+        .filter(|(_, r)| r.is_twin())
     {
         twin_locations.insert(location_key(key));
         for &hash in twin.request_hashes() {
@@ -2329,9 +2330,6 @@ fn content_twin_holds(
     sessions
         .iter()
         .filter(|(session, here)| {
-            if index.admission.held(session) {
-                return true;
-            }
             // Filename absence still takes precedence over content overlap.
             if only_twins.contains(*session)
                 && groups
@@ -2339,7 +2337,7 @@ fn content_twin_holds(
                     .and_then(|groups| groups.get(*session))
                     .is_some_and(|keys| {
                         keys.iter().any(|(key, _)| {
-                            (index.parked(key) || Path::new(key).is_file())
+                            (!index.unavailable(key) && Path::new(key).is_file())
                                 && !here.contains(&location_key(key))
                         })
                     })
@@ -2356,28 +2354,13 @@ fn content_twin_holds(
                 .collect::<BTreeSet<_>>();
             overlapping.into_iter().any(|key| {
                 let twin = index.claude_request_census.get(key).unwrap();
-                if index.parked(key) {
-                    // Only an already accepted owner may ignore an unavailable
-                    // holder in another session. A superset alone proves nothing.
-                    let slot =
-                        crate::snapshots::upload_context_receipt::SlotRows::session_slot(session);
-                    let accepted = index.upload_context_proof.request_contributions.get(&slot);
-                    return twin.request_hashes().iter().any(|hash| {
-                        hashes.contains(hash)
-                            && !accepted.is_some_and(|proof| {
-                                proof
-                                    .rows
-                                    .iter()
-                                    .any(|(loc, owned)| here.contains(loc) && owned.contains(hash))
-                            })
-                    });
-                }
                 !(twin.is_exact()
                     && twin
                         .request_hashes()
                         .iter()
                         .all(|hash| hashes.contains(hash)))
                     && !page_locations.contains(&location_key(key))
+                    && !index.unavailable(key)
                     && Path::new(key).is_file()
             })
         })
@@ -2414,10 +2397,10 @@ pub(super) fn absent_twins(
     for (session, here) in suspects {
         let absent = path_twins(&groups, session).is_some_and(|keys| {
             keys.iter().any(|(key, size)| {
-                if index.parked(key) {
-                    return true;
-                }
-                if size.is_none() || here.contains(&location_key(key)) || !Path::new(key).is_file()
+                if index.unavailable(key)
+                    || size.is_none()
+                    || here.contains(&location_key(key))
+                    || !Path::new(key).is_file()
                 {
                     return false;
                 }

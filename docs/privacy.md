@@ -54,16 +54,17 @@ within the last 60 days qualify for the first scan. A session or folder
 summary may include the random id. The selected path stays on the Mac except
 where Readable labels already permits a home-relative folder label.
 
-Remove stops future collection through that registration. An independently
-discovered running Codex process can still make the same home eligible.
-Work already in progress can finish and saved summaries may sync later.
-Remove leaves local history, sync progress and previously uploaded data in
-place. A session assembled from several copies may wait for the removed
-folder before further usage can be counted. Adding it again gives the
-folder a new id. If a damaged local record prevents the daemon from identifying
-a Codex session in a removed folder, even unrelated new Codex usage can wait
-until the daemon can read that record. Adding the folder again allows a scan
-but does not repair the record.
+You can remove a registration only after the folder is gone from its
+saved path. A link at that path still counts as present. Until you remove
+the registration, the daemon checks for the folder and can read a valid
+replacement at the same path. An independently discovered running Codex
+process can still make a home eligible.
+
+Remove forgets the registration. It leaves uploaded data in place. Ordinary
+deletion rules apply to local records. A surviving copy of a session can
+supply a smaller usage summary. Protected Codex history can keep a scan
+incomplete. Adding a restored folder gives it a new id, and the daemon may
+read a restored transcript once in full.
 
 ## Device Details
 

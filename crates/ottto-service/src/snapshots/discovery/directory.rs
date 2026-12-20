@@ -389,11 +389,6 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
                     continue;
                 }
             }
-            if index.admission.parked(&path) {
-                // The retained owner carries this member's debt. Its presence
-                // says nothing about readability or loss in this walk.
-                continue;
-            }
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -672,8 +667,7 @@ pub(in crate::snapshots) fn reconcile_missing_index_entries_with_side(
             .index_keys
             .iter()
             .filter(|key| {
-                !index.parked(key)
-                    && index.files.contains_key(*key)
+                index.files.contains_key(*key)
                     && index
                         .v2()
                         .growth_retention
@@ -717,9 +711,6 @@ pub(in crate::snapshots) fn reconcile_missing_index_entries_with_side(
     let unacked = index.unacked_bodies(&page);
     let mut tally = (0, 0);
     for key in &page {
-        if index.parked(key) {
-            continue;
-        }
         let observed = index
             .traversal
             .as_ref()

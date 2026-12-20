@@ -984,7 +984,7 @@ fn aggregate(index: &mut ScanIndex, route: &Path, walk: &Walk, now_ms: u64) -> R
     let mut report = walk.sums;
     let mut gone = Vec::new();
     for key in keys.into_iter().filter(|key| !walk.listed.contains(key)) {
-        if index.parked(&key) {
+        if index.unavailable(&key) {
             report.add(FileDebt::committed(index, &key), now_ms);
         } else if complete.is_some() && !index.files.contains_key(&key) {
             gone.push(key);

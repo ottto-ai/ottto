@@ -112,13 +112,6 @@ fn combined_codex_ack_recovers_every_member_and_quiet_restarts_read_zero_bytes()
         .all(|entry| !entry.source_file_fingerprint.is_empty()));
     // Same existing first-load re-arm used by the source-aware install/restart
     // loader. It changes only owed source state and the observed-file queue.
-    let mut stopped = legacy.clone();
-    stopped.admission.stop_for_test(&c.root);
-    fixture::codex_rearm_unsettled(&mut stopped);
-    assert!(stopped
-        .files
-        .values()
-        .all(|entry| !entry.source_file_fingerprint.is_empty()));
     fixture::codex_rearm_unsettled(&mut legacy);
     assert!(legacy
         .files

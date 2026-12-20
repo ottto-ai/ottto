@@ -152,13 +152,20 @@ impl Page {
             SnapshotSource::Codex => codex(home, &Default::default())?.collect::<Result<_>>()?,
             SnapshotSource::Pi => return Ok(Self::default()),
         };
-        folders.extend(
-            confirmed::Scope::capture(&ottto_core::default_support_dir(), home, source)?.folders(),
-        );
-        Self::bind(folders, roots)
+        let scope = confirmed::Scope::capture(&ottto_core::default_support_dir(), home, source)?;
+        folders.extend(scope.folders());
+        Self::bind_readable(folders, roots, Some(&scope))
     }
 
+    #[cfg(test)]
     fn bind(folders: impl IntoIterator<Item = Folder>, roots: &[PathBuf]) -> Result<Self> {
+        Self::bind_readable(folders, roots, None)
+    }
+    fn bind_readable(
+        folders: impl IntoIterator<Item = Folder>,
+        roots: &[PathBuf],
+        scope: Option<&confirmed::Scope>,
+    ) -> Result<Self> {
         let mut bindings = Vec::new();
         for folder in folders {
             bindings.push(Binding {
@@ -166,6 +173,10 @@ impl Page {
                     && (folder.kind == Kind::Confirmed) == folder.id.starts_with("folder_"))
                 .then_some(folder.id),
                 roots: folder_roots(folder.source, &folder.dir)
+                    .filter(|p| {
+                        folder.kind != Kind::Confirmed
+                            || scope.is_none_or(|s| s.registration(p).is_some())
+                    })
                     .map(pair)
                     .collect::<Result<_>>()?,
             });

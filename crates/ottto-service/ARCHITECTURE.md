@@ -271,24 +271,21 @@ file-system hint / periodic listing → select file → read new bytes from save
 - **Confirmed transcript folders.** The trusted companion lists, adds and
   removes Claude Code and Codex folders through protocol 16. The daemon owns
   `transcript-folders.json` in its support directory. The schema 1 registry
-  holds the source, random id, path, device, inode and active bit for each
-  registration. Writers take the sync turn and invalidate retained Codex work.
-  Missing means empty. An unreadable registry defers both sources and keeps
-  the previous watches. Unavailable individual folders prevent a full census.
-  `snapshot_roots::confirmed` validates the directory and transcript trees.
-  The inventory, composition, prelude and tool readers compare the confirmed
-  set again before saving or sending. Their existing permissions still apply.
+  holds the source, random id, path, device and inode of each registration.
+  Writers take the sync turn and discard the retained Codex continuation.
+  The saved directory identity prevents duplicate admission after a rename.
+  A replacement at the saved path can qualify under the same id after validation.
+  An absent registry means empty. An unreadable registry defers both sources
+  and keeps their previous watches. A missing or invalid required tree prevents
+  a complete census. Only validated trees enter discovery and watch lists.
+  The memory inventory and Codex prelude check ids and paths again before
+  sending. Composition and the tool catalog keep their existing permissions.
   Folder selection grants no account, launch or quota authority.
-- **Stopping collection.** The scan derives eligibility from the current roots
-  and saved evidence. It keeps stopped paths out of probes and retirement,
-  preserving offsets, ownership, accepted copies and pending delivery. An
-  independent process sighting can still admit a path. A Claude session that
-  needs an unavailable contributor waits for a complete fold. A missing
-  protected Codex owner holds matching updates, including compressed single
-  rollouts. An unknown owner holds all new and changed Codex bodies. Adding
-  the folder again gives it a fresh label and restores inventory eligibility.
-  A matching inventory can resolve a missing readable record. Undecodable
-  records retain their holds until a compatible decoder recovers them.
+- **Removing a registration.** Only an absent home can be removed. The daemon
+  checks the saved path without following its last component. A dangling link
+  still occupies the path. Removal forgets the registration and the usual
+  deleted-root reconciliation applies. An independent process sighting can
+  still admit a Codex home. Adding a home again gives it a fresh id.
 - **Config folder labels.** For Claude Code and Codex, the live activity hint's
   `config_root_sources` opts each source into `config_root_id`. A page combines
   transcript roots by session, including indexed Claude twins on other pages.

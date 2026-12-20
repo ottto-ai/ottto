@@ -345,11 +345,7 @@ fn owes(index: &ScanIndex, days: u64, now: u64) -> Option<&'static str> {
         Some("unsettled_upload")
     } else if !index.decode_holds.is_empty() {
         Some("decode_hold")
-    } else if index
-        .claude_account_deferred_holds
-        .keys()
-        .any(|key| !index.parked(key))
-    {
+    } else if !index.claude_account_deferred_holds.is_empty() {
         Some("account_hold")
     } else if index
         .claude_usage_authority_quarantine
@@ -362,8 +358,7 @@ fn owes(index: &ScanIndex, days: u64, now: u64) -> Option<&'static str> {
     } else if sampled_audit::growth_claim_expired(index, now) {
         Some("growth_claim")
     } else if index.files.iter().any(|(key, entry)| {
-        !index.parked(key)
-            && is_recent_enough_at(entry.modified_unix_seconds, now, days)
+        is_recent_enough_at(entry.modified_unix_seconds, now, days)
             && stored_stamp_selects(index, key, entry)
     }) {
         Some("file_debt")

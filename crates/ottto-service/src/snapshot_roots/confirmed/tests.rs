@@ -11,7 +11,6 @@ pub(crate) fn change_roster(support: &Path, source: SnapshotSource) {
         path: support.join("removed"),
         device: 1,
         inode: 1,
-        active: false,
     });
     registry.save(support).unwrap();
 }
@@ -31,23 +30,21 @@ fn missing_invalid_and_unavailable_have_distinct_effects() {
     assert!(!empty.current());
     let before = capture().unwrap();
     assert_eq!(before.folders().count(), 1);
+    assert_eq!(db.remove(app, &id), Err("folder_present"));
     fs::rename(&path, dir.join("moved")).unwrap();
+    assert_eq!(db.add(&dir, app, &dir.join("moved")).err(), Some(SHARED));
+    assert!(capture().unwrap().incomplete());
+    assert!(db.rows[0].require_missing().is_ok());
     fs::create_dir_all(path.join("projects")).unwrap();
-    assert!(!before.current());
-    let after = capture().unwrap();
-    assert!(after.incomplete());
-    assert_eq!(after.folders().count(), 0);
+    assert!(before.current());
+    assert_eq!(capture().unwrap().folders().next().unwrap().id, id);
+    fs::remove_dir_all(&path).unwrap();
     db.remove(app, &id).unwrap();
     db.save(&dir).unwrap();
-    let stopped = capture().unwrap();
-    assert!(!stopped.admits_pin(&path.join("projects/a.jsonl")));
-    assert!(stopped.admits_pin(&dir.join("legacy/a.jsonl")));
-    assert!(!stopped.incomplete());
-    let new = db.add(&dir, app, &path).unwrap().id;
-    assert_ne!(id, new);
+    assert!(!before.current());
+    let new = db.add(&dir, app, &dir.join("moved")).unwrap().id;
+    assert_ne!(new, id);
     assert_eq!(db.remove(app, &id), Err("stale_folder"));
-    db.save(&dir).unwrap();
-    assert!(!stopped.current());
     fs::write(dir.join(FILE), b"{").unwrap();
     assert!(capture().is_err());
     assert!(Registry::load(&dir).is_err());
@@ -81,30 +78,38 @@ fn rejects_aliases_containment_and_unsafe_side_inputs() {
 }
 
 #[test]
-fn process_home_survives_stop_and_a_stale_reader_never_recovers_mid_pass() {
+fn present_links_and_uncheckable_paths_cannot_be_removed() {
     let dir = ScratchDir::canonical("folder-pass");
     let app = SnapshotSource::Codex;
-    let home = dir.join("extra");
-    let root = home.join("sessions");
-    fs::create_dir_all(&root).unwrap();
+    let parent = dir.join("parent");
+    let home = parent.join("extra");
+    fs::create_dir_all(home.join("sessions")).unwrap();
     let mut db = Registry::load(&dir).unwrap();
-    let id = db.add(&dir, app, &home).unwrap().id;
+    let id = db.add(&dir, app, &home.join(".")).unwrap().id;
     db.save(&dir).unwrap();
     let pass = Scope::capture(&dir, &dir, app).unwrap();
+    fs::remove_dir_all(&home).unwrap();
+    symlink(dir.join("gone"), &home).unwrap();
+    assert_eq!(db.remove(app, &id), Err("folder_present"));
+    assert!(!Scope::capture(&dir, &dir, app)
+        .unwrap()
+        .admits_pin(&home.join("sessions/f.jsonl")));
+    fs::remove_dir_all(&parent).unwrap();
+    fs::write(&parent, b"x").unwrap();
+    assert_eq!(db.remove(app, &id), Err("not_permitted"));
+    fs::remove_file(&parent).unwrap();
     db.remove(app, &id).unwrap();
     db.save(&dir).unwrap();
     assert!(!pass.current());
-    let stopped = Scope::capture(&dir, &dir, app).unwrap();
-    let key = root.join("a.jsonl");
-    assert!(!stopped.admits_pin(&key));
-    let mut index = crate::snapshots::ScanIndex::default();
-    index.admit_folders(app, &stopped, &mut vec![root.clone()]);
-    assert!(!index.parked(key.to_str().unwrap()));
-    index.admit_folders(app, &stopped, &mut vec![dir.join("other")]);
-    assert!(index.parked(key.to_str().unwrap()));
-    db.add(&dir, app, &home).unwrap();
-    db.save(&dir).unwrap();
-    assert!(!pass.current());
+    assert!(Registry::load(&dir).unwrap().rows.is_empty());
+    fs::create_dir_all(home.join("sessions")).unwrap();
+    let mut roots = vec![home.join("sessions")];
+    crate::snapshots::ScanIndex::default().admit_folders(
+        app,
+        &Scope::capture(&dir, &dir, app).unwrap(),
+        &mut roots,
+    );
+    assert_eq!(roots, [home.join("sessions")]);
 }
 
 #[test]
@@ -132,22 +137,6 @@ fn companion_commands_have_separate_version_and_redacted_arguments() {
 }
 
 #[test]
-fn stopped_home_fences_both_containment_directions_but_permits_exact_reentry() {
-    let dir = ScratchDir::canonical("stopped-nesting");
-    let outer = dir.join("outer");
-    let inner = outer.join("projects/inner");
-    fs::create_dir_all(inner.join("projects")).unwrap();
-    for (first, other) in [(&outer, &inner), (&inner, &outer)] {
-        let mut db = Registry::load(&dir).unwrap();
-        let source = SnapshotSource::ClaudeCode;
-        let id = db.add(&dir, source, first).unwrap().id;
-        db.remove(source, &id).unwrap();
-        assert_eq!(db.add(&dir, source, other).err(), Some(SHARED));
-        assert_ne!(db.add(&dir, source, first).unwrap().id, id);
-    }
-}
-
-#[test]
 fn watcher_keeps_only_slots_on_slot_failure_and_pi_on_registry_failure() {
     let dir = ScratchDir::canonical("watcher-coverage");
     let source = SnapshotSource::Codex;
@@ -157,7 +146,15 @@ fn watcher_keeps_only_slots_on_slot_failure_and_pi_on_registry_failure() {
     fs::create_dir_all(&tree).unwrap();
     let mut db = Registry::load(&dir).unwrap();
     let id = db.add(&dir, source, &old).unwrap().id;
-    let prior = vec![(source, slot.clone()), (source, tree.clone())];
+    let prior = vec![
+        (source, slot.clone()),
+        (
+            SnapshotSource::Pi,
+            SnapshotSource::Pi.default_roots(&dir).remove(0),
+        ),
+        (source, tree.clone()),
+    ];
+    fs::remove_dir_all(&old).unwrap();
     db.remove(source, &id).unwrap();
     let refresh = |prior: &[(SnapshotSource, PathBuf)], registry| {
         super::super::refresh_watches(
@@ -169,7 +166,8 @@ fn watcher_keeps_only_slots_on_slot_failure_and_pi_on_registry_failure() {
         )
         .unwrap()
     };
-    let next = refresh(&prior, Ok(db));
+    db.save(&dir).unwrap();
+    let next = refresh(&prior, Registry::load(&dir));
     assert!(next.contains(&(source, slot)));
     assert!(!next.contains(&(source, tree)));
     for old in [&[][..], &prior[..]] {
@@ -191,17 +189,28 @@ fn broken_claude_slots_do_not_keep_a_removed_codex_watch() {
     fs::create_dir_all(&tree).unwrap();
     let mut registry = Registry::load(&dir).unwrap();
     let id = registry.add(&dir, source, &old).unwrap().id;
+    fs::remove_dir_all(&old).unwrap();
     registry.remove(source, &id).unwrap();
+    registry.save(&dir).unwrap();
     let path = dir.join("broken.json");
     fs::write(&path, b"{").unwrap();
     let slots = ottto_core::FileClaudeConfigSlotSettingsStore::new(path);
     assert!(slots.registered_config_dirs().is_err());
     let claude = (SnapshotSource::ClaudeCode, dir.join("slot/projects"));
-    let prior = [claude.clone(), (source, tree.clone())];
+    let prior = [
+        claude.clone(),
+        (SnapshotSource::Pi, dir.join("pi")),
+        (source, tree.clone()),
+    ];
     let fresh = dir.join("fresh");
-    let roots =
-        super::super::refresh_watches(&dir, &prior, Ok(vec![fresh.clone()]), Ok(registry), &slots)
-            .unwrap();
+    let roots = super::super::refresh_watches(
+        &dir,
+        &prior,
+        Ok(vec![fresh.clone()]),
+        Registry::load(&dir),
+        &slots,
+    )
+    .unwrap();
     assert!(roots.contains(&claude));
     assert!(roots.contains(&(source, fresh.join("sessions"))));
     assert!(!roots.contains(&(source, tree)));

@@ -1971,21 +1971,3 @@ fn a_drain_at_the_selected_revision_settles_exactly_as_before() {
         }
     }
 }
-
-#[test]
-fn parked_empty_member_waits_for_an_admitted_census_after_restart() {
-    let [root_key, _] = apc_keys();
-    let mut index = apc_granted();
-    apc_empty_page(&mut index, 0, &apc_revisions()[0], false);
-    let scratch = crate::test_scratch::ScratchDir::new("parked-empty");
-    let mut loaded = apc_save_reload(&mut index, &scratch.join("held.json"));
-    let before = apc_owed(&loaded);
-    loaded
-        .admission
-        .stop_for_test(std::path::Path::new(&root_key));
-    apc_later_page(&mut loaded, true);
-    assert_eq!(apc_owed(&loaded), before);
-    loaded.admission = Default::default();
-    apc_later_page(&mut loaded, true);
-    assert_ne!(apc_owed(&loaded), before);
-}

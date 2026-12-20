@@ -1417,17 +1417,13 @@ impl ScanIndex {
     pub(super) fn decode_holds_indexed_entity(&self, key: &str, fingerprint: &str) -> bool {
         self.decode_holds_file(key) || self.decode_holds_entity(fingerprint)
     }
-    #[cfg(test)]
     pub(super) fn decode_held_codex_owners(&self) -> impl Iterator<Item = Option<&str>> {
-        self.decode_held_codex_files().map(|(_, owner)| owner)
-    }
-    pub(super) fn decode_held_codex_files(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
         self.decode_holds
             .0
             .get("files")
             .into_iter()
-            .flat_map(|slots| slots.iter())
-            .map(|(key, raw)| (key.as_str(), raw.owner()))
+            .flat_map(|slots| slots.values())
+            .map(|raw| raw.owner())
     }
     pub(super) fn preserve_decode_held_files(
         &mut self,

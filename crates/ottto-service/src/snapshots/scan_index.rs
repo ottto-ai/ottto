@@ -792,8 +792,7 @@ impl ScanIndex {
             scan.state_census_complete && scan.sidecar_census_complete && !progress_blocking;
         let eligible = |key: &str| {
             let blocked = |fp: &String| held.contains(fp) || quarantined.contains_key(fp);
-            !self.parked(key)
-                && !self.decode_holds_file(key)
+            !self.decode_holds_file(key)
                 && membership
                     .get(key)
                     .is_none_or(|fps| !fps.iter().any(blocked))

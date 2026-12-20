@@ -1450,9 +1450,6 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
             skipped += 1;
             continue;
         };
-        if !roster.current() {
-            break;
-        }
         match upload_checked(
             Some(&roster),
             &client,
@@ -1608,9 +1605,6 @@ pub(crate) fn upload_checked(
         // A newer start with the same sizes is sent at most weekly; between
         // those, the scope's latest observation stays the one already sent.
         if entry.request_sha256 == hash && entry.posted_within_week() {
-            if roster.is_some_and(|r| !r.current()) {
-                return Ok(false);
-            }
             write_json_atomic(
                 &path,
                 &UploadCacheEntry {

@@ -848,7 +848,7 @@ impl OracleHome {
             );
             plan
         });
-        let roots = walk_gate_oracle_tests::projection_roots(self, &frame);
+        let roots = self.source.default_roots(&self.fixture.home);
         let index_path = frame.index_path.clone();
         let progress_path = frame.upload_progress_path.clone();
         let destination = frame.upload_destination_namespace.clone();

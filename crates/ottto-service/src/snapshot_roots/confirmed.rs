@@ -19,6 +19,7 @@ const LINK: &str = "linked_tree";
 const SHARED: &str = "shared_tree";
 const FILE: &str = "transcript-folders.json";
 type Identity = (u64, u64);
+type Trees = Vec<(PathBuf, Identity)>;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +29,6 @@ pub(crate) struct Row {
     pub(crate) path: PathBuf,
     device: u64,
     inode: u64,
-    pub(crate) active: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +36,8 @@ pub(crate) struct Row {
 pub(crate) struct Registry {
     schema_version: u16,
     pub(crate) rows: Vec<Row>,
+    #[serde(skip)]
+    pub(super) absent: bool,
 }
 
 fn supported(source: SnapshotSource) -> bool {
@@ -56,6 +58,7 @@ impl Registry {
         let empty = Self {
             schema_version: 1,
             rows: vec![],
+            absent: true,
         };
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(empty),
@@ -87,7 +90,7 @@ impl Registry {
                     || !r.id.starts_with("folder_")
                     || !folders::valid_id(r.source, &r.id)
                     || !ids.insert(&r.id)
-                    || !paths.insert((r.source.slot(), &r.path, r.active))
+                    || !paths.insert((r.source.slot(), &r.path))
             })
         {
             return Err(UNKNOWN);
@@ -102,16 +105,8 @@ impl Registry {
     }
 
     pub(crate) fn add(&mut self, home: &Path, source: SnapshotSource, path: &Path) -> Checked<Row> {
-        // A stopped tree can only be re-entered by its exact home.
-        // Compare saved names before touching a possible descendant.
-        if self.rows.iter().any(|row| {
-            !row.active
-                && row.path != path
-                && (path.starts_with(&row.path) || row.path.starts_with(path))
-        }) {
-            return Err(SHARED);
-        }
-        let (device, inode) = directory(path)?;
+        let path: PathBuf = path.components().collect();
+        let (device, inode) = directory(&path)?;
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|_| "save_failed")?;
         let row = Row {
@@ -120,10 +115,9 @@ impl Registry {
                 "folder_{}",
                 bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
             ),
-            path: path.to_owned(),
+            path,
             device,
             inode,
-            active: true,
         };
         validate(
             &row,
@@ -139,15 +133,22 @@ impl Registry {
         let at = self
             .rows
             .iter()
-            .position(|r| r.active && r.source == source && r.id == id)
+            .position(|r| r.source == source && r.id == id)
             .ok_or("stale_folder")?;
-        let mut row = self.rows.remove(at);
-        row.active = false;
-        // A single tombstone keeps path custody across successive registrations.
-        self.rows
-            .retain(|r| r.active || r.source != source || r.path != row.path);
-        self.rows.push(row);
+        self.rows[at].require_missing()?;
+        self.rows.remove(at);
         Ok(())
+    }
+}
+
+impl Row {
+    pub(crate) fn require_missing(&self) -> Checked<()> {
+        let path: PathBuf = self.path.components().collect();
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err("folder_present"),
+            Err(_) => Err("not_permitted"),
+        }
     }
 }
 
@@ -164,6 +165,9 @@ pub(crate) fn legacy(home: &Path, source: SnapshotSource) -> Checked<Vec<PathBuf
 fn directory(path: &Path) -> Checked<Identity> {
     if !path.is_absolute() || path.to_str().is_none() {
         return Err(INVALID);
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(LINK);
     }
     if fs::canonicalize(path).map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
@@ -195,25 +199,25 @@ fn validate(
     legacy: &[PathBuf],
     rows: &[Row],
     comparisons: &mut Comparisons,
-) -> Checked<Vec<(PathBuf, Identity)>> {
+) -> Checked<(Trees, bool)> {
     let path = &row.path;
     let id = directory(path)?;
-    if id != (row.device, row.inode) {
-        return Err("stale_folder");
-    }
+    let adding = !rows.iter().any(|r| r.id == row.id);
+    let mut invalid = false;
     let mut trees = vec![];
     for root in folder_roots(row.source, path) {
         match directory(&root) {
             Ok(identity) => trees.push((root, identity)),
             Err("missing")
                 if fs::symlink_metadata(&root).is_err_and(|e| e.kind() == ErrorKind::NotFound) => {}
+            Err(_) if !adding => invalid = true,
             Err(reason) => return Err(reason),
         }
     }
     if trees.is_empty() {
         return Err(INVALID);
     }
-    let others = rows.iter().filter(|r| r.active && r.id != row.id);
+    let others = rows.iter().filter(|r| r.id != row.id);
     for (other, source, stored) in legacy
         .iter()
         .map(|p| (p, row.source, None))
@@ -222,7 +226,7 @@ fn validate(
         if path == other {
             return Err("already_covered");
         }
-        if stored == Some(id) {
+        if adding && stored == Some(id) {
             return Err(SHARED);
         }
         for p in std::iter::once(other.clone()).chain(folder_roots(source, other)) {
@@ -249,7 +253,7 @@ fn validate(
                 Err(Some(ErrorKind::NotFound)) => (),
                 // An inaccessible registration cannot contribute a tree.
                 // Its saved home identity and containment still apply.
-                Err(_) if stored.is_some() && rows.iter().any(|r| r.id == row.id) => (),
+                Err(_) if stored.is_some() && !adding => (),
                 Err(_) => return Err(SHARED),
             }
         }
@@ -269,68 +273,74 @@ fn validate(
             }
         }
     }
-    Ok(trees)
+    Ok((trees, invalid))
 }
 
 #[derive(PartialEq, Eq)]
 struct Entry {
     row: Row,
-    trees: Vec<(PathBuf, Identity)>,
+    trees: Trees,
+    invalid: bool,
 }
 
 /// An interrupted source stays interrupted for this pass, even after recovery.
 pub(crate) struct Scope {
     support: PathBuf,
-    home: PathBuf,
     source: SnapshotSource,
     entries: Vec<Entry>,
     stale: Cell<bool>,
+    pub(crate) registered_source: bool,
 }
 
 impl Scope {
     pub(crate) fn capture(support: &Path, home: &Path, source: SnapshotSource) -> Result<Self> {
-        let entries = Self::read(support, home, source).map_err(anyhow::Error::msg)?;
+        let registry = supported(source)
+            .then(|| Registry::load(support))
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
+        let entries = registry
+            .as_ref()
+            .map(|db| Self::entries(db, home, source))
+            .unwrap_or_default();
         Ok(Self {
             support: support.into(),
-            home: home.into(),
             source,
             entries,
             stale: Cell::new(false),
+            registered_source: registry.is_some_and(|db| !db.absent),
         })
-    }
-    fn read(support: &Path, home: &Path, source: SnapshotSource) -> Checked<Vec<Entry>> {
-        if !supported(source) {
-            return Ok(vec![]);
-        }
-        Ok(Self::entries(&Registry::load(support)?, home, source))
     }
     fn entries(registry: &Registry, home: &Path, source: SnapshotSource) -> Vec<Entry> {
         let mut comparisons = Comparisons::new();
         let mut entries = vec![];
         let mut dirs = None;
         for row in registry.rows.iter().filter(|r| r.source == source) {
-            let trees = if row.active {
-                let legacy = dirs.get_or_insert_with(|| legacy(home, source));
-                legacy
-                    .as_ref()
-                    .ok()
-                    .and_then(|dirs| validate(row, dirs, &registry.rows, &mut comparisons).ok())
-                    .unwrap_or_default()
-            } else {
-                vec![]
-            };
+            let (trees, invalid) = dirs
+                .get_or_insert_with(|| legacy(home, source))
+                .as_ref()
+                .ok()
+                .and_then(|dirs| validate(row, dirs, &registry.rows, &mut comparisons).ok())
+                .unwrap_or_else(|| (vec![], true));
             entries.push(Entry {
                 row: row.clone(),
                 trees,
+                invalid,
             });
         }
         entries.sort_by(|a, b| a.row.id.cmp(&b.row.id));
         entries
     }
     pub(crate) fn current(&self) -> bool {
-        if !self.stale.get()
-            && Self::read(&self.support, &self.home, self.source)
-                .is_ok_and(|now| now == self.entries)
+        if !supported(self.source)
+            || (!self.stale.get()
+                && Registry::load(&self.support).is_ok_and(|db| {
+                    let mut rows: Vec<_> =
+                        db.rows.iter().filter(|r| r.source == self.source).collect();
+                    rows.sort_by(|a, b| a.id.cmp(&b.id));
+                    rows.into_iter()
+                        .map(|r| (&r.id, &r.path))
+                        .eq(self.entries.iter().map(|e| (&e.row.id, &e.row.path)))
+                }))
         {
             return true;
         }
@@ -338,9 +348,7 @@ impl Scope {
         false
     }
     pub(crate) fn incomplete(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.row.active && e.trees.is_empty())
+        self.entries.iter().any(|e| e.invalid)
     }
     pub(crate) fn folders(&self) -> impl Iterator<Item = Folder> + '_ {
         self.entries
@@ -379,17 +387,12 @@ impl Scope {
 }
 
 impl Scope {
-    pub(crate) fn stopped_trees(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.entries
-            .iter()
-            .filter(|e| !e.row.active)
-            .flat_map(|e| folder_roots(self.source, &e.row.path))
-    }
-    pub(crate) fn unavailable_trees(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.entries
-            .iter()
-            .filter(|e| e.row.active && e.trees.is_empty())
-            .flat_map(|e| folder_roots(self.source, &e.row.path))
+    pub(crate) fn unavailable_trees(&self) -> impl Iterator<Item = (PathBuf, bool)> + '_ {
+        self.entries.iter().flat_map(|entry| {
+            folder_roots(self.source, &entry.row.path)
+                .filter(move |tree| !entry.trees.iter().any(|(p, _)| p == tree))
+                .map(move |tree| (tree, entry.invalid))
+        })
     }
     pub(super) fn extend_watch(
         registry: &Registry,

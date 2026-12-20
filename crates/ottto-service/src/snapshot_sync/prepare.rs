@@ -1094,13 +1094,11 @@ pub(super) fn prepare_sync_source_inner(
     // index and saved below before any lease reaches the scan or uploader.
     let reoffer_now = reason_reoffer::now_unix_seconds();
     let reoffer_scope = reason_reoffer::Scope::for_window(&index, reoffer_now, receipt_window_days);
-    // Neither half of a new generation may reset ahead of the other.
-    let replay = backfill_pending && !upload_progress.history_parked(&index);
     if prepare_upload_progress_for_cycle_with_reoffer(
         &mut upload_progress,
         &index,
         &replay_generation,
-        replay,
+        backfill_pending,
         Some(&reoffer_scope),
     ) {
         // Claim the new generation before the potentially long historical
@@ -1122,7 +1120,7 @@ pub(super) fn prepare_sync_source_inner(
     // Under this pass's sync lock, before the scan is built. Every source
     // replays when one is pending; true when it reset the index.
     let replay_dropped_entries =
-        replay && index.prepare_historical_replay(replay_generation.clone());
+        backfill_pending && index.prepare_historical_replay(replay_generation.clone());
     if let Some(prior_history) = prior_claude_history {
         note_claude_history_cutoff_for_cycle(
             &mut index,
@@ -1213,7 +1211,9 @@ pub(super) fn prepare_sync_source_inner(
         &policy_bytes,
         &index,
     );
-    let cycle_owes = if backfill_pending {
+    let cycle_owes = if index.may_hide_files() {
+        Some("unavailable")
+    } else if backfill_pending {
         Some("backfill")
     } else if admission_reoffer_pending {
         Some("reoffer")

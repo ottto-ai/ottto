@@ -465,9 +465,6 @@ impl ScanIndex {
         }
         let mut empty = Vec::new();
         for key in &self.confirmed_empty_files {
-            if self.parked(key) {
-                continue;
-            }
             let Some((root, member)) = claude_index_path_family_member(Path::new(key)) else {
                 continue;
             };

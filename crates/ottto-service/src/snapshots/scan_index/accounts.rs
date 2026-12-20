@@ -490,7 +490,7 @@ impl ScanIndex {
         else {
             return;
         };
-        if self.parked(old) {
+        if self.unavailable(old) {
             return;
         }
         self.withheld_memo.reset_absence(old);

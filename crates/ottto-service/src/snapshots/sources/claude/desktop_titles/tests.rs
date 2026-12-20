@@ -274,6 +274,6 @@ fn parked_copy_makes_parent_window_unknown_even_with_a_warm_window() {
     let window =
         |index: &ScanIndex| claude_transcript_live_window(index, paths.iter().map(|p| p.as_path()));
     assert!(window(&index).is_some());
-    index.admission.stop_for_test(&dir.join("stopped"));
+    index.admission.exclude_for_test(&dir.join("stopped"));
     assert!(window(&index).is_none());
 }

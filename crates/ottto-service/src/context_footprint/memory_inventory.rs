@@ -350,13 +350,11 @@ fn pass_steps(
     let Some(Ok(roster)) = roster else {
         return Outcome::status("registry_unavailable");
     };
-    if !roster.current()
-        || roster.incomplete()
+    if roster.incomplete()
         || (!pass.hint.agent_memory_inventory_folders && roster.folders().next().is_some())
     {
         return Outcome::status("registry_unavailable");
     }
-    let stopped = || stopped().or_else(|| (!roster.current()).then_some("stopped"));
     if tasks_on {
         let refused = crate::snapshot_sync::with_source_erasure_turn(|| {
             if let Some(status) = stopped() {
@@ -383,7 +381,7 @@ fn pass_steps(
     }));
     let count = specs.len();
     let specs = within_receiver_bounds(specs);
-    if (count != specs.len() && roster.folders().next().is_some()) || !roster.current() {
+    if count != specs.len() && roster.folders().next().is_some() {
         return Outcome::status("registry_unavailable");
     }
     // A folder the registry no longer lists (forgotten while its prune could
@@ -506,7 +504,8 @@ fn pass_steps(
         outcome.status = status;
         return outcome;
     }
-    outcome.status = match post(pass, &payload, &stopped, &owners_unchanged) {
+    let sending = || stopped().or_else(|| (!roster.current()).then_some("stopped"));
+    outcome.status = match post(pass, &payload, &sending, &owners_unchanged) {
         // Only an accepted body settles the digest: after `older_scan` the
         // next pass (6 hours on) offers the current body again.
         Ok("uploaded") => {

@@ -1,9 +1,9 @@
-//! A removed home releases the transient parser but keeps its earned progress.
+//! An unavailable home releases the transient parser but keeps its earned progress.
 use super::*;
-use crate::snapshots::codex_file_join::tests::stopped::deny_probes;
+use crate::snapshots::scan_index::admission::probes::deny_probes;
 
 #[test]
-fn removed_job_releases_slot_and_keeps_progress_and_pacing_in_one_cache() {
+fn unavailable_job_releases_slot_and_keeps_progress_and_pacing_in_one_cache() {
     if !crate::heap_layout_bound::layout_supported() {
         return;
     }
@@ -35,7 +35,7 @@ fn removed_job_releases_slot_and_keeps_progress_and_pacing_in_one_cache() {
                 |_| {},
             )
         });
-        index.admission.stop_for_test(&a.root);
+        index.admission.exclude_for_test(&a.root);
         deny_probes(Some(a.root.clone()));
         let mut published = 0;
         for n in 2..66 {

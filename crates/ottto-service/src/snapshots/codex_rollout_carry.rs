@@ -169,9 +169,6 @@ impl ScanIndex {
             };
             let mut predecessors = BTreeMap::<String, Vec<(String, PathBuf)>>::new();
             for (from, entry) in &self.files {
-                if self.parked(from) {
-                    continue;
-                }
                 if let Some(owner) = sources::codex::counting::version::proven_owner(entry) {
                     if let Some(root) = walk.owning_scan_root(Path::new(from)) {
                         predecessors
@@ -185,8 +182,7 @@ impl ScanIndex {
                 .iter()
                 .filter_map(|key| {
                     let path = Path::new(key);
-                    if self.parked(key)
-                        || self.files.contains_key(key)
+                    if self.files.contains_key(key)
                         || codex_file_join::shadowed_compressed_path(
                             path,
                             &walk.codex_rollout_paths,

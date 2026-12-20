@@ -183,7 +183,7 @@ impl ScanIndex {
     ) -> BTreeSet<String> {
         let mut adopted = BTreeSet::new();
         for (key, members) in &self.file_snapshot_fingerprints {
-            if members.is_empty() || self.parked(key) || self.decode_holds_file(key) {
+            if members.is_empty() || self.decode_holds_file(key) {
                 continue;
             }
             let Some(expected) = self

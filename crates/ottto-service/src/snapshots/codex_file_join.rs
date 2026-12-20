@@ -161,8 +161,6 @@ impl DirectoryCensus {
             } else if kind.is_file() && transcript_path_admitted(SnapshotSource::Codex, &path) {
                 let key = local_index_key(&path);
                 if !paths.contains(&key) {
-                    #[cfg(test)]
-                    tests::stopped::check_probe(&path);
                     let stat = fs::symlink_metadata(&path)?;
                     anyhow::ensure!(stat.is_file(), DIRECTORY_MEMBERSHIP_CHANGED);
                     appeared.push((path, stat));
@@ -488,55 +486,6 @@ impl HeaderCache {
 crate::heap_layout_bound::fields!(CachedHeader; stamp, owner, created_unix_ms, read_bytes, durable);
 crate::heap_layout_bound::fields!(HeaderCache; entries, durable_route, heap_bytes, evictions, fresh_probes);
 
-// Rebuilt from each header inventory. Re-admission can supply a missing
-// typed owner, but cannot make an undecodable stored record trustworthy.
-#[derive(Clone, Default)]
-pub(in crate::snapshots) struct OwnerHolds {
-    known: BTreeSet<String>,
-    opaque: bool,
-    repurposed: BTreeSet<String>,
-}
-crate::heap_layout_bound::fields!(OwnerHolds; known,opaque,repurposed);
-
-impl OwnerHolds {
-    pub(in crate::snapshots) fn remember(&mut self, owner: Option<&str>, changed: Option<&str>) {
-        if let Some(owner) = owner {
-            self.known.insert(owner.to_owned());
-        } else {
-            self.opaque = true;
-        }
-        if let Some(key) = changed {
-            self.repurposed.insert(key.to_owned());
-        }
-    }
-
-    pub(in crate::snapshots) fn holds_owner(&self, owner: Option<&str>) -> bool {
-        self.opaque
-            || (!self.known.is_empty()
-                && owner.is_none_or(|id| {
-                    self.known
-                        .contains(&crate::snapshots::codex_protected_owner(id))
-                }))
-    }
-
-    pub(in crate::snapshots) fn blocks(&self, path: &Path, owner: Option<&str>) -> bool {
-        self.holds_owner(owner)
-            || (!self.repurposed.is_empty()
-                && self
-                    .repurposed
-                    .contains(&crate::snapshots::local_index_key(path)))
-    }
-}
-
-impl std::fmt::Debug for OwnerHolds {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OwnerHolds")
-            .field("known", &self.known.len())
-            .field("opaque", &self.opaque)
-            .finish_non_exhaustive()
-    }
-}
-
 /// One small secure header read per existing native scan step. No transcript
 /// or header Value is parked between steps.
 #[derive(Clone, Debug)]
@@ -547,7 +496,6 @@ pub(super) struct HeaderInventory {
     pub(super) directories: DirectoryCensus,
     pub(super) complete: bool,
     pub(super) held_owners: BTreeSet<String>,
-    pub(super) stopped: OwnerHolds,
     pub(super) read_bytes: usize,
     pub(super) reuse_hits: usize,
     pub(super) reuse_misses: usize,
@@ -649,7 +597,6 @@ impl HeaderInventory {
                 .collect(),
             headers: Vec::new(),
             held_owners: group_job::unsealed_owners(paths),
-            stopped: Default::default(),
             directories: directories.cloned().unwrap_or_default(),
             complete: true,
             read_bytes: 0,
@@ -781,8 +728,6 @@ impl HeaderInventory {
         let mut retry_candidate = None;
         let (mut lookups, mut reused_bytes) = (0, None);
         let result = (|| -> Result<HeaderWitness> {
-            #[cfg(test)]
-            tests::stopped::check_probe(&path);
             let stat = fs::symlink_metadata(&path)?;
             anyhow::ensure!(
                 stat.is_file() && !stat.file_type().is_symlink(),
@@ -1198,7 +1143,7 @@ impl HeaderInventory {
 }
 crate::heap_layout_bound::fields!(DirectoryCensus; directories, stable);
 crate::heap_layout_bound::fields!(HeaderWitness; candidate, owner, home, created_unix_ms, metadata, stamp);
-crate::heap_layout_bound::fields!(HeaderInventory; roots, pending, headers, directories, complete, held_owners, stopped, read_bytes, reuse_hits, reuse_misses, bytes_avoided, reuse_evictions, cache_pruned, refused, unreadable_causes; inline incomplete_causes);
+crate::heap_layout_bound::fields!(HeaderInventory; roots, pending, headers, directories, complete, held_owners, read_bytes, reuse_hits, reuse_misses, bytes_avoided, reuse_evictions, cache_pruned, refused, unreadable_causes; inline incomplete_causes);
 
 #[derive(Clone, Debug)]
 pub(super) struct Group {

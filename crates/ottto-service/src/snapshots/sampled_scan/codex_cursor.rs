@@ -3968,7 +3968,7 @@ pub(in crate::snapshots) fn resume_paused_job(
         sampling
             .cache
             .cursor_resume(&sampling.namespace, context.continuation, |job| {
-                admission::allowed(job, index, &context)
+                admission::allowed(job, index)
             })
     else {
         return Resumed::Idle;
