@@ -378,6 +378,11 @@ fn reservations_belong_to_one_gate_and_one_published_record() {
             .is_empty());
         assert!(e.ack().ids.is_empty());
         assert!(e.ack().id_gate.is_none());
+        let discarded = e.ack();
+        assert!(!r.protected(&discarded));
+        let mut shorter = r.clone();
+        shorter.through -= 1;
+        assert!(shorter.protected(&discarded));
         let (mut index, mut state) = enabled();
         state.counts.clear();
         index.gate = gate;

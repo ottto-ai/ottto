@@ -1097,8 +1097,14 @@ impl Record {
         Ok(true)
     }
 
+    fn below_hold(&self, ack: &UploadAck) -> bool {
+        ack.holds
+            .get(&self.generation)
+            .is_some_and(|x| self.through < *x)
+    }
+
     pub(super) fn protected(&self, ack: &UploadAck) -> bool {
-        ack.holds.contains_key(&self.generation) || ack.ids.iter().any(|id| id.1 == self.generation)
+        self.below_hold(ack) || ack.ids.iter().any(|id| id.1 == self.generation)
     }
 
     pub(super) fn advance(&mut self, offset: u64) {
@@ -1110,10 +1116,7 @@ impl Record {
     }
 
     pub(super) fn short(&self, key: &str, ack: &UploadAck, stats: &mut SourceStats) -> bool {
-        let short = ack
-            .holds
-            .get(&self.generation)
-            .is_some_and(|x| self.through < *x)
+        let short = self.below_hold(ack)
             || ack.ids.iter().any(|(file, g, start, _, through)| {
                 *g == self.generation
                     && *start == self.start
