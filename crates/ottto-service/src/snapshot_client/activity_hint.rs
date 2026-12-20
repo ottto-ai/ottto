@@ -40,6 +40,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         _ => None,
     };
     hint.session_days_roll_ok = flag("session_days_roll_ok");
+    hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok");
     hint.window_labels_on_since = text("window_labels_on_since");
     hint.config_root_enabled = value
         .get("config_root_sources")

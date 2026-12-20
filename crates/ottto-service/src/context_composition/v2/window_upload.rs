@@ -6,11 +6,11 @@ use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
-use crate::context_counter::{DaySums, Window};
+use crate::context_counter::{DaySums, Key, Window};
 use crate::snapshot_client::{
     gzip, relay_sent, relay_token_upload_response, SnapshotApiClient, SNAPSHOT_HTTP_READ_TIMEOUT,
 };
-use crate::upload_policy::withheld_window_tool;
+use crate::upload_policy::{withheld_window_skill, withheld_window_tool};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -59,6 +59,7 @@ pub(super) fn binding_current(
 #[derive(Default)]
 pub(super) struct FetchedHint {
     roll_ok: bool,
+    skills_ok: bool,
     settings: Option<Hint>,
     server_time: Option<i64>,
 }
@@ -84,6 +85,7 @@ impl FetchedHint {
             server_time: server_nanos(&h.server_time),
             settings: None,
             roll_ok: false,
+            skills_ok: false,
         };
         if !h.context_footprint_harvest_enabled || h.session_days == Some(false) {
             fetched.settings = Some(Hint::default());
@@ -93,6 +95,7 @@ impl FetchedHint {
             return Ok(fetched);
         };
         fetched.roll_ok = h.session_days_roll_ok == Some(true);
+        fetched.skills_ok = h.session_days_skills_cache_ok == Some(true);
         fetched.settings = Some(Hint {
             destination: account()?.ok_or_else(|| anyhow!("missing window account"))?,
             labels_on_since: h
@@ -131,6 +134,8 @@ pub(super) struct Gate {
     fresh_hint: bool,
     #[serde(skip)]
     roll_ok: bool,
+    #[serde(skip)]
+    skills_ok: bool,
     // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
@@ -723,6 +728,7 @@ impl Gate {
             source,
             FetchedHint {
                 roll_ok: false,
+                skills_ok: false,
                 settings: Some(Hint::default()),
                 server_time: server_nanos(server_time),
             },
@@ -888,6 +894,7 @@ impl Gate {
 
     fn update(&mut self, fetched: FetchedHint, sample: ClockSample, now: i64) -> bool {
         self.roll_ok = fetched.roll_ok;
+        self.skills_ok = fetched.skills_ok;
         self.clock_unreadable = matches!(sample, ClockSample::Unreadable);
         let mut dirty = false;
         let fresh = fetched.settings.is_some();
@@ -1049,6 +1056,11 @@ fn mask_window(window: &mut Window) -> Result<u64> {
         .as_array_mut()
         .ok_or_else(|| anyhow!("missing window rows"))?
     {
+        if row["k"][1] == "Skill"
+            && let Some(skill) = row["k"][2].as_str()
+        {
+            row["k"][2] = json!(withheld_window_skill(skill));
+        }
         mask(&mut row["k"][1])?;
     }
     // Window::tool_list updates by unique name. Collapse definitions now
@@ -1100,7 +1112,7 @@ impl Record {
                 self.extra_other_loads = mask_window(window)?;
             }
             for (_, sums) in self.units.values_mut() {
-                *sums = masked_sums(sums);
+                *sums = masked_sums(sums, true);
             }
             self.withheld = true;
         }
@@ -1396,6 +1408,9 @@ pub(super) struct Receipt {
     parent: Option<u64>,
     #[serde(skip)]
     zero_start: bool,
+    // The receiver takes skill names: decided at each build, never saved.
+    #[serde(skip)]
+    skills_ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wire_revision: Option<u64>,
     answered: bool,
@@ -1486,25 +1501,44 @@ impl Receipt {
             }
         }
         // Nulling unsafe models can also collapse two keys.
+        let skills_ok = self.skills_ok;
         let projected = if self.withheld {
-            masked_sums(&sums)
+            masked_sums(&sums, skills_ok)
         } else {
-            sums.renamed(Clone::clone, |name| name.into())
+            sums.renamed(|key| skill_named(key, skills_ok, false), |name| name.into())
         };
         (projected, hidden)
     }
 }
 
-fn masked_sums(sums: &DaySums) -> DaySums {
+fn masked_sums(sums: &DaySums, skills_ok: bool) -> DaySums {
     let tool = |name: &str| Box::<str>::from(withheld_window_tool(name));
     sums.renamed(
         |key| {
-            let mut key = key.clone();
+            let mut key = skill_named(key, skills_ok, true);
             key.1 = key.1.as_deref().map(tool);
             key
         },
         tool,
     )
+}
+
+/// A `Skill` row carries the skill's name in `command`. It goes only to a
+/// receiver that takes it, and withheld names keep only bundled skills.
+/// Rows that become one key are added by `renamed`.
+fn skill_named(key: &Key, skills_ok: bool, withheld: bool) -> Key {
+    let mut key = key.clone();
+    if key.1.as_deref() == Some("Skill") {
+        key.2 = key
+            .2
+            .take()
+            .filter(|_| skills_ok)
+            .map(|name| match withheld {
+                true => withheld_window_skill(&name).into(),
+                false => name,
+            });
+    }
+    key
 }
 
 const PIECE_BYTES: usize = 640 * 1024;
@@ -1801,6 +1835,7 @@ impl Projections {
                     stale: receipt.stale,
                     parent: record.continues.filter(|_| gate.roll_ok),
                     zero_start: record.start == 0,
+                    skills_ok: gate.skills_ok,
                     withheld,
                     folder,
                     ..Default::default()

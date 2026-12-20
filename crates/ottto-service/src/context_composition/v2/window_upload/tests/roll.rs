@@ -5,6 +5,7 @@ impl From<Hint> for FetchedHint {
     fn from(hint: Hint) -> Self {
         Self {
             roll_ok: false,
+            skills_ok: false,
             server_time: Some(hint.at),
             settings: Some(hint),
         }
@@ -12,6 +13,10 @@ impl From<Hint> for FetchedHint {
 }
 
 fn fetch(changed: &str, labels: Value, flag: Value) -> FetchedHint {
+    fetch_with(changed, labels, flag, Value::Null)
+}
+
+pub(super) fn fetch_with(changed: &str, labels: Value, flag: Value, skills: Value) -> FetchedHint {
     let decoded = crate::snapshot_client::decode_activity_hint(json!({
         "source":"claude_code", "server_time":"1970-01-13T00:00:00Z",
         "record_count_15m":0, "record_count_24h":0,
@@ -20,7 +25,7 @@ fn fetch(changed: &str, labels: Value, flag: Value) -> FetchedHint {
         "context_footprint_harvest_enabled":true,
         "session_titles_enabled":true, "workspace_labels_enabled":true,
         "context_composition_session_days_contract":"context_composition_session_days:v2",
-        "session_days_roll_ok":flag, "window_counts_changed_at":changed, "window_labels_on_since":labels,
+        "session_days_roll_ok":flag, "session_days_skills_cache_ok":skills, "window_counts_changed_at":changed, "window_labels_on_since":labels,
     }))
     .unwrap();
     FetchedHint::from_response(decoded, || Ok(Some("a".into()))).unwrap()
