@@ -103,6 +103,7 @@ impl RegistrationWake {
         self.ready.notify_one();
     }
 
+    /// Only tests use the return value to distinguish a registration from a timeout.
     pub(super) fn wait(&self, dir: &Path, interval: Duration) -> bool {
         let deadline = Instant::now() + interval;
         loop {
@@ -619,18 +620,21 @@ pub(super) fn run_for_device(
         map_worktrees(support_dir, &destination, &enabled, today, worktrees);
         return Ok(());
     };
-    let record = &mut reservation.record;
     // Persist attempts before root discovery, identity-state loading or network
     // setup. A worker killed there must still leave a report for the parent.
     let mut health = begin_run_health(support_dir, &dir, &destination, &enabled, now);
     map_worktrees(support_dir, &destination, &enabled, today, worktrees);
     let (current_device, device_secret) = load_snapshot_device_credentials()?;
-    if current_device != device
-        || crate::snapshot_sync::snapshot_api_base_url()? != api_base_url
-        || crate::snapshot_sync::snapshot_machine_id(&current_device)?.as_ref() != Some(&machine_id)
-        || binding != followup_binding(&device.device_id, &machine_id, &api_base_url)
-    {
+    if current_device != device {
         return Err(anyhow!("relay device binding changed during setup"));
+    }
+    // Account metadata governs only the extra pass. Losing it during
+    // credential loading must not discard an already reserved run.
+    if reservation.first_binding.is_some()
+        && reservation.first_binding
+            != followup_binding(&device.device_id, &machine_id, &api_base_url)
+    {
+        reservation.first_binding = None;
     }
     let client = SnapshotApiClient::new(api_base_url.clone());
     let mut resolver = GitScopeResolver;
@@ -639,6 +643,7 @@ pub(super) fn run_for_device(
         &api_base_url,
         &machine_id,
     );
+    let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
         start_verdicts: crate::snapshots::start_verdict_store::load(
@@ -650,23 +655,27 @@ pub(super) fn run_for_device(
         now,
         deadline: Instant::now() + RUN_WALL_CAP,
         resolver: &mut resolver,
-        repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(record.repair_used),
+        repair_left: REPAIR_BYTES_PER_DAY.saturating_sub(repair_used),
         repair_budget: REPAIR_BYTES_PER_DAY,
-        large_turn: large_turn(today, record.repair_used),
+        large_turn: large_turn(today, repair_used),
         large_set_aside: None,
     };
-    let mut installed = false;
     for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
         // The day's agent read first without taking its turn: the other may.
         if n == 1 && run.large_turn.is_some() {
             run.large_turn = Some(source);
         }
-        if !enabled.contains(&snapshot_source) || Instant::now() >= run.deadline {
+        if !enabled.contains(&snapshot_source) {
+            continue;
+        }
+        if Instant::now() >= run.deadline {
+            reservation.first_binding = None;
             continue;
         }
         let roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
             Ok(roots) => roots,
             Err(error) => {
+                reservation.first_binding = None;
                 // A partial root list would start missing transcripts over.
                 eprintln!(
                     "context composition run skipped for {}: {}",
@@ -730,8 +739,9 @@ pub(super) fn run_for_device(
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let mut stats = run_source(&mut run, source, &roots, target);
         clock.finish_source(&mut stats);
-        installed |= stats.first_install_finished;
-        let growth_days = record
+        reservation.source_finished(&stats);
+        let growth_days = reservation
+            .record
             .backlog
             .entry(source.label().to_string())
             .or_default()
@@ -744,19 +754,35 @@ pub(super) fn run_for_device(
         ));
         print_metrics(source, &stats, now);
     }
-    record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
-    reservation.finish(&dir, installed)
+    reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
+    if let Err(error) = reservation.finish(&dir) {
+        eprintln!(
+            "context composition final run.json save failed: {}",
+            error.kind()
+        );
+    }
+    Ok(())
 }
 
 pub(super) struct Reservation {
     pub(super) record: RunRecord,
     // Only the worker that created run.json can arm a follow-up.
     first_binding: Option<String>,
+    ran_source: bool,
 }
 
 impl Reservation {
-    pub(super) fn finish(mut self, dir: &Path, installed: bool) -> Result<()> {
-        if installed {
+    // At least one source must run, and every source that runs must
+    // complete a first install. A later success cannot undo a failure.
+    pub(super) fn source_finished(&mut self, stats: &SourceStats) {
+        self.ran_source = true;
+        if !stats.first_install_finished() {
+            self.first_binding = None;
+        }
+    }
+
+    pub(super) fn finish(mut self, dir: &Path) -> std::io::Result<()> {
+        if self.ran_source {
             self.record.first_followup = self.first_binding;
         }
         write_json(&dir.join("run.json"), &self.record)?;
@@ -861,6 +887,7 @@ pub(super) fn begin_run_for_binding(
         .map_err(|error| anyhow!("save composition run day failed: {error}"))?;
     Ok(Some(Reservation {
         record,
+        ran_source: false,
         first_binding: if first_run {
             binding.map(str::to_owned)
         } else {
@@ -1100,7 +1127,7 @@ pub(super) struct Run<'a> {
 #[cfg_attr(test, derive(Serialize, Deserialize))]
 pub(super) struct SourceStats {
     #[cfg_attr(test, serde(skip))]
-    pub(super) first_install_finished: bool,
+    pub(super) first_install_saved: bool,
     pub(super) windows: BTreeMap<String, usize>,
     pub(super) session_writes: window_upload::SessionWrites,
     pub(super) bytes_new: u64,
@@ -1181,6 +1208,16 @@ pub(super) struct SourceStats {
     pub(super) wall_micros: u64,
     pub(super) peak_accounted_bytes: usize,
     pub(super) state_bytes: u64,
+}
+
+impl SourceStats {
+    pub(super) fn first_install_finished(&self) -> bool {
+        self.first_install_saved
+            && !self.cut
+            && self.scan_errors == 0
+            && self.scopes_failed == 0
+            && self.files_failed == 0
+    }
 }
 
 /// A transcript found on disk.

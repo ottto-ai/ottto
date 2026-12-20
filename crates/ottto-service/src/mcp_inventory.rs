@@ -2316,6 +2316,7 @@ fn spawn_inventory_sync(feed: Option<Arc<CodexVersionFeed>>) -> Result<()> {
                 &support_dir,
                 feed.as_deref(),
                 &ottto_core::FileDeviceStore::default(),
+                load_snapshot_device_credentials,
             );
             let interval = inventory_interval(&result);
             if let Err(error) = result {
@@ -2337,6 +2338,7 @@ fn harvest_all_once(
     support_dir: &Path,
     feed: Option<&CodexVersionFeed>,
     devices: &ottto_core::FileDeviceStore,
+    credentials: impl FnOnce() -> Result<(LocalDeviceBinding, String)>,
 ) -> Result<InventoryOutcome> {
     let _stage = StageWindow::begin("unknown", "offpass_mcp_inventory");
     // Local kill-switch: a user can disable the harvest on their own machine
@@ -2359,11 +2361,10 @@ fn harvest_all_once(
     }) {
         return Ok(InventoryOutcome::WaitingForGrant);
     }
-    let (device, device_secret) = load_snapshot_device_credentials()?;
+    let (device, device_secret) = credentials()?;
     if device != grant {
-        return Err(anyhow!(
-            "relay device binding changed during inventory setup"
-        ));
+        // Registration overtook the local check before any inventory attempt.
+        return Ok(InventoryOutcome::WaitingForGrant);
     }
     let Some(machine_id) = crate::snapshot_sync::snapshot_machine_id(&device)? else {
         return Err(anyhow!("machine identity is missing"));
@@ -2788,21 +2789,30 @@ mod tests {
         let home = test_home("inventory-wait");
         let path = home.join("device.json");
         let devices = ottto_core::FileDeviceStore::new(path.clone());
-        let interval = || inventory_interval(&harvest_all_once(&home, &home, None, &devices));
+        let local_check = || {
+            harvest_all_once(&home, &home, None, &devices, || {
+                panic!("unexpected credential read")
+            })
+        };
+        let interval = || inventory_interval(&local_check());
         let hour = Duration::from_secs(3600);
         assert_eq!(interval(), hour);
         let mut device = cc_device("synthetic");
         device.sources = vec!["pi".to_string()];
         devices.save(&device).unwrap();
         assert_eq!(interval(), hour);
+        devices.save(&cc_device("original")).unwrap();
+        let changed = harvest_all_once(&home, &home, None, &devices, || {
+            Ok((cc_device("changed"), String::new()))
+        });
+        assert_eq!(inventory_interval(&changed), hour);
+        let failed = harvest_all_once(&home, &home, None, &devices, || Err(anyhow!("unavailable")));
+        assert_eq!(inventory_interval(&failed), 6 * hour);
         fs::write(path, b"{").unwrap();
         assert_eq!(interval(), 6 * hour);
         fs::create_dir_all(home.join("mcp_inventory")).unwrap();
         fs::write(home.join("mcp_inventory/disabled"), b"").unwrap();
-        assert!(matches!(
-            harvest_all_once(&home, &home, None, &devices),
-            Ok(InventoryOutcome::Complete)
-        ));
+        assert!(matches!(local_check(), Ok(InventoryOutcome::Complete)));
         assert_eq!(interval(), 6 * hour);
         fs::remove_dir_all(home).unwrap();
     }
