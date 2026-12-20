@@ -788,7 +788,7 @@ impl Gate {
             // A previously settled scope can still own a readable window.
             let stamp = self.mask_stamp();
             for (id, previous) in &index.window_masks {
-                if previous.0 == stamp.0 && *previous != stamp {
+                if *previous != stamp {
                     index.owed_windows.insert(id.clone());
                     index.owed_shards.remove(id);
                 }

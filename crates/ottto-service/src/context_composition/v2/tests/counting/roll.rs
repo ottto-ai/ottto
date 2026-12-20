@@ -12,6 +12,8 @@ const KEY: &str = "session.jsonl";
 #[derive(Default)]
 struct Receiver {
     roll: bool,
+    labels_off: bool,
+    other_account: bool,
     send_roll: Option<bool>,
     hints: usize,
     posts: Vec<Vec<Value>>,
@@ -42,8 +44,8 @@ impl Uploader for Receiver {
             self.roll
         };
         let h: window_upload::Hint = serde_json::from_value(json!({
-            "destination":"a", "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-            "labels_on_since":0, "folders":false
+            "destination": if self.other_account {"b"} else {"a"}, "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            "labels_on_since":(!self.labels_off).then_some(0), "folders":false
         }))?;
         Ok(window_upload::FetchedHint::from(h).with_roll_ok(roll))
     }

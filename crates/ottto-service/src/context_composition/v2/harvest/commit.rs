@@ -115,12 +115,8 @@ fn reconcile_pins(
             for r in &checkpoint.parse.counts {
                 index.last_window_ms = index.last_window_ms.max(r.generation >> 21);
             }
-            if checkpoint
-                .parse
-                .counts
-                .iter()
-                .any(window_upload::Record::has_units)
-            {
+            // Empty successors still own open windows and need a mask stamp.
+            if !checkpoint.parse.counts.is_empty() {
                 index.owed_windows.insert(scope_id.clone());
             }
             let Some(pin) = index.files.get_mut(&key) else {

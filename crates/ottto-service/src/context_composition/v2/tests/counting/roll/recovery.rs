@@ -69,3 +69,38 @@ fn legacy_receipt_masks_the_open_window_before_roll_and_survives_ack_loss() {
     }
     env.cleanup();
 }
+
+#[test]
+fn empty_rolled_window_recovers_idle_mask_coverage_after_receipt_prune() {
+    for switch in [false, true] {
+        let (env, mut receiver, now, path) = readable_window("recover-mask");
+        let before = read_index(&env.state, SOURCE);
+        append_records(&path, &[json!({"type":"ignored"})]);
+        env.run(SOURCE, now, Some(&mut receiver));
+        assert!(record(&env, KEY)["units"].as_object().unwrap().is_empty());
+        assert!(ack(&env).windows.is_empty());
+        checkpoint::write_json(&harvest::index_path(&env.state, SOURCE), &before).unwrap();
+        let recovery = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(recovery.files_read, 0);
+        let id = env.scope(SOURCE).scope_id;
+        assert!(read_index(&env.state, SOURCE)
+            .window_masks
+            .contains_key(&id));
+        assert!(record(&env, KEY)["window"]
+            .to_string()
+            .contains("private_tool"));
+        if switch {
+            receiver.other_account = true;
+            env.run(SOURCE, now, Some(&mut receiver));
+            assert_eq!(read_index(&env.state, SOURCE).window_masks[&id].0, "b");
+            receiver.other_account = false;
+        }
+        receiver.labels_off = true;
+        let idle = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(idle.files_read, 0);
+        assert_eq!(receiver.posts.len(), 1);
+        assert!(!record(&env, KEY).to_string().contains("private_tool"));
+        assert_eq!(record(&env, KEY)["withheld"], true);
+        env.cleanup();
+    }
+}
