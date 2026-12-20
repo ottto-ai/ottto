@@ -63,9 +63,8 @@ fn imported_session_days_survive_restart_and_repair_without_a_second_upload() {
     let size = fs::metadata(&path).unwrap().len();
     let mut read = |cut: bool| {
         env.clock = Default::default();
-        env.state = env
-            .state
-            .with_file_name(if cut { "resumed" } else { "whole" });
+        let name = if cut { "resumed" } else { "whole" };
+        env.state = harvest::state_dir(&env.root.with_file_name(name));
         let mut uploader = Flip {
             hints: 4,
             accept: true,
