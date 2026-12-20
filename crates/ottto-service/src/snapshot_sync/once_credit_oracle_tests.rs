@@ -4540,6 +4540,7 @@ mod money_equivalence_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(format!("{name}.json")), bytes).unwrap();
         println!("STEP_TRACE {name} sha256={digest}");
+        crate::snapshot_sync::tests::combined_start_trace::print(name, receipt);
     }
 
     pub(super) fn bodies(source: SnapshotSource, cycle: &Cycle) -> Vec<ReceiptBody> {

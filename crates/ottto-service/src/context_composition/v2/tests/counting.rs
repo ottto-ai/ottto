@@ -1,6 +1,8 @@
 //! Pass-level consent and upload receipt isolation.
 use super::*;
 
+mod marker;
+
 #[derive(Default)]
 pub(super) struct Flip {
     pub(super) hints: usize,

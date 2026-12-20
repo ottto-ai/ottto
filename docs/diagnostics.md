@@ -1875,6 +1875,17 @@ walk, or `generation`; a retiring finish that exits before arming reports
 receipt read a zero window reports `window_zero` and clears the record).
 Counts and enum names only.
 
+A pass that starts a walk while cache heads are pending emits a second
+`walk_gate` point, whatever its `rest_veto`, with counts of those rows, one
+row per file: `pending_cache_heads_total`; `pending_cache_heads_headless` (no
+session of the row holds an accepted head yet); and
+`pending_cache_heads_oldest_unchanged_hours` (the most whole hours since any
+row's indexed file last changed; 0 when no row's file is indexed). The ledger
+keeps no pending-since time, so the hours are a clue to a row's age and not a
+measure of it: a row recorded on an old file reads old at once, and a row
+whose file changed again reads young. Hours that keep rising from one reading
+to the next while the total holds point at rows that do not settle.
+
 `bounded_traversal_transition` rows carry the walk's counts, including
 `listing_changes_without_hint`: changed files a listing queued that no watcher
 hint announced. `listing_changes_by_class` splits that total into six rows of

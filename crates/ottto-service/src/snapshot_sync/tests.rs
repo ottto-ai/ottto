@@ -1,3 +1,4 @@
+mod combined_start_trace;
 mod stored_proof;
 
 include!("tests/part_01.rs");
