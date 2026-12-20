@@ -963,18 +963,29 @@ files. A manifest ahead of the index rebuilds this obligation. Only a proven
 first read from byte zero after consent can replace lower generations. Other
 generations start at a positive boundary and join at an owned compaction.
 With a published manifest the sender batches changed units from memory
-before writing the shards. A first manifest, a stricter label mask or an
+before writing the shards. Groups of touched shards use the POST byte
+budget, with an oversized shard processed alone. All groups in a scope
+share one reservation. Their rolls stay provisional until the sender
+rechecks the gate and publishes the manifest under the lock.
+A first manifest, a stricter label mask or an
 interrupted reservation sends after publication. Before posting, the sender
 reserves the highest wire revision in the committed marker and saves file
 keys, generations, starts, wire revisions and covered offsets in the
-acknowledgement. Recovery reuses an identity only in its original era, epoch
-and destination. A shorter prefix waits until the recount catches up.
+acknowledgement. A disk retry with an unrelated reservation still pending
+uses the identity in its published shard and leaves the reservation intact.
+Recovery reuses an identity only in its original era, epoch and destination.
+After a switch, only the minimum covered offset for the old generation
+survives as a hold. A shorter prefix waits until the recount catches up.
+Cold maintenance keeps the live window needed to count the missing tail.
 Only a verified manifest covering the record or its rolled successor
-allows the sender to retire its reservation and save the receipts. Retries
+allows the sender to retire its reservation and save the receipts. A failed
+cleanup leaves the scope owed and the index behind for recovery. Retries
 load only outstanding shards once the index knows them, without the totals.
 With a live roll hint, a final answer for every piece of every unit lets
 the checkpoint start a new generation at its current offset, keeping the
 open window. Piece zero names the previous generation while the hint allows it.
+The sender counts stale zero-offset answers when received and retains
+stale days until it can count them with their generation's committed roll.
 Seven-day detail lists stop on the
 next pass after a complete accepted revision.
 
