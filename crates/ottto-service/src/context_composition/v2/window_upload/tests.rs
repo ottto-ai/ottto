@@ -2758,7 +2758,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         .len();
     let counts = serde_json::to_vec(&cp.parse.counts).unwrap().len();
     assert_eq!(stats.session_days(SOURCE), format!(
-        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 held_short_prefix=0 counts={{}}"
+        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 stale_recount=0 held_short_prefix=0 counts={{}}"
     ));
     drop(guard);
     std::fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();

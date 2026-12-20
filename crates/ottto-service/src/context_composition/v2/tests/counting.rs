@@ -400,7 +400,7 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     )));
 
     assert!(line.contains(&format!(
-        " counted_bytes={counted} read_cpu_ms_est={:.3} stale_before_roll=0 held_short_prefix=0 counts=",
+        " counted_bytes={counted} read_cpu_ms_est={:.3} stale_before_roll=0 stale_recount=0 held_short_prefix=0 counts=",
         counted as f64 / 2_000_000.0
     )));
     eprintln!("{line}");
@@ -437,7 +437,7 @@ fn counting_off_charges_only_the_products_own_clock_writes() {
         fs::remove_file(path).unwrap();
         assert_eq!(stats.files_read, 1);
         assert_eq!(stats.session_days(source), format!(
-            "session_days source={source:?} feature_bytes={clock} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock={clock} state_bytes={state} counts_all_uncompressed=0 ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 held_short_prefix=0 counts={:?}", stats.windows
+            "session_days source={source:?} feature_bytes={clock} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock={clock} state_bytes={state} counts_all_uncompressed=0 ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 stale_recount=0 held_short_prefix=0 counts={:?}", stats.windows
         ));
     }
     env.cleanup();

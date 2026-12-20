@@ -275,6 +275,7 @@ fn stale_answer_to_a_zero_offset_recount_is_final_with_or_without_roll() {
         let recount = env.run(SOURCE, now, Some(&mut receiver));
         assert_eq!((recount.files_read, recount.scopes_quarantined), (1, 0));
         assert_eq!(recount.windows["stale"], 1);
+        assert!(recount.session_days(SOURCE).contains(" stale_recount=1 "));
         let unit = receiver.unit(1);
         assert_eq!(unit["file_key"], higher["file_key"]);
         assert_eq!(unit["start_offset"], 0);
@@ -307,10 +308,23 @@ fn stale_answer_to_a_zero_offset_recount_is_final_with_or_without_roll() {
         let idle = env.run(SOURCE, now, Some(&mut receiver));
         assert_eq!((idle.files_read, idle.scopes_quarantined), (0, 0));
         assert_eq!(receiver.posts.len(), 2);
-        assert!(idle.session_days(SOURCE).contains(" stale_before_roll=0 "));
+        assert!(idle
+            .session_days(SOURCE)
+            .contains(" stale_before_roll=0 stale_recount=0 "));
         let more = claude_turn(&env.cwd(), now.date(), 2);
         append_records(&path, &more);
-        let growth = env.run(SOURCE, now, None);
+        let growth = if roll {
+            receiver.replies.push_back(Some(vec!["stale".into()]));
+            let additive = env.run(SOURCE, now, Some(&mut receiver));
+            assert!(receiver.unit(2)["start_offset"].as_u64().unwrap() > 0);
+            assert_eq!(additive.windows["stale"], 1);
+            assert!(additive
+                .session_days(SOURCE)
+                .contains(" stale_before_roll=1 stale_recount=0 "));
+            additive
+        } else {
+            env.run(SOURCE, now, None)
+        };
         assert_eq!((growth.files_read, growth.scopes_quarantined), (1, 0));
         assert_eq!(growth.bytes_new, body(&more).len() as u64);
         assert_eq!(

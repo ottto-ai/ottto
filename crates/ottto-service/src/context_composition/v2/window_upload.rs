@@ -1386,6 +1386,8 @@ pub(super) struct Receipt {
     stale: bool,
     #[serde(skip)]
     parent: Option<u64>,
+    #[serde(skip)]
+    zero_start: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wire_revision: Option<u64>,
     answered: bool,
@@ -1696,6 +1698,7 @@ pub(super) struct SessionWrites {
     upload_us: u64,
     pub(super) counted_bytes: u64,
     stale_before_roll: u64,
+    stale_recount: u64,
     #[cfg_attr(test, serde(skip))]
     short: BTreeSet<u64>,
     #[cfg_attr(test, serde(skip))]
@@ -1750,6 +1753,7 @@ impl SourceStats {
             upload_us,
             counted_bytes,
             stale_before_roll,
+            stale_recount,
             ..
         } = self.session_writes;
         let upload_cpu_ms = upload_us / 1000;
@@ -1763,7 +1767,7 @@ impl SourceStats {
             + install
             + clock;
         format!(
-            "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} upload_cpu_ms={upload_cpu_ms} counted_bytes={counted_bytes} read_cpu_ms_est={read_cpu_ms_est:.3} stale_before_roll={stale_before_roll} held_short_prefix={held_short_prefix} counts={:?}",
+            "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} upload_cpu_ms={upload_cpu_ms} counted_bytes={counted_bytes} read_cpu_ms_est={read_cpu_ms_est:.3} stale_before_roll={stale_before_roll} stale_recount={stale_recount} held_short_prefix={held_short_prefix} counts={:?}",
             self.state_bytes, self.windows
         )
     }
@@ -1832,6 +1836,7 @@ impl Projections {
                 wire_revision: Some(self.sequence),
                 shard: receipt.shard,
                 parent: record.continues.filter(|_| gate.roll_ok),
+                zero_start: record.start == 0,
                 withheld,
                 folder,
                 ..Default::default()
@@ -2278,6 +2283,8 @@ fn send_inner(
                         let pieces = a.frozen.len();
                         if *piece + 1 == pieces && results.len() == pieces {
                             saved.gate.confirmed |= a.answer(&results, pieces, &build);
+                            stats.session_writes.stale_recount +=
+                                u64::from(a.stale && a.zero_start);
                             delivery.dirty = true;
                             results.clear();
                         }
