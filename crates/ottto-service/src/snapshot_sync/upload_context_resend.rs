@@ -674,9 +674,9 @@ impl SnapshotUploadProgress {
     }
 
     /// Counts for the walk gate's pending cache head point: the rows, those
-    /// with no accepted head for any session, and the whole hours since the
-    /// oldest row's indexed file last changed. The ledger keeps no
-    /// pending-since time; a file's last change bounds its row's age from above.
+    /// with no accepted head for any session, and the most whole hours since
+    /// any row's indexed file last changed. The ledger keeps no pending-since
+    /// time, so the hours are a clue to a row's age, not a measure of it.
     pub(super) fn pending_head_counts(&self, index: &ScanIndex, now: u64) -> serde_json::Value {
         let rows = &self.pending_cache_heads;
         let oldest = index
