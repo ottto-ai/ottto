@@ -817,6 +817,7 @@ pub(super) fn run_source_inner(
             continue;
         };
         if let Some(target) = target.as_mut() {
+            crate::start_token_meter::assert_no_meter("composition upload");
             let result = upload_scope(&run.state_dir, source, &scope, target, run.now, window);
             count_upload(source, result, &mut stats);
             uploaded.insert(scope_id);
@@ -1112,6 +1113,7 @@ fn process_scope(
                 updates.push((key, pin));
             }
         }
+        crate::start_token_meter::assert_no_meter("composition shard save");
         if scope
             .save_shard(&path, id, generation, stats.shard_write(false))
             .is_err()
@@ -1648,6 +1650,7 @@ fn upload_other_scopes(
             }
         };
         scope.agg.prune(window);
+        crate::start_token_meter::assert_no_meter("composition upload");
         let result = upload_scope(&run.state_dir, source, &scope, target, run.now, window);
         count_upload(source, result, stats);
     }
