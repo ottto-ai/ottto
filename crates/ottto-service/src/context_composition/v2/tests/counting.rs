@@ -304,3 +304,5 @@ fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
     assert_eq!(posted["units"][0]["requests"], 2);
     env.cleanup();
 }
+
+mod roll;

@@ -14,7 +14,7 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     assert!(uploader.session_days.is_empty());
 
     // Change the label timestamp at pass start and hold it through send.
-    // The unanswered upload leaves the frozen projection on disk.
+    // The unanswered upload retains only receipt metadata.
     uploader.hints = 4;
     let mut records = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"owned"})];
     records.extend(claude_turn(&env.cwd(), now.date(), 2));
@@ -39,8 +39,8 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     let ack = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
     let windows = &ack["windows"];
     let receipt = windows.as_object().unwrap().values().next().unwrap();
-    assert_eq!(receipt["frozen"].as_array().unwrap().len(), 1);
-    let frozen = serde_json::to_vec(&receipt["frozen"]).unwrap().len() as u64;
+    assert!(receipt.get("frozen").is_none());
+    let frozen = 0;
     let receipts = serde_json::to_vec(windows).unwrap().len() as u64 - frozen;
     let install = fs::metadata(install_path(&env.state, source.label()))
         .unwrap()
@@ -50,9 +50,14 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
         .len();
     let total = counts + frozen + receipts + install + clock;
     let line = stats.session_days(source);
-    assert_eq!(line, format!(
-        "session_days source=Claude feature_bytes={total} counts_shared_uncompressed={counts} session_shards=0 frozen_uncompressed={frozen} receipts_uncompressed={receipts} install={install} clock={clock} state_bytes={state} counts_all_uncompressed={counts} ack_packed={packed} counts={:?}", stats.windows
-    ));
+    assert!(line.starts_with(&format!(
+        "session_days source=Claude feature_bytes={total} counts_shared_uncompressed={counts} session_shards=0 frozen_uncompressed={frozen} receipts_uncompressed={receipts} install={install} clock={clock} state_bytes={state} counts_all_uncompressed={counts} ack_packed={packed} upload_cpu_ms="
+    )));
+    assert!(line.contains(&format!(
+        " counted_bytes={} read_cpu_ms_est={:.3} stale_before_roll=0 stale_recount=0 counts=",
+        stats.bytes_new,
+        stats.bytes_new as f64 / 2_000_000.0
+    )));
     eprintln!("{line}");
 
     let mut off = env.run(Source::Codex, now, None);
@@ -87,7 +92,7 @@ fn counting_off_charges_only_the_products_own_clock_writes() {
         fs::remove_file(path).unwrap();
         assert_eq!(stats.files_read, 1);
         assert_eq!(stats.session_days(source), format!(
-            "session_days source={source:?} feature_bytes={clock} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock={clock} state_bytes={state} counts_all_uncompressed=0 ack_packed=0 counts={:?}", stats.windows
+            "session_days source={source:?} feature_bytes={clock} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock={clock} state_bytes={state} counts_all_uncompressed=0 ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 stale_recount=0 counts={:?}", stats.windows
         ));
     }
     env.cleanup();
