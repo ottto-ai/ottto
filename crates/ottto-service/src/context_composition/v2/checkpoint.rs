@@ -184,6 +184,21 @@ impl<W: Write> Write for Counting<W> {
 /// it decodes to). `Err` means the file exists but cannot be used (bad
 /// state); `Ok(None)` means there is none.
 pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, ()> {
+    read_state(path, false)
+}
+
+/// A checkpoint shard, decoded from memory: `from_slice` is several times
+/// faster than streaming. The exception to `read_json`'s rule: while one
+/// shard decodes, its decompressed JSON is held next to the decoded value,
+/// so the peak is the largest shard's decompressed bytes (up to twice that
+/// while the buffer grows) plus its decoded size. The buffer is freed before
+/// the next shard. A shard is a 256th of a scope; index, totals and
+/// acknowledgements stay streamed.
+pub(super) fn read_shard<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, ()> {
+    read_state(path, true)
+}
+
+fn read_state<T: for<'de> Deserialize<'de>>(path: &Path, buffered: bool) -> Result<Option<T>, ()> {
     match File::open(path) {
         Ok(mut file) => {
             #[cfg(test)]
@@ -194,13 +209,17 @@ pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Opt
             #[cfg(test)]
             record_read(size as u64);
             file.rewind().map_err(|_| ())?;
-            if size == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-                let decoder = zstd::stream::read::Decoder::new(file).map_err(|_| ())?;
-                serde_json::from_reader(std::io::BufReader::new(decoder))
-                    .map(Some)
-                    .map_err(|_| ())
+            let mut reader: Box<dyn Read> = if size == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+                Box::new(zstd::stream::read::Decoder::new(file).map_err(|_| ())?)
             } else {
-                serde_json::from_reader(std::io::BufReader::new(file))
+                Box::new(file)
+            };
+            if buffered {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).map_err(|_| ())?;
+                serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
+            } else {
+                serde_json::from_reader(std::io::BufReader::new(reader))
                     .map(Some)
                     .map_err(|_| ())
             }

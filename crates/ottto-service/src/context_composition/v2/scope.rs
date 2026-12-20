@@ -9,7 +9,7 @@
 use super::aggregate::{stable_hash, Day};
 use super::aggregate::{Aggregate, AggregateRef, StoredAggregate};
 use super::checkpoint::{
-    create_dir_durable, read_json, sync_dir, write_json, write_packed, Checkpoint,
+    create_dir_durable, read_json, read_shard, sync_dir, write_json, write_packed, Checkpoint,
 };
 use super::file::Source;
 use super::STATE_SCHEMA;
@@ -504,7 +504,7 @@ impl Scope {
             if !self.verified.contains(&id) && file_sha(&file).map_err(|_| ())? != reference.sha {
                 return Err(());
             }
-            let shard: Shard = read_json(&file)?.ok_or(())?;
+            let shard: Shard = read_shard(&file)?.ok_or(())?;
             if shard.schema != STATE_SCHEMA
                 || shard.generation != reference.generation
                 || shard.files.keys().any(|key| shard_id(key) != id)
