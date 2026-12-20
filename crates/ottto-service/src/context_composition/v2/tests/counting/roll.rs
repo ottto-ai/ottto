@@ -46,7 +46,7 @@ impl Uploader for Receiver {
         let reply = self.replies.pop_front();
         for (i, u) in units.iter().enumerate() {
             if let Some(Some(words)) = &reply
-                && words.get(i).is_some_and(|w| w == "invalid")
+                && words.get(i).is_some_and(|w| w == "invalid" || w == "stale")
             {
                 continue;
             }
@@ -250,6 +250,75 @@ fn missing_committed_shard_is_forward_only_and_new_opening_replaces_lower_genera
     );
     assert_eq!(receiver.requests(), 1);
     env.cleanup();
+}
+
+#[test]
+fn stale_answer_to_a_zero_offset_recount_is_final_with_or_without_roll() {
+    for roll in [false, true] {
+        let (env, mut receiver, now, path) = setup_scope("stale-recount", false);
+        let before = read_index(&env.state, SOURCE);
+        env.run(
+            SOURCE,
+            now + time::Duration::milliseconds(1),
+            Some(&mut receiver),
+        );
+        let higher = receiver.unit(0).clone();
+
+        // Restore the pre-opening index and lose the entire local scope, including
+        // its shard and ack. A dangling manifest would instead require quarantine.
+        for file in scope::scope_files(&manifest_of(&env, &env.cwd())) {
+            fs::remove_file(file).unwrap();
+        }
+        checkpoint::write_json(&harvest::index_path(&env.state, SOURCE), &before).unwrap();
+        receiver.roll = roll;
+        receiver.replies.push_back(Some(vec!["stale".into()]));
+        let recount = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!((recount.files_read, recount.scopes_quarantined), (1, 0));
+        assert_eq!(recount.windows["stale"], 1);
+        let unit = receiver.unit(1);
+        assert_eq!(unit["file_key"], higher["file_key"]);
+        assert_eq!(unit["start_offset"], 0);
+        assert!(unit["generation"].as_u64().unwrap() < higher["generation"].as_u64().unwrap());
+        assert_eq!(receiver.requests(), 1);
+        assert!(read_index(&env.state, SOURCE).owed_windows.is_empty());
+        let saved = record(&env, KEY);
+        assert_eq!(saved["generation"] != unit["generation"], roll);
+        assert_eq!(saved["units"].as_object().unwrap().is_empty(), roll);
+        if roll {
+            assert_eq!(saved["continues"], unit["generation"]);
+            assert_eq!(saved["start"], saved["through"]);
+            assert!(recount
+                .session_days(SOURCE)
+                .contains(" stale_before_roll=1 "));
+        } else {
+            assert_eq!(saved["start"], 0);
+            let ack = checkpoint::read_json::<upload::UploadAck>(&ack_file(&env))
+                .unwrap()
+                .unwrap();
+            assert_eq!(ack.windows.len(), 1);
+            let receipt = json!(ack.windows.values().next().unwrap());
+            assert_eq!(receipt["answered"], true);
+            assert_eq!(receipt["stale"], true);
+            assert!(recount
+                .session_days(SOURCE)
+                .contains(" stale_before_roll=0 "));
+        }
+
+        let idle = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!((idle.files_read, idle.scopes_quarantined), (0, 0));
+        assert_eq!(receiver.posts.len(), 2);
+        assert!(idle.session_days(SOURCE).contains(" stale_before_roll=0 "));
+        let more = claude_turn(&env.cwd(), now.date(), 2);
+        append_records(&path, &more);
+        let growth = env.run(SOURCE, now, None);
+        assert_eq!((growth.files_read, growth.scopes_quarantined), (1, 0));
+        assert_eq!(growth.bytes_new, body(&more).len() as u64);
+        assert_eq!(
+            record(&env, KEY)["through"],
+            fs::metadata(&path).unwrap().len()
+        );
+        env.cleanup();
+    }
 }
 
 #[test]
