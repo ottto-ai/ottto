@@ -404,3 +404,142 @@ fn lower_zero_offset_recount_counts_stale_at_answer_and_on_published_roll() {
         .contains(" stale_before_roll=1 stale_recount=0 "));
     env.cleanup();
 }
+#[test]
+fn missing_committed_shard_is_forward_only_and_new_opening_replaces_lower_generations() {
+    let (env, mut receiver, now, path) = setup("missing-counts");
+    receiver.replies.push_back(None);
+    env.run(SOURCE, now, Some(&mut receiver));
+    damage_shard(&manifest_of(&env, &env.cwd()), KEY, "missing");
+    append_records(&path, &turn(&env.cwd(), now.date(), 2));
+    let stats = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(stats.scopes_quarantined, 1);
+    assert_eq!(receiver.requests(), 1);
+    // A reset pins existing files at their ends. Only a genuinely new
+    // opening under the same key can replace earlier sums from byte zero.
+    fs::remove_file(&path).unwrap();
+    let later = now + time::Duration::days(1);
+    env.run(SOURCE, later, Some(&mut receiver));
+    let mut index = read_index(&env.state, SOURCE);
+    index.files.remove(KEY);
+    checkpoint::write_json(&harvest::index_path(&env.state, SOURCE), &index).unwrap();
+    write_records(&path, &turn(&env.cwd(), later.date(), 3));
+    env.run(SOURCE, later, Some(&mut receiver));
+    assert_eq!(receiver.unit(1)["start_offset"], 0);
+    assert!(
+        receiver.unit(1)["generation"].as_u64().unwrap()
+            > receiver.unit(0)["generation"].as_u64().unwrap()
+    );
+    assert_eq!(receiver.requests(), 1);
+    env.cleanup();
+}
+
+fn ack(env: &Env) -> upload::UploadAck {
+    checkpoint::read_json(&ack_file(env))
+        .unwrap()
+        .unwrap_or_default()
+}
+
+#[test]
+fn failed_answer_save_does_not_roll_and_resends_above_the_marker() {
+    let (env, mut receiver, now, _) = setup("lost-answer");
+    window_upload::tests::roll::FAIL_ACK.set(true);
+    let failed = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(failed.windows["scope_failed"], 1);
+    assert_eq!(receiver.requests(), 1);
+    assert!(ack(&env).windows.is_empty());
+    let retry = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(retry.windows["duplicate"], 1);
+    assert_eq!(
+        receiver.unit(1)["generation"],
+        receiver.unit(0)["generation"]
+    );
+    assert_eq!(receiver.requests(), 1);
+    env.cleanup();
+}
+
+#[test]
+fn retired_receipts_survive_failed_publication_then_prune_on_idle_retry() {
+    for crash in [false, true] {
+        let (env, mut receiver, now, path) = setup("retired");
+        env.run(SOURCE, now, Some(&mut receiver));
+        append_records(&path, &[json!({"type":"ignored"})]);
+        harvest::tests::set_fail_scope_commit(true);
+        env.run(SOURCE, now, Some(&mut receiver));
+        harvest::tests::set_fail_scope_commit(false);
+        assert_eq!(ack(&env).windows.len(), 1);
+        if crash {
+            harvest::tests::set_crash_after(Some(1));
+        } else {
+            window_upload::tests::roll::FAIL_ACK.set(true);
+        }
+        env.run(SOURCE, now, Some(&mut receiver));
+        harvest::tests::set_crash_after(None);
+        assert_eq!(
+            record(&env, KEY)["continues"],
+            receiver.unit(0)["generation"]
+        );
+        assert_eq!(ack(&env).windows.len(), 1);
+        let retry = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(retry.files_read, 0);
+        assert_eq!(receiver.posts.len(), 1);
+        assert!(ack(&env).windows.is_empty());
+        assert!(read_index(&env.state, SOURCE).owed_windows.is_empty());
+        env.cleanup();
+    }
+}
+
+#[test]
+fn account_switch_before_admission_or_after_post_keeps_both_published_requests() {
+    for after in [false, true] {
+        let (env, mut receiver, now, path) = setup("switch");
+        receiver.replies.push_back(None);
+        env.run(SOURCE, now, Some(&mut receiver));
+        grow(&env, &path, now, 2);
+        window_upload::tests::roll::SWITCH.set(Some(after));
+        let pass = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(pass.windows["fenced"], 1);
+        assert_eq!(receiver.posts.len(), 1 + usize::from(after));
+        assert_eq!(receiver.requests(), 1 + u64::from(after));
+        assert_eq!(
+            record(&env, KEY)["through"],
+            fs::metadata(&path).unwrap().len()
+        );
+        let back = env.run(SOURCE, now, Some(&mut receiver));
+        assert_eq!(back.files_read, 0);
+        assert_eq!(receiver.requests(), 2);
+        let retry = receiver.unit(1 + usize::from(after));
+        assert_eq!(retry["generation"], receiver.unit(0)["generation"]);
+        assert_eq!(retry["requests"], 2);
+        assert!(retry.get("continues").is_none());
+        env.cleanup();
+    }
+}
+
+#[test]
+fn changed_shard_joins_held_debt_and_settles_independently() {
+    let (env, mut receiver, now, _) = setup("union");
+    receiver.replies.push_back(Some(vec!["invalid".into()]));
+    env.run(SOURCE, now, Some(&mut receiver));
+    let other = (0..100)
+        .map(|i| format!("other-{i}.jsonl"))
+        .find(|k| scope::shard_id(k) != scope::shard_id(KEY))
+        .unwrap();
+    write_records(
+        &env.root.join("p").join(&other),
+        &as_session(turn(&env.cwd(), now.date(), 2), "other"),
+    );
+    window_upload::tests::roll::FAIL_ACK.set(true);
+    env.run(SOURCE, now, Some(&mut receiver));
+    let index = read_index(&env.state, SOURCE);
+    let id = env.scope(SOURCE).scope_id;
+    assert_eq!(index.owed_shards[&id].len(), 2);
+    env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(receiver.requests(), 1);
+    let index = read_index(&env.state, SOURCE);
+    assert_eq!(
+        index.owed_shards[&id],
+        std::collections::BTreeSet::from([scope::shard_id(KEY)])
+    );
+    assert_eq!(receiver.posts.len(), 3);
+    env.cleanup();
+}

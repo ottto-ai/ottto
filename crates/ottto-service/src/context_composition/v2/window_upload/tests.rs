@@ -2488,6 +2488,7 @@ fn damaged_later_shard_bounds_mask_retries_without_touching_receipts() {
     scope.files.insert(other, checkpoint(&state));
     scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
     save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+    e.index.owed_shards.clear(); // Legacy index with no shard selection.
     let manifest = std::fs::read(&path).unwrap();
     let first = path.with_extension(format!("s{:03}.1.zst", id.min(shard_id(KEY))));
     let healthy = std::fs::read(&first).unwrap();

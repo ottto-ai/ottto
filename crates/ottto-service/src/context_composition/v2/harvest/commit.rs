@@ -103,6 +103,14 @@ fn reconcile_pins(
         {
             continue;
         }
+        // Even an empty successor may have a receipt to retire. Rebuild
+        // coverage from the published manifest, never from orphan shards.
+        index.owed_shards.remove(&scope_id);
+        index.window_masks.remove(&scope_id);
+        let receipts = window_upload::receipts(run, source, &scope_id);
+        if !receipts.windows.is_empty() {
+            index.owed_windows.insert(scope_id.clone());
+        }
         for (key, checkpoint) in scope.files {
             for r in &checkpoint.parse.counts {
                 index.last_window_ms = index.last_window_ms.max(r.generation >> 21);
@@ -795,7 +803,7 @@ fn process_scope(
     let mut added = Vec::new();
     let mut updates = Vec::new();
     let prior = index.gate.counting().then(|| scope.shards.clone());
-    let mut changed = false;
+    let mut changes = BTreeSet::new();
     let mut ack = None;
     let mut rolled = BTreeMap::new();
     let mut stale = 0;
@@ -812,6 +820,7 @@ fn process_scope(
             quarantine_scope(run, source, scope_id, &path, index, today, stats);
             return None;
         }
+        let mut changed = false;
         for cp in scope.files.values_mut() {
             index.gate.erase(&mut cp.parse.counts);
             for r in &mut cp.parse.counts {
@@ -934,6 +943,9 @@ fn process_scope(
                 .any(|r| r.changed(generation));
             true
         });
+        if changed {
+            changes.insert(id);
+        }
         stats.cold_compacted += compacted;
         for key in repin {
             if let Some(pin) = index.files.get_mut(&key) {
@@ -1000,8 +1012,12 @@ fn process_scope(
     {
         return None;
     }
-    if changed {
-        index.owed_windows.insert(scope_id.to_owned());
+    if !changes.is_empty() {
+        if index.owed_windows.insert(scope_id.to_owned()) {
+            index.owed_shards.insert(scope_id.to_owned(), changes);
+        } else if let Some(owed) = index.owed_shards.get_mut(scope_id) {
+            owed.extend(changes);
+        }
     }
     stats.scopes_committed += 1;
     scope.clean_shards(&path);
@@ -1056,6 +1072,8 @@ fn quarantine_scope(
     index.quarantined_scopes.insert(scope_id.to_string(), today);
     index.scope_generations.remove(scope_id);
     index.owed_windows.remove(scope_id);
+    index.owed_shards.remove(scope_id);
+    index.window_masks.remove(scope_id);
     stats.scopes_quarantined += 1;
 }
 

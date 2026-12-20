@@ -297,3 +297,192 @@ fn previous_shapes_load_rolled_checkpoint_and_answered_ack() {
     assert_eq!(json!(old), json!(e.ack()));
     assert!(path.is_file());
 }
+#[test]
+fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
+    fn run(partial: bool) -> Value {
+        let mut e = Example::new(|r| {
+            r.generation = 42;
+            r.units
+                .get_mut(&10)
+                .unwrap()
+                .1
+                .tools
+                .push(("custom_tool".into(), 10, 1));
+        });
+        let other = (0..100)
+            .map(|n| format!("other-{n}.jsonl"))
+            .find(|k| shard_id(k) != shard_id(KEY))
+            .unwrap();
+        let path = scope_path(&e.dir, SOURCE, SCOPE);
+        let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+            .unwrap()
+            .unwrap();
+        let (_, mut state) = counted();
+        state.counts[0].generation = 77;
+        let id = shard_id(&other);
+        scope.files.insert(other, checkpoint(&state));
+        scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
+        save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+        let mut ack = UploadAck::default();
+        ack.windows.insert(
+            "a/77/10".into(),
+            Receipt {
+                answered: false,
+                revision: 1,
+                withheld: true,
+                invalid_build: Some(
+                    ottto_core::compiled_build_id()
+                        .unwrap_or_else(ottto_core::compiled_release_version),
+                ),
+                wire_revision: Some(47),
+                shard: Some(id),
+                ..Default::default()
+            },
+        );
+        ack.save(&ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+        if partial {
+            e.index
+                .window_masks
+                .insert(SCOPE.into(), ("a".into(), None, None));
+            e.index.gate.current.labels_on_since = None;
+            e.index.gate.labels_confirmed_at = None;
+            e.index
+                .owed_shards
+                .insert(SCOPE.into(), BTreeSet::from([shard_id(KEY)]));
+            fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();
+        }
+        e.relay.live.as_mut().unwrap().labels_on_since = None;
+        e.run(false);
+        assert_eq!(
+            json!(e.ack().windows["a/77/10"]),
+            json!(ack.windows["a/77/10"])
+        );
+        let kept = e.ack();
+        let held = &kept.windows["a/77/10"];
+        assert!(!held.owed(2, held.invalid_build.as_deref().unwrap()));
+        assert!(held.withheld);
+        assert_eq!(held.wire_revision, Some(47));
+        if !partial {
+            assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([id]));
+        }
+        e.relay.bodies.remove(0)
+    }
+    let full = run(false);
+    assert_eq!(run(true), full);
+    assert_eq!(full["units"][0]["tools"], json!([["other", 10, 1]]));
+    assert!(!full.to_string().contains("custom_tool"));
+
+    let mut e = Example::new(|_| {});
+    fs::remove_file(scope_path(&e.dir, SOURCE, SCOPE).with_extension("totals.1.zst")).unwrap();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+thread_local! {
+    pub(in crate::context_composition::v2) static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
+    pub(in crate::context_composition::v2) static FAIL_MARKER: Cell<bool> = const { Cell::new(false) };
+    pub(in crate::context_composition::v2) static SWITCH: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+pub(in crate::context_composition::v2) fn switch(run: &Run, after: bool) {
+    if SWITCH.get() == Some(after) {
+        SWITCH.set(None);
+        let _guard =
+            credential_change(&run.state_dir, false, false, || Ok(None), ADMISSION_LIMIT).unwrap();
+    }
+}
+
+#[test]
+fn marker_write_failure_keeps_debt_without_a_post() {
+    let mut e = Example::new(|_| {});
+    FAIL_MARKER.set(true);
+    assert_eq!(e.run(false).windows["scope_failed"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
+fn changed_consent_sweeps_answered_neighbour_and_masks_open_window() {
+    let mut e = Example::new(|_| {});
+    let other = (0..100)
+        .map(|i| format!("other-{i}"))
+        .find(|k| shard_id(k) != shard_id(KEY))
+        .unwrap();
+    let id = shard_id(&other);
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    let (_, mut state) = counted();
+    let r = &mut state.counts[0];
+    r.generation = 77;
+    r.window
+        .as_mut()
+        .unwrap()
+        .tool_list([("private_tool".into(), 7)]);
+    r.units
+        .get_mut(&10)
+        .unwrap()
+        .1
+        .tools
+        .push(("private_tool".into(), 7, 1));
+    scope.files.insert(other.clone(), checkpoint(&state));
+    scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
+    save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+    let mut ack = UploadAck::default();
+    ack.windows.insert(
+        "a/77/10".into(),
+        Receipt {
+            revision: 1,
+            answered: true,
+            shard: Some(id),
+            ..Default::default()
+        },
+    );
+    ack.save(&ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+    e.index
+        .owed_shards
+        .insert(SCOPE.into(), BTreeSet::from([shard_id(KEY)]));
+    e.index
+        .window_masks
+        .insert(SCOPE.into(), e.index.gate.mask_stamp());
+    e.relay.live.as_mut().unwrap().labels_on_since = None;
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    let mut saved = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    saved.load_shard(&path, id).unwrap();
+    let record = &saved.files[&other].parse.counts[0];
+    assert!(record.withheld);
+    assert!(!json!(record).to_string().contains("private_tool"));
+    assert!(e.ack().windows["a/77/10"].answered);
+}
+
+#[test]
+fn clock_failure_mask_survives_loss_of_the_final_ack() {
+    let mut e = Example::new(|r| {
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("private_tool".into(), 7, 1))
+    });
+    let path = e.dir.join(CLOCK_FILE);
+    let _ = fs::remove_file(&path);
+    std::os::unix::fs::symlink(CLOCK_FILE, &path).unwrap();
+    FAIL_ACK.set(true);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["scope_failed"], 1);
+    assert!(saved_record(&e).withheld);
+    fs::remove_file(&path).unwrap();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 2);
+    for body in &e.relay.bodies {
+        assert!(!body.to_string().contains("private_tool"));
+        assert_eq!(body["units"][0]["names_withheld"], true);
+    }
+}
