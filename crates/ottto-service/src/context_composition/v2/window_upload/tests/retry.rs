@@ -119,10 +119,32 @@ fn split_timeout_keeps_details_until_complete() {
     assert!(e.pass(true));
     assert_eq!(e.relay.bodies.len(), 1);
     assert!(e.ack().windows.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+
+    // The next pass starts a fresh revision, even for the first POST
+    // whose pieces reached the server before the timeout.
     e.relay.fail_after = None;
     assert!(e.pass(true));
     roll::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
+    let pieces: Vec<_> = e.relay.bodies[1..]
+        .iter()
+        .flat_map(|body| body["units"].as_array().unwrap())
+        .collect();
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces[0]["pieces"], pieces.len());
+    for (i, piece) in pieces.iter().enumerate() {
+        assert_eq!(piece["piece"], i);
+        assert_eq!(piece["revision"], pieces[0]["revision"]);
+    }
+    assert!(e.ack().windows.values().next().unwrap().exact(7));
+    let uploads = &e.relay.compositions;
+    assert!(uploads.last().unwrap().get("sessions_7d").is_some());
+
+    let posts = e.relay.bodies.len();
     assert!(!e.pass(true));
+    let uploads = &e.relay.compositions;
+    assert!(uploads.last().unwrap().get("sessions_7d").is_none());
+    assert_eq!(e.relay.bodies.len(), posts);
 }
 
 #[test]
