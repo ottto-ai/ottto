@@ -589,8 +589,8 @@ impl Scope {
         damaged
     }
 
-    /// Recovery and test inspection only. A normal run never hydrates all
-    /// checkpoints; it holds one changed shard at a time.
+    /// Recovery and test inspection only. Normal passes group touched
+    /// shards by their resident byte estimate.
     pub(super) fn load_all_shards(&mut self, path: &Path) -> Result<(), ()> {
         let mut all = std::mem::take(&mut self.files);
         for id in self.shards.keys().copied().collect::<Vec<_>>() {

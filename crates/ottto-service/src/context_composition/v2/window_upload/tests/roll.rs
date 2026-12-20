@@ -201,7 +201,10 @@ fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
             fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();
         }
         e.relay.live.as_mut().unwrap().labels_on_since = None;
-        e.run(false);
+        if !partial {
+            scope.load_all_shards(&path).unwrap();
+        }
+        let stats = e.run(false);
         assert_eq!(
             json!(e.ack().windows["a/77/10"]),
             json!(ack.windows["a/77/10"])
@@ -213,6 +216,7 @@ fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
         assert_eq!(held.wire_revision, Some(47));
         if !partial {
             assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([id]));
+            assert!(stats.peak_accounted_bytes >= scope.file_bytes());
         }
         e.relay.bodies.remove(0)
     }

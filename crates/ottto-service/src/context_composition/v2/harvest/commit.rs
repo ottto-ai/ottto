@@ -987,6 +987,11 @@ fn process_scope(
             }
             batch.buffered += bytes;
             batch.shards.insert(id, std::mem::take(&mut scope.files));
+            // A single large shard must leave memory before loading its neighbour.
+            if batch.buffered >= window_upload::resident_budget() {
+                batch.post(run, source, &scope, index, target.as_deref_mut(), stats);
+                batch.save(&mut scope, &path, generation, stats)?;
+            }
             continue;
         }
         if scope
