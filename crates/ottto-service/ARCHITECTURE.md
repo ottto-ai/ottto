@@ -862,7 +862,8 @@ and clock file lengths. Shared zstd frames have no compressed field boundaries.
 `ack_packed` covers whole compressed acknowledgements containing windows.
 Both are diagnostics outside the sum. The receipt estimate includes the
 temporary generation reservations. The line also reports thread CPU for
-uploads and estimates read CPU at 0.5 ms per MB of counted bytes.
+uploads and estimates read CPU at 0.5 ms per MB of counted bytes. It counts
+records held for a short prefix and stale units at committed rolls.
 
 Counting off can still charge an install, reset or settings change and
 ordinary saves carrying earlier counts or receipts. The first source reached
@@ -961,11 +962,15 @@ The discovery index tracks scopes with outstanding units, including absent
 files. A manifest ahead of the index rebuilds this obligation. Only a proven
 first read from byte zero after consent can replace lower generations. Other
 generations start at a positive boundary and join at an owned compaction.
-The sender batches changed units from memory before writing the shards.
-It saves each file's generation and start in the acknowledgement and reserves
-the highest wire revision in the committed marker before posting. Recovery
-reuses the file identity with a higher revision. Publishing the manifest
-allows the sender to retire the reservations and save the receipts. Retries
+With a published manifest the sender batches changed units from memory
+before writing the shards. A first manifest, a stricter label mask or an
+interrupted reservation sends after publication. Before posting, the sender
+reserves the highest wire revision in the committed marker and saves file
+keys, generations, starts, wire revisions and covered offsets in the
+acknowledgement. Recovery reuses an identity only in its original era, epoch
+and destination. A shorter prefix waits until the recount catches up.
+Only a verified manifest covering the record or its rolled successor
+allows the sender to retire its reservation and save the receipts. Retries
 load only outstanding shards once the index knows them, without the totals.
 With a live roll hint, a final answer for every piece of every unit lets
 the checkpoint start a new generation at its current offset, keeping the

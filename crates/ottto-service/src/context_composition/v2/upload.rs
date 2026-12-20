@@ -88,9 +88,11 @@ impl UploadTarget<'_> {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct UploadAck {
-    // File, generation, starting offset and highest revision reserved for the send.
+    // Wire file key, generation, start, highest wire revision and covered offset.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) ids: Vec<(String, u64, u64, u64)>,
+    pub(super) ids: Vec<(String, u64, u64, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) id_gate: Option<(Option<u64>, u64, String)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) windows: BTreeMap<String, super::window_upload::Receipt>,
     #[serde(default)]
@@ -148,6 +150,7 @@ impl UploadAck {
                     0
                 } else {
                     super::checkpoint::json_bytes(&self.ids)
+                        + super::checkpoint::json_bytes(&self.id_gate)
                 },
         })
     }

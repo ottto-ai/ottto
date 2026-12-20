@@ -320,9 +320,11 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     append_records(&path, &records);
     let counted = body(&records).len();
     let file = upload::ack_path(&env.state, source, &env.scope(source).scope_id);
-    let mut prior = checkpoint::read_json::<upload::UploadAck>(&file)
+    assert!(checkpoint::read_json::<upload::UploadAck>(&file)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .windows
+        .is_empty());
     let before = checkpoint::IO_BYTES.with(|io| io.get().1);
     env.clock.sample_clock(
         &env.state,
@@ -344,22 +346,47 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
         .unwrap();
     let posted: Value = serde_json::from_slice(&uploader.session_days[0]).unwrap();
     let u = &posted["units"][0];
+    // Publish the stricter mask and ordinary ack before the reservation.
+    assert_eq!(stats.windows["scopes_loaded"], 1);
+    let mut prior = ack.clone();
+    prior.windows.clear();
     let scratch = env.state.join("expected-ack");
+    let install = checkpoint::read_json::<Value>(&install_path(&env.state, source.label()))
+        .unwrap()
+        .unwrap();
+    let gate = &install["gate"];
+    prior.id_gate = Some((
+        gate["era"].as_u64(),
+        gate["epoch"].as_u64().unwrap(),
+        "a".into(),
+    ));
     prior.ids.push((
-        "session.jsonl".into(),
+        u["file_key"].as_str().unwrap().into(),
         u["generation"].as_u64().unwrap(),
         u["start_offset"].as_u64().unwrap(),
         u["revision"].as_u64().unwrap(),
+        fs::metadata(&path).unwrap().len(),
     ));
+    if u["names_withheld"] == true {
+        prior.windows.insert(
+            ack.windows.keys().next().unwrap().clone(),
+            serde_json::from_value(json!({
+                "revision":0,"answered":false,"invalid_build":null,"withheld":true,"folder":null
+            }))
+            .unwrap(),
+        );
+    }
     let reservation = prior.save(&scratch).unwrap();
     prior.ids.clear();
+    prior.id_gate = None;
     prior.windows = ack.windows.clone();
     let settled = prior.save(&scratch).unwrap();
     assert_eq!(settled.frozen_uncompressed, 0);
     assert_eq!(prior.windows.len(), 1);
     assert!(ack.ids.is_empty());
-    let packed = reservation.bytes + settled.bytes + final_bytes;
-    let receipts = reservation.receipts_uncompressed + 2 * settled.receipts_uncompressed;
+    assert_eq!(settled.bytes, final_bytes);
+    let packed = reservation.bytes + settled.bytes;
+    let receipts = reservation.receipts_uncompressed + settled.receipts_uncompressed;
     let install = fs::metadata(install_path(&env.state, source.label()))
         .unwrap()
         .len();
@@ -373,7 +400,7 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     )));
 
     assert!(line.contains(&format!(
-        " counted_bytes={counted} read_cpu_ms_est={:.3} stale_before_roll=0 counts=",
+        " counted_bytes={counted} read_cpu_ms_est={:.3} stale_before_roll=0 held_short_prefix=0 counts=",
         counted as f64 / 2_000_000.0
     )));
     eprintln!("{line}");
@@ -410,7 +437,7 @@ fn counting_off_charges_only_the_products_own_clock_writes() {
         fs::remove_file(path).unwrap();
         assert_eq!(stats.files_read, 1);
         assert_eq!(stats.session_days(source), format!(
-            "session_days source={source:?} feature_bytes={clock} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock={clock} state_bytes={state} counts_all_uncompressed=0 ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 counts={:?}", stats.windows
+            "session_days source={source:?} feature_bytes={clock} counts_shared_uncompressed=0 session_shards=0 frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock={clock} state_bytes={state} counts_all_uncompressed=0 ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 stale_before_roll=0 held_short_prefix=0 counts={:?}", stats.windows
         ));
     }
     env.cleanup();

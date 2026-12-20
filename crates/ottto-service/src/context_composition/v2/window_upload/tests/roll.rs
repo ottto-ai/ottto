@@ -181,8 +181,14 @@ fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
         ack.windows.insert(
             "a/77/10".into(),
             Receipt {
-                answered: true,
+                answered: false,
                 revision: 1,
+                withheld: true,
+                invalid_build: Some(
+                    ottto_core::compiled_build_id()
+                        .unwrap_or_else(ottto_core::compiled_release_version),
+                ),
+                wire_revision: Some(47),
                 shard: Some(id),
                 ..Default::default()
             },
@@ -200,7 +206,14 @@ fn partial_load_masks_like_full_and_keeps_the_unloaded_receipt() {
             json!(e.ack().windows["a/77/10"]),
             json!(ack.windows["a/77/10"])
         );
-        assert!(!e.index.owed_windows.contains(SCOPE));
+        let kept = e.ack();
+        let held = &kept.windows["a/77/10"];
+        assert!(!held.owed(2, held.invalid_build.as_deref().unwrap()));
+        assert!(held.withheld);
+        assert_eq!(held.wire_revision, Some(47));
+        if !partial {
+            assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([id]));
+        }
         e.relay.bodies.remove(0)
     }
     let full = run(false);
@@ -282,8 +295,14 @@ fn previous_shapes_load_rolled_checkpoint_and_pending_ack() {
     assert_eq!(state.counts[0].generation, saved.generation);
     let path = ack_path(&e.dir, SOURCE, SCOPE);
     let mut ack = e.ack();
-    ack.ids
-        .push((KEY.into(), before.generation, before.start, 7));
+    ack.id_gate = Some(e.index.gate.binding());
+    ack.ids.push((
+        file_key(KEY),
+        before.generation,
+        before.start,
+        7,
+        before.through,
+    ));
     ack.save(&path).unwrap();
     let old = read_json::<PreviousAck>(&path).unwrap().unwrap();
     assert_eq!(json!(old), json!(UploadAck::default()));
@@ -298,4 +317,89 @@ fn session_days_reports_thread_cpu_and_estimated_read_cost() {
     assert!(stats.session_days(SOURCE).contains(
         " upload_cpu_ms=12 counted_bytes=7000000 read_cpu_ms_est=3.500 stale_before_roll=0 "
     ));
+}
+
+thread_local! {
+    static INTERRUPTION: Cell<Option<bool>> = const { Cell::new(None) };
+    static LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+pub(in crate::context_composition::v2) fn limit_next_read(bytes: u64) {
+    LIMIT.set(Some(bytes));
+}
+
+pub(in crate::context_composition::v2) fn read_limit(end: u64) -> u64 {
+    LIMIT.take().map_or(end, |limit| end.min(limit))
+}
+
+pub(in crate::context_composition::v2) fn interrupt_after_post(switch: bool) {
+    INTERRUPTION.set(Some(switch));
+}
+
+pub(in crate::context_composition::v2) fn after_post(run: &Run) -> Option<()> {
+    match INTERRUPTION.take() {
+        Some(false) => return None,
+        Some(true) => {
+            let _guard =
+                credential_change(&run.state_dir, false, false, || Ok(None), ADMISSION_LIMIT)
+                    .unwrap();
+        }
+        None => {}
+    }
+    Some(())
+}
+
+#[test]
+fn reservations_belong_to_one_gate_and_one_published_record() {
+    let e = Example::new(|_| {});
+    let r = saved_record(&e);
+    let path = ack_path(&e.dir, SOURCE, SCOPE);
+    let mut ack = UploadAck {
+        ids: vec![(file_key(KEY), r.generation, r.start, 17, r.through)],
+        id_gate: Some(e.index.gate.binding()),
+        ..Default::default()
+    };
+    for change in 0..3 {
+        let mut gate = e.index.gate.clone();
+        match change {
+            0 => gate.era = Some(22),
+            1 => gate.epoch += 1,
+            _ => gate.current.destination = "elsewhere".into(),
+        }
+        ack.save(&path).unwrap();
+        let mut stats = SourceStats::default();
+        assert!(UploadAck::for_pass(&path, &gate, &mut stats)
+            .unwrap()
+            .ids
+            .is_empty());
+        assert!(e.ack().ids.is_empty());
+        assert!(e.ack().id_gate.is_none());
+        let (mut index, mut state) = enabled();
+        state.counts.clear();
+        index.gate = gate;
+        index
+            .begin_counts(
+                Some((&ack, KEY)),
+                &mut state,
+                Mode::Forward,
+                0,
+                30,
+                Some(2),
+                1,
+                999,
+            )
+            .unwrap();
+        assert_ne!(state.counts[0].generation, r.generation);
+    }
+    ack.cover("other", std::slice::from_ref(&r));
+    assert_eq!(ack.ids.len(), 1);
+    let mut next = r.clone();
+    next.generation += 1;
+    next.start = r.through;
+    ack.cover(KEY, std::slice::from_ref(&next));
+    assert_eq!(ack.ids.len(), 1);
+    next.continues = Some(r.generation);
+    ack.cover(KEY, &[next]);
+    assert!(ack.ids.is_empty());
+    assert!(ack.id_gate.is_none());
 }
