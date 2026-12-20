@@ -952,7 +952,7 @@ fn process_scope(
             return None;
         }
         for cp in scope.files.values_mut() {
-            index.gate.erase(&mut cp.parse.counts);
+            index.gate.erase_parse(&mut cp.parse);
             for record in &mut cp.parse.counts {
                 let saved =
                     ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));

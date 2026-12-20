@@ -151,13 +151,16 @@ fn cache_change(out: &mut LineSink, state: &mut ParseState, line: &[u8], message
     };
     let tokens = reason["cache_missed_input_tokens"].as_u64();
     // A missing number is final too. Later blocks never amend a saved day.
-    if let Some(id) = &key
-        && !state.cache_counted.insert(id.clone())
-    {
-        if tokens.is_some() {
-            out.stats.cache_ignored_late_numbers += 1;
+    if let Some(id) = &key {
+        if !state.cache_counted.insert(id.clone()) {
+            if tokens.is_some() && state.cache_numberless.remove(id) {
+                out.stats.cache_ignored_late_numbers += 1;
+            }
+            return;
         }
-        return;
+        if tokens.is_none() {
+            state.cache_numberless.insert(id.clone());
+        }
     }
     if let Some(window) = out.counter(state, false) {
         window.cache_change(kind, tokens);
@@ -307,7 +310,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     if compacted || line_type == "summary" {
         state.open.clear();
     }
-    if compacted && !copied {
+    if compacted {
         out.stats.unanswered_calls += state.close_calls();
         let pre_tokens = view
             .compact_metadata
@@ -419,11 +422,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
         let Some(id) = id else { continue };
         if (copied || synthetic || line_type == "api-request-blob" || (window && !reply))
-            && (name == "Skill"
-                || state
-                    .open_calls
-                    .get(id.as_ref())
-                    .is_some_and(|c| c.skill.is_some()))
+            && state
+                .open_calls
+                .get(id.as_ref())
+                .is_some_and(|c| c.skill.is_some())
         {
             continue;
         }

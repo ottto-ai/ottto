@@ -994,6 +994,8 @@ pub(super) struct Record {
     #[serde(skip)]
     limit: Option<i32>,
     #[serde(skip)]
+    skills_cache: bool,
+    #[serde(skip)]
     clock_unreadable: bool,
 }
 
@@ -1033,6 +1035,16 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
             *loads = loads.saturating_add(std::mem::take(&mut r.extra_other_loads));
         }
         sums.day = sums.day.max(r.floor);
+        // A continuation may add only a diagnostic. With the hint off it
+        // cannot create a plain unit or invalidate an existing receipt.
+        if sums.cache_only() && !r.skills_cache {
+            if let Some((_, saved)) = r.units.get_mut(&sums.day) {
+                saved.merge(&sums);
+            } else if !close {
+                w.defer_cache(&sums);
+            }
+            continue;
+        }
         let unit = r.units.entry(sums.day).or_default();
         unit.0 = revision;
         unit.1.day = sums.day;
@@ -1048,7 +1060,7 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
 
 // Keep row order and indices intact: an unresolved split refers to them.
 // The counter exposes its open rows and tool list only in checkpoint form.
-// Completed sums are drained before the checkpoint is saved.
+// Only nameless cache diagnostics can remain in the undrained output.
 fn mask_window(window: &mut Window, claude: bool) -> Result<u64> {
     let mut saved = serde_json::to_value(&*window)?;
     for row in saved["rows"]
@@ -1217,6 +1229,7 @@ impl Index {
                 units: BTreeMap::new(),
                 floor: 0,
                 limit: None,
+                skills_cache: false,
                 clock_unreadable: false,
             });
             if !from_zero {
@@ -1233,6 +1246,7 @@ impl Index {
         }
         let limit = gate.day(&r.destination) + 1;
         r.limit = Some(limit);
+        r.skills_cache = gate.claude && gate.fresh_hint && gate.current.skills_cache;
         r.clock_unreadable = gate.clock_unreadable;
         if let Some(w) = &mut r.window {
             w.limit_day(limit);

@@ -413,7 +413,6 @@ pub(super) struct Checkpoint {
     /// Parser identity at the file's first read, required by older readers on rollback.
     pub(super) parser_version: String,
     pub(super) status: Status,
-    #[serde(deserialize_with = "StoredParse::load")]
     pub(super) parse: StoredParse,
     /// This file's share of the scope totals.
     #[serde(default)]
@@ -503,7 +502,6 @@ impl Checkpoint {
 
     /// Drop days before `floor`.
     pub(super) fn prune(&mut self, floor: Day) {
-        self.parse.discard_erased();
         self.contribution.prune(floor);
         if let Some(cold) = &mut self.cold {
             cold.files.retain(|(day, _)| *day >= floor);
@@ -610,8 +608,15 @@ pub(super) struct OpenCall {
 
 type SkillLinks = BTreeMap<Box<str>, Box<str>>;
 
-fn diagnostic_bytes(keys: &BTreeSet<String>, links: &SkillLinks) -> usize {
-    keys.iter().map(|k| 48 + k.capacity()).sum::<usize>()
+fn diagnostic_bytes(
+    keys: &BTreeSet<String>,
+    numberless: &BTreeSet<String>,
+    links: &SkillLinks,
+) -> usize {
+    keys.iter()
+        .chain(numberless)
+        .map(|k| 48 + k.capacity())
+        .sum::<usize>()
         + links
             .iter()
             .map(|(id, tool)| 56 + id.len() + tool.len())
@@ -624,6 +629,8 @@ pub(super) struct ParseState {
     #[cfg(test)]
     pub(super) cache_credit: Option<Option<String>>,
     pub(super) cache_counted: BTreeSet<String>,
+    /// Numberless first reports awaiting their first ignored size.
+    pub(super) cache_numberless: BTreeSet<String>,
     pub(super) skill_links: SkillLinks,
     pub(super) counts: Vec<super::window_upload::Record>,
     /// Session id, fixed when the checkpoint is created.
@@ -719,7 +726,11 @@ impl ParseState {
                 })
                 .sum::<usize>()
             + self.compactions.accounted_bytes()
-            + diagnostic_bytes(&self.cache_counted, &self.skill_links)
+            + diagnostic_bytes(
+                &self.cache_counted,
+                &self.cache_numberless,
+                &self.skill_links,
+            )
             + super::window_upload::heap(&self.counts)
     }
 }
@@ -757,12 +768,10 @@ pub(super) struct StoredCall {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct StoredParse {
-    // Harvest applies Gate::erase directly to the record vector after load.
-    // Detect even a partial erase before reusing or retaining file history.
-    #[serde(skip)]
-    loaded_records: usize,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) cache_counted: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) cache_numberless: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) skill_links: SkillLinks,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -792,24 +801,10 @@ pub(super) struct StoredParse {
 }
 
 impl StoredParse {
-    fn load<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let mut parse = Self::deserialize(d)?;
-        parse.loaded_records = parse.counts.len();
-        Ok(parse)
-    }
-
-    fn discard_erased(&mut self) {
-        if self.counts.len() < self.loaded_records {
-            self.cache_counted.clear();
-            self.clear_skills();
-            self.loaded_records = self.counts.len();
-        }
-    }
-
-    pub(super) fn carry_counts(mut self, state: &mut ParseState) {
-        self.discard_erased();
+    pub(super) fn carry_counts(self, state: &mut ParseState) {
         state.counts = self.counts;
         state.cache_counted = self.cache_counted;
+        state.cache_numberless = self.cache_numberless;
     }
 
     pub(super) fn clear_skills(&mut self) {
@@ -820,9 +815,9 @@ impl StoredParse {
     }
 
     pub(super) fn restore_counts(&mut self, old: Self) {
-        self.loaded_records = old.counts.len();
         self.counts = old.counts;
         self.cache_counted = old.cache_counted;
+        self.cache_numberless = old.cache_numberless;
         self.clear_skills();
     }
 
@@ -831,11 +826,8 @@ impl StoredParse {
     pub(super) fn restart_state(&self) -> ParseState {
         ParseState {
             counts: self.counts.clone(),
-            cache_counted: if self.counts.len() < self.loaded_records {
-                BTreeSet::new()
-            } else {
-                self.cache_counted.clone()
-            },
+            cache_counted: self.cache_counted.clone(),
+            cache_numberless: self.cache_numberless.clone(),
             session: self.session.as_str().into(),
             agent_author: self.agent_author,
             request1_closed: true,
@@ -862,7 +854,11 @@ impl StoredParse {
     /// Bytes held in memory, approximately.
     pub(super) fn accounted_bytes(&self) -> usize {
         160 + self.compactions.accounted_bytes()
-            + diagnostic_bytes(&self.cache_counted, &self.skill_links)
+            + diagnostic_bytes(
+                &self.cache_counted,
+                &self.cache_numberless,
+                &self.skill_links,
+            )
             + super::window_upload::heap(&self.counts)
             + self.session.len()
             + self.cwd.as_ref().map_or(0, String::len)
@@ -905,9 +901,9 @@ impl StoredParse {
 
     pub(super) fn from_state(state: &ParseState) -> Self {
         Self {
-            loaded_records: state.counts.len(),
             counts: state.counts.clone(),
             cache_counted: state.cache_counted.clone(),
+            cache_numberless: state.cache_numberless.clone(),
             skill_links: state.skill_links.clone(),
             session: state.session.to_string(),
             agent_author: state.agent_author,
@@ -975,8 +971,7 @@ impl StoredParse {
     }
 
     /// `None` when a stored kind or part is unknown (bad state).
-    pub(super) fn into_state(mut self) -> Option<ParseState> {
-        self.discard_erased();
+    pub(super) fn into_state(self) -> Option<ParseState> {
         use super::aggregate::{kind_from_str, part_from_str};
         let mut open_calls = BTreeMap::new();
         for call in self.open_calls {
@@ -1032,6 +1027,7 @@ impl StoredParse {
             cache_credit: None,
             counts: self.counts,
             cache_counted: self.cache_counted,
+            cache_numberless: self.cache_numberless,
             skill_links: self.skill_links,
             session: self.session.into(),
             agent_author: self.agent_author,

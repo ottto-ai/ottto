@@ -25,6 +25,11 @@ type Trace = Vec<(usize, Option<String>)>;
 
 fn counter(lines: &[Value], chunked: bool, before: Option<i64>) -> (Trace, DaySums) {
     let (mut index, mut s) = enabled();
+    index.gate.claude = true;
+    index.gate.current.skills_cache = true;
+    index
+        .begin_counts(&mut s, Mode::Forward, 0, 30, None, 1, 100)
+        .unwrap();
     let mut trace = Vec::new();
     with_sink(|out| {
         out.copied_before = before;
@@ -77,7 +82,6 @@ fn parity(lines: &[Value], expected: Value) {
 
 #[test]
 fn progressive_response_and_duplicate_request_ids() {
-    // O1, O2
     let a = change("a", "messages_changed", 1000);
     let mut lines = vec![a; 4];
     for (i, v) in lines.iter_mut().enumerate() {
@@ -92,7 +96,6 @@ fn progressive_response_and_duplicate_request_ids() {
 
 #[test]
 fn unmarked_aba_rewrite_and_checkpoint() {
-    // O3, O4
     let a = change("a", "model_changed", 700);
     let mut b = change("b", "unused", 1);
     b["message"]["diagnostics"] = Value::Null;
@@ -101,7 +104,6 @@ fn unmarked_aba_rewrite_and_checkpoint() {
 
 #[test]
 fn restart_mid_reply_compaction_and_restart_at_end() {
-    // O5, O22
     let a = change("a", "model_changed", 17);
     parity(
         &[a.clone(), a.clone(), a.clone()],
@@ -150,7 +152,6 @@ fn restart_mid_reply_compaction_and_restart_at_end() {
 
 #[test]
 fn idless_copied_and_other_types() {
-    // O6-O8
     let mut a = change("a", "tools_changed", 10);
     a.as_object_mut().unwrap().remove("requestId");
     a["message"].as_object_mut().unwrap().remove("id");
@@ -184,7 +185,6 @@ fn numberless() -> Value {
 
 #[test]
 fn missing_number() {
-    // O9
     parity(&[numberless()], json!([["messages_changed", 1, 0, 1]]));
     let (_, mut s) = enabled();
     with_sink(|out| {
@@ -196,7 +196,6 @@ fn missing_number() {
 
 #[test]
 fn numberless_then_numbered() {
-    // O24
     let lines = [numberless(), change("a", "messages_changed", 500)];
     parity(&lines, json!([["messages_changed", 1, 0, 1]]));
     let (mut index, mut s) = enabled();
@@ -204,13 +203,14 @@ fn numberless_then_numbered() {
         feed(out, &mut s, &lines[0]);
         resume(&mut index, &mut s, 1);
         feed(out, &mut s, &lines[1]);
+        resume(&mut index, &mut s, 2);
+        feed(out, &mut s, &lines[1]);
         assert_eq!(out.stats.cache_ignored_late_numbers, 1);
     });
 }
 
 #[test]
 fn resolver_conflict() {
-    // O10
     let a = change("a", "model_changed", 10);
     let mut b = a.clone();
     b["message"]["model"] = json!("other-model");
@@ -232,7 +232,6 @@ fn resolver_conflict() {
 
 #[test]
 fn same_message_new_request_single_ids_alias_and_blanks() {
-    // O11-O13
     let a = change("a", "system_changed", 20);
     let mut b = a.clone();
     b["requestId"] = json!("b");
@@ -257,7 +256,6 @@ fn same_message_new_request_single_ids_alias_and_blanks() {
 
 #[test]
 fn late_only_reason_changed_reason_and_provider_clock_order() {
-    // O14-O16
     let a = change("a", "system_changed", 20);
     let mut early = a.clone();
     early["message"]["diagnostics"] = Value::Null;
@@ -272,8 +270,9 @@ fn late_only_reason_changed_reason_and_provider_clock_order() {
         let (_, mut s) = enabled();
         with_sink(|out| {
             feed(out, &mut s, &a);
+            feed(out, &mut s, &a);
             feed(out, &mut s, &b);
-            assert_eq!(out.stats.cache_ignored_late_numbers, 1);
+            assert_eq!(out.stats.cache_ignored_late_numbers, 0);
         });
         parity(&[a.clone(), b], json!([["system_changed", 1, 20, 0]]));
     }
@@ -281,7 +280,6 @@ fn late_only_reason_changed_reason_and_provider_clock_order() {
 
 #[test]
 fn midnight_credits_request_start_even_for_late_diagnostics() {
-    // O17
     let mut a = change("a", "system_changed", 20);
     let mut b = a.clone();
     a["timestamp"] = json!("1970-01-11T23:59:59Z");
@@ -304,7 +302,6 @@ fn midnight_credits_request_start_even_for_late_diagnostics() {
 
 #[test]
 fn usage_admission_and_copied_then_owned() {
-    // O18, O19
     let mut missing = change("a", "tools_changed", 12);
     missing["message"].as_object_mut().unwrap().remove("usage");
     let mut zero = change("b", "tools_changed", 13);
@@ -343,7 +340,7 @@ fn money_decode_refusal_skips_cache_credit() {
 
 #[test]
 fn not_from_zero() {
-    // O25. Repair visits the skipped prefix without an active counting window.
+    // Repair visits the skipped prefix without an active counting window.
     let (mut index, mut s) = enabled();
     index
         .begin_counts(&mut s, Mode::Full, 0, 99, None, 2, 101)
@@ -356,7 +353,6 @@ fn not_from_zero() {
 
 #[test]
 fn copy_margin() {
-    // O20
     for age in [1, 30, 90] {
         let mut control = money::change(1);
         control["requestId"] = json!("own");
@@ -387,7 +383,6 @@ fn copy_margin() {
 
 #[test]
 fn twins_across_files() {
-    // O21
     let a = [money::change(10)];
     for conflict in [false, true] {
         let mut b = a.clone();
@@ -444,6 +439,49 @@ fn cells(sums: &DaySums, part: &str, tool: &str) -> [u64; 11] {
         .unwrap_or_default()
 }
 
+fn inherited(mut line: Value) -> Value {
+    line["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"});
+    line
+}
+
+#[test]
+fn forked_skill_result_keeps_the_files_read_composition_slot() {
+    use crate::composition_kinds::{Kind, Part};
+    let (_, mut s) = enabled();
+    let day = OffsetDateTime::from_unix_timestamp(10 * 86400)
+        .unwrap()
+        .date()
+        .to_julian_day();
+    with_sink(|out| {
+        out.sink.window = aggregate::Window::ending(day);
+        feed(out, &mut s, &inherited(call("x", "demo")));
+        assert!(s.open_calls["x"].skill.is_none());
+        feed(out, &mut s, &inherited(result("x")));
+        assert!(s.open_calls.is_empty() && s.skill_links.is_empty());
+        let slot = aggregate::Slot::plain(Kind::FilesRead, Part::SkillFile);
+        assert_eq!(s.open, vec![(day, slot, 1)]);
+        assert_eq!(s.copied_lines, 2);
+    });
+}
+
+#[test]
+fn copied_compaction_closes_calls_and_counts_unanswered() {
+    let (_, mut s) = enabled();
+    with_sink(|out| {
+        feed(out, &mut s, &inherited(call("x", "demo")));
+        feed(
+            out,
+            &mut s,
+            &inherited(json!({
+                "type":"system","subtype":"compact_boundary","uuid":"boundary"
+            })),
+        );
+        assert!(s.open_calls.is_empty() && s.last_call.is_none());
+        assert_eq!(out.stats.unanswered_calls, 1);
+        assert_eq!(s.copied_lines, 2);
+    });
+}
+
 #[test]
 fn only_linked_instructions_grow_the_named_call_even_across_checkpoints() {
     let mut next = change("b", "unused", 0);
@@ -456,8 +494,12 @@ fn only_linked_instructions_grow_the_named_call_even_across_checkpoints() {
     copied_result["forkedFrom"] = copy["forkedFrom"].clone();
     let mut blob = call("x", "wrong");
     blob["type"] = json!("api-request-blob");
+    let mut synthetic = call("x", "wrong");
+    synthetic["message"]["model"] = json!("<synthetic>");
     let lines = [
         call("x", " /Demo "),
+        inherited(call("x", "wrong")),
+        synthetic,
         blob,
         copied_result,
         receipt,
@@ -633,11 +675,14 @@ fn wire(sums: &DaySums, claude: bool, skills_cache: bool) -> Vec<Value> {
 fn fresh_unit_via_or_default_is_counted() {
     let (_, s) = counted();
     assert!(s.counts[0].units[&10].1.cache_counted);
+    let bytes = serde_json::to_vec(&checkpoint(&s)).unwrap();
+    let saved: Checkpoint = serde_json::from_slice(&bytes).unwrap();
+    assert!(saved.parse.counts[0].units[&10].1.cache_counted);
 }
 
 #[test]
 fn codex_unit() {
-    // O26. Even a rich hint and populated cache rows cannot enable Codex.
+    // Even a rich hint and populated cache rows cannot enable Codex.
     let (_, sums) = counter(&[change("a", "model_changed", 7)], false, None);
     assert!(!sums.cache.is_empty());
     for rich in [false, true] {
@@ -649,7 +694,6 @@ fn codex_unit() {
 
 #[test]
 fn wire_order() {
-    // O27
     let lines = [
         change("t", "tools_changed", 4),
         change("s", "system_changed", 3),
@@ -671,7 +715,6 @@ fn wire_order() {
 
 #[test]
 fn fresh_renamed_old_mixed_and_split_piece_zero() {
-    // O23
     let mut sums = rows(5001, 3);
     assert_eq!(wire(&sums, true, true)[0]["cache_changes"], json!([]));
     let mut w = Window::default();
@@ -696,6 +739,86 @@ fn fresh_renamed_old_mixed_and_split_piece_zero() {
     sums.merge(&old);
     assert!(!sums.cache_counted);
     assert!(wire(&sums, true, true)[0].get("cache_changes").is_none());
+}
+
+#[test]
+fn plain_hint_diagnostic_alone_neither_creates_a_day_nor_reopens_a_receipt() {
+    let (mut index, mut s) = enabled();
+    let reason = change("a", "model_changed", 7);
+    let mut first = reason.clone();
+    first["message"]["diagnostics"] = Value::Null;
+    with_sink(|out| feed(out, &mut s, &first));
+    resume(&mut index, &mut s, 1);
+    let before = s.counts[0].units[&10].clone();
+    let mut rich = s.clone();
+    rich.counts[0].skills_cache = true;
+    with_sink(|out| feed(out, &mut rich, &reason));
+    finish(&mut rich.counts, 2, false);
+    assert!(rich.counts[0].changed(2));
+
+    let mut e = Example::new(|_| {});
+    rewrite_scope(&mut e, SCOPE, &s);
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(e.ack().windows.values().next().unwrap().answered);
+
+    with_sink(|out| feed(out, &mut s, &reason));
+    finish(&mut s.counts, 2, false);
+    let (revision, sums) = &s.counts[0].units[&10];
+    assert_eq!(*revision, before.0);
+    assert!(!s.counts[0].changed(2));
+    assert_eq!(json!(sums.cache), json!([["model_changed", 1, 7, 0]]));
+    assert_eq!(sums.head, before.1.head);
+    assert_eq!(sums.windows, before.1.windows);
+    assert_eq!(sums.tools, before.1.tools);
+
+    // Force another visit to the updated shard, as for an unrelated owed day.
+    rewrite_scope(&mut e, SCOPE, &s);
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+
+    // A copied start followed by an owned continuation has no plain request.
+    let (mut index, mut s) = enabled();
+    with_sink(|out| {
+        feed(out, &mut s, &inherited(first));
+        feed(out, &mut s, &reason);
+        resume(&mut index, &mut s, 1);
+        assert!(s.counts[0].units.is_empty());
+        let mut next = change("b", "unused", 0);
+        next["message"]["diagnostics"] = Value::Null;
+        feed(out, &mut s, &next);
+    });
+    finish(&mut s.counts, 2, false);
+    assert_eq!(
+        json!(s.counts[0].units[&10].1.cache),
+        json!([["model_changed", 1, 7, 0]])
+    );
+}
+
+#[test]
+fn failed_hint_holds_frozen_rich_receipt() {
+    let mut e = Example::new(|_| {});
+    e.relay.live = Some(Hint {
+        skills_cache: true,
+        ..hint("a", 12)
+    });
+    e.relay.status = 500;
+    e.run(false);
+    let ack = e.ack();
+    let receipt = ack.windows.values().next().unwrap();
+    assert!(receipt.skills_cache && !receipt.frozen.is_empty());
+    assert_eq!(e.relay.bodies.len(), 1);
+    e.relay.live = None;
+    e.relay.status = 200;
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert!(e.index.owed_windows.contains(SCOPE));
+    let held = e.ack();
+    let saved = held.windows.values().next().unwrap();
+    assert!(saved.skills_cache && !saved.answered);
+    assert_eq!(saved.wire_revision, receipt.wire_revision);
+    assert_eq!(saved.frozen[0].get(), receipt.frozen[0].get());
 }
 
 #[test]
@@ -754,7 +877,7 @@ fn flag_loss_rebuilds_rich_retry_merging_names() {
 
 #[test]
 fn state_loss_on_rollback() {
-    // O23. Simulate the generation boundary by draining the old units.
+    // Simulate the generation boundary by draining the old units.
     let (mut index, mut s) = enabled();
     let lines = [
         change("a", "model_changed", 1),
@@ -806,9 +929,32 @@ fn state_loss_on_rollback() {
 }
 
 #[test]
+fn sender_persists_erase_even_without_a_label_change() {
+    let mut e = Example::new(|_| {});
+    let (_, mut s) = enabled();
+    with_sink(|out| feed(out, &mut s, &numberless()));
+    let s = save(&mut s, 1, 30);
+    assert_eq!(s.cache_numberless.len(), 1);
+    rewrite_scope(&mut e, SCOPE, &s);
+    logout(&e.dir);
+    let (stats, _) = e.execute(false, Some(true));
+    assert!(stats.session_writes.session_shards > 0);
+    assert!(e.relay.bodies.is_empty());
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = crate::context_composition::v2::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    scope.load_shard(&path, shard_id(KEY)).unwrap();
+    let saved = &scope.files[KEY].parse;
+    assert!(saved.counts.is_empty());
+    assert!(saved.cache_counted.is_empty() && saved.cache_numberless.is_empty());
+}
+
+#[test]
 fn partial_erase_discards_keys_on_read_repair_restart_and_idle_prune() {
     let (mut index, mut s) = enabled();
-    with_sink(|out| feed(out, &mut s, &change("a", "tools_changed", 1)));
+    with_sink(|out| feed(out, &mut s, &numberless()));
+    assert_eq!(s.cache_numberless.len(), 1);
     s.skill_links.insert("x".into(), "Skill/demo".into());
     let mut other = s.counts[0].clone();
     other.epoch += 1;
@@ -816,8 +962,9 @@ fn partial_erase_discards_keys_on_read_repair_restart_and_idle_prune() {
     let mut cp: Checkpoint =
         serde_json::from_slice(&serde_json::to_vec(&checkpoint(&s)).unwrap()).unwrap();
     index.gate.erased_all_through = index.gate.epoch;
-    index.gate.erase(&mut cp.parse.counts);
+    assert!(index.gate.erase_parse(&mut cp.parse));
     assert_eq!(cp.parse.counts.len(), 1);
+    assert!(cp.parse.cache_numberless.is_empty());
     assert!(cp.parse.restart_state().cache_counted.is_empty());
     let forward = cp.parse.clone().into_state().unwrap();
     assert!(forward.cache_counted.is_empty() && forward.skill_links.is_empty());
@@ -831,13 +978,18 @@ fn partial_erase_discards_keys_on_read_repair_restart_and_idle_prune() {
 #[test]
 fn restoring_the_counts_restores_only_the_corresponding_keys() {
     let (_, mut prior) = enabled();
-    with_sink(|out| feed(out, &mut prior, &change("a", "tools_changed", 1)));
+    with_sink(|out| feed(out, &mut prior, &numberless()));
     let mut later = prior.clone();
-    with_sink(|out| feed(out, &mut later, &change("b", "tools_changed", 1)));
+    with_sink(|out| {
+        feed(out, &mut later, &change("a", "messages_changed", 500));
+        feed(out, &mut later, &change("b", "tools_changed", 1));
+    });
+    assert!(later.cache_numberless.is_empty());
     later.skill_links.insert("x".into(), "Skill/demo".into());
     let mut saved = StoredParse::from_state(&later);
     saved.restore_counts(StoredParse::from_state(&prior));
     assert_eq!(saved.cache_counted, prior.cache_counted);
+    assert_eq!(saved.cache_numberless, prior.cache_numberless);
     assert!(saved.skill_links.is_empty());
 }
 

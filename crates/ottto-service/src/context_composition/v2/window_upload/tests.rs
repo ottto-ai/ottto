@@ -1384,7 +1384,7 @@ pub(super) fn body_prepared(run: &Run) {
 }
 
 // Apply the durable logout transition without touching any real account.
-fn logout(dir: &Path) {
+pub(in crate::context_composition::v2) fn logout(dir: &Path) {
     let _guard =
         credential_change(dir, true, false, || Ok(Some("a".into())), ADMISSION_LIMIT).unwrap();
 }

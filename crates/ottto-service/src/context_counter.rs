@@ -159,6 +159,13 @@ fn add_cells(mine: &mut Cells, more: &Cells) {
 }
 
 impl DaySums {
+    pub(crate) fn cache_only(&self) -> bool {
+        !self.cache.is_empty()
+            && self.head == [0; 9]
+            && self.windows.is_empty()
+            && self.tools.is_empty()
+    }
+
     fn add_cache(&mut self, (kind, replies, tokens, missing): CacheRow) {
         let i = self
             .cache
@@ -855,6 +862,12 @@ impl Window {
             row.n[WEIGHTED] = self.requests.saturating_mul(row.n[PLACED]);
             row.n[READ] = 0;
         }
+    }
+
+    /// Keep a diagnostic without an uploadable day until a request supplies it.
+    pub(crate) fn defer_cache(&mut self, sums: &DaySums) {
+        debug_assert!(sums.cache_only());
+        day_sums(&mut self.out, sums.day).merge(sums);
     }
 
     /// Takes what was credited since the last call, reads included.

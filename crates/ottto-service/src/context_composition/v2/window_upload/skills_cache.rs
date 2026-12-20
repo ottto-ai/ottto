@@ -15,6 +15,7 @@ impl Gate {
         }
         parse.clear_skills();
         parse.cache_counted.clear();
+        parse.cache_numberless.clear();
         true
     }
 }

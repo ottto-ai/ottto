@@ -372,3 +372,40 @@ fn skills_cache_full_repair_and_restart_at_end_retain_the_file_keys() {
     assert_eq!(keys(), original);
     env.cleanup();
 }
+
+#[test]
+fn harvest_erases_unread_file_in_a_touched_shard() {
+    let env = Env::new("unread-erase");
+    let now = base_now();
+    let idle = env.root.join("p/a.jsonl");
+    let active = env.root.join("p").join(&same_shard_names(1)[0]);
+    let mut uploader = enabled();
+    for path in [&idle, &active] {
+        write_records(path, &claude_turn(&env.cwd(), now.date(), 1));
+    }
+    env.run(Source::Claude, now, Some(&mut uploader));
+    let mut lines = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"})];
+    lines.extend(claude_turn(&env.cwd(), now.date(), 2));
+    lines[2]["message"]["usage"] = json!({"input_tokens":10});
+    lines[2]["message"]["diagnostics"] = json!({"cache_miss_reason":{"type":"model_changed"}});
+    append_records(&idle, &lines);
+    env.run(Source::Claude, now, Some(&mut uploader));
+    let before = env.scope(Source::Claude);
+    let cp = &before.files["a.jsonl"];
+    assert_eq!(cp.parse.cache_numberless.len(), 1);
+    assert_eq!(cp.parse.cache_counted.len(), 1);
+    assert!(!cp.parse.counts.is_empty());
+
+    window_upload::tests::logout(&env.state);
+    append_records(&active, &claude_turn(&env.cwd(), now.date(), 3));
+    // No sender runs here. Only harvest can erase the sibling checkpoint.
+    let stats = env.run(Source::Claude, now, None);
+    assert_eq!(stats.files_read, 1);
+    let after = env.scope(Source::Claude);
+    let saved = &after.files["a.jsonl"];
+    assert_eq!(saved.offset, cp.offset);
+    assert!(saved.parse.counts.is_empty());
+    assert!(saved.parse.cache_counted.is_empty());
+    assert!(saved.parse.cache_numberless.is_empty());
+    env.cleanup();
+}
