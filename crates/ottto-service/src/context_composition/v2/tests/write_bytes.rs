@@ -14,7 +14,7 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     assert!(uploader.session_days.is_empty());
 
     // Change the label timestamp at pass start and hold it through send.
-    // The unanswered upload retains only receipt metadata.
+    // A failed upload with no answers adds no receipt bytes.
     uploader.hints = 4;
     let mut records = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"owned"})];
     records.extend(claude_turn(&env.cwd(), now.date(), 2));
@@ -35,13 +35,11 @@ fn session_day_bytes_match_the_checkpoint_ack_install_and_shared_clock() {
     assert!(!records.is_empty());
     let counts = serde_json::to_vec(records).unwrap().len() as u64;
     let file = upload::ack_path(&env.state, source, &scope.scope_id);
-    let packed = fs::metadata(&file).unwrap().len();
-    let ack = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
-    let windows = &ack["windows"];
-    let receipt = windows.as_object().unwrap().values().next().unwrap();
-    assert!(receipt.get("frozen").is_none());
-    let frozen = 0;
-    let receipts = serde_json::to_vec(windows).unwrap().len() as u64 - frozen;
+    let ack = checkpoint::read_json::<upload::UploadAck>(&file)
+        .unwrap()
+        .unwrap();
+    assert!(ack.windows.is_empty());
+    let (packed, frozen, receipts) = (0, 0, 0);
     let install = fs::metadata(install_path(&env.state, source.label()))
         .unwrap()
         .len();

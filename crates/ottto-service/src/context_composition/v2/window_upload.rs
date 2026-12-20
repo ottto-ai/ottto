@@ -1402,7 +1402,9 @@ pub(super) struct Receipt {
     invalid_build: Option<String>,
     withheld: bool,
     folder: Option<String>,
-    // Attempt-local only. Ignore even legacy cached pieces.
+    // Detect legacy caches for a one-time strip without materializing them.
+    #[serde(default, rename = "frozen", skip_serializing)]
+    legacy: Option<serde::de::IgnoredAny>,
     #[serde(skip)]
     frozen: Vec<Box<RawValue>>,
 }
@@ -1776,9 +1778,7 @@ impl Projections {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.remove(&id).unwrap_or_default();
             let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
-            if receipt.shard.replace(shard).is_none() && receipt.revision != 0 {
-                self.delivery.dirty = true;
-            }
+            receipt.shard = Some(shard);
             if receipt.exact(revision) {
                 continue;
             }
@@ -1811,7 +1811,6 @@ impl Projections {
                     continue;
                 };
                 stats.count("nulled", hidden);
-                self.delivery.dirty = true;
                 *receipt = next;
             }
             self.delivery
@@ -1869,6 +1868,7 @@ impl Sender<'_> {
             .values()
             .map(|a| a.wire_revision.unwrap_or(a.revision))
             .fold(read_json::<u64>(&marker)?.ok_or(())?, u64::max);
+        let dirty = ack.windows.values().any(|a| a.legacy.is_some());
         let mut staged = Projections {
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
@@ -1876,7 +1876,7 @@ impl Sender<'_> {
                 ack,
                 queue: Vec::new(),
                 owed: BTreeSet::new(),
-                dirty: false,
+                dirty,
             },
         };
         let mut replacement = None;
