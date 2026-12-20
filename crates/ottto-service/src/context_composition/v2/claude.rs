@@ -8,8 +8,8 @@
 //! and deferred-tools records are never counted, and copied history is found
 //! by its `forkedFrom` marker, else by its timestamp, not its record id.
 
+use super::super::image_size::ImageRule;
 use super::super::measure::{basename_stem, python_json_dumps, serialize_attachment};
-use super::super::IMAGE_NOMINAL_TOKENS;
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
@@ -332,13 +332,15 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         return;
     }
 
+    // The carrying request is still ahead. Estimate with the current window model.
+    let rule = ImageRule::claude(out.counter(state, copied).and_then(|w| w.model()));
     let mut user_text = Joined::default();
     let mut has_result = false;
     let content_is_string = message
         .as_ref()
         .is_some_and(|message| message.content.str().is_some());
-    for block in &blocks {
-        let Some(block_text) = block.text() else {
+    for raw_block in &blocks {
+        let Some(block_text) = raw_block.text() else {
             continue;
         };
         let block_owned: Option<String>;
@@ -356,7 +358,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     .and_then(|id| state.open_calls.remove(id.as_ref()))
                     .map(|call| (call.class, call.command, call.labels))
                     .unwrap_or_else(|| (kinds::claude_tool(&ctx, "", &Value::Null), None, false));
-                let (chars, images) = content_chars_and_images(block.content);
+                let (chars, images) = content_chars_and_images(block.content, rule);
                 let tokens = tokens_for_chars(chars);
                 // Split over the call's shares (a command's segments, a read
                 // of several files).
@@ -373,13 +375,13 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         Some(true) if !rejected => CallStatus::Failed,
                         _ => CallStatus::Ok,
                     };
-                    let key = result_key(&call, labels && origin_labels, command, images);
+                    let key = result_key(&call, labels && origin_labels, command, images.count);
                     w.tool_result(
-                        [(key, tokens + images * IMAGE_NOMINAL_TOKENS)],
+                        [(key, tokens.saturating_add(images.tokens))],
                         status,
                         persisted_output(block.content, tokens),
                         false,
-                        images,
+                        images.count,
                     );
                 }
                 out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
@@ -387,19 +389,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             "image" => {
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {
                     let slot = Slot::plain(kind, part);
+                    let tokens = raw_block.image_tokens(rule);
                     if window && let Some(w) = out.counter(state, copied) {
-                        w.entered(Key::part(part.as_str()), IMAGE_NOMINAL_TOKENS);
+                        w.entered(Key::part(part.as_str()), tokens);
                     }
-                    out.composition(
-                        state,
-                        day,
-                        slot,
-                        IMAGE_NOMINAL_TOKENS,
-                        1,
-                        None,
-                        ts_secs,
-                        copied,
-                    );
+                    out.composition(state, day, slot, tokens, 1, None, ts_secs, copied);
                 }
             }
             "text" if !reply => {

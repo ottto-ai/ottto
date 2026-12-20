@@ -8,14 +8,14 @@
 //! replacement history, classifying retained messages by content.
 
 use super::super::codex::codex_mcp_result_text_and_images;
+use super::super::image_size::{ImageRule, Images};
 use super::super::measure::{basename_stem, estimate_text_tokens, python_json_dumps};
-use super::super::IMAGE_NOMINAL_TOKENS;
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{CopiedMode, ParseState, SavedItem};
 use super::decode::{
     codex_never_counted, codex_usage_record, content_chars_and_images, decode_view, line_timestamp,
-    line_timestamp_ms, output_chars_and_images, tokens_for_chars, BlockView, CodexLine,
-    CodexPayload, ItemView, Joined, Raw, SessionMetaView,
+    line_timestamp_ms, tokens_for_chars, BlockView, CodexLine, CodexPayload, ItemView, Joined, Raw,
+    SessionMetaView,
 };
 use super::file::{result_key, tool_list, LineSink, Source};
 use crate::composition_kinds::{
@@ -264,14 +264,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     // The window counter is on for this line, and the line is the session's own.
     let counting = out.counter(state, copied).is_some();
     let labels = out.counter_labels(state, ts);
-    if counting
-        && line_type.as_deref() == Some("turn_context")
-        && let Some(model) = view
+    if counting && line_type.as_deref() == Some("turn_context") {
+        state.counts.last_mut().unwrap().next_model = view
             .payload
             .value()
-            .and_then(|v| v["model"].as_str().map(Into::into))
-    {
-        state.counts.last_mut().unwrap().next_model = Some(model);
+            .and_then(|v| v["model"].as_str().map(Into::into));
     }
     let model = state.counts.last().and_then(|r| r.next_model.clone());
     // An event repeats what a response item already said.
@@ -354,7 +351,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         {
             // Another agent's message to this thread is input to its next
             // request, never a response of its own.
-            let (chars, images) = text_and_image_blocks(payload.content);
+            let (chars, images) = text_and_image_blocks(payload.content, image_rule(state));
             if chars > 0 {
                 if let Verdict::Count { kind, part } = kinds::codex_agent_message(&ctx) {
                     let slot = Slot::plain(kind, part);
@@ -370,11 +367,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     );
                 }
             }
-            if images > 0 {
+            if images.count > 0 {
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {
                     let slot = Slot::plain(kind, part);
-                    let tokens = images * IMAGE_NOMINAL_TOKENS;
-                    out.record(state, day, slot, tokens, images, None, ts_secs, copied);
+                    let Images { tokens, count } = images;
+                    out.record(state, day, slot, tokens, count, None, ts_secs, copied);
                 }
             }
         }
@@ -402,7 +399,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 // class for a call with no name.
                 None => (kinds::codex_call(&ctx, None, ""), Vec::new(), None, None),
             };
-            let (chars, images) = output_chars_and_images(payload.output);
+            let (chars, images) = content_chars_and_images(payload.output, image_rule(state));
             let tokens = tokens_for_chars(chars);
             let parsed: Vec<Vec<ParsedCommand>> = items
                 .iter()
@@ -439,7 +436,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         }
                         _ => None,
                     };
-                    let mut key = result_key(&class, labels, command, images);
+                    let mut key = result_key(&class, labels, command, images.count);
                     if let SavedItem::Mcp {
                         app: Some(app),
                         tool,
@@ -450,7 +447,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         let name = kinds::names::connector_name(app, connector_tool(app, tool));
                         key.1 = Some(kinds::names::visible(&name, labels));
                     }
-                    let screen = images > 0 && &*key.0 == "screenshots";
+                    let screen = images.count > 0 && &*key.0 == "screenshots";
                     if (shares.is_empty() || screen)
                         && let SavedItem::Mcp { status: s, .. }
                         | SavedItem::Command { status: s, .. } = item
@@ -463,7 +460,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         shares.push((key, length));
                     }
                 }
-                if let Some(ext) = view_type.filter(|_| images > 0) {
+                if let Some(ext) = view_type.filter(|_| images.count > 0) {
                     let mut key = Key::part("file_tool");
                     key.1 = Some("view_image".into());
                     key.3 = Some(ext);
@@ -472,7 +469,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     status = CallStatus::Unknown;
                 }
                 if shares.is_empty() {
-                    let mut key = result_key(&class, labels, command, images);
+                    let mut key = result_key(&class, labels, command, images.count);
                     if key.1.is_none()
                         && let Some(name) = payload.name.str()
                     {
@@ -483,8 +480,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     }
                     shares.push((key, tokens));
                 }
-                shares[0].1 += images * IMAGE_NOMINAL_TOKENS;
-                w.tool_result(shares, status, hidden, whole, images);
+                shares[0].1 = shares[0].1.saturating_add(images.tokens);
+                w.tool_result(shares, status, hidden, whole, images.count);
             }
             // Split over the inner items (a code cell's commands, add-on
             // calls and searches), else the call's own shares; an add-on
@@ -496,17 +493,18 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let invocation = payload.invocation.value();
             let class = kinds::codex_mcp(&ctx, invocation.as_ref());
             let result = payload.result.value();
-            let (text, images) = codex_mcp_result_text_and_images(result.as_ref());
+            let (text, images) =
+                codex_mcp_result_text_and_images(result.as_ref(), image_rule(state));
             let tokens = estimate_text_tokens(&text);
             let cells = kinds::codex_cell(&class, &[], tokens);
             if let Some(w) = out.counter(state, copied) {
-                let key = result_key(&class, labels, None, images);
+                let key = result_key(&class, labels, None, images.count);
                 w.tool_result(
-                    [(key, tokens + images * IMAGE_NOMINAL_TOKENS)],
+                    [(key, tokens.saturating_add(images.tokens))],
                     CallStatus::Unknown,
                     None,
                     false,
-                    images,
+                    images.count,
                 );
             }
             out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
@@ -619,7 +617,7 @@ fn reply<'a>(w: &'a mut Window, ts_ms: Option<i64>, model: Option<&str>) -> &'a 
 }
 
 fn reply_text(w: &mut Window, content: Raw, ts_ms: Option<i64>, model: Option<&str>) {
-    let (chars, _) = text_and_image_blocks(content);
+    let (chars, _) = text_and_image_blocks(content, ImageRule::codex(None));
     if chars > 0 {
         let key = Key::part("reply_text");
         reply(w, ts_ms, model).reply_item(key, tokens_for_chars(chars));
@@ -778,6 +776,10 @@ pub(super) fn agent_message(payload: &CodexPayload, agent_path: Option<&str>) ->
     }
 }
 
+fn image_rule(state: &ParseState) -> ImageRule {
+    ImageRule::codex(state.counts.last().and_then(|r| r.next_model.as_deref()))
+}
+
 /// Enter the installed history, which includes the summary.
 fn compaction(
     out: &mut LineSink,
@@ -800,7 +802,7 @@ fn compaction(
         }
         return;
     };
-    let mut tokens = 0;
+    let mut tokens = 0u64;
     let mut images = 0;
     for item in history {
         let Some(text) = item.text() else {
@@ -812,20 +814,25 @@ fn compaction(
         };
         let (chars, item_images) = match item.kind.str().as_deref() {
             Some("message") => compaction_message(out, state, ctx, &item, day, ts, copied),
-            Some("agent_message") => text_and_image_blocks(item.content),
+            Some("agent_message") => text_and_image_blocks(item.content, image_rule(state)),
             Some("function_call_output" | "custom_tool_call_output") => {
-                output_chars_and_images(item.output)
+                content_chars_and_images(item.output, image_rule(state))
             }
             Some("compaction" | "context_compaction") => {
                 // Codex's estimate_compaction_content_length divides out the
                 // roughly threefold ciphertext and replay-cache overhead.
                 let encrypted = item.encrypted_content.str();
-                (encrypted.map_or(0, |text| text.len().div_ceil(3)), 0)
+                (
+                    encrypted.map_or(0, |text| text.len().div_ceil(3)),
+                    Images::default(),
+                )
             }
             _ => continue,
         };
-        tokens += tokens_for_chars(chars) + item_images * IMAGE_NOMINAL_TOKENS;
-        images += item_images;
+        tokens = tokens
+            .saturating_add(tokens_for_chars(chars))
+            .saturating_add(item_images.tokens);
+        images += item_images.count;
     }
     if tokens > 0 {
         out.record(state, day, slot, tokens, images, None, ts, copied);
@@ -841,8 +848,8 @@ fn compaction_message(
     day: Day,
     ts: Option<i64>,
     copied: bool,
-) -> (usize, u64) {
-    let (chars, mut images) = text_and_image_blocks(payload.content);
+) -> (usize, Images) {
+    let (chars, mut images) = text_and_image_blocks(payload.content, image_rule(state));
     let role = payload.role.str();
     let role = role.as_deref().unwrap_or("");
     if !matches!(role, "developer" | "user") {
@@ -862,24 +869,23 @@ fn compaction_message(
             out.record(state, day, slot, tokens, 0, None, ts, copied);
         }
     }
-    if images > 0
+    if images.count > 0
         && let Verdict::Count { kind, part } = kinds::image(ctx, None)
     {
         let slot = Slot::plain(kind, part);
-        let tokens = images * IMAGE_NOMINAL_TOKENS;
-        out.record(state, day, slot, tokens, images, None, ts, copied);
-        images = 0;
+        let Images { tokens, count } = std::mem::take(&mut images);
+        out.record(state, day, slot, tokens, count, None, ts, copied);
     }
     (unclassified_chars, images)
 }
 
 /// Readable text and images in Codex content blocks.
-fn text_and_image_blocks(content: Raw) -> (usize, u64) {
+fn text_and_image_blocks(content: Raw, rule: ImageRule) -> (usize, Images) {
     let Some(blocks) = content.elements() else {
-        return (0, 0);
+        return (0, Images::default());
     };
     let mut joined = Joined::default();
-    let mut images = 0u64;
+    let mut images = Images::default();
     for block in blocks {
         let Some(block_text) = block.text() else {
             continue;
@@ -894,7 +900,7 @@ fn text_and_image_blocks(content: Raw) -> (usize, u64) {
                     joined.push(&text);
                 }
             }
-            Some("input_image" | "image") => images += 1,
+            Some("input_image" | "image") => images.add(block.image_tokens(rule)),
             _ => {}
         }
     }
@@ -915,7 +921,7 @@ fn message(
     if role != "developer" && role != "user" {
         return;
     }
-    let (_, images) = content_chars_and_images(payload.content);
+    let (_, images) = content_chars_and_images(payload.content, image_rule(state));
     // Every text block of both roles is classified.
     for (kind, part, joined) in text_groups(ctx, role, payload) {
         if !joined.is_empty() {
@@ -932,11 +938,11 @@ fn message(
             );
         }
     }
-    if images > 0 {
+    if images.count > 0 {
         if let Verdict::Count { kind, part } = kinds::image(ctx, None) {
             let slot = Slot::plain(kind, part);
-            let tokens = images * IMAGE_NOMINAL_TOKENS;
-            out.record(state, day, slot, tokens, images, None, ts, copied);
+            let Images { tokens, count } = images;
+            out.record(state, day, slot, tokens, count, None, ts, copied);
         }
     }
 }
@@ -1090,9 +1096,11 @@ fn saved_item(
             let (output, _) = item
                 .result
                 .value()
-                .and_then(|result| result.get("content").cloned())
-                .map(|content| {
-                    super::super::measure::extract_blocks_text_and_images(Some(&content))
+                .map(|result| {
+                    super::super::measure::extract_blocks_text_and_images(
+                        result.get("content"),
+                        ImageRule::codex(None),
+                    )
                 })
                 .unwrap_or_default();
             SavedItem::Mcp {

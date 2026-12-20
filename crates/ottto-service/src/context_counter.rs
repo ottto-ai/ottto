@@ -325,6 +325,10 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 impl Window {
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     fn index(&mut self, key: Key) -> usize {
         if let Some(index) = self.rows.iter().position(|row| row.k == key) {
             return index;

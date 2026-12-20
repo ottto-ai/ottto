@@ -34,7 +34,7 @@ impl Gate {
     }
 }
 
-fn enabled() -> (Index, ParseState) {
+pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
     index.gate.observe(hint("a", 12), 1);

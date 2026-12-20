@@ -69,8 +69,8 @@ pub(super) fn codex_parity_fixtures() -> Vec<(&'static str, Vec<Value>)> {
 // 2461241 is the Julian day of 2026-07-19, the fixtures' date.
 
 /// sess_a, sess_b and sess_c read together.
-const CLAUDE_SESS_ABC: &str = r#"{"files":{"/Users/x/.claude/projects/-p/memory/MEMORY.md":[1,2],"/proj/app/main.py":[1,2],"/proj/docs/readme.md":[1,2],"/proj/efforts.html":[1,2]},"rows":[[2461241,"automatic_additions",6,10,28,0],[2461241,"command_output",2,5,8,0],[2461241,"files_read",4,8,14,0],[2461241,"other_tools",2,3,2,0],[2461241,"web_and_browser",2,1301,1301,1]],"sessions":{"sessA":1307,"sessB":8,"sessC":12}}"#;
-const SESS_A: &str = r#"{"files":{"/proj/app/main.py":[1,2]},"rows":[[2461241,"automatic_additions",1,1,4,0],[2461241,"command_output",1,3,6,0],[2461241,"files_read",1,2,6,0],[2461241,"web_and_browser",2,1301,1301,1]],"sessions":{"sessA":1307}}"#;
+const CLAUDE_SESS_ABC: &str = r#"{"files":{"/Users/x/.claude/projects/-p/memory/MEMORY.md":[1,2],"/proj/app/main.py":[1,2],"/proj/docs/readme.md":[1,2],"/proj/efforts.html":[1,2]},"rows":[[2461241,"automatic_additions",6,10,28,0],[2461241,"command_output",2,5,8,0],[2461241,"files_read",4,8,14,0],[2461241,"other_tools",2,3,2,0],[2461241,"web_and_browser",2,65,65,1]],"sessions":{"sessA":71,"sessB":8,"sessC":12}}"#;
+const SESS_A: &str = r#"{"files":{"/proj/app/main.py":[1,2]},"rows":[[2461241,"automatic_additions",1,1,4,0],[2461241,"command_output",1,3,6,0],[2461241,"files_read",1,2,6,0],[2461241,"web_and_browser",2,65,65,1]],"sessions":{"sessA":71}}"#;
 /// Also sess_b read in two pieces across a stored checkpoint.
 const SESS_B: &str = r#"{"files":{"/Users/x/.claude/projects/-p/memory/MEMORY.md":[1,2]},"rows":[[2461241,"automatic_additions",2,3,6,0],[2461241,"command_output",1,2,2,0],[2461241,"files_read",1,2,2,0],[2461241,"other_tools",1,1,0,0]],"sessions":{"sessB":8}}"#;
 const SESS_C: &str = r#"{"files":{"/proj/docs/readme.md":[1,2],"/proj/efforts.html":[1,2]},"rows":[[2461241,"automatic_additions",3,6,18,0],[2461241,"files_read",2,4,6,0],[2461241,"other_tools",1,2,2,0]],"sessions":{"sessC":12}}"#;
@@ -86,7 +86,7 @@ const CODEX: [(&str, &str); 6] = [
     ),
     (
         "user",
-        r#"{"files":{},"rows":[[2461241,"automatic_additions",3,1323,1323,1]],"sessions":{"cuser":1323}}"#,
+        r#"{"files":{},"rows":[[2461241,"automatic_additions",3,1063,1063,1]],"sessions":{"cuser":1063}}"#,
     ),
     (
         "ordinal-fork",
@@ -178,18 +178,27 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
 fn fixture_readings_match_frozen_values() {
     let dir = scratch("composition-v2-fixture-readings");
 
+    let with_window = || Reading {
+        window_index: Some(window_upload::tests::enabled().0),
+        ..Reading::default()
+    };
     let paths = claude_fixture_paths(&dir);
     let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    assert_split_parity(with_window, Source::Claude, &refs[..1]);
     assert_frozen(
         "sess_a, sess_b and sess_c",
-        &read_whole(Source::Claude, &refs),
+        &read_whole_as(with_window, Source::Claude, &refs),
         CLAUDE_SESS_ABC,
     );
     for ((name, frozen), path) in [("sess_a", SESS_A), ("sess_b", SESS_B), ("sess_c", SESS_C)]
         .into_iter()
         .zip(refs.iter().copied())
     {
-        assert_frozen(name, &read_whole(Source::Claude, &[path]), frozen);
+        assert_frozen(
+            name,
+            &read_whole_as(with_window, Source::Claude, &[path]),
+            frozen,
+        );
     }
     // sess_b in two pieces, cut just before its compaction record.
     let cut = body(&sess_b()[..6]).len() as u64;
