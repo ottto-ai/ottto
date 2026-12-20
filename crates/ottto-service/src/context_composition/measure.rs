@@ -92,6 +92,21 @@ pub(super) fn serialize_attachment(att: &Value) -> String {
     }
 }
 
+pub(super) fn image_tokens(block: &Value, rule: ImageRule) -> u64 {
+    let source = &block["source"];
+    let url = &block["image_url"];
+    let data = if source["type"] == "base64" {
+        source["data"].as_str()
+    } else {
+        block["data"].as_str()
+    };
+    rule.tokens(
+        data,
+        url.as_str().or_else(|| url["url"].as_str()),
+        block.get("detail").map(|v| v.as_str().unwrap_or("")),
+    )
+}
+
 /// Return joined text and image totals for a tool_result / message content value.
 pub(super) fn extract_blocks_text_and_images(
     content: Option<&Value>,
@@ -123,18 +138,7 @@ pub(super) fn extract_blocks_text_and_images(
         };
         let bt = obj.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(bt, "image" | "input_image" | "output_image") {
-            let source = &block["source"];
-            let url = &block["image_url"];
-            let data = if source["type"] == "base64" {
-                source["data"].as_str()
-            } else {
-                block["data"].as_str()
-            };
-            images.add(rule.tokens(
-                data,
-                url.as_str().or_else(|| url["url"].as_str()),
-                block.get("detail").map(|v| v.as_str().unwrap_or("")),
-            ));
+            images.add(image_tokens(block, rule));
             continue;
         }
         if matches!(bt, "text" | "input_text" | "output_text") {

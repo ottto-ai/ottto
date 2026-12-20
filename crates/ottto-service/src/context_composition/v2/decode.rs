@@ -398,6 +398,75 @@ impl Joined {
     }
 }
 
+/// Only project the outer field on attachment lines. A duplicate is invalid,
+/// distinct from a missing field for cancellation eligibility.
+#[derive(Deserialize)]
+pub(super) struct Rendering<'a> {
+    #[serde(default, borrow)]
+    pub(super) rendered: Raw<'a>,
+}
+
+pub(super) fn rendered_chars(raw: Raw) -> Option<usize> {
+    if raw.raw_len() > 256 * 1024 {
+        return None;
+    }
+    let mut joined = Joined::default();
+    Fragments(&mut joined, false).read(raw)?;
+    Some(joined.chars())
+}
+
+// Stream the messages and their optional block arrays into one character count.
+struct Fragments<'a>(&'a mut Joined, bool);
+
+impl Fragments<'_> {
+    fn read(self, raw: Raw) -> Option<()> {
+        let mut de = serde_json::Deserializer::from_str(raw.text()?);
+        de.deserialize_seq(self).ok()
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Fragments<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("rendered messages or text blocks")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let Self(joined, blocks) = self;
+        let invalid = || serde::de::Error::custom("invalid rendering");
+        let before = joined.parts;
+        while let Some(raw) = seq.next_element::<Raw>()? {
+            if !raw.is_object() || joined.parts >= 1024 {
+                return Err(invalid());
+            }
+            let json = raw.text().ok_or_else(invalid)?;
+            let fragment = if blocks {
+                let block: BlockView = serde_json::from_str(json).map_err(|_| invalid())?;
+                if block.kind.str().as_deref() != Some("text") {
+                    return Err(invalid());
+                }
+                block.text
+            } else {
+                let msg: MessageView = serde_json::from_str(json).map_err(|_| invalid())?;
+                if msg.content.is_array() {
+                    Fragments(joined, true)
+                        .read(msg.content)
+                        .ok_or_else(invalid)?;
+                    continue;
+                }
+                msg.content
+            };
+            let text = fragment
+                .str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(invalid)?;
+            joined.push(&text);
+        }
+        (joined.parts > before).then_some(()).ok_or_else(invalid)
+    }
+}
+
 /// `ceil(chars / 4)` (the v1 token estimate over a character count).
 pub(super) fn tokens_for_chars(chars: usize) -> u64 {
     chars.div_ceil(super::super::CHARS_PER_TOKEN) as u64

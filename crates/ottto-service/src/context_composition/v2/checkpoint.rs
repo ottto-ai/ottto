@@ -618,6 +618,7 @@ pub(super) struct ParseState {
     /// Earliest line timestamp, unix seconds.
     pub(super) min_ts: Option<i64>,
     pub(super) has_rendered: bool,
+    pub(super) has_outer_rendering: bool,
     /// The first model response closed request 1. Old checkpoints infer this
     /// from their saved response/call state instead of re-reading history.
     pub(super) request1_closed: bool,
@@ -737,6 +738,8 @@ pub(super) struct StoredParse {
     own_lines: u64,
     min_ts: Option<i64>,
     has_rendered: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    has_outer_rendering: bool,
     request1_closed: bool,
     #[serde(skip_serializing_if = "crate::snapshots::CompositionCompactions::is_empty")]
     compactions: crate::snapshots::CompositionCompactions,
@@ -875,6 +878,7 @@ impl StoredParse {
             own_lines: state.own_lines,
             min_ts: state.min_ts,
             has_rendered: state.has_rendered,
+            has_outer_rendering: state.has_outer_rendering,
             request1_closed: state.request1_closed,
             compactions: state.compactions.clone(),
             cwd: state.cwd.as_deref().map(str::to_string),
@@ -950,6 +954,7 @@ impl StoredParse {
             own_lines: self.own_lines,
             min_ts: self.min_ts,
             has_rendered: self.has_rendered,
+            has_outer_rendering: self.has_outer_rendering,
             request1_closed,
             start_measured: false,
             compactions: self.compactions,
