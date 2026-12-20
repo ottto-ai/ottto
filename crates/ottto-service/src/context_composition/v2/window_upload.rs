@@ -1781,6 +1781,9 @@ impl Projections {
         let shard = super::scope::shard_id(key);
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
+            if revision == 0 || self.delivery.ack.windows.contains_key(&id) {
+                return Err(());
+            }
             let prior = self.prior.remove(&id).unwrap_or_default();
             let receipt = self.delivery.ack.windows.entry(id.clone()).or_insert(prior);
             receipt.shard = Some(shard);

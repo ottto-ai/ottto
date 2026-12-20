@@ -725,3 +725,24 @@ fn pending_reply_protects_only_its_own_day_across_passes() {
     finish(&mut state.counts, 7, true);
     assert_eq!(state.counts[0].units[&6].1.head[1], 1);
 }
+
+#[test]
+fn zero_revision_or_duplicate_unit_keeps_scope_owed_without_reserving() {
+    for duplicate in [false, true] {
+        let mut e = Example::new(|_| {});
+        let (_, mut state) = counted();
+        if duplicate {
+            state.counts.push(state.counts[0].clone());
+        } else {
+            state.counts[0].units.get_mut(&10).unwrap().0 = 0;
+        }
+        rewrite_scope(&mut e, SCOPE, &state);
+        let stats = e.run(false);
+        assert_eq!(stats.windows["scope_failed"], 1);
+        assert!(e.index.owed_windows.contains(SCOPE));
+        assert!(e.relay.bodies.is_empty());
+        assert!(e.ack().windows.is_empty());
+        let marker = scope_path(&e.dir, SOURCE, SCOPE).with_extension("committed");
+        assert_eq!(read_json::<u64>(&marker).unwrap(), Some(1));
+    }
+}
