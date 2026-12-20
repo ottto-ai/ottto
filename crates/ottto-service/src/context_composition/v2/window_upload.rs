@@ -955,6 +955,8 @@ impl Gate {
                     .is_none_or(|n| r.epoch > *n)
         });
         if before > records.len() {
+            // Release the room, so memory estimates see what is held.
+            records.shrink_to_fit();
             eprintln!("session_days erased={}", before - records.len());
         }
     }
