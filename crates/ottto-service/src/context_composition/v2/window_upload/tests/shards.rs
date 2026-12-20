@@ -300,3 +300,14 @@ fn send_uses_the_committed_copy_only_while_the_manifest_names_it() {
     assert_eq!(stats.windows["shard_failed"], 1);
     assert!(e.relay.bodies.iter().all(|b| b["units"] == json!([])));
 }
+
+#[test]
+fn parsed_command_parts_count_toward_the_handed_bound() {
+    use super::super::super::checkpoint::StoredParse;
+    let parsed = vec![json!(["read", "a"]); 1000];
+    let parse: StoredParse = serde_json::from_value(json!({"open_calls": [{"items": [
+        {"Command": {"command": "x", "parsed": parsed, "output_chars": 0}}
+    ]}]}))
+    .unwrap();
+    assert!(parse.accounted_bytes() >= 1000 * std::mem::size_of::<(String, Option<String>)>());
+}

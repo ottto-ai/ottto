@@ -199,11 +199,10 @@ pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Opt
 }
 
 /// A checkpoint shard, decoded from memory: `from_slice` is several times
-/// faster than streaming. The exception to `read_json`'s rule: while one
-/// shard decodes, its decompressed JSON is held next to the decoded value,
-/// so the peak is the largest shard's decompressed bytes (up to twice that
-/// while the buffer grows) plus its decoded size. The buffer is freed before
-/// the next shard. A shard is a 256th of a scope; index, totals and
+/// faster than streaming. The exception to `read_json`'s rule: while a
+/// shard decodes, one temporary buffer holds its decompressed JSON (up to
+/// twice that while the buffer grows) next to the decoded value; it is freed
+/// when decoding ends. Shards split a scope by key hash; index, totals and
 /// acknowledgements stay streamed.
 pub(super) fn read_shard<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, ()> {
     read_state(path, true)
@@ -566,6 +565,18 @@ pub(super) enum LastAssistant {
     Id(Option<Box<str>>),
 }
 
+impl SavedItem {
+    /// A command's parsed parts: their array, beyond the fixed item charge.
+    fn parsed_bytes(&self) -> usize {
+        match self {
+            Self::Command { parsed, .. } => {
+                parsed.capacity() * std::mem::size_of::<(String, Option<String>)>()
+            }
+            _ => 0,
+        }
+    }
+}
+
 /// An inner item Codex wrote while a call ran (owned, so it can wait in a
 /// checkpoint for the call's output).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,6 +912,11 @@ impl StoredParse {
                     248 + call.skill.as_deref().map_or(0, str::len)
                         + call.shares.len() * 96
                         + call.items.len() * 192
+                        + call
+                            .items
+                            .iter()
+                            .map(SavedItem::parsed_bytes)
+                            .sum::<usize>()
                         + call.command.as_deref().map_or(0, str::len)
                 })
                 .sum::<usize>()
