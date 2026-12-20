@@ -437,6 +437,253 @@ fn image_weights_conserve_each_window_and_session_across_checkpoint_and_model_ch
     }
 }
 
+fn reminder() -> Value {
+    json!({"type":"attachment","attachment":{"type":"task_reminder","content":"base"},
+        "rendered":[{"content":"synthetic-marker"}]})
+}
+
+fn cancelled() -> Value {
+    json!({"type":"attachment","attachment":{"type":"hook_cancelled","command":"stop",
+        "hookEvent":"Stop","hookName":"test","toolUseID":"a","durationMs":3,
+        "timedOut":true,"timeoutMs":2}})
+}
+
+#[test]
+fn rendering_is_complete_bounded_and_rounded_once() {
+    let measure = |raw: &str| {
+        let prefix = r#"{"type":"attachment","attachment":{"content":"base"},"rendered":"#;
+        let line = format!("{prefix}{raw}}}");
+        let mut state = ParseState::default();
+        with_sink(|out| claude::handle_line(out, &mut state, line.as_bytes()));
+        assert_eq!(state.open.len(), 1);
+        (state.open[0].2, state.has_outer_rendering)
+    };
+    // Four scalars plus two newlines. Rounding the three fragments separately gives three.
+    let escaped = concat!(
+        r#"[{"content":"\ud83d\ude00"},{"content":["#,
+        r#"{"type":"text","text":"a"},{"type":"text","text":"b\n"}]}]"#
+    );
+    assert_eq!(measure(escaped), (2, true));
+    for invalid in [
+        "null",
+        "[]",
+        r#"{"content":"bad shape"}"#,
+        r#"[{"content":"first part"},{"content":[]}]"#,
+        r#"[{"content":"first part"},{"content":"  "}]"#,
+        r#"[{"content":"first part"},{"content":"\ud800"}]"#,
+        r#"[{"content":"first part","content":"duplicate"}]"#,
+        r#"[{"content":"first part"}],"rendered":[{"content":"duplicate"}]"#,
+        r#"[{"content":[{"type":"text","text":"first part"},{"type":"image"}]}]"#,
+        r#"[{"content":[{"type":"unknown","text":"first part"}]}]"#,
+        r#"[{"content":[{"type":"text","text":42}]}]"#,
+    ] {
+        assert_eq!(measure(invalid), (1, false), "{invalid}");
+    }
+    let huge = json!([{"content":"x".repeat(256 * 1024)}]);
+    assert_eq!(measure(&huge.to_string()), (1, false));
+    let mut many = vec![json!({"content":"x"}); 1024];
+    assert_eq!(measure(&json!(many).to_string()), (512, true));
+    many.push(json!({"content":"y"}));
+    assert_eq!(measure(&json!(many).to_string()), (1, false));
+}
+
+#[test]
+fn truncated_and_random_rendering_bytes_never_panic() {
+    let prefix = br#"{"type":"attachment","attachment":{"type":"environment"},"rendered":"#;
+    let sample = br#"[{"content":[{"type":"text","text":"\ud83d\ude00\n"}]}]"#;
+    let mut seed = 37u32;
+    with_sink(|out| {
+        let mut feed = |bytes: &[u8]| {
+            let line = [prefix.as_slice(), bytes, b"}"].concat();
+            claude::handle_line(out, &mut ParseState::default(), &line);
+        };
+        for cut in 0..=sample.len() {
+            feed(&sample[..cut]);
+        }
+        for _ in 0..512 {
+            let mut bytes = *sample;
+            for byte in &mut bytes {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if seed & 15 == 0 {
+                    *byte = (seed >> 24) as u8;
+                }
+            }
+            feed(&bytes);
+        }
+    });
+}
+
+#[test]
+fn rendered_instructions_keep_the_original_file_weights() {
+    // The two stored entries weigh 38 and 19 characters with JSON spacing.
+    let addition = json!({"type":"attachment","attachment":{"type":"instructions","files":[
+        {"type":"Project","content":"xxxx"},{"type":"AutoMem"}]},
+        "rendered":[{"content":"x".repeat(24)}]});
+    let r = finish_claude([reply("one", 10), addition, reply("two", 70)]);
+    for (part, length) in [("instructions_reloaded", 4), ("memory_reloaded", 2)] {
+        let cells = row(&r, part).2;
+        assert_eq!((cells[1], cells[2]), (10 * length, length));
+    }
+}
+
+#[test]
+fn cancellation_skip_requires_a_prior_rendering_and_no_output() {
+    let mut early = cancelled();
+    early["attachment"]["command"] = json!("early");
+    let r = finish_claude([
+        reply("one", 10),
+        early,
+        reminder(),
+        cancelled(),
+        reply("two", 110),
+    ]);
+    assert_eq!(row(&r, "hook_output").2[2], 2);
+    for payload in [
+        json!({"type":"hook_success","command":"done"}),
+        json!({"type":"hook_cancelled","command":"stop","stdout":"output"}),
+        json!({"type":"hook_cancelled","command":"stop","stderr":"error"}),
+        json!({"type":"hook_cancelled","command":"stop","unknown":{"data":7}}),
+    ] {
+        let line = json!({"type":"attachment","attachment":payload});
+        let r = finish_claude([reply("one", 10), reminder(), line, reply("two", 110)]);
+        assert_eq!(row(&r, "hook_output").2[2], 1);
+    }
+    let invalid = with(cancelled(), "rendered", Value::Null);
+    let r = finish_claude([reply("one", 10), reminder(), invalid, reply("two", 110)]);
+    assert_eq!(row(&r, "hook_output").2[2], 1);
+}
+
+#[test]
+fn opening_renderings_observe_exclusions_and_survive_a_measured_start() {
+    let mut state = ParseState {
+        start_measured: true,
+        ..Default::default()
+    };
+    with_sink(|out| {
+        for kind in ["prompt_snapshot", "deferred_tools_record"] {
+            let mut excluded = reminder();
+            excluded["attachment"]["type"] = json!(kind);
+            claude::handle_line(out, &mut state, excluded.to_string().as_bytes());
+        }
+        assert!(!state.has_outer_rendering);
+        claude::handle_line(out, &mut state, reminder().to_string().as_bytes());
+        assert!(state.has_outer_rendering && !state.has_rendered);
+        claude::handle_line(out, &mut state, reply("one", 10).to_string().as_bytes());
+        claude::handle_line(out, &mut state, cancelled().to_string().as_bytes());
+        assert!(state.open.is_empty());
+        assert_eq!(out.stats.classifier_skipped, 2);
+    });
+}
+
+#[test]
+fn older_checkpoints_keep_the_nested_rendering_rule_separate() {
+    let old: StoredParse = serde_json::from_value(json!({"request1_closed":true})).unwrap();
+    let mut state = old.into_state().unwrap();
+    assert!(!state.has_outer_rendering);
+    let nested = json!({"type":"attachment","attachment":{
+        "type":"task_reminder","content":"base","rendered":"legacy"}});
+    with_sink(|out| {
+        claude::handle_line(out, &mut state, nested.to_string().as_bytes());
+        assert!(state.has_rendered && !state.has_outer_rendering);
+        claude::handle_line(out, &mut state, reminder().to_string().as_bytes());
+        assert_eq!(out.stats.classifier_skipped, 1);
+        assert_eq!(state.open[0].2, 1);
+    });
+}
+
+#[test]
+fn queued_images_keep_the_prompt_key_and_count_each_image_once() {
+    let mut first = reply("one", 10);
+    first["message"]["model"] = json!("claude-opus-5-5");
+    for role in [false, true] {
+        let cases = [(false, false, 128), (true, false, 130), (true, true, 132)];
+        for (text, rendered, length) in cases {
+            let mut blocks = vec![image(PNG), image(PNG)];
+            if text {
+                blocks.push(json!({"type":"text","text":"ab"}));
+                blocks.push(json!({"type":"unknown","text":"x".repeat(300_000)}));
+                blocks.push(json!({"type":"text","text":"cd"}));
+            }
+            let mut line = json!({"type":"attachment","attachment":{
+                "type":"queued_command","commandMode":"prompt","prompt":blocks}});
+            if role {
+                line["renderedRole"] = json!("user");
+            }
+            if rendered {
+                line["rendered"] = reminder()["rendered"].clone();
+            }
+            let r = finish_claude([first.clone(), line.clone(), reply("two", 1000)]);
+            assert_eq!(row(&r, "by_you").2[2], length);
+            assert_eq!(cell_sum(&r, 2), length);
+            assert!(!json!(r).to_string().contains(PNG));
+            let (_, mut state) = enabled();
+            with_sink(|out| {
+                claude::handle_line(out, &mut state, first.to_string().as_bytes());
+                claude::handle_line(out, &mut state, line.to_string().as_bytes());
+                let bucket = out.sink.agg.days.values().next().unwrap();
+                assert_eq!((bucket.events, bucket.tokens, bucket.images), (1, length, 2));
+            });
+        }
+    }
+    let report = json!({"type":"attachment","attachment":{"type":"queued_command",
+        "commandMode":"task-notification","prompt":[image(PNG)]}});
+    let r = finish_claude([first, report, reply("two", 110)]);
+    assert_eq!(row(&r, "background_reports").2[2], 64);
+}
+
+#[test]
+fn rendered_weights_conserve_both_windows_and_session_across_resume() {
+    let measure = |rendered: bool, checkpoint: bool| {
+        let mut line = reminder();
+        if !rendered {
+            line.as_object_mut().unwrap().remove("rendered");
+        }
+        let prompt = json!({"type":"user","message":{"content":"abcd"}});
+        let lines = [
+            reply("one", 100),
+            prompt.clone(),
+            line,
+            reply("two", 500),
+            json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"}),
+            with(reply("c", 50), "timestamp", json!("2026-01-01T00:00:02Z")),
+            cancelled(),
+            prompt,
+            with(reply("d", 150), "timestamp", json!("2026-01-01T00:00:03Z")),
+        ];
+        read_since(
+            Source::Claude,
+            lines.iter().map(Value::to_string),
+            false,
+            CopiedMode::Own,
+            0,
+            1,
+            checkpoint,
+        )
+    };
+    let fallback = measure(false, false);
+    let whole = measure(true, false);
+    let resumed = measure(true, true);
+    assert_eq!(whole.day, resumed.day);
+    assert_eq!(whole.head, resumed.head);
+    assert_eq!(whole.tools, resumed.tools);
+    assert_eq!(json!(whole.wire_rows()), json!(resumed.wire_rows()));
+    assert!(!json!(resumed).to_string().contains("synthetic-marker"));
+    assert_eq!(row(&fallback, "reminders").2[1], 200);
+    assert_eq!(row(&whole, "reminders").2[1], 320);
+    assert_eq!(row(&fallback, "hook_output").2[2], 1);
+    assert!(!json!(whole.wire_rows()).to_string().contains("hook_output"));
+    for sums in [fallback, whole, resumed] {
+        assert_eq!(sums.head[0], 4);
+        let windows: Vec<u64> = sums
+            .windows
+            .iter()
+            .map(|(_, rows)| rows.iter().map(|(_, _, cells)| cells[1]).sum())
+            .collect();
+        assert_eq!(windows, [500, 150]);
+        assert_eq!(windows.iter().sum::<u64>(), 650);
+    }
+}
+
 #[test]
 fn loaded_tools_skip_deferred_and_mask_at_count_time() {
     let name = "mcp__browser__navigate";

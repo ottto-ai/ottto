@@ -8,14 +8,14 @@
 //! and deferred-tools records are never counted, and copied history is found
 //! by its `forkedFrom` marker, else by its timestamp, not its record id.
 
-use super::super::image_size::ImageRule;
-use super::super::measure::{basename_stem, python_json_dumps, serialize_attachment};
+use super::super::image_size::{ImageRule, Images};
+use super::super::measure::{basename_stem, image_tokens, python_json_dumps, serialize_attachment};
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
     claude_never_counted, claude_never_counted_type, content_chars_and_images, decode_view,
-    line_timestamp, line_timestamp_ms, tokens_for_chars, BlockView, ClaudeLine, Joined,
-    MessageView, Raw,
+    line_timestamp, line_timestamp_ms, rendered_chars, tokens_for_chars, BlockView, ClaudeLine,
+    Joined, MessageView, Raw, Rendering,
 };
 use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
@@ -328,7 +328,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
 
     if line_type == "attachment" {
-        attachment(out, state, &ctx, view.attachment, day, ts_secs, copied);
+        let outer = serde_json::from_str::<Rendering>(text).ok();
+        let fields = (view.attachment, outer.map(|v| v.rendered));
+        attachment(out, state, &ctx, fields, day, ts_secs, copied);
         return;
     }
 
@@ -434,7 +436,7 @@ fn attachment(
     out: &mut LineSink,
     state: &mut ParseState,
     ctx: &LineCtx,
-    raw: Raw,
+    (raw, outer): (Raw, Option<Raw>),
     day: Day,
     ts: Option<i64>,
     copied: bool,
@@ -468,12 +470,44 @@ fn attachment(
         file_type,
         has_rendered,
     };
-    // This line may be the file's first with `rendered` text.
-    let ctx = out.ctx(state, ctx.cwd, state.has_rendered, ctx.author);
+    // A measured opening can establish the file format even when it owns the weight.
+    let rendered = outer.and_then(rendered_chars);
+    state.has_outer_rendering |= !copied && rendered.is_some();
+    let cancelled = state.has_outer_rendering
+        && !copied
+        && outer.is_some_and(|r| !r.is_present())
+        && att_type == "hook_cancelled"
+        && att["command"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && att.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| match key.as_str() {
+                "type" | "command" | "hookName" | "hookEvent" | "toolUseID" => value.is_string(),
+                "durationMs" | "timeoutMs" => value.is_number(),
+                "timedOut" => value.is_boolean(),
+                _ => false,
+            })
+        });
+    let ctx = out.ctx(state, ctx.cwd, state.has_rendered || cancelled, ctx.author);
     match kinds::claude_attachment(&ctx, &facts) {
         Verdict::Count { kind, part } => {
-            let text = serialize_attachment(&att);
-            let tokens = tokens_for_chars(text.chars().count());
+            let mut images = Images::default();
+            let chars = if att_type == "queued_command"
+                && let Some(blocks) = att["prompt"].as_array()
+            {
+                let rule = ImageRule::claude(out.counter(state, copied).and_then(|w| w.model()));
+                let mut joined = Joined::default();
+                for block in blocks {
+                    // Rendered text replaces the prompt text. Each image still counts once.
+                    match (block["type"].as_str(), block["text"].as_str()) {
+                        (Some("image"), _) => images.add(image_tokens(block, rule)),
+                        (Some("text"), Some(text)) if rendered.is_none() => joined.push(text),
+                        _ => {}
+                    }
+                }
+                rendered.unwrap_or(joined.chars())
+            } else {
+                rendered.unwrap_or_else(|| serialize_attachment(&att).chars().count())
+            };
+            let tokens = tokens_for_chars(chars).saturating_add(images.tokens);
             if att_type == "instructions" {
                 if let Some(shares) = instruction_shares(&ctx, &att, &facts) {
                     let weights: Vec<u64> = shares.iter().map(|(_, _, weight)| *weight).collect();
@@ -491,7 +525,7 @@ fn attachment(
             // or changed file is context, not a read.
             let file = filename.filter(|_| kind == Kind::FilesRead);
             let slot = Slot::plain(kind, part);
-            out.record(state, day, slot, tokens, 0, file, ts, copied);
+            out.record(state, day, slot, tokens, images.count, file, ts, copied);
         }
         Verdict::Skip(_) => out.stats.classifier_skipped += 1,
     }
