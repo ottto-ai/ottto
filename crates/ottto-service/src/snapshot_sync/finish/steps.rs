@@ -108,13 +108,9 @@ pub(in crate::snapshot_sync) fn fit_host_dispatch(
 // Count current activity even if the verdict is unchanged or nothing uploads.
 // Neither an older history page nor a future clock is evidence of new work.
 fn composition_activity(
-    source: SnapshotSource,
     snapshots: &[crate::snapshots::SnapshotItem],
     ceiling: OffsetDateTime,
 ) -> Option<OffsetDateTime> {
-    if ![SnapshotSource::ClaudeCode, SnapshotSource::Codex].contains(&source) {
-        return None;
-    }
     snapshots
         .iter()
         .filter_map(|item| {
@@ -276,7 +272,7 @@ pub(super) fn fold_local_evidence(
         source,
         env.upload_destination_namespace,
         support_dir,
-        || composition_activity(source, &scan_result.snapshots, OffsetDateTime::now_utc()),
+        || composition_activity(&scan_result.snapshots, OffsetDateTime::now_utc()),
     );
 
     // A scan completed even if the optional cache write failed or upload later fails.
@@ -750,42 +746,21 @@ fn record_backfill_completion(
 #[cfg(test)]
 mod activity_tests {
     use super::*;
-    use crate::snapshots::{start_verdict_store, SnapshotItem};
+    use crate::snapshots::SnapshotItem;
 
     #[test]
-    fn composition_uses_current_activity_even_when_the_start_verdict_is_unchanged() {
-        let support = crate::test_scratch::private_dir("composition-activity");
+    fn composition_takes_the_latest_activity_at_or_before_the_ceiling() {
         let now = OffsetDateTime::now_utc();
         let item = |at: OffsetDateTime| SnapshotItem {
-            source_session_id: "synthetic".into(),
             source_last_activity_at: Some(at.format(&Rfc3339).unwrap()),
             ..Default::default()
         };
-        let old = now - time::Duration::days(2);
-        let history = item(old);
-        let live = item(now);
-        let codex = SnapshotSource::Codex;
-        let record = |row: &SnapshotItem| {
-            start_verdict_store::record(
-                &support,
-                "here",
-                codex.api_slug(),
-                [row],
-                now.unix_timestamp(),
-            )
-            .unwrap()
-        };
-        assert!(record(&history) > 0);
-        assert_eq!(record(&live), 0);
+        let future = item(now + time::Duration::seconds(1));
         assert_eq!(
-            composition_activity(codex, std::slice::from_ref(&history), now),
-            Some(old)
+            composition_activity(std::slice::from_ref(&future), now),
+            None
         );
-        let rows = [live, history, item(now + time::Duration::seconds(1))];
-        assert_eq!(composition_activity(SnapshotSource::Pi, &rows, now), None);
-        for source in [SnapshotSource::ClaudeCode, codex] {
-            assert_eq!(composition_activity(source, &rows, now), Some(now));
-        }
-        std::fs::remove_dir_all(support).unwrap();
+        let rows = [item(now), item(now - time::Duration::days(2)), future];
+        assert_eq!(composition_activity(&rows, now), Some(now));
     }
 }
