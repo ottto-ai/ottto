@@ -437,7 +437,66 @@ fn shard_path(path: &Path, id: u16, generation: u64) -> PathBuf {
     path.with_extension(format!("s{id:03}.{generation}.zst"))
 }
 
+pub(super) type HandedShard = (u16, ShardRef, BTreeMap<String, Checkpoint>);
+
+/// Decoded shards a pass's commit saved, kept for the same pass's send so
+/// it need not read them back. Dropped with the pass; past the bound the
+/// send reads the file as before.
+#[derive(Default)]
+pub(super) struct Handed {
+    shards: BTreeMap<(String, u16), (ShardRef, BTreeMap<String, Checkpoint>)>,
+    bytes: usize,
+}
+
+const HANDED_BYTES: usize = 16 << 20;
+
+impl Handed {
+    /// Reserve room for one saved shard; false past the bound.
+    pub(super) fn reserve(&mut self, files: &BTreeMap<String, Checkpoint>) -> bool {
+        let bytes = files
+            .iter()
+            .map(|(key, cp)| key.len() + cp.accounted_bytes())
+            .sum::<usize>();
+        let fits = self.bytes + bytes <= HANDED_BYTES;
+        if fits {
+            self.bytes += bytes;
+        }
+        fits
+    }
+
+    /// Called once the scope is published: only committed shards are kept.
+    /// Each reference is the one saved with the files; a later rewrite of
+    /// that shard no longer matches it.
+    pub(super) fn keep(&mut self, scope_id: &str, saved: Vec<HandedShard>) {
+        for (id, reference, files) in saved {
+            self.shards
+                .insert((scope_id.to_owned(), id), (reference, files));
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl Scope {
+    /// `load_shard`, from the commit's copy while the manifest still names
+    /// the same file.
+    pub(super) fn load_handed(
+        &mut self,
+        path: &Path,
+        id: u16,
+        handed: &mut Handed,
+    ) -> Result<bool, ()> {
+        if let Some((reference, files)) = handed.shards.remove(&(self.scope_id.clone(), id))
+            && self.shards.get(&id) == Some(&reference)
+        {
+            self.files = files;
+            return Ok(true);
+        }
+        self.load_shard(path, id).map(|()| false)
+    }
+
     /// Only the shard selected by changed bytes is read.
     pub(super) fn load_shard(&mut self, path: &Path, id: u16) -> Result<(), ()> {
         if let Some(reference) = self.shards.get(&id) {

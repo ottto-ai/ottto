@@ -1344,7 +1344,7 @@ fn withheld_tools_merge_after_masking() {
 }
 
 use super::super::harvest::SourceStats;
-use super::super::scope::{save_scope, shard_id, GitScopeResolver, Scope};
+use super::super::scope::{save_scope, shard_id, GitScopeResolver, Handed, Scope};
 use super::super::upload::{UploadReceipt, Uploader};
 use crate::test_scratch::ScratchDir;
 use std::cell::Cell;
@@ -1478,6 +1478,7 @@ struct Example {
     index: Index,
     relay: Relay,
     now: OffsetDateTime,
+    handed: Handed,
 }
 
 fn info() -> ScopeInfo {
@@ -1530,6 +1531,7 @@ impl Example {
             index,
             relay,
             now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+            handed: Handed::default(),
         }
     }
 
@@ -1588,7 +1590,14 @@ impl Example {
                 .ack,
             );
         }
-        send(&run, SOURCE, &mut self.index, &mut target, &mut stats);
+        send(
+            &run,
+            SOURCE,
+            &mut self.index,
+            &mut target,
+            &mut self.handed,
+            &mut stats,
+        );
         (stats, target.details_enabled)
     }
 

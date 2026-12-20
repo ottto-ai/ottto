@@ -262,3 +262,31 @@ fn unreadable_shard_keeps_receipts_while_healthy_work_settles() {
         assert!(!e.index.owed_windows.contains(SCOPE));
     }
 }
+
+#[test]
+fn send_uses_the_committed_copy_only_while_the_manifest_names_it() {
+    let id = shard_id(KEY);
+    let path = |e: &Example| scope_path(&e.dir, SOURCE, SCOPE);
+    let committed = |e: &mut Example| {
+        let mut scope = super::super::super::scope::load_scope(&path(e), SOURCE, SCOPE)
+            .unwrap()
+            .unwrap();
+        scope.load_shard(&path(e), id).unwrap();
+        let mut files = scope.files.clone();
+        files.values_mut().next().unwrap().parse.counts[0].generation = 42;
+        e.handed
+            .keep(SCOPE, vec![(id, scope.shards[&id].clone(), files)]);
+    };
+
+    let mut e = Example::new(|r| r.generation = 41);
+    committed(&mut e);
+    assert_eq!(e.run(false).windows["shard_handed"], 1);
+    assert_eq!(e.relay.bodies[0]["units"][0]["generation"], 42);
+
+    // A later rewrite of the shard: the file is read, not the copy.
+    let mut e = Example::new(|r| r.generation = 41);
+    committed(&mut e);
+    edit_shard(&e, id, |r| r.generation = 43);
+    assert!(!e.run(false).windows.contains_key("shard_handed"));
+    assert_eq!(e.relay.bodies[0]["units"][0]["generation"], 43);
+}
