@@ -1142,12 +1142,21 @@ impl Record {
     pub(super) fn changed(&self, generation: u64) -> bool {
         self.units.values().any(|(rev, _)| *rev == generation)
     }
+
+    fn day_revisions(&self) -> impl Iterator<Item = (String, u64)> {
+        self.units.iter().map(|(day, (revision, _))| {
+            (
+                format!("{}/{}/{day}", self.destination, self.generation),
+                *revision,
+            )
+        })
+    }
+
     fn settled(&self, receipts: &BTreeMap<String, Receipt>) -> Option<u64> {
         let mut stale = 0;
-        for (day, (revision, _)) in &self.units {
-            let key = format!("{}/{}/{day}", self.destination, self.generation);
+        for (key, revision) in self.day_revisions() {
             let receipt = receipts.get(&key)?;
-            if !receipt.exact(*revision) {
+            if !receipt.exact(revision) {
                 return None;
             }
             stale += u64::from(receipt.stale);
@@ -1791,11 +1800,16 @@ fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckW
     ack.save(file)
 }
 
+struct RootDebt {
+    days: Vec<(String, u64)>,
+    successors: BTreeSet<u64>,
+}
+
 struct Delivery {
     ack: UploadAck,
     queue: Vec<(String, usize)>,
     owed: BTreeSet<u16>,
-    waiting: bool,
+    waiting: BTreeMap<u64, RootDebt>,
     dirty: bool,
 }
 
@@ -1828,7 +1842,6 @@ impl Projections {
             if receipt.exact(revision) {
                 continue;
             }
-            self.delivery.waiting |= blocked;
             if blocked
                 || record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
@@ -1884,6 +1897,7 @@ impl Sender<'_> {
         source: Source,
         id: &str,
         index: &Index,
+        released: Option<&BTreeSet<u64>>,
         stats: &mut SourceStats,
     ) -> Result<Delivery, ()> {
         let path = scope_path(&run.state_dir, source, id);
@@ -1931,7 +1945,7 @@ impl Sender<'_> {
                 ack,
                 queue: Vec::new(),
                 owed: BTreeSet::new(),
-                waiting: false,
+                waiting: BTreeMap::new(),
                 dirty: false,
             },
         };
@@ -1960,16 +1974,32 @@ impl Sender<'_> {
                 let mut roots = BTreeMap::new();
                 for r in &cp.parse.counts {
                     if r.start == 0 && r.settled(&staged.prior).is_none() {
-                        let g = roots
-                            .entry((&r.destination, &r.session))
-                            .or_insert(r.generation);
-                        *g = (*g).min(r.generation);
+                        let root = roots.entry((&r.destination, &r.session)).or_insert(r);
+                        if r.generation < root.generation {
+                            *root = r;
+                        }
                     }
                 }
                 for r in &cp.parse.counts {
-                    let blocked = roots
+                    let root = roots
                         .get(&(&r.destination, &r.session))
-                        .is_some_and(|g| *g < r.generation);
+                        .filter(|root| root.generation < r.generation);
+                    if let Some(root) = root
+                        && released.is_none()
+                        && r.settled(&staged.prior).is_none()
+                    {
+                        let debt = staged
+                            .delivery
+                            .waiting
+                            .entry(root.generation)
+                            .or_insert_with(|| RootDebt {
+                                days: root.day_revisions().collect(),
+                                successors: BTreeSet::new(),
+                            });
+                        debt.successors.insert(r.generation);
+                    }
+                    let blocked =
+                        root.is_some() || released.is_some_and(|ids| !ids.contains(&r.generation));
                     staged.stage(
                         self,
                         r,
@@ -2119,14 +2149,18 @@ pub(super) fn send(
         "units": []
     });
     let overhead = body.to_string().len();
-    let mut pending = index.owed_windows.clone();
-    let mut rechecked = BTreeSet::new();
-    while let Some(id) = pending.pop_first() {
+    let mut pending: BTreeMap<_, _> = index
+        .owed_windows
+        .iter()
+        .map(|id| (id.clone(), None))
+        .collect();
+    while let Some((id, released)) = pending.pop_first() {
         if index.quarantined_scopes.contains_key(&id) || index.initializing_windows.contains(&id) {
             continue;
         }
         stats.count("scopes_loaded", 1);
-        let Ok(mut delivery) = sender.prepare(run, source, &id, index, stats) else {
+        let Ok(mut delivery) = sender.prepare(run, source, &id, index, released.as_ref(), stats)
+        else {
             stats.count("scope_failed", 1);
             continue;
         };
@@ -2204,10 +2238,8 @@ pub(super) fn send(
                 break;
             }
         }
-        let mut answered_root = false;
         for (key, piece) in &delivery.queue {
             let receipt = &delivery.ack.windows[key];
-            answered_root |= receipt.zero_start && receipt.answered;
             if *piece == 0 && !receipt.answered {
                 delivery.owed.insert(receipt.shard?);
             }
@@ -2229,9 +2261,24 @@ pub(super) fn send(
                 }
             }
         }
-        // Recheck once after a durable root answer. Longer chains stay owed.
-        if delivery.waiting && answered_root && rechecked.insert(id.clone()) {
-            pending.insert(id.clone());
+        // Recheck only newly released successors, once per scope. Other
+        // incomplete attempts and longer chains stay owed for the next pass.
+        if released.is_none() && !delivery.waiting.is_empty() {
+            let mut ready = BTreeSet::new();
+            for debt in delivery.waiting.into_values() {
+                if debt.days.iter().all(|(key, revision)| {
+                    delivery
+                        .ack
+                        .windows
+                        .get(key)
+                        .is_some_and(|a| a.exact(*revision))
+                }) {
+                    ready.extend(debt.successors);
+                }
+            }
+            if !ready.is_empty() {
+                pending.insert(id.clone(), Some(ready));
+            }
         }
         index.window_masks.insert(id.clone(), gate.mask_stamp());
         if delivery.owed.is_empty() {

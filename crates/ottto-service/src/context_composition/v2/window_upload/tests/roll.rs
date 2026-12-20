@@ -839,3 +839,89 @@ fn removed_day_receipt_masks_definitions_and_keeps_pending_loads() {
     assert_eq!(r.extra_other_loads, 3);
     assert!(!json!(r.window).to_string().contains("private_"));
 }
+
+#[test]
+fn unrelated_root_answer_does_not_recheck_a_held_repair() {
+    let mut e = Example::new(|_| {});
+    let (_, mut state) = counted();
+    state.counts[0].generation = 10;
+    let mut repair = state.counts[0].clone();
+    repair.generation = 11;
+    repair.from_zero = false;
+    repair.start = 20;
+    state.counts.push(repair);
+    let mut other = state.counts[0].clone();
+    other.session = "another".into();
+    other.generation = 12;
+    state.counts.push(other);
+    rewrite_scope(&mut e, SCOPE, &state);
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":["invalid","stored"]}));
+    let stats = e.run(false);
+    assert_eq!(stats.windows["scopes_loaded"], 1);
+    assert_eq!(stats.windows["reservations"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert_eq!(e.relay.bodies[0]["units"][1]["generation"], 12);
+    assert!(e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn partial_root_answer_does_not_release_repair_or_retry_malformed_day() {
+    let mut e = Example::new(|_| {});
+    let (_, mut state) = counted();
+    let root = &mut state.counts[0];
+    root.generation = 10;
+    let mut repair = root.clone();
+    repair.generation = 11;
+    repair.from_zero = false;
+    repair.start = 20;
+    let mut day = rows(5000, 56);
+    day.day = 11;
+    root.units.insert(11, (1, day));
+    state.counts.push(repair);
+    rewrite_scope(&mut e, SCOPE, &state);
+    e.relay.replies.extend([
+        json!({"accepted":true,"results":["stored"]}),
+        json!({"accepted":true,"results":[]}),
+    ]);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["scopes_loaded"], 1);
+    assert_eq!(e.relay.bodies.len(), 2);
+    assert!(e.index.owed_windows.contains(SCOPE));
+    let retry = e.run(false);
+    assert_eq!(retry.windows["scopes_loaded"], 2);
+    assert_eq!(e.relay.bodies[2]["units"][0]["generation"], 10);
+    assert_eq!(e.relay.bodies[3]["units"][0]["generation"], 11);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn released_repair_does_not_repeat_an_unrelated_malformed_post() {
+    let mut e = Example::new(|_| {});
+    let (_, mut state) = counted();
+    state.counts[0].generation = 10;
+    let mut repair = state.counts[0].clone();
+    repair.generation = 11;
+    repair.from_zero = false;
+    repair.start = 20;
+    state.counts.push(repair);
+    let mut other = state.counts[0].clone();
+    other.session = "another".into();
+    other.generation = 12;
+    other.units.insert(10, (1, rows(5000, 56)));
+    state.counts.push(other);
+    rewrite_scope(&mut e, SCOPE, &state);
+    e.relay.replies.extend([
+        json!({"accepted":true,"results":["stored"]}),
+        json!({"accepted":true,"results":[]}),
+    ]);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["scopes_loaded"], 2);
+    assert_eq!(e.relay.bodies.len(), 3);
+    assert_eq!(e.relay.bodies[2]["units"][0]["generation"], 11);
+    assert!(e.index.owed_windows.contains(SCOPE));
+    e.run(false);
+    assert_eq!(e.relay.bodies[3]["units"][0]["generation"], 12);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
