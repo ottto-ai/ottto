@@ -813,3 +813,28 @@ fn rollback_after_one_higher_piece_cannot_reuse_legacy_split_cache() {
     assert_eq!(prior["wire_revision"], 7);
     assert_eq!(prior["answered"], false);
 }
+
+#[test]
+fn removed_day_receipt_masks_definitions_and_keeps_pending_loads() {
+    let (_, mut state) = enabled();
+    let r = &mut state.counts[0];
+    r.extra_other_loads = 2;
+    r.window
+        .as_mut()
+        .unwrap()
+        .tool_list([("private_one".into(), 1), ("private_two".into(), 2)]);
+    let mut ack = UploadAck::default();
+    ack.windows.insert(
+        format!("a/{}/10", r.generation),
+        Receipt {
+            withheld: true,
+            answered: true,
+            revision: 1,
+            ..Default::default()
+        },
+    );
+    assert!(r.inherit_mask(&ack.windows).unwrap());
+    assert!(!r.inherit_mask(&ack.windows).unwrap());
+    assert_eq!(r.extra_other_loads, 3);
+    assert!(!json!(r.window).to_string().contains("private_"));
+}

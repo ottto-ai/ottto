@@ -1095,18 +1095,40 @@ impl Record {
         {
             return Ok(false);
         }
+        self.withhold()?;
+        self.labels_on_since = stamp;
+        self.labels_confirmed_at = gate.labels_confirmed_at;
+        Ok(true)
+    }
+
+    // Older senders could withhold only in a receipt, even for a day
+    // already cleared from this record. Migrate before changing its key.
+    pub(super) fn inherit_mask(&mut self, receipts: &BTreeMap<String, Receipt>) -> Result<bool> {
+        let prefix = format!("{}/{}/", self.destination, self.generation);
+        if self.withheld
+            || !receipts
+                .range(prefix.clone()..)
+                .take_while(|(id, _)| id.starts_with(&prefix))
+                .any(|(_, a)| a.withheld)
+        {
+            return Ok(false);
+        }
+        self.withhold()?;
+        Ok(true)
+    }
+
+    fn withhold(&mut self) -> Result<()> {
         if !self.withheld {
             if let Some(window) = &mut self.window {
-                self.extra_other_loads = mask_window(window)?;
+                self.extra_other_loads =
+                    self.extra_other_loads.saturating_add(mask_window(window)?);
             }
             for (_, sums) in self.units.values_mut() {
                 *sums = masked_sums(sums);
             }
             self.withheld = true;
         }
-        self.labels_on_since = stamp;
-        self.labels_confirmed_at = gate.labels_confirmed_at;
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn changed(&self, generation: u64) -> bool {
@@ -1919,6 +1941,7 @@ impl Sender<'_> {
             for (key, cp) in &mut scope.files {
                 self.gate.erase(&mut cp.parse.counts);
                 for record in &mut cp.parse.counts {
+                    masked |= record.inherit_mask(&staged.prior).map_err(|_| ())?;
                     if changed {
                         masked |= record.apply_labels(&index.gate).map_err(|_| ())?;
                     }

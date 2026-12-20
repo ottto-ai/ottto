@@ -833,6 +833,7 @@ fn process_scope(
             for r in &mut cp.parse.counts {
                 let saved =
                     ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
+                changed |= r.inherit_mask(&saved.windows).ok()?;
                 if let Some(n) = index.roll(r, saved, now) {
                     rolled.insert(r.generation, n);
                     changed = true;

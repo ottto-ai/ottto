@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use window_upload::Reply;
 
 mod ordering;
+mod recovery;
 
 const SOURCE: Source = Source::Claude;
 const KEY: &str = "session.jsonl";
