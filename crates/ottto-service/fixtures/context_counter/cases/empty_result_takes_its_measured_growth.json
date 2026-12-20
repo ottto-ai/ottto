@@ -1,4 +1,6 @@
 {
+ "format": 1,
+ "counting_version": 1,
  "about": "A result of length 0 still takes the growth measured after it: nothing is left unplaced.",
  "events": [
   {

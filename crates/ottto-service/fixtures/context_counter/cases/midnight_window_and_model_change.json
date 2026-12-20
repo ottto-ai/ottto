@@ -1,4 +1,6 @@
 {
+ "format": 1,
+ "counting_version": 1,
  "about": "One window over UTC midnight with a model change: rows on both days carry the window's one start time; reads follow the request that read.",
  "events": [
   {
