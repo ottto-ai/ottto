@@ -2213,7 +2213,11 @@ impl SessionStartState {
         // Only beside a start that is sent without them: neither a chart
         // position, a token field nor roster-only evidence makes one.
         if start != SnapshotSessionStart::default() {
-            start.instruction_files = Some(InstructionFiles::pending(instructions));
+            // An attachment or a prelude is evidence about instructions.
+            // Leave starts with neither (including version-only starts) alone.
+            if self.instruction_load_cut.is_some() || self.codex_prelude.is_some() {
+                start.instruction_files = Some(InstructionFiles::pending(instructions));
+            }
             // A later build's sealed start, kept opaque, is that build's to
             // state: this build sends no token field for it.
             if method == CODEX_PARTS_METHOD && self.codex_sealed_start.is_none() {

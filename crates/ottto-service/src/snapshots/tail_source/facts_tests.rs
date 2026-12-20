@@ -472,10 +472,11 @@ fn previous_opening_reader_reuses_a_start_with_instruction_files() {
         panic!("expected an intact checkpoint")
     };
     let (acc, _, _) = taken.state.finish_view();
-    let mut start = acc
+    // The saved view precedes the response fold that fills opening counts.
+    let mut restored = acc.clone();
+    restored.finalize_claude_responses();
+    let mut start = restored
         .session_start
-        .as_ref()
-        .clone()
         .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
         .unwrap();
     start.apply_upload_policy(true, true);
