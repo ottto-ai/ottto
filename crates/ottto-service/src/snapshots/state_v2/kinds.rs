@@ -4,6 +4,8 @@ use super::*;
 use anyhow::{bail, ensure, Context};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const RETIRED_DIGEST: [u8; 32] = [0; 32];
+
 #[derive(Default)]
 pub(super) struct KindCx {
     pub(super) binding: Option<super::super::scan_index_persistence::Binding>,
@@ -107,7 +109,7 @@ pub(super) fn baseline(index: &ScanIndex, cx: &mut KindCx) -> Result<Baseline> {
     stored.extend(
         std::mem::take(&mut cx.retired)
             .into_iter()
-            .map(|key| (key, [0; 32])),
+            .map(|key| (key, RETIRED_DIGEST)),
     );
     Ok(Baseline {
         generation: index.generation,

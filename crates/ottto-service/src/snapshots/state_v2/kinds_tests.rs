@@ -1907,44 +1907,133 @@ fn interrupted_purge_save_keeps_rows() {
 }
 
 #[test]
-fn retiring_unreadable_rows_fails_the_save_atomically() {
+fn retirement_removes_unreadable_rows_and_preserves_live_rows() {
     if !crate::test_isolation::run_here() {
         return;
     }
-    for (kind, raw, error) in [
-        (
-            "proof.usage",
-            br#"{"legacy_excluded_request_id_hashes":{"member":{"$request_set":"invalid"}}}"#
-                .as_slice(),
-            "state_v2_shared_reference",
-        ),
-        ("refusal.authority", b"\xff", "state_v2_value_codec"),
+    for (kind, raw) in [
+        ("proof.usage", b"\xff".as_slice()),
+        ("refusal.authority", b"\xff"),
+        ("refusal.authority", b"{"),
     ] {
         let (_scratch, mut db) = Scratch::live_store();
         commit_populate(&mut db, &fixture());
-        let old = seed_retired_rows(&mut db, true);
+        let (mut expected, _) = hydrate(&mut db, Scratch::binding()).unwrap();
         let bad = mapper::key(kind, "synthetic-unreadable", 1).unwrap();
         let mut tx = db.begin(TxnMode::Write).unwrap();
-        let before = tx
-            .put(RowInput {
-                key: &bad,
-                fixed: &Fixed::None,
-                value_version: 1,
-                value: raw,
-            })
-            .unwrap();
-        assert_eq!(tx.commit(2, 3), DurableCommitOutcome::Committed(3));
-        let failure = purge(&mut db, Scratch::binding()).unwrap_err();
-        assert!(format!("{failure:#}").contains(error), "{failure:#}");
-        let (restored, _) = hydrate(&mut db, Scratch::binding()).unwrap();
-        assert_eq!(restored.generation, 3);
-        assert_eq!(present(&mut db, &old), old.len());
+        tx.put(RowInput {
+            key: &bad,
+            fixed: &Fixed::None,
+            value_version: 1,
+            value: raw,
+        })
+        .unwrap();
+        assert_eq!(tx.commit(1, 2), DurableCommitOutcome::Committed(2));
+        purge(&mut db, Scratch::binding()).unwrap();
+        assert_eq!(sqlite::erasure_marks_for_test(&db), 1);
         let mut tx = db.begin(TxnMode::Read).unwrap();
-        assert_eq!(tx.get(&bad).unwrap(), Some(before));
-        let witness = mapper::key("proof.usage", CO_OWNER, 1).unwrap();
-        let sets = referenced_sets(&mut tx, &witness);
-        assert_eq!(set_refs(&mut tx, &sets[0]), Some(5));
+        assert!(tx.get(&bad).unwrap().is_none());
+        drop(tx);
+        expected.generation = 3;
+        assert_persisted(&mut db, &expected);
+        db.validate_references().unwrap();
+        purge(&mut db, Scratch::binding()).unwrap();
+        expected.generation = 4;
+        assert_persisted(&mut db, &expected);
     }
+}
+
+#[test]
+fn retired_witness_releases_valid_sets_beside_invalid_and_live_references() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let (_scratch, mut db) = Scratch::live_store();
+    commit_populate(&mut db, &fixture());
+    let (mut expected, _) = hydrate(&mut db, Scratch::binding()).unwrap();
+    let old = seed_retired_rows(&mut db, true);
+    let witness = mapper::key("proof.usage", "synthetic-unreadable", 1).unwrap();
+    let census = mapper::key("file.census", "synthetic-file", 1).unwrap();
+    let mut tx = db.begin(TxnMode::Write).unwrap();
+    let sets = referenced_sets(&mut tx, &census);
+    let [RowKey::RequestSet(live)] = sets.as_slice() else {
+        panic!("expected one live census set")
+    };
+    let before = tx.get(&sets[0]).unwrap().unwrap();
+    let (valid, created) =
+        interning::resolve(&mut tx, "requests", &serde_json::json!(["unique"])).unwrap();
+    assert!(created);
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "legacy_excluded_request_id_hashes": {
+            "invalid": {"$request_set":"invalid"},
+            "missing": {"$request_set":i64::MAX},
+            "wrong_class": {"$request_set":live},
+            "valid": {"$request_set":valid}
+        }
+    }))
+    .unwrap();
+    tx.put(RowInput {
+        key: &witness,
+        fixed: &Fixed::None,
+        value_version: 1,
+        value: &raw,
+    })
+    .unwrap();
+    assert_eq!(tx.commit(2, 3), DurableCommitOutcome::Committed(3));
+    purge(&mut db, Scratch::binding()).unwrap();
+    let mut tx = db.begin(TxnMode::Read).unwrap();
+    assert!(tx.get(&witness).unwrap().is_none());
+    assert_eq!(tx.get(&sets[0]).unwrap(), Some(before));
+    assert_eq!(set_refs(&mut tx, &RowKey::RequestSet(valid)), None);
+    drop(tx);
+    assert_eq!(present(&mut db, &old), 0);
+    expected.generation = 4;
+    assert_persisted(&mut db, &expected);
+    db.validate_references().unwrap();
+}
+
+#[test]
+fn removing_a_live_census_row_still_requires_valid_references() {
+    let (_scratch, mut db) = Scratch::store();
+    let mut tx = db.begin(TxnMode::Write).unwrap();
+    let key = mapper::key("file.census", "synthetic-file", 1).unwrap();
+    let header = tx
+        .put(RowInput {
+            key: &key,
+            fixed: &Fixed::None,
+            value_version: 1,
+            value: br#"{"b":{"$request_set":"invalid"}}"#,
+        })
+        .unwrap();
+    let error = mapper::remove(&mut tx, &key).unwrap_err();
+    assert!(format!("{error:#}").contains("state_v2_shared_reference"));
+    assert_eq!(tx.get(&key).unwrap(), Some(header));
+}
+
+#[test]
+fn unreadable_retired_roots_are_replaced_with_empty_counts() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let (_scratch, mut db) = Scratch::live_store();
+    commit_populate(&mut db, &fixture());
+    let roots = ["proof.usage", "refusal.authority"].map(|kind| mapper::key(kind, "", 0).unwrap());
+    for key in &roots {
+        sqlite::add_extra_part_for_test(&db, key);
+    }
+    purge(&mut db, Scratch::binding()).unwrap();
+    let mut tx = db.begin(TxnMode::Read).unwrap();
+    for key in &roots {
+        let h = tx.get(key).unwrap().unwrap();
+        assert_eq!(mapper::bytes(&mut tx, &h).unwrap(), b"0");
+    }
+    drop(tx);
+    db.audit_headers().unwrap();
+    assert!(hydrate(&mut db, Scratch::binding())
+        .unwrap()
+        .1
+        .retired
+        .is_empty());
 }
 
 /// [format] Raw holds of the retired usage-pending and family account

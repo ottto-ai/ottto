@@ -365,8 +365,68 @@ pub(super) fn put<T: Serialize + ?Sized>(
         value: &encoded,
     })
 }
+// A retired value can be unreadable. Storage failures still abort the save.
+pub(super) fn retired_value<T>(value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.is::<rusqlite::Error>() => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+// Retired shared rows store a map of member names to request sets. Recover
+// each readable reference independently. Never decrement a live census set
+// just because a damaged historical row names its id.
+fn release_retired_sets(tx: &mut dyn Transaction, h: &Header, kind: &str) -> Result<()> {
+    let Some((field, class)) = shared(kind) else {
+        return Ok(());
+    };
+    let Some(json) = retired_value(expanded(tx, h))? else {
+        return Ok(());
+    };
+    let Ok(value) = serde_json::from_slice::<Json>(&json) else {
+        return Ok(());
+    };
+    drop(json);
+    let Some(members) = value.get(field).and_then(Json::as_object) else {
+        return Ok(());
+    };
+    let mut counts = BTreeMap::<u64, u64>::new();
+    for set in members.values().filter_map(id) {
+        *counts.entry(set).or_default() += 1;
+    }
+    drop(value);
+    for (set, count) in counts {
+        let key = RowKey::RequestSet(set);
+        if admit_key(&key).is_err() {
+            continue;
+        }
+        let Some(Header {
+            fixed: Fixed::RequestSet { refs, .. },
+            ..
+        }) = tx.get(&key)?
+        else {
+            continue;
+        };
+        if retired_value(interning::read(tx, class, set))?.is_some() {
+            tx.adjust_refs(&key, -(count.min(refs) as i64))?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn remove(tx: &mut dyn Transaction, key: &RowKey) -> Result<()> {
     if let Some(h) = tx.get(key)? {
+        if let Some(kind) = record_kind(key).filter(|kind| catalogue::retired(kind)) {
+            // The discarded value may contain private strings. Require the
+            // physical purge without asking path extraction to decode it.
+            tx.mark_erasure(false)?;
+            if matches!(key, RowKey::Record { position, .. } if *position > 0) {
+                release_retired_sets(tx, &h, kind)?;
+            }
+            tx.delete(key)?;
+            return Ok(());
+        }
         let raw = bytes(tx, &h)?;
         let mut refs = Vec::new();
         references(&h, &codec::Bytes(&raw), &mut |r| {
@@ -679,13 +739,6 @@ pub(super) fn references(
         return Ok(());
     };
     if shared(kind.name()).is_none() {
-        if kind.name() == "refusal.authority" {
-            // Validate the discarded JSON even when path extraction can skip it
-            // because this transaction already records an erasure.
-            let bytes = codec::capture(value, value_cap(&h.key))?;
-            let json = codec::expand(&bytes, value_cap(&h.key))?;
-            serde_json::from_slice::<&serde_json::value::RawValue>(&json)?;
-        }
         return Ok(());
     }
     let bytes = codec::capture(value, value_cap(&h.key))?;

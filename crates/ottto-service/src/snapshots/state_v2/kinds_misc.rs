@@ -65,7 +65,9 @@ pub(super) fn empty_compatibility_root(tx: &mut dyn Transaction, h: &Header) -> 
     let Some(expected) = compatibility_root_value(&h.key) else {
         return Ok(false);
     };
-    Ok(h.len == expected.len() as u64 && mapper::bytes(tx, h)? == expected)
+    // An unreadable count is dirty too. The next save replaces it with zero.
+    Ok(h.len == expected.len() as u64
+        && mapper::retired_value(mapper::bytes(tx, h))?.as_deref() == Some(expected))
 }
 #[derive(Serialize, Deserialize, Default)]
 struct HoldMetadata {
@@ -301,7 +303,13 @@ pub(super) fn rows(index: &ScanIndex, rows: &mut mapper::Rows<'_>, cx: &mut Kind
     scan_index_fields!(each save);
     for &(kind, empty) in COMPATIBILITY_ROOTS {
         let value: &serde_json::value::RawValue = serde_json::from_slice(empty)?;
-        rows.put(mapper::key(kind, "", 0)?, value)?;
+        let key = mapper::key(kind, "", 0)?;
+        // Delete a dirty retired root first. An ordinary overwrite checks the
+        // old bytes, which could prevent repair of a corrupt count forever.
+        if rows.old.get(&key) == Some(&kinds::RETIRED_DIGEST) {
+            mapper::remove(rows.tx()?, &key)?;
+        }
+        rows.put(key, value)?;
     }
     write_holds(index, rows)?;
     rows.raw(
