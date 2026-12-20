@@ -789,7 +789,7 @@ impl<'a> Page<'a> {
         // One keyed read per listed file; an absent head is `None`.
         let head = match state_v2::load_head(index, &key, u32::MAX) {
             Ok(head) => head,
-            Err(_) => return self.count(index, listing.path, key, FileDebt::UNKNOWN, false),
+            Err(_) => return self.count(index, key, FileDebt::UNKNOWN, false),
         };
         let touched = head
             .as_ref()
@@ -798,7 +798,7 @@ impl<'a> Page<'a> {
         let committed = match &head {
             Some(head) => match revisions(index, &key, head) {
                 Some(committed) => committed,
-                None => return self.count(index, listing.path, key, FileDebt::UNKNOWN, false),
+                None => return self.count(index, key, FileDebt::UNKNOWN, false),
             },
             None => BTreeMap::new(),
         };
@@ -832,7 +832,7 @@ impl<'a> Page<'a> {
             let mut debt = FileDebt::of(&plan.owed);
             debt.listed = debt.owed && listed_history_held(index, &key, &listing);
             if index.files.contains_key(&key) {
-                self.count(index, listing.path, key, debt, live.evidence.is_some());
+                self.count(index, key, debt, live.evidence.is_some());
             } else {
                 // Possibly a path carry's destination: counted at the page's end.
                 self.unindexed.push((listing.path.to_path_buf(), debt));
@@ -840,24 +840,13 @@ impl<'a> Page<'a> {
         }
     }
 
-    fn count(
-        &mut self,
-        index: &ScanIndex,
-        path: &Path,
-        key: String,
-        debt: FileDebt,
-        no_upload_required: bool,
-    ) {
+    fn count(&mut self, index: &ScanIndex, key: String, debt: FileDebt, no_upload_required: bool) {
         // The one never-indexed count, for every ordinary input encoding.
         let never_indexed = debt.owed && !index.files.contains_key(&key);
         let walk = &mut self.fold.debt;
         walk.sums.never_indexed_files += u64::from(never_indexed);
         walk.sums.add(debt, self.now_ms);
         walk.sums.no_upload_required_files += u64::from(no_upload_required);
-        if debt.owed && index.authority_terminal_member(path) {
-            let age_ms = debt.earliest.map_or(0, |at| self.now_ms.saturating_sub(at));
-            self.fold.authority_terminal_file(age_ms / 1000);
-        }
     }
 
     /// The page's end: its observations are staged for the next save, then
@@ -889,7 +878,7 @@ impl<'a> Page<'a> {
             } else {
                 debt
             };
-            self.count(index, &path, key, debt, false);
+            self.count(index, key, debt, false);
         }
         let Self {
             route,

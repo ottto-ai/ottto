@@ -224,7 +224,7 @@ fn schedule_claude_twins(
     // Only a twin this page reads pulls its family in: every walk meets
     // each settled twin too, and pulling its family then re-read the
     // family on every walk (observed: 8 files and one upload batch per
-    // walk). Outside the authority preflight a candidate still carries
+    // walk). A candidate still carries
     // its sidecar digest in the scan fingerprint slot, so each twin is
     // identified on a copy first: one more open per twin candidate. A
     // twin that cannot be identified pulls its family in, as before.
@@ -1327,43 +1327,8 @@ impl OwnedSourceScan {
         let residue_index_keys = BTreeSet::new();
         let settled_residue_index_keys = BTreeSet::new();
         let pending_finalization = Vec::new();
-        let claude_authority_preflight = source == SnapshotSource::ClaudeCode
-            && !index.claude_usage_authority_quarantine.is_empty();
-        let mut identified_candidates = if claude_authority_preflight {
-            files
-                .into_iter()
-                .filter_map(|candidate| {
-                    open_and_identify_scan_candidate_at(
-                        source,
-                        candidate,
-                        &mut census,
-                        CandidateWindow {
-                            census_unix_seconds,
-                            backfill_window_days,
-                            retention: discovery_retention!(
-                                index,
-                                &resource_probe.discovery_growth
-                            ),
-                            growth: sampled_audit::growth_active(index)
-                                .then_some(&index.v2().growth_retention),
-                        },
-                    )
-                    .map(|(candidate, _)| candidate)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            files
-        };
-        let mut forced_claude_family_reparses = if source == SnapshotSource::ClaudeCode {
-            identified_candidates
-                .iter()
-                .filter_map(|candidate| {
-                    index.claude_usage_authority_candidate_requires_family_reparse(candidate)
-                })
-                .collect::<BTreeSet<_>>()
-        } else {
-            BTreeSet::new()
-        };
+        let mut identified_candidates = files;
+        let mut forced_claude_family_reparses = BTreeSet::new();
         let claude_family_membership_is_authoritative = source == SnapshotSource::ClaudeCode
             && index.traversal.as_ref().is_some_and(|traversal| {
                 traversal.pending_directories.is_empty()
@@ -1372,42 +1337,6 @@ impl OwnedSourceScan {
                     && traversal.counts.unreadable_path_count == 0
                     && traversal.counts.disappeared_file_count == 0
             });
-        // The map's only consumer is the quarantine loop below.
-        if claude_family_membership_is_authoritative
-            && !index.claude_usage_authority_quarantine.is_empty()
-        {
-            let current_members_by_root = index
-                .traversal
-                .as_ref()
-                .into_iter()
-                .flat_map(|traversal| traversal.observed_index_keys.iter())
-                .filter_map(|index_key| claude_index_path_family_member(Path::new(index_key)))
-                .fold(
-                    BTreeMap::<String, BTreeSet<String>>::new(),
-                    |mut by_root, (root_session_id, source_session_id)| {
-                        by_root
-                            .entry(root_session_id)
-                            .or_default()
-                            .insert(source_session_id);
-                        by_root
-                    },
-                );
-            for (root_session_id, record) in &index.claude_usage_authority_quarantine {
-                let current_members = current_members_by_root
-                    .get(root_session_id)
-                    .cloned()
-                    .unwrap_or_default();
-                if current_members
-                    != record
-                        .member_source_file_fingerprints
-                        .keys()
-                        .cloned()
-                        .collect()
-                {
-                    forced_claude_family_reparses.insert(root_session_id.clone());
-                }
-            }
-        }
         let claude_twin_groups = std::cell::OnceCell::new();
         let facts = FamilyFacts {
             source,

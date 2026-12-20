@@ -51,10 +51,14 @@ pub(crate) use self::apply::{
     apply, apply_grouped, apply_timed, apply_with_accepted_for_test,
     apply_with_reserved_bytes_for_test, CURRENT_KNOWN, CURRENT_UNKNOWN,
 };
-pub(crate) use self::scan::{apply_scan_page, owner_root, RequestSink};
+pub(in crate::snapshots) use self::scan::inventory_digest;
+#[cfg(test)]
+pub(in crate::snapshots) use self::scan::Request;
+#[cfg(test)]
+pub(crate) use self::scan::RequestSink;
+pub(crate) use self::scan::{apply_scan_page, owner_root};
 #[cfg(test)]
 pub(crate) use self::scan::{apply_scan_page as apply_scan, ScanOutcome};
-pub(in crate::snapshots) use self::scan::{inventory_digest, Request};
 
 mod accepted;
 mod budget;

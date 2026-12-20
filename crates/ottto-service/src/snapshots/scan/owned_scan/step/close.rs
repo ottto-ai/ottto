@@ -375,15 +375,7 @@ impl OwnedSourceScan {
             && reconciliation_complete;
         let needs_clean_followup =
             raw_census_complete && self.index.bounded_sweep_had_unsettled_upload;
-        // Path-(a) bridge: RetryPending authority debt no longer marks
-        // the sweep, but it still withholds the ordinary census (and so
-        // its complete fold and upload-context adoption), as the mark
-        // did. It owes no clean follow-up of its own.
-        let authority_debt_withholds_census = raw_census_complete
-            && self.source == SnapshotSource::ClaudeCode
-            && self.index.claude_usage_authority_pending_count() > 0;
-        let census_complete =
-            raw_census_complete && !needs_clean_followup && !authority_debt_withholds_census;
+        let census_complete = raw_census_complete && !needs_clean_followup;
         let reconciliation_pending = traversal_discovery_done
             && traversal_healthy
             && clean_frozen_generation

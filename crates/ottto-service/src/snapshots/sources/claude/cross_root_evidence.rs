@@ -92,10 +92,6 @@ impl EvidenceScope {
             .collect()
     }
 
-    /// `kept`: the page's own roots, read with their witnesses' legacy owners
-    /// and named fork parents. `api`: the page's API read, by root. One census
-    /// walk over every folder, with no deadline (in memory, no I/O), adds the
-    /// holders of the page requests that have no API row of their own.
     pub(crate) fn of_page(
         items: &[SnapshotItem],
         index: &ScanIndex,
@@ -107,11 +103,6 @@ impl EvidenceScope {
             roots: kept.clone(),
             ..Self::default()
         };
-        scope.roots.extend(
-            kept.iter()
-                .filter_map(|root| index.claude_usage_family_witnesses.get(root))
-                .flat_map(|witness| witness.legacy_owner_roots.iter().cloned()),
-        );
         for (root, parent) in fork_parents {
             scope.roots.insert(parent.clone());
             scope.parents.entry(root).or_default().insert(parent);

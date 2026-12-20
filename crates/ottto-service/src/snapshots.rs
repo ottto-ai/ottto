@@ -155,8 +155,6 @@ pub(crate) mod scan_index_persistence;
 pub(crate) mod state_v2;
 #[cfg(test)]
 pub(crate) use tests::claude_request_account_mixed_fixture;
-#[cfg(test)]
-pub(crate) use tests::output as claude_request_account_output;
 mod codex_compressed_input;
 mod codex_rollout_carry;
 pub(crate) use sources::codex::sqlite_read as codex_sqlite_read;
@@ -378,9 +376,7 @@ pub(crate) use wire::{
 };
 use wire::{
     default_true, is_false, is_zero_u16, is_zero_u64, is_zero_u8, SnapshotItemWire,
-    CLAUDE_ATTRIBUTION_SELECTOR_KEYS, CLAUDE_USAGE_AUTHORITY_CORRECTION_CONTRACT_VERSION,
-    CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION, CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS,
-    FILE_CONTENT_SAMPLE_BYTES, MAX_CLAUDE_USAGE_AUTHORITY_FAILURES, MAX_MODEL_USAGE_ROWS,
+    CLAUDE_ATTRIBUTION_SELECTOR_KEYS, FILE_CONTENT_SAMPLE_BYTES, MAX_MODEL_USAGE_ROWS,
     MAX_SESSION_ARTIFACTS, MAX_TOOL_USAGE_NAMES, MAX_TOOL_USAGE_NAME_LENGTH, ROW_BILLING_FIELDS,
     SCAN_INDEX_SCHEMA_VERSION, SNAPSHOT_ACCEPTED_LEDGER_VERSION,
 };
@@ -392,6 +388,12 @@ pub use wire::{
     SnapshotSource, SnapshotToolUsage, SnapshotUsageBucket, SNAPSHOT_CONTENT_HASH_EPOCH,
     SNAPSHOT_MANIFEST_CONTRACT_VERSION, SNAPSHOT_MANIFEST_SCOPE,
     SNAPSHOT_QUARANTINE_CONTRACT_VERSION, SNAPSHOT_QUARANTINE_RETRY_SECONDS,
+};
+#[cfg(test)]
+use wire::{
+    CLAUDE_USAGE_AUTHORITY_CORRECTION_CONTRACT_VERSION,
+    CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION, CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS,
+    MAX_CLAUDE_USAGE_AUTHORITY_FAILURES,
 };
 
 pub(crate) use discovery::traversal::state::begin_source_pass;
@@ -413,10 +415,8 @@ use scan_index::serde_lenient::deserialize_lenient_default;
 #[cfg(test)]
 pub use scan_index::snapshot_quarantine_record;
 use scan_index::{
-    claude_terminal_predates_e2, codex_protected_owner,
-    initial_claude_usage_authority_failure_count, snapshot_quarantine_deadline_is_bounded_at,
-    valid_codex_protected_owner, ClaudeUsageAuthorityQuarantineDisposition,
-    ClaudeUsageAuthorityQuarantineRecord, ClaudeUsageFamilyWitness, SessionAccountBinding,
+    codex_protected_owner, snapshot_quarantine_deadline_is_bounded_at, valid_codex_protected_owner,
+    ClaudeUsageAuthorityQuarantineDisposition, SessionAccountBinding,
 };
 pub(crate) use scan_index::{
     quarantine_context_only_changed, snapshot_quarantine_deadline_is_bounded,
@@ -426,6 +426,8 @@ pub use scan_index::{
     snapshot_quarantine_witness, ScanIndex, SnapshotQuarantineDisposition,
     SnapshotQuarantineRecord, SnapshotQuarantineWitness,
 };
+#[cfg(test)]
+use scan_index::{ClaudeUsageAuthorityQuarantineRecord, ClaudeUsageFamilyWitness};
 
 #[cfg(test)]
 pub(crate) use upload::finalize::snapshot_item_wire_size;
@@ -437,13 +439,7 @@ pub(crate) use upload::finalize::{
     prepare_codex_recovery_diagnostics, record_lineage_parentless_while_incomplete,
 };
 
-use sources::claude::census::authority_proof_correction::{
-    claude_authority_record_contract_is_valid, count_claude_authority_unwitnessed_demotion,
-    ClaudeAuthorityProofCorrection,
-};
-pub(crate) use sources::claude::census::authority_proof_correction::{
-    ClaudeCutoffCorrectionCandidate, ClaudeProofBodyDrains, ClaudeProofCorrectionCandidate,
-};
+use sources::claude::census::authority_proof_correction::ClaudeAuthorityProofCorrection;
 include!("snapshots/load_containment.rs");
 
 mod lenient_decode;
@@ -452,17 +448,15 @@ mod lenient_decode_tests;
 #[cfg(test)]
 pub(crate) use upload::terminal_contract_retry;
 
-#[cfg(test)]
-pub(crate) use sources::claude::census::authority::ClaudeAuthorityRecordForTest;
 pub use sources::claude::census::authority::ClaudeUsageAuthorityDisposition;
 use sources::claude::census::authority::{
-    claude_index_file_body_accepted, claude_usage_authority_deadline_is_bounded,
-    claude_usage_authority_preserves_pending, claude_usage_authority_retry_deadline,
-    claude_usage_family_witness_fingerprint, ClaudeTranscriptUsageOccurrenceWitness,
-    ProvenClaudeUsageFamily, MAX_CLAUDE_ACCOUNT_DEFERRED_HOLDS,
+    claude_index_file_body_accepted, MAX_CLAUDE_ACCOUNT_DEFERRED_HOLDS,
 };
 #[cfg(test)]
-use sources::claude::census::authority::{sha256_hex_is_well_formed, ClaudePostureAdmission};
+use sources::claude::census::authority::{
+    claude_usage_family_witness_fingerprint, ClaudePostureAdmission,
+    ClaudeTranscriptUsageOccurrenceWitness,
+};
 
 // Coverage requires a non-quarantined body ACK, not a refusal checkpoint.
 fn codex_index_file_body_accepted(index: &ScanIndex, key: &str, entry: &ScanIndexEntry) -> bool {
@@ -472,8 +466,6 @@ fn codex_index_file_body_accepted(index: &ScanIndex, key: &str, entry: &ScanInde
 
 #[derive(Debug, Clone)]
 struct ReducedClaudeUsageLedger<R = crate::claude_local_otel::ClaudeLocalOtelEvidence> {
-    evidence_fingerprint: String,
-    assigned_request_id_hashes: BTreeMap<String, BTreeSet<String>>,
     rows_by_member: BTreeMap<String, Vec<R>>,
 }
 
@@ -862,10 +854,6 @@ pub use sources::claude::census::reported_usage::apply_claude_reported_usage_wit
 pub use sources::claude::census::reported_usage::{
     apply_claude_effort_evidence, apply_claude_effort_evidence_with_index,
 };
-#[cfg(test)]
-pub(crate) use sources::claude::census::reported_usage::{
-    apply_claude_reported_usage_to_scan_with_identity, apply_claude_reported_usage_with_identity,
-};
 pub(crate) use sources::claude::census::reported_usage::{
     apply_claude_reported_usage_to_scan_with_rows, ClaudeEvidenceRows,
 };
@@ -887,19 +875,13 @@ pub(crate) fn write_claude_reemission_list_for_test(support_dir: &Path, roots: &
 }
 
 use sources::claude::census::usage_ledger::{
-    classify_claude_legacy_request_owners, claude_api_cache_creation, claude_api_reasoning_matches,
-    claude_snapshot_request_id_hashes, claude_trace_owner_session_id,
-    reconstruct_claude_usage_family, serialized_json_digest,
+    claude_api_cache_creation, claude_api_reasoning_matches, claude_snapshot_request_id_hashes,
+    claude_trace_owner_session_id, serialized_json_digest,
 };
 pub(crate) use sources::claude::census::usage_ledger::{
     claude_api_cache_creation_rejection_count, claude_api_evidence_fingerprint_is_valid,
     claude_api_matches_transcript_occurrence, claude_trace_evidence_fingerprint_is_valid,
     validate_claude_api_row, ClaudeLegacyRequestOwners,
-};
-#[cfg(test)]
-use sources::claude::census::usage_ledger::{
-    claude_occurrence_map_fingerprint, claude_request_id_set_fingerprint,
-    reduce_claude_usage_ledger_with_rows,
 };
 
 /// Borrow exactly the identity used by the canonical index resolver. No path
@@ -1023,9 +1005,8 @@ use sources::claude::account::evidence::{
 };
 
 use sources::claude::census::usage_ledger::{
-    claude_reported_usage_inputs, rebuild_claude_reported_usage, rebuild_retagged_model_usage,
-    rebuild_snapshot_model_usage_with, semantic_attribution, semantic_model_usage,
-    semantic_usage_buckets,
+    rebuild_retagged_model_usage, rebuild_snapshot_model_usage_with, semantic_attribution,
+    semantic_model_usage, semantic_usage_buckets,
 };
 
 #[cfg(test)]
@@ -1092,30 +1073,8 @@ use scan::owned_scan::{prepare_owned_scan_candidate, OwnedActiveFile};
 pub(crate) use scan::owned_scan::{OwnedSourceScan, OwnedSourceScanStep};
 
 use scan::launch_demand::{
-    claude_held_family_matches_launch_context, launch_workers_for_candidate,
-    launch_workers_for_parsed, launch_workers_for_path,
+    launch_workers_for_candidate, launch_workers_for_parsed, launch_workers_for_path,
 };
-
-/// Preserve the two-open identity fence only for the Claude family whose
-/// authority reconstruction actually requested the preflight.
-///
-/// A quarantine anywhere enables the source-wide prepass so the scanner can
-/// discover every current member of that family. Unrelated healthy sessions
-/// must not inherit its equality check: their transcript or shared OTEL
-/// sidecars may advance between the prepass and the authoritative parse open.
-/// The second open remains fully revalidated for those sessions; only the
-/// quarantined family's cross-member snapshot must stay byte-identical across
-/// both phases.
-fn claude_authority_preflight_fingerprint(
-    index: &ScanIndex,
-    candidate: &CandidateFile,
-) -> Option<String> {
-    let (root_session_id, _) = claude_index_path_family_member(&candidate.path)?;
-    index
-        .claude_usage_authority_quarantine
-        .contains_key(&root_session_id)
-        .then(|| candidate.source_file_fingerprint.clone())
-}
 
 fn apply_codex_state_evidence(item: &mut SnapshotItem, metadata: &CodexTitleMetadata, path: &Path) {
     let source_session_id = resolve_codex_identity(item.source_session_id.as_str());

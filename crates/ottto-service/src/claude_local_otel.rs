@@ -3505,11 +3505,10 @@ mod tests {
         let reference_receipt = API_READ_RECEIPT.with(|r| r.get());
         assert_eq!(reference_receipt.0, 2);
         API_READ_RECEIPT.with(|r| r.set((0, 0, false)));
-        let (disposition, withheld, stats) =
+        let (disposition, stats) =
             crate::snapshot_sync::apply_claude_local_evidence_to_scan(&dir, &mut scan, &mut index);
         assert_eq!(disposition, reference.0);
-        assert_eq!(withheld, reference.1);
-        assert_eq!(stats, reference.2);
+        assert_eq!(stats, reference.1);
         assert_eq!(
             serde_json::to_value(&scan.snapshots).unwrap(),
             serde_json::to_value(&reference_scan.snapshots).unwrap()
@@ -3604,7 +3603,7 @@ mod tests {
             .remove(0);
         bad_trace.session_id = "bad-root".into();
         append_trace_ownership_evidence(&dir, &bad_trace).unwrap();
-        let (_, _, stats) =
+        let (_, stats) =
             crate::snapshot_sync::apply_claude_local_evidence_to_scan(&dir, &mut scan, &mut index);
         assert_eq!(stats.candidate_root_count, 2);
         assert_eq!(stats.paired_sidecar_root_count, 2);

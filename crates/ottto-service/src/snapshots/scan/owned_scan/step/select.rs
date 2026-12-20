@@ -44,8 +44,6 @@ impl OwnedSourceScan {
                 return;
             }
         }
-        let preflight_source_file_fingerprint =
-            claude_authority_preflight_fingerprint(&self.index, &candidate);
         if let Some(events) = launch_lookup {
             let workers = launch_workers_for_candidate(
                 self.source,
@@ -130,22 +128,6 @@ impl OwnedSourceScan {
         let Some((mut candidate, opened_file)) = acquired else {
             return;
         };
-        if preflight_source_file_fingerprint
-            .as_ref()
-            .is_some_and(|fingerprint| fingerprint != &candidate.source_file_fingerprint)
-        {
-            // A quarantined candidate changed after the family prepass. Do not
-            // parse a mixed family or refresh its retry record; keep this
-            // generation non-terminal and retry the new exact object together.
-            disappearance_diagnostics::increment(
-                &mut self.census.disappeared_file_count,
-                self.source,
-                disappearance_diagnostics::Cause::PreflightFingerprintChanged,
-            );
-            return;
-        }
-        // The preflight fences physical/sidecar identity. Local launcher facts
-        // are semantic context and must not contaminate that two-open witness.
         if let Some(events) = launch_lookup.filter(|_| logical_decision.is_none()) {
             let workers = launch_workers_for_candidate(
                 self.source,
@@ -158,27 +140,6 @@ impl OwnedSourceScan {
                     &candidate.source_file_fingerprint,
                     &witness,
                 ]);
-            }
-        }
-        // Constructor preflight has only physical identities. Reconcile its
-        // family retry decision once launcher context is prepared, while keeping
-        // the two-open equality check above physical. Every family member must
-        // match the retained revision before withdrawing a forced retry.
-        if self.source == SnapshotSource::ClaudeCode {
-            if let Some(events) = launch_lookup {
-                if let Some((root, _)) = claude_index_path_family_member(&candidate.path) {
-                    if self.forced_claude_family_reparses.contains(&root)
-                        && claude_held_family_matches_launch_context(
-                            &self.index,
-                            &root,
-                            &candidate,
-                            &self.identified_candidates,
-                            events,
-                        )
-                    {
-                        self.forced_claude_family_reparses.remove(&root);
-                    }
-                }
             }
         }
         if self
@@ -352,12 +313,7 @@ impl OwnedSourceScan {
         let forced_family = self
             .claude_twin_schedule
             .forced(&self.forced_claude_family_reparses, &candidate.path)
-            .is_some()
-            || claude_index_path_family_member(&candidate.path).is_some_and(|(root, _)| {
-                self.index
-                    .claude_usage_authority_quarantine
-                    .contains_key(&root)
-            });
+            .is_some();
         let forced_twin = forced_family
             && self
                 .index
@@ -1427,11 +1383,6 @@ impl OwnedSourceScan {
                     traversal.rewalk_owed = true;
                 }
             }
-            // A held, unchanged member owed only a proof correction is not
-            // re-read every traversal either: its bodies would be vetoed,
-            // and the correction waits for the gate (StateMissing).
-            let correction_only = parse_reason == Some(CandidateParseReason::AuthorityQuarantine)
-                && self.index.claude_authority_correction_only(candidate);
             // A new Claude file held only by this page's budget is not
             // read now: a vetoed read would save it unoffered. It waits
             // in the queue, keeping its census membership. A family root
@@ -1441,12 +1392,8 @@ impl OwnedSourceScan {
                 && parse_reason == Some(CandidateParseReason::NewFile)
                 && history == HistoryDecision::Held(HistoryHold::Budget)
                 && !candidate.path.with_extension("").join("subagents").is_dir();
-            // A listed genuine change is never held (it is literal-only
-            // denied), so a held correction-only member is unchanged.
             match history {
-                HistoryDecision::Held(hold)
-                    if adoption_only || correction_only || budget_held_new =>
-                {
+                HistoryDecision::Held(hold) if adoption_only || budget_held_new => {
                     if self.source == SnapshotSource::ClaudeCode {
                         let carried = self
                             .index

@@ -347,14 +347,6 @@ fn owes(index: &ScanIndex, days: u64, now: u64) -> Option<&'static str> {
         Some("decode_hold")
     } else if !index.claude_account_deferred_holds.is_empty() {
         Some("account_hold")
-    } else if index
-        .claude_usage_authority_quarantine
-        .values()
-        .any(|record| record.disposition == ClaudeUsageAuthorityQuarantineDisposition::RetryPending)
-    {
-        Some("authority_quarantine")
-    } else if index.claude_authority_proof_correction_blocking().0 {
-        Some("authority_correction")
     } else if sampled_audit::growth_claim_expired(index, now) {
         Some("growth_claim")
     } else if index.files.iter().any(|(key, entry)| {
@@ -374,12 +366,10 @@ pub(in crate::snapshots) fn stored_stamp_selects(
     entry: &ScanIndexEntry,
 ) -> bool {
     let candidate = stored_candidate(key, entry);
-    let (decision, reason) = index.candidate_walk_debt(&candidate);
-    // The walk skips a held member owed only a proof correction.
-    decision != CandidateDecision::Skip
-        && !(reason == Some(CandidateParseReason::AuthorityQuarantine)
-            && index.claude_authority_correction_only(&candidate)
-            && index.effective_upload_body_witness_revision_requires_adoption(key))
+    index
+        .candidate_decision_with_reason_gated(&candidate, false)
+        .0
+        != CandidateDecision::Skip
 }
 
 fn stored_candidate(key: &str, entry: &ScanIndexEntry) -> CandidateFile {

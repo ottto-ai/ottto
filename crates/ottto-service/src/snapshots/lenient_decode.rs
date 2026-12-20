@@ -487,7 +487,6 @@ struct Counts {
     held: usize,
     files: usize,
     families: usize,
-    authority_repairs: usize,
 }
 struct Decoder<R> {
     reader: R,
@@ -656,12 +655,7 @@ fn finish_decode(
         stage,
         source,
         counts.drops,
-        [
-            counts.held,
-            counts.files,
-            counts.families,
-            counts.authority_repairs,
-        ],
+        [counts.held, counts.files, counts.families],
     );
     Ok(())
 }
