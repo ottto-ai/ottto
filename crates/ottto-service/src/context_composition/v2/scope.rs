@@ -13,6 +13,7 @@ use super::checkpoint::{
     write_packed_sized, Checkpoint,
 };
 use super::file::Source;
+use super::upload::{ack_stamp, AckStamp, UploadAck};
 use super::STATE_SCHEMA;
 use crate::context_footprint::{
     repository_main_checkout, resolve_repository_identity, sha256_hex, workspace_label,
@@ -446,6 +447,9 @@ pub(super) type HandedShard = (u16, ShardRef, BTreeMap<String, Checkpoint>);
 #[derive(Default)]
 pub(super) struct Handed {
     shards: BTreeMap<(String, u16), (ShardRef, BTreeMap<String, Checkpoint>)>,
+    /// Receipts as read or written this pass, with the file's stamp then and
+    /// the bytes charged for them.
+    acks: BTreeMap<String, (AckStamp, UploadAck, usize)>,
     bytes: usize,
 }
 
@@ -480,6 +484,31 @@ impl Handed {
 
     pub(super) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Keep a scope's receipts for the pass's next step, as its file holds
+    /// them; past the bound that step reads the file as before.
+    pub(super) fn keep_ack(&mut self, scope_id: &str, stamp: AckStamp, ack: UploadAck) {
+        let bytes = ack.accounted_bytes();
+        if self.bytes + bytes > HANDED_BYTES {
+            return;
+        }
+        self.bytes += bytes;
+        let kept = (stamp, ack, bytes);
+        if let Some((_, _, old)) = self.acks.insert(scope_id.to_owned(), kept) {
+            self.bytes -= old;
+        }
+    }
+
+    /// The kept receipts, only while their file still has the same stamp.
+    pub(super) fn take_ack(
+        &mut self,
+        scope_id: &str,
+        file: &Path,
+    ) -> Option<(UploadAck, AckStamp)> {
+        let (stamp, ack, bytes) = self.acks.remove(scope_id)?;
+        self.bytes -= bytes;
+        (ack_stamp(file) == Some(stamp)).then_some((ack, stamp))
     }
 }
 

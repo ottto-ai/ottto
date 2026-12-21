@@ -8,7 +8,7 @@ use super::checkpoint::{
 use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
-use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
+use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
 use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window};
 use crate::snapshot_client::{
@@ -1374,11 +1374,29 @@ pub(super) struct Receipt {
     frozen: Vec<Box<RawValue>>,
 }
 
-pub(super) fn receipts(run: &Run, source: Source, id: &str) -> UploadAck {
-    read_json(&ack_path(&run.state_dir, source, id))
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+/// The scope's receipts (empty when missing or unreadable), with the file's
+/// stamp when it was read whole and did not change meanwhile.
+pub(super) fn receipts(run: &Run, source: Source, id: &str) -> (UploadAck, Option<AckStamp>) {
+    let file = ack_path(&run.state_dir, source, id);
+    let before = ack_stamp(&file);
+    let ack: Option<UploadAck> = read_json(&file).ok().flatten();
+    let stamp = before.filter(|b| ack.is_some() && ack_stamp(&file).as_ref() == Some(b));
+    (ack.unwrap_or_default(), stamp)
+}
+
+impl Receipt {
+    pub(super) fn heap_bytes(&self) -> usize {
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let frozen = self.frozen.iter().map(|piece| piece.get().len());
+        text(&self.invalid_build) + text(&self.folder) + frozen.sum::<usize>()
+    }
+}
+
+/// The receipts as a reload of the file just saved would give them.
+pub(super) fn as_saved(ack: &mut UploadAck) {
+    for receipt in ack.windows.values_mut() {
+        receipt.legacy = None;
+    }
 }
 
 pub(super) type MaskStamp = (String, Option<i128>, Option<i64>);
@@ -1818,7 +1836,13 @@ impl Sender<'_> {
         let path = scope_path(&run.state_dir, source, id);
         let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
-        let mut ack = UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default();
+        let mut ack = match handed.take_ack(id, &file) {
+            Some((ack, _)) => {
+                stats.count("ack_handed", 1);
+                ack
+            }
+            None => UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default(),
+        };
         // Missing coverage or a consent change requires a complete sweep,
         // including answered siblings and their open windows.
         let stamp = self.gate.mask_stamp();

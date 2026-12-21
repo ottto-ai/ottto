@@ -333,3 +333,33 @@ fn shard_over_the_buffer_cap_is_dropped_and_streamed() {
         assert_eq!(SHARDS_STREAMED.with(|n| n.get()), streamed, "cap {cap}");
     }
 }
+
+#[test]
+fn send_uses_kept_receipts_only_while_their_file_is_unchanged() {
+    let example = || {
+        let e = Example::new(|r| r.generation = 41);
+        save_receipt(&e, 9, receipt(shard_id(KEY)));
+        e
+    };
+    let keep = |e: &mut Example| {
+        let stamp = super::super::super::upload::ack_stamp(&ack_path(&e.dir, SOURCE, SCOPE));
+        let ack = e.ack();
+        e.handed.keep_ack(SCOPE, stamp.unwrap(), ack);
+    };
+    let mut plain = example();
+    assert!(!plain.run(false).windows.contains_key("ack_handed"));
+
+    // Kept by an earlier step of the pass: used, with the same result.
+    let mut e = example();
+    keep(&mut e);
+    assert_eq!(e.run(false).windows["ack_handed"], 1);
+    assert_eq!(e.relay.bodies, plain.relay.bodies);
+    assert_eq!(json!(e.ack()), json!(plain.ack()));
+
+    // Rewritten after it was kept: the file is read instead.
+    let mut e = example();
+    keep(&mut e);
+    save_receipt(&e, 9, receipt(shard_id(KEY)));
+    assert!(!e.run(false).windows.contains_key("ack_handed"));
+    assert_eq!(e.relay.bodies, plain.relay.bodies);
+}
