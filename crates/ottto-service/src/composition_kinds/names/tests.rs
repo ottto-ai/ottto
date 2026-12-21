@@ -12,7 +12,11 @@ fn command_rows_carry_names_only() {
         ("/bin/private --flag", "other"),
         ("cd dir", "other"),
         ("rg 'ls && cat' | sort | sort", "rg + sort"),
-        ("cat a; rg b; ls; git diff", "several commands"),
+        ("cat a; rg b; ls; git diff", "cat + git diff + ls + rg"),
+        (
+            "cat a; rg b; ls; git diff; head c; sed d; tail e | wc -l",
+            "cat + git diff + head + ls + rg + sed + tail + wc",
+        ),
         ("timeout 1 private --arg | head", "head + other"),
     ] {
         assert_eq!(&*command_name(input), expected, "{input}");

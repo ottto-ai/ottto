@@ -2,10 +2,16 @@
 
 use super::{is_provider, provider, safe_text, shell, split_mcp_name};
 
-pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: &str) -> Box<str> {
+fn sorted(names: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
     let mut names: Vec<_> = names.into_iter().collect();
     names.sort_unstable();
     names.dedup();
+    names
+}
+
+/// A part chain: at most three kinds, else `overflow`.
+pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: &str) -> Box<str> {
+    let names = sorted(names);
     match names.len() {
         0 => "other".into(),
         1..=3 => names.join(" + ").into(),
@@ -13,8 +19,19 @@ pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: 
     }
 }
 
+/// A command line names every program it runs, sorted and distinct, with no
+/// count or length limit. Each name is from the closed list, so the server
+/// bounds the length by that list.
+pub(crate) fn every_command(names: impl IntoIterator<Item = &'static str>) -> Box<str> {
+    let names = sorted(names);
+    if names.is_empty() {
+        return "other".into();
+    }
+    names.join(" + ").into()
+}
+
 pub(crate) fn command_name(script: &str) -> Box<str> {
-    combined(shell::command_names(script), "several commands")
+    every_command(shell::command_names(script))
 }
 
 pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
