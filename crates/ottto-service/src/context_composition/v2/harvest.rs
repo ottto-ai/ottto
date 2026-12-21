@@ -2,7 +2,11 @@
 //!
 //! The loop wakes hourly and runs once per 8-hour UTC slot (`RUN_SLOT_SECS`),
 //! after the daemon has been up for `MIN_UPTIME`, at utility QoS. The only
-//! exception is one follow-up on the hourly wake after first install.
+//! exception is one follow-up after first install. Activity after the first
+//! day imports can bring that hourly pass forward to ten minutes after start.
+//! We leave ten minutes for the hourly worker to start in the same slot.
+//! A Mac asleep across the slot boundary can still take the ordinary next-slot
+//! run after an early pass, up to the run count of an awake hourly schedule.
 //! Each start is saved before reading, so a crash never repeats it. New bytes
 //! are read without a cap; full reads (files rewritten in place) share
 //! `REPAIR_BYTES_PER_DAY` across the day's runs, newest first, each up to its
@@ -30,7 +34,7 @@
 //! Bad state is quarantined and counted. On a later run its files restart
 //! at their current ends; no prior generation or transcript history is replayed.
 //!
-//! Every wake (even when no run is due) uses the saved harvest setting before
+//! Every ordinary wake (even when no run is due) uses the saved harvest setting before
 //! reading the linked worktrees of each repository scope from its shared git folder,
 //! so a session whose worktree is removed before the next run still counts
 //! in its repository.
@@ -81,50 +85,146 @@ pub(super) fn state_dir(support_dir: &Path) -> PathBuf {
 // Loop and gate.
 // -------------------------------------------------------------------------
 
+const EARLY_FLOOR: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Install {
+    pub(super) started: i64,
+    pub(super) finished_ns: i128,
+    pub(super) namespace: String,
+    pub(super) sources: Vec<SnapshotSource>,
+}
+
+#[derive(Default)]
+struct Pending {
+    registration: bool,
+    install: Option<Install>,
+    early: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Wake {
+    Registration,
+    Hourly,
+    Early(i64),
+}
+
 // A registration during a worker run must survive until the scheduler waits.
-// Multiple registrations before that wait need only one more local check.
+// Activity is useful only after the installing worker has replied.
 #[derive(Default)]
 pub(super) struct RegistrationWake {
-    pending: Mutex<bool>,
+    pending: Mutex<Pending>,
     ready: Condvar,
 }
 
 static REGISTRATION: LazyLock<RegistrationWake> = LazyLock::new(RegistrationWake::default);
 
+pub(super) fn first_day_imported(support: &Path, namespace: &str, source: SnapshotSource) -> bool {
+    crate::backfill::load_backfill_state(support)
+        .first_read_tiers
+        .get(namespace)
+        .is_some_and(|tier| tier.days > 1 && !tier.stopped.contains(source.api_slug()))
+}
+
 impl crate::LocalDaemon {
     pub(crate) fn wake_composition_after_registration(&self) {
         REGISTRATION.signal();
+    }
+
+    pub(crate) fn composition_activity(
+        &self,
+        source: SnapshotSource,
+        namespace: &str,
+        support: &Path,
+        newest: impl FnOnce() -> Option<OffsetDateTime>,
+    ) {
+        REGISTRATION.activity(source, namespace, newest, || {
+            first_day_imported(support, namespace, source)
+        });
     }
 }
 
 impl RegistrationWake {
     pub(super) fn signal(&self) {
-        *self.pending.lock().unwrap() = true;
+        self.pending.lock().unwrap().registration = true;
         self.ready.notify_one();
     }
 
-    /// Only tests use the return value to distinguish a registration from a timeout.
-    pub(super) fn wait(&self, dir: &Path, interval: Duration) -> bool {
-        let deadline = Instant::now() + interval;
-        loop {
-            let (mut pending, _) = self
-                .ready
-                .wait_timeout_while(
-                    self.pending.lock().unwrap(),
-                    deadline.saturating_duration_since(Instant::now()),
-                    |pending| !*pending,
-                )
-                .unwrap();
-            if !std::mem::take(&mut *pending) {
-                return false;
-            }
-            drop(pending);
-            // Ignore even a registration latched during the install itself.
-            // An ignored signal must not postpone the hourly wake.
-            if matches!(dir.join("run.json").try_exists(), Ok(false)) {
-                return true;
-            }
+    // Convert the install floor to the same monotonic clock as the hourly wake.
+    pub(super) fn arm(
+        &self,
+        install: Install,
+        now: OffsetDateTime,
+        start: Instant,
+    ) -> Option<Instant> {
+        // The hourly worker samples its own clock after spawn and lock acquisition.
+        let latest = now + WAKE_INTERVAL + EARLY_FLOOR;
+        if run_slot(latest.unix_timestamp()) != run_slot(install.started) {
+            return None;
         }
+        let remaining = install.started + EARLY_FLOOR.as_secs() as i64 - now.unix_timestamp();
+        self.pending.lock().unwrap().install = Some(install);
+        Some(start + Duration::from_secs(remaining.max(0) as u64))
+    }
+
+    pub(super) fn activity(
+        &self,
+        source: SnapshotSource,
+        namespace: &str,
+        newest: impl FnOnce() -> Option<OffsetDateTime>,
+        imported: impl FnOnce() -> bool,
+    ) {
+        let pending = self.pending.lock().unwrap();
+        let Some(install) = pending.install.as_ref() else {
+            return;
+        };
+        if install.namespace != namespace || !install.sources.contains(&source) {
+            return;
+        }
+        let finished = install.finished_ns;
+        drop(pending);
+        // Sample the saved tier at the hint. Both the scan and the tier
+        // read run outside the wake lock.
+        if newest().is_none_or(|at| at.unix_timestamp_nanos() <= finished) || !imported() {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(install) = pending.install.take_if(|i| i.finished_ns == finished) {
+            pending.early = Some(install.started);
+            self.ready.notify_one();
+        }
+    }
+
+    pub(super) fn wait(&self, dir: &Path, deadline: Instant, floor: Instant) -> Wake {
+        let mut pending = self.pending.lock().unwrap();
+        let wake = loop {
+            if std::mem::take(&mut pending.registration) {
+                drop(pending);
+                let missing = matches!(dir.join("run.json").try_exists(), Ok(false));
+                pending = self.pending.lock().unwrap();
+                if missing {
+                    break Wake::Registration;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break Wake::Hourly;
+            }
+            let mut next = deadline;
+            if let Some(started) = pending.early {
+                if now >= floor {
+                    break Wake::Early(started);
+                }
+                next = floor.min(deadline);
+            }
+            if !pending.registration {
+                pending = self.ready.wait_timeout(pending, next - now).unwrap().0;
+            }
+        };
+        // Disarm before dispatch, including on a failed worker start.
+        pending.install = None;
+        pending.early = None;
+        wake
     }
 }
 
@@ -136,16 +236,29 @@ pub(in crate::context_composition) fn spawn_v2_sync() -> Result<()> {
             let dir = state_dir(&ottto_core::default_support_dir());
             std::thread::sleep(MIN_UPTIME);
             let mut worktrees = WorktreeCache::default();
-            loop {
-                // This worker covers any signal received before it starts.
-                *REGISTRATION.pending.lock().unwrap() = false;
+            let mut dispatch = |early| {
+                worktrees.early = early;
                 if let Err(error) = run_wake(&mut worktrees) {
                     eprintln!(
                         "context composition run skipped: {}",
                         crate::snapshot_sync::safe_error(&error)
                     );
                 }
-                REGISTRATION.wait(&dir, WAKE_INTERVAL);
+                worktrees.install.take()
+            };
+            loop {
+                // This worker covers any signal received before it starts.
+                REGISTRATION.pending.lock().unwrap().registration = false;
+                let install = dispatch(None);
+                let start = Instant::now();
+                let deadline = start + WAKE_INTERVAL;
+                let floor = install
+                    .and_then(|i| REGISTRATION.arm(i, OffsetDateTime::now_utc(), start))
+                    .unwrap_or(deadline);
+                // Even a failed early dispatch leaves the hourly deadline intact.
+                while let Wake::Early(started) = REGISTRATION.wait(&dir, deadline, floor) {
+                    dispatch(Some(started));
+                }
             }
         })
         .map_err(|error| anyhow!("spawn context composition reader: {error}"))?;
@@ -155,7 +268,7 @@ pub(in crate::context_composition) fn spawn_v2_sync() -> Result<()> {
 fn run_wake(worktrees: &mut WorktreeCache) -> Result<()> {
     let _stage = StageWindow::begin("unknown", "offpass_context_composition");
     // Pin reloads can allocate as much as a scan. Keep both in the worker;
-    // only the hourly folder map returns to the scheduler.
+    // only the folder map and optional install notice return.
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("context-composition-worker");
     let result = run_worker_process(&mut command, worktrees);
@@ -476,7 +589,7 @@ pub fn run_context_composition_worker() -> Result<()> {
         std::process::exit(75);
     };
     start_watchdog(WORKER_CAP);
-    let mut worktrees: WorktreeCache = serde_json::from_reader(std::io::stdin().lock())?;
+    let mut worktrees = WorktreeCache::read_request(std::io::stdin().lock())?;
     let home = crate::snapshot_sync::home_dir()?;
     if let Err(error) = window_upload::PassClock::run(
         |clock| run_if_due(&home, &support_dir, &mut worktrees, clock),
@@ -616,8 +729,11 @@ pub(super) fn run_for_device(
     let dir = state_dir(support_dir);
     let today = day_of(now.date());
     let slot = run_slot(now.unix_timestamp());
-    let Some(mut reservation) = begin_run_for_binding(&dir, now, clock, binding.as_deref())? else {
-        map_worktrees(support_dir, &destination, &enabled, today, worktrees);
+    let Some(mut reservation) =
+        worktrees.reserve_or_map(&dir, now, clock, binding.as_deref(), |cache| {
+            map_worktrees(support_dir, &destination, &enabled, today, cache);
+        })?
+    else {
         return Ok(());
     };
     // Persist attempts before root discovery, identity-state loading or network
@@ -638,11 +754,10 @@ pub(super) fn run_for_device(
     }
     let client = SnapshotApiClient::new(api_base_url.clone());
     let mut resolver = GitScopeResolver;
-    let start_destination = crate::snapshots::start_verdict_store::destination(
-        &crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret),
-        &api_base_url,
-        &machine_id,
-    );
+    let namespace =
+        crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
+    let start_destination =
+        crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
@@ -748,7 +863,7 @@ pub(super) fn run_for_device(
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let mut stats = run_source(&mut run, source, &roots, target);
         clock.finish_source(&mut stats);
-        reservation.source_finished(&stats);
+        reservation.source_finished(snapshot_source, &stats);
         let growth_days = reservation
             .record
             .backlog
@@ -764,11 +879,12 @@ pub(super) fn run_for_device(
         print_metrics(source, &stats, now);
     }
     reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
-    if let Err(error) = reservation.finish(&dir) {
-        eprintln!(
+    match reservation.finish(&dir, namespace) {
+        Ok(install) => worktrees.install = install,
+        Err(error) => eprintln!(
             "context composition final run.json save failed: {}",
             error.kind()
-        );
+        ),
     }
     Ok(())
 }
@@ -777,28 +893,39 @@ pub(super) struct Reservation {
     pub(super) record: RunRecord,
     // Only the worker that created run.json can arm a follow-up.
     first_binding: Option<String>,
-    ran_source: bool,
+    installed: Vec<SnapshotSource>,
 }
 
 impl Reservation {
     // At least one source must run, and every source that runs must
     // complete a first install. A later success cannot undo a failure.
-    pub(super) fn source_finished(&mut self, stats: &SourceStats) {
-        self.ran_source = true;
+    pub(super) fn source_finished(&mut self, source: SnapshotSource, stats: &SourceStats) {
         if !stats.first_install_finished() {
             self.first_binding = None;
+        } else if self.first_binding.is_some() {
+            self.installed.push(source);
         }
     }
 
-    pub(super) fn finish(mut self, dir: &Path) -> std::io::Result<()> {
-        if self.ran_source {
+    pub(super) fn finish(
+        mut self,
+        dir: &Path,
+        namespace: String,
+    ) -> std::io::Result<Option<Install>> {
+        if !self.installed.is_empty() {
             self.record.first_followup = self.first_binding;
         }
         write_json(&dir.join("run.json"), &self.record)?;
-        if self.record.first_followup.is_some() {
-            eprintln!("context_composition_v2_followup event=armed");
+        if self.record.first_followup.is_none() {
+            return Ok(None);
         }
-        Ok(())
+        eprintln!("context_composition_v2_followup event=armed");
+        Ok(Some(Install {
+            started: self.record.last_run_started.expect("reserved run"),
+            finished_ns: OffsetDateTime::now_utc().unix_timestamp_nanos(),
+            namespace,
+            sources: self.installed,
+        }))
     }
 }
 
@@ -829,7 +956,7 @@ pub(super) fn begin_run(
     now: OffsetDateTime,
     clock: &window_upload::PassClock,
 ) -> Result<Option<RunRecord>> {
-    Ok(begin_run_for_binding(dir, now, clock, None)?.map(|reservation| reservation.record))
+    Ok(begin_run_for_binding(dir, now, clock, None, None)?.map(|reservation| reservation.record))
 }
 
 /// Reserve a due pass. The start is saved
@@ -844,6 +971,7 @@ pub(super) fn begin_run_for_binding(
     now: OffsetDateTime,
     clock: &window_upload::PassClock,
     binding: Option<&str>,
+    early: Option<i64>,
 ) -> Result<Option<Reservation>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
@@ -861,6 +989,15 @@ pub(super) fn begin_run_for_binding(
         },
     };
     let slot = run_slot(now.unix_timestamp());
+    // An early request is never authority for an ordinary run, even if
+    // the file disappeared or a sleep took us across a slot boundary.
+    let (minimum, used) = match early {
+        Some(start) if record.last_run_started != Some(start) || run_slot(start) != slot => {
+            return Ok(None)
+        }
+        Some(_) => (EARLY_FLOOR, "used trigger=early"),
+        None => (WAKE_INTERVAL, "used trigger=hourly"),
+    };
     // Consume the exception in both the working copy and its reservation.
     // A newer slot always takes the ordinary path. A clock rollback or
     // daemon restart cannot bring the hourly pass forward.
@@ -877,9 +1014,7 @@ pub(super) fn begin_run_for_binding(
             eprintln!("context_composition_v2_followup event=cleared reason=mismatch");
             return Ok(None);
         }
-        if run_slot(started) != slot
-            || now.unix_timestamp() - started < WAKE_INTERVAL.as_secs() as i64
-        {
+        if run_slot(started) != slot || now.unix_timestamp() - started < minimum.as_secs() as i64 {
             return Ok(None);
         }
     }
@@ -902,7 +1037,7 @@ pub(super) fn begin_run_for_binding(
     if pending.is_some() {
         // A rollback returns above. A missing start leaves no slot to compare.
         let event = match previous_start {
-            Some(start) if run_slot(start) == slot => "used",
+            Some(start) if run_slot(start) == slot => used,
             Some(_) => "cleared reason=newer_slot",
             None => "cleared reason=clock",
         };
@@ -910,7 +1045,7 @@ pub(super) fn begin_run_for_binding(
     }
     Ok(Some(Reservation {
         record,
-        ran_source: false,
+        installed: Vec::new(),
         first_binding: if first_run {
             binding.map(str::to_owned)
         } else {
@@ -1008,6 +1143,33 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct WorktreeCache {
     seen: BTreeMap<Source, SeenIndex>,
+    // The early request carries the expected start second. The reply may arm once.
+    early: Option<i64>,
+    install: Option<Install>,
+}
+
+impl WorktreeCache {
+    pub(super) fn read_request(input: impl std::io::Read) -> Result<Self> {
+        let mut request: Self = serde_json::from_reader(input)?;
+        request.install = None;
+        Ok(request)
+    }
+
+    pub(super) fn reserve_or_map(
+        &mut self,
+        dir: &Path,
+        now: OffsetDateTime,
+        clock: &window_upload::PassClock,
+        binding: Option<&str>,
+        map: impl FnOnce(&mut Self),
+    ) -> Result<Option<Reservation>> {
+        let early = self.early.take();
+        let reservation = begin_run_for_binding(dir, now, clock, binding, early)?;
+        if early.is_none() && reservation.is_none() {
+            map(self);
+        }
+        Ok(reservation)
+    }
 }
 
 #[derive(Serialize, Deserialize)]

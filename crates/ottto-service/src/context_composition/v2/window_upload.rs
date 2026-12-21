@@ -955,6 +955,8 @@ impl Gate {
                     .is_none_or(|n| r.epoch > *n)
         });
         if before > records.len() {
+            // Release the room, so memory estimates see what is held.
+            records.shrink_to_fit();
             eprintln!("session_days erased={}", before - records.len());
         }
     }
@@ -1810,6 +1812,7 @@ impl Sender<'_> {
         source: Source,
         id: &str,
         index: &Index,
+        handed: &mut super::scope::Handed,
         stats: &mut SourceStats,
     ) -> Result<Delivery, ()> {
         let path = scope_path(&run.state_dir, source, id);
@@ -1875,10 +1878,14 @@ impl Sender<'_> {
             labels.labels_confirmed_at = None;
         }
         while let Some(shard) = pending.pop_first() {
-            if scope.load_shard(&path, shard).is_err() {
-                stats.count("shard_failed", 1);
-                failed.insert(shard);
-                continue;
+            match scope.load_handed(&path, shard, handed) {
+                Ok(true) => stats.count("shard_handed", 1),
+                Ok(false) => {}
+                Err(()) => {
+                    stats.count("shard_failed", 1);
+                    failed.insert(shard);
+                    continue;
+                }
             }
             visited.insert(shard);
             let mut masked = false;
@@ -2035,6 +2042,7 @@ pub(super) fn send(
     source: Source,
     index: &mut Index,
     target: &mut UploadTarget,
+    handed: &mut super::scope::Handed,
     stats: &mut SourceStats,
 ) -> Option<()> {
     let pass = &index.gate;
@@ -2094,7 +2102,7 @@ pub(super) fn send(
             continue;
         }
         stats.count("scopes_loaded", 1);
-        let Ok(mut delivery) = sender.prepare(run, source, &id, index, stats) else {
+        let Ok(mut delivery) = sender.prepare(run, source, &id, index, handed, stats) else {
             stats.count("scope_failed", 1);
             continue;
         };

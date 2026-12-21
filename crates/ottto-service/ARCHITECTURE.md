@@ -1058,6 +1058,10 @@ or an unknown or conflicting receipt owner triggers a scan of every shard
 in that scope and increments `full_scan` once. The label check includes
 the destination and both confirmation timestamps. A change also brings
 settled scopes back for masking.
+In the same pass the commit keeps each changed shard it saved, decoded, up
+to 16 MiB, and the sender uses that copy instead of reading the file while
+the manifest still names the same generation and hash; each use counts in
+`shard_handed`. Any other shard, or one rewritten since, is read from disk.
 
 Receipts in unvisited shards survive a partial scan. Unresolved receipts
 keep their owning shards in the next set. The sender narrows the set only

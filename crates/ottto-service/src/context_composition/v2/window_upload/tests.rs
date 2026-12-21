@@ -1344,8 +1344,8 @@ fn withheld_tools_merge_after_masking() {
 }
 
 use super::super::harvest::SourceStats;
-use super::super::scope::{save_scope, shard_id, GitScopeResolver, Scope};
-use super::super::upload::{UploadReceipt, Uploader};
+use super::super::scope::{save_scope, shard_id, GitScopeResolver, Handed, Scope};
+use super::super::upload::{upload_scope, UploadReceipt, Uploader};
 use crate::test_scratch::ScratchDir;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -1478,6 +1478,7 @@ struct Example {
     index: Index,
     relay: Relay,
     now: OffsetDateTime,
+    handed: Handed,
 }
 
 fn info() -> ScopeInfo {
@@ -1530,6 +1531,7 @@ impl Example {
             index,
             relay,
             now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+            handed: Handed::default(),
         }
     }
 
@@ -1577,19 +1579,12 @@ impl Example {
             let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
                 .unwrap()
                 .unwrap();
-            stats.record_ack(
-                super::super::upload::upload_scope(
-                    &self.dir,
-                    SOURCE,
-                    &scope,
-                    &mut target,
-                    run.now,
-                    aggregate::Window::ending(aggregate::day_of(run.now.date())),
-                )
-                .ack,
-            );
+            let window = aggregate::Window::ending(aggregate::day_of(run.now.date()));
+            let result = upload_scope(&self.dir, SOURCE, &scope, &mut target, run.now, window);
+            stats.record_ack(result.ack);
         }
-        send(&run, SOURCE, &mut self.index, &mut target, &mut stats);
+        let (index, handed) = (&mut self.index, &mut self.handed);
+        send(&run, SOURCE, index, &mut target, handed, &mut stats);
         (stats, target.details_enabled)
     }
 
