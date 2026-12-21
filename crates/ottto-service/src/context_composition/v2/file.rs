@@ -667,7 +667,7 @@ fn parse_head(source: Source, path: &Path, offset: u64, lines: &[String]) -> Par
 }
 
 #[cfg(test)]
-mod shape_tools_tests {
+mod tests {
     use super::*;
 
     /// The definitions as the shape's view then its list give them.
