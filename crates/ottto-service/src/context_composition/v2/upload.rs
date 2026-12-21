@@ -510,6 +510,8 @@ pub(super) fn config_hash_v2(agent_source: &str) -> String {
     );
     if agent_source == Source::Claude.label() {
         descriptor += ";attachments=rendered_v1;queued=blocks_v1;skip=bare_hook_cancel_v1";
+    } else if agent_source == Source::Codex.label() {
+        descriptor += ";codex_surface=v1";
     }
     sha256_hex(&[COUNTER_SOURCE, agent_source, COLLECTOR_VERSION, &descriptor])
 }

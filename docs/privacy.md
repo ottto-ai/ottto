@@ -489,8 +489,21 @@ While labels are off, the server replaces custom skill names with `Skill`
 on receipt.
 
 Rows identify the context part, checked model ID, tool and approved command
-names, and a file extension from a closed list, `none` or `other`. Non-built-in
-tool names become `other` unless the line is dated at or after both the
+names, and a file extension from a closed list, `none` or `other`. When
+readable labels are off or a tool name is unsafe to display, a recognized
+browser or computer tool can still send a provider ID in the tool field.
+Only public product connector IDs from the
+[public connector list](../crates/ottto-service/fixtures/context_counter/lists.json),
+the source of truth, may appear where a name is hidden. Private and custom
+server names remain hidden.
+These IDs can identify the provider without sending the server or operation
+name. Codex results with a recognized surface tag use the corresponding ID
+even with readable labels on. With labels off, untagged results and call
+text use the shared Codex tool's untagged provider ID from the list.
+Call text arrives before any result tag.
+
+Other non-built-in tool names become `other` unless the line is dated
+at or after both the
 time the server says readable labels were last enabled and the time this
 Mac first confirmed that setting. To account for clock corrections, both
 products share one local file that remembers the latest time the Mac

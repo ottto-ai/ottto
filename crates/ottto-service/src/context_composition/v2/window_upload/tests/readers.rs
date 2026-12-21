@@ -1793,3 +1793,569 @@ fn codex_unavailable_counts_keep_length_without_a_wrapper() {
         json!(codex_days(lines).wire_rows())
     );
 }
+
+fn cua_call(id: &str) -> String {
+    item(
+        1,
+        json!({"type":"function_call","call_id":id,"namespace":"mcp__cua_repl",
+            "name":"js","arguments":"{}"}),
+    )
+}
+
+fn cua_item(id: &str, tag: Value) -> String {
+    inner(
+        3,
+        json!({"type":"McpToolCall","id":id,"server":"cua_repl","tool":"js",
+            "status":"completed","result":{"_meta":{"codex/toolSurface":tag},
+            "content":[{"type":"text","text":"done"}]}}),
+    )
+}
+
+fn iab() -> Value {
+    json!({"kind":"browserUse","backend":"iab"})
+}
+
+#[test]
+fn codex_tag_changes_the_result_only_and_survives_resume() {
+    let lines = [
+        cua_call("a"),
+        usage(2, 1, 100, 10, 0),
+        cua_item("a", iab()),
+        cell_output(4, "a", &["done"]),
+        usage(5, 2, 200, 0, 0),
+    ];
+    assert_eq!(codex_pages(&lines, 0), codex_pages(&lines, 3));
+    for labels in [false, true] {
+        let sums = read(Source::Codex, lines.clone(), labels, CopiedMode::Own);
+        let call = if labels {
+            "cua_repl/js"
+        } else {
+            "browser_or_computer"
+        };
+        assert_eq!(row(&sums, "tool_call_text").0 .1.as_deref(), Some(call));
+        let (key, _, cells) = row(&sums, "browser");
+        assert_eq!(key.1.as_deref(), Some("in_app_browser"));
+        assert_eq!(cells[0], 1);
+        assert_eq!(cells[1], 90);
+    }
+    with_sink(|out| {
+        out.sink.window = aggregate::Window::ending(
+            OffsetDateTime::parse(&at(1), &Rfc3339)
+                .unwrap()
+                .date()
+                .to_julian_day(),
+        );
+        let mut state = ParseState::default();
+        for line in lines {
+            codex::handle_line(out, &mut state, line.as_bytes());
+        }
+        let slot = out.sink.agg.all_parts.keys().next().unwrap();
+        assert_eq!(slot.part, crate::composition_kinds::Part::Browser);
+    });
+}
+
+#[test]
+fn codex_legacy_chrome_and_computer_results_keep_distinct_tools() {
+    for (tag, part, tool) in [
+        (
+            json!({"kind":"browserUse","backend":"chrome"}),
+            "browser",
+            "chrome_extension",
+        ),
+        (json!({"kind":"computerUse"}), "app_control", "computer_use"),
+    ] {
+        let lines = [
+            usage(1, 1, 100, 0, 0),
+            item(
+                2,
+                json!({"type":"mcp_tool_call_end","invocation":{"server":"cua_repl","tool":"js"},
+                "result":{"Ok":{"_meta":{"codex/toolSurface":tag},"content":[{"type":"text","text":"done"}]}}}),
+            ),
+            usage(3, 2, 120, 0, 0),
+        ];
+        for labels in [true, false] {
+            let sums = read(Source::Codex, lines.clone(), labels, CopiedMode::Own);
+            assert_eq!(row(&sums, part).0 .1.as_deref(), Some(tool));
+        }
+    }
+}
+
+#[test]
+fn codex_item_ids_never_move_completions_between_open_calls() {
+    let (_, mut state) = enabled();
+    with_sink(|out| {
+        for line in [
+            cua_call("a"),
+            cua_call("b"),
+            cua_item("a", iab()),
+            cua_item("late", iab()),
+        ] {
+            codex::handle_line(out, &mut state, line.as_bytes());
+        }
+        assert!(state.open_calls["a"].items.is_empty());
+        assert_eq!(state.open_calls["a"].class.tool.as_str(), "js");
+        assert_eq!(
+            state.open_calls["a"].class.part,
+            crate::composition_kinds::Part::BuiltInOther
+        );
+        assert!(matches!(
+            state.open_calls["b"].items.as_slice(),
+            [
+                SavedItem::Mcp { surface: None, .. },
+                SavedItem::Mcp { surface: None, .. }
+            ]
+        ));
+        assert_eq!(out.stats.dropped_items, 0);
+        codex::handle_line(out, &mut state, cell(4, "cell").as_bytes());
+        codex::handle_line(out, &mut state, cua_item("nested", iab()).as_bytes());
+        assert!(matches!(
+            state.open_calls["cell"].items.as_slice(),
+            [SavedItem::Mcp {
+                surface: Some(_),
+                ..
+            }]
+        ));
+    });
+}
+
+#[test]
+fn codex_remote_connector_uses_the_id_even_without_an_app_label() {
+    for (connector, expected) in [
+        ("connector_openai_browser", "openai_browser"),
+        ("connector_openai_browser_extra", "other"),
+    ] {
+        let lines = [
+            cell(1, "cell"),
+            usage(2, 1, 100, 10, 0),
+            inner(
+                3,
+                json!({"type":"McpToolCall","server":"codex_apps","tool":"open",
+                "connectorId":connector,"appName":"Browser"}),
+            ),
+            cell_output(4, "cell", &["done"]),
+            usage(5, 2, 120, 0, 0),
+        ];
+        let sums = read(Source::Codex, lines.clone(), false, CopiedMode::Own);
+        assert_eq!(row(&sums, "addon").0 .1.as_deref(), Some(expected));
+        if expected == "openai_browser" {
+            let masked = masked_sums(&codex_days(lines));
+            assert_eq!(row(&masked, "addon"), row(&sums, "addon"));
+        }
+    }
+}
+
+#[test]
+fn session_day_family_split_conserves_all_additive_cells() {
+    let lines = [
+        cua_call("a"),
+        usage(2, 1, 100, 10, 0),
+        cua_item("a", iab()),
+        cell_output(4, "a", &["done"]),
+        cua_call("b"),
+        usage(5, 2, 200, 10, 0),
+        cua_item("b", Value::Null),
+        cell_output(6, "b", &["done"]),
+        usage(7, 3, 300, 0, 0),
+    ];
+    // Same result lengths and computer-use server, with no recognized family.
+    let baseline = lines.iter().map(|s| s.replace("\"js\"", "\"unknown\""));
+    let old = read(Source::Codex, baseline, false, CopiedMode::Own);
+    assert_eq!(row(&old, "app_control").2[0], 2);
+    assert_eq!(row(&old, "app_control").0 .1.as_deref(), Some("other"));
+    for labels in [true, false] {
+        let sums = read(Source::Codex, lines.clone(), labels, CopiedMode::Own);
+        assert_eq!((sums.day, sums.head), (old.day, old.head));
+        assert_eq!(row(&sums, "browser").2[0], 1);
+        let (key, _, cells) = row(&sums, "app_control");
+        let expected = if labels {
+            "cua_repl/js"
+        } else {
+            "browser_or_computer"
+        };
+        assert_eq!(key.1.as_deref(), Some(expected));
+        assert_eq!(cells[0], 1);
+        for i in [0, 1, 2, 3, 4, 5, 6, 7, 9, 10] {
+            assert_eq!(cell_sum(&sums, i), cell_sum(&old, i), "cell {i}");
+        }
+    }
+}
+
+#[test]
+fn previous_shard_reader_keeps_the_key_and_ignores_the_surface() {
+    // Freeze the old shapes at both changed boundaries. All other fields
+    // still go through the shard and checkpoint readers.
+    #[derive(Serialize, Deserialize)]
+    enum OldItem {
+        Mcp {
+            #[serde(default)]
+            labels: bool,
+            status: CallStatus,
+            app: Option<String>,
+            fingerprint: Option<codex::Fingerprint>,
+            server: String,
+            tool: String,
+            output_chars: u64,
+        },
+    }
+    type OldKey = (String, Option<String>, Option<String>, Option<String>);
+
+    let (_, mut state) = enabled();
+    state.counts[0].withheld = true;
+    with_sink(|out| {
+        for line in [
+            cua_call("a"),
+            usage(2, 1, 100, 10, 0),
+            cua_item("a", iab()),
+            cell_output(4, "a", &["done"]),
+            cua_call("b"),
+            usage(5, 2, 200, 10, 0),
+            cua_item("b", iab()),
+        ] {
+            codex::handle_line(out, &mut state, line.as_bytes());
+        }
+    });
+    let state = save(&mut state, 1, 30);
+    let dir = ScratchDir::new("family-shard");
+    let path = dir.join("scope.json");
+    let id = shard_id(KEY);
+    let mut scope = Scope::new(SCOPE, info());
+    scope.files.insert(KEY.into(), checkpoint(&state));
+    scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
+    scope.files.clear();
+    scope.load_shard(&path, id).unwrap();
+    let shard = path.with_extension(format!("s{id:03}.1.zst"));
+    let mut old = read_json::<Value>(&shard).unwrap().unwrap();
+    let parse = &mut old["files"][KEY]["parse"];
+    let rows = parse["counts"][0]["window"]["rows"].as_array().unwrap();
+    let keys: Vec<OldKey> = rows
+        .iter()
+        .map(|row| serde_json::from_value(row["k"].clone()).unwrap())
+        .collect();
+    assert!(keys
+        .iter()
+        .any(|k| k.1.as_deref() == Some("in_app_browser")));
+    let item = &mut parse["open_calls"][0]["items"][0];
+    assert!(item["Mcp"].get("surface").is_some());
+    let legacy: OldItem = serde_json::from_value(item.take()).unwrap();
+    *item = json!(legacy);
+    assert!(item["Mcp"].get("surface").is_none());
+    let file: Checkpoint = serde_json::from_value(old["files"][KEY].take()).unwrap();
+    let restored = file.parse.into_state().unwrap();
+    assert!(matches!(
+        restored.open_calls["b"].items[0],
+        SavedItem::Mcp { surface: None, .. }
+    ));
+    assert!(std::mem::size_of::<SavedItem>() <= 192);
+}
+
+#[test]
+fn body_mask_preserves_proven_families_and_masks_unknown_tools() {
+    let mut sums = DaySums::default();
+    for name in ["chrome_extension", "Claude_Browser/open", "private_tool"] {
+        let mut key = Key::part("browser");
+        key.1 = Some(name.into());
+        sums.windows.push((123, vec![(key, None, [1; 11])]));
+        sums.tools.push((name.into(), 12, 1));
+    }
+    let masked = Receipt {
+        withheld: true,
+        ..Default::default()
+    }
+    .project(&sums)
+    .0;
+    assert_eq!(masked, masked_sums(&masked));
+    for name in ["chrome_extension", "in_app_browser", "other"] {
+        assert!(masked.tools.iter().any(|(n, ..)| &**n == name));
+        assert!(masked.windows[0]
+            .1
+            .iter()
+            .any(|(k, ..)| k.1.as_deref() == Some(name)));
+    }
+    assert!(!json!(masked).to_string().contains("private_tool"));
+}
+
+#[test]
+fn pending_family_definitions_merge_sizes_and_preserve_loads() {
+    let (mut index, mut state) = enabled();
+    let window = state.counts[0].window.as_mut().unwrap();
+    window.tool_list([
+        ("Claude_Browser/a".into(), 20),
+        ("Claude_Browser/b".into(), 30),
+        ("private_tool".into(), 7),
+    ]);
+    let mut key = Key::part("browser");
+    key.1 = Some("Claude_Browser/a".into());
+    window.tool_result([(key, 12)], CallStatus::Ok, None, false, 0);
+    index.gate.current.labels_on_since = None;
+    state.counts[0].apply_labels(&index.gate);
+    let mut state = save(&mut state, 1, 30);
+    index
+        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
+        .unwrap();
+    request(&mut state, 10);
+    let state = save(&mut state, 2, 60);
+    let sums = &state.counts[0].units[&10].1;
+    assert_eq!(
+        sums.tools,
+        vec![("in_app_browser".into(), 50, 2), ("other".into(), 7, 1)]
+    );
+    assert_eq!(row(sums, "browser").0 .1.as_deref(), Some("in_app_browser"));
+}
+
+#[test]
+fn failed_wait_keeps_its_command_across_resume() {
+    let lines = [
+        cell(1, "exec"),
+        usage(2, 1, 100, 10, 0),
+        cell_output(3, "exec", &["yield"]),
+        item(
+            4,
+            json!({"type":"function_call","name":"wait","call_id":"poll","arguments":"{}"}),
+        ),
+        usage(5, 2, 150, 10, 0),
+        inner(
+            6,
+            with(command("git status", "bad"), "status", json!("failed")),
+        ),
+        cell_output(7, "poll", &["bad"]),
+        usage(8, 3, 200, 0, 0),
+    ];
+    let resumed = codex_pages(&lines, 6);
+    assert_eq!(resumed, codex_pages(&lines, 0));
+    let (key, _, cells) = row(&resumed, "git");
+    assert_eq!(key.2.as_deref(), Some("git status"));
+    assert_eq!((cells[0], cells[4], cells[7]), (1, 1, 0));
+}
+
+#[test]
+fn nested_browser_image_takes_priority_over_text_in_either_order() {
+    let browser = json!({"type":"McpToolCall","server":"cua_repl","tool":"js",
+        "status":"completed","result":{"_meta":{"codex/toolSurface":iab()},
+        "content":[{"type":"image"}]}});
+    let git = with(command("git status", "bad"), "status", json!("failed"));
+    for (first, second) in [(&git, &browser), (&browser, &git)] {
+        let sums = codex_days([
+            cell(1, "cell"),
+            usage(2, 1, 100, 10, 0),
+            inner(3, first.clone()),
+            inner(4, second.clone()),
+            item(
+                5,
+                json!({"type":"custom_tool_call_output","call_id":"cell",
+                    "output":[{"type":"input_text","text":"bad"},{"type":"input_image"}]}),
+            ),
+            usage(6, 2, 2000, 0, 0),
+        ]);
+        let (key, _, cells) = row(&sums, "browser");
+        assert_eq!(key.1.as_deref(), Some("in_app_browser"));
+        assert_eq!((cells[0], cells[4], cells[7], cells[10]), (1, 0, 0, 1));
+        assert!(cells[2] > row(&sums, "git").2[2]);
+        assert_eq!(cell_sum(&sums, 0), 1);
+        assert_eq!(cell_sum(&sums, 10), 1);
+    }
+}
+
+#[test]
+fn raw_definitions_count_once_with_labels_on_off_or_revoked_before_credit() {
+    let shape = json!({"type":"api-request-shape","timestamp":at(1),"shape":{"tools":[
+        {"name":"mcp__Claude_Browser__a"}, {"name":"mcp__Claude_Browser__a"},
+        {"name":"mcp__Claude_Browser__b"}, {"name":"private_tool"}
+    ]}});
+    let mut expected = None;
+    for (labels, revoke) in [(true, false), (false, false), (true, true)] {
+        let (mut index, mut state) = enabled();
+        state.counts[0].withheld = !labels;
+        with_sink(|out| claude::handle_line(out, &mut state, shape.to_string().as_bytes()));
+        if revoke {
+            index.gate.current.labels_on_since = None;
+            assert!(state.counts[0].apply_labels(&index.gate));
+        }
+        request(&mut state, 10);
+        let mut state = save(&mut state, 1, 30);
+        let tools = masked_sums(&state.counts[0].units[&10].1).tools;
+        assert_eq!(tools.len(), 2);
+        assert!(tools
+            .iter()
+            .any(|(n, _, l)| &**n == "in_app_browser" && *l == 2));
+        assert!(tools.iter().any(|(n, _, l)| &**n == "other" && *l == 1));
+        assert_eq!(&tools, expected.get_or_insert_with(|| tools.clone()));
+        if !labels {
+            index.gate.current.labels_on_since = None;
+            index
+                .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
+                .unwrap();
+            let update = json!({"type":"api-request-shape","timestamp":at(2),
+                "shape":{"tools":[{"name":"private_tool","description":"a longer description"}]}});
+            with_sink(|out| claude::handle_line(out, &mut state, update.to_string().as_bytes()));
+            request(&mut state, 10);
+            let state = save(&mut state, 2, 60);
+            let next = &state.counts[0].units[&10].1.tools;
+            assert_eq!(next[0], tools[0]);
+            assert!(next[1].1 > tools[1].1);
+            assert_eq!(next[1].2, 1);
+        }
+    }
+}
+
+#[test]
+fn two_hidden_browser_providers_share_growth_as_their_visible_tools_do() {
+    let count = |labels, second: &str| {
+        let mut call = reply("first", 60);
+        call["message"]["usage"]["output_tokens"] = json!(10);
+        call["message"]["content"] = json!([
+            {"type":"tool_use","id":"a","name":"mcp__playwright__open","input":{}},
+            {"type":"tool_use","id":"b","name":second,"input":{}}
+        ]);
+        let results = json!({"type":"user","timestamp":"2026-01-01T00:00:00.124Z","message":{"content":[
+            {"type":"tool_result","tool_use_id":"a","content":"abc"},
+            {"type":"tool_result","tool_use_id":"b","content":"def"}
+        ]}});
+        let lines = [call, results, reply("second", 100)];
+        read(
+            Source::Claude,
+            lines.iter().map(Value::to_string),
+            labels,
+            CopiedMode::Own,
+        )
+    };
+    let visible = count(true, "mcp__control-chrome__open");
+    let hidden = count(false, "mcp__control-chrome__open");
+    let merged = count(false, "mcp__playwright__close");
+    assert_eq!(hidden, masked_sums(&visible));
+    assert_eq!(merged.head, hidden.head);
+    assert_eq!(cell_sum(&hidden, 1), cell_sum(&merged, 1));
+    assert_eq!(row(&hidden, "browser").2[9], 0);
+    assert_eq!(row(&merged, "browser").2[9], 30);
+}
+
+fn list_tools(state: &mut ParseState, tools: Value) {
+    let line = item(1, json!({"type":"additional_tools","tools":tools}));
+    with_sink(|out| codex::handle_line(out, state, line.as_bytes()));
+}
+
+fn measured_request(state: &mut ParseState, day: i64) {
+    with_sink(|out| {
+        let window = out.counter(state, false).unwrap();
+        window.reply_starts(Some(day * DAY), Some("model"));
+        window.measured(crate::context_counter::Usage {
+            input: Some(100),
+            ..Default::default()
+        });
+    });
+}
+
+#[test]
+fn later_list_updates_one_hidden_definition_keeps_an_omission_and_adds_a_load() {
+    use crate::context_composition::v2::decode::tokens_for_chars;
+
+    let a = json!({"name":"private_a"});
+    let b = json!({"name":"private_b"});
+    let revised = json!({"name":"private_a","description":"a longer description"});
+    let c = json!({"name":"private_c"});
+    let size = |tool: &Value| tokens_for_chars(tool.to_string().len());
+    // Start masked, stay visible, or revoke before or after the second credit.
+    for (visible, revoke) in [
+        (false, None),
+        (true, None),
+        (true, Some(1)),
+        (true, Some(2)),
+    ] {
+        let (mut index, mut state) = enabled();
+        state.counts[0].withheld = !visible;
+        list_tools(&mut state, json!([a, b]));
+        measured_request(&mut state, 10);
+        let mut state = save(&mut state, 1, 30);
+        if !visible || revoke == Some(1) {
+            index.gate.current.labels_on_since = None;
+        }
+        index
+            .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
+            .unwrap();
+        list_tools(&mut state, json!([revised, c, c]));
+        let mut state = save(&mut state, 2, 60);
+        let saved = json!(state.counts[0]);
+        let hashes = saved["window"]["tool_hashes"].as_array().unwrap();
+        assert_eq!(hashes.len(), 3);
+        let diagnostic = format!("{:?}", state.counts[0].window);
+        for hash in hashes {
+            assert!(!diagnostic.contains(&hash.to_string()));
+        }
+        if state.counts[0].withheld {
+            assert!(!saved.to_string().contains("private_"));
+        } else {
+            assert_eq!(state.counts[0].units[&10].1.tools.len(), 2);
+        }
+        index
+            .begin_counts(&mut state, Mode::Forward, 60, 90, None, 3, 102)
+            .unwrap();
+        measured_request(&mut state, 11);
+        let mut state = save(&mut state, 3, 90);
+        if revoke == Some(2) {
+            index.gate.current.labels_on_since = None;
+            assert!(state.counts[0].apply_labels(&index.gate));
+        }
+        let record = &state.counts[0];
+        let tools = |day| {
+            let sums = &record.units[&day].1;
+            let daily = json!(sums).to_string();
+            assert!(!daily.contains("tool_hashes"));
+            for hash in hashes {
+                assert!(!daily.contains(&hash.to_string()));
+            }
+            if record.withheld {
+                sums.tools.clone()
+            } else {
+                masked_sums(sums).tools
+            }
+        };
+        assert_eq!(tools(10), vec![("other".into(), size(&a) + size(&b), 2)]);
+        assert_eq!(
+            tools(11),
+            vec![("other".into(), size(&revised) + size(&b) + size(&c), 1)]
+        );
+    }
+}
+
+#[test]
+fn pending_loads_stay_on_the_request_day_across_compaction_and_saves() {
+    for pause in ["none", "compaction", "list", "discard"] {
+        let (mut index, mut state) = enabled();
+        state.counts[0].withheld = true;
+        index.gate.current.labels_on_since = None;
+        list_tools(&mut state, json!([{"name":"private_a"}]));
+        measured_request(&mut state, 10);
+        with_sink(|out| out.compacted(&mut state, false, None, None));
+        let resume = |state: &mut ParseState, index: &mut Index| {
+            *state = save(state, 1, 30);
+            assert_eq!(state.counts[0].units[&10].1.tools[0].2, 1);
+            index
+                .begin_counts(state, Mode::Forward, 30, 60, None, 2, 101)
+                .unwrap();
+        };
+        if pause == "compaction" {
+            resume(&mut state, &mut index);
+        }
+        list_tools(
+            &mut state,
+            json!([{"name":"private_a"},{"name":"private_b"}]),
+        );
+        if pause == "list" {
+            resume(&mut state, &mut index);
+        }
+        if pause == "discard" {
+            with_sink(|out| out.compacted(&mut state, false, None, None));
+        }
+        measured_request(&mut state, 11);
+        let state = save(&mut state, 2, 60);
+        let units = &state.counts[0].units;
+        assert_eq!(units[&10].1.tools[0].2, 1, "{pause}");
+        let later = &units[&11].1.tools;
+        if pause == "discard" {
+            assert!(later.is_empty());
+        } else {
+            assert_eq!(later.len(), 1);
+            assert_eq!(&*later[0].0, "other");
+            assert_eq!(later[0].2, 2, "{pause}");
+        }
+    }
+}

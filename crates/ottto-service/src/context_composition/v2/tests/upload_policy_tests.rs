@@ -37,17 +37,16 @@ fn scope_with_file() -> Scope {
 }
 
 #[test]
-fn rendered_additions_change_only_the_claude_methodology_hash() {
+fn source_methodology_hashes_include_rendered_additions_and_codex_surfaces() {
     use super::super::upload::config_hash_v2;
 
     assert_eq!(
         config_hash_v2(Source::Claude.label()),
         "ef4066b1b98cd928a9616e1c5101828cd7cc40ad91cea9ababb18d72a659e22b"
     );
-    // Keep the previous fingerprints for other sources.
     assert_eq!(
         config_hash_v2(Source::Codex.label()),
-        "94aa8d04354660dfc8efabf852fab5064b1b9bcab4e616fc028f78ca5d671735"
+        "7b33d84d946e1656842dcd8281f05c7dc3d9fdd6518060ca7becc26e6e9f5aaa"
     );
     assert_eq!(
         config_hash_v2("pi"),

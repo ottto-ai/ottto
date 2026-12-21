@@ -954,6 +954,7 @@ fn codex_cells_split_across_inner_items() {
     let items = [
         command(Some("file:///w/repo"), "cat a.md", &read, 300),
         InnerItem::Mcp {
+            surface: None,
             server: "codex_apps",
             tool: "slack.search",
             output_chars: 100,
@@ -1019,6 +1020,7 @@ fn codex_cells_split_across_inner_items() {
     // Computer use by server name; web search items.
     let items = [
         InnerItem::Mcp {
+            surface: None,
             server: "cua_repl",
             tool: "js",
             output_chars: 10,
@@ -1029,6 +1031,7 @@ fn codex_cells_split_across_inner_items() {
         },
         InnerItem::WebSearch { output_chars: 0 },
         InnerItem::Mcp {
+            surface: None,
             server: "codex_app",
             tool: "list_threads",
             output_chars: 10,
@@ -1046,6 +1049,7 @@ fn codex_cells_split_across_inner_items() {
     let items = [
         InnerItem::WebSearch { output_chars: 0 },
         InnerItem::Mcp {
+            surface: None,
             server: "acme",
             tool: "x",
             output_chars: 0,
@@ -1079,16 +1083,19 @@ fn add_on_shares_keep_their_server_and_tool() {
     // Two add-on servers in one cell keep apart, each with its label.
     let items = [
         InnerItem::Mcp {
+            surface: None,
             server: "github",
             tool: "search",
             output_chars: 30,
         },
         InnerItem::Mcp {
+            surface: None,
             server: "linear",
             tool: "list_issues",
             output_chars: 10,
         },
         InnerItem::Mcp {
+            surface: None,
             server: "github",
             tool: "search",
             output_chars: 10,
@@ -1109,10 +1116,7 @@ fn add_on_shares_keep_their_server_and_tool() {
     // Direct add-on calls of either agent, and built-in calls (no label).
     let calls = [
         claude_tool(&claude(), "mcp__linear__list_issues", &json!({})),
-        codex_mcp(
-            &codex(),
-            Some(&json!({"server": "linear", "tool": "list_issues"})),
-        ),
+        codex_mcp(&json!({"server": "linear", "tool": "list_issues"}), None).0,
         codex_call(&codex(), Some("mcp__linear/list_issues"), "{}"),
     ];
     for call in &calls {
@@ -1311,7 +1315,7 @@ fn codex_calls_without_inner_items_fall_back_to_their_input() {
         ),
     ];
     for (invocation, expected) in mcp {
-        let call = codex_mcp(&codex(), Some(&invocation));
+        let call = codex_mcp(&invocation, None).0;
         assert_eq!(
             format!("{}/{}", call.kind.as_str(), call.part.as_str()),
             expected,
@@ -1319,12 +1323,13 @@ fn codex_calls_without_inner_items_fall_back_to_their_input() {
         );
     }
     assert_eq!(
-        codex_mcp(&codex(), Some(&json!({"server": "a", "tool": "b"})))
+        codex_mcp(&json!({"server": "a", "tool": "b"}), None)
+            .0
             .tool
             .as_str(),
         "a/b"
     );
-    assert_eq!(codex_mcp(&codex(), None).part, Part::Addon);
+    assert_eq!(codex_mcp(&Value::Null, None).0.part, Part::Addon);
 }
 
 #[test]

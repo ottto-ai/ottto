@@ -3,7 +3,7 @@
 //! identity.
 
 use super::super::image_size::Images;
-use super::aggregate::{Day, Entered, Sink, Slot};
+use super::aggregate::{stable_hash, Day, Entered, Sink, Slot};
 use super::checkpoint::ParseState;
 use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
@@ -127,11 +127,13 @@ pub(super) fn tool_list<'a>(
             }
         }
     }
-    if !list.is_empty() {
-        w.tool_list(
-            list.into_iter()
-                .map(|(name, size)| (kinds::names::visible(&name, labels), size)),
-        );
+    for (raw, size) in list {
+        let hash = stable_hash(raw.as_bytes());
+        let name = match kinds::split_mcp_name(&raw) {
+            Some((s, t)) if crate::hex::is_uuid(s) => kinds::names::connector_name(t, t),
+            _ => raw,
+        };
+        w.listed(hash, kinds::names::visible(&name, labels), size);
     }
 }
 
@@ -159,15 +161,13 @@ fn definition(entry: Raw, parent: Option<&str>, list: &mut Vec<(Box<str>, u64)>,
         } else {
             entry.raw_len()
         };
-        let name = match kinds::split_mcp_name(&name) {
-            Some((server, tool)) if crate::hex::is_uuid(server) => {
-                kinds::names::connector_name(tool, tool)
-            }
-            _ => match parent.filter(|s| s.starts_with("mcp__")) {
-                Some(group) => format!("{group}/{name}").into_boxed_str(),
-                None => name.as_ref().into(),
-            },
+        let name: Box<str> = match parent.filter(|s| s.starts_with("mcp__")) {
+            Some(group) => format!("{group}/{name}").into(),
+            None => name.as_ref().into(),
         };
+        if list.iter().any(|(known, _)| *known == name) {
+            return;
+        }
         list.push((name, tokens_for_chars(size)));
     }
 }

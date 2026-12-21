@@ -1,6 +1,6 @@
 //! Display names for window rows and tool definitions.
 
-use super::{safe_text, shell, split_mcp_name};
+use super::{is_provider, provider, safe_text, shell, split_mcp_name};
 
 pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: &str) -> Box<str> {
     let mut names: Vec<_> = names.into_iter().collect();
@@ -86,11 +86,20 @@ pub(crate) fn skill_tool(tool: &str, labels: bool) -> &str {
 }
 
 pub(crate) fn visible(raw: &str, labels: bool) -> Box<str> {
-    if labels {
-        tool_name(raw).unwrap_or_else(|| "other".into())
-    } else {
-        crate::upload_policy::withheld_window_tool(raw).into()
+    if labels && let Some(name) = tool_name(raw).filter(|n| !is_provider(n)) {
+        return name;
     }
+    provider(raw)
+        .unwrap_or_else(|| crate::upload_policy::withheld_window_tool(raw))
+        .into()
+}
+
+/// A saved name has already passed the raw-name guard above.
+pub(crate) fn masked(name: &str) -> Box<str> {
+    if is_provider(name) {
+        return name.into();
+    }
+    visible(name, false)
 }
 
 pub(super) fn fixed_command(program: &str, sub: Option<&str>) -> &'static str {

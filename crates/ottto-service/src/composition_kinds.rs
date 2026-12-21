@@ -17,11 +17,13 @@
 //! `shell` holds the lexical shell-command parser shared with the
 //! session-start facts, so there is one parser for both.
 
+pub(crate) mod family;
 pub(crate) mod names;
 pub(crate) mod shell;
 mod v2;
 
 use crate::context_footprint::safe_text;
+pub(crate) use family::{is_provider, provider};
 use serde_json::Value;
 use std::path::Path;
 
@@ -488,8 +490,41 @@ pub(crate) fn codex_call(ctx: &LineCtx, name: Option<&str>, input: &str) -> Call
 }
 
 /// An add-on (MCP) call and its result, from its `invocation`.
-pub(crate) fn codex_mcp(ctx: &LineCtx, invocation: Option<&Value>) -> CallClass {
-    v2::codex_mcp(ctx, invocation)
+pub(crate) fn codex_mcp(invocation: &Value, meta: Option<&Value>) -> (CallClass, Option<Surface>) {
+    let server = invocation["server"].as_str().unwrap_or_default();
+    let tool = invocation["tool"].as_str().unwrap_or_default();
+    let surface = codex_surface(server, tool, meta);
+    (v2::server_call(server, tool, surface), surface)
+}
+
+pub(crate) fn codex_surface(server: &str, tool: &str, meta: Option<&Value>) -> Option<Surface> {
+    let (capability, _) = crate::snapshots::codex_tool_surface_from_meta(meta?)?;
+    if provider(&format!("{server}/{tool}")) != Some("browser_or_computer") {
+        return None;
+    }
+    match capability {
+        "browser.in_app" => Some(Surface::InApp),
+        "browser.chrome" => Some(Surface::Chrome),
+        "computer.use" => Some(Surface::Computer),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Surface {
+    InApp,
+    Chrome,
+    Computer,
+}
+
+impl Surface {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::InApp => "in_app_browser",
+            Self::Chrome => "chrome_extension",
+            Self::Computer => "computer_use",
+        }
+    }
 }
 
 /// An inner item Codex writes between a call and its output
@@ -509,6 +544,7 @@ pub(crate) enum InnerItem<'a> {
     /// `McpToolCall`; `output_chars` is the length of `result`.
     Mcp {
         server: &'a str,
+        surface: Option<Surface>,
         tool: &'a str,
         output_chars: u64,
     },

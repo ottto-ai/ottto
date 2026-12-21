@@ -210,6 +210,7 @@ mod launcher_recognition_tests;
 mod local_context_points;
 pub(crate) use local_context_points::LocalContextPoint;
 use local_context_points::LocalContextPoints;
+pub(crate) use sources::codex::line::codex_tool_surface_from_meta;
 pub(crate) use sources::codex::mcp_version as codex_version;
 pub(crate) mod discovery_growth;
 #[cfg(test)]

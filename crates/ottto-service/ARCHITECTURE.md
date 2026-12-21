@@ -1027,8 +1027,17 @@ can use a custom name only if the call, any contributing inner item and the
 result all qualify. Missing checkpoint permissions default to masked.
 Before reading or freezing a projection, a change or missing value in
 either timestamp permanently masks those names in accumulated
-counts and open windows. Command names always use the same closed list,
-regardless of readable labels. Counting continues
+counts and open windows. Listed connectors retain a public provider ID
+when masked. Each open window keeps a local 64-bit hash of each raw tool
+name alongside its displayed name, latest definition size and load flag.
+Only displayed names and their summed sizes and loads enter daily counts.
+A request credits each new definition once. Compaction clears the hashes.
+Completions attach to the last open call. The item ID only determines
+whether to read a surface tag. It must match that call unless the call
+is an open code cell or its wait. The checkpoint keeps that tag until
+output arrives. Tagged results use the provider ID even with labels on.
+Earlier call text keeps its original classification. Command names always
+use the same closed list, regardless of readable labels. Counting continues
 at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.

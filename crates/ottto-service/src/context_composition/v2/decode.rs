@@ -247,6 +247,8 @@ pub(super) struct CodexPayload<'a> {
     #[serde(borrow)]
     pub(super) call_id: Raw<'a>,
     #[serde(borrow)]
+    pub(super) namespace: Raw<'a>,
+    #[serde(borrow)]
     pub(super) name: Raw<'a>,
     #[serde(borrow)]
     pub(super) input: Raw<'a>,
@@ -323,33 +325,28 @@ pub(super) struct SessionMetaView<'a> {
 
 /// An `item_completed` item (only the item types the reader passes on).
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, bound(deserialize = "'de: 'a"))]
 pub(super) struct ItemView<'a> {
-    #[serde(borrow)]
+    pub(super) id: Raw<'a>,
+    #[serde(rename = "appId")]
+    pub(super) app_id: Raw<'a>,
+    #[serde(rename = "connectorId")]
+    pub(super) connector_id: Raw<'a>,
     pub(super) status: Raw<'a>,
-    #[serde(rename = "appName", borrow)]
+    #[serde(rename = "appName")]
     pub(super) app_name: Raw<'a>,
-    #[serde(borrow)]
     pub(super) path: Raw<'a>,
-    #[serde(rename = "type", borrow)]
+    #[serde(rename = "type")]
     pub(super) kind: Raw<'a>,
-    #[serde(borrow)]
     pub(super) command: Raw<'a>,
-    #[serde(borrow)]
     pub(super) cwd: Raw<'a>,
-    #[serde(borrow)]
     pub(super) parsed_cmd: Raw<'a>,
-    #[serde(borrow)]
     pub(super) aggregated_output: Raw<'a>,
-    #[serde(borrow)]
     pub(super) server: Raw<'a>,
-    #[serde(borrow)]
     pub(super) tool: Raw<'a>,
-    #[serde(borrow)]
     pub(super) result: Raw<'a>,
-    #[serde(rename = "kind", borrow)]
+    #[serde(rename = "kind")]
     pub(super) extension_kind: Raw<'a>,
-    #[serde(borrow)]
     pub(super) results: Raw<'a>,
 }
 
