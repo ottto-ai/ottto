@@ -3,7 +3,7 @@
 //! command split, Codex inner items and checkout-relative file names. Every id
 //! produced must be one the shared wire fixture allows.
 
-use super::shell::{classify_shell, ShellClass, ShellSegment};
+use super::shell::{classify_and_name, classify_shell, command_names, ShellClass, ShellSegment};
 use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -67,7 +67,15 @@ fn split(call: &CallClass, tokens: u64) -> Vec<String> {
 type Segment = (ShellClass, Vec<String>);
 
 fn segments(script: &str) -> Vec<Segment> {
-    classify_shell(script, Some(Path::new(WORKSPACE)))
+    let cwd = Some(Path::new(WORKSPACE));
+    let found = classify_shell(script, cwd);
+    // The one-pass class and name equal the two passes.
+    assert_eq!(
+        classify_and_name(script, cwd),
+        (found.clone(), command_names(script)),
+        "{script}"
+    );
+    found
         .into_iter()
         .map(|ShellSegment { class, paths }| (class, paths))
         .collect()
@@ -311,6 +319,75 @@ fn claude_bash_output_splits_evenly_across_segments_and_files() {
             "files_read/memory_file 10 /w/repo/memory/MEMORY.md",
         ]
     );
+}
+
+#[test]
+fn one_shell_pass_classifies_and_names_like_two() {
+    let many = vec!["cat a"; 70].join("; ");
+    let scripts = [
+        "",
+        "cat a.rs",
+        "rtk cat f",
+        "cd dir && rtk /bin/cat f | head",
+        "rtk",
+        "rtk rtk git diff",
+        "bash -lc 'rtk git diff'",
+        "bash -lc \"bash -c 'rtk cat x; ls'\"",
+        "rtk cd sub && cat a.rs",
+        "rtk export X=sub; cd $X && cat a.rs",
+        "echo x > f; git -C dir show HEAD",
+        "cd sub && git show HEAD:./x.md HEAD:../y.md",
+        "env -C /tmp cat a | sort | sort",
+        "sudo -u me timeout 5 nice -n 1 rg foo",
+        "xargs -I{} cat {} < list",
+        "cat <<EOF > f\nbody\nEOF\nwc -l f",
+        "sed -i s/a/b/ f && cat f",
+        "X=1 Y=$X cat $Y.md",
+        "for f in *.rs; do cat $f; done",
+        "if true; then gh pr list; else git log; fi",
+        "zsh -lc cat a.md b.md",
+        "cat a; rg b; ls; git diff",
+        "timeout 1 private --arg | head",
+        "'unterminated",
+        "rtk ls; rtk ls",
+        &many,
+    ];
+    for script in scripts {
+        for cwd in [None, Some(Path::new(WORKSPACE)), Some(Path::new("/"))] {
+            assert_eq!(
+                classify_and_name(script, cwd),
+                (classify_shell(script, cwd), command_names(script)),
+                "{script} in {cwd:?}"
+            );
+        }
+        let input = json!({ "command": script });
+        assert_eq!(
+            claude_bash_named(&claude(), &input),
+            (
+                claude_tool(&claude(), "Bash", &input),
+                Some(names::command_name(script))
+            ),
+            "{script}"
+        );
+    }
+    for input in [json!({}), json!({"command": 5}), Value::Null, json!(["ls"])] {
+        assert_eq!(
+            claude_bash_named(&claude(), &input),
+            (claude_tool(&claude(), "Bash", &input), None),
+            "{input}"
+        );
+    }
+    // Pinned apart from `command_names`, so a change to `rtk` stripping that
+    // both sides share still fails here.
+    for (script, expected) in [
+        ("rtk rtk git diff", "git diff"),
+        ("rtk cat f", "cat"),
+        ("bash -lc 'rtk git diff'", "git diff"),
+        ("cd dir && rtk /bin/cat f | head", "cat + head"),
+    ] {
+        let (_, name) = claude_bash_named(&claude(), &json!({ "command": script }));
+        assert_eq!(name.as_deref(), Some(expected), "{script}");
+    }
 }
 
 #[test]
