@@ -62,9 +62,10 @@ pub(crate) const WINDOW_BUILTINS: &str =
     Task TaskCreate TaskGet TaskList TaskOutput TaskStop TaskUpdate TodoWrite ToolSearch WebFetch \
     WebSearch Workflow Write apply_patch bash close_agent computer container.exec exec exec_command \
     fetch followup_task image_query interrupt_agent kill kill_command list_agents local_shell \
-    read read_file read_stdout resume_agent run_command search_query send_input send_message \
-    shell shell_command spawn_agent update_plan view view_image wait wait_agent web.run \
-    web.search web_fetch web_search write_stdin";
+    read read_file read_stdout request_user_input_async resume_agent run_command search_query \
+    send_input send_message send_message_to_user_async shell shell_command sleep spawn_agent \
+    update_plan view view_image wait wait_agent web.run web.search web_fetch web_search \
+    write_stdin";
 
 pub(crate) fn withheld_window_tool(name: &str) -> &'static str {
     WINDOW_BUILTINS
