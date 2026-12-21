@@ -16,6 +16,8 @@ fn native_tools_do_not_claim_family_ids() {
     {
         assert!(!is_provider(tool), "{tool}");
     }
+    // Codex code mode runs its shell commands inside an `exec` cell.
+    assert_eq!(&*names::visible("exec", false), "exec");
     for &(id, ..) in CONNECTORS {
         assert_eq!(&*names::masked(id), id);
         for labels in [true, false] {
