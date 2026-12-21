@@ -2200,6 +2200,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 pub(in crate::context_composition::v2) mod marker;
+mod pieces;
 mod readers;
 mod registration;
 mod shards;

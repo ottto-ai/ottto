@@ -16,8 +16,8 @@ use crate::snapshot_client::{
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use serde_json::value::{to_raw_value, RawValue};
+use serde_json::{json, Value};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -1593,26 +1593,63 @@ impl Receipt {
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = json!(s.cache);
         }
-        let mut pieces = vec![piece];
-        let mut size = pieces[0].to_string().len();
-        anyhow::ensure!(size <= PIECE_BYTES);
-        for row in rows {
-            let row = json!(row);
-            let bytes = row.to_string().len() + 1;
-            let mut rows = pieces.last_mut().unwrap()["rows"].as_array_mut().unwrap();
-            if size + bytes > PIECE_BYTES || rows.len() == 5000 {
-                base["piece"] = json!(pieces.len());
-                size = base.to_string().len();
-                anyhow::ensure!(size + bytes <= PIECE_BYTES);
-                pieces.push(base.clone());
-                rows = pieces.last_mut().unwrap()["rows"].as_array_mut().unwrap();
-            }
-            size += bytes;
-            rows.push(row);
-        }
-        pieces[0]["pieces"] = json!(pieces.len());
-        self.frozen = pieces.iter().map(to_raw_value).collect::<Result<_, _>>()?;
+        self.frozen = split_pieces(piece, base, &rows)?;
         Ok(hidden)
+    }
+}
+
+/// The first piece, then pieces of `base` as the rows overflow a piece's
+/// bytes or row count. Each row is written once; a piece is its envelope
+/// with its rows' text in place of the empty list.
+fn split_pieces<R: Serialize>(
+    first: Value,
+    mut base: Value,
+    rows: &[R],
+) -> Result<Vec<Box<RawValue>>> {
+    let mut pieces = vec![(first, Vec::new())];
+    let mut size = pieces[0].0.to_string().len();
+    anyhow::ensure!(size <= PIECE_BYTES);
+    for row in rows {
+        let row = to_raw_value(row)?;
+        let bytes = row.get().len() + 1;
+        let held = pieces.last().unwrap().1.len();
+        if size + bytes > PIECE_BYTES || held == 5000 {
+            base["piece"] = json!(pieces.len());
+            size = base.to_string().len();
+            anyhow::ensure!(size + bytes <= PIECE_BYTES);
+            pieces.push((base.clone(), Vec::new()));
+        }
+        size += bytes;
+        pieces.last_mut().unwrap().1.push(row);
+    }
+    pieces[0].0["pieces"] = json!(pieces.len());
+    Ok((pieces.iter())
+        .map(|(envelope, rows)| to_raw_value(&Piece { envelope, rows }))
+        .collect::<Result<_, _>>()?)
+}
+
+/// A piece as its envelope serializes, with `rows` replaced by rows already
+/// written: the same bytes as the envelope holding those rows.
+struct Piece<'a> {
+    envelope: &'a Value,
+    rows: &'a [Box<RawValue>],
+}
+
+impl Serialize for Piece<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeMap};
+        let Value::Object(fields) = self.envelope else {
+            return Err(S::Error::custom("piece envelope is not an object"));
+        };
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (name, value) in fields {
+            if name == "rows" {
+                map.serialize_entry(name, self.rows)?;
+            } else {
+                map.serialize_entry(name, value)?;
+            }
+        }
+        map.end()
     }
 }
 
