@@ -136,6 +136,8 @@ pub(in crate::snapshots) fn open_candidate_file_stat_retained(
     held: bool,
 ) -> std::io::Result<(File, Option<OpenedObjectStat>)> {
     #[cfg(test)]
+    crate::snapshots::scan_index::admission::probes::check_probe(&candidate.path);
+    #[cfg(test)]
     ALL_TRANSCRIPT_OPENS_FOR_TEST.with(|count| count.set(count.get() + 1));
     #[cfg(test)]
     transcript_io_allowed()?;

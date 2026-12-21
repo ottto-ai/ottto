@@ -100,6 +100,36 @@ const ROWS: &[Row] = &[
         cells: [I, N, N, N, A, A, I, I, I, P, P, A],
     },
     Row {
+        name: "TranscriptFoldersList",
+        authority: "Local",
+        sample: || LocalControlCommand::TranscriptFoldersList {
+            schema_version: 0,
+            source: ottto_protocol::SessionLaunchProviderV1::Codex,
+            after_id: None,
+        },
+        cells: [I, N, N, N, A, A, N, N, I, P, P, A],
+    },
+    Row {
+        name: "TranscriptFolderAdd",
+        authority: "Local",
+        sample: || LocalControlCommand::TranscriptFolderAdd {
+            schema_version: 0,
+            source: ottto_protocol::SessionLaunchProviderV1::Codex,
+            path: SecretString::new("synthetic"),
+        },
+        cells: [I, N, N, N, A, A, N, N, I, P, P, A],
+    },
+    Row {
+        name: "TranscriptFolderRemove",
+        authority: "Local",
+        sample: || LocalControlCommand::TranscriptFolderRemove {
+            schema_version: 0,
+            source: ottto_protocol::SessionLaunchProviderV1::Codex,
+            id: SecretString::new("synthetic"),
+        },
+        cells: [I, N, N, N, A, A, N, N, I, P, P, A],
+    },
+    Row {
         name: "AccountNicknames",
         authority: "Local",
         sample: || LocalControlCommand::AccountNicknames,
@@ -641,6 +671,9 @@ fn row_name(command: &LocalControlCommand) -> &'static str {
         LocalControlCommand::SessionLaunchStatus { .. } => "SessionLaunchStatus",
         LocalControlCommand::SessionLaunchCancel { .. } => "SessionLaunchCancel",
         LocalControlCommand::SessionLaunchRecentFolders { .. } => "SessionLaunchRecentFolders",
+        LocalControlCommand::TranscriptFoldersList { .. } => "TranscriptFoldersList",
+        LocalControlCommand::TranscriptFolderAdd { .. } => "TranscriptFolderAdd",
+        LocalControlCommand::TranscriptFolderRemove { .. } => "TranscriptFolderRemove",
         LocalControlCommand::AccountNicknames => "AccountNicknames",
         LocalControlCommand::AccountNicknameSet { .. } => "AccountNicknameSet",
         LocalControlCommand::Status { .. } => "Status",
@@ -1083,7 +1116,7 @@ fn assert_boundary(
 fn matrix_names_are_unique_exhaustive_and_cells_match_authority() {
     let names: BTreeSet<_> = ROWS.iter().map(|row| row.name).collect();
     let samples: BTreeSet<_> = ROWS.iter().map(|row| row_name(&(row.sample)())).collect();
-    assert_eq!(ROWS.len(), 64);
+    assert_eq!(ROWS.len(), 67);
     assert_eq!(names.len(), ROWS.len());
     assert_eq!(names, samples);
     assert_eq!(

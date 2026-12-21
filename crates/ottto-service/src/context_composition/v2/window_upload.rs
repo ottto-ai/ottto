@@ -1943,6 +1943,9 @@ impl Sender<'_> {
                 );
             }
             if masked {
+                if run.roster.as_ref().is_some_and(|r| !r.current()) {
+                    return Err(());
+                }
                 // Only replace readable shards. Failed shards keep their references.
                 let generation = match replacement {
                     Some(n) => n,
@@ -1958,6 +1961,9 @@ impl Sender<'_> {
             }
         }
         if let Some(generation) = replacement {
+            if run.roster.as_ref().is_some_and(|r| !r.current()) {
+                return Err(());
+            }
             scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
         }
         let full = visited.len() == scope.shards.len();
@@ -2004,6 +2010,9 @@ impl Sender<'_> {
                 .retain(|(key, _)| !staged.bad_days.contains(key));
         }
         if !delivery.queue.is_empty() {
+            if run.roster.as_ref().is_some_and(|r| !r.current()) {
+                return Err(());
+            }
             #[cfg(test)]
             if tests::marker::FAIL_MARKER.take() {
                 return Err(());
@@ -2037,6 +2046,9 @@ impl Sender<'_> {
         uninterrupted(|| file.lock_shared()).ok()?;
         let _lease = UploadLease(file);
         if !admission_current(&path, &handle).ok()? || !self.permitted(&saved, target) {
+            return None;
+        }
+        if run.roster.as_ref().is_some_and(|r| !r.current()) {
             return None;
         }
         drop(guard);

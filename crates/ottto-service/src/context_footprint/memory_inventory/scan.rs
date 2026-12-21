@@ -63,6 +63,7 @@ pub(super) struct RootSpec {
     /// Claude Code's default folder keeps its config file in home
     /// (`~/.claude.json`); any other keeps it inside the folder.
     pub(super) config_in_home: bool,
+    pub(super) unavailable: Option<SkipReason>,
 }
 
 /// A folder's device and inode, as admitted.
@@ -144,7 +145,11 @@ pub(super) fn scan(
             facts: FolderFacts::default(),
             skipped: None,
         };
-        match open_root(&spec.dir, &home) {
+        let opened = match spec.unavailable {
+            Some(reason) => Err((reason, !spec.dir.starts_with(&home))),
+            None => open_root(&spec.dir, &home),
+        };
+        match opened {
             Ok(opened) if names_on && !opened.outside_home && opened.home_relative.is_none() => {
                 root.skipped = Some(SkipReason::UnsupportedPath);
             }
@@ -395,7 +400,7 @@ pub(super) fn same_dir(dir: &Path, admitted: DirId) -> bool {
     local_dir(dir).is_ok_and(|id| id == admitted)
 }
 
-fn volume_is_local(file: &File) -> bool {
+pub(crate) fn volume_is_local(file: &File) -> bool {
     use std::os::fd::AsRawFd;
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: `stat` is a valid out pointer for one `statfs` and the
@@ -756,7 +761,7 @@ fn linked_names(memory: &Path, index_bytes: Option<u64>, notes: &[Listed]) -> BT
 /// placeholder can download it) and again on the open file (a FIFO or device
 /// swapped in is refused). `follow` false refuses a link. Ok(None) for a file
 /// left out on purpose; Err for a failed or refused read.
-pub(super) fn open_regular(path: &Path, follow: bool) -> std::io::Result<Option<File>> {
+pub(crate) fn open_regular(path: &Path, follow: bool) -> std::io::Result<Option<File>> {
     use std::os::unix::fs::OpenOptionsExt;
     let before = if follow {
         fs::metadata(path)
