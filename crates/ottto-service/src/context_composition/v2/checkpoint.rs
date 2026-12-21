@@ -27,6 +27,8 @@ use std::path::Path;
 #[cfg(test)]
 thread_local! { pub(super) static IO_BYTES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) }; }
 #[cfg(test)]
+thread_local! { pub(super) static SHARDS_STREAMED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
 thread_local! { pub(super) static TRANSCRIPT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 pub(super) fn record_transcript_read(bytes: u64) {
@@ -216,41 +218,48 @@ pub(super) fn read_state<T: for<'de> Deserialize<'de>>(
     path: &Path,
     buffer: Option<u64>,
 ) -> Result<Option<T>, ()> {
-    match File::open(path) {
-        Ok(mut file) => {
-            #[cfg(test)]
-            record_read(file.metadata().map_or(0, |m| m.len()));
-            use std::io::{Read, Seek};
-            let mut magic = [0; 4];
-            let size = file.read(&mut magic).map_err(|_| ())?;
-            #[cfg(test)]
-            record_read(size as u64);
-            file.rewind().map_err(|_| ())?;
-            let reader: Box<dyn Read> = if size == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-                Box::new(zstd::stream::read::Decoder::new(file).map_err(|_| ())?)
-            } else {
-                Box::new(file)
-            };
-            if let Some(cap) = buffer {
-                let mut bytes = Vec::new();
-                reader
-                    .take(cap + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| ())?;
-                if bytes.len() as u64 > cap {
-                    drop(bytes);
-                    return read_state(path, None);
-                }
-                serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
-            } else {
-                serde_json::from_reader(std::io::BufReader::new(reader))
-                    .map(Some)
-                    .map_err(|_| ())
-            }
+    use std::io::Read;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    #[cfg(test)]
+    record_read(file.metadata().map_or(0, |m| m.len()));
+    let mut magic = [0; 4];
+    let size = file.read(&mut magic).map_err(|_| ())?;
+    #[cfg(test)]
+    record_read(size as u64);
+    let packed = size == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd];
+    if let Some(cap) = buffer {
+        let mut bytes = Vec::new();
+        decoder(&file, packed)?
+            .take(cap + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ())?;
+        if bytes.len() as u64 <= cap {
+            return serde_json::from_slice(&bytes).map(Some).map_err(|_| ());
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(()),
+        // Over the cap: drop the buffer and stream the same open file, so a
+        // file replaced or removed meanwhile cannot change what is read.
+        drop(bytes);
+        #[cfg(test)]
+        SHARDS_STREAMED.with(|n| n.set(n.get() + 1));
     }
+    serde_json::from_reader(std::io::BufReader::new(decoder(&file, packed)?))
+        .map(Some)
+        .map_err(|_| ())
+}
+
+/// The file from its start, decompressed when it is zstd.
+fn decoder(mut file: &File, packed: bool) -> Result<Box<dyn std::io::Read + '_>, ()> {
+    use std::io::Seek;
+    file.rewind().map_err(|_| ())?;
+    Ok(if packed {
+        Box::new(zstd::stream::read::Decoder::new(file).map_err(|_| ())?)
+    } else {
+        Box::new(file)
+    })
 }
 
 // -------------------------------------------------------------------------

@@ -314,21 +314,22 @@ fn parsed_command_parts_count_toward_the_handed_bound() {
 
 #[test]
 fn shard_over_the_buffer_cap_is_dropped_and_streamed() {
-    use super::super::super::checkpoint::{read_state, IO_BYTES};
+    use super::super::super::checkpoint::{read_state, IO_BYTES, SHARDS_STREAMED};
     let support = ScratchDir::new("shard-cap");
     let file = support.join("s000.1.zst");
     let value = json!({"keys": vec!["x"; 100]});
+    let json = value.to_string().len() as u64;
     let packed = zstd::encode_all(value.to_string().as_bytes(), 0).unwrap();
     fs::write(&file, packed).unwrap();
     let opened = fs::metadata(&file).unwrap().len() + 4;
-    let read = |cap| {
+    // At the cap the shard is buffered; one byte under, it is streamed from
+    // the same open file. Both decode the same value with one open.
+    for (cap, streamed) in [(1 << 20, 0), (json, 0), (json - 1, 1), (8, 1)] {
         IO_BYTES.with(|io| io.set((0, 0)));
+        SHARDS_STREAMED.with(|n| n.set(0));
         let read: serde_json::Value = read_state(&file, Some(cap)).unwrap().unwrap();
         assert_eq!(read, value);
-        IO_BYTES.with(|io| io.get().0)
-    };
-    // Within the cap: one buffered read. Over it: the buffer is dropped and
-    // the file is opened again and streamed, decoding the same value.
-    assert_eq!(read(1 << 20), opened);
-    assert_eq!(read(8), 2 * opened);
+        assert_eq!(IO_BYTES.with(|io| io.get().0), opened);
+        assert_eq!(SHARDS_STREAMED.with(|n| n.get()), streamed, "cap {cap}");
+    }
 }
