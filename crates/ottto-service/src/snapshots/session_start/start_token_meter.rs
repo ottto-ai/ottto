@@ -6,7 +6,9 @@
 //! at runtime. Its token bytes are stored XORed with a key of their arena
 //! offset (`arena_key`), and the meter compares through that transform in
 //! place, never decoding the vocabulary into a buffer. A lent meter holds only the compiled o200k
-//! pre-tokenizer pattern and its caches.
+//! pre-tokenizer pattern and its caches, and the token counts of merged pieces it has already
+//! counted (at most [`MAX_CACHED_PIECES`] pieces of up to [`MAX_CACHED_PIECE_BYTES`] bytes,
+//! about 3 MiB, inside the held limit below).
 //!
 //! Lifetime (the memory decision for this meter): the scan page owner holds
 //! one [`MeterSlot`] and lends it for each step ([`Lend`]); the meter is
@@ -29,7 +31,7 @@ mod table_format;
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -44,6 +46,17 @@ pub(crate) use table_format::{fnv1a_extend, hash as fnv1a, FNV1A_BASIS};
 /// scratch is about 28 MiB. A longer piece fails the count closed
 /// (`meter_unavailable`) before anything is allocated for it.
 const MAX_PIECE_BYTES: usize = 1024 * 1024;
+
+/// The most merged pieces one meter remembers, and the longest it keeps.
+/// About 9% of pieces need a merge, nearly all of them 16 bytes or less, and
+/// most repeat within a pass: a remembered count skips the merge. Full, the
+/// map holds about 3 MiB (64K buckets of 24 bytes plus the keys).
+const MAX_CACHED_PIECES: usize = 32 * 1024;
+const MAX_CACHED_PIECE_BYTES: usize = 32;
+
+/// Pieces this long or shorter merge in stack arrays with a linear scan
+/// (tiktoken's own form), with no allocation; longer ones use the heap merge.
+const SMALL_PIECE_BYTES: usize = 32;
 
 /// Why a count gave no tokens; each has its own `start_token_meter` counter,
 /// and every one seals the start `meter_unavailable`.
@@ -74,7 +87,10 @@ impl Table<'_> {
     /// Tokens of one pre-tokenized piece: byte-pair merges by lowest rank,
     /// leftmost first (tiktoken's merge order), with a heap so long pieces
     /// stay O(n log n). Every single byte is a token in o200k. `None` when
-    /// the merge scratch cannot be reserved: the count fails closed.
+    /// the merge scratch cannot be reserved: the count fails closed. The
+    /// meter counts through [`Meter::piece_tokens`]; this uncached form is the
+    /// tests' reference.
+    #[cfg(all(test, target_os = "linux"))]
     fn piece_tokens(&self, piece: &[u8]) -> Option<u64> {
         let n = piece.len();
         if n <= 1 || self.rank(piece).is_some() {
@@ -83,7 +99,7 @@ impl Table<'_> {
         self.merge(piece).map(|(parts, _)| parts)
     }
 
-    /// [`Self::piece_tokens`], also lending each token's byte range in the
+    /// A piece's tokens, as `piece_tokens` counts them, also lending each token's byte range in the
     /// piece to `token`, in order. No scratch beyond the merge's own.
     fn piece_tokens_with(&self, piece: &[u8], mut token: impl FnMut(Range<usize>)) -> Option<u64> {
         let n = piece.len();
@@ -102,6 +118,54 @@ impl Table<'_> {
             at = end;
         }
         Some(parts)
+    }
+
+    /// [`Self::merge`]'s token count for a piece of 2 to
+    /// [`SMALL_PIECE_BYTES`] bytes, in stack arrays. Same order: the lowest
+    /// rank first, the leftmost of equal ranks, among the current neighbours.
+    fn merge_small(&self, piece: &[u8]) -> u64 {
+        let n = piece.len();
+        debug_assert!((2..=SMALL_PIECE_BYTES).contains(&n));
+        // Part `i` runs from `starts[i]` to `starts[i + 1]`; `starts[parts]` is `n`.
+        let mut starts = [0u8; SMALL_PIECE_BYTES + 1];
+        for (i, start) in starts.iter_mut().enumerate().take(n + 1) {
+            *start = i as u8;
+        }
+        // The rank of merging part `i` with part `i + 1`.
+        let pair = |starts: &[u8; SMALL_PIECE_BYTES + 1], i: usize| -> u32 {
+            let bytes = &piece[usize::from(starts[i])..usize::from(starts[i + 2])];
+            self.rank(bytes).unwrap_or(u32::MAX)
+        };
+        let mut parts = n;
+        let mut ranks = [u32::MAX; SMALL_PIECE_BYTES];
+        for (i, rank) in ranks.iter_mut().enumerate().take(parts - 1) {
+            *rank = pair(&starts, i);
+        }
+        loop {
+            let mut best = (u32::MAX, 0);
+            for (i, &rank) in ranks[..parts - 1].iter().enumerate() {
+                if rank < best.0 {
+                    best = (rank, i);
+                }
+            }
+            let (rank, i) = best;
+            if rank == u32::MAX {
+                break;
+            }
+            // Part `i + 1` joins part `i`; the pairs after it move down one.
+            starts.copy_within(i + 2..=parts, i + 1);
+            if i + 3 <= parts {
+                ranks.copy_within(i + 2..parts - 1, i + 1);
+            }
+            parts -= 1;
+            if i + 1 < parts {
+                ranks[i] = pair(&starts, i);
+            }
+            if i > 0 {
+                ranks[i - 1] = pair(&starts, i - 1);
+            }
+        }
+        parts as u64
     }
 
     /// The byte-pair merge of a piece of two or more bytes that is not
@@ -173,14 +237,60 @@ impl Table<'_> {
 /// One built meter. Not `Clone`: there is never a second copy.
 pub(crate) struct Meter {
     table: Table<'static>,
-    pattern: regex::Regex,
+    pattern: regex_automata::meta::Regex,
+    /// Token counts of pieces this meter merged, by the piece's bytes: the
+    /// same bytes always merge to the same count.
+    merged: HashMap<Box<[u8]>, u32>,
 }
 
 impl Meter {
     fn build() -> Option<Self> {
         let table = Table::open(TABLE)?;
-        let pattern = regex::Regex::new(O200K_PATTERN_LINEAR).ok()?;
-        Some(Self { table, pattern })
+        let pattern = regex_automata::meta::Regex::new(O200K_PATTERN_LINEAR).ok()?;
+        Some(Self {
+            table,
+            pattern,
+            merged: HashMap::new(),
+        })
+    }
+
+    /// The pattern's match at or after `at`, as `find_at` gives it. Every
+    /// character starts a match of some alternative, so the leftmost match
+    /// starts at `at` and an anchored search finds it without the reverse
+    /// scan for its start. The unanchored search stays as the fallback.
+    fn find_at(&self, text: &str, at: usize) -> Option<regex_automata::Match> {
+        let input = regex_automata::Input::new(text).range(at..);
+        self.pattern
+            .search(&input.clone().anchored(regex_automata::Anchored::Yes))
+            .or_else(|| self.pattern.search(&input))
+    }
+
+    /// A piece's token count (`Table::piece_tokens`), remembering the counts
+    /// of merged pieces and merging short pieces without allocating.
+    fn piece_tokens(&mut self, piece: &[u8]) -> Option<u64> {
+        let n = piece.len();
+        if n <= 1 || self.table.rank(piece).is_some() {
+            return Some(n.min(1) as u64);
+        }
+        if let Some(&tokens) = self.merged.get(piece) {
+            return Some(u64::from(tokens));
+        }
+        let tokens = if n <= SMALL_PIECE_BYTES {
+            self.table.merge_small(piece)
+        } else {
+            self.table.merge(piece)?.0
+        };
+        if n <= MAX_CACHED_PIECE_BYTES
+            && self.merged.len() < MAX_CACHED_PIECES
+            && self.merged.try_reserve(1).is_ok()
+        {
+            // A piece of up to 32 bytes has at most 32 tokens.
+            if let Some(mut key) = try_vec(n) {
+                key.extend_from_slice(piece);
+                self.merged.insert(key.into_boxed_slice(), tokens as u32);
+            }
+        }
+        Some(tokens)
     }
 
     /// `encode_ordinary(text).len()`, linear in the text. Fails when a
@@ -215,7 +325,7 @@ impl Meter {
         let mut at = 0;
         // The first span that does not end before the current piece.
         let mut first = 0;
-        while let Some(found) = self.pattern.find_at(text, at) {
+        while let Some(found) = self.find_at(text, at) {
             let piece = lookahead_piece(text, found.start(), found.end());
             *longest = (*longest).max(piece.len());
             // A piece's merge scratch is about 28 bytes per byte: a piece over
@@ -252,10 +362,7 @@ impl Meter {
                 }
                 // Wholly inside the span, or outside every span.
                 next_span => {
-                    let tokens = self
-                        .table
-                        .piece_tokens(bytes)
-                        .ok_or(CountFailure::AllocFailed)?;
+                    let tokens = self.piece_tokens(bytes).ok_or(CountFailure::AllocFailed)?;
                     if next_span.is_some_and(|span| span.start <= piece.start) {
                         within[first] = within[first].saturating_add(tokens);
                     }
@@ -325,6 +432,27 @@ impl Drop for MeterSlot {
 thread_local! {
     /// The slot lent to the step running on this thread, if any.
     static LENT: RefCell<Option<MeterSlot>> = const { RefCell::new(None) };
+    /// A composition pass's slot between its file reads (see [`PassMeter`]).
+    static PARKED: RefCell<Option<MeterSlot>> = const { RefCell::new(None) };
+}
+
+/// One composition meter for a whole pass: each file read borrows the parked
+/// slot and parks it again, so the pattern compiles and warms up once per
+/// pass, not per read. Dropping this drops the meter.
+pub(crate) struct PassMeter(());
+
+impl PassMeter {
+    pub(crate) fn open() -> Self {
+        let previous = PARKED.replace(Some(MeterSlot::default()));
+        debug_assert!(previous.is_none(), "composition passes do not nest");
+        Self(())
+    }
+}
+
+impl Drop for PassMeter {
+    fn drop(&mut self) {
+        drop(PARKED.take());
+    }
 }
 
 /// Built meters alive in the process (a parked page can move threads, so
@@ -364,19 +492,29 @@ pub(crate) fn take_high_water() -> usize {
 }
 
 /// One step's lend of the page owner's slot to this thread.
-pub(crate) struct Lend(());
+pub(crate) struct Lend {
+    /// Park the slot again at the end (a composition pass owns it).
+    park: bool,
+}
 
 impl Lend {
-    /// Borrow a caller's lend in place, otherwise own this read's lazy slot.
+    /// Borrow a caller's lend in place, otherwise the pass's parked slot, or
+    /// own this read's lazy slot.
     pub(crate) fn for_composition() -> Option<Self> {
         let vacant = LENT.with(|lent| lent.borrow().is_none());
-        vacant.then(|| Self::open(MeterSlot::default()))
+        vacant.then(|| {
+            let parked = PARKED.take();
+            let park = parked.is_some();
+            let mut lend = Self::open(parked.unwrap_or_default());
+            lend.park = park;
+            lend
+        })
     }
 
     pub(crate) fn open(slot: MeterSlot) -> Self {
         let previous = LENT.replace(Some(slot));
         debug_assert!(previous.is_none(), "start-token lends do not nest");
-        Self(())
+        Self { park: false }
     }
 
     /// Ends the lend and hands the slot back for the next step of the page.
@@ -390,7 +528,18 @@ impl Drop for Lend {
     /// A lend that was not closed (the page completed, failed or unwound)
     /// drops its meter here.
     fn drop(&mut self) {
-        drop(LENT.take());
+        let slot = LENT.take();
+        if self.park {
+            // The next read gets the retry budget a fresh slot has; a healthy
+            // meter stays built.
+            PARKED.set(slot.map(|mut slot| {
+                slot.rebuilds = 0;
+                if matches!(slot.state, SlotState::Failed) {
+                    slot.state = SlotState::Unbuilt;
+                }
+                slot
+            }));
+        }
     }
 }
 
@@ -491,7 +640,14 @@ pub(crate) fn assert_no_meter(boundary: &'static str) {
     if lent {
         crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::LentAtBoundary);
     }
-    if with_built(|built| built[0].load(Relaxed)) != 0 {
+    // This thread's parked pass meter is allowed between reads.
+    let parked = PARKED.with(|parked| {
+        parked
+            .borrow()
+            .as_ref()
+            .is_some_and(|slot| matches!(slot.state, SlotState::Built(..)))
+    });
+    if with_built(|built| built[0].load(Relaxed)) > usize::from(parked) {
         crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::AliveAtBoundary);
     }
 }

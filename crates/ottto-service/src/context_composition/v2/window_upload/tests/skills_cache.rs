@@ -3,6 +3,7 @@ use super::*;
 use crate::context_composition::v2::claude;
 use crate::context_counter::CacheChange;
 use crate::snapshots::claude_request_money::e2::cache_oracle as money;
+use crate::upload_policy::withheld_window_tool;
 
 fn change(id: &str, kind: &str, tokens: u64) -> Value {
     json!({"type":"assistant","timestamp":"1970-01-11T00:00:00Z","requestId":id,
@@ -633,7 +634,7 @@ fn checked_at_call_result_body_and_projection_with_labels_off() {
     for (key, _, _) in &sums.windows[0].1 {
         w.entered(key.clone(), 1);
     }
-    mask_window(&mut w, true).unwrap();
+    mask_window(&mut w, true);
     let saved = json!(w);
     assert_eq!(saved["rows"][0]["k"][1], "Skill/review");
     assert_eq!(saved["rows"][1]["k"][1], "Skill");

@@ -1,11 +1,17 @@
 //! Display names for window rows and tool definitions.
 
-use super::{safe_text, shell, split_mcp_name};
+use super::{is_provider, provider, safe_text, shell, split_mcp_name};
 
-pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: &str) -> Box<str> {
+fn sorted(names: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
     let mut names: Vec<_> = names.into_iter().collect();
     names.sort_unstable();
     names.dedup();
+    names
+}
+
+/// A part chain: at most three kinds, else `overflow`.
+pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: &str) -> Box<str> {
+    let names = sorted(names);
     match names.len() {
         0 => "other".into(),
         1..=3 => names.join(" + ").into(),
@@ -13,8 +19,19 @@ pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: 
     }
 }
 
+/// A command line names every program it runs, sorted and distinct, with no
+/// count or length limit. Each name is from the closed list, so the server
+/// bounds the length by that list.
+pub(crate) fn every_command(names: impl IntoIterator<Item = &'static str>) -> Box<str> {
+    let names = sorted(names);
+    if names.is_empty() {
+        return "other".into();
+    }
+    names.join(" + ").into()
+}
+
 pub(crate) fn command_name(script: &str) -> Box<str> {
-    combined(shell::command_names(script), "several commands")
+    every_command(shell::command_names(script))
 }
 
 pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
@@ -86,11 +103,20 @@ pub(crate) fn skill_tool(tool: &str, labels: bool) -> &str {
 }
 
 pub(crate) fn visible(raw: &str, labels: bool) -> Box<str> {
-    if labels {
-        tool_name(raw).unwrap_or_else(|| "other".into())
-    } else {
-        crate::upload_policy::withheld_window_tool(raw).into()
+    if labels && let Some(name) = tool_name(raw).filter(|n| !is_provider(n)) {
+        return name;
     }
+    provider(raw)
+        .unwrap_or_else(|| crate::upload_policy::withheld_window_tool(raw))
+        .into()
+}
+
+/// A saved name has already passed the raw-name guard above.
+pub(crate) fn masked(name: &str) -> Box<str> {
+    if is_provider(name) {
+        return name.into();
+    }
+    visible(name, false)
 }
 
 pub(super) fn fixed_command(program: &str, sub: Option<&str>) -> &'static str {

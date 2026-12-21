@@ -114,7 +114,8 @@ file-system hint / periodic listing → select file → read new bytes from save
   deadline cut, error or unwind. The o200k rank table is generated
   at build time, its token bytes stored transformed (XORed with a key of their offset), and linked as
   static bytes read in place; a lent meter holds only the
-  compiled pre-tokenizer pattern. A scan page lends it to each step, builds it on the first
+  compiled pre-tokenizer pattern and the token counts of merged pieces it already counted
+  (at most 32K pieces of up to 32 bytes, about 3 MiB, inside the 40 MiB held line). A scan page lends it to each step, builds it on the first
   count and drops it when the page completes. It is never stored in SharedCache, a cursor, a
   Tail head or page, a fact or any stored row, and none is lent at `finish_sync_source`, its
   upload, saves and waits, a continuation return or the end of a snapshot cycle. A meter in
@@ -1027,8 +1028,17 @@ can use a custom name only if the call, any contributing inner item and the
 result all qualify. Missing checkpoint permissions default to masked.
 Before reading or freezing a projection, a change or missing value in
 either timestamp permanently masks those names in accumulated
-counts and open windows. Command names always use the same closed list,
-regardless of readable labels. Counting continues
+counts and open windows. Listed connectors retain a public provider ID
+when masked. Each open window keeps a local 64-bit hash of each raw tool
+name alongside its displayed name, latest definition size and load flag.
+Only displayed names and their summed sizes and loads enter daily counts.
+A request credits each new definition once. Compaction clears the hashes.
+Completions attach to the last open call. The item ID only determines
+whether to read a surface tag. It must match that call unless the call
+is an open code cell or its wait. The checkpoint keeps that tag until
+output arrives. Tagged results use the provider ID even with labels on.
+Earlier call text keeps its original classification. Command names always
+use the same closed list, regardless of readable labels. Counting continues
 at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.

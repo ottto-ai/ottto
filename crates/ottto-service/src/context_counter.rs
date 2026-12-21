@@ -384,6 +384,16 @@ fn bump(slot: &mut u64, by: u64) {
     *slot = slot.saturating_add(by);
 }
 
+/// Keep local definition identities out of diagnostic output.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct ToolHash(u64);
+
+impl std::fmt::Debug for ToolHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// One context window: from the session's start or a compaction to the next
 /// compaction or the last line.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -405,6 +415,11 @@ pub(crate) struct Window {
     rows: Vec<Row>,
     /// Listed tools: name, definition size, already counted as loaded.
     tools: Vec<(Box<str>, u64, bool)>,
+    /// One local raw-name hash per definition, in tools order. Zero marks a legacy slot.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_hashes: Vec<ToolHash>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_loads: Option<(Box<str>, u64)>,
     tools_changed: bool,
     /// Items in each `Row::split` slot this step, and whether the one item
     /// there is a cell whose inner outputs were all found whole.
@@ -745,23 +760,34 @@ impl Window {
         self.whole[WAITING] = whole;
     }
 
-    /// The tools the product says are loaded, with each definition's size.
-    /// The same name twice adds up.
-    pub(crate) fn tool_list(&mut self, list: impl IntoIterator<Item = (Box<str>, u64)>) {
-        let mut named: Vec<(Box<str>, u64)> = Vec::new();
-        for (name, size) in list {
-            match named.iter_mut().find(|(known, _)| *known == name) {
-                Some((_, total)) => bump(total, size),
-                None => named.push((name, size)),
-            }
-        }
-        for (name, size) in named {
-            match self.tools.iter_mut().find(|(known, ..)| *known == name) {
-                Some(entry) if entry.1 == size => continue,
-                Some(entry) => entry.1 = size,
-                None => self.tools.push((name, size, false)),
-            }
+    /// Keep each raw definition until compaction. A checkpoint without hashes
+    /// can identify an existing definition only by its displayed name.
+    pub(crate) fn listed(&mut self, hash: u64, name: Box<str>, size: u64) {
+        self.tool_hashes.resize(self.tools.len(), ToolHash(0));
+        let hash = hash.max(1);
+        let index = self
+            .tool_hashes
+            .iter()
+            .zip(&self.tools)
+            .position(|(id, t)| (id.0 == hash || id.0 == 0) && t.0 == name);
+        if let Some(i) = index {
+            self.tool_hashes[i] = ToolHash(hash);
+            self.tools_changed |= self.tools[i].1 != size;
+            self.tools[i].1 = size;
+        } else {
+            self.tools.push((name, size, false));
+            self.tool_hashes.push(ToolHash(hash));
             self.tools_changed = true;
+        }
+    }
+
+    /// Preserve row indices referenced by pending splits and definition identities.
+    pub(crate) fn mask_tools(&mut self, key: impl Fn(&Key) -> Key, mask: fn(&str) -> Box<str>) {
+        for row in &mut self.rows {
+            row.k = key(&row.k);
+        }
+        for (name, ..) in &mut self.tools {
+            *name = mask(name);
         }
     }
 
@@ -785,11 +811,18 @@ impl Window {
             }
         }
         if take(&mut self.tools_changed) {
+            // Replace the day's previous sizes only for names in this window.
+            for (name, ..) in &self.tools {
+                today.tool(name).1 = 0;
+            }
             for (name, size, counted) in &mut self.tools {
                 let entry = today.tool(name);
-                entry.1 = *size;
+                bump(&mut entry.1, *size);
                 entry.2 += u64::from(!take(counted));
                 *counted = true;
+            }
+            if let Some((name, loads)) = self.legacy_loads.take() {
+                bump(&mut today.tool(&name).2, loads);
             }
         }
     }
@@ -879,12 +912,15 @@ impl Window {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.rows.capacity() * size_of::<Row>()
+        size_of::<Self>()
+            + self.rows.capacity() * size_of::<Row>()
             + self
                 .rows
                 .iter()
                 .map(|row| row.k.heap_bytes())
                 .sum::<usize>()
+            + self.tool_hashes.capacity() * size_of::<ToolHash>()
+            + self.legacy_loads.as_ref().map_or(0, |(name, _)| name.len())
             + self.tools.capacity() * size_of::<(Box<str>, u64, bool)>()
             + self
                 .tools
@@ -910,20 +946,32 @@ pub(crate) fn split_tokens(total: u64, weights: &[u64]) -> Vec<u64> {
         return even;
     }
     let mut shares: Vec<u64> = Vec::with_capacity(weights.len());
-    let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(weights.len());
-    for (index, weight) in weights.iter().enumerate() {
-        let exact = u128::from(total) * u128::from(*weight);
-        shares.push((exact / sum) as u64);
-        remainders.push((exact % sum, index));
-    }
-    let mut left = total - shares.iter().sum::<u64>();
-    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    for (_, index) in remainders {
-        if left == 0 {
-            break;
+    // Only a part with a remainder can take one of the leftover tokens:
+    // the remainders add up to `left` times `sum`, each below `sum`.
+    let mut remainders: Vec<(u128, usize)> = Vec::new();
+    for (index, &weight) in weights.iter().enumerate() {
+        // The same quotient and remainder as in 128 bits, in 64 when both fit.
+        let (share, remainder) = match (u64::try_from(sum), total.checked_mul(weight)) {
+            (Ok(sum), Some(exact)) => (exact / sum, u128::from(exact % sum)),
+            _ => {
+                let exact = u128::from(total) * u128::from(weight);
+                ((exact / sum) as u64, exact % sum)
+            }
+        };
+        shares.push(share);
+        if remainder > 0 {
+            remainders.push((remainder, index));
         }
-        shares[index] += 1;
-        left -= 1;
+    }
+    let left = (total - shares.iter().sum::<u64>()) as usize;
+    if left > 0 {
+        // The `left` largest remainders, earlier parts first on a tie, each
+        // take one token; their order among themselves does not matter.
+        let order = |a: &(u128, usize), b: &(u128, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+        remainders.select_nth_unstable_by(left - 1, order);
+        for &(_, index) in &remainders[..left] {
+            shares[index] += 1;
+        }
     }
     shares
 }

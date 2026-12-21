@@ -857,6 +857,7 @@ pub(super) fn run_source_inner(
                 run.now,
                 window,
                 run.roster.as_ref(),
+                Some(&mut handed),
             );
             count_upload(source, result, &mut stats);
             uploaded.insert(scope_id);
@@ -1009,7 +1010,7 @@ fn process_scope(
         for cp in scope.files.values_mut() {
             index.gate.erase_parse(&mut cp.parse);
             for record in &mut cp.parse.counts {
-                let saved =
+                let (saved, _) =
                     ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
                 record.inherit_mask(&saved.windows);
             }
@@ -1111,7 +1112,7 @@ fn process_scope(
             checkpoint.prune(window.floor);
             let caught_up = read_now.contains(key.as_str()) && checkpoint.offset == checkpoint.size;
             if !checkpoint.parse.counts.is_empty() {
-                let receipts =
+                let (receipts, _) =
                     ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
                 index
                     .gate
@@ -1224,6 +1225,11 @@ fn process_scope(
         .scope_generations
         .insert(scope_id.to_owned(), generation);
     handed.keep(scope_id, saved);
+    // The receipts read here serve this pass's upload and send unless their
+    // file changes first.
+    if let Some((receipts, Some(stamp))) = ack {
+        handed.keep_ack(scope_id, stamp, receipts);
+    }
     Some(scope)
 }
 
@@ -1715,6 +1721,7 @@ fn upload_other_scopes(
             run.now,
             window,
             run.roster.as_ref(),
+            None,
         );
         count_upload(source, result, stats);
     }

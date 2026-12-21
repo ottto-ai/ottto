@@ -428,6 +428,7 @@
   "close_agent",
   "computer",
   "container.exec",
+  "exec",
   "exec_command",
   "fetch",
   "followup_task",
@@ -440,13 +441,16 @@
   "read",
   "read_file",
   "read_stdout",
+  "request_user_input_async",
   "resume_agent",
   "run_command",
   "search_query",
   "send_input",
   "send_message",
+  "send_message_to_user_async",
   "shell",
   "shell_command",
+  "sleep",
   "spawn_agent",
   "update_plan",
   "view",
@@ -458,5 +462,95 @@
   "web_fetch",
   "web_search",
   "write_stdin"
+ ],
+ "connectors": [
+  {
+   "id": "in_app_browser",
+   "name": "In-app browser",
+   "part": "browser",
+   "match": [
+    "claude_browser/*",
+    "claude_preview/*",
+    "claude_ai_claude_browser/*",
+    "claude_ai_claude_preview/*",
+    "remote_devices/claude_browser__*",
+    "remote_devices/mcp__claude_browser__*",
+    "plugin_fleet_remote_devices/claude_browser__*",
+    "plugin_fleet_remote_devices/mcp__claude_browser__*"
+   ]
+  },
+  {
+   "id": "chrome_extension",
+   "name": "Chrome extension",
+   "part": "browser",
+   "match": [
+    "claude_in_chrome/*",
+    "plugin_chrome_claude_in_chrome/*",
+    "claude_ai_claude_in_chrome/*"
+   ]
+  },
+  {
+   "id": "computer_use",
+   "name": "Computer use",
+   "part": "app_control",
+   "match": [
+    "computer",
+    "computer_use/*",
+    "plugin_desktop_computer_use/*",
+    "claude_ai_computer_use/*",
+    "remote_devices/computer*",
+    "remote_devices/click",
+    "remote_devices/screenshot",
+    "plugin_fleet_remote_devices/computer*",
+    "plugin_fleet_remote_devices/click",
+    "plugin_fleet_remote_devices/screenshot"
+   ]
+  },
+  {
+   "id": "playwright",
+   "name": "Playwright",
+   "part": "browser",
+   "match": [
+    "playwright/*",
+    "plugin_playwright_playwright/*",
+    "claude_ai_playwright/*"
+   ]
+  },
+  {
+   "id": "chrome_devtools",
+   "name": "Chrome DevTools",
+   "part": "browser",
+   "match": [
+    "chrome_devtools/*",
+    "chrome_devtools_mcp/*",
+    "claude_ai_chrome_devtools/*"
+   ]
+  },
+  {
+   "id": "control_chrome",
+   "name": "Control Chrome",
+   "part": "browser",
+   "match": [
+    "control_chrome/*",
+    "claude_ai_control_chrome/*"
+   ]
+  },
+  {
+   "id": "openai_browser",
+   "name": "OpenAI browser",
+   "part": "addon",
+   "match": [
+    "codex_apps/connector_openai_browser"
+   ]
+  },
+  {
+   "id": "browser_or_computer",
+   "name": "Browser or computer",
+   "part": "app_control",
+   "match": [
+    "cua_repl/js",
+    "tools.mcp/cua_repl__js"
+   ]
+  }
  ]
 }

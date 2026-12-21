@@ -14,8 +14,9 @@ use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
     claude_never_counted, claude_never_counted_type, content_chars_and_images, decode_view,
-    line_timestamp, line_timestamp_ms, rendered_chars, tokens_for_chars, BlockView, ClaudeLine,
-    Joined, MessageView, Raw, Rendering,
+    line_timestamp, line_timestamp_ms, reads_like_value, rendered_chars, tokens_for_chars,
+    BlockView, ClaudeLine, Joined, MessageView, OutputDetailsView, PermissionView, Raw, Rendering,
+    UsageView,
 };
 use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
@@ -70,7 +71,45 @@ fn fork_provenance(marker: Raw) -> ClaudeForkLineProvenance {
     claude_fork_line_provenance(&record)
 }
 
-fn usage(raw: Raw) -> Option<Usage> {
+/// The window's numbers from a reply's `usage` object, read field by field
+/// (`Raw::u64` takes exactly what `Value::as_u64` takes).
+pub(super) fn usage(raw: Raw) -> Option<Usage> {
+    if !raw.is_object() {
+        return None;
+    }
+    let text = raw.text()?;
+    // Text a typed read could take differently (see `reads_like_value`), or
+    // one it refuses (a repeated field), is read whole, as before.
+    let typed = || {
+        if !reads_like_value(text) {
+            return None;
+        }
+        let view = serde_json::from_str::<UsageView>(text).ok()?;
+        let details = view.output_tokens_details;
+        let thinking = match details.text() {
+            Some(text) if details.is_object() => serde_json::from_str::<OutputDetailsView>(text)
+                .ok()?
+                .thinking_tokens
+                .u64(),
+            _ => None,
+        };
+        let cache_read = view.cache_read_input_tokens.u64();
+        let cache_write = view.cache_creation_input_tokens.u64();
+        let cached = u64::saturating_add(cache_read.unwrap_or(0), cache_write.unwrap_or(0));
+        Some(Usage {
+            input: view
+                .input_tokens
+                .u64()
+                .map(|tokens| tokens.saturating_add(cached)),
+            output: view.output_tokens.u64(),
+            thinking,
+        })
+    };
+    typed().or_else(|| usage_tree(raw))
+}
+
+/// `usage` read whole, for text a typed view could read differently.
+fn usage_tree(raw: Raw) -> Option<Usage> {
     let value = raw.value().filter(Value::is_object)?;
     let number = |key: &str| value[key].as_u64();
     let cache_read = number("cache_read_input_tokens");
@@ -81,6 +120,20 @@ fn usage(raw: Raw) -> Option<Usage> {
         output: number("output_tokens"),
         thinking: value["output_tokens_details"]["thinking_tokens"].as_u64(),
     })
+}
+
+/// The user turned the call down: `permissionDecision.decision` is "reject".
+pub(super) fn permission_rejected(raw: Raw) -> bool {
+    let Some(text) = raw.text().filter(|_| raw.is_object()) else {
+        return false;
+    };
+    if reads_like_value(text)
+        && let Ok(view) = serde_json::from_str::<PermissionView>(text)
+    {
+        return view.decision.str().as_deref() == Some("reject");
+    }
+    raw.value()
+        .is_some_and(|permission| permission["decision"] == "reject")
 }
 
 /// Claude puts a size notice near the start of a saved result preview.
@@ -409,11 +462,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         let name = block.name.str();
         let name = name.as_deref().unwrap_or("");
         let input = block.input.value().unwrap_or(Value::Null);
-        let class = kinds::claude_tool(&ctx, name, &input);
-        let command = if window && name == "Bash" {
-            input["command"].as_str().map(kinds::names::command_name)
+        let (class, command) = if window && name == "Bash" {
+            kinds::claude_bash_named(&ctx, &input)
         } else {
-            None
+            (kinds::claude_tool(&ctx, name, &input), None)
         };
         if reply && let Some(w) = out.counter(state, copied) {
             let mut key = result_key(&class, labels, command.clone(), 0);
@@ -503,10 +555,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let cells = kinds::codex_cell(&call, &[], tokens);
                 if window {
                     // Not failed: the user turned the call down (second form: typed).
-                    let rejected = view
-                        .permission_decision
-                        .value()
-                        .is_some_and(|permission| permission["decision"] == "reject")
+                    let rejected = permission_rejected(view.permission_decision)
                         || view.tool_use_result.text() == Some(r#""User rejected tool use""#);
                     // Claude Code leaves `is_error` off a result that did not fail.
                     let status = match block.is_error.bool() {

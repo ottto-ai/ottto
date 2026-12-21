@@ -1378,7 +1378,7 @@ pub(super) fn before_transport(attempt: u32) {
 
 pub(super) fn body_prepared(run: &Run) {
     if LOGOUT.replace(false) {
-        let ack = receipts(run, SOURCE, SCOPE);
+        let (ack, _) = receipts(run, SOURCE, SCOPE);
         assert!(ack.windows.is_empty());
         let marker = scope_path(&run.state_dir, SOURCE, SCOPE).with_extension("committed");
         assert_eq!(read_json::<u64>(&marker).unwrap(), Some(2));
@@ -2203,6 +2203,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 pub(in crate::context_composition::v2) mod marker;
+mod pieces;
 mod readers;
 mod registration;
 mod shards;
@@ -2883,10 +2884,10 @@ fn new_local_confirmation_of_same_server_time_permanently_masks_record() {
     );
     index.gate.observe(hint("a", 12), 3);
     assert_eq!(index.gate.current, original.current);
-    assert!(state.counts[0].apply_labels(&index.gate).unwrap());
+    assert!(state.counts[0].apply_labels(&index.gate));
     assert!(state.counts[0].withheld);
     assert_eq!(state.counts[0].labels_confirmed_at, Some(3));
-    assert!(state.counts[0].apply_labels(&original).unwrap());
+    assert!(state.counts[0].apply_labels(&original));
     assert!(state.counts[0].withheld);
 }
 
@@ -2954,11 +2955,11 @@ fn masking_pending_definitions_keeps_sizes_and_loads() {
     index
         .begin_counts(&mut state, Mode::Forward, 90, 120, None, 4, 103)
         .unwrap();
-    state.counts[0]
-        .window
-        .as_mut()
-        .unwrap()
-        .tool_list([("other".into(), 55)]);
+    state.counts[0].window.as_mut().unwrap().listed(
+        aggregate::stable_hash(b"first_private"),
+        "other".into(),
+        25,
+    );
     request(&mut state, 10);
     let state = save(&mut state, 4, 120);
     assert_eq!(

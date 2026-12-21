@@ -50,10 +50,13 @@ impl<'a> Raw<'a> {
         if !text.starts_with('"') {
             return None;
         }
-        match serde_json::from_str::<&'a str>(text) {
-            Ok(text) => Some(Cow::Borrowed(text)),
-            Err(_) => serde_json::from_str::<String>(text).ok().map(Cow::Owned),
+        // A string with an escape cannot borrow: decode it once, owned.
+        if !text.contains('\\')
+            && let Ok(text) = serde_json::from_str::<&'a str>(text)
+        {
+            return Some(Cow::Borrowed(text));
         }
+        serde_json::from_str::<String>(text).ok().map(Cow::Owned)
     }
 
     pub(super) fn bool(self) -> Option<bool> {
@@ -134,6 +137,31 @@ macro_rules! decode_view {
     };
 }
 pub(super) use decode_view;
+
+/// True when a typed view of this JSON reads it as a whole `Value` would.
+/// serde_json skips a field it does not keep without checking number range,
+/// `\u` surrogates or nesting depth; a `Value` parse checks all three and
+/// fails. Both treat an object keyed `$serde_json::private::RawValue`
+/// specially, each in its own way. Text with no backslash, no `$`, no
+/// exponent, no digit run of 300 or more (the largest finite number has 309
+/// digits) and fewer than 100 brackets avoids all four. Callers read other
+/// text through `Value`.
+pub(super) fn reads_like_value(text: &str) -> bool {
+    let (mut brackets, mut digits) = (0usize, 0usize);
+    for byte in text.bytes() {
+        match byte {
+            b'\\' | b'$' => return false,
+            b'e' | b'E' if digits > 0 => return false,
+            b'{' | b'[' => brackets += 1,
+            _ => {}
+        }
+        digits = if byte.is_ascii_digit() { digits + 1 } else { 0 };
+        if digits >= 300 || brackets >= 100 {
+            return false;
+        }
+    }
+    true
+}
 
 pub(super) fn dedup_object(text: &str) -> Option<String> {
     let value: Value = serde_json::from_str(text).ok()?;
@@ -247,6 +275,8 @@ pub(super) struct CodexPayload<'a> {
     #[serde(borrow)]
     pub(super) call_id: Raw<'a>,
     #[serde(borrow)]
+    pub(super) namespace: Raw<'a>,
+    #[serde(borrow)]
     pub(super) name: Raw<'a>,
     #[serde(borrow)]
     pub(super) input: Raw<'a>,
@@ -296,6 +326,38 @@ pub(super) struct ToolView<'a> {
     pub(super) defer_loading: Raw<'a>,
 }
 
+/// The fields of a Claude reply's `usage` the window reads.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct UsageView<'a> {
+    #[serde(borrow)]
+    pub(super) input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) output_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) cache_read_input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) cache_creation_input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) output_tokens_details: Raw<'a>,
+}
+
+/// `usage.output_tokens_details`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct OutputDetailsView<'a> {
+    #[serde(borrow)]
+    pub(super) thinking_tokens: Raw<'a>,
+}
+
+/// A record's `permissionDecision`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct PermissionView<'a> {
+    #[serde(borrow)]
+    pub(super) decision: Raw<'a>,
+}
+
 /// The fields of a `session_meta` payload the reader needs.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -323,33 +385,28 @@ pub(super) struct SessionMetaView<'a> {
 
 /// An `item_completed` item (only the item types the reader passes on).
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, bound(deserialize = "'de: 'a"))]
 pub(super) struct ItemView<'a> {
-    #[serde(borrow)]
+    pub(super) id: Raw<'a>,
+    #[serde(rename = "appId")]
+    pub(super) app_id: Raw<'a>,
+    #[serde(rename = "connectorId")]
+    pub(super) connector_id: Raw<'a>,
     pub(super) status: Raw<'a>,
-    #[serde(rename = "appName", borrow)]
+    #[serde(rename = "appName")]
     pub(super) app_name: Raw<'a>,
-    #[serde(borrow)]
     pub(super) path: Raw<'a>,
-    #[serde(rename = "type", borrow)]
+    #[serde(rename = "type")]
     pub(super) kind: Raw<'a>,
-    #[serde(borrow)]
     pub(super) command: Raw<'a>,
-    #[serde(borrow)]
     pub(super) cwd: Raw<'a>,
-    #[serde(borrow)]
     pub(super) parsed_cmd: Raw<'a>,
-    #[serde(borrow)]
     pub(super) aggregated_output: Raw<'a>,
-    #[serde(borrow)]
     pub(super) server: Raw<'a>,
-    #[serde(borrow)]
     pub(super) tool: Raw<'a>,
-    #[serde(borrow)]
     pub(super) result: Raw<'a>,
-    #[serde(rename = "kind", borrow)]
+    #[serde(rename = "kind")]
     pub(super) extension_kind: Raw<'a>,
-    #[serde(borrow)]
     pub(super) results: Raw<'a>,
 }
 

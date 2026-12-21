@@ -332,10 +332,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let mut command = None;
                 if reply_line && let Some(w) = out.counter(state, copied) {
                     // An add-on call names its server apart from its tool.
-                    let named = view
-                        .payload
-                        .value()
-                        .and_then(|v| mcp_name(v["namespace"].as_str(), name.as_deref()?));
+                    let named = mcp_name(payload.namespace.str().as_deref(), class.tool.as_str());
                     let tool = named.as_deref().unwrap_or(class.tool.as_str());
                     command = kinds::names::codex_command(tool, &input);
                     let key = Key(
@@ -432,6 +429,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 .zip(&parsed)
                 .map(|(item, parsed)| inner_item(item, parsed))
                 .collect();
+            let producer = items
+                .iter()
+                .position(|i| matches!(i, SavedItem::Mcp { image: true, .. }));
             if let Some(w) = out.counter(state, copied) {
                 let (hidden, whole, weight, within) = inspect_output(payload.output, &items, chars);
                 let lengths = kinds::codex_item_tokens(&inner, tokens);
@@ -455,17 +455,28 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         _ => None,
                     };
                     let mut key = result_key(&class, labels, command, images.count);
-                    if let SavedItem::Mcp {
-                        app: Some(app),
-                        tool,
-                        ..
-                    } = item
-                    {
-                        key.0 = "connector".into();
-                        let name = kinds::names::connector_name(app, connector_tool(app, tool));
-                        key.1 = Some(kinds::names::visible(&name, labels));
+                    match item {
+                        SavedItem::Mcp {
+                            surface: Some(f), ..
+                        } => key.1 = Some(f.id().into()),
+                        SavedItem::Mcp { remote: true, .. } => {
+                            let name = "codex_apps/connector_openai_browser";
+                            key.1 = Some(kinds::names::visible(name, labels));
+                        }
+                        SavedItem::Mcp {
+                            app: Some(app),
+                            tool,
+                            ..
+                        } => {
+                            key.0 = "connector".into();
+                            let op = connector_tool(app, tool);
+                            let name = kinds::names::connector_name(app, op);
+                            key.1 = Some(kinds::names::visible(&name, labels));
+                        }
+                        _ => {}
                     }
-                    let screen = images.count > 0 && &*key.0 == "screenshots";
+                    let screen = images.count > 0
+                        && producer.map_or(&*key.0 == "screenshots", |i| i == shares.len());
                     if (shares.is_empty() || screen)
                         && let SavedItem::Mcp { status: s, .. }
                         | SavedItem::Command { status: s, .. } = item
@@ -495,8 +506,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     if key.1.is_none()
                         && let Some(name) = payload.name.str()
                     {
-                        let extra = view.payload.value().unwrap_or_default();
-                        let tool = mcp_name(extra["namespace"].as_str(), &name)
+                        let tool = mcp_name(payload.namespace.str().as_deref(), &name)
                             .unwrap_or_else(|| name.into_owned());
                         key.1 = Some(kinds::names::visible(&tool, labels));
                     }
@@ -510,18 +520,29 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             // calls and searches), else the call's own shares; an add-on
             // call inside a cell counts under its own tool.
             let cells = kinds::codex_cell(&class, &inner, tokens);
+            let class = producer
+                .or((inner.len() == 1).then_some(0))
+                .and_then(|i| match inner[i] {
+                    InnerItem::Mcp { surface, .. } => surface.map(|_| inner[i].class(&class)),
+                    _ => None,
+                })
+                .unwrap_or(class);
             out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
         }
         "mcp_tool_call_end" => {
-            let invocation = payload.invocation.value();
-            let class = kinds::codex_mcp(&ctx, invocation.as_ref());
+            let invocation = payload.invocation.value().unwrap_or_default();
             let result = payload.result.value();
+            let meta = result.as_ref().and_then(|r| r.pointer("/Ok/_meta"));
+            let (class, surface) = kinds::codex_mcp(&invocation, meta);
             let rule = image_rule(out, state, copied);
             let (text, images) = codex_mcp_result_text_and_images(result.as_ref(), rule);
             let tokens = estimate_text_tokens(&text);
             let cells = kinds::codex_cell(&class, &[], tokens);
             if let Some(w) = out.counter(state, copied) {
-                let key = result_key(&class, labels, None, images.count);
+                let mut key = result_key(&class, labels, None, images.count);
+                if let Some(family) = surface {
+                    key.1 = Some(family.id().into());
+                }
                 w.tool_result(
                     [(key, tokens.saturating_add(images.tokens))],
                     CallStatus::Unknown,
@@ -543,12 +564,19 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
         "item_completed" => {
             let mut view_type = None;
-            let item = saved_item(payload.item, counting, labels, &mut view_type);
-            if let Some(call) = state
-                .last_call
-                .as_deref()
-                .and_then(|id| state.open_calls.get_mut(id))
-            {
+            let owned;
+            let text = payload.item.text().unwrap_or_default();
+            let Some(view) = decode_view!(text, owned, ItemView) else {
+                return;
+            };
+            // Attachment follows the transcript. Only tag eligibility depends on the ID.
+            let last = state.last_call.as_deref();
+            let call = last.and_then(|id| state.open_calls.get_mut(id));
+            let tagged = call.as_ref().is_some_and(|c| {
+                view.id.str().as_deref() == last || matches!(c.class.tool.as_str(), "exec" | "wait")
+            });
+            let item = saved_item(&view, counting, labels, tagged, &mut view_type);
+            if let Some(call) = call {
                 call.items.extend(item);
                 if view_type.is_some() {
                     call.view_type = view_type;
@@ -1165,17 +1193,12 @@ fn item_status(view: &ItemView<'_>) -> CallStatus {
 
 /// Keep status and product only when counting this item's call.
 fn saved_item(
-    raw: Raw,
+    item: &ItemView<'_>,
     counting: bool,
     labels: bool,
+    tagged: bool,
     view_type: &mut Option<Box<str>>,
 ) -> Option<SavedItem> {
-    let text = raw.text()?;
-    if !raw.is_object() {
-        return None;
-    }
-    let owned: Option<String>;
-    let item = decode_view!(text, owned, ItemView)?;
     let kind = item.kind.str();
     let words = |raw: Raw| -> String {
         if let Some(text) = raw.str() {
@@ -1189,7 +1212,7 @@ fn saved_item(
             .join(" ")
     };
     let status = if counting {
-        item_status(&item)
+        item_status(item)
     } else {
         CallStatus::Unknown
     };
@@ -1223,9 +1246,16 @@ fn saved_item(
             output_chars: output.map_or(0, |output| output.chars().count() as u64),
         },
         "McpToolCall" => {
-            let (output, _) = item
-                .result
-                .value()
+            let server = item.server.str().unwrap_or_default();
+            let tool = item.tool.str().unwrap_or_default();
+            let result = item.result.value();
+            let meta = result.as_ref().and_then(|r| r.get("_meta"));
+            let surface = kinds::codex_surface(&server, &tool, meta.filter(|_| tagged));
+            let remote = server == "codex_apps"
+                && [item.app_id, item.connector_id]
+                    .iter()
+                    .any(|id| id.str().as_deref() == Some("connector_openai_browser"));
+            let (output, images) = result
                 .map(|result| {
                     super::super::measure::extract_blocks_text_and_images(
                         result.get("content"),
@@ -1237,11 +1267,14 @@ fn saved_item(
                 labels,
                 fingerprint: (counting && !output.is_empty()).then(|| Fingerprint::new(&output)),
                 status,
-                app: (counting && labels)
+                app: (counting && labels && !remote)
                     .then(|| item.app_name.str().map(Cow::into_owned))
                     .flatten(),
-                server: item.server.str().map(Cow::into_owned).unwrap_or_default(),
-                tool: item.tool.str().map(Cow::into_owned).unwrap_or_default(),
+                server: server.into_owned(),
+                tool: tool.into_owned(),
+                remote,
+                surface,
+                image: images.count > 0,
                 output_chars: output.chars().count() as u64,
             }
         }
@@ -1286,9 +1319,11 @@ fn inner_item<'a>(item: &'a SavedItem, parsed: &'a [ParsedCommand<'a>]) -> Inner
         SavedItem::Mcp {
             server,
             tool,
+            surface,
             output_chars,
             ..
         } => InnerItem::Mcp {
+            surface: *surface,
             server,
             tool,
             output_chars: *output_chars,

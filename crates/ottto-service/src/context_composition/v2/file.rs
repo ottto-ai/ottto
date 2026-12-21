@@ -3,7 +3,7 @@
 //! identity.
 
 use super::super::image_size::Images;
-use super::aggregate::{Day, Entered, Sink, Slot};
+use super::aggregate::{stable_hash, Day, Entered, Sink, Slot};
 use super::checkpoint::ParseState;
 use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
@@ -121,6 +121,14 @@ pub(super) fn tool_list<'a>(
     for record in records {
         let owned;
         let Some(text) = record.text() else { continue };
+        if source == Source::Claude
+            && let Some(tools) = shape_tools(text)
+        {
+            for entry in tools {
+                definition(Raw(Some(entry)), None, &mut list, source);
+            }
+            continue;
+        }
         let Some(view) = decode_view!(text, owned, ToolView) else {
             continue;
         };
@@ -130,12 +138,36 @@ pub(super) fn tool_list<'a>(
             }
         }
     }
-    if !list.is_empty() {
-        w.tool_list(
-            list.into_iter()
-                .map(|(name, size)| (kinds::names::visible(&name, labels), size)),
-        );
+    for (raw, size) in list {
+        let hash = stable_hash(raw.as_bytes());
+        let name = match kinds::split_mcp_name(&raw) {
+            Some((s, t)) if crate::hex::is_uuid(s) => kinds::names::connector_name(t, t),
+            _ => raw,
+        };
+        w.listed(hash, kinds::names::visible(&name, labels), size);
     }
+}
+
+/// A Claude request shape's fields as `ToolView` has them, in its order,
+/// with the definitions split out while the line is read.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, bound(deserialize = "'de: 'a"))]
+struct ShapeTools<'a> {
+    #[serde(rename = "type")]
+    _kind: Raw<'a>,
+    #[serde(rename = "name")]
+    _name: Raw<'a>,
+    tools: Option<Vec<&'a serde_json::value::RawValue>>,
+    #[serde(rename = "defer_loading")]
+    _defer_loading: Raw<'a>,
+}
+
+/// The definitions of a Claude shape in one pass, the same ones `ToolView`
+/// then `elements` give. `None` when the shape needs that path: a repeated
+/// field, or `tools` that is not a list.
+fn shape_tools(text: &str) -> Option<Vec<&serde_json::value::RawValue>> {
+    let shape: ShapeTools = serde_json::from_str(text).ok()?;
+    Some(shape.tools.unwrap_or_default())
 }
 
 /// Groups nest one level. Measure each loaded definition in its original bytes.
@@ -162,15 +194,13 @@ fn definition(entry: Raw, parent: Option<&str>, list: &mut Vec<(Box<str>, u64)>,
         } else {
             entry.raw_len()
         };
-        let name = match kinds::split_mcp_name(&name) {
-            Some((server, tool)) if crate::hex::is_uuid(server) => {
-                kinds::names::connector_name(tool, tool)
-            }
-            _ => match parent.filter(|s| s.starts_with("mcp__")) {
-                Some(group) => format!("{group}/{name}").into_boxed_str(),
-                None => name.as_ref().into(),
-            },
+        let name: Box<str> = match parent.filter(|s| s.starts_with("mcp__")) {
+            Some(group) => format!("{group}/{name}").into(),
+            None => name.as_ref().into(),
         };
+        if list.iter().any(|(known, _)| *known == name) {
+            return;
+        }
         list.push((name, tokens_for_chars(size)));
     }
 }
@@ -659,4 +689,47 @@ fn parse_head(source: Source, path: &Path, offset: u64, lines: &[String]) -> Par
         }
     }
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The definitions as the shape's view then its list give them.
+    fn by_view(text: &str) -> Option<Vec<&str>> {
+        let view: ToolView = serde_json::from_str(text).ok()?;
+        let tools = view.tools.elements().unwrap_or_default();
+        Some(tools.into_iter().filter_map(Raw::text).collect())
+    }
+
+    #[test]
+    fn one_pass_gives_the_definitions_the_view_gives() {
+        let system = format!("\"{}\\\"✓\"", "s".repeat(50_000));
+        let shapes = [
+            r#"{"type":"api-request-shape","tools":[{"name":"Read","input_schema":{"a":[1,2]}},{"name":"mcp__x__y","defer_loading":true}]}"#.to_owned(),
+            format!(r#"{{"system":{system},"tools":[ {{"name":"Bash"}} ,
+ {{"name":"é\u00e9","description":"q\"t"}}],"messages":[]}}"#),
+            r#"{"tools":[]}"#.to_owned(),
+            r#"{"tools":null,"name":"x"}"#.to_owned(),
+            r#"{"other":{"tools":[1]}}"#.to_owned(),
+            r#"["a","b",[{"name":"Read"}],false]"#.to_owned(),
+            r#"{"tools":[{"name":"A"},"text",3,null,[{"name":"B"}]]}"#.to_owned(),
+        ];
+        for shape in &shapes {
+            let fast = shape_tools(shape).expect(shape);
+            let fast: Vec<&str> = fast.iter().map(|raw| raw.get().trim_start()).collect();
+            assert_eq!(Some(fast), by_view(shape), "{shape}");
+        }
+        // Left to the view and its repeated-key reading.
+        for shape in [
+            r#"{"tools":[{"name":"A"}],"tools":[{"name":"B"}]}"#,
+            r#"{"name":"a","name":"b","tools":[{"name":"A"}]}"#,
+            r#"{"type":"a","tools":[],"type":"b"}"#,
+            r#"{"tools":{"name":"A"}}"#,
+            r#"{"tools":"[]"}"#,
+            r#"{"tools":[{"name":"A"}"#,
+        ] {
+            assert!(shape_tools(shape).is_none(), "{shape}");
+        }
+    }
 }

@@ -4607,6 +4607,7 @@ mod codex_compaction;
 mod details;
 mod fixture_readings;
 mod full_reads;
+mod line_reads;
 mod runs;
 mod upload_policy_tests;
 
