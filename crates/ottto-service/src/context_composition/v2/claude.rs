@@ -78,30 +78,34 @@ pub(super) fn usage(raw: Raw) -> Option<Usage> {
         return None;
     }
     let text = raw.text()?;
-    if !reads_like_value(text) {
-        return usage_tree(raw);
-    }
-    let owned: Option<String>;
-    let view = decode_view!(text, owned, UsageView)?;
-    let details_owned: Option<String>;
-    let thinking = match view.output_tokens_details.text() {
-        Some(text) if view.output_tokens_details.is_object() => {
-            decode_view!(text, details_owned, OutputDetailsView)
-                .and_then(|details| details.thinking_tokens.u64())
+    // Text a typed read could take differently (see `reads_like_value`), or
+    // one it refuses (a repeated field), is read whole, as before.
+    let typed = || {
+        if !reads_like_value(text) {
+            return None;
         }
-        _ => None,
+        let view = serde_json::from_str::<UsageView>(text).ok()?;
+        let details = view.output_tokens_details;
+        let thinking = match details.text() {
+            Some(text) if details.is_object() => serde_json::from_str::<OutputDetailsView>(text)
+                .ok()?
+                .thinking_tokens
+                .u64(),
+            _ => None,
+        };
+        let cache_read = view.cache_read_input_tokens.u64();
+        let cache_write = view.cache_creation_input_tokens.u64();
+        let cached = u64::saturating_add(cache_read.unwrap_or(0), cache_write.unwrap_or(0));
+        Some(Usage {
+            input: view
+                .input_tokens
+                .u64()
+                .map(|tokens| tokens.saturating_add(cached)),
+            output: view.output_tokens.u64(),
+            thinking,
+        })
     };
-    let cache_read = view.cache_read_input_tokens.u64();
-    let cache_write = view.cache_creation_input_tokens.u64();
-    let cached = u64::saturating_add(cache_read.unwrap_or(0), cache_write.unwrap_or(0));
-    Some(Usage {
-        input: view
-            .input_tokens
-            .u64()
-            .map(|tokens| tokens.saturating_add(cached)),
-        output: view.output_tokens.u64(),
-        thinking,
-    })
+    typed().or_else(|| usage_tree(raw))
 }
 
 /// `usage` read whole, for text a typed view could read differently.
@@ -123,14 +127,13 @@ pub(super) fn permission_rejected(raw: Raw) -> bool {
     let Some(text) = raw.text().filter(|_| raw.is_object()) else {
         return false;
     };
-    if !reads_like_value(text) {
-        return raw
-            .value()
-            .is_some_and(|permission| permission["decision"] == "reject");
+    if reads_like_value(text)
+        && let Ok(view) = serde_json::from_str::<PermissionView>(text)
+    {
+        return view.decision.str().as_deref() == Some("reject");
     }
-    let owned: Option<String>;
-    decode_view!(text, owned, PermissionView)
-        .is_some_and(|view| view.decision.str().as_deref() == Some("reject"))
+    raw.value()
+        .is_some_and(|permission| permission["decision"] == "reject")
 }
 
 /// Claude puts a size notice near the start of a saved result preview.

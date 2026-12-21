@@ -80,6 +80,16 @@ fn usage_view_reads_what_the_value_tree_read() {
     cases.extend(strict_only_failures(
         r#""input_tokens":3,"output_tokens":4"#,
     ));
+    cases.extend(reserved_key_cases());
+    // Balanced nesting just under the scan's limit still takes the typed read.
+    let nested = format!(
+        r#"{{"input_tokens":3,"x":{}1{}}}"#,
+        "[".repeat(97),
+        "]".repeat(97)
+    );
+    assert!(reads_like_value(&nested));
+    assert_eq!(usage_view(&nested), Some((Some(3), None, None)));
+    cases.push(nested);
     for text in &cases {
         assert_eq!(usage_view(text), usage_tree(text), "{text}");
     }
@@ -114,6 +124,8 @@ fn permission_view_reads_what_the_value_tree_read() {
     .map(String::from)
     .to_vec();
     cases.extend(strict_only_failures(r#""decision":"reject""#));
+    cases.extend(reserved_key_cases());
+    cases.push(r#"{"decision":"reject","x":{"b":1,"$serde_json::private::RawValue":"7"}}"#.into());
     for text in &cases {
         assert_eq!(permission_rejected(raw(text)), tree(text), "{text}");
     }
@@ -134,11 +146,24 @@ fn only_text_a_value_parse_reads_the_same_takes_the_typed_read() {
     }
     let mut refused = strict_only_failures(r#""input_tokens":3"#);
     refused.extend([r#"{"a":1e3}"#, r#"{"a":2.5E-1}"#, r#"{"a":"\n"}"#].map(String::from));
+    refused.extend(reserved_key_cases());
+    refused.push(format!(r#"{{"a":{}1{}}}"#, "[".repeat(99), "]".repeat(99)));
     for text in refused {
         assert!(!reads_like_value(&text), "{text}");
     }
     assert!(reads_like_value(&format!("[{}]", "9".repeat(299))));
-    assert!(reads_like_value(&"[".repeat(99)));
+}
+
+/// serde_json's reserved key, where a typed read and a `Value` read part ways
+/// (a repeated field makes the old retry sort it first).
+fn reserved_key_cases() -> Vec<String> {
+    [
+        r#"{"input_tokens":1,"input_tokens":4,"output_tokens_details":{"thinking_tokens":2,"$serde_json::private::RawValue":0}}"#,
+        r#"{"input_tokens":3,"x":{"a":1,"$serde_json::private::RawValue":"7"}}"#,
+        r#"{"decision":"reject","decision":"reject","x":{"b":1,"$serde_json::private::RawValue":0}}"#,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 #[test]
