@@ -389,6 +389,101 @@ fn a_schedule_round_reads_homes_in_use_every_five_minutes_and_drops_removed_ones
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// One scheduled round over `slots` at `at`: how many homes it read, and
+/// which uploads it asked for.
+fn round_requests(
+    root: &Path,
+    slots: Vec<CodexHomeSlot>,
+    at: u64,
+    read: impl Fn(&ScheduledHome) -> Result<CodexUsageProbe, String> + Sync,
+) -> (usize, Vec<SourceKind>) {
+    let scheduled = scheduled_homes_from(root, slots, &BTreeMap::new(), at);
+    crate::agent_status_refresh::with_test_reading_requests(|| {
+        scheduled_round_for(root, scheduled, &[], at, || true, read).read
+    })
+}
+
+/// A scheduled round asks the status lane once to upload when it saved a
+/// new reading, however many homes it read, and never when it saved none:
+/// a failed read, a reading left unsaved because the login changed during
+/// the read, or a file that could not be written. The saved reading keeps
+/// the time the provider observed it.
+#[test]
+fn a_round_asks_for_an_upload_only_when_it_saved_a_new_reading() {
+    let root = scratch("upload-request");
+    let _pinned = ReadsFinishAtTriggerClock::pin(&root);
+    let names = ["default", "busy"];
+    let homes = names.map(|name| {
+        let home = root.join(name);
+        crate::test_scratch::create_private_dir(&home).unwrap();
+        sign_in_home_with_id_token_lifetime(&home, name, "w", 3600);
+        home
+    });
+    let slots = || {
+        (0..2)
+            .map(|index| CodexHomeSlot {
+                slot_id: format!("slot-{index}"),
+                ownership: if index == 0 {
+                    CodexAccountSlotOwnershipV1::Default
+                } else {
+                    CodexAccountSlotOwnershipV1::Managed
+                },
+                home: homes[index].clone(),
+                registered_binding: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let user = |home: &ScheduledHome| home.home.file_name().unwrap().to_str().unwrap().to_string();
+    let start = current_unix_seconds() + 30;
+    let observed = start - 100;
+    let u = UNUSED_REFRESH_SECONDS;
+
+    // Both homes saved a reading: one request.
+    let saved = round_requests(&root, slots(), start, |home| {
+        Ok(bound_probe(&user(home), "w", observed))
+    });
+    assert_eq!(saved, (2, vec![SourceKind::Codex]));
+    let reading = read_saved_at(&root, &homes[1])
+        .and_then(|saved| saved.reading)
+        .expect("reading saved");
+    assert_eq!(reading.observed_at_epoch_seconds, observed);
+    let served = serve_saved_at(&root, &homes[1], CodexHomeTrust::Managed, start).unwrap();
+    assert_eq!(served.response_completed_at, Some(rfc3339(observed)));
+    // Nothing due: no read, no request.
+    assert_eq!(round_requests(&root, slots(), start + 10, |_| unreachable!()), (0, vec![]));
+    // Failed reads are saved as failures, not readings: no request.
+    let failed = round_requests(&root, slots(), start + u, |_| Err("offline".to_string()));
+    assert_eq!(failed, (2, vec![]));
+    // One home fails, the other switches login while it is read: its reading
+    // is left unsaved, so no request either.
+    let switched = round_requests(&root, slots(), start + 2 * u, |home| {
+        if user(home) == "busy" {
+            sign_in_home_with_id_token_lifetime(&home.home, "someone-else", "w", 3600);
+            Ok(bound_probe("busy", "w", start + 2 * u))
+        } else {
+            Err("offline".to_string())
+        }
+    });
+    assert_eq!(switched, (2, vec![]));
+    let _ = std::fs::remove_dir_all(root);
+
+    // A reading whose file cannot be written: no request.
+    let root = scratch("upload-request-unwritable");
+    let home = opaque_home(&root);
+    std::fs::write(root.join("codex-quota"), b"").unwrap();
+    let slot = CodexHomeSlot {
+        slot_id: "slot-0".to_string(),
+        ownership: CodexAccountSlotOwnershipV1::Default,
+        home,
+        registered_binding: None,
+    };
+    let unwritable = round_requests(&root, vec![slot], start, |_| {
+        Ok(probe("account-a", "workspace-a", &rfc3339(observed)))
+    });
+    assert_eq!(unwritable, (1, vec![]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A read that rewrites a credential naming no account, before or after
 /// (no account id, no current id_token): the rewrite is the read's own,
 /// so the reading is kept and the next read waits the full interval. A

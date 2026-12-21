@@ -207,6 +207,16 @@ switched outside the daemon is read within a minute (and at least a minute
 after that home's previous read). Between wakes it reuses what it derived from
 the settings, credential and saved files while they are unchanged.
 
+A scheduled read that saves a new reading asks the Codex status upload to send
+it at once, instead of with the upload's next 5-minute pass. The upload keeps
+its own rate: a reading starts a pass only when none started in the last 4
+minutes and no upload retry is waiting, and the pass after a reading waits 6
+minutes, so the next reading of a home in use starts that pass itself. With
+several logins due at different times, one reading per pass goes out at once and
+the others with the next pass. The reading keeps the time the provider observed
+it. A failed read, a read whose login changed while it ran, or a file that could
+not be written asks for nothing.
+
 "Background limit refresh" turns these scheduled reads off for every Codex home
 on this Mac at once, the default home included. It is on until the owner
 chooses; nothing changes for anyone who never touches it. The setting is stored

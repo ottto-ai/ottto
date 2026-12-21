@@ -19,6 +19,18 @@ const INTERVAL: Duration = Duration::from_secs(300);
 const RETRY_DELAY: Duration = Duration::from_secs(60);
 const EVENT_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const MANUAL_COALESCE: Duration = Duration::from_secs(1);
+/// The timer period after a saved provider reading: the next reading comes
+/// one provider interval (5 min) plus its read time later and starts the pass
+/// itself, before this timer. Without it the timer wins by the read time and
+/// that reading waits for an event pass a minute later.
+const READING_PERIOD: Duration =
+    Duration::from_secs(INTERVAL.as_secs() + EVENT_MIN_INTERVAL.as_secs());
+/// A saved reading starts a pass only when none started this long ago or
+/// sooner, so readings never add passes to the timer's rate: with several
+/// logins due at different times, one reading per period goes out at once and
+/// the others with the next pass, as before.
+const READING_MIN_GAP: Duration =
+    Duration::from_secs(INTERVAL.as_secs() - EVENT_MIN_INTERVAL.as_secs());
 /// A reset-read pass starts this long after the read falls due, so the
 /// binding's own due check (wall clock) has passed by then.
 const RESET_READ_MARGIN: Duration = Duration::from_secs(5);
@@ -37,6 +49,12 @@ struct StatusSchedule {
     retry_not_before: Duration,
     last_started: Option<Duration>,
     pending: bool,
+    /// A provider reading was saved since the last fresh start
+    /// ([`StatusLane::request_after_reading`]): the next start waits
+    /// [`READING_PERIOD`], so the reading that follows it lands first.
+    follows_reading: bool,
+    /// The timer period the last fresh start set; zero before the first.
+    period: Duration,
 }
 impl StatusSchedule {
     fn deadline(&self) -> Duration {
@@ -53,7 +71,17 @@ impl StatusSchedule {
     fn start(&mut self, now: Duration) {
         self.pending = false;
         self.last_started = Some(now);
-        self.next_due = now + INTERVAL;
+        self.period = if std::mem::take(&mut self.follows_reading) {
+            READING_PERIOD
+        } else {
+            INTERVAL
+        };
+        self.next_due = now + self.period;
+    }
+    /// How long an automatic caller reuses the last collection: until the
+    /// timer is due, so a caller cannot take the pass a reading is due to start.
+    fn reuse_window(&self) -> Duration {
+        self.period.max(INTERVAL)
     }
     fn finish(&mut self, now: Duration, success: bool) {
         if self.next_due <= now {
@@ -132,6 +160,28 @@ impl StatusLane {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.stopped {
             state.schedule.pending = true;
+            self.changed.notify_all();
+        }
+    }
+    /// A provider reading was saved: start a pass for it unless one started
+    /// within [`READING_MIN_GAP`] or an upload retry is waiting (its exact
+    /// body is kept). Either way the next fresh start waits
+    /// [`READING_PERIOD`], so the following reading starts its own pass.
+    fn request_after_reading(&self, now: Duration) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopped {
+            return;
+        }
+        let schedule = &mut state.schedule;
+        schedule.follows_reading = true;
+        let recent = schedule
+            .last_started
+            .is_some_and(|at| now < at + READING_MIN_GAP);
+        if !recent && schedule.retry_not_before == Duration::ZERO {
+            schedule.pending = true;
             self.changed.notify_all();
         }
     }
@@ -244,7 +294,13 @@ impl StatusLane {
         if !state.collecting
             && !state.collection_failed
             && (state.running && !manual
-                || age.is_some_and(|age| age < if manual { MANUAL_COALESCE } else { INTERVAL }))
+                || age.is_some_and(|age| {
+                    age < if manual {
+                        MANUAL_COALESCE
+                    } else {
+                        state.schedule.reuse_window()
+                    }
+                }))
         {
             if let Some(collection) = &state.collection {
                 return Ok(collection.clone());
@@ -728,6 +784,44 @@ pub fn request(source: &SourceKind) {
         owner.lanes[index(source)].request();
     }
 }
+#[cfg(test)]
+thread_local! {
+    static TEST_READING_REQUESTS: std::cell::RefCell<Option<Vec<SourceKind>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Record this thread's `request_after_reading` sources instead of reaching
+/// the owner.
+#[cfg(test)]
+pub(crate) fn with_test_reading_requests<T>(run: impl FnOnce() -> T) -> (T, Vec<SourceKind>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_READING_REQUESTS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    TEST_READING_REQUESTS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let _reset = Reset;
+    let value = run();
+    let requested = TEST_READING_REQUESTS.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    (value, requested)
+}
+/// A provider reading of `source` was saved: upload it now when the lane's
+/// budget allows ([`StatusLane::request_after_reading`]).
+pub(crate) fn request_after_reading(source: &SourceKind) {
+    #[cfg(test)]
+    if TEST_READING_REQUESTS.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map(|requests| requests.push(source.clone()))
+            .is_some()
+    }) {
+        return;
+    }
+    if let Some(owner) = owner() {
+        let lane = &owner.lanes[index(source)];
+        lane.request_after_reading(lane.origin.elapsed());
+    }
+}
 /// Request a fresh pass without waiting for collection or the event gap.
 pub fn request_now(source: &SourceKind) {
     #[cfg(test)]
@@ -1098,6 +1192,86 @@ mod tests {
         lane.request();
         assert!(pass(&lane, 3600, 3607, true));
         assert!(!pass(&lane, 3608, 3608, true));
+    }
+    /// Codex: a reading saved 4 s after the startup pass waits for the timer
+    /// and makes the pass after it wait 6 minutes; from then on every reading
+    /// (5 min + a 4 s read apart) starts its own pass the second it is saved,
+    /// and the timer never runs in between: no more passes than the timer's.
+    #[test]
+    fn saved_readings_start_their_own_pass_without_adding_passes() {
+        let lane = StatusLane::new();
+        let readings = (0..12).map(|k| 4 + 304 * k).collect::<Vec<u64>>();
+        let mut starts = Vec::new();
+        for now in 0..=3800 {
+            if readings.contains(&now) {
+                lane.request_after_reading(seconds(now));
+            }
+            if pass(&lane, now, now + 1, true) {
+                starts.push(now);
+            }
+        }
+        let mut expected = vec![0, 300];
+        expected.extend(&readings[2..]);
+        // The last reading's pass waits 6 minutes for a reading that never comes.
+        expected.push(readings[11] + 360);
+        assert_eq!(starts, expected);
+        assert_eq!(starts.iter().filter(|at| **at < 3600).count(), 12);
+    }
+    /// A burst of saved readings (every second, as from many homes) starts
+    /// at most one pass per 4 minutes, so never more than one a minute.
+    #[test]
+    fn a_burst_of_saved_readings_starts_at_most_one_pass_per_four_minutes() {
+        let lane = StatusLane::new();
+        let mut starts = Vec::new();
+        for now in 0..=1800 {
+            lane.request_after_reading(seconds(now));
+            if pass(&lane, now, now + 1, true) {
+                starts.push(now);
+            }
+        }
+        assert_eq!(starts, vec![0, 240, 480, 720, 960, 1200, 1440, 1680]);
+        assert!(starts
+            .windows(2)
+            .all(|pair| seconds(pair[1] - pair[0]) >= READING_MIN_GAP));
+    }
+    /// A reading saved while an upload retry waits starts no fresh
+    /// collection: the retry still sends the exact body it kept.
+    #[test]
+    fn a_saved_reading_keeps_the_retry_body() {
+        let lane = StatusLane::new();
+        assert!(pass(&lane, 0, 15, false));
+        lane.request_after_reading(seconds(30));
+        assert!(!pass(&lane, 74, 74, true));
+        assert!(lane.pass(
+            seconds(75),
+            true,
+            || panic!("a retry must reuse its body"),
+            |_| true,
+            || seconds(80)
+        ));
+        assert_eq!(lane.state.lock().unwrap().generation, 1);
+    }
+    /// After a reading's pass an automatic caller (a transcript scan) reuses
+    /// that collection until the 6-minute timer, so it cannot take the pass
+    /// the next reading is due to start.
+    #[test]
+    fn a_scan_reuses_the_collection_until_a_readings_timer() {
+        let lane = StatusLane::new();
+        lane.request_after_reading(seconds(0));
+        assert!(pass(&lane, 0, 1, true));
+        let (sender, receiver) = mpsc::channel();
+        let lane = &lane;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let reused = lane.collection_at(seconds(330), false).is_ok();
+                let _ = sender.send(reused);
+            });
+            let reused = receiver.recv_timeout(Duration::from_secs(5));
+            // Release a caller left waiting for a pass before failing.
+            lane.stop();
+            assert_eq!(reused, Ok(true));
+        });
+        assert_eq!(lane.state.lock().unwrap().generation, 1);
     }
     #[test]
     fn frozen_monotonic_sleep_catches_up_once_on_wall_clock_wake() {
