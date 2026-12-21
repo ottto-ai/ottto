@@ -50,10 +50,13 @@ impl<'a> Raw<'a> {
         if !text.starts_with('"') {
             return None;
         }
-        match serde_json::from_str::<&'a str>(text) {
-            Ok(text) => Some(Cow::Borrowed(text)),
-            Err(_) => serde_json::from_str::<String>(text).ok().map(Cow::Owned),
+        // A string with an escape cannot borrow: decode it once, owned.
+        if !text.contains('\\')
+            && let Ok(text) = serde_json::from_str::<&'a str>(text)
+        {
+            return Some(Cow::Borrowed(text));
         }
+        serde_json::from_str::<String>(text).ok().map(Cow::Owned)
     }
 
     pub(super) fn bool(self) -> Option<bool> {
@@ -294,6 +297,38 @@ pub(super) struct ToolView<'a> {
     pub(super) tools: Raw<'a>,
     /// Listed for search only: its definition is not in the window.
     pub(super) defer_loading: Raw<'a>,
+}
+
+/// The fields of a Claude reply's `usage` the window reads.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct UsageView<'a> {
+    #[serde(borrow)]
+    pub(super) input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) output_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) cache_read_input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) cache_creation_input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) output_tokens_details: Raw<'a>,
+}
+
+/// `usage.output_tokens_details`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct OutputDetailsView<'a> {
+    #[serde(borrow)]
+    pub(super) thinking_tokens: Raw<'a>,
+}
+
+/// A record's `permissionDecision`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct PermissionView<'a> {
+    #[serde(borrow)]
+    pub(super) decision: Raw<'a>,
 }
 
 /// The fields of a `session_meta` payload the reader needs.

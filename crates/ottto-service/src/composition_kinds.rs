@@ -451,6 +451,11 @@ pub(crate) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass
     v2::claude_tool(ctx, name, input)
 }
 
+/// A Bash `tool_use` block's class and command row name, from one shell pass.
+pub(crate) fn claude_bash_named(ctx: &LineCtx, input: &Value) -> (CallClass, Option<Box<str>>) {
+    v2::claude_bash_named(ctx, input)
+}
+
 /// A user record's own text (not a tool result): the whole record, so its
 /// flags (`isMeta`, `isCompactSummary`, `isSidechain`, `entrypoint`) count.
 pub(crate) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {

@@ -11,7 +11,9 @@
 //!   browser by server name, never by tool name (browser servers have a tool
 //!   called `computer`).
 
-use super::shell::{classify_shell, is_script_flag, join_to, ShellClass, ShellSegment, SHELLS};
+use super::shell::{
+    classify_and_name, classify_shell, is_script_flag, join_to, ShellClass, ShellSegment, SHELLS,
+};
 use super::{
     is_memory_path, split_mcp_name, Author, CallClass, CallShare, ContentLabel, InnerItem, Kind,
     LineCtx, Part, Request1, SkipReason, ToolKey, Verdict,
@@ -388,6 +390,16 @@ pub(super) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass
         _ => vec![share(Part::BuiltInOther, 1)],
     };
     CallClass::from_shares(tool, shares)
+}
+
+/// `claude_tool(ctx, "Bash", input)` and, when the call has a command, its
+/// window row name (`names::command_name`), from one shell pass.
+pub(super) fn claude_bash_named(ctx: &LineCtx, input: &Value) -> (CallClass, Option<Box<str>>) {
+    let script = input.get("command").and_then(Value::as_str);
+    let (segments, names) = classify_and_name(script.unwrap_or(""), ctx.cwd);
+    let class = CallClass::from_shares(ToolKey::new("Bash"), shell_shares(&segments));
+    let name = script.map(|_| super::names::combined(names, "several commands"));
+    (class, name)
 }
 
 pub(super) fn image(ctx: &LineCtx, call: Option<&CallClass>) -> Verdict {
