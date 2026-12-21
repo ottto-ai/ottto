@@ -48,6 +48,84 @@ impl Uploader for Flip {
     }
 }
 
+fn upload_history(
+    env: &Env,
+    now: OffsetDateTime,
+    roots: &[PathBuf],
+    roster: Option<crate::snapshot_roots::confirmed::Scope>,
+    uploader: &mut Flip,
+) -> SourceStats {
+    let mut run = Run {
+        clock: &env.clock,
+        roster,
+        start_verdicts: crate::snapshots::start_verdict_store::load(
+            &env.state,
+            "synthetic-destination",
+            now.unix_timestamp(),
+        ),
+        state_dir: env.state.clone(),
+        now,
+        deadline: Instant::now() + Duration::from_secs(120),
+        resolver: &mut FolderResolver::default(),
+        repair_left: 0,
+        repair_budget: REPAIR_BYTES_PER_DAY,
+        large_turn: None,
+        large_set_aside: None,
+    };
+    let target = UploadTarget {
+        uploader,
+        machine_id: "machine-test",
+        destination: "device|machine|api",
+        policy: crate::snapshots::SnapshotUploadPolicy::default(),
+        details_enabled: false,
+        names_withheld: false,
+    };
+    run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
+}
+
+#[test]
+fn history_bounds_frozen_bytes_and_posts_each_day_as_in_one_unbounded_send() {
+    use window_upload::tests::pieces;
+    let env = Env::uninstalled("history-posts");
+    let now = base_now() + time::Duration::days(9);
+    let source = Source::Claude;
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    let mut lines = Vec::new();
+    for n in 1..=20 {
+        let day = now - time::Duration::days(21 - n);
+        lines.extend(claude_turn(&env.cwd(), day.date(), n as u32));
+        lines.push(
+            json!({"type":"system","subtype":"compact_boundary","uuid":format!("closed-{n}")}),
+        );
+    }
+    for i in 0..128 {
+        let session = format!("session-{i}");
+        let path = env.root.join(format!("p/{session}.jsonl"));
+        write_records(&path, &as_session(lines.clone(), &session));
+        record_opening_verdict(&env, source, &path, now, false);
+    }
+    env.run(source, now - time::Duration::days(20), Some(&mut uploader));
+    pieces::PEAK.set(0);
+    let stats = upload_history(&env, now, from_ref(&env.root), None, &mut uploader);
+    assert_eq!(stats.files_read, 128);
+    assert!(uploader.session_days.len() > 1);
+    let posted: Vec<Value> = uploader
+        .session_days
+        .iter()
+        .flat_map(|body| {
+            let mut post: Value = serde_json::from_slice(body).unwrap();
+            std::mem::take(post["units"].as_array_mut().unwrap())
+        })
+        .collect();
+    assert_eq!(posted.len(), 128 * 20);
+    pieces::check_history(&env.state, &env.scope(source), &posted);
+    env.cleanup();
+}
+
 #[test]
 fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
     use crate::{snapshot_roots::confirmed, snapshots::SnapshotSource};
@@ -79,38 +157,13 @@ fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
     let roster = confirmed::Scope::capture(&home, &home, app).unwrap();
     let mut roots = Vec::new();
     roster.append(&mut roots);
-    let mut run = Run {
-        clock: &env.clock,
-        roster: Some(roster),
-        start_verdicts: crate::snapshots::start_verdict_store::load(
-            &env.state,
-            "synthetic-destination",
-            now.unix_timestamp(),
-        ),
-        state_dir: env.state.clone(),
-        now,
-        deadline: Instant::now() + Duration::from_secs(120),
-        resolver: &mut FolderResolver::default(),
-        repair_left: 0,
-        repair_budget: REPAIR_BYTES_PER_DAY,
-        large_turn: None,
-        large_set_aside: None,
-    };
     let mut uploader = Flip {
         hints: 4,
         accept: true,
         ..Default::default()
     };
-    let target = UploadTarget {
-        uploader: &mut uploader,
-        machine_id: "machine-test",
-        destination: "device|machine|api",
-        policy: crate::snapshots::SnapshotUploadPolicy::default(),
-        details_enabled: false,
-        names_withheld: false,
-    };
     checkpoint::TRANSCRIPT_BYTES.set(0);
-    let stats = run_source(&mut run, source, &roots, Some(target), Some((0, 0)));
+    let stats = upload_history(&env, now, &roots, Some(roster), &mut uploader);
     assert!(checkpoint::TRANSCRIPT_BYTES.get() < 16384);
     assert_eq!(stats.bytes_new, fs::metadata(&inside).unwrap().len());
     assert_eq!(

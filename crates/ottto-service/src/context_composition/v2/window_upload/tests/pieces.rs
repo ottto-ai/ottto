@@ -95,9 +95,54 @@ fn pieces_match_the_value_pieces_byte_for_byte() {
         let (first, base) = envelopes();
         let expected = split_by_values(first.clone(), base.clone(), rows);
         let pieces = split_pieces(first, base, rows).unwrap();
-        let pieces: Vec<&str> = pieces.iter().map(|piece| piece.get()).collect();
+        let pieces: Vec<_> = pieces
+            .iter()
+            .map(|piece| serde_json::to_string(piece).unwrap())
+            .collect();
         assert_eq!(pieces, expected);
     }
     let (first, base) = envelopes();
     assert!(split_pieces(first, base, &rows).unwrap().len() > 4);
+}
+
+thread_local! {
+    pub(in crate::context_composition::v2) static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(in crate::context_composition::v2::window_upload) fn observe(bytes: usize) {
+    PEAK.set(PEAK.get().max(bytes));
+}
+
+// Freeze the whole scope in shard order, using the same revision and label
+// decisions as the actual send. No batching or deferred reads in this path.
+pub(in crate::context_composition::v2) fn check_history(
+    state: &Path,
+    scope: &Scope,
+    posted: &[Value],
+) {
+    let path = ack_path(state, Source::Claude, &scope.scope_id);
+    let ack = UploadAck::load(&path).unwrap().unwrap();
+    assert_eq!(ack.windows.len(), posted.len());
+    let mut files: Vec<_> = scope.files.iter().collect();
+    files.sort_by_key(|(file, _)| shard_id(file));
+    let mut expected = Vec::new();
+    for (file, cp) in files {
+        for record in &cp.parse.counts {
+            for (day, (_, sums)) in &record.units {
+                let key = format!("{}/{}/{day}", record.destination, record.generation);
+                let mut receipt = ack.windows[&key].clone();
+                assert!(receipt.answered);
+                receipt.claude = true;
+                receipt.freeze(record, sums, file, &scope.info).unwrap();
+                expected.extend(receipt.frozen);
+            }
+        }
+    }
+    let total: usize = expected.iter().map(|p| p.get().len()).sum();
+    assert!(total > POST_BYTES + PIECE_BYTES);
+    assert!((1..=POST_BYTES + PIECE_BYTES).contains(&PEAK.get()));
+    assert_eq!(posted.len(), expected.len());
+    for (actual, piece) in posted.iter().zip(expected) {
+        assert_eq!(actual.to_string(), piece.get());
+    }
 }

@@ -2170,21 +2170,12 @@ fn piece_over_post_bound_goes_alone() {
 
 #[test]
 fn batch_respects_envelope_commas_and_unit_count() {
-    let mut ack = UploadAck::default();
-    let key = "unit".to_owned();
-    let piece = to_raw_value(&json!({"piece": 0})).unwrap();
-    let pair_bytes = 2 * piece.get().len() + 1;
-    ack.windows.insert(
-        key.clone(),
-        Receipt {
-            frozen: vec![piece],
-            ..Default::default()
-        },
-    );
-    let queue = vec![(key, 0); 2001];
-    assert_eq!(batch(&ack, &queue, 100).len(), 2000);
-    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes).len(), 2);
-    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes + 1).len(), 1);
+    let bytes = to_raw_value(&json!({"piece": 0})).unwrap().get().len();
+    let pair_bytes = 2 * bytes + 1;
+    let lengths = || std::iter::repeat_n(bytes, 2001);
+    assert_eq!(batch(lengths(), 100), 2000);
+    assert_eq!(batch(lengths(), POST_BYTES - pair_bytes), 2);
+    assert_eq!(batch(lengths(), POST_BYTES - pair_bytes + 1), 1);
 }
 
 #[test]
@@ -2203,7 +2194,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 pub(in crate::context_composition::v2) mod marker;
-mod pieces;
+pub(in crate::context_composition::v2) mod pieces;
 mod readers;
 mod registration;
 mod shards;

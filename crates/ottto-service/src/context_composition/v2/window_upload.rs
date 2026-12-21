@@ -1559,7 +1559,22 @@ pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Resu
 }
 
 impl Receipt {
+    #[cfg(test)]
     fn freeze(&mut self, r: &Record, s: &DaySums, key: &str, info: &ScopeInfo) -> Result<usize> {
+        let (hidden, pieces) = self.pieces(r, s, key, info)?;
+        self.frozen = pieces
+            .map(|p| to_raw_value(&p))
+            .collect::<serde_json::Result<_>>()?;
+        Ok(hidden)
+    }
+
+    fn pieces(
+        &self,
+        r: &Record,
+        s: &DaySums,
+        key: &str,
+        info: &ScopeInfo,
+    ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
         let (s, hidden) = self.project(s);
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
@@ -1606,58 +1621,66 @@ impl Receipt {
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = json!(s.cache);
         }
-        self.frozen = split_pieces(piece, base, &rows)?;
-        Ok(hidden)
+        Ok((hidden, split_pieces(piece, base, &rows)?.into_iter()))
     }
 }
 
 /// The first piece, then pieces of `base` as the rows overflow a piece's
 /// bytes or row count. Each row is written once; a piece is its envelope
 /// with its rows' text in place of the empty list.
-fn split_pieces<R: Serialize>(
-    first: Value,
-    mut base: Value,
-    rows: &[R],
-) -> Result<Vec<Box<RawValue>>> {
-    let mut pieces = vec![(first, Vec::new())];
-    let mut size = pieces[0].0.to_string().len();
+fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Result<Vec<Piece>> {
+    let mut pieces = vec![Piece {
+        envelope: first,
+        rows: Vec::new(),
+    }];
+    let mut size = pieces[0].envelope.to_string().len();
     anyhow::ensure!(size <= PIECE_BYTES);
     for row in rows {
         let row = to_raw_value(row)?;
         let bytes = row.get().len() + 1;
-        let held = pieces.last().unwrap().1.len();
+        let held = pieces.last().unwrap().rows.len();
         if size + bytes > PIECE_BYTES || held == 5000 {
             base["piece"] = json!(pieces.len());
             size = base.to_string().len();
             anyhow::ensure!(size + bytes <= PIECE_BYTES);
-            pieces.push((base.clone(), Vec::new()));
+            pieces.push(Piece {
+                envelope: base.clone(),
+                rows: Vec::new(),
+            });
         }
         size += bytes;
-        pieces.last_mut().unwrap().1.push(row);
+        pieces.last_mut().unwrap().rows.push(row);
     }
-    pieces[0].0["pieces"] = json!(pieces.len());
-    Ok((pieces.iter())
-        .map(|(envelope, rows)| to_raw_value(&Piece { envelope, rows }))
-        .collect::<Result<_, _>>()?)
+    pieces[0].envelope["pieces"] = json!(pieces.len());
+    Ok(pieces)
 }
 
 /// A piece as its envelope serializes, with `rows` replaced by rows already
 /// written: the same bytes as the envelope holding those rows.
-struct Piece<'a> {
-    envelope: &'a Value,
-    rows: &'a [Box<RawValue>],
+struct Piece {
+    envelope: Value,
+    rows: Vec<Box<RawValue>>,
 }
 
-impl Serialize for Piece<'_> {
+impl Piece {
+    // The empty row list already includes both brackets.
+    fn bytes(&self) -> usize {
+        self.envelope.to_string().len()
+            + self.rows.iter().map(|r| r.get().len()).sum::<usize>()
+            + self.rows.len().saturating_sub(1)
+    }
+}
+
+impl Serialize for Piece {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{Error, SerializeMap};
-        let Value::Object(fields) = self.envelope else {
+        let Value::Object(fields) = &self.envelope else {
             return Err(S::Error::custom("piece envelope is not an object"));
         };
         let mut map = serializer.serialize_map(Some(fields.len()))?;
         for (name, value) in fields {
             if name == "rows" {
-                map.serialize_entry(name, self.rows)?;
+                map.serialize_entry(name, &self.rows)?;
             } else {
                 map.serialize_entry(name, value)?;
             }
@@ -1668,18 +1691,17 @@ impl Serialize for Piece<'_> {
 
 // Count the envelope once and commas only between units. A single large
 // piece travels alone, so taking a batch always advances a nonempty queue.
-fn batch<'a>(ack: &'a UploadAck, queue: &[(String, usize)], overhead: usize) -> Vec<&'a RawValue> {
+fn batch(lengths: impl Iterator<Item = usize>, overhead: usize) -> usize {
     let mut size = overhead;
-    let mut units = Vec::new();
-    for (key, index) in queue.iter().take(POST_UNITS) {
-        let piece = &ack.windows[key].frozen[*index];
-        size += piece.get().len() + usize::from(!units.is_empty());
-        if !units.is_empty() && size > POST_BYTES {
+    let mut count = 0;
+    for bytes in lengths.take(POST_UNITS) {
+        size += bytes + usize::from(count != 0);
+        if count != 0 && size > POST_BYTES {
             break;
         }
-        units.push(piece.as_ref());
+        count += 1;
     }
-    units
+    count
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1784,7 +1806,20 @@ fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckW
     ack.save(file)
 }
 
+// The scope scan can still disqualify a day in a later shard. Keep at
+// most one post of frozen JSON until then. For the rest, remember where
+// to rebuild the same projection and how its pieces fit into posts.
+struct Deferred {
+    file: String,
+    record: usize,
+    day: i32,
+    lengths: Vec<usize>,
+}
+
+#[derive(Default)]
 struct Delivery {
+    frozen_bytes: usize,
+    deferred: BTreeMap<String, Deferred>,
     ack: UploadAck,
     queue: Vec<(String, usize)>,
     owed: BTreeSet<u16>,
@@ -1804,7 +1839,7 @@ impl Projections {
     fn stage(
         &mut self,
         sender: &Sender<'_>,
-        record: &Record,
+        (record_index, record): (usize, &Record),
         file: &Path,
         key: &str,
         info: &ScopeInfo,
@@ -1857,17 +1892,85 @@ impl Projections {
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
                 ..Default::default()
             };
-            let Ok(hidden) = next.freeze(record, sums, key, info) else {
+            let Ok((hidden, pieces)) = next.pieces(record, sums, key, info) else {
                 stats.count("oversize", 1);
                 self.held_days.insert(id, shard);
                 continue;
             };
+            let count = pieces.len();
+            let lengths: Vec<_> = pieces.as_slice().iter().map(Piece::bytes).collect();
+            let bytes: usize = lengths.iter().sum();
+            if self.delivery.frozen_bytes + bytes <= POST_BYTES {
+                let Ok(raw) = pieces
+                    .map(|p| to_raw_value(&p))
+                    .collect::<serde_json::Result<_>>()
+                else {
+                    stats.count("oversize", 1);
+                    self.held_days.insert(id, shard);
+                    continue;
+                };
+                next.frozen = raw;
+                self.delivery.frozen_bytes += bytes;
+                #[cfg(test)]
+                {
+                    assert_eq!(
+                        bytes,
+                        next.frozen.iter().map(|r| r.get().len()).sum::<usize>()
+                    );
+                    tests::pieces::observe(self.delivery.frozen_bytes);
+                }
+            } else {
+                self.delivery.deferred.insert(
+                    id.clone(),
+                    Deferred {
+                        file: key.to_owned(),
+                        record: record_index,
+                        day,
+                        lengths,
+                    },
+                );
+            }
             stats.count("nulled", hidden);
             *receipt = next;
             self.delivery
                 .queue
-                .extend((0..receipt.frozen.len()).map(|i| (id.clone(), i)));
+                .extend((0..count).map(|i| (id.clone(), i)));
         }
+    }
+}
+
+// The queue follows the scan order, so each deferred shard is loaded
+// once against the same manifest. A split day can span several posts.
+struct Replay {
+    scope: Scope,
+    path: PathBuf,
+    loaded: Option<u16>,
+    pieces: std::vec::IntoIter<Piece>,
+}
+
+impl Replay {
+    fn piece(&mut self, receipt: &Receipt, day: &Deferred, index: usize) -> Option<Box<RawValue>> {
+        if index == 0 {
+            let shard = receipt.shard?;
+            if self.loaded != Some(shard) {
+                self.scope.load_shard(&self.path, shard).ok()?;
+                self.loaded = Some(shard);
+            }
+            let record = self
+                .scope
+                .files
+                .get(&day.file)?
+                .parse
+                .counts
+                .get(day.record)?;
+            let (_, sums) = record.units.get(&day.day)?;
+            self.pieces = receipt
+                .pieces(record, sums, &day.file, &self.scope.info)
+                .ok()?
+                .1;
+        }
+        let raw = to_raw_value(&self.pieces.next()?).ok()?;
+        (raw.get().len() == day.lengths[index]).then_some(raw)
     }
 }
 
@@ -1888,7 +1991,7 @@ impl Sender<'_> {
         index: &Index,
         handed: &mut super::scope::Handed,
         stats: &mut SourceStats,
-    ) -> Result<Delivery, ()> {
+    ) -> Result<(Delivery, Replay), ()> {
         let path = scope_path(&run.state_dir, source, id);
         let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
@@ -1946,9 +2049,7 @@ impl Sender<'_> {
             held_days: BTreeMap::new(),
             delivery: Delivery {
                 ack,
-                queue: Vec::new(),
-                owed: BTreeSet::new(),
-                dirty: false,
+                ..Default::default()
             },
         };
         let mut replacement = None;
@@ -1972,13 +2073,20 @@ impl Sender<'_> {
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
             for (key, cp) in &mut scope.files {
                 masked |= self.gate.erase_parse(&mut cp.parse);
-                for record in &mut cp.parse.counts {
+                for (record_index, record) in cp.parse.counts.iter_mut().enumerate() {
                     record.inherit_mask(&staged.prior);
                     if mask_changed && !record.withheld {
                         masked |= record.apply_labels(&index.gate);
                     }
                     masked |= record.apply_labels(&labels);
-                    staged.stage(self, record, cp.path.as_ref(), key, &scope.info, stats);
+                    staged.stage(
+                        self,
+                        (record_index, record),
+                        cp.path.as_ref(),
+                        key,
+                        &scope.info,
+                        stats,
+                    );
                 }
             }
             if staged.owner_conflict && !full_scan {
@@ -2076,7 +2184,16 @@ impl Sender<'_> {
             stats.state_bytes += write_json(&marker, &sequence).map_err(|_| ())?;
             stats.count("reservations", 1);
         }
-        Ok(delivery)
+        scope.files.clear();
+        Ok((
+            delivery,
+            Replay {
+                scope,
+                path,
+                loaded: None,
+                pieces: Default::default(),
+            },
+        ))
     }
 
     fn admitted<T>(
@@ -2182,18 +2299,39 @@ pub(super) fn send(
             continue;
         }
         stats.count("scopes_loaded", 1);
-        let Ok(mut delivery) = sender.prepare(run, source, &id, index, handed, stats) else {
+        let Ok((mut delivery, mut replay)) = sender.prepare(run, source, &id, index, handed, stats)
+        else {
             stats.count("scope_failed", 1);
             continue;
         };
         let mut queue = delivery.queue.as_slice();
         let mut results = Vec::new();
         let mut stop = false;
-        while !queue.is_empty() {
-            let units = batch(&delivery.ack, queue, overhead);
-            let (keys, rest) = queue.split_at(units.len());
+        'posts: while !queue.is_empty() {
+            let lengths = queue
+                .iter()
+                .map(|(key, i)| match delivery.deferred.get(key) {
+                    Some(day) => day.lengths[*i],
+                    None => delivery.ack.windows[key].frozen[*i].get().len(),
+                });
+            let (keys, rest) = queue.split_at(batch(lengths, overhead));
             queue = rest;
-            body["units"] = json!(units);
+            let mut units = Vec::with_capacity(keys.len());
+            for (key, i) in keys {
+                let receipt = &delivery.ack.windows[key];
+                if let Some(day) = delivery.deferred.get(key) {
+                    let Some(raw) = replay.piece(receipt, day, *i) else {
+                        stats.count("shard_failed", 1);
+                        break 'posts;
+                    };
+                    #[cfg(test)]
+                    tests::pieces::observe(delivery.frozen_bytes + raw.get().len());
+                    units.push(json!(raw));
+                } else {
+                    units.push(json!(receipt.frozen[*i]));
+                }
+            }
+            body["units"] = Value::Array(units);
             let bytes = serde_json::to_vec(&body).ok()?;
             #[cfg(test)]
             tests::body_prepared(run);
@@ -2235,7 +2373,10 @@ pub(super) fn send(
                             results.clear();
                         }
                         results.push(answer);
-                        let pieces = a.frozen.len();
+                        let pieces = delivery
+                            .deferred
+                            .get(k)
+                            .map_or_else(|| a.frozen.len(), |day| day.lengths.len());
                         if *piece + 1 == pieces && results.len() == pieces {
                             saved.gate.confirmed |= a.answer(&results, pieces, &build);
                             delivery.dirty = true;
