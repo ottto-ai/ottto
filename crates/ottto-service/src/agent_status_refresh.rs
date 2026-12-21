@@ -22,7 +22,7 @@ const MANUAL_COALESCE: Duration = Duration::from_secs(1);
 /// The timer period after a saved provider reading: the next reading comes
 /// one provider interval (5 min) plus its read time later and starts the pass
 /// itself, before this timer. Without it the timer wins by the read time and
-/// that reading waits for an event pass a minute later.
+/// that reading, then too recent to start a pass, waits for the next timer.
 const READING_PERIOD: Duration =
     Duration::from_secs(INTERVAL.as_secs() + EVENT_MIN_INTERVAL.as_secs());
 /// A saved reading starts a pass only when none started this long ago or
@@ -230,6 +230,7 @@ impl StatusLane {
         if state.stopped {
             return;
         }
+        let period = state.schedule.period();
         let stale = state
             .collection
             .as_ref()
@@ -237,7 +238,7 @@ impl StatusLane {
                 OffsetDateTime::parse(&collection.source_health_snapshot.captured_at, &Rfc3339).ok()
             })
             .map_or(true, |captured| {
-                wall_now - captured >= TimeDuration::seconds(INTERVAL.as_secs() as i64)
+                wall_now - captured >= TimeDuration::seconds(period.as_secs() as i64)
             });
         if stale {
             // macOS monotonic clocks can pause during suspend. Use the real
@@ -1294,12 +1295,32 @@ mod tests {
             || panic!("a retry must reuse its body"),
             |collection| {
                 sent.set(std::ptr::eq(collection, &*original));
+                // A reading saved while the retry runs starts no pass after it.
+                lane.request_after_reading(seconds(295));
                 true
             },
             || seconds(296)
         ));
         assert!(sent.get(), "the retry sent the kept body");
         assert_eq!(lane.state.lock().unwrap().generation, 1);
+        assert!(!pass(&lane, 297, 297, true));
+        assert!(pass(&lane, 300, 301, true));
+    }
+    /// A reading's pass whose upload fails keeps its 6-minute timer through
+    /// the retry that resends its body.
+    #[test]
+    fn a_retry_keeps_a_readings_timer() {
+        let lane = StatusLane::new();
+        lane.request_after_reading(seconds(0));
+        assert!(pass(&lane, 0, 5, false));
+        assert!(lane.pass(
+            seconds(65),
+            true,
+            || panic!("a retry must reuse its body"),
+            |_| true,
+            || seconds(66)
+        ));
+        assert_eq!(lane.state.lock().unwrap().schedule.next_due, seconds(360));
     }
     /// After a reading's pass an automatic caller (a transcript scan) is
     /// served that collection until the 6-minute timer, so it cannot take the

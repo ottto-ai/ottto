@@ -467,6 +467,7 @@ fn a_round_asks_for_an_upload_only_when_it_saved_a_new_reading() {
         }
     });
     assert_eq!(switched, (2, vec![]));
+    sign_in_home_with_id_token_lifetime(&homes[1], "busy", "w", 3600);
     // One home saves and the other fails, in either order: one request.
     for (round, saver) in [(3, "default"), (4, "busy")] {
         let at = start + round * u;
