@@ -14,8 +14,9 @@ use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
     claude_never_counted, claude_never_counted_type, content_chars_and_images, decode_view,
-    line_timestamp, line_timestamp_ms, rendered_chars, tokens_for_chars, BlockView, ClaudeLine,
-    Joined, MessageView, OutputDetailsView, PermissionView, Raw, Rendering, UsageView,
+    line_timestamp, line_timestamp_ms, reads_like_value, rendered_chars, tokens_for_chars,
+    BlockView, ClaudeLine, Joined, MessageView, OutputDetailsView, PermissionView, Raw, Rendering,
+    UsageView,
 };
 use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
@@ -76,8 +77,12 @@ pub(super) fn usage(raw: Raw) -> Option<Usage> {
     if !raw.is_object() {
         return None;
     }
+    let text = raw.text()?;
+    if !reads_like_value(text) {
+        return usage_tree(raw);
+    }
     let owned: Option<String>;
-    let view = decode_view!(raw.text()?, owned, UsageView)?;
+    let view = decode_view!(text, owned, UsageView)?;
     let details_owned: Option<String>;
     let thinking = match view.output_tokens_details.text() {
         Some(text) if view.output_tokens_details.is_object() => {
@@ -99,11 +104,30 @@ pub(super) fn usage(raw: Raw) -> Option<Usage> {
     })
 }
 
+/// `usage` read whole, for text a typed view could read differently.
+fn usage_tree(raw: Raw) -> Option<Usage> {
+    let value = raw.value().filter(Value::is_object)?;
+    let number = |key: &str| value[key].as_u64();
+    let cache_read = number("cache_read_input_tokens");
+    let cache_write = number("cache_creation_input_tokens");
+    let cached = u64::saturating_add(cache_read.unwrap_or(0), cache_write.unwrap_or(0));
+    Some(Usage {
+        input: number("input_tokens").map(|tokens| tokens.saturating_add(cached)),
+        output: number("output_tokens"),
+        thinking: value["output_tokens_details"]["thinking_tokens"].as_u64(),
+    })
+}
+
 /// The user turned the call down: `permissionDecision.decision` is "reject".
 pub(super) fn permission_rejected(raw: Raw) -> bool {
     let Some(text) = raw.text().filter(|_| raw.is_object()) else {
         return false;
     };
+    if !reads_like_value(text) {
+        return raw
+            .value()
+            .is_some_and(|permission| permission["decision"] == "reject");
+    }
     let owned: Option<String>;
     decode_view!(text, owned, PermissionView)
         .is_some_and(|view| view.decision.str().as_deref() == Some("reject"))

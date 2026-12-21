@@ -377,6 +377,17 @@ fn one_shell_pass_classifies_and_names_like_two() {
             "{input}"
         );
     }
+    // Pinned apart from `command_names`, so a change to `rtk` stripping that
+    // both sides share still fails here.
+    for (script, expected) in [
+        ("rtk rtk git diff", "git diff"),
+        ("rtk cat f", "cat"),
+        ("bash -lc 'rtk git diff'", "git diff"),
+        ("cd dir && rtk /bin/cat f | head", "cat + head"),
+    ] {
+        let (_, name) = claude_bash_named(&claude(), &json!({ "command": script }));
+        assert_eq!(name.as_deref(), Some(expected), "{script}");
+    }
 }
 
 #[test]

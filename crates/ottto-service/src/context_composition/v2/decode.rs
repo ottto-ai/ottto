@@ -138,6 +138,29 @@ macro_rules! decode_view {
 }
 pub(super) use decode_view;
 
+/// True when a typed view of this JSON reads it as a whole `Value` would.
+/// serde_json skips a field it does not keep without checking number range,
+/// `\u` surrogates or nesting depth; a `Value` parse checks all three and
+/// fails. Text with no backslash, no exponent, no digit run of 300 or more
+/// (the largest finite number has 309 digits) and fewer than 100 brackets
+/// cannot fail any of them. Callers read other text through `Value`.
+pub(super) fn reads_like_value(text: &str) -> bool {
+    let (mut brackets, mut digits) = (0usize, 0usize);
+    for byte in text.bytes() {
+        match byte {
+            b'\\' => return false,
+            b'e' | b'E' if digits > 0 => return false,
+            b'{' | b'[' => brackets += 1,
+            _ => {}
+        }
+        digits = if byte.is_ascii_digit() { digits + 1 } else { 0 };
+        if digits >= 300 || brackets >= 100 {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn dedup_object(text: &str) -> Option<String> {
     let value: Value = serde_json::from_str(text).ok()?;
     value
