@@ -462,7 +462,9 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
   ottto_release_status profile-input pass
 fi
 BUNDLE_VERSION="$(ottto_sparkle_bundle_version "$VERSION")"
-MIN_PROTOCOL_VERSION="${OTTTO_MIN_PROTOCOL_VERSION:-$(sed -n 's/.*PROTOCOL_VERSION: u16 = \([0-9][0-9]*\).*/\1/p' "$ROOT/crates/ottto-protocol/src/lib.rs" | head -n1)}"
+# Read the daemon's own PROTOCOL_VERSION line only: lib.rs also declares
+# per-feature *_PROTOCOL_VERSION constants, some above it.
+MIN_PROTOCOL_VERSION="${OTTTO_MIN_PROTOCOL_VERSION:-$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9][0-9]*\);.*/\1/p' "$ROOT/crates/ottto-protocol/src/lib.rs" | head -n1)}"
 if [[ -z "$MIN_PROTOCOL_VERSION" ]]; then
   echo "Could not determine local protocol version" >&2
   exit 1

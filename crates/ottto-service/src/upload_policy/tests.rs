@@ -472,3 +472,15 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
     }
     fs::remove_dir_all(support).unwrap();
 }
+
+#[test]
+fn codex_sleep_and_async_user_tools_are_built_in_window_tools() {
+    // Codex's own tools: shown with readable labels off, never folded into "other".
+    for name in [
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "sleep",
+    ] {
+        assert_eq!(withheld_window_tool(name), name);
+    }
+}

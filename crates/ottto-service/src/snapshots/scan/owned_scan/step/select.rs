@@ -775,7 +775,7 @@ impl OwnedSourceScan {
                 }
             }
         }
-        if self.source == SnapshotSource::ClaudeCode
+        if self.source.retains_growth_debt()
             && file_sampling.is_none()
             && !sampled_audit::growth_read_admitted(
                 &mut self.index,
