@@ -82,6 +82,21 @@ pub(super) fn cli_error(error: LocalApiError) -> CliError {
             );
             CliErrorCode::NeedsUserAction
         }
+        LocalApiError::TranscriptFolder(reason) => {
+            details.insert(
+                "reason".to_string(),
+                RedactedValue::String((*reason).into()),
+            );
+            return CliError {
+                message: error.to_string(),
+                code: CliErrorCode::InvalidRequest,
+                retryable: matches!(
+                    *reason,
+                    "missing" | "not_permitted" | "registry_unavailable" | "save_failed"
+                ),
+                details,
+            };
+        }
         LocalApiError::InvalidRequest(_) | LocalApiError::RetiredCommand(_) => {
             CliErrorCode::InvalidRequest
         }

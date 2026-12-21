@@ -243,6 +243,7 @@ fn spec(root_id: &str, kind: RootKind, dir: &Path) -> RootSpec {
         kind,
         dir: dir.to_path_buf(),
         config_in_home: kind == RootKind::Default,
+        unavailable: None,
     }
 }
 
@@ -866,6 +867,7 @@ fn copy_spec(root: &RootSpec) -> RootSpec {
         kind: root.kind,
         dir: root.dir.clone(),
         config_in_home: root.config_in_home,
+        unavailable: root.unavailable,
     }
 }
 
@@ -2840,5 +2842,83 @@ fn personal_entries_follow_links_without_counting_unrelated_files() {
             "{link}"
         );
         assert!(scan.roots[0].skipped.is_none());
+    }
+}
+
+#[test]
+fn a_roster_change_during_mint_defers_the_whole_inventory() {
+    let tree = Tree::new("change-mint");
+    populated(&tree);
+    let specs: Vec<RootSpec> = vec![spec("default", RootKind::Default, &tree.default_root())];
+    let on = hint(true, true);
+    let client = SnapshotApiClient::new("http://127.0.0.1:9".to_string());
+    let eligible = || true;
+    let mint = || -> Result<String> {
+        crate::snapshot_roots::confirmed::tests::change_roster(
+            &tree.support,
+            crate::snapshots::SnapshotSource::ClaudeCode,
+        );
+        Ok("synthetic-relay".to_owned())
+    };
+    let pass = Pass {
+        client: &client,
+        mint_relay_token: &mint,
+        eligible: &eligible,
+        support_dir: &tree.support,
+        identity: "synthetic-destination",
+        home: &tree.home,
+        machine_id: "machine-a",
+        hint: &on,
+        policy: SnapshotUploadPolicy::from_hint(&on),
+    };
+    let outcome = run(
+        &pass,
+        || Ok(specs),
+        BTreeMap::new,
+        &no_owners,
+        SystemTime::now(),
+        &tree.base.join("managed.json"),
+    );
+    assert_eq!(outcome.status, "stopped");
+}
+
+#[test]
+fn an_unavailable_registration_is_skipped_beside_the_default_inventory() {
+    use crate::snapshot_roots::confirmed::Registry;
+    for (linked, reason) in [(false, "missing"), (true, "unreadable")] {
+        let tree = Tree::new("unavailable-registration");
+        populated(&tree);
+        let extra = tree.home.join("extra");
+        fs::create_dir_all(extra.join("projects")).unwrap();
+        let mut registry = Registry::load(&tree.support).unwrap();
+        let row = registry
+            .add(&tree.home, SnapshotSource::ClaudeCode, &extra)
+            .unwrap();
+        registry.save(&tree.support).unwrap();
+        fs::remove_dir_all(&extra).unwrap();
+        if linked {
+            fs::create_dir(&extra).unwrap();
+            std::os::unix::fs::symlink(
+                tree.default_root().join("projects"),
+                extra.join("projects"),
+            )
+            .unwrap();
+        }
+        let specs = [spec("default", RootKind::Default, &tree.default_root())];
+        let mut on = hint(true, true);
+        on.agent_memory_inventory_folders = true;
+        let (outcome, request) =
+            pass_once(&tree, &on, &specs, BTreeMap::new(), SystemTime::now(), true);
+        assert_eq!(outcome.status, "uploaded");
+        let request = request.unwrap();
+        assert_eq!(request["stores"][0]["root_ids"], json!(["default"]));
+        assert_eq!(request["config_roots"][1]["root_id"], row.id);
+        assert_eq!(
+            request["coverage"],
+            json!({
+                "config_roots_found": 2, "config_roots_scanned": 1,
+                "skipped": [{"root_id": row.id, "path": null, "reason": reason}]
+            })
+        );
     }
 }

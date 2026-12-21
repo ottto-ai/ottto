@@ -177,3 +177,35 @@ fn top_files_withheld_sums_every_file_before_the_top_cut() {
         assert!(withheld_payload(&scope, true, true).get(key).is_none());
     }
 }
+
+#[test]
+fn a_changed_roster_defers_a_saved_scope_without_an_ack() {
+    use crate::{snapshot_roots::confirmed, snapshots::SnapshotSource};
+    let dir = scratch("composition-change");
+    let roster = confirmed::Scope::capture(&dir, &dir, SnapshotSource::ClaudeCode).unwrap();
+    let now = base_now();
+    let scope = scope_with_file();
+    let mut capture = Capture::default();
+    let mut target = UploadTarget {
+        uploader: &mut capture,
+        machine_id: "machine-test",
+        destination: "test-destination",
+        policy: labels(true),
+        details_enabled: false,
+        names_withheld: false,
+    };
+    confirmed::tests::change_roster(&dir, SnapshotSource::ClaudeCode);
+    let result = super::super::upload::upload_checked(
+        &dir,
+        Source::Claude,
+        &scope,
+        &mut target,
+        now,
+        Window::ending(day_of(now.date())),
+        Some(&roster),
+    );
+    assert_eq!(result.outcome, UploadOutcome::Failed);
+    assert!(capture.payloads.is_empty());
+    assert!(!ack_path(&dir, Source::Claude, &scope.scope_id).exists());
+    fs::remove_dir_all(dir).unwrap();
+}

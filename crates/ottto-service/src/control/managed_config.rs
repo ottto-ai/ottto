@@ -339,6 +339,7 @@ pub(super) fn sweep_telemetry_keys_for_uninstall(result: &mut UninstallExecution
 }
 
 pub(super) fn request_snapshot_sync_after_device_registration(daemon: &LocalDaemon) {
+    daemon.wake_composition_after_registration();
     if let Err(error) = crate::snapshot_sync::spawn_one_shot_local_snapshot_sync(daemon.clone()) {
         eprintln!(
             "local snapshot sync after setup unavailable: {}",
