@@ -28,6 +28,23 @@ fn command_rows_carry_names_only() {
 }
 
 #[test]
+fn commands_join_every_program_and_parts_keep_three_kinds() {
+    assert_eq!(
+        &*every_command(["wc", "cat", "head", "ls", "cat"]),
+        "cat + head + ls + wc"
+    );
+    assert_eq!(&*every_command(std::iter::empty()), "other");
+    assert_eq!(
+        &*combined(["web", "git", "search"], "several kinds"),
+        "git + search + web"
+    );
+    assert_eq!(
+        &*combined(["web", "git", "search", "addon"], "several kinds"),
+        "several kinds"
+    );
+}
+
+#[test]
 fn labels_are_checked_before_joining() {
     assert_eq!(tool_name("Read").as_deref(), Some("Read"));
     assert_eq!(tool_name("mcp__demo__read").as_deref(), Some("demo/read"));
