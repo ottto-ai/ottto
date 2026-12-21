@@ -248,6 +248,203 @@ fn the_table_holds_no_raw_vocabulary() {
     assert_eq!(raw, 0, "tokens appear raw in the linked table");
 }
 
+/// Text shaped like tool output (code, logs, JSON, paths, numbers, mixed
+/// scripts, whitespace runs), from a fixed seed: the same texts every run.
+fn tool_output_like_corpus() -> Vec<String> {
+    #[rustfmt::skip]
+    const FRAGMENTS: &[&str] = &[
+        "fn ", "let ", "const ", "impl ", "pub(crate) ", "return ", "self.", "->", "=>", "::",
+        "{", "}", "(", ")", "[", "]", ";", ",", ".", "!", "?", "&&", "||", "+=", "//", "/*", "*/",
+        "\"", "'", "`", "#", "$", "%", "@", "~", "^", "|", "<", ">", "=", "-", "_", "/", "\\",
+        "src/snapshots/session_start.rs", "crates/ottto-service/Cargo.toml", "https://x.test/a?b=1",
+        "Compiling", "warning: unused", "error[E0308]: mismatched types", "PASS", "FAIL", "ok",
+        "HashMap<Box<[u8]>, u32>", "Option<Vec<String>>", "camelCaseIdentifier",
+        "snake_case_identifier", "SCREAMING_CASE", "XMLHttpRequest", "iPhone", "don't", "WE'LL",
+        "they're", "it's", "I'd", "you've", "I'm", "0x1F", "3.14159", "1e10", "2026-12-21",
+        "12:34:56", "1234567", "000", " ", "  ", "    ", "\t", "\t\t", "\n", "\r\n", "\n\n",
+        "  \n", " \n ", "\u{a0}", "\u{3000}", "café", "naïve", "Straße", "Ж", "Привет", "日本語",
+        "こんにちは", "שלום", "مرحبا", "🙂", "👩‍👩‍👧", "🇮🇱", "\u{200b}", "\u{301}", "ǅ", "ʰ",
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    (0..240)
+        .map(|_| {
+            let mut text = String::new();
+            let pieces = 200 + (next() % 600) as usize;
+            for _ in 0..pieces {
+                match next() % 10 {
+                    // A random lower/upper/digit run makes pieces the
+                    // vocabulary lacks, so they need a merge.
+                    0 => {
+                        for _ in 0..1 + next() % 14 {
+                            let c =
+                                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                                    [(next() % 62) as usize];
+                            text.push(c as char);
+                        }
+                    }
+                    _ => text.push_str(FRAGMENTS[(next() as usize) % FRAGMENTS.len()]),
+                }
+            }
+            text
+        })
+        .collect()
+}
+
+/// The anchored search finds exactly the pieces the unanchored `find_at`
+/// found, on the corpus and on tool-output-like text.
+#[test]
+fn the_anchored_search_finds_the_same_pieces() {
+    let old = regex::Regex::new(O200K_PATTERN_LINEAR).unwrap();
+    let meter = Meter::build().unwrap();
+    let mut texts = tool_output_like_corpus();
+    texts.extend(
+        [
+            "",
+            " ",
+            "\t\tx",
+            "   .",
+            "  \n  a",
+            "ends in spaces   ",
+            "a\u{301}b",
+            "\r\r\n\n",
+            "\u{85}\u{2028}x",
+            "'s 're",
+            "1234567890",
+        ]
+        .map(str::to_string),
+    );
+    for text in &texts {
+        let mut at = 0;
+        loop {
+            let want = old.find_at(text, at).map(|m| m.range());
+            let got = meter.find_at(text, at).map(|m| m.range());
+            assert_eq!(got, want, "text of {} bytes at {at}", text.len());
+            let Some(range) = want else { break };
+            assert_eq!(range.start, at, "a match starts at every position");
+            at = lookahead_piece(text, range.start, range.end).end;
+        }
+    }
+}
+
+/// One meter counting many texts (its merged-piece memory warm) gives the
+/// same counts as the uncached merge, as a fresh meter and as tiktoken.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_warm_meter_counts_like_a_fresh_one_and_tiktoken() {
+    let bpe = reference();
+    let mut warm = Meter::build().unwrap();
+    let mut texts = tool_output_like_corpus();
+    texts.extend(corpus());
+    for round in 0..2 {
+        for text in &texts {
+            let counted = warm.count(text, &[], &mut []).unwrap();
+            let mut fresh = Meter::build().unwrap();
+            assert_eq!(counted, fresh.count(text, &[], &mut []).unwrap());
+            assert_eq!(
+                counted,
+                bpe.encode_ordinary(text).len() as u64,
+                "round {round}, text of {} bytes",
+                text.len()
+            );
+        }
+    }
+    assert!(!warm.merged.is_empty(), "merged pieces were remembered");
+    assert!(warm.merged.len() <= MAX_CACHED_PIECES);
+    for (piece, tokens) in &warm.merged {
+        assert!(piece.len() <= MAX_CACHED_PIECE_BYTES);
+        assert_eq!(Some(u64::from(*tokens)), warm.table.piece_tokens(piece));
+    }
+}
+
+/// The allocation-free merge gives the heap merge's count for every piece
+/// length it takes, on pieces from tool-output-like text and on fixed-seed
+/// bytes (ASCII-heavy, so many pairs are tokens, and arbitrary).
+#[test]
+fn the_small_merge_counts_like_the_heap_merge() {
+    let meter = Meter::build().unwrap();
+    let check = |piece: &[u8]| -> bool {
+        let small = (2..=SMALL_PIECE_BYTES).contains(&piece.len());
+        if small {
+            assert_eq!(
+                meter.table.merge_small(piece),
+                meter.table.merge(piece).unwrap().0,
+                "piece of {} bytes",
+                piece.len()
+            );
+        }
+        small
+    };
+    let mut checked = 0;
+    for text in tool_output_like_corpus()
+        .iter()
+        .chain(corpus_for_all_hosts().iter())
+    {
+        let mut at = 0;
+        while let Some(found) = meter.find_at(text, at) {
+            let piece = lookahead_piece(text, found.start(), found.end());
+            checked += usize::from(check(&text.as_bytes()[piece.clone()]));
+            at = piece.end;
+        }
+    }
+    assert!(checked > 1_000, "{checked} pieces compared");
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..20_000 {
+        let n = 2 + (next() as usize) % (SMALL_PIECE_BYTES - 1);
+        let piece: Vec<u8> = (0..n)
+            .map(|_| match case % 3 {
+                0 => b"etaoin shrdlu"[(next() % 13) as usize],
+                1 => b"abcdefghijklmnopqrstuvwxyz_0123456789"[(next() % 37) as usize],
+                _ => next() as u8,
+            })
+            .collect();
+        assert!(check(&piece));
+    }
+}
+
+/// A short corpus for the checks that run on every host.
+fn corpus_for_all_hosts() -> Vec<String> {
+    [
+        "Hello, world!",
+        "You're right; it's what we'd've done.",
+        "mixedCASEWordsAndCamelCaseIdentifiers_with_snake_case",
+        "{\"key\": [1, 2, 3], \"nested\": {\"a\": null}}",
+        "Ünïcödé façade naïve Straße 日本語 🙂",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "  \n\t\tx   .",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// A full memory stops remembering: counts stay exact and it never grows.
+#[test]
+fn a_full_piece_memory_stays_full_and_exact() {
+    let mut meter = Meter::build().unwrap();
+    // Keys end in two NUL bytes, which no corpus text holds.
+    for i in 0..MAX_CACHED_PIECES as u32 {
+        meter
+            .merged
+            .insert(i.to_le_bytes().to_vec().into_boxed_slice(), 0);
+    }
+    let text = tool_output_like_corpus().concat();
+    let before = Meter::build().unwrap().count(&text, &[], &mut []).unwrap();
+    assert_eq!(meter.count(&text, &[], &mut []).unwrap(), before);
+    assert_eq!(meter.merged.len(), MAX_CACHED_PIECES);
+}
+
 #[test]
 fn the_pattern_is_tiktokens() {
     assert_eq!(O200K_PATTERN, tiktoken_rs::O200K_BASE_PAT_STR);
