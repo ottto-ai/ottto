@@ -105,6 +105,24 @@ pub(in crate::snapshot_sync) fn fit_host_dispatch(
     item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
 }
 
+// Count current activity even if the verdict is unchanged or nothing uploads.
+// Neither an older history page nor a future clock is evidence of new work.
+fn composition_activity(
+    snapshots: &[crate::snapshots::SnapshotItem],
+    ceiling: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    snapshots
+        .iter()
+        .filter_map(|item| {
+            let (at, within) = crate::active_sessions::parse_session_activity(
+                item.source_last_activity_at.as_deref()?,
+                ceiling,
+            )?;
+            within.then_some(at)
+        })
+        .max()
+}
+
 /// The first phase of a finish: turns local evidence into the bodies this pass may
 /// upload. In order: the source's usage-authority fold (Claude only, see
 /// `finish/claude.rs`), the history-upgrade emission veto, session account binding,
@@ -249,6 +267,13 @@ pub(super) fn fold_local_evidence(
             source.api_slug()
         );
     }
+
+    daemon.composition_activity(
+        source,
+        env.upload_destination_namespace,
+        support_dir,
+        || composition_activity(&scan_result.snapshots, OffsetDateTime::now_utc()),
+    );
 
     // A scan completed even if the optional cache write failed or upload later fails.
     record_collection_complete(source, &reconciled_at);
@@ -716,4 +741,26 @@ fn record_backfill_completion(
         return Err(anyhow!("local snapshot backfill state save failed"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use crate::snapshots::SnapshotItem;
+
+    #[test]
+    fn composition_takes_the_latest_activity_at_or_before_the_ceiling() {
+        let now = OffsetDateTime::now_utc();
+        let item = |at: OffsetDateTime| SnapshotItem {
+            source_last_activity_at: Some(at.format(&Rfc3339).unwrap()),
+            ..Default::default()
+        };
+        let future = item(now + time::Duration::seconds(1));
+        assert_eq!(
+            composition_activity(std::slice::from_ref(&future), now),
+            None
+        );
+        let rows = [item(now), item(now - time::Duration::days(2)), future];
+        assert_eq!(composition_activity(&rows, now), Some(now));
+    }
 }
