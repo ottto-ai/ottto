@@ -217,7 +217,7 @@ impl OwnedSourceScan {
             .unacked_bodies(self.census.removed_index_keys.iter());
         let mut tally = (0, 0);
         for index_key in self.census.removed_index_keys.iter() {
-            if self.source == SnapshotSource::ClaudeCode
+            if self.source.retains_growth_debt()
                 && !self.census.claude_vanished_index_keys.contains(index_key)
                 && sampled_audit::revalidate_growth(
                     &mut self.index,

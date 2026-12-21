@@ -821,8 +821,7 @@ impl OwnedSourceScan {
         }
         let progress =
             ensure_bounded_traversal(source, roots, index, collected_at, backfill_window_days);
-        let growth_active =
-            source == SnapshotSource::ClaudeCode && sampled_audit::growth_active(index);
+        let growth_active = source.retains_growth_debt() && sampled_audit::growth_active(index);
         if growth_active {
             sampled_audit::prune_growth_retention(index, sampled_scan::now_seconds());
         }

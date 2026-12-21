@@ -92,6 +92,17 @@ mod native_lines {
             false
         }
 
+        /// Codex launch workers use lowercase UUIDs because UUID case is insignificant.
+        /// Other parsed session IDs keep their exact spelling.
+        pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
+            super::identity::resolve_codex_identity(id)
+        }
+
+        /// A rollout path alone cannot rule out a launch event for its session.
+        pub(in crate::snapshots) fn skips_launch_lookup(_path: &Path) -> bool {
+            false
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let recognized = value
                 .pointer("/token_count/info/total_token_usage")
