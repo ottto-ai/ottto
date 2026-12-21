@@ -1375,7 +1375,7 @@ pub(super) fn before_transport(attempt: u32) {
 
 pub(super) fn body_prepared(run: &Run) {
     if LOGOUT.replace(false) {
-        let ack = receipts(run, SOURCE, SCOPE);
+        let (ack, _) = receipts(run, SOURCE, SCOPE);
         assert!(ack.windows.is_empty());
         let marker = scope_path(&run.state_dir, SOURCE, SCOPE).with_extension("committed");
         assert_eq!(read_json::<u64>(&marker).unwrap(), Some(2));
@@ -2200,6 +2200,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 pub(in crate::context_composition::v2) mod marker;
+mod pieces;
 mod readers;
 mod registration;
 mod shards;

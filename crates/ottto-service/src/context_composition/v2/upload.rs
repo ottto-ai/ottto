@@ -125,6 +125,26 @@ impl UploadAck {
         }
     }
 
+    /// `load`, with the file's stamp when the file did not change during the
+    /// read (no stamp for a missing or lost file).
+    pub(super) fn load_stamped(path: &Path) -> std::io::Result<(Option<Self>, Option<AckStamp>)> {
+        let before = ack_stamp(path);
+        let saved = Self::load(path)?;
+        let stamp = before.filter(|b| saved.is_some() && ack_stamp(path).as_ref() == Some(b));
+        Ok((saved, stamp))
+    }
+
+    /// Held size, charged against the pass's hand-off bound.
+    pub(super) fn accounted_bytes(&self) -> usize {
+        let entry = std::mem::size_of::<(String, super::window_upload::Receipt)>();
+        self.windows
+            .iter()
+            .map(|(key, receipt)| entry + key.len() + receipt.heap_bytes())
+            .sum::<usize>()
+            + self.state_sha.len()
+            + self.destination.len()
+    }
+
     pub(super) fn save(&self, path: &Path) -> std::io::Result<AckWrite> {
         if self.windows.is_empty() {
             return Ok(AckWrite {
@@ -188,6 +208,19 @@ pub(super) struct Dropped {
     pub(super) unsafe_text: u64,
 }
 
+/// A receipts file's identity, size and modification time as it was read or
+/// written: a copy kept within a pass is used only while the file has them.
+pub(super) type AckStamp = ((u64, u64), u64, super::checkpoint::Stamp);
+
+pub(super) fn ack_stamp(path: &Path) -> Option<AckStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((
+        super::checkpoint::file_identity(&metadata),
+        metadata.len(),
+        super::checkpoint::stamp(&metadata),
+    ))
+}
+
 pub(super) fn ack_path(state_dir: &Path, source: Source, scope_id: &str) -> PathBuf {
     state_dir
         .join("scopes")
@@ -204,9 +237,10 @@ pub(super) fn upload_scope(
     now: OffsetDateTime,
     window: Window,
 ) -> UploadResult {
-    upload_checked(state_dir, source, scope, target, now, window, None)
+    upload_checked(state_dir, source, scope, target, now, window, None, None)
 }
 
+#[expect(clippy::too_many_arguments, reason = "one upload's inputs")]
 pub(super) fn upload_checked(
     state_dir: &Path,
     source: Source,
@@ -215,11 +249,57 @@ pub(super) fn upload_checked(
     now: OffsetDateTime,
     window: Window,
     roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    mut handed: Option<&mut super::scope::Handed>,
 ) -> UploadResult {
     let path = ack_path(state_dir, source, &scope.scope_id);
-    let Ok(prior) = UploadAck::load(&path) else {
-        return UploadResult::only(UploadOutcome::Failed);
+    let kept = handed
+        .as_deref_mut()
+        .and_then(|handed| handed.take_ack(&scope.scope_id, &path));
+    let (mut prior, stamp) = match kept {
+        Some((ack, stamp)) => (Some(ack), Some(stamp)),
+        None => match UploadAck::load_stamped(&path) {
+            Ok(read) => read,
+            Err(_) => return UploadResult::only(UploadOutcome::Failed),
+        },
     };
+    let mut disk = OnDisk::Prior;
+    let result = upload_known(
+        scope, source, target, now, window, roster, &path, &mut prior, &mut disk,
+    );
+    // The receipts as this upload leaves the file, for the same pass's send.
+    let kept = match disk {
+        OnDisk::Prior => prior.zip(stamp),
+        OnDisk::Written(ack, stamp) => stamp.map(|stamp| (ack, stamp)),
+        OnDisk::Unknown => None,
+    };
+    if let (Some(handed), Some((ack, stamp))) = (handed, kept) {
+        handed.keep_ack(&scope.scope_id, stamp, ack);
+    }
+    result
+}
+
+/// What the receipts file holds after an upload.
+enum OnDisk {
+    /// Untouched: the prior receipts.
+    Prior,
+    Written(UploadAck, Option<AckStamp>),
+    /// A write that may have failed.
+    Unknown,
+}
+
+/// `upload_checked` once the prior receipts are known.
+#[expect(clippy::too_many_arguments, reason = "one upload's inputs")]
+fn upload_known(
+    scope: &Scope,
+    source: Source,
+    target: &mut UploadTarget,
+    now: OffsetDateTime,
+    window: Window,
+    roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    path: &Path,
+    prior: &mut Option<UploadAck>,
+    disk: &mut OnDisk,
+) -> UploadResult {
     let ack = prior
         .as_ref()
         .filter(|ack| ack.destination == target.destination);
@@ -256,7 +336,7 @@ pub(super) fn upload_checked(
             ..ack.clone()
         };
         return UploadResult {
-            ack: advanced.save(&path).unwrap_or_default(),
+            ack: save_kept(advanced, path, disk),
             ..UploadResult::only(UploadOutcome::Unchanged)
         };
     }
@@ -283,7 +363,7 @@ pub(super) fn upload_checked(
         ..failed
     };
     let ack = UploadAck {
-        windows: prior.unwrap_or_default().windows,
+        windows: prior.take().unwrap_or_default().windows,
         details_enabled: target.details_enabled,
         names_enabled: Some(target.policy.names()),
         generation: scope.generation,
@@ -294,9 +374,21 @@ pub(super) fn upload_checked(
     // If this write fails the upload still landed; the next run sends the
     // same days again, which replaces them with the same values.
     UploadResult {
-        ack: ack.save(&path).unwrap_or_default(),
+        ack: save_kept(ack, path, disk),
         ..uploaded
     }
+}
+
+/// Save the receipts and record what the file now holds.
+fn save_kept(mut ack: UploadAck, path: &Path, disk: &mut OnDisk) -> AckWrite {
+    let Ok(write) = ack.save(path) else {
+        *disk = OnDisk::Unknown;
+        return AckWrite::default();
+    };
+    // The file no longer holds a legacy piece cache.
+    super::window_upload::as_saved(&mut ack);
+    *disk = OnDisk::Written(ack, ack_stamp(path));
+    write
 }
 
 /// Hash of everything an upload is built from (not the commit generations),

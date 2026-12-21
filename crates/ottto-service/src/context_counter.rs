@@ -946,20 +946,32 @@ pub(crate) fn split_tokens(total: u64, weights: &[u64]) -> Vec<u64> {
         return even;
     }
     let mut shares: Vec<u64> = Vec::with_capacity(weights.len());
-    let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(weights.len());
-    for (index, weight) in weights.iter().enumerate() {
-        let exact = u128::from(total) * u128::from(*weight);
-        shares.push((exact / sum) as u64);
-        remainders.push((exact % sum, index));
-    }
-    let mut left = total - shares.iter().sum::<u64>();
-    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    for (_, index) in remainders {
-        if left == 0 {
-            break;
+    // Only a part with a remainder can take one of the leftover tokens:
+    // the remainders add up to `left` times `sum`, each below `sum`.
+    let mut remainders: Vec<(u128, usize)> = Vec::new();
+    for (index, &weight) in weights.iter().enumerate() {
+        // The same quotient and remainder as in 128 bits, in 64 when both fit.
+        let (share, remainder) = match (u64::try_from(sum), total.checked_mul(weight)) {
+            (Ok(sum), Some(exact)) => (exact / sum, u128::from(exact % sum)),
+            _ => {
+                let exact = u128::from(total) * u128::from(weight);
+                ((exact / sum) as u64, exact % sum)
+            }
+        };
+        shares.push(share);
+        if remainder > 0 {
+            remainders.push((remainder, index));
         }
-        shares[index] += 1;
-        left -= 1;
+    }
+    let left = (total - shares.iter().sum::<u64>()) as usize;
+    if left > 0 {
+        // The `left` largest remainders, earlier parts first on a tie, each
+        // take one token; their order among themselves does not matter.
+        let order = |a: &(u128, usize), b: &(u128, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+        remainders.select_nth_unstable_by(left - 1, order);
+        for &(_, index) in &remainders[..left] {
+            shares[index] += 1;
+        }
     }
     shares
 }

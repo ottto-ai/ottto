@@ -8,7 +8,7 @@ use super::checkpoint::{
 use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
-use super::upload::{ack_path, plain_session_id, UploadAck, UploadTarget};
+use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
 use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window};
 use crate::snapshot_client::{
@@ -16,8 +16,8 @@ use crate::snapshot_client::{
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use serde_json::value::{to_raw_value, RawValue};
+use serde_json::{json, Value};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -1374,11 +1374,29 @@ pub(super) struct Receipt {
     frozen: Vec<Box<RawValue>>,
 }
 
-pub(super) fn receipts(run: &Run, source: Source, id: &str) -> UploadAck {
-    read_json(&ack_path(&run.state_dir, source, id))
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+/// The scope's receipts (empty when missing or unreadable), with the file's
+/// stamp when it was read whole and did not change meanwhile.
+pub(super) fn receipts(run: &Run, source: Source, id: &str) -> (UploadAck, Option<AckStamp>) {
+    let file = ack_path(&run.state_dir, source, id);
+    let before = ack_stamp(&file);
+    let ack: Option<UploadAck> = read_json(&file).ok().flatten();
+    let stamp = before.filter(|b| ack.is_some() && ack_stamp(&file).as_ref() == Some(b));
+    (ack.unwrap_or_default(), stamp)
+}
+
+impl Receipt {
+    pub(super) fn heap_bytes(&self) -> usize {
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let frozen = self.frozen.iter().map(|piece| piece.get().len());
+        text(&self.invalid_build) + text(&self.folder) + frozen.sum::<usize>()
+    }
+}
+
+/// The receipts as a reload of the file just saved would give them.
+pub(super) fn as_saved(ack: &mut UploadAck) {
+    for receipt in ack.windows.values_mut() {
+        receipt.legacy = None;
+    }
 }
 
 pub(super) type MaskStamp = (String, Option<i128>, Option<i64>);
@@ -1575,26 +1593,63 @@ impl Receipt {
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = json!(s.cache);
         }
-        let mut pieces = vec![piece];
-        let mut size = pieces[0].to_string().len();
-        anyhow::ensure!(size <= PIECE_BYTES);
-        for row in rows {
-            let row = json!(row);
-            let bytes = row.to_string().len() + 1;
-            let mut rows = pieces.last_mut().unwrap()["rows"].as_array_mut().unwrap();
-            if size + bytes > PIECE_BYTES || rows.len() == 5000 {
-                base["piece"] = json!(pieces.len());
-                size = base.to_string().len();
-                anyhow::ensure!(size + bytes <= PIECE_BYTES);
-                pieces.push(base.clone());
-                rows = pieces.last_mut().unwrap()["rows"].as_array_mut().unwrap();
-            }
-            size += bytes;
-            rows.push(row);
-        }
-        pieces[0]["pieces"] = json!(pieces.len());
-        self.frozen = pieces.iter().map(to_raw_value).collect::<Result<_, _>>()?;
+        self.frozen = split_pieces(piece, base, &rows)?;
         Ok(hidden)
+    }
+}
+
+/// The first piece, then pieces of `base` as the rows overflow a piece's
+/// bytes or row count. Each row is written once; a piece is its envelope
+/// with its rows' text in place of the empty list.
+fn split_pieces<R: Serialize>(
+    first: Value,
+    mut base: Value,
+    rows: &[R],
+) -> Result<Vec<Box<RawValue>>> {
+    let mut pieces = vec![(first, Vec::new())];
+    let mut size = pieces[0].0.to_string().len();
+    anyhow::ensure!(size <= PIECE_BYTES);
+    for row in rows {
+        let row = to_raw_value(row)?;
+        let bytes = row.get().len() + 1;
+        let held = pieces.last().unwrap().1.len();
+        if size + bytes > PIECE_BYTES || held == 5000 {
+            base["piece"] = json!(pieces.len());
+            size = base.to_string().len();
+            anyhow::ensure!(size + bytes <= PIECE_BYTES);
+            pieces.push((base.clone(), Vec::new()));
+        }
+        size += bytes;
+        pieces.last_mut().unwrap().1.push(row);
+    }
+    pieces[0].0["pieces"] = json!(pieces.len());
+    Ok((pieces.iter())
+        .map(|(envelope, rows)| to_raw_value(&Piece { envelope, rows }))
+        .collect::<Result<_, _>>()?)
+}
+
+/// A piece as its envelope serializes, with `rows` replaced by rows already
+/// written: the same bytes as the envelope holding those rows.
+struct Piece<'a> {
+    envelope: &'a Value,
+    rows: &'a [Box<RawValue>],
+}
+
+impl Serialize for Piece<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeMap};
+        let Value::Object(fields) = self.envelope else {
+            return Err(S::Error::custom("piece envelope is not an object"));
+        };
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (name, value) in fields {
+            if name == "rows" {
+                map.serialize_entry(name, self.rows)?;
+            } else {
+                map.serialize_entry(name, value)?;
+            }
+        }
+        map.end()
     }
 }
 
@@ -1818,7 +1873,13 @@ impl Sender<'_> {
         let path = scope_path(&run.state_dir, source, id);
         let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
-        let mut ack = UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default();
+        let mut ack = match handed.take_ack(id, &file) {
+            Some((ack, _)) => {
+                stats.count("ack_handed", 1);
+                ack
+            }
+            None => UploadAck::load(&file).map_err(|_| ())?.unwrap_or_default(),
+        };
         // Missing coverage or a consent change requires a complete sweep,
         // including answered siblings and their open windows.
         let stamp = self.gate.mask_stamp();

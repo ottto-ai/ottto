@@ -715,3 +715,85 @@ fn day_sums_and_renamed_start_with_cache_coverage() {
     day.cache_counted = false;
     assert!(!day.renamed(Clone::clone, |name| name.into()).cache_counted);
 }
+
+/// The earlier split: 128-bit shares, every remainder sorted.
+fn split_tokens_sorted(total: u64, weights: &[u64]) -> Vec<u64> {
+    let sum: u128 = weights.iter().map(|weight| u128::from(*weight)).sum();
+    if sum == 0 {
+        let mut even = vec![0; weights.len()];
+        if let Some(first) = even.first_mut() {
+            *first = total;
+        }
+        return even;
+    }
+    let mut shares = Vec::new();
+    let mut remainders = Vec::new();
+    for (index, weight) in weights.iter().enumerate() {
+        let exact = u128::from(total) * u128::from(*weight);
+        shares.push((exact / sum) as u64);
+        remainders.push((exact % sum, index));
+    }
+    let mut left = total - shares.iter().sum::<u64>();
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    for (_, index) in remainders {
+        if left == 0 {
+            break;
+        }
+        shares[index] += 1;
+        left -= 1;
+    }
+    shares
+}
+
+#[test]
+fn split_tokens_matches_the_sorted_128_bit_split() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let totals = [
+        0,
+        1,
+        2,
+        7,
+        10,
+        999,
+        1 << 20,
+        u32::MAX as u64,
+        1 << 40,
+        u64::MAX,
+    ];
+    let mut cases: Vec<(u64, Vec<u64>)> = vec![
+        (10, vec![1, 1, 1]),
+        (u64::MAX, vec![u64::MAX, 1]),
+        (u64::MAX, vec![u64::MAX, u64::MAX, u64::MAX]),
+        (5, vec![0, 3, 0, 3, 0, 3]),
+        (7, vec![0, 0]),
+        (3, vec![]),
+    ];
+    for round in 0..3000 {
+        let parts = 1 + (next() % 40) as usize;
+        // Small weights (ties), mixed, and weights near the top of u64.
+        let weights = (0..parts)
+            .map(|_| match round % 3 {
+                0 => next() % 4,
+                1 => next() >> (next() % 64),
+                _ => u64::MAX - next() % 3,
+            })
+            .collect();
+        cases.push((
+            totals[round % totals.len()].wrapping_sub(next() % 2),
+            weights,
+        ));
+    }
+    for (total, weights) in cases {
+        assert_eq!(
+            split_tokens(total, &weights),
+            split_tokens_sorted(total, &weights),
+            "{total} {weights:?}"
+        );
+    }
+}

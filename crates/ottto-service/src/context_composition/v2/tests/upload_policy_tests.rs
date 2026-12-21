@@ -202,6 +202,7 @@ fn a_changed_roster_defers_a_saved_scope_without_an_ack() {
         now,
         Window::ending(day_of(now.date())),
         Some(&roster),
+        None,
     );
     assert_eq!(result.outcome, UploadOutcome::Failed);
     assert!(capture.payloads.is_empty());
