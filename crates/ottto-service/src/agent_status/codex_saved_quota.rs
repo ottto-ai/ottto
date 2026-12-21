@@ -1354,6 +1354,15 @@ pub(super) fn forget_running_homes() {
     running_homes().clear();
 }
 
+pub(crate) fn recent_process_homes() -> Vec<PathBuf> {
+    let now = current_unix_seconds();
+    running_homes()
+        .iter()
+        .filter(|(_, at)| recent(**at, now))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 fn recent(at: u64, now: u64) -> bool {
     at <= now.saturating_add(CLOCK_SKEW_SECONDS) && now.saturating_sub(at) <= IN_USE_WINDOW_SECONDS
 }
