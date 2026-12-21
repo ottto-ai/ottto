@@ -9,7 +9,7 @@ use super::super::scope::{
     checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
     scope_path, set_aside, shard_id, update_members, verify_commit, Handed, Scope, ScopeInfo,
 };
-use super::super::upload::{upload_scope, UploadOutcome, UploadResult, UploadTarget};
+use super::super::upload::{upload_checked, UploadOutcome, UploadResult, UploadTarget};
 use super::super::window_upload::{self, Gate};
 use super::super::{COPIED_SLACK_SECS, FORGET_MISSING_DAYS, PARSER_VERSION, STATE_SCHEMA};
 #[cfg(test)]
@@ -361,7 +361,14 @@ pub(super) fn run_source_inner(
     }
 
     // Discovery: pick one copy per key and decide what needs reading.
-    let (found, archived, seen) = walk(source, roots, &mut index, today, &mut stats);
+    let (found, archived, seen) = walk(
+        run.roster.as_ref(),
+        source,
+        roots,
+        &mut index,
+        today,
+        &mut stats,
+    );
     stats.files_checked = seen.len() as u64 + stats.duplicates;
     let mut work: Vec<Work> = Vec::new();
     let mut present: BTreeMap<String, Found> = BTreeMap::new();
@@ -711,7 +718,12 @@ pub(super) fn run_source_inner(
             pin.failures = 0;
             if let Some(file) = present.get(key) {
                 work.push(Work::new(key.clone(), file.clone(), Mode::RestartAtEnd));
-            } else if let Ok(metadata) = fs::metadata(&pin.path) {
+            } else if run
+                .roster
+                .as_ref()
+                .is_none_or(|r| r.admits_pin(roots, Path::new(&pin.path)))
+                && let Ok(metadata) = fs::metadata(&pin.path)
+            {
                 work.push(Work::new(
                     key.clone(),
                     Found::new(PathBuf::from(&pin.path), &metadata),
@@ -818,7 +830,15 @@ pub(super) fn run_source_inner(
         };
         if let Some(target) = target.as_mut() {
             crate::start_token_meter::assert_no_meter("composition upload");
-            let result = upload_scope(&run.state_dir, source, &scope, target, run.now, window);
+            let result = upload_checked(
+                &run.state_dir,
+                source,
+                &scope,
+                target,
+                run.now,
+                window,
+                run.roster.as_ref(),
+            );
             count_upload(source, result, &mut stats);
             uploaded.insert(scope_id);
         }
@@ -860,6 +880,9 @@ pub(super) fn run_source_inner(
     }
     if let Ok(bytes) = write_json(&path, &index) {
         stats.state_bytes += bytes;
+        // A forward-only install can spend its deadline in discovery
+        // without reaching a timed read that would set cut.
+        stats.first_install_saved_in_time = first_run && Instant::now() < run.deadline;
         // Keep the durable installation witness: a missing index is a reset.
     }
 
@@ -1135,6 +1158,10 @@ fn process_scope(
     let _fence = index
         .gate
         .fence_commit(run, source, &mut scope, &path, generation, prior, stats)?;
+    if run.roster.as_ref().is_some_and(|r| !r.current()) {
+        stats.cut = true;
+        return None;
+    }
     if save_scope(&path, source, &scope, &mut stats.state_bytes).is_err() {
         stats.scopes_failed += 1;
         return None;
@@ -1614,7 +1641,15 @@ fn upload_other_scopes(
         };
         scope.agg.prune(window);
         crate::start_token_meter::assert_no_meter("composition upload");
-        let result = upload_scope(&run.state_dir, source, &scope, target, run.now, window);
+        let result = upload_checked(
+            &run.state_dir,
+            source,
+            &scope,
+            target,
+            run.now,
+            window,
+            run.roster.as_ref(),
+        );
         count_upload(source, result, stats);
     }
 }

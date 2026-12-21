@@ -177,8 +177,9 @@ impl ScanIndex {
                         return false;
                     }
                     found = true;
-                    fs::symlink_metadata(key)
-                        .ok()
+                    self.admission
+                        .probe(std::path::Path::new(key), |p| fs::symlink_metadata(p).ok())
+                        .flatten()
                         .filter(|metadata| metadata.is_file())
                         .and_then(|metadata| metadata.modified().ok())
                         .and_then(unix_seconds)

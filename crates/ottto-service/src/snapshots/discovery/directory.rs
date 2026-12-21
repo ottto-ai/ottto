@@ -235,6 +235,9 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
         let Some(directory) = traversal.pending_directories.pop_front() else {
             break;
         };
+        if index.admission.excluded(&directory.path) {
+            continue;
+        }
         let relisting = !directory.census_member;
         relisted_counts = relisting.then(|| traversal.counts.clone());
         let metadata = match fs::symlink_metadata(&directory.path) {
