@@ -861,6 +861,16 @@ mod native_lines {
             false
         }
 
+        /// Pi launch workers use the session ID exactly as it appears in the header.
+        pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
+            id.to_owned()
+        }
+
+        /// Pi identifies sessions by header, so no path rules out a launch event.
+        pub(in crate::snapshots) fn skips_launch_lookup(_path: &Path) -> bool {
+            false
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let dropped = pi_usage_event(value)
                 && pi_usage_value(value).is_some()

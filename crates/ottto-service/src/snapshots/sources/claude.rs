@@ -148,6 +148,17 @@ mod native_lines {
             super::subagent_identity::claude_transcript_excluded_from_snapshots(path)
         }
 
+        /// Top-level Claude sessions use their parsed session ID as the launch worker ID.
+        pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
+            id.to_owned()
+        }
+
+        /// `into_items` replaces the parent ID in a subagent file with a path-based
+        /// ID that is never a UUID. Launch events can only name workers by UUID.
+        pub(in crate::snapshots) fn skips_launch_lookup(path: &Path) -> bool {
+            claude_subagent_identity(path).is_some()
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let dropped = (value.pointer("/message/usage").is_some()
                 || value.pointer("/usage").is_some()
