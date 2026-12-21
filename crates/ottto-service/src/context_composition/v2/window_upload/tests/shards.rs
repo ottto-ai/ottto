@@ -262,3 +262,74 @@ fn unreadable_shard_keeps_receipts_while_healthy_work_settles() {
         assert!(!e.index.owed_windows.contains(SCOPE));
     }
 }
+
+#[test]
+fn send_uses_the_committed_copy_only_while_the_manifest_names_it() {
+    let id = shard_id(KEY);
+    let path = |e: &Example| scope_path(&e.dir, SOURCE, SCOPE);
+    let committed = |e: &mut Example| {
+        let mut scope = super::super::super::scope::load_scope(&path(e), SOURCE, SCOPE)
+            .unwrap()
+            .unwrap();
+        scope.load_shard(&path(e), id).unwrap();
+        let mut files = scope.files.clone();
+        files.values_mut().next().unwrap().parse.counts[0].generation = 42;
+        e.handed
+            .keep(SCOPE, vec![(id, scope.shards[&id].clone(), files)]);
+    };
+
+    let mut e = Example::new(|r| r.generation = 41);
+    committed(&mut e);
+    assert_eq!(e.run(false).windows["shard_handed"], 1);
+    assert_eq!(e.relay.bodies[0]["units"][0]["generation"], 42);
+
+    // A later rewrite of the shard: the file is read, not the copy.
+    let mut e = Example::new(|r| r.generation = 41);
+    committed(&mut e);
+    edit_shard(&e, id, |r| r.generation = 43);
+    assert!(!e.run(false).windows.contains_key("shard_handed"));
+    assert_eq!(e.relay.bodies[0]["units"][0]["generation"], 43);
+
+    // Damaged after publication: skipped and counted as on a reload.
+    let mut e = Example::new(|r| r.generation = 41);
+    committed(&mut e);
+    let file = path(&e).with_extension(format!("s{id:03}.1.zst"));
+    fs::write(&file, b"damaged").unwrap();
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("shard_handed"));
+    assert_eq!(stats.windows["shard_failed"], 1);
+    assert!(e.relay.bodies.iter().all(|b| b["units"] == json!([])));
+}
+
+#[test]
+fn parsed_command_parts_count_toward_the_handed_bound() {
+    use super::super::super::checkpoint::StoredParse;
+    let parsed = vec![json!(["read", "a"]); 1000];
+    let parse: StoredParse = serde_json::from_value(json!({"open_calls": [{"items": [
+        {"Command": {"command": "x", "parsed": parsed, "output_chars": 0}}
+    ]}]}))
+    .unwrap();
+    assert!(parse.accounted_bytes() >= 1000 * std::mem::size_of::<(String, Option<String>)>());
+}
+
+#[test]
+fn shard_over_the_buffer_cap_is_dropped_and_streamed() {
+    use super::super::super::checkpoint::{read_state, IO_BYTES, SHARDS_STREAMED};
+    let support = ScratchDir::new("shard-cap");
+    let file = support.join("s000.1.zst");
+    let value = json!({"keys": vec!["x"; 100]});
+    let json = value.to_string().len() as u64;
+    let packed = zstd::encode_all(value.to_string().as_bytes(), 0).unwrap();
+    fs::write(&file, packed).unwrap();
+    let opened = fs::metadata(&file).unwrap().len() + 4;
+    // At the cap the shard is buffered; one byte under, it is streamed from
+    // the same open file. Both decode the same value with one open.
+    for (cap, streamed) in [(1 << 20, 0), (json, 0), (json - 1, 1), (8, 1)] {
+        IO_BYTES.with(|io| io.set((0, 0)));
+        SHARDS_STREAMED.with(|n| n.set(0));
+        let read: serde_json::Value = read_state(&file, Some(cap)).unwrap().unwrap();
+        assert_eq!(read, value);
+        assert_eq!(IO_BYTES.with(|io| io.get().0), opened);
+        assert_eq!(SHARDS_STREAMED.with(|n| n.get()), streamed, "cap {cap}");
+    }
+}

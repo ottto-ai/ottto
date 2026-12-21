@@ -117,7 +117,25 @@ fn envelope(body: &ReceiptBody) -> Value {
     }
 }
 
-fn paired(c: &Corpus, name: &str, first: ReceiptBody, control: ReceiptBody) {
+fn project(c: &mut Corpus, source: SnapshotSource, mut prior: ScanIndex) -> ScanIndex {
+    let scope =
+        crate::snapshot_roots::confirmed::Scope::capture(&c.support, &c.base, source).unwrap();
+    assert!(!scope.incomplete());
+    let mut roots = c.roots();
+    prior.admit_folders(source, &scope, &mut roots);
+    c.additional_roots = roots.into_iter().skip(1).collect();
+    prior
+}
+fn register(c: &Corpus, tree: &Path, source: SnapshotSource) -> String {
+    let mut registry = crate::snapshot_roots::confirmed::Registry::load(&c.support).unwrap();
+    let id = registry
+        .add(&c.base, source, tree.parent().unwrap())
+        .unwrap()
+        .id;
+    registry.save(&c.support).unwrap();
+    id
+}
+fn paired(c: &Corpus, name: &str, first: ReceiptBody, control: ReceiptBody, admitted: ReceiptBody) {
     let original = envelope(&first);
     assert_eq!(original["snapshots"][0]["source_session_id"], ROOT);
     assert_eq!(original["snapshots"].as_array().unwrap().len(), 1);
@@ -127,7 +145,17 @@ fn paired(c: &Corpus, name: &str, first: ReceiptBody, control: ReceiptBody) {
     assert!(added.get("config_root_id").is_none());
     assert_eq!(both, original, "{name}: sibling or envelope changed");
     save_inputs(c);
-    receipt(name, &[first]);
+    assert_eq!(admitted.cross_build(), control.cross_build());
+    // Bind the expected addition to the control's exact item and receipt
+    // position. The comparison uses the same raw segments, including numbers.
+    let path = match control.source {
+        SnapshotSource::ClaudeCode => json!([0, 0, "snapshots", 1]),
+        SnapshotSource::Codex => json!([0, "snapshots", 1]),
+        SnapshotSource::Pi => unreachable!(),
+    };
+    let digest = Sha256::digest(canonical(&json!({"path":path,"value":added})));
+    println!("FOLDER_CONTROL {name} sha256={digest:x}");
+    receipt(name, &[admitted]);
     let control_name = format!("{name}_control");
     save_inputs_as(c, Path::new(&control_name));
     receipt(&control_name, &[control]);
@@ -174,7 +202,17 @@ fn claude_folder_admission() {
             let item = body(&control, COPY).unwrap();
             assert_eq!((item.request_count, item.input_tokens), (1, 10));
             assert_eq!(item.removed_request_count, Some(if copied { 2 } else { 0 }));
-            paired(&c, name, claude_body(&first), claude_body(&control));
+            let tree = c.additional_roots.pop().unwrap();
+            register(&c, &tree, SnapshotSource::ClaudeCode);
+            let index = project(&mut c, SnapshotSource::ClaudeCode, ScanIndex::default());
+            let admitted = claude_page(&c, &E2ScanFixture::default(), index);
+            paired(
+                &c,
+                name,
+                claude_body(&first),
+                claude_body(&control),
+                claude_body(&admitted),
+            );
         });
     }
 }
@@ -214,7 +252,17 @@ fn codex_folder_admission() {
                 .sum::<u64>(),
             40
         );
-        paired(&c, name, codex_body(first), codex_body(control));
+        let tree = c.additional_roots.pop().unwrap();
+        register(&c, &tree, SnapshotSource::Codex);
+        let index = project(&mut c, SnapshotSource::Codex, ScanIndex::default());
+        let (_, admitted) = codex_page(&c, index, creator);
+        paired(
+            &c,
+            name,
+            codex_body(first),
+            codex_body(control),
+            codex_body(admitted),
+        );
     }
 }
 
@@ -491,4 +539,141 @@ fn omitted_copy(name: &str, omitted: usize, growth: u64) {
     let quiet = with_scan_clock(now, || claude_page(&c, &disk.owner(source), prior));
     assert!(quiet.scan.snapshots.is_empty());
     receipt(name, &offers);
+}
+
+fn registered_page(
+    c: &mut Corpus,
+    scanner: &E2ScanFixture,
+    mut prior: ScanIndex,
+) -> (ScanIndex, SourceScanResult, (usize, usize, usize)) {
+    let source = SnapshotSource::Codex;
+    c.additional_roots.clear();
+    let scope =
+        crate::snapshot_roots::confirmed::Scope::capture(&c.support, &c.base, source).unwrap();
+    let mut roots = c.roots();
+    prior.admit_folders(source, &scope, &mut roots);
+    c.additional_roots = roots.into_iter().skip(1).collect();
+    other_page(c, scanner, source, prior)
+}
+
+#[test]
+fn missing_home_waits_for_removal_then_ordinary_retirement_decides_the_next_read() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let source = SnapshotSource::Codex;
+    for retire in [false, true] {
+        let mut c = Corpus::new("restore-registration");
+        let scanner = E2ScanFixture::default();
+        let home = c.base.join("second");
+        let backup = c.base.join("backup");
+        let tree = home.join("sessions");
+        let path = codex_file(&tree, COPY, 30, false);
+        let key = path.to_str().unwrap();
+        let id = register(&c, &tree, source);
+        let (mut index, first, modes) = registered_page(&mut c, &scanner, ScanIndex::default());
+        assert_eq!(modes, (1, 0, 0));
+        let head = first.snapshots[0].snapshot_fingerprint.clone();
+        index.record_accepted_snapshot_fingerprints(&[head.clone()].into_iter().collect());
+        fs::rename(&home, &backup).unwrap();
+        let (mut index, missing, modes) = registered_page(&mut c, &scanner, index);
+        assert!(!missing.census_complete);
+        assert!(missing.snapshots.is_empty());
+        assert_eq!(modes, (0, 0, 0));
+        assert!(index.files.contains_key(key));
+        let mut registry = crate::snapshot_roots::confirmed::Registry::load(&c.support).unwrap();
+        registry.remove(source, &id).unwrap();
+        registry.save(&c.support).unwrap();
+        if retire {
+            let (next, drained, modes) = registered_page(&mut c, &scanner, index);
+            assert!(drained.census_complete);
+            assert!(drained.snapshots.is_empty());
+            assert_eq!(modes, (0, 0, 0));
+            assert!(!next.files.contains_key(key));
+            index = next;
+        }
+        fs::rename(backup, home).unwrap();
+        assert_ne!(register(&c, &tree, source), id);
+        let (_, restored, modes) = registered_page(&mut c, &scanner, index);
+        if retire {
+            assert_eq!(modes, (1, 0, 0));
+            assert_eq!(restored.snapshots.len(), 1);
+            assert_eq!(restored.snapshots[0].snapshot_fingerprint, head);
+        } else {
+            assert_eq!((modes.0, modes.1), (0, 0));
+            assert!(restored.snapshots.is_empty());
+        }
+    }
+}
+
+#[test]
+fn unreadable_home_and_subtree_keep_the_census_open_while_readable_siblings_scan() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let mut c = Corpus::new("missing-subtree");
+    let scanner = E2ScanFixture::default();
+    let home = c.base.join("second");
+    let backup = c.base.join("backup");
+    let tree = home.join("sessions");
+    let archive = home.join("archived_sessions");
+    let path = codex_file(&tree, COPY, 30, false);
+    register(&c, &tree, SnapshotSource::Codex);
+    fs::rename(&home, &backup).unwrap();
+    let (index, missing, _) = registered_page(&mut c, &scanner, ScanIndex::default());
+    assert!(!missing.census_complete);
+    assert!(missing.snapshots.is_empty());
+    codex_file(&tree, COPY, 30, false);
+    let (index, restored, modes) = registered_page(&mut c, &scanner, index);
+    assert_eq!(modes, (1, 0, 0));
+    assert_eq!(restored.snapshots[0].source_session_id, COPY);
+    fs::remove_dir_all(&tree).unwrap();
+    codex_file(&archive, ROOT, 10, false);
+    let (index, partial, _) = registered_page(&mut c, &scanner, index);
+    assert!(!partial.census_complete);
+    assert_eq!(partial.snapshots[0].source_session_id, ROOT);
+    assert!(index.files.contains_key(path.to_str().unwrap()));
+    std::os::unix::fs::symlink(backup.join("sessions"), &tree).unwrap();
+    let (index, invalid, modes) = registered_page(&mut c, &scanner, index);
+    assert!(!invalid.census_complete);
+    assert_eq!((modes.0, modes.1), (0, 0));
+    assert!(index.files.contains_key(path.to_str().unwrap()));
+}
+
+#[test]
+fn linked_default_retains_a_rollout_between_listing_pages() {
+    use crate::snapshot_roots::confirmed::Registry;
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    for unrelated in [false, true] {
+        let mut c = Corpus::new("linked-default");
+        c.root = c.base.join(".codex/sessions");
+        fs::create_dir_all(c.root.parent().unwrap()).unwrap();
+        let target = c.base.join("data/sessions");
+        codex_file(&target, COPY, 30, false);
+        fs::create_dir(target.join("empty")).unwrap();
+        std::os::unix::fs::symlink(&target, &c.root).unwrap();
+        if unrelated {
+            let projects = c.base.join("extra/projects");
+            fs::create_dir_all(&projects).unwrap();
+            register(&c, &projects, SnapshotSource::ClaudeCode);
+        } else {
+            Registry::load(&c.support)
+                .unwrap()
+                .save(&c.support)
+                .unwrap();
+        }
+        let scanner = E2ScanFixture::default();
+        crate::snapshots::with_test_directory_entries(2, || {
+            let (index, first, _) = registered_page(&mut c, &scanner, ScanIndex::default());
+            assert!(!first.census_complete);
+            assert!(first.snapshots.is_empty());
+            let (_, second, modes) = registered_page(&mut c, &scanner, index);
+            assert_eq!(modes, (1, 0, 0));
+            assert_eq!(second.snapshots.len(), 1);
+            assert_eq!(second.snapshots[0].source_session_id, COPY);
+            assert_eq!(second.snapshots[0].input_tokens, 30);
+        });
+    }
 }

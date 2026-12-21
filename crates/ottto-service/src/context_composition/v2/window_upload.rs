@@ -955,6 +955,8 @@ impl Gate {
                     .is_none_or(|n| r.epoch > *n)
         });
         if before > records.len() {
+            // Release the room, so memory estimates see what is held.
+            records.shrink_to_fit();
             eprintln!("session_days erased={}", before - records.len());
         }
     }
@@ -1867,6 +1869,7 @@ impl Sender<'_> {
         source: Source,
         id: &str,
         index: &Index,
+        handed: &mut super::scope::Handed,
         stats: &mut SourceStats,
     ) -> Result<Delivery, ()> {
         let path = scope_path(&run.state_dir, source, id);
@@ -1932,10 +1935,14 @@ impl Sender<'_> {
             labels.labels_confirmed_at = None;
         }
         while let Some(shard) = pending.pop_first() {
-            if scope.load_shard(&path, shard).is_err() {
-                stats.count("shard_failed", 1);
-                failed.insert(shard);
-                continue;
+            match scope.load_handed(&path, shard, handed) {
+                Ok(true) => stats.count("shard_handed", 1),
+                Ok(false) => {}
+                Err(()) => {
+                    stats.count("shard_failed", 1);
+                    failed.insert(shard);
+                    continue;
+                }
             }
             visited.insert(shard);
             let mut masked = false;
@@ -1962,6 +1969,9 @@ impl Sender<'_> {
                 );
             }
             if masked {
+                if run.roster.as_ref().is_some_and(|r| !r.current()) {
+                    return Err(());
+                }
                 // Only replace readable shards. Failed shards keep their references.
                 let generation = match replacement {
                     Some(n) => n,
@@ -1977,6 +1987,9 @@ impl Sender<'_> {
             }
         }
         if let Some(generation) = replacement {
+            if run.roster.as_ref().is_some_and(|r| !r.current()) {
+                return Err(());
+            }
             scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
         }
         let full = visited.len() == scope.shards.len();
@@ -2023,6 +2036,9 @@ impl Sender<'_> {
                 .retain(|(key, _)| !staged.bad_days.contains(key));
         }
         if !delivery.queue.is_empty() {
+            if run.roster.as_ref().is_some_and(|r| !r.current()) {
+                return Err(());
+            }
             #[cfg(test)]
             if tests::marker::FAIL_MARKER.take() {
                 return Err(());
@@ -2058,6 +2074,9 @@ impl Sender<'_> {
         if !admission_current(&path, &handle).ok()? || !self.permitted(&saved, target) {
             return None;
         }
+        if run.roster.as_ref().is_some_and(|r| !r.current()) {
+            return None;
+        }
         drop(guard);
         Some(post(target))
     }
@@ -2080,6 +2099,7 @@ pub(super) fn send(
     source: Source,
     index: &mut Index,
     target: &mut UploadTarget,
+    handed: &mut super::scope::Handed,
     stats: &mut SourceStats,
 ) -> Option<()> {
     let pass = &index.gate;
@@ -2139,7 +2159,7 @@ pub(super) fn send(
             continue;
         }
         stats.count("scopes_loaded", 1);
-        let Ok(mut delivery) = sender.prepare(run, source, &id, index, stats) else {
+        let Ok(mut delivery) = sender.prepare(run, source, &id, index, handed, stats) else {
             stats.count("scope_failed", 1);
             continue;
         };

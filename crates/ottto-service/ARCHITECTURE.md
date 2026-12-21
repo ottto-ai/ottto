@@ -272,6 +272,27 @@ file-system hint / periodic listing → select file → read new bytes from save
   different telemetry accounts; the keeper's placement
   follows the existing reconciliation policy.
 
+- **Confirmed transcript folders.** The trusted companion lists, adds and
+  removes Claude Code and Codex folders through protocol 16. The daemon owns
+  `transcript-folders.json` in its support directory. The schema 1 registry
+  holds the source, random id, path, device and inode of each registration.
+  Writers take the sync turn and discard the retained Codex continuation.
+  The saved directory identity prevents duplicate admission after a rename.
+  A replacement at the saved path can qualify under the same id after validation.
+  An absent registry means empty. An unreadable registry defers both sources
+  and keeps their previous watches. A missing or invalid required tree prevents
+  a complete census. Only validated trees enter discovery and watch lists.
+  The memory inventory and Codex prelude check ids and paths again before
+  sending. Composition checks the registration list at publication and before
+  each post. Session-day rows keep default and account-slot labels only, so a
+  delayed retry cannot assign a new registration id to an older session.
+  Composition and the tool catalog keep their existing permissions.
+  Folder selection grants no account, launch or quota authority.
+- **Removing a registration.** Only an absent home can be removed. The daemon
+  checks the saved path without following its last component. A dangling link
+  still occupies the path. Removal forgets the registration and the usual
+  deleted-root reconciliation applies. An independent process sighting can
+  still admit a Codex home. Adding a home again gives it a fresh id.
 - **Config folder labels.** For Claude Code and Codex, the live activity hint's
   `config_root_sources` opts each source into `config_root_id`. A page combines
   transcript roots by session, including indexed Claude twins on other pages.
@@ -1028,6 +1049,10 @@ or an unknown or conflicting receipt owner triggers a scan of every shard
 in that scope and increments `full_scan` once. The label check includes
 the destination and both confirmation timestamps. A change also brings
 settled scopes back for masking.
+In the same pass the commit keeps each changed shard it saved, decoded, up
+to 16 MiB, and the sender uses that copy instead of reading the file while
+the manifest still names the same generation and hash; each use counts in
+`shard_handed`. Any other shard, or one rewritten since, is read from disk.
 
 Receipts in unvisited shards survive a partial scan. Unresolved receipts
 keep their owning shards in the next set. The sender narrows the set only

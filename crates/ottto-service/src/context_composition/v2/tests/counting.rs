@@ -49,6 +49,88 @@ impl Uploader for Flip {
 }
 
 #[test]
+fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
+    use crate::{snapshot_roots::confirmed, snapshots::SnapshotSource};
+    let mut env = Env::uninstalled("history-roster");
+    let home = env.root.parent().unwrap().canonicalize().unwrap();
+    env.root = home.join("transcripts");
+    let source = Source::Claude;
+    let now = base_now();
+    let folder = env.root.join("confirmed");
+    let inside = folder.join("projects/s1.jsonl");
+    let outside = env.root.join("former/projects/other.jsonl");
+    let lines = claude_turn(&env.cwd(), now.date(), 1);
+    write_records(&inside, &lines);
+    let mut other = as_session(lines, "outside-session");
+    // Even a head probe of this line would exceed all reads of the small file.
+    other[0]["padding"] = json!("x".repeat(16384));
+    write_records(&outside, &other);
+    env.run(source, now, None);
+    for path in [&inside, &outside] {
+        record_opening_verdict(&env, source, path, now, false);
+    }
+
+    // Both pins exist, but only one original path is still admitted.
+    fs::hard_link(&outside, inside.with_file_name("other.jsonl")).unwrap();
+    let app = SnapshotSource::ClaudeCode;
+    let mut registry = confirmed::Registry::load(&home).unwrap();
+    registry.add(&home, app, &folder).unwrap();
+    registry.save(&home).unwrap();
+    let roster = confirmed::Scope::capture(&home, &home, app).unwrap();
+    let mut roots = Vec::new();
+    roster.append(&mut roots);
+    let mut run = Run {
+        clock: &env.clock,
+        roster: Some(roster),
+        start_verdicts: crate::snapshots::start_verdict_store::load(
+            &env.state,
+            "synthetic-destination",
+            now.unix_timestamp(),
+        ),
+        state_dir: env.state.clone(),
+        now,
+        deadline: Instant::now() + Duration::from_secs(120),
+        resolver: &mut FolderResolver::default(),
+        repair_left: 0,
+        repair_budget: REPAIR_BYTES_PER_DAY,
+        large_turn: None,
+        large_set_aside: None,
+    };
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    let target = UploadTarget {
+        uploader: &mut uploader,
+        machine_id: "machine-test",
+        destination: "device|machine|api",
+        policy: crate::snapshots::SnapshotUploadPolicy::default(),
+        details_enabled: false,
+        names_withheld: false,
+    };
+    checkpoint::TRANSCRIPT_BYTES.set(0);
+    let stats = run_source(&mut run, source, &roots, Some(target), Some((0, 0)));
+    assert!(checkpoint::TRANSCRIPT_BYTES.get() < 16384);
+    assert_eq!(stats.bytes_new, fs::metadata(&inside).unwrap().len());
+    assert_eq!(
+        (stats.files_read, stats.moved, stats.files_failed),
+        (1, 0, 0)
+    );
+    assert_eq!(env.scope(source).files.len(), 1);
+    assert_eq!(uploader.payloads.len(), 1);
+    assert!(!uploader.payloads[0].to_string().contains("outside-session"));
+    assert_eq!(uploader.session_days.len(), 1);
+    let posted: Value = serde_json::from_slice(&uploader.session_days[0]).unwrap();
+    let units = posted["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0]["session_id"], "s1");
+    assert_eq!(units[0]["start_offset"], 0);
+    assert_eq!(units[0]["requests"], 1);
+    env.cleanup();
+}
+
+#[test]
 fn imported_session_days_survive_restart_and_repair_without_a_second_upload() {
     let mut env = Env::uninstalled("counting-import");
     let source = Source::Claude;

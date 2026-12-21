@@ -7,9 +7,9 @@ use super::super::checkpoint::{
 use super::super::file::{head_cwds, new_parse_state, read_lines, LineSink, Names, Source};
 use super::super::scope::{
     checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
-    scope_path, set_aside, shard_id, update_members, verify_commit, Scope, ScopeInfo,
+    scope_path, set_aside, shard_id, update_members, verify_commit, Handed, Scope, ScopeInfo,
 };
-use super::super::upload::{upload_scope, UploadOutcome, UploadResult, UploadTarget};
+use super::super::upload::{upload_checked, UploadOutcome, UploadResult, UploadTarget};
 use super::super::window_upload::{self, Gate};
 use super::super::{COPIED_SLACK_SECS, FORGET_MISSING_DAYS, PARSER_VERSION, STATE_SCHEMA};
 #[cfg(test)]
@@ -362,7 +362,15 @@ pub(super) fn run_source_inner(
     }
 
     // Discovery: pick one copy per key and decide what needs reading.
-    let (found, archived, seen) = walk(source, roots, &mut index, today, cutoff, &mut stats);
+    let (found, archived, seen) = walk(
+        run.roster.as_ref(),
+        source,
+        roots,
+        &mut index,
+        today,
+        cutoff,
+        &mut stats,
+    );
     stats.files_checked = seen.len() as u64 + stats.duplicates;
     let mut work: Vec<Work> = Vec::new();
     let mut present: BTreeMap<String, Found> = BTreeMap::new();
@@ -729,7 +737,12 @@ pub(super) fn run_source_inner(
             pin.failures = 0;
             if let Some(file) = present.get(key) {
                 work.push(Work::new(key.clone(), file.clone(), Mode::RestartAtEnd));
-            } else if let Ok(metadata) = fs::metadata(&pin.path) {
+            } else if run
+                .roster
+                .as_ref()
+                .is_none_or(|r| r.admits_pin(roots, Path::new(&pin.path)))
+                && let Ok(metadata) = fs::metadata(&pin.path)
+            {
                 work.push(Work::new(
                     key.clone(),
                     Found::new(PathBuf::from(&pin.path), &metadata),
@@ -812,6 +825,7 @@ pub(super) fn run_source_inner(
     // line is read.
     let mut names = GitRootCache::v2();
     let mut uploaded = BTreeSet::new();
+    let mut handed = Handed::default();
     for (_, scope_id) in order {
         if stats.cut {
             break;
@@ -821,13 +835,29 @@ pub(super) fn run_source_inner(
         }
         let items = by_scope.remove(&scope_id).unwrap_or_default();
         let Some(scope) = process_scope(
-            run, source, &scope_id, items, &mut index, window, &mut names, &mut stats,
+            run,
+            source,
+            &scope_id,
+            items,
+            &mut index,
+            window,
+            &mut names,
+            &mut handed,
+            &mut stats,
         ) else {
             continue;
         };
         if let Some(target) = target.as_mut() {
             crate::start_token_meter::assert_no_meter("composition upload");
-            let result = upload_scope(&run.state_dir, source, &scope, target, run.now, window);
+            let result = upload_checked(
+                &run.state_dir,
+                source,
+                &scope,
+                target,
+                run.now,
+                window,
+                run.roster.as_ref(),
+            );
             count_upload(source, result, &mut stats);
             uploaded.insert(scope_id);
         }
@@ -862,7 +892,7 @@ pub(super) fn run_source_inner(
             thread_cpu_micros()
         };
         let start = upload_clock();
-        window_upload::send(run, source, &mut index, target, &mut stats);
+        window_upload::send(run, source, &mut index, target, &mut handed, &mut stats);
         if let Some((start, end)) = start.zip(upload_clock()) {
             stats.session_writes.upload_us = end.saturating_sub(start);
         }
@@ -882,7 +912,7 @@ pub(super) fn run_source_inner(
 /// Failed reads in a row that quarantine a file.
 const QUARANTINE_AFTER: u8 = 2;
 
-#[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
+#[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
 fn process_scope(
     run: &mut Run,
     source: Source,
@@ -891,6 +921,7 @@ fn process_scope(
     index: &mut Index,
     window: Window,
     names: &mut GitRootCache,
+    handed: &mut Handed,
     stats: &mut SourceStats,
 ) -> Option<Scope> {
     let today = window.today;
@@ -960,6 +991,8 @@ fn process_scope(
     let mut updates = Vec::new();
     let prior = index.gate.counting().then(|| scope.shards.clone());
     let mut changes = BTreeSet::new();
+    // Changed shards as saved, for this pass's send.
+    let mut saved = Vec::new();
     let mut ack = None;
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
@@ -982,7 +1015,7 @@ fn process_scope(
             }
         }
         let held = scope.accounted_bytes();
-        stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held);
+        stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(held + handed.bytes());
         // Oldest transcript first (a stable order).
         items.sort_by(|a, b| {
             let created = |item: &Work| {
@@ -1125,12 +1158,16 @@ fn process_scope(
             }
         }
         crate::start_token_meter::assert_no_meter("composition shard save");
-        if scope
-            .save_shard(&path, id, generation, stats.shard_write(false))
-            .is_err()
-        {
+        let Ok(json) = scope.save_shard(&path, id, generation, stats.shard_write(false)) else {
             stats.scopes_failed += 1;
             return None;
+        };
+        if prior.is_some() && changes.contains(&id) && handed.reserve(&scope.files, json) {
+            saved.push((
+                id,
+                scope.shards[&id].clone(),
+                std::mem::take(&mut scope.files),
+            ));
         }
         scope.files.clear();
     }
@@ -1149,6 +1186,10 @@ fn process_scope(
     let _fence = index
         .gate
         .fence_commit(run, source, &mut scope, &path, generation, prior, stats)?;
+    if run.roster.as_ref().is_some_and(|r| !r.current()) {
+        stats.cut = true;
+        return None;
+    }
     if save_scope(&path, source, &scope, &mut stats.state_bytes).is_err() {
         stats.scopes_failed += 1;
         return None;
@@ -1182,6 +1223,7 @@ fn process_scope(
     index
         .scope_generations
         .insert(scope_id.to_owned(), generation);
+    handed.keep(scope_id, saved);
     Some(scope)
 }
 
@@ -1665,7 +1707,15 @@ fn upload_other_scopes(
         };
         scope.agg.prune(window);
         crate::start_token_meter::assert_no_meter("composition upload");
-        let result = upload_scope(&run.state_dir, source, &scope, target, run.now, window);
+        let result = upload_checked(
+            &run.state_dir,
+            source,
+            &scope,
+            target,
+            run.now,
+            window,
+            run.roster.as_ref(),
+        );
         count_upload(source, result, stats);
     }
 }

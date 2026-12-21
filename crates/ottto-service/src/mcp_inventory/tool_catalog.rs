@@ -911,7 +911,16 @@ pub(crate) fn run_tick(
     hint: &ActivityHintResponse,
     issued_at: SystemTime,
 ) -> (Outcome, Option<ActivityHintResponse>) {
-    let roots = || crate::snapshot_roots::registered_scan_roots(seen.source, home);
+    let Ok(scope) =
+        crate::snapshot_roots::confirmed::Scope::capture(seen.support_dir, home, seen.source)
+    else {
+        return (Outcome::status("stopped"), None);
+    };
+    let roots = || {
+        let mut roots = crate::snapshot_roots::registered_scan_roots(seen.source, home)?;
+        scope.append(&mut roots);
+        Ok(roots)
+    };
     let rechecked = std::cell::RefCell::new(None);
     let fetch_hint = || {
         let issued_at = SystemTime::now();

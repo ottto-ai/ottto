@@ -670,12 +670,35 @@ pub(super) fn prepare_sync_source(
 
 /// Check progress lock admission before the first publication. Existing
 /// custody authenticates the route before progress is opened.
+#[cfg(test)]
 pub(super) fn load_source_checkpoints(
     index_path: &Path,
     progress_path: &Path,
     source: SnapshotSource,
     destination: &str,
     witness: SnapshotQuarantineWitness,
+) -> Result<(
+    ScanIndex,
+    crate::snapshots::ScanIndexLoadOrigin,
+    SnapshotUploadProgress,
+)> {
+    load_admitted_checkpoints(
+        index_path,
+        progress_path,
+        source,
+        destination,
+        witness,
+        |_| {},
+    )
+}
+
+fn load_admitted_checkpoints(
+    index_path: &Path,
+    progress_path: &Path,
+    source: SnapshotSource,
+    destination: &str,
+    witness: SnapshotQuarantineWitness,
+    admit: impl FnOnce(&mut ScanIndex),
 ) -> Result<(
     ScanIndex,
     crate::snapshots::ScanIndexLoadOrigin,
@@ -692,8 +715,7 @@ pub(super) fn load_source_checkpoints(
         // A busy progress owner refuses the pass before first publication.
         drop(SnapshotProgressLock::acquire(progress_path)?);
     }
-    let (index, origin) =
-        ScanIndex::load_for_snapshot_source_with_custody(index_path, source, custody)?;
+    let (index, origin) = ScanIndex::load_admitted(index_path, source, Some(custody), admit)?;
     crate::snapshots::state_v2_before_collection(&index)?;
     drop(hydrate);
     // A fresh store may publish during this load: progress follows the index.
@@ -900,12 +922,12 @@ pub(super) fn prepare_sync_source_inner(
     }
     crate::local_resource_diagnostics::prepare_due(due);
 
-    let roots = crate::snapshot_roots::scan_roots(
+    let scope = crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, source)?;
+    let mut roots = crate::snapshot_roots::scan_roots(
         source,
         home,
         &scan_agent_status_collection.codex_scan_homes,
     )?;
-    stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
     if let Some(counts) = scan_agent_status_collection.codex_status_counts {
         counts.record_stage_fields();
     }
@@ -953,13 +975,15 @@ pub(super) fn prepare_sync_source_inner(
     let index_path = snapshot_v3_index_path(&destination_index_path);
     let upload_progress_path = snapshot_upload_progress_path(&index_path);
     drop(rpc_status);
-    let (mut index, load_origin, mut upload_progress) = load_source_checkpoints(
+    let (mut index, load_origin, mut upload_progress) = load_admitted_checkpoints(
         &index_path,
         &upload_progress_path,
         source,
         &upload_destination_namespace,
         crate::snapshots::snapshot_quarantine_witness_for_context(source, &upload_context),
+        |index| index.admit_folders(source, &scope, &mut roots),
     )?;
+    stage_memory::gauge(Gauge::ScanRoots, roots.len() as u64);
     let claims = stage_memory::interval(Stage::Claims);
     let first_census_end = crate::backfill::record_first_census(
         support_dir,
@@ -1191,7 +1215,9 @@ pub(super) fn prepare_sync_source_inner(
         &policy_bytes,
         &index,
     );
-    let cycle_owes = if backfill_pending {
+    let cycle_owes = if index.may_hide_files() {
+        Some("unavailable")
+    } else if backfill_pending {
         Some("backfill")
     } else if admission_reoffer_pending {
         Some("reoffer")
@@ -1251,7 +1277,12 @@ pub(super) fn prepare_sync_source_inner(
     crate::snapshot_watcher::defer_listing(source, watcher_hints.list_all);
     scan.rehome_withheld_baseline(&mut committed_index)?;
     let scan = if activity_hint.context_footprint_harvest_enabled {
-        scan.attach_prepare_observer(&daemon.footprint_cwds, &daemon.codex_preludes, &roots)
+        scan.attach_prepare_observer(
+            &daemon.footprint_cwds,
+            &daemon.codex_preludes,
+            &roots,
+            &scope,
+        )
     } else {
         scan
     };

@@ -1347,8 +1347,8 @@ fn withheld_tools_merge_after_masking() {
 }
 
 use super::super::harvest::SourceStats;
-use super::super::scope::{save_scope, shard_id, GitScopeResolver, Scope};
-use super::super::upload::{UploadReceipt, Uploader};
+use super::super::scope::{save_scope, shard_id, GitScopeResolver, Handed, Scope};
+use super::super::upload::{upload_scope, UploadReceipt, Uploader};
 use crate::test_scratch::ScratchDir;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -1481,6 +1481,7 @@ struct Example {
     index: Index,
     relay: Relay,
     now: OffsetDateTime,
+    handed: Handed,
 }
 
 fn info() -> ScopeInfo {
@@ -1533,6 +1534,7 @@ impl Example {
             index,
             relay,
             now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+            handed: Handed::default(),
         }
     }
 
@@ -1547,6 +1549,7 @@ impl Example {
 
     fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
         let run = Run {
+            roster: None,
             clock: &Default::default(),
             state_dir: self.dir.to_path_buf(),
             now: self.now,
@@ -1579,19 +1582,12 @@ impl Example {
             let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
                 .unwrap()
                 .unwrap();
-            stats.record_ack(
-                super::super::upload::upload_scope(
-                    &self.dir,
-                    SOURCE,
-                    &scope,
-                    &mut target,
-                    run.now,
-                    aggregate::Window::ending(aggregate::day_of(run.now.date())),
-                )
-                .ack,
-            );
+            let window = aggregate::Window::ending(aggregate::day_of(run.now.date()));
+            let result = upload_scope(&self.dir, SOURCE, &scope, &mut target, run.now, window);
+            stats.record_ack(result.ack);
         }
-        send(&run, SOURCE, &mut self.index, &mut target, &mut stats);
+        let (index, handed) = (&mut self.index, &mut self.handed);
+        send(&run, SOURCE, index, &mut target, handed, &mut stats);
         (stats, target.details_enabled)
     }
 
@@ -2208,6 +2204,7 @@ fn model_ids_follow_the_shared_list() {
 
 pub(in crate::context_composition::v2) mod marker;
 mod readers;
+mod registration;
 mod shards;
 mod vectors;
 mod write_bytes;
@@ -2669,6 +2666,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     write_json(&path, &e.index).unwrap();
     e.relay.status = 200;
     let mut run = Run {
+        roster: None,
         clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
         now: e.now,
@@ -2727,6 +2725,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
     logout(&e.dir);
     let run = Run {
+        roster: None,
         clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
         now: e.now,

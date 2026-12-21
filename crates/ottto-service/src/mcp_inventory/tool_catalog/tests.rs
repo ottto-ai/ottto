@@ -882,3 +882,24 @@ fn the_context_composition_worker_never_touches_the_catalog() {
 }
 
 mod inventory_pass;
+
+#[test]
+fn a_folder_change_does_not_interrupt_a_catalog_without_folder_ids() {
+    let h = Harness::new("catalog-folder-change");
+    h.open();
+    if !h.transcript("s1", &["mcp__docs__fetch"]) {
+        return;
+    }
+    let support = h.support();
+    BEFORE_DISPATCH.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            crate::snapshot_roots::confirmed::tests::change_roster(
+                &support,
+                SnapshotSource::ClaudeCode,
+            );
+        }));
+    });
+    let held = h.tick();
+    BEFORE_DISPATCH.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(held.posts, 1);
+}

@@ -78,24 +78,6 @@ pub(super) struct ProgressRetirement<'a> {
     pub(super) identity_503_this_pass: Option<BTreeSet<String>>,
 }
 
-// Count current activity even if the verdict is unchanged or nothing uploads.
-// Neither an older history page nor a future clock is evidence of new work.
-fn composition_activity(
-    snapshots: &[crate::snapshots::SnapshotItem],
-    ceiling: OffsetDateTime,
-) -> Option<OffsetDateTime> {
-    snapshots
-        .iter()
-        .filter_map(|item| {
-            let (at, within) = crate::active_sessions::parse_session_activity(
-                item.source_last_activity_at.as_deref()?,
-                ceiling,
-            )?;
-            within.then_some(at)
-        })
-        .max()
-}
-
 /// Preserve a dispatch that fit before instruction files were added. Only
 /// the old fallback changes the fingerprint. Both checks reserve the same bytes.
 pub(in crate::snapshot_sync) fn fit_host_dispatch(
@@ -121,6 +103,24 @@ pub(in crate::snapshot_sync) fn fit_host_dispatch(
     }
     item.host_dispatch = None;
     item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
+}
+
+// Count current activity even if the verdict is unchanged or nothing uploads.
+// Neither an older history page nor a future clock is evidence of new work.
+fn composition_activity(
+    snapshots: &[crate::snapshots::SnapshotItem],
+    ceiling: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    snapshots
+        .iter()
+        .filter_map(|item| {
+            let (at, within) = crate::active_sessions::parse_session_activity(
+                item.source_last_activity_at.as_deref()?,
+                ceiling,
+            )?;
+            within.then_some(at)
+        })
+        .max()
 }
 
 /// The first phase of a finish: turns local evidence into the bodies this pass may

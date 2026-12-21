@@ -546,3 +546,12 @@ fn published_shard_joins_prior_debt_until_the_answer_save_succeeds() {
     assert!(!settled.owed_shards.contains_key(&id));
     env.cleanup();
 }
+
+#[test]
+fn a_pass_sends_the_shard_it_committed_without_reading_it_back() {
+    let (env, mut receiver, now, _) = setup("handed-shard");
+    let stats = env.run(SOURCE, now, Some(&mut receiver));
+    assert_eq!(stats.windows["shard_handed"], 1);
+    assert_eq!(receiver.unit(0)["requests"], 1);
+    env.cleanup();
+}
