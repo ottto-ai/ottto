@@ -311,3 +311,24 @@ fn parsed_command_parts_count_toward_the_handed_bound() {
     .unwrap();
     assert!(parse.accounted_bytes() >= 1000 * std::mem::size_of::<(String, Option<String>)>());
 }
+
+#[test]
+fn shard_over_the_buffer_cap_is_dropped_and_streamed() {
+    use super::super::super::checkpoint::{read_state, IO_BYTES};
+    let support = ScratchDir::new("shard-cap");
+    let file = support.join("s000.1.zst");
+    let value = json!({"keys": vec!["x"; 100]});
+    let packed = zstd::encode_all(value.to_string().as_bytes(), 0).unwrap();
+    fs::write(&file, packed).unwrap();
+    let opened = fs::metadata(&file).unwrap().len() + 4;
+    let read = |cap| {
+        IO_BYTES.with(|io| io.set((0, 0)));
+        let read: serde_json::Value = read_state(&file, Some(cap)).unwrap().unwrap();
+        assert_eq!(read, value);
+        IO_BYTES.with(|io| io.get().0)
+    };
+    // Within the cap: one buffered read. Over it: the buffer is dropped and
+    // the file is opened again and streamed, decoding the same value.
+    assert_eq!(read(1 << 20), opened);
+    assert_eq!(read(8), 2 * opened);
+}

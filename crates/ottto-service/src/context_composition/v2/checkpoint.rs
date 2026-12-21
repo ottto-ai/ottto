@@ -195,20 +195,27 @@ impl<W: Write> Write for Counting<W> {
 /// it decodes to). `Err` means the file exists but cannot be used (bad
 /// state); `Ok(None)` means there is none.
 pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, ()> {
-    read_state(path, false)
+    read_state(path, None)
 }
 
 /// A checkpoint shard, decoded from memory: `from_slice` is several times
 /// faster than streaming. The exception to `read_json`'s rule: while a
 /// shard decodes, one temporary buffer holds its decompressed JSON (up to
 /// twice that while the buffer grows) next to the decoded value; it is freed
-/// when decoding ends. Shards split a scope by key hash; index, totals and
-/// acknowledgements stay streamed.
+/// when decoding ends. The buffer is capped at `SHARD_BUFFER_BYTES`: a
+/// larger shard is dropped from memory and streamed instead. Shards split a
+/// scope by key hash; index, totals and acknowledgements stay streamed.
 pub(super) fn read_shard<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, ()> {
-    read_state(path, true)
+    read_state(path, Some(SHARD_BUFFER_BYTES))
 }
 
-fn read_state<T: for<'de> Deserialize<'de>>(path: &Path, buffered: bool) -> Result<Option<T>, ()> {
+/// Most decompressed bytes one shard read holds in its temporary buffer.
+const SHARD_BUFFER_BYTES: u64 = 16 << 20;
+
+pub(super) fn read_state<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    buffer: Option<u64>,
+) -> Result<Option<T>, ()> {
     match File::open(path) {
         Ok(mut file) => {
             #[cfg(test)]
@@ -219,14 +226,21 @@ fn read_state<T: for<'de> Deserialize<'de>>(path: &Path, buffered: bool) -> Resu
             #[cfg(test)]
             record_read(size as u64);
             file.rewind().map_err(|_| ())?;
-            let mut reader: Box<dyn Read> = if size == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+            let reader: Box<dyn Read> = if size == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
                 Box::new(zstd::stream::read::Decoder::new(file).map_err(|_| ())?)
             } else {
                 Box::new(file)
             };
-            if buffered {
+            if let Some(cap) = buffer {
                 let mut bytes = Vec::new();
-                reader.read_to_end(&mut bytes).map_err(|_| ())?;
+                reader
+                    .take(cap + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| ())?;
+                if bytes.len() as u64 > cap {
+                    drop(bytes);
+                    return read_state(path, None);
+                }
                 serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
             } else {
                 serde_json::from_reader(std::io::BufReader::new(reader))
