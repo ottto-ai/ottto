@@ -2763,13 +2763,8 @@ pub(in crate::snapshots) fn group_dependencies(
     sha256_hex_owned(&parts)
 }
 
-/// Every file a job holds: a group's members, else the singleton's file.
-pub(in crate::snapshots) fn job_files(job: &OwnedActiveFile) -> Vec<&CandidateFile> {
-    match job.group.as_ref() {
-        Some(group) => group.members.iter().collect(),
-        None => vec![&job.candidate],
-    }
-}
+mod admission;
+pub(in crate::snapshots) use admission::job_files;
 
 thread_local! {
     /// This thread holds the cursor lock (inside `with_cursor`). Always
@@ -3645,17 +3640,13 @@ impl SharedCache {
         })
     }
 
-    /// Take the paused job for this scan namespace and claim the slot. A
-    /// live job of another namespace is left alone: this scan's large
-    /// files wait their rotation turn. Only a stale job (not paused or
-    /// resumed for `NAMESPACE_STALE_PAGES` cursor pages, so its namespace
-    /// stopped scanning) is evicted; its path restarts in its namespace.
-    /// A continuation page never evicts: it only resumes its
-    /// own namespace's job.
+    /// Claim an eligible paused job in this namespace. Only ordinary pages
+    /// can evict a foreign job after NAMESPACE_STALE_PAGES without activity.
     pub(in crate::snapshots) fn cursor_resume(
         self: &Arc<Self>,
         namespace: &Scope,
         continuation: bool,
+        allowed: impl FnOnce(&OwnedActiveFile) -> bool,
     ) -> Option<(Box<OwnedActiveFile>, CursorLease)> {
         let mut group_held = false;
         let claimed = self.with_cursor(|cursor| {
@@ -3672,11 +3663,11 @@ impl SharedCache {
                 .map_or(true, |meta| meta.namespace != namespace.0);
             let live = job.cursor.is_some()
                 && cursor.rotation.page.saturating_sub(cursor.slot_touched) < NAMESPACE_STALE_PAGES;
-            if foreign {
+            if foreign || !allowed(job) {
                 if continuation {
                     return None;
                 }
-                if live {
+                if foreign && live {
                     cursor.counters.namespace_busy += 1;
                     return None;
                 }
@@ -3973,9 +3964,12 @@ pub(in crate::snapshots) fn resume_paused_job(
     targets: DisclosureTargets<'_>,
 ) -> Resumed {
     let sampling = context.sampling;
-    let Some((mut job, lease)) = sampling
-        .cache
-        .cursor_resume(&sampling.namespace, context.continuation)
+    let Some((mut job, lease)) =
+        sampling
+            .cache
+            .cursor_resume(&sampling.namespace, context.continuation, |job| {
+                admission::allowed(job, index)
+            })
     else {
         return Resumed::Idle;
     };

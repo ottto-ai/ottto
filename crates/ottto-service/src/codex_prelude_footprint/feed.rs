@@ -25,6 +25,39 @@ pub(crate) enum StartStatus {
     Capped,
 }
 
+// The common case keeps the original PathBuf layout and feed capacity.
+// A confirmed start alone pays for its capture id.
+enum CapturedHome {
+    Existing(PathBuf),
+    Confirmed(Box<(PathBuf, [u8; 39])>),
+}
+impl From<PathBuf> for CapturedHome {
+    fn from(path: PathBuf) -> Self {
+        Self::Existing(path)
+    }
+}
+impl CapturedHome {
+    fn path(&self) -> &PathBuf {
+        match self {
+            Self::Existing(p) => p,
+            Self::Confirmed(c) => &c.0,
+        }
+    }
+    fn registration(&self) -> Option<[u8; 39]> {
+        match self {
+            Self::Existing(_) => None,
+            Self::Confirmed(c) => Some(c.1),
+        }
+    }
+    fn capacity(&self) -> usize {
+        self.path().capacity()
+            + match self {
+                Self::Existing(_) => 0,
+                Self::Confirmed(c) => std::mem::size_of_val(c.as_ref()) + align_of::<PathBuf>(),
+            }
+    }
+}
+
 pub(super) type Start = (
     FileObject,
     CodexPrelude,
@@ -32,6 +65,7 @@ pub(super) type Start = (
     StartStatus,
     SystemTime,
     SkillTokenCounts,
+    Option<[u8; 39]>,
 );
 type Scopes = Vec<(String, String)>;
 #[derive(Default)]
@@ -57,7 +91,7 @@ struct Feed {
 }
 struct Entry {
     bytes: usize,
-    home: PathBuf,
+    home: CapturedHome,
     mtime: SystemTime,
     state: State,
 }
@@ -120,11 +154,11 @@ impl Feed {
         self.payload_bytes -= entry.bytes;
         Some(entry)
     }
-    fn put(&mut self, file: &FileView, home: PathBuf, state: State) {
+    fn put(&mut self, file: &FileView, home: impl Into<CapturedHome>, state: State) {
         self.take(file.object);
         let mut entry = Entry {
             bytes: 0,
-            home,
+            home: home.into(),
             mtime: file.mtime.unwrap_or(SystemTime::UNIX_EPOCH),
             state,
         };
@@ -173,14 +207,32 @@ impl CodexPreludeFeed {
     fn lock(&self) -> MutexGuard<'_, Feed> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+    #[cfg(test)]
     pub(crate) fn observer(
         self: &Arc<Self>,
         roots: &[PathBuf],
     ) -> Box<impl LineObserver + Send + use<>> {
-        let slots = roots.len().saturating_mul(size_of::<(PathBuf, PathBuf)>());
+        self.observer_for_folders(roots, roots.len(), None)
+    }
+    pub(crate) fn observer_for_folders(
+        self: &Arc<Self>,
+        roots: &[PathBuf],
+        legacy: usize,
+        scope: Option<&crate::snapshot_roots::confirmed::Scope>,
+    ) -> Box<impl LineObserver + Send + use<>> {
+        // Appended roots are already validated real paths. Borrow them
+        // from the scan at begin, preserving the full legacy alias budget.
+        let (original, appended) = roots.split_at(legacy);
+        let slots = original
+            .len()
+            .saturating_mul(size_of::<(PathBuf, PathBuf)>());
         let mut bytes = 64usize.saturating_add(slots);
-        let mut snapshot = Vec::with_capacity(if bytes <= ROOT_BYTES { roots.len() } else { 0 });
-        for root in roots {
+        let mut snapshot = Vec::with_capacity(if bytes <= ROOT_BYTES {
+            original.len()
+        } else {
+            0
+        });
+        for root in original {
             if bytes.saturating_add(root.as_os_str().len()) > ROOT_BYTES {
                 snapshot.clear();
                 break;
@@ -193,10 +245,35 @@ impl CodexPreludeFeed {
             }
             snapshot.push((root.clone(), resolved));
         }
+        let mut ids = Vec::new();
+        let max_ids = ROOT_BYTES.saturating_sub(bytes) / size_of::<(usize, [u8; 39])>();
+        if let Some(scope) = scope {
+            for (n, (root, resolved)) in snapshot.iter().enumerate() {
+                if root == resolved
+                    && let Some(id) = scope.registration(root)
+                {
+                    if ids.len() == max_ids {
+                        break;
+                    }
+                    ids.push((n, id));
+                }
+            }
+            for (offset, root) in appended.iter().enumerate() {
+                if ids.len() == max_ids {
+                    break;
+                }
+                if let Some(id) = scope.registration(root) {
+                    ids.push((legacy + offset, id));
+                }
+            }
+            ids.shrink_to_fit();
+        }
         let roots = snapshot.into();
         Box::new(Observer {
+            legacy,
             feed: Arc::clone(self),
             roots,
+            ids,
             active: None,
         })
     }
@@ -210,10 +287,11 @@ impl CodexPreludeFeed {
                         State::Done(p, status, tokens) => Some((
                             *i,
                             (**p).clone(),
-                            e.home.clone(),
+                            e.home.path().clone(),
                             *status,
                             e.mtime,
                             tokens.clone(),
+                            e.home.registration(),
                         )),
                         _ => None,
                     })
@@ -262,14 +340,22 @@ impl HeapLayoutBound for CodexPreludeFeed {
     }
 }
 struct Observer {
+    legacy: usize,
+    ids: Vec<(usize, [u8; 39])>,
     feed: Arc<CodexPreludeFeed>,
     roots: Arc<[(PathBuf, PathBuf)]>,
-    active: Option<(PathBuf, Observation)>,
+    active: Option<(CapturedHome, Observation)>,
 }
 
 impl Observer {
-    fn start_home(&self, index: usize) -> Option<(&Path, StartStatus)> {
-        let (configured, resolved) = self.roots.get(index)?;
+    fn start_home(&self, index: usize, roots: &[PathBuf]) -> Option<(CapturedHome, StartStatus)> {
+        let (configured, resolved) = if index >= self.legacy {
+            let tree = roots.get(index)?;
+            (tree, tree)
+        } else {
+            let (path, target) = self.roots.get(index)?;
+            (path, target)
+        };
         let home = configured
             .parent()
             .filter(|h| h.as_os_str().len() <= 4096)?;
@@ -283,6 +369,10 @@ impl Observer {
         } else {
             StartStatus::Ready
         };
+        let home = match self.ids.iter().find(|(i, _)| *i == index) {
+            Some((_, id)) => CapturedHome::Confirmed(Box::new((home.to_owned(), *id))),
+            None => CapturedHome::Existing(home.to_owned()),
+        };
         Some((home, status))
     }
 }
@@ -291,31 +381,51 @@ impl LineObserver for Observer {
     fn declared_heap_bytes(&self) -> usize {
         OBSERVER_BYTES
     }
-    fn root_ordinal(&self, root: &Path, _: &[PathBuf]) -> Option<u16> {
+    fn root_ordinal(&self, root: &Path, roots: &[PathBuf]) -> Option<u16> {
         self.roots
             .iter()
             .position(|(configured, resolved)| root == configured || root == resolved)
+            .or_else(|| {
+                roots
+                    .get(self.legacy..)?
+                    .iter()
+                    .position(|p| p == root)
+                    .map(|i| self.legacy + i)
+            })
             .and_then(|i| u16::try_from(i).ok())
     }
     fn begin(&mut self, file: &FileView) -> Want {
+        self.begin_in_roots(file, &[])
+    }
+    fn begin_in_roots(&mut self, file: &FileView, roots: &[PathBuf]) -> Want {
         self.active = None;
         if file.source != SnapshotSource::Codex {
             return Want::Skip;
         }
-        let home = file.root.and_then(|i| self.start_home(usize::from(i)));
+        let home = file
+            .root
+            .and_then(|i| self.start_home(usize::from(i), roots));
         let mut f = self.feed.lock();
-        let mut old = f.take(file.object).map(|entry| entry.state);
+        let previous = f.take(file.object);
         let Some((home, status)) = home else {
             f.root_missing += 1;
             f.put(file, PathBuf::new(), State::Unseen);
             return Want::Skip;
         };
+        let status = if previous
+            .as_ref()
+            .is_some_and(|e| e.home.registration() != home.registration())
+        {
+            StartStatus::SharedRoot
+        } else {
+            status
+        };
+        let mut old = previous.map(|e| e.state);
         match &mut old {
             Some(State::Pending(o)) => o.status = o.status.max(status),
             Some(State::Done(_, previous, _)) => *previous = (*previous).max(status),
             _ => {}
         }
-        let home = home.to_path_buf();
         let observation = match (file.mode, old) {
             (DeliveryMode::Full, _) => Observation {
                 parser: CodexPreludeParser {

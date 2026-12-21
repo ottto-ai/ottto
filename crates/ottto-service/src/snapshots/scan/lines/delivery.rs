@@ -25,6 +25,9 @@ pub(crate) trait LineObserver {
             .and_then(|i| u16::try_from(i).ok())
     }
     fn begin(&mut self, file: &FileView) -> Want;
+    fn begin_in_roots(&mut self, file: &FileView, _roots: &[std::path::PathBuf]) -> Want {
+        self.begin(file)
+    }
     fn line(&mut self, file: &FileView, line: &PhysicalLine<'_>);
     /// Exactly once per `begin`, `Want::Skip` included.
     fn end(&mut self, file: &FileView, end: &DeliveryEnd);
@@ -144,7 +147,7 @@ impl LineDelivery {
                 .as_ref()
                 .map_or(0, |plan| plan.start_offset()),
         };
-        let want = self.observer.begin(&view) == Want::Lines;
+        let want = self.observer.begin_in_roots(&view, roots) == Want::Lines;
         self.open = Some((view, want));
     }
     pub(in crate::snapshots) fn step(

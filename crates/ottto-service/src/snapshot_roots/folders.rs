@@ -10,10 +10,11 @@ pub(crate) enum Kind {
     Default,
     OtttoSlot,
     CustomEnv,
+    Confirmed,
 }
 
 pub(crate) struct Folder {
-    source: SnapshotSource,
+    pub(super) source: SnapshotSource,
     pub(crate) dir: PathBuf,
     pub(crate) kind: Kind,
     pub(crate) id: String,
@@ -26,12 +27,15 @@ pub(crate) fn valid_id(source: SnapshotSource, id: &str) -> bool {
         SnapshotSource::Pi => return false,
     };
     id == "default"
-        || id.strip_prefix(prefix).is_some_and(|hex| {
-            hex.len() == 32
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+        || id
+            .strip_prefix(prefix)
+            .or_else(|| id.strip_prefix("folder_"))
+            .is_some_and(|hex| {
+                hex.len() == 32
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
 }
 
 pub(crate) fn claude(
@@ -148,15 +152,50 @@ impl Page {
             SnapshotSource::Codex => codex(home, &Default::default())?.collect::<Result<_>>()?,
             SnapshotSource::Pi => return Ok(Self::default()),
         };
-        Self::bind(folders, roots)
+        Self::with_registry(
+            folders,
+            roots,
+            &ottto_core::default_support_dir(),
+            home,
+            source,
+        )
     }
 
+    pub(crate) fn with_registry(
+        mut folders: Vec<Folder>,
+        roots: &[PathBuf],
+        support: &Path,
+        home: &Path,
+        source: SnapshotSource,
+    ) -> Result<Self> {
+        // An unreadable optional registry cannot invalidate legacy labels.
+        let scope = confirmed::Scope::capture(support, home, source).ok();
+        if let Some(registered) = &scope {
+            folders.extend(registered.folders());
+        }
+        Self::bind_readable(folders, roots, scope.as_ref())
+    }
+
+    #[cfg(test)]
     fn bind(folders: impl IntoIterator<Item = Folder>, roots: &[PathBuf]) -> Result<Self> {
+        Self::bind_readable(folders, roots, None)
+    }
+    fn bind_readable(
+        folders: impl IntoIterator<Item = Folder>,
+        roots: &[PathBuf],
+        scope: Option<&confirmed::Scope>,
+    ) -> Result<Self> {
         let mut bindings = Vec::new();
         for folder in folders {
             bindings.push(Binding {
-                id: valid_id(folder.source, &folder.id).then_some(folder.id),
+                id: (valid_id(folder.source, &folder.id)
+                    && (folder.kind == Kind::Confirmed) == folder.id.starts_with("folder_"))
+                .then_some(folder.id),
                 roots: folder_roots(folder.source, &folder.dir)
+                    .filter(|p| {
+                        folder.kind != Kind::Confirmed
+                            || scope.is_none_or(|s| s.registration(p).is_some())
+                    })
                     .map(pair)
                     .collect::<Result<_>>()?,
             });
@@ -193,7 +232,9 @@ impl Page {
     pub(crate) fn transcript_id(&self, path: &Path) -> Option<String> {
         let mut matches = path.ancestors().filter_map(|root| self.unique(root));
         let id = self.bindings[matches.next()?].id.clone();
-        id.filter(|_| matches.next().is_none())
+        // A delayed day retry can outlive the registration that labelled
+        // its session. Only default and slot labels survive that boundary.
+        id.filter(|id| !id.starts_with("folder_") && matches.next().is_none())
     }
 
     fn unique(&self, root: &Path) -> Option<usize> {
