@@ -449,6 +449,8 @@ fn a_round_asks_for_an_upload_only_when_it_saved_a_new_reading() {
     assert_eq!(reading.observed_at_epoch_seconds, observed);
     let served = serve_saved_at(&root, &homes[1], CodexHomeTrust::Managed, start).unwrap();
     assert_eq!(served.response_completed_at, Some(rfc3339(observed)));
+    assert_eq!(served.quota_windows[0].observed_at, Some(rfc3339(observed)));
+    assert_eq!(served.credit_balances[0].observed_at, Some(rfc3339(observed)));
     // Nothing due: no read, no request.
     assert_eq!(round_requests(&root, slots(), start + 10, |_| unreachable!()), (0, vec![]));
     // Failed reads are saved as failures, not readings: no request.
@@ -465,6 +467,18 @@ fn a_round_asks_for_an_upload_only_when_it_saved_a_new_reading() {
         }
     });
     assert_eq!(switched, (2, vec![]));
+    // One home saves and the other fails, in either order: one request.
+    for (round, saver) in [(3, "default"), (4, "busy")] {
+        let at = start + round * u;
+        let mixed = round_requests(&root, slots(), at, |home| {
+            if user(home) == saver {
+                Ok(bound_probe(saver, "w", at))
+            } else {
+                Err("offline".to_string())
+            }
+        });
+        assert_eq!(mixed, (2, vec![SourceKind::Codex]), "{saver} saved");
+    }
     let _ = std::fs::remove_dir_all(root);
 
     // A reading whose file cannot be written: no request.
