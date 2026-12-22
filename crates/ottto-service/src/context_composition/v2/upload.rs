@@ -1017,26 +1017,84 @@ fn tool_row(
     })
 }
 
+// Only the five FilesRead parts can pass the upload filter. Keep the
+// totals once per name and only the ranking tokens separately per part.
+#[derive(Default)]
+struct FileRank {
+    all: FileTotals,
+    recent: FileTotals,
+    parts: [Option<Part>; 5],
+    tokens: [u64; 5],
+}
+
+impl FileRank {
+    fn add_part(&mut self, part: Part, tokens: u64) {
+        let i = self
+            .parts
+            .iter()
+            .position(|p| p.is_none() || *p == Some(part))
+            .expect("room for every FilesRead part");
+        self.parts[i] = Some(part);
+        self.tokens[i] += tokens;
+    }
+
+    fn part(&self) -> Option<Part> {
+        self.parts
+            .iter()
+            .zip(self.tokens)
+            .filter_map(|(&part, tokens)| Some((part?, tokens)))
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(part, _)| part)
+    }
+}
+
 fn build_files(
     scope: &Scope,
     window: Window,
     recent_only: bool,
     dropped: &mut Dropped,
 ) -> Vec<FileRow> {
-    let mut rows = all_file_rows(scope, window, recent_only, dropped);
-    rows.truncate(UPLOAD_TOP_FILES);
+    let mut top = BTreeMap::new();
+    for (name, rank) in all_file_rows(scope, window, recent_only, dropped) {
+        let tokens = rank.all.tokens.max(rank.recent.tokens);
+        top.insert((std::cmp::Reverse(tokens), name), rank);
+        if top.len() > UPLOAD_TOP_FILES {
+            top.pop_last();
+        }
+    }
+    let mut rows = Vec::with_capacity(top.len());
+    for ((std::cmp::Reverse(tokens), name), rank) in top {
+        let (all, recent) = (rank.all, rank.recent);
+        rows.push(FileRow {
+            relative_path_or_name: name,
+            category: Kind::FilesRead.as_str().to_string(),
+            events: all.events.max(recent.events),
+            tokens_entered_est: tokens,
+            last_accessed_at: all.last.or(recent.last).and_then(iso),
+            part: rank.part().map(|part| part.as_str().to_string()),
+            events_30d: recent.events,
+            tokens_entered_est_30d: recent.tokens,
+            session_count: 0,
+            session_count_30d: 0,
+        });
+    }
     count_file_sessions(scope, window, &mut rows);
     rows
 }
 
 /// Summed before the top-file cut, over the rows names-on would rank.
 fn files_withheld(scope: &Scope, window: Window, recent_only: bool) -> TopFilesWithheld {
-    let rows = all_file_rows(scope, window, recent_only, &mut Dropped::default());
-    TopFilesWithheld {
-        files: rows.len() as u64,
-        events: rows.iter().map(|row| row.events).sum(),
-        tokens: rows.iter().map(|row| row.tokens_entered_est).sum(),
+    let mut totals = TopFilesWithheld {
+        files: 0,
+        events: 0,
+        tokens: 0,
+    };
+    for (_, rank) in all_file_rows(scope, window, recent_only, &mut Dropped::default()) {
+        totals.files += 1;
+        totals.events += rank.all.events.max(rank.recent.events);
+        totals.tokens += rank.all.tokens.max(rank.recent.tokens);
     }
+    totals
 }
 
 fn all_file_rows(
@@ -1044,7 +1102,7 @@ fn all_file_rows(
     window: Window,
     recent_only: bool,
     dropped: &mut Dropped,
-) -> Vec<FileRow> {
+) -> impl Iterator<Item = (String, FileRank)> {
     let agg = &scope.agg;
     // Names were resolved when their lines were read; this only keeps the
     // server's rules. A top file is a file read (a `files_read` part).
@@ -1059,19 +1117,14 @@ fn all_file_rows(
         unsafe_names += u64::from(name.is_none());
         name
     };
-    // name -> per (kind, part) totals, all kept and 30 days.
-    type Totals = BTreeMap<(Kind, Part), (FileTotals, FileTotals)>;
-    let mut by_name: BTreeMap<String, Totals> = BTreeMap::new();
+    let mut by_name = BTreeMap::<String, FileRank>::new();
     for (key, totals) in agg.all_files.iter().filter(|_| !recent_only) {
         let Some(name) = keep(&key.path, key.kind, key.part) else {
             continue;
         };
-        let entry = by_name
-            .entry(name)
-            .or_default()
-            .entry((key.kind, key.part))
-            .or_default();
-        merge_file_totals(&mut entry.0, totals);
+        let row = by_name.entry(name).or_default();
+        merge_file_totals(&mut row.all, totals);
+        row.add_part(key.part, totals.tokens);
     }
     for ((day, key), totals) in &agg.day_files {
         if *day < window.period_floor || *day > window.today {
@@ -1080,61 +1133,15 @@ fn all_file_rows(
         let Some(name) = keep(&key.path, key.kind, key.part) else {
             continue;
         };
-        let entry = by_name
-            .entry(name)
-            .or_default()
-            .entry((key.kind, key.part))
-            .or_default();
-        merge_file_totals(&mut entry.1, totals);
+        let row = by_name.entry(name).or_default();
+        merge_file_totals(&mut row.recent, totals);
+        row.add_part(key.part, if recent_only { totals.tokens } else { 0 });
     }
     dropped.non_v2 += non_v2;
     dropped.unsafe_text += unsafe_names;
-    let mut rows: Vec<FileRow> = by_name
+    by_name
         .into_iter()
-        .filter_map(|(name, slots)| {
-            // The file's part is the one it entered the most tokens under.
-            let (&(kind, part), _) = slots.iter().max_by(|a, b| {
-                let a_tokens = if recent_only {
-                    (a.1).1.tokens
-                } else {
-                    (a.1).0.tokens
-                };
-                let b_tokens = if recent_only {
-                    (b.1).1.tokens
-                } else {
-                    (b.1).0.tokens
-                };
-                a_tokens.cmp(&b_tokens).then_with(|| b.0.cmp(a.0))
-            })?;
-            let mut all = FileTotals::default();
-            let mut recent = FileTotals::default();
-            for (totals, period) in slots.values() {
-                merge_file_totals(&mut all, totals);
-                merge_file_totals(&mut recent, period);
-            }
-            if all.events == 0 && recent.events == 0 {
-                return None;
-            }
-            Some(FileRow {
-                relative_path_or_name: name,
-                category: kind.as_str().to_string(),
-                events: all.events.max(recent.events),
-                tokens_entered_est: all.tokens.max(recent.tokens),
-                last_accessed_at: all.last.or(recent.last).and_then(iso),
-                part: Some(part.as_str().to_string()),
-                events_30d: recent.events,
-                tokens_entered_est_30d: recent.tokens,
-                session_count: 0,
-                session_count_30d: 0,
-            })
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        b.tokens_entered_est
-            .cmp(&a.tokens_entered_est)
-            .then_with(|| a.relative_path_or_name.cmp(&b.relative_path_or_name))
-    });
-    rows
+        .filter(|(_, row)| row.all.events != 0 || row.recent.events != 0)
 }
 
 /// Fill top-file counts from the incremental membership multiset.
@@ -1336,3 +1343,6 @@ fn session_top_tool(
         tokens_entered_est: tokens,
     })
 }
+
+#[cfg(test)]
+mod tests;
