@@ -78,6 +78,7 @@ fn plain_stretches_are_copied_and_marks_still_join() {
         ("\u{e4d}\r\r\r\u{e32}", "\u{e33}"),
         ("\u{e4d}a\u{e32}", "\u{e4d}a\u{e32}"),
         ("\u{e4d}abc\u{e32}", "\u{e4d}abc\u{e32}"),
+        ("\u{e4d}a\r\u{e32}", "\u{e4d}a\u{e32}"),
     ] {
         assert_eq!(normalize::prepare(text), clean, "{text:?}");
     }
