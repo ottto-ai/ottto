@@ -15,9 +15,9 @@ mod schema;
 
 const FIRST_MCP_NAMESPACE_TOKENS: u64 = 5;
 const BUILTIN_NAMESPACE_TOKENS: u64 = 5;
-const MESSAGE_TOKENS: u64 = 4;
+pub(crate) const MESSAGE_TOKENS: u64 = 4;
 // Two tokens for "# Tools" and 30 for the opening request framing.
-const REQUEST_TOKENS: u64 = 32;
+pub(crate) const REQUEST_TOKENS: u64 = 32;
 // A built-in Codex tool description meters a few tokens off its logged
 // text, partly on the provider side. The band bounds the whole-request gap,
 // not each server: an MCP-side error offset by an opposite built-in miss can
@@ -91,23 +91,9 @@ impl OpeningTools {
             text.clear();
             let namespace: Namespace<'_> = serde_json::from_str(raw.get()).ok()?;
             let is_mcp = namespace.name.starts_with("mcp__");
-            let policy = match (is_mcp, mcp_count) {
-                (false, _) => RenderPolicy::Builtin,
-                (true, 1) => RenderPolicy::SingleMcp,
-                (true, _) => RenderPolicy::Strict,
-            };
-            namespace.render(&mut text, policy)?;
-            let framing = if is_mcp {
-                let framing = if seen_mcp == 0 {
-                    FIRST_MCP_NAMESPACE_TOKENS
-                } else {
-                    0
-                };
-                seen_mcp += 1;
-                framing
-            } else {
-                BUILTIN_NAMESPACE_TOKENS
-            };
+            namespace.render(&mut text, policy(is_mcp, mcp_count))?;
+            let framing = namespace_fee(is_mcp, seen_mcp == 0);
+            seen_mcp += usize::from(is_mcp);
             let count = crate::start_token_meter::count(&text)?.checked_add(framing)?;
             total = total.checked_add(count)?;
             counts.push(count);
@@ -192,8 +178,56 @@ struct Namespace<'a> {
     tools: Vec<Tool<'a>>,
 }
 
+fn policy(is_mcp: bool, mcp_count: usize) -> RenderPolicy {
+    match (is_mcp, mcp_count) {
+        (false, _) => RenderPolicy::Builtin,
+        (true, 1) => RenderPolicy::SingleMcp,
+        (true, _) => RenderPolicy::Strict,
+    }
+}
+
+pub(crate) fn namespace_fee(is_mcp: bool, first_mcp: bool) -> u64 {
+    match (is_mcp, first_mcp) {
+        (false, _) => BUILTIN_NAMESPACE_TOKENS,
+        (true, true) => FIRST_MCP_NAMESPACE_TOKENS,
+        (true, false) => 0,
+    }
+}
+
+/// Byte ranges cover each complete declaration. Gaps are the namespace
+/// header and footer. The original JSON preserves schema property order.
+pub(crate) struct RenderedNamespace {
+    pub(crate) name: String,
+    pub(crate) text: String,
+    pub(crate) members: Vec<(String, std::ops::Range<usize>)>,
+}
+
+pub(crate) fn render_namespace(raw: &str, mcp_count: usize) -> Option<RenderedNamespace> {
+    let namespace: Namespace<'_> = serde_json::from_str(raw).ok()?;
+    let policy = policy(namespace.name.starts_with("mcp__"), mcp_count);
+    let mut text = String::new();
+    let mut members = Vec::new();
+    namespace.render_members(&mut text, policy, |name, span| {
+        members.push((name.to_owned(), span))
+    })?;
+    Some(RenderedNamespace {
+        name: namespace.name,
+        text,
+        members,
+    })
+}
+
 impl Namespace<'_> {
     fn render(&self, out: &mut String, policy: RenderPolicy) -> Option<()> {
+        self.render_members(out, policy, |_, _| {})
+    }
+
+    fn render_members(
+        &self,
+        out: &mut String,
+        policy: RenderPolicy,
+        mut member: impl FnMut(&str, std::ops::Range<usize>),
+    ) -> Option<()> {
         writeln!(out, "## {}\n", self.name).ok()?;
         if let Some(description) = &self.description {
             policy.description(description)?;
@@ -211,7 +245,9 @@ impl Namespace<'_> {
         }
         writeln!(out, "namespace {} {{\n", self.name).ok()?;
         for tool in &self.tools {
+            let start = out.len();
             tool.render(out, policy)?;
+            member(&tool.name, start..out.len());
         }
         write!(out, "}} // namespace {}", self.name).ok()
     }

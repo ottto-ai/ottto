@@ -308,8 +308,18 @@ impl Meter {
         spans: &[Range<usize>],
         within: &mut [u64],
     ) -> Result<u64, CountFailure> {
+        self.count_spans(text, spans, within, false)
+    }
+
+    fn count_spans(
+        &mut self,
+        text: &str,
+        spans: &[Range<usize>],
+        within: &mut [u64],
+        by_start: bool,
+    ) -> Result<u64, CountFailure> {
         let mut longest = 0;
-        let counted = self.count_pieces(text, spans, within, &mut longest);
+        let counted = self.count_pieces(text, spans, within, &mut longest, by_start);
         crate::local_resource_diagnostics::start_token_meter_longest_piece(longest);
         counted
     }
@@ -320,6 +330,7 @@ impl Meter {
         spans: &[Range<usize>],
         within: &mut [u64],
         longest: &mut usize,
+        by_start: bool,
     ) -> Result<u64, CountFailure> {
         let mut total: u64 = 0;
         let mut at = 0;
@@ -340,7 +351,7 @@ impl Meter {
             let bytes = &text.as_bytes()[piece.clone()];
             let tokens = match spans.get(first) {
                 // The piece touches a span without lying inside it: credit
-                // each of its tokens to the span that wholly holds it.
+                // each token by its first byte or its entire range.
                 Some(span)
                     if span.start < piece.end
                         && (piece.start < span.start || span.end < piece.end) =>
@@ -353,7 +364,7 @@ impl Meter {
                                 slot += 1;
                             }
                             if spans.get(slot).is_some_and(|span| {
-                                span.start <= token.start && token.end <= span.end
+                                span.start <= token.start && (by_start || token.end <= span.end)
                             }) {
                                 within[slot] = within[slot].saturating_add(1);
                             }
@@ -553,6 +564,16 @@ pub(crate) fn count(text: &str) -> Option<u64> {
 /// (ascending, disjoint byte ranges of `text`), in their order. A token that
 /// crosses a span's edge is in the total and in no span.
 pub(crate) fn count_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, Vec<u64>)> {
+    count_spans(text, spans, false)
+}
+
+/// Attribute each token to the range containing its first byte. Adjacent
+/// ranges covering the block then account for every token exactly once.
+pub(crate) fn count_by_start(text: &str, spans: &[Range<usize>]) -> Option<Vec<u64>> {
+    count_spans(text, spans, true).map(|(_, counts)| counts)
+}
+
+fn count_spans(text: &str, spans: &[Range<usize>], by_start: bool) -> Option<(u64, Vec<u64>)> {
     let mut within = vec![0; spans.len()];
     LENT.with(|lent| {
         let mut lent = lent.borrow_mut();
@@ -583,7 +604,13 @@ pub(crate) fn count_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, V
         let SlotState::Built(meter, _) = &mut slot.state else {
             return None;
         };
-        match catch_unwind(AssertUnwindSafe(|| meter.count(text, spans, &mut within))) {
+        match catch_unwind(AssertUnwindSafe(|| {
+            if by_start {
+                meter.count_spans(text, spans, &mut within, true)
+            } else {
+                meter.count(text, spans, &mut within)
+            }
+        })) {
             Ok(Ok(tokens)) => Some((tokens, within)),
             Ok(Err(failure)) => {
                 crate::local_resource_diagnostics::start_token_meter_event(match failure {

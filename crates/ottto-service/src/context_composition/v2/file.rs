@@ -119,7 +119,6 @@ pub(super) fn tool_list<'a>(
 ) {
     let mut list = Vec::new();
     for record in records {
-        let owned;
         let Some(text) = record.text() else { continue };
         if source == Source::Claude
             && let Some(tools) = shape_tools(text)
@@ -129,14 +128,12 @@ pub(super) fn tool_list<'a>(
             }
             continue;
         }
-        let Some(view) = decode_view!(text, owned, ToolView) else {
-            continue;
-        };
-        if source == Source::Claude || view.kind.str().as_deref() == Some("additional_tools") {
-            for entry in view.tools.elements().unwrap_or_default() {
+        let _ = tool_entries(text, source, |entries| {
+            for entry in entries {
                 definition(entry, None, &mut list, source);
             }
-        }
+            Some(())
+        });
     }
     for (raw, size) in list {
         let hash = stable_hash(raw.as_bytes());
@@ -146,6 +143,20 @@ pub(super) fn tool_list<'a>(
         };
         w.listed(hash, kinds::names::visible(&name, labels), size);
     }
+}
+
+/// Visit one list in logged order before deduplication or size estimation.
+pub(super) fn tool_entries(
+    text: &str,
+    source: Source,
+    visit: impl FnOnce(Vec<Raw<'_>>) -> Option<()>,
+) -> Option<()> {
+    let owned;
+    let view = decode_view!(text, owned, ToolView)?;
+    if source == Source::Codex && view.kind.str().as_deref() != Some("additional_tools") {
+        return None;
+    }
+    visit(view.tools.elements()?)
 }
 
 /// A Claude request shape's fields as `ToolView` has them, in its order,

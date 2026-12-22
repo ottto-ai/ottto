@@ -1089,14 +1089,9 @@ fn message(
 
 type Group = (Kind, Part, Joined, Option<String>);
 
-/// The counted text blocks of a message, joined per kind and part in
-/// first-seen order. Codex's per-block `content_item_kinds` labels apply only
-/// when they line up with the blocks.
-fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload, counting: bool) -> Vec<Group> {
-    let Some(blocks) = payload.content.elements() else {
-        return Vec::new();
-    };
-    let label_texts: Option<Vec<Option<String>>> = payload
+/// Only aligned labels have a position in the content array.
+pub(super) fn content_labels(payload: &CodexPayload, len: usize) -> Option<Vec<Option<String>>> {
+    payload
         .internal_chat_message_metadata_passthrough
         .value()
         .and_then(|meta| {
@@ -1108,7 +1103,17 @@ fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload, counting: bool
                     .collect(),
             )
         })
-        .filter(|labels: &Vec<Option<String>>| labels.len() == blocks.len());
+        .filter(|labels: &Vec<Option<String>>| labels.len() == len)
+}
+
+/// The counted text blocks of a message, joined per kind and part in
+/// first-seen order. Codex's per-block `content_item_kinds` labels apply only
+/// when they line up with the blocks.
+fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload, counting: bool) -> Vec<Group> {
+    let Some(blocks) = payload.content.elements() else {
+        return Vec::new();
+    };
+    let label_texts = content_labels(payload, blocks.len());
     let mut groups: Vec<Group> = Vec::new();
     let mut remaining = MAX_WEIGHT_BYTES;
     for (index, block) in blocks.iter().enumerate() {

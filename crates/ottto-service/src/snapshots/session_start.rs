@@ -39,7 +39,7 @@ use std::io;
 use std::path::Path;
 
 mod catalog_replay;
-mod codex_full_tools;
+pub(crate) mod codex_full_tools;
 mod instruction_files;
 mod mcp_roster;
 use instruction_files::{instruction_list, InstructionFiles};
@@ -2224,13 +2224,18 @@ impl SessionStartState {
     }
 }
 
-fn codex_system_digest(text: &str) -> [u8; 32] {
+pub(crate) fn codex_system_digest(text: &str) -> [u8; 32] {
     use sha2::Digest as _;
     sha2::Sha256::new()
         .chain_update(b"ottto-codex-start-system:v1\0")
         .chain_update(text.as_bytes())
         .finalize()
         .into()
+}
+
+pub(crate) fn codex_metadata_tested(meta: &Value) -> bool {
+    str_at(meta, "originator") == Some(codex_tokens::CODEX_EXEC_ORIGINATOR)
+        && str_at(meta, "cli_version").is_some_and(codex_tokens::metadata_system_tested)
 }
 
 /// The token state of a start whose first owned header this is: the
@@ -2248,8 +2253,7 @@ fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
     ) {
         open.reason = worst(open.reason, Reason::OriginatorGated);
     }
-    open.metadata_tested = originator == Some(codex_tokens::CODEX_EXEC_ORIGINATOR)
-        && str_at(meta, "cli_version").is_some_and(codex_tokens::metadata_system_tested);
+    open.metadata_tested = codex_metadata_tested(meta);
     // The meter runs only past these gates; a fork sends `not_fresh_start`.
     open.counting = open.reason.is_none() && !fork;
     if let Some(text) = base_instructions(meta) {
