@@ -7,6 +7,7 @@ use std::collections::HashMap;
 pub(super) mod claude;
 pub(super) mod codex;
 mod saved;
+mod unit;
 pub(super) use saved::Saved;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -138,11 +139,17 @@ pub(super) struct Row {
     pub(super) key: Key,
     pub(super) starts: u64,
     pub(super) size_tokens: Option<u64>,
+    length: u64,
     /// Cache read, one-hour write, five-minute write, input, output.
     pub(super) tokens: [u64; 5],
 }
 
 impl Places {
+    fn length(&self) -> Option<u64> {
+        let Parts(places) = &self.0;
+        Some(places.last()?.1)
+    }
+
     pub(super) fn hide_names(&mut self, labels: bool, harvesting: bool) {
         self.0.hide_names(labels, harvesting);
     }
@@ -151,7 +158,7 @@ impl Places {
     /// the size and start count. A shortened prefix never moves a later part.
     pub(super) fn rows(&self, tally: &[Tally], started: bool) -> Option<Vec<Row>> {
         let Parts(places) = &self.0;
-        let length = places.last()?.1;
+        let length = self.length()?;
         for t in tally {
             if !(t.read_end <= t.write_1h_end
                 && t.write_1h_end <= t.write_5m_end
@@ -172,15 +179,15 @@ impl Places {
                 rows.push(Row {
                     key: key.clone(),
                     starts: u64::from(started && matches!(key, Key::Start(..))),
-                    size_tokens: started.then_some(0),
+                    size_tokens: None,
+                    length: 0,
                     tokens: [0; 5],
                 });
                 rows.len() - 1
             });
             let row = &mut rows[index];
-            if let Some(size) = &mut row.size_tokens {
-                *size += end - start;
-            }
+            row.length += end - start;
+            row.size_tokens = started.then_some(row.length);
             for t in tally {
                 let mut left = start;
                 for (total, cut) in row.tokens.iter_mut().zip([
