@@ -320,7 +320,8 @@ pass:
   `alive_high_water`.
 
 The separate composition worker reports one `context_composition_meter` line
-per Codex pass in the service error log. Sum `builds` by the UTC date of
+per Codex or Claude Code pass (`source`) in the service error log. Claude Code
+builds no meter, so only its failures and `text_over_bound` can be nonzero. Sum `builds` by the UTC date of
 `at` for daily builds. The line includes total native build time in
 `build_ms`, `drops`, `build_failed`, `alive_high_water`, `lent_at_boundary`
 and `alive_at_boundary`. The peak should be at most one, with both boundary

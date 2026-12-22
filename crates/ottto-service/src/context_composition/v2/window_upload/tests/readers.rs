@@ -1,4 +1,6 @@
 //! Synthetic lines through both handlers, with a checkpoint after each line.
+mod content;
+
 use super::*;
 use crate::context_composition::tests::PNG;
 use crate::context_composition::v2::{
@@ -1544,8 +1546,12 @@ fn checkpointed_partial_line_resumes_once() {
 }
 
 fn codex_pages(lines: &[String], split: usize) -> DaySums {
+    pages(Source::Codex, lines, split)
+}
+
+fn pages(source: Source, lines: &[String], split: usize) -> DaySums {
     use crate::context_composition::v2::file::read_lines;
-    let dir = ScratchDir::new("codex-weights");
+    let dir = ScratchDir::new("page-weights");
     let path = dir.join(KEY);
     let text = lines.join("\n") + "\n";
     fs::write(&path, &text).unwrap();
@@ -1566,7 +1572,7 @@ fn codex_pages(lines: &[String], split: usize) -> DaySums {
                 File::open(&path).unwrap(),
                 offset,
                 end,
-                Source::Codex,
+                source,
                 &mut state,
                 out,
                 Instant::now() + Duration::from_secs(30),
