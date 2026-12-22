@@ -955,14 +955,16 @@ changes attribution only. Lengths, measured totals and the evidence for
 whole cells stay the same.
 
 For Claude Code, visible text shares measured growth by an estimated count
-from the ctok port (`start_token_meter/ctok`), for four model IDs matched
-exactly. Each text block is counted alone. A tool result adds five tokens
-once, a prompt or a rendered addition four. The counter runs offline and its
-estimate only sets a split weight, in the same length unit images use: no
-count, method or text is saved or sent. Any other model, rebuilt attachment
-fields, documents, tool references, ToolSearch results and text over 2 MiB
-keep their previous weights. Replies still split by length, and session
-starts do not use it. New vocabularies come only from public ctok releases.
+from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
+newest, and every model uses it, also one whose name is new or unknown: only
+the split of a measured total depends on it. Each text block is counted
+alone. A tool result adds five tokens once, a prompt or a rendered addition
+four. The counter runs offline and its estimate only sets a split weight, in
+the same length unit images use: no count, method or text is saved or sent.
+Rebuilt attachment fields, documents, tool references, ToolSearch results
+and text over 2 MiB keep their previous weights. Replies still split by
+length, and session starts do not use it. New vocabularies come only from
+public ctok releases.
 
 An item enters with its length weight and its text is held in memory, at
 most 256 KiB per window. `Window::split` counts held text only when the
