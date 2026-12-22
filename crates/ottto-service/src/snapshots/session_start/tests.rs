@@ -1964,11 +1964,19 @@ fn counted_codex_rows(session: &str, originator: &str) -> Vec<Value> {
 }
 
 /// [regress] A long opening of short pieces keeps its exact total and span.
-/// The ordinary shared counter must still enforce the whole-text limit.
+/// The ordinary count takes text up to the whole-text bound and refuses this
+/// one, with its own counter and no meter built for it.
 #[test]
-fn codex_start_over_two_mib_matches_direct_o200k() {
-    let text = " hello".repeat((2 * 1024 * 1024) / 6 + 1);
+fn a_codex_start_over_the_text_bound_keeps_its_exact_count() {
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    const BOUND: usize = 2 * 1024 * 1024;
+    let text = " hello".repeat(BOUND / 6 + 1);
     let direct = start_token_meter::count_for_test(&text).expect("short pieces count exactly");
+    let before = counts();
+    let refused = start_token_meter::with_test_lend(|| start_token_meter::count(&text));
+    assert_eq!(refused, None);
+    assert_eq!(counts()[12], before[12] + 1, "one text over the bound");
+    assert_eq!(counts()[0], before[0], "no meter was built for it");
     let mut open = codex_tokens::Provisional {
         counting: true,
         ..Default::default()
@@ -1980,7 +1988,7 @@ fn codex_start_over_two_mib_matches_direct_o200k() {
     };
     let mut within = Vec::new();
     start_token_meter::with_test_lend(|| {
-        assert_eq!(start_token_meter::count(&text), None);
+        assert!(start_token_meter::count(&text[..BOUND]).is_some());
         count_codex_block(
             &mut open,
             BlockKind::DeferredTools,
@@ -1992,6 +2000,7 @@ fn codex_start_over_two_mib_matches_direct_o200k() {
     assert!(!open.meter_failed);
     assert_eq!(open.parts[codex_tokens::MCP_NAMES], direct);
     assert_eq!(within, [(0, direct - 1)]);
+    assert_eq!(counts()[12], before[12] + 1, "the start is not refused");
 }
 
 /// [money] A proven `codex_exec` start sends the exact token group beside
@@ -2950,3 +2959,5 @@ impl SessionStartState {
             .collect()
     }
 }
+
+mod instruction_files;

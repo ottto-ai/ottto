@@ -837,6 +837,7 @@ impl Pi {
         _cwds: &Arc<CwdProjection>,
         _preludes: &Arc<CodexPreludeFeed>,
         _roots: &[PathBuf],
+        _scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
         scan
     }
@@ -854,6 +855,22 @@ mod native_lines {
     use std::path::Path;
 
     impl Pi {
+        /// Exclude provider bookkeeping files that can never be sessions.
+        /// Pi has no such files under its transcript roots.
+        pub(in crate::snapshots) fn excludes_transcript(_path: &Path) -> bool {
+            false
+        }
+
+        /// Pi launch workers use the session ID exactly as it appears in the header.
+        pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
+            id.to_owned()
+        }
+
+        /// Pi identifies sessions by header, so no path rules out a launch event.
+        pub(in crate::snapshots) fn skips_launch_lookup(_path: &Path) -> bool {
+            false
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let dropped = pi_usage_event(value)
                 && pi_usage_value(value).is_some()

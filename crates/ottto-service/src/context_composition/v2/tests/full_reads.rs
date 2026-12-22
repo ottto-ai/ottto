@@ -316,6 +316,7 @@ fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
     ) -> Run<'a> {
         Run {
             clock,
+            roster: None,
             start_verdicts: Default::default(),
             state_dir: PathBuf::new(),
             now: base_now(),

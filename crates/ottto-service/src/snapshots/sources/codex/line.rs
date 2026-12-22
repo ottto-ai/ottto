@@ -809,7 +809,7 @@ fn codex_tool_surface_capability(value: &Value) -> Option<(&'static str, &'stati
         .and_then(codex_tool_surface_from_meta)
 }
 
-fn codex_tool_surface_from_meta(meta: &Value) -> Option<(&'static str, &'static str)> {
+pub(crate) fn codex_tool_surface_from_meta(meta: &Value) -> Option<(&'static str, &'static str)> {
     let surface = meta.get("codex/toolSurface")?;
     match (
         surface.get("kind").and_then(Value::as_str),

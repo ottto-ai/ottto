@@ -41,6 +41,11 @@ impl OwnedSourceScan {
                 },
             };
         }
+        if self.index.admission.has_exclusions() {
+            self.census
+                .removed_index_keys
+                .retain(|key| !self.index.unavailable(key));
+        }
         // Fold this page's census into the traversal.
         // Current-page metadata/open uncertainty must reach every F4
         // caller before any hold can retire. The remaining census fold
@@ -212,7 +217,7 @@ impl OwnedSourceScan {
             .unacked_bodies(self.census.removed_index_keys.iter());
         let mut tally = (0, 0);
         for index_key in self.census.removed_index_keys.iter() {
-            if self.source == SnapshotSource::ClaudeCode
+            if self.source.retains_growth_debt()
                 && !self.census.claude_vanished_index_keys.contains(index_key)
                 && sampled_audit::revalidate_growth(
                     &mut self.index,
@@ -348,7 +353,8 @@ impl OwnedSourceScan {
                 .pending_candidates
                 .iter()
                 .all(|candidate| candidate.census_member);
-        let traversal_healthy = !traversal_snapshot.has_errors();
+        let traversal_healthy =
+            !traversal_snapshot.has_errors() && !self.index.admission.incomplete();
         let clean_frozen_generation = !traversal_snapshot.watcher_hint_seen;
         let reconciliation_complete = if traversal_discovery_done
             && traversal_healthy
@@ -570,7 +576,9 @@ impl OwnedSourceScan {
         );
         self.snapshots
             .retain(|item| !self.index.decode_holds_snapshot(self.source, item));
-        let census_complete = census_complete && self.index.decode_holds.is_empty();
+        let census_complete = census_complete
+            && self.index.decode_holds.is_empty()
+            && !self.index.admission.incomplete();
         if census_complete {
             // Only a healthy EFFECTIVE terminal can prove a
             // carried file gone. A raw terminal, another file's census,

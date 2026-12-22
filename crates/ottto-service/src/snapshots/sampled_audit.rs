@@ -918,7 +918,7 @@ pub(super) fn growth_selectable(
     path: &Path,
     growth: Option<&BTreeMap<String, GrowthRetention>>,
 ) -> bool {
-    source == SnapshotSource::ClaudeCode
+    source.retains_growth_debt()
         && growth.is_some_and(|growth| {
             growth
                 .get(&local_index_key(path))
@@ -957,7 +957,7 @@ pub(super) fn retain_candidate_growth(
     }
     let key = local_index_key(&candidate.path);
     // Selection, not an age gate: fresh growth starts its debt here.
-    let grown = source == SnapshotSource::ClaudeCode
+    let grown = source.retains_growth_debt()
         && index
             .files
             .get(&key)

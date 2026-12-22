@@ -140,6 +140,7 @@ fn command_table(declaration: &str) -> String {
 
 #[test]
 fn session_day_lists_match_sender() {
+    use crate::composition_kinds::family::CONNECTORS;
     use crate::composition_kinds::names::command_name;
     use crate::context_composition::v2::file::{file_type, FILE_TYPES};
     use crate::upload_policy::WINDOW_BUILTINS;
@@ -164,6 +165,19 @@ fn session_day_lists_match_sender() {
             .map(Box::<str>::from),
     );
     commands.extend([command_name("git unlisted"), command_name("gh unlisted")]);
+    let connectors: Vec<_> = CONNECTORS
+        .iter()
+        .map(|(id, name, part, patterns)| {
+            json!({"id": id, "name": name, "part": part, "match": patterns})
+        })
+        .collect();
+    // The command column and the tool column have one shared spelling.
+    let overlaps: Vec<_> = commands
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|name| crate::composition_kinds::is_provider(name))
+        .collect();
+    assert_eq!(overlaps, ["playwright"]);
     let relay = sent("whole", true, whole);
     assert_eq!(
         lists,
@@ -171,6 +185,8 @@ fn session_day_lists_match_sender() {
             "contract": relay.bodies[0]["contract"],
             "file_types": file_types,
             "commands": commands,
+            "builtin_skills": crate::composition_kinds::names::BUILTIN_SKILLS,
+            "connectors": connectors,
             "builtin_tools": WINDOW_BUILTINS.split_ascii_whitespace().collect::<Vec<_>>(),
         })
     );

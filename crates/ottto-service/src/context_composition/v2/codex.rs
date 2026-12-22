@@ -3,25 +3,28 @@
 //! Resumable like the Claude handler. The inner items Codex writes while a
 //! call runs (`item_completed`: commands with their parsed reads, add-on
 //! calls, web searches) are kept with the open call and handed to the
-//! classifier with the call's output.
+//! classifier with the call's output. Resuming preserves the same shares as
+//! an uninterrupted read given the same meter outcomes. A fresh page can
+//! retry a failed build. Earlier length fallbacks stay committed.
 //! A compaction checkpoint ends the previous window and enters the measured
 //! replacement history, classifying retained messages by content.
 
 use super::super::codex::codex_mcp_result_text_and_images;
+use super::super::image_size::{ImageRule, Images};
 use super::super::measure::{basename_stem, estimate_text_tokens, python_json_dumps};
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{CopiedMode, ParseState, SavedItem};
 use super::decode::{
     codex_never_counted, codex_usage_record, content_chars_and_images, decode_view, line_timestamp,
-    line_timestamp_ms, output_chars_and_images, tokens_for_chars, BlockView, CodexLine,
-    CodexPayload, ItemView, Joined, Raw, SessionMetaView,
+    line_timestamp_ms, tokens_for_chars, BlockView, CodexLine, CodexPayload, ItemView, Joined, Raw,
+    SessionMetaView,
 };
 use super::file::{result_key, tool_list, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
 use crate::context_counter::{CallStatus, Key, Usage, Window};
-use crate::start_token_meter::sizer::{nominal_image, Family};
+use crate::start_token_meter;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::path::Path;
@@ -209,6 +212,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     };
     out.stats.lines += 1;
     let ts = line_timestamp(view.timestamp, view.ts);
+    if out.before_import(ts) {
+        return;
+    }
     let ts_secs = ts.map(|ts| ts.unix_timestamp());
     let ts_ms = ts.and_then(line_timestamp_ms);
     state.note_ts(ts_secs);
@@ -264,14 +270,16 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     // The window counter is on for this line, and the line is the session's own.
     let counting = out.counter(state, copied).is_some();
     let labels = out.counter_labels(state, ts);
-    if counting
-        && line_type.as_deref() == Some("turn_context")
-        && let Some(model) = view
+    if counting && line_type.as_deref() == Some("turn_context") {
+        let record = state.counts.last_mut().unwrap();
+        let model = view
             .payload
             .value()
-            .and_then(|v| v["model"].as_str().map(Into::into))
-    {
-        state.counts.last_mut().unwrap().next_model = Some(model);
+            .and_then(|v| v["model"].as_str().map(Into::into));
+        record.turn_model_missing = model.is_none() && record.next_model.is_some();
+        if model.is_some() {
+            record.next_model = model;
+        }
     }
     let model = state.counts.last().and_then(|r| r.next_model.clone());
     // An event repeats what a response item already said.
@@ -324,10 +332,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let mut command = None;
                 if reply_line && let Some(w) = out.counter(state, copied) {
                     // An add-on call names its server apart from its tool.
-                    let named = view
-                        .payload
-                        .value()
-                        .and_then(|v| mcp_name(v["namespace"].as_str(), name.as_deref()?));
+                    let named = mcp_name(payload.namespace.str().as_deref(), class.tool.as_str());
                     let tool = named.as_deref().unwrap_or(class.tool.as_str());
                     command = kinds::names::codex_command(tool, &input);
                     let key = Key(
@@ -354,7 +359,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         {
             // Another agent's message to this thread is input to its next
             // request, never a response of its own.
-            let (chars, images) = text_and_image_blocks(payload.content);
+            let rule = image_rule(out, state, copied);
+            let (chars, images) = text_and_image_blocks(payload.content, rule);
             if chars > 0 {
                 if let Verdict::Count { kind, part } = kinds::codex_agent_message(&ctx) {
                     let slot = Slot::plain(kind, part);
@@ -370,11 +376,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     );
                 }
             }
-            if images > 0 {
+            if images.count > 0 {
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {
                     let slot = Slot::plain(kind, part);
-                    let tokens = images * nominal_image(Family::Codex);
-                    out.record(state, day, slot, tokens, images, None, ts_secs, copied);
+                    let Images { tokens, count } = images;
+                    out.record(state, day, slot, tokens, count, None, ts_secs, copied);
                 }
             }
         }
@@ -402,7 +408,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 // class for a call with no name.
                 None => (kinds::codex_call(&ctx, None, ""), Vec::new(), None, None),
             };
-            let (chars, images) = output_chars_and_images(payload.output);
+            let rule = image_rule(out, state, copied);
+            let (chars, images) = content_chars_and_images(payload.output, rule);
             let tokens = tokens_for_chars(chars);
             let parsed: Vec<Vec<ParsedCommand>> = items
                 .iter()
@@ -422,15 +429,23 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 .zip(&parsed)
                 .map(|(item, parsed)| inner_item(item, parsed))
                 .collect();
+            let producer = items
+                .iter()
+                .position(|i| matches!(i, SavedItem::Mcp { image: true, .. }));
             if let Some(w) = out.counter(state, copied) {
-                let (hidden, whole) = inspect_output(payload.output, &items);
+                let (hidden, whole, weight, within) = inspect_output(payload.output, &items, chars);
+                let lengths = kinds::codex_item_tokens(&inner, tokens);
+                let weights = if within.iter().any(|&n| n > 0) {
+                    kinds::split_tokens(weight, &within)
+                } else if weight == tokens {
+                    lengths.clone()
+                } else {
+                    kinds::codex_item_tokens(&inner, weight)
+                };
                 let mut shares = Vec::new();
                 let mut status = CallStatus::Unknown;
-                for ((item, part), length) in items
-                    .iter()
-                    .zip(&inner)
-                    .zip(kinds::codex_item_tokens(&inner, tokens))
-                {
+                let parts = lengths.into_iter().zip(weights);
+                for ((item, part), (length, weight)) in items.iter().zip(&inner).zip(parts) {
                     let labels = labels && item.labels();
                     let class = part.class(&class);
                     let command = match item {
@@ -439,18 +454,29 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         }
                         _ => None,
                     };
-                    let mut key = result_key(&class, labels, command, images);
-                    if let SavedItem::Mcp {
-                        app: Some(app),
-                        tool,
-                        ..
-                    } = item
-                    {
-                        key.0 = "connector".into();
-                        let name = kinds::names::connector_name(app, connector_tool(app, tool));
-                        key.1 = Some(kinds::names::visible(&name, labels));
+                    let mut key = result_key(&class, labels, command, images.count);
+                    match item {
+                        SavedItem::Mcp {
+                            surface: Some(f), ..
+                        } => key.1 = Some(f.id().into()),
+                        SavedItem::Mcp { remote: true, .. } => {
+                            let name = "codex_apps/connector_openai_browser";
+                            key.1 = Some(kinds::names::visible(name, labels));
+                        }
+                        SavedItem::Mcp {
+                            app: Some(app),
+                            tool,
+                            ..
+                        } => {
+                            key.0 = "connector".into();
+                            let op = connector_tool(app, tool);
+                            let name = kinds::names::connector_name(app, op);
+                            key.1 = Some(kinds::names::visible(&name, labels));
+                        }
+                        _ => {}
                     }
-                    let screen = images > 0 && &*key.0 == "screenshots";
+                    let screen = images.count > 0
+                        && producer.map_or(&*key.0 == "screenshots", |i| i == shares.len());
                     if (shares.is_empty() || screen)
                         && let SavedItem::Mcp { status: s, .. }
                         | SavedItem::Command { status: s, .. } = item
@@ -458,55 +484,71 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         status = *s;
                     }
                     if screen {
-                        shares.insert(0, (key, length));
+                        shares.insert(0, (key, length, weight));
                     } else {
-                        shares.push((key, length));
+                        shares.push((key, length, weight));
                     }
                 }
-                if let Some(ext) = view_type.filter(|_| images > 0) {
+                if let Some(ext) = view_type.filter(|_| images.count > 0) {
                     let mut key = Key::part("file_tool");
                     key.1 = Some("view_image".into());
                     key.3 = Some(ext);
-                    let length = if shares.is_empty() { tokens } else { 0 };
-                    shares.insert(0, (key, length));
+                    let (len, share) = if shares.is_empty() {
+                        (tokens, weight)
+                    } else {
+                        (0, 0)
+                    };
+                    shares.insert(0, (key, len, share));
                     status = CallStatus::Unknown;
                 }
                 if shares.is_empty() {
-                    let mut key = result_key(&class, labels, command, images);
+                    let mut key = result_key(&class, labels, command, images.count);
                     if key.1.is_none()
                         && let Some(name) = payload.name.str()
                     {
-                        let extra = view.payload.value().unwrap_or_default();
-                        let tool = mcp_name(extra["namespace"].as_str(), &name)
+                        let tool = mcp_name(payload.namespace.str().as_deref(), &name)
                             .unwrap_or_else(|| name.into_owned());
                         key.1 = Some(kinds::names::visible(&tool, labels));
                     }
-                    shares.push((key, tokens));
+                    shares.push((key, tokens, weight));
                 }
-                shares[0].1 += images * nominal_image(Family::Codex);
-                w.tool_result(shares, status, hidden, whole, images);
+                shares[0].1 = shares[0].1.saturating_add(images.tokens);
+                shares[0].2 = shares[0].2.saturating_add(images.tokens);
+                w.tool_result_weighted(None, shares, status, hidden, whole, images.count);
             }
             // Split over the inner items (a code cell's commands, add-on
             // calls and searches), else the call's own shares; an add-on
             // call inside a cell counts under its own tool.
             let cells = kinds::codex_cell(&class, &inner, tokens);
+            let class = producer
+                .or((inner.len() == 1).then_some(0))
+                .and_then(|i| match inner[i] {
+                    InnerItem::Mcp { surface, .. } => surface.map(|_| inner[i].class(&class)),
+                    _ => None,
+                })
+                .unwrap_or(class);
             out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
         }
         "mcp_tool_call_end" => {
-            let invocation = payload.invocation.value();
-            let class = kinds::codex_mcp(&ctx, invocation.as_ref());
+            let invocation = payload.invocation.value().unwrap_or_default();
             let result = payload.result.value();
-            let (text, images) = codex_mcp_result_text_and_images(result.as_ref());
+            let meta = result.as_ref().and_then(|r| r.pointer("/Ok/_meta"));
+            let (class, surface) = kinds::codex_mcp(&invocation, meta);
+            let rule = image_rule(out, state, copied);
+            let (text, images) = codex_mcp_result_text_and_images(result.as_ref(), rule);
             let tokens = estimate_text_tokens(&text);
             let cells = kinds::codex_cell(&class, &[], tokens);
             if let Some(w) = out.counter(state, copied) {
-                let key = result_key(&class, labels, None, images);
+                let mut key = result_key(&class, labels, None, images.count);
+                if let Some(family) = surface {
+                    key.1 = Some(family.id().into());
+                }
                 w.tool_result(
-                    [(key, tokens + images * nominal_image(Family::Codex))],
+                    [(key, tokens.saturating_add(images.tokens))],
                     CallStatus::Unknown,
                     None,
                     false,
-                    images,
+                    images.count,
                 );
             }
             out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
@@ -522,12 +564,19 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
         "item_completed" => {
             let mut view_type = None;
-            let item = saved_item(payload.item, counting, labels, &mut view_type);
-            if let Some(call) = state
-                .last_call
-                .as_deref()
-                .and_then(|id| state.open_calls.get_mut(id))
-            {
+            let owned;
+            let text = payload.item.text().unwrap_or_default();
+            let Some(view) = decode_view!(text, owned, ItemView) else {
+                return;
+            };
+            // Attachment follows the transcript. Only tag eligibility depends on the ID.
+            let last = state.last_call.as_deref();
+            let call = last.and_then(|id| state.open_calls.get_mut(id));
+            let tagged = call.as_ref().is_some_and(|c| {
+                view.id.str().as_deref() == last || matches!(c.class.tool.as_str(), "exec" | "wait")
+            });
+            let item = saved_item(&view, counting, labels, tagged, &mut view_type);
+            if let Some(call) = call {
                 call.items.extend(item);
                 if view_type.is_some() {
                     call.view_type = view_type;
@@ -589,7 +638,11 @@ fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
         return;
     };
     let copied = is_copied(state.copied, view.ordinal);
-    let ts_ms = line_timestamp(view.timestamp, view.ts).and_then(line_timestamp_ms);
+    let ts = line_timestamp(view.timestamp, view.ts);
+    if out.before_import(ts) {
+        return;
+    }
+    let ts_ms = ts.and_then(line_timestamp_ms);
     let model = state.counts.last().and_then(|r| r.next_model.clone());
     if let Some(w) = out.counter(state, copied) {
         w.note_time(ts_ms);
@@ -619,7 +672,7 @@ fn reply<'a>(w: &'a mut Window, ts_ms: Option<i64>, model: Option<&str>) -> &'a 
 }
 
 fn reply_text(w: &mut Window, content: Raw, ts_ms: Option<i64>, model: Option<&str>) {
-    let (chars, _) = text_and_image_blocks(content);
+    let (chars, _) = text_and_image_blocks(content, ImageRule::codex(None));
     if chars > 0 {
         let key = Key::part("reply_text");
         reply(w, ts_ms, model).reply_item(key, tokens_for_chars(chars));
@@ -637,18 +690,42 @@ const CUT_MARKER: &str = "Warning: truncated output (original token count: ";
 /// The marker counts only within this many bytes of a block's start.
 const CUT_MARKER_WITHIN: usize = 512;
 
-/// Tokens a cut-short output left out: the original count each cut block
-/// states, less what that block still holds. `None` when nothing was cut.
-fn inspect_output(output: Raw, items: &[SavedItem]) -> (Option<u64>, bool) {
-    let mut text_blocks = String::new();
+const MAX_WEIGHT_BYTES: usize = 1024 * 1024;
+
+fn supported_text(text: &str) -> bool {
+    !text.match_indices(':').any(|(at, _)| {
+        at >= 4
+            && text.as_bytes()[at - 4..]
+                .get(..11)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"data:image/"))
+    })
+}
+
+/// Fingerprints are in item order, but the meter needs spans in byte order.
+fn output_weight(text: &str, ranges: &[(usize, usize)]) -> Option<(u64, Vec<u64>)> {
+    // Bound the index, span and two count vectors together.
+    if ranges.is_empty() || ranges.len() > MAX_WEIGHT_BYTES / 40 {
+        return Some((start_token_meter::count(text)? + 10, Vec::new()));
+    }
+    let mut order: Vec<_> = (0..ranges.len()).collect();
+    order.sort_unstable_by_key(|&i| ranges[i].0);
+    let spans: Vec<_> = order.iter().map(|&i| ranges[i].0..ranges[i].1).collect();
+    let (total, counts) = start_token_meter::count_within(text, &spans)?;
+    let mut within = vec![0; ranges.len()];
+    for (i, count) in order.into_iter().zip(counts) {
+        within[i] = count;
+    }
+    Some((total + 10, within))
+}
+
+/// Preserve the cut scan and whole-output proof independently of weighting.
+fn inspect_output(
+    output: Raw,
+    items: &[SavedItem],
+    chars: usize,
+) -> (Option<u64>, bool, u64, Vec<u64>) {
     let mut hidden = None;
-    let mut block = |text: &str| {
-        if items.len() > 1 {
-            if !text_blocks.is_empty() {
-                text_blocks.push('\n');
-            }
-            text_blocks.push_str(text);
-        }
+    let mut scan_cut = |text: &str| {
         let head = &text[..text.floor_char_boundary(CUT_MARKER_WITHIN)];
         let at = head
             .match_indices(CUT_MARKER)
@@ -666,21 +743,67 @@ fn inspect_output(output: Raw, items: &[SavedItem]) -> (Option<u64>, bool) {
             hidden = Some(hidden.unwrap_or(0u64).saturating_add(left));
         }
     };
-    if let Some(text) = output.str() {
-        block(&text);
+    let direct = output.str();
+    if let Some(text) = &direct {
+        scan_cut(text);
     }
-    for raw in output.elements().unwrap_or_default() {
+    let mut supported = chars > 0;
+    let mut joined = String::new();
+    // Reuse the original multi-item fingerprint buffer and separator rule.
+    let proof = items.len() > 1 && output.is_array();
+    let mut separator = false;
+    let mut append = |text: &str| {
+        if proof || joined.len() + text.len() + usize::from(separator) <= MAX_WEIGHT_BYTES {
+            if separator {
+                joined.push('\n');
+            }
+            joined.push_str(text);
+            separator = !proof || !joined.is_empty();
+        }
+    };
+    let blocks = if output.is_object() && output.raw_len() <= MAX_WEIGHT_BYTES {
+        vec![output]
+    } else {
+        output.elements().unwrap_or_default()
+    };
+    for raw in blocks {
         let Some(raw_text) = raw.text() else {
             continue;
         };
+        // Plain array strings contribute length but no fingerprint evidence.
+        if raw_text.starts_with('"') {
+            if !proof
+                && raw.raw_len() <= MAX_WEIGHT_BYTES
+                && let Some(text) = raw.str()
+            {
+                append(&text);
+            } else {
+                supported = false;
+            }
+            continue;
+        }
         let owned: Option<String>;
-        let text = decode_view!(raw_text, owned, BlockView).and_then(|view| view.text.str());
+        let Some(view) = decode_view!(raw_text, owned, BlockView) else {
+            supported = false;
+            continue;
+        };
+        let text = view.text.str();
+        supported &= match view.kind.str().as_deref() {
+            Some("text" | "input_text" | "output_text") => text.is_some(),
+            Some("image" | "input_image" | "output_image") => text.is_none(),
+            _ => false,
+        };
         if let Some(text) = text {
-            block(&text);
+            if output.is_array() {
+                scan_cut(&text);
+            }
+            append(&text);
         }
     }
+    let text = direct.as_deref().unwrap_or(&joined);
     let mut ranges = Vec::new();
     let whole = items.len() > 1
+        && !output.is_object()
         && items.iter().all(|item| match item {
             SavedItem::Command {
                 fingerprint: Some(f),
@@ -689,10 +812,16 @@ fn inspect_output(output: Raw, items: &[SavedItem]) -> (Option<u64>, bool) {
             | SavedItem::Mcp {
                 fingerprint: Some(f),
                 ..
-            } => f.find(&text_blocks, &mut ranges),
+            } => f.find(text, &mut ranges),
             _ => false,
         });
-    (hidden, whole)
+    let counted = if supported && text.chars().count() == chars && supported_text(text) {
+        output_weight(text, if whole { &ranges } else { &[] })
+    } else {
+        None
+    };
+    let (weight, within) = counted.unwrap_or_else(|| (tokens_for_chars(chars), Vec::new()));
+    (hidden, whole, weight, within)
 }
 
 /// Match a complete output across a checkpoint without keeping its text.
@@ -778,6 +907,14 @@ pub(super) fn agent_message(payload: &CodexPayload, agent_path: Option<&str>) ->
     }
 }
 
+fn image_rule(out: &mut LineSink, state: &mut ParseState, copied: bool) -> ImageRule {
+    let active = out.counter(state, copied).is_some();
+    ImageRule::codex(match state.counts.last() {
+        Some(r) if active && !r.turn_model_missing => r.next_model.as_deref(),
+        _ => None,
+    })
+}
+
 /// Enter the installed history, which includes the summary.
 fn compaction(
     out: &mut LineSink,
@@ -800,8 +937,9 @@ fn compaction(
         }
         return;
     };
-    let mut tokens = 0;
+    let mut tokens = 0u64;
     let mut images = 0;
+    let rule = image_rule(out, state, copied);
     for item in history {
         let Some(text) = item.text() else {
             continue;
@@ -812,20 +950,25 @@ fn compaction(
         };
         let (chars, item_images) = match item.kind.str().as_deref() {
             Some("message") => compaction_message(out, state, ctx, &item, day, ts, copied),
-            Some("agent_message") => text_and_image_blocks(item.content),
+            Some("agent_message") => text_and_image_blocks(item.content, rule),
             Some("function_call_output" | "custom_tool_call_output") => {
-                output_chars_and_images(item.output)
+                content_chars_and_images(item.output, rule)
             }
             Some("compaction" | "context_compaction") => {
                 // Codex's estimate_compaction_content_length divides out the
                 // roughly threefold ciphertext and replay-cache overhead.
                 let encrypted = item.encrypted_content.str();
-                (encrypted.map_or(0, |text| text.len().div_ceil(3)), 0)
+                (
+                    encrypted.map_or(0, |text| text.len().div_ceil(3)),
+                    Images::default(),
+                )
             }
             _ => continue,
         };
-        tokens += tokens_for_chars(chars) + item_images * nominal_image(Family::Codex);
-        images += item_images;
+        tokens = tokens
+            .saturating_add(tokens_for_chars(chars))
+            .saturating_add(item_images.tokens);
+        images += item_images.count;
     }
     if tokens > 0 {
         out.record(state, day, slot, tokens, images, None, ts, copied);
@@ -841,45 +984,45 @@ fn compaction_message(
     day: Day,
     ts: Option<i64>,
     copied: bool,
-) -> (usize, u64) {
-    let (chars, mut images) = text_and_image_blocks(payload.content);
+) -> (usize, Images) {
+    let rule = image_rule(out, state, copied);
+    let (chars, mut images) = text_and_image_blocks(payload.content, rule);
     let role = payload.role.str();
     let role = role.as_deref().unwrap_or("");
     if !matches!(role, "developer" | "user") {
         return (chars, images);
     }
-    let groups = text_groups(ctx, role, payload);
+    let groups = text_groups(ctx, role, payload, false);
     // Split the whole message estimate so rounding each group cannot change it.
     let weights: Vec<_> = groups
         .iter()
-        .map(|(_, _, text)| text.chars() as u64)
+        .map(|(_, _, text, _)| text.chars() as u64)
         .collect();
     let shares = kinds::split_tokens(tokens_for_chars(chars), &weights);
     let unclassified_chars = if groups.is_empty() { chars } else { 0 };
-    for ((kind, part, _), tokens) in groups.into_iter().zip(shares) {
+    for ((kind, part, ..), tokens) in groups.into_iter().zip(shares) {
         if tokens > 0 {
             let slot = Slot::plain(kind, part);
             out.record(state, day, slot, tokens, 0, None, ts, copied);
         }
     }
-    if images > 0
+    if images.count > 0
         && let Verdict::Count { kind, part } = kinds::image(ctx, None)
     {
         let slot = Slot::plain(kind, part);
-        let tokens = images * nominal_image(Family::Codex);
-        out.record(state, day, slot, tokens, images, None, ts, copied);
-        images = 0;
+        let Images { tokens, count } = std::mem::take(&mut images);
+        out.record(state, day, slot, tokens, count, None, ts, copied);
     }
     (unclassified_chars, images)
 }
 
 /// Readable text and images in Codex content blocks.
-fn text_and_image_blocks(content: Raw) -> (usize, u64) {
+fn text_and_image_blocks(content: Raw, rule: ImageRule) -> (usize, Images) {
     let Some(blocks) = content.elements() else {
-        return (0, 0);
+        return (0, Images::default());
     };
     let mut joined = Joined::default();
-    let mut images = 0u64;
+    let mut images = Images::default();
     for block in blocks {
         let Some(block_text) = block.text() else {
             continue;
@@ -894,7 +1037,7 @@ fn text_and_image_blocks(content: Raw) -> (usize, u64) {
                     joined.push(&text);
                 }
             }
-            Some("input_image" | "image") => images += 1,
+            Some("input_image" | "image") => images.add(block.image_tokens(rule)),
             _ => {}
         }
     }
@@ -915,36 +1058,41 @@ fn message(
     if role != "developer" && role != "user" {
         return;
     }
-    let (_, images) = content_chars_and_images(payload.content);
+    let rule = image_rule(out, state, copied);
+    let (_, images) = content_chars_and_images(payload.content, rule);
     // Every text block of both roles is classified.
-    for (kind, part, joined) in text_groups(ctx, role, payload) {
+    let counting = out.counter(state, copied).is_some();
+    let mut wrapper = if role == "user" { 6 } else { 4 };
+    for (kind, part, joined, text) in text_groups(ctx, role, payload, counting) {
         if !joined.is_empty() {
             let slot = Slot::plain(kind, part);
-            out.record(
-                state,
-                day,
-                slot,
-                tokens_for_chars(joined.chars()),
-                0,
-                None,
-                ts,
-                copied,
-            );
+            let length = tokens_for_chars(joined.chars());
+            if let Some(w) = out.counter(state, copied) {
+                let weight = text
+                    .as_deref()
+                    .filter(|s| supported_text(s))
+                    .and_then(start_token_meter::count)
+                    .map_or(length, |n| n + std::mem::take(&mut wrapper));
+                w.entered_weighted(Key::part(part.as_str()), length, weight);
+            }
+            out.composition(state, day, slot, length, 0, None, ts, copied);
         }
     }
-    if images > 0 {
+    if images.count > 0 {
         if let Verdict::Count { kind, part } = kinds::image(ctx, None) {
             let slot = Slot::plain(kind, part);
-            let tokens = images * nominal_image(Family::Codex);
-            out.record(state, day, slot, tokens, images, None, ts, copied);
+            let Images { tokens, count } = images;
+            out.record(state, day, slot, tokens, count, None, ts, copied);
         }
     }
 }
 
+type Group = (Kind, Part, Joined, Option<String>);
+
 /// The counted text blocks of a message, joined per kind and part in
 /// first-seen order. Codex's per-block `content_item_kinds` labels apply only
 /// when they line up with the blocks.
-fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload) -> Vec<(Kind, Part, Joined)> {
+fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload, counting: bool) -> Vec<Group> {
     let Some(blocks) = payload.content.elements() else {
         return Vec::new();
     };
@@ -961,7 +1109,8 @@ fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload) -> Vec<(Kind, 
             )
         })
         .filter(|labels: &Vec<Option<String>>| labels.len() == blocks.len());
-    let mut groups: Vec<(Kind, Part, Joined)> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut remaining = MAX_WEIGHT_BYTES;
     for (index, block) in blocks.iter().enumerate() {
         let Some(block_text) = block.text() else {
             continue;
@@ -980,17 +1129,32 @@ fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload) -> Vec<(Kind, 
         let Verdict::Count { kind, part } = kinds::codex_message(ctx, role, label, &text) else {
             continue;
         };
-        match groups
-            .iter_mut()
-            .find(|(group, group_part, _)| *group == kind && *group_part == part)
-        {
-            Some((_, _, joined)) => joined.push(&text),
-            None => {
-                let mut joined = Joined::default();
-                joined.push(&text);
-                groups.push((kind, part, joined));
+        let prior = groups
+            .iter()
+            .position(|(k, p, ..)| (*k, *p) == (kind, part));
+        let i = prior.unwrap_or_else(|| {
+            groups.push((kind, part, Joined::default(), counting.then(String::new)));
+            groups.len() - 1
+        });
+        let (_, _, joined, visible) = &mut groups[i];
+        if let Some(buf) = visible {
+            let bytes = text.len() + usize::from(prior.is_some());
+            if bytes > remaining
+                || !matches!(
+                    view.kind.str().as_deref(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            {
+                *visible = None;
+            } else {
+                remaining -= bytes;
+                if prior.is_some() {
+                    buf.push('\n');
+                }
+                buf.push_str(&text);
             }
         }
+        joined.push(&text);
     }
     groups
 }
@@ -1029,17 +1193,12 @@ fn item_status(view: &ItemView<'_>) -> CallStatus {
 
 /// Keep status and product only when counting this item's call.
 fn saved_item(
-    raw: Raw,
+    item: &ItemView<'_>,
     counting: bool,
     labels: bool,
+    tagged: bool,
     view_type: &mut Option<Box<str>>,
 ) -> Option<SavedItem> {
-    let text = raw.text()?;
-    if !raw.is_object() {
-        return None;
-    }
-    let owned: Option<String>;
-    let item = decode_view!(text, owned, ItemView)?;
     let kind = item.kind.str();
     let words = |raw: Raw| -> String {
         if let Some(text) = raw.str() {
@@ -1053,7 +1212,7 @@ fn saved_item(
             .join(" ")
     };
     let status = if counting {
-        item_status(&item)
+        item_status(item)
     } else {
         CallStatus::Unknown
     };
@@ -1087,23 +1246,35 @@ fn saved_item(
             output_chars: output.map_or(0, |output| output.chars().count() as u64),
         },
         "McpToolCall" => {
-            let (output, _) = item
-                .result
-                .value()
-                .and_then(|result| result.get("content").cloned())
-                .map(|content| {
-                    super::super::measure::extract_blocks_text_and_images(Some(&content))
+            let server = item.server.str().unwrap_or_default();
+            let tool = item.tool.str().unwrap_or_default();
+            let result = item.result.value();
+            let meta = result.as_ref().and_then(|r| r.get("_meta"));
+            let surface = kinds::codex_surface(&server, &tool, meta.filter(|_| tagged));
+            let remote = server == "codex_apps"
+                && [item.app_id, item.connector_id]
+                    .iter()
+                    .any(|id| id.str().as_deref() == Some("connector_openai_browser"));
+            let (output, images) = result
+                .map(|result| {
+                    super::super::measure::extract_blocks_text_and_images(
+                        result.get("content"),
+                        ImageRule::codex(None),
+                    )
                 })
                 .unwrap_or_default();
             SavedItem::Mcp {
                 labels,
                 fingerprint: (counting && !output.is_empty()).then(|| Fingerprint::new(&output)),
                 status,
-                app: (counting && labels)
+                app: (counting && labels && !remote)
                     .then(|| item.app_name.str().map(Cow::into_owned))
                     .flatten(),
-                server: item.server.str().map(Cow::into_owned).unwrap_or_default(),
-                tool: item.tool.str().map(Cow::into_owned).unwrap_or_default(),
+                server: server.into_owned(),
+                tool: tool.into_owned(),
+                remote,
+                surface,
+                image: images.count > 0,
                 output_chars: output.chars().count() as u64,
             }
         }
@@ -1148,9 +1319,11 @@ fn inner_item<'a>(item: &'a SavedItem, parsed: &'a [ParsedCommand<'a>]) -> Inner
         SavedItem::Mcp {
             server,
             tool,
+            surface,
             output_chars,
             ..
         } => InnerItem::Mcp {
+            surface: *surface,
             server,
             tool,
             output_chars: *output_chars,

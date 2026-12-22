@@ -1,6 +1,6 @@
 //! Session-start token counters: Codex prelude facts staged, sealed starts by
 //! outcome, Full re-derivations, size sheds and the start-token meter. Each
-//! flush writes the nonzero ones by source (`docs/diagnostics.md`).
+//! flush writes the nonzero ones as `codex` records (`docs/diagnostics.md`).
 
 use super::traversal_point;
 use std::collections::BTreeMap;
@@ -62,40 +62,12 @@ pub(crate) fn codex_start_sealed(outcome: usize) {
     with_sealed(|counts| saturating_add(&counts[outcome.min(9)], 1));
 }
 
-// Counts only. No input, path or model name is kept.
-process_static!(fn with_oversize: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]);
-
-pub(crate) fn sizer_over_bound(family: crate::start_token_meter::sizer::Family) {
-    use crate::start_token_meter::sizer::Family;
-    let index = match family {
-        Family::Codex => 0,
-        Family::Claude => 1,
-        Family::Unknown => 2,
-    };
-    with_oversize(|counts| saturating_add(&counts[index], 1));
-}
-
-pub(crate) fn flush_sizer() {
-    for (source, count) in ["codex", "claude_code", "unknown"]
-        .into_iter()
-        .zip(with_oversize(take_counts))
-    {
-        if count != 0 {
-            traversal_point(
-                "token_sizer",
-                source,
-                &BTreeMap::from([("text_over_bound", count)]),
-            );
-        }
-    }
-}
-
 // Start-token meter since the last flush: builds, build microseconds, drops,
 // held milliseconds, build failures, count failures, panics, out of scope,
 // lent at a boundary, alive at a boundary, pieces over the merge bound,
-// merge scratch the allocator refused.
-process_static!(fn with_meter: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12]);
-const METER_KEYS: [&str; 14] = [
+// merge scratch the allocator refused, texts over the whole-text bound.
+process_static!(fn with_meter: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13]);
+const METER_KEYS: [&str; 15] = [
     "builds",
     "build_us",
     "drops",
@@ -108,6 +80,7 @@ const METER_KEYS: [&str; 14] = [
     "alive_at_boundary",
     "piece_over_bound",
     "alloc_failed",
+    "text_over_bound",
     "alive_high_water",
     "longest_piece_bytes",
 ];
@@ -155,13 +128,14 @@ pub(crate) fn start_token_meter_event(event: crate::start_token_meter::MeterEven
             MeterEvent::AliveAtBoundary => 9,
             MeterEvent::PieceOverBound => 10,
             MeterEvent::AllocFailed => 11,
+            MeterEvent::TextOverBound => 12,
         },
         1,
     );
 }
 
 #[cfg(test)]
-pub(crate) fn start_token_meter_counts_for_test() -> [u64; 12] {
+pub(crate) fn start_token_meter_counts_for_test() -> [u64; 13] {
     with_meter(|counts| std::array::from_fn(|i| counts[i].load(Relaxed)))
 }
 
@@ -186,9 +160,20 @@ fn emit<const N: usize>(stage: &'static str, keys: [&str; N], counts: [u64; N], 
     traversal_point(stage, "codex", &payload);
 }
 
+/// One locked worker pass per process. Sum builds by UTC date across workers.
+pub(crate) fn report_composition_meter(at: &str) {
+    crate::start_token_meter::assert_no_meter("composition pass end");
+    let [builds, us, drops, held, failed, overflow, panics, outside, lent, alive, over, alloc, long] =
+        with_meter(take_counts);
+    let peak = crate::start_token_meter::take_high_water();
+    let ms = us as f64 / 1000.0;
+    eprintln!(
+        "context_composition_meter at={at} source=codex builds={builds} build_ms={ms:.3} drops={drops} build_failed={failed} alive_high_water={peak} lent_at_boundary={lent} alive_at_boundary={alive} held_ms={held} count_failed={overflow} panicked={panics} out_of_scope={outside} piece_over_bound={over} alloc_failed={alloc} text_over_bound={long}"
+    );
+}
+
 /// Writes the nonzero counters since the last flush and resets them.
 pub(super) fn flush() {
-    flush_sizer();
     let facts = with_facts(take_counts);
     emit("codex_start_fact", ["v1", "v2"], facts, true);
     let restored = with_restored_v1(take_counts);
@@ -201,10 +186,10 @@ pub(super) fn flush() {
     let meter = with_meter(take_counts);
     let high_water = crate::start_token_meter::take_high_water() as u64;
     let longest_piece = with_longest_piece(|longest| longest.swap(0, Relaxed));
-    let mut counts = [0; 14];
-    counts[..12].copy_from_slice(&meter);
-    counts[12] = high_water;
-    counts[13] = longest_piece;
+    let mut counts = [0; 15];
+    counts[..13].copy_from_slice(&meter);
+    counts[13] = high_water;
+    counts[14] = longest_piece;
     emit("start_token_meter", METER_KEYS, counts, false);
 }
 

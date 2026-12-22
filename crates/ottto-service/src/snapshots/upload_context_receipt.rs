@@ -1104,7 +1104,9 @@ impl ScanIndex {
             return Some(Exempt::Listed);
         }
         if self.confirmed_empty_files.contains(key) {
-            let absent = std::fs::symlink_metadata(key)
+            let absent = self
+                .admission
+                .probe(std::path::Path::new(key), |p| std::fs::symlink_metadata(p))?
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
             return absent.then_some(Exempt::Empty);
         }

@@ -148,7 +148,7 @@ fn single_request_context_curve(
     }
 }
 
-fn terminal_unhealthy_traversal(context_fingerprint: String) -> ScanTraversalCheckpoint {
+pub(super) fn terminal_unhealthy_traversal(context_fingerprint: String) -> ScanTraversalCheckpoint {
     ScanTraversalCheckpoint {
         context_fingerprint,
         census_window_end: "2026-07-31T00:00:00Z".to_string(),
@@ -9234,9 +9234,9 @@ fn claude_subagent_sidecar_lineage_cases() {
 
 #[test]
 fn claude_workflow_journal_is_never_collected_or_emitted() {
-    // `journal.jsonl` has no usage rows and no `sessionId`, and its stem
-    // collides across the workflow directories of one parent session. It
-    // must be dropped at collection time and refused by the parser.
+    // A real Workflow journal has no usage rows and its stem collides across
+    // workflows of one parent session. Give the fixture a usage row so only
+    // the journal exclusion can make the direct parse return no items.
     let root = temp_dir("claude-workflow-journal");
     let parent_session = "1338a80a-f36e-4cbc-a5bb-50fc66430ba5";
     let session_dir = root.join(parent_session);
@@ -9253,7 +9253,11 @@ fn claude_workflow_journal_is_never_collected_or_emitted() {
     for dir in [&first, &second] {
         fs::write(
             dir.join("journal.jsonl"),
-            "{\"type\":\"started\",\"key\":\"v2:abc\",\"agentId\":\"a1\"}\n{\"type\":\"result\"}\n",
+            format!(
+                "{{\"type\":\"started\",\"key\":\"v2:abc\",\"agentId\":\"a1\"}}\n\
+                 {{\"type\":\"result\"}}\n\
+                 {{\"timestamp\":\"2026-07-24T12:00:00.000Z\",\"type\":\"assistant\",\"sessionId\":\"{parent_session}\",\"isSidechain\":true,\"requestId\":\"req_journal\",\"message\":{{\"id\":\"msg_journal\",\"model\":\"claude-opus-4-8\",\"usage\":{{\"input_tokens\":4,\"output_tokens\":2}}}}}}\n"
+            ),
         )
         .expect("write journal");
     }
@@ -15548,6 +15552,10 @@ fn pi_parser_reads_current_nested_message_shape() {
         .next()
         .expect("snapshot");
 
+    assert!(
+        item.claude_money.is_none(),
+        "Pi must not carry the Claude fold"
+    );
     assert_eq!(
         item.source_session_id,
         "fixture-session-019e2700-1111-7000-9000-111111111111"
@@ -16693,6 +16701,10 @@ fn codex_legacy_full_fork_excludes_inherited_usage_activity_and_posture() {
         .next()
         .expect("exclusive snapshot");
 
+    assert!(
+        item.claude_money.is_none(),
+        "Codex must not carry the Claude fold"
+    );
     assert_eq!(item.source_session_id, "child-full");
     assert_eq!(
         item.origin

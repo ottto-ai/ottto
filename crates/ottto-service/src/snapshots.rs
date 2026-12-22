@@ -210,6 +210,7 @@ mod launcher_recognition_tests;
 mod local_context_points;
 pub(crate) use local_context_points::LocalContextPoint;
 use local_context_points::LocalContextPoints;
+pub(crate) use sources::codex::line::codex_tool_surface_from_meta;
 pub(crate) use sources::codex::mcp_version as codex_version;
 pub(crate) mod discovery_growth;
 #[cfg(test)]
@@ -1221,6 +1222,13 @@ fn system_time_unix_nanos_i128(value: SystemTime) -> Option<i128> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|duration| i128::try_from(duration.as_nanos()).ok())
+}
+
+/// Share response identity and numeric usage admission with the context reader.
+/// A qualifying record with neither ID is a distinct reply on every line.
+pub(crate) fn claude_cache_reply(line: &[u8]) -> Option<Option<String>> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    claude_code_delta_usage(&value).map(|_| claude_code_usage_dedup_key(&value))
 }
 
 fn claude_response_key(value: &Value, sequence: u64) -> String {

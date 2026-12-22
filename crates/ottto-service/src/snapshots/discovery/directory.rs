@@ -235,6 +235,9 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
         let Some(directory) = traversal.pending_directories.pop_front() else {
             break;
         };
+        if index.admission.excluded(&directory.path) {
+            continue;
+        }
         let relisting = !directory.census_member;
         relisted_counts = relisting.then(|| traversal.counts.clone());
         let metadata = match fs::symlink_metadata(&directory.path) {
@@ -653,9 +656,8 @@ pub(in crate::snapshots) fn reconcile_missing_index_entries_with_side(
     let lower_bound = after
         .clone()
         .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-    let growth_roots = (source == SnapshotSource::ClaudeCode
-        && sampled_audit::growth_active(index))
-    .then(|| snapshot.scan_roots.clone());
+    let growth_roots = (source.retains_growth_debt() && sampled_audit::growth_active(index))
+        .then(|| snapshot.scan_roots.clone());
     // Restored residue whose status is unknown shares this page's limit.
     // It can lie behind a saved cursor; no separate metadata sweep runs.
     let mut page = if growth_roots.is_some() {

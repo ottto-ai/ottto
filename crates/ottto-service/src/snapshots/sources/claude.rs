@@ -84,7 +84,12 @@ impl Claude {
             || index.claude_desktop_store_sweep_had_errors;
         let mut claude_title_metadata = {
             let mut load = |facts: &mut _| {
-                ClaudeTitleMetadata::load_from_roots_reusing(roots, index, collected_at, facts)
+                ClaudeTitleMetadata::load_from_roots_reusing(
+                    index.admission.desktop(roots),
+                    index,
+                    collected_at,
+                    facts,
+                )
             };
             if let Some((cache, _)) = carry_cache {
                 cache.with_desktop_titles(load)
@@ -115,6 +120,7 @@ impl Claude {
         cwds: &Arc<CwdProjection>,
         _preludes: &Arc<CodexPreludeFeed>,
         _roots: &[PathBuf],
+        _scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
         scan.with_line_observer("footprint", cwds.observer())
     }
@@ -137,6 +143,22 @@ mod native_lines {
     use std::time::UNIX_EPOCH;
 
     impl Claude {
+        /// The Workflow journal under Claude Code's roots is bookkeeping and never a session.
+        pub(in crate::snapshots) fn excludes_transcript(path: &Path) -> bool {
+            super::subagent_identity::claude_transcript_excluded_from_snapshots(path)
+        }
+
+        /// Top-level Claude sessions use their parsed session ID as the launch worker ID.
+        pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
+            id.to_owned()
+        }
+
+        /// `into_items` replaces the parent ID in a subagent file with a path-based
+        /// ID that is never a UUID. Launch events can only name workers by UUID.
+        pub(in crate::snapshots) fn skips_launch_lookup(path: &Path) -> bool {
+            claude_subagent_identity(path).is_some()
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let dropped = (value.pointer("/message/usage").is_some()
                 || value.pointer("/usage").is_some()

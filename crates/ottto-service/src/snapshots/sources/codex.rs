@@ -48,6 +48,9 @@ impl Codex {
                 })
             },
         );
+        if index.admission.has_exclusions() {
+            metadata.admission = Some(Box::new(index.admission.clone()));
+        }
         metadata.scope_created_thread_census(index, roots);
         metadata.record_stage_fields();
         SelectionMetadata {
@@ -62,8 +65,13 @@ impl Codex {
         _cwds: &Arc<CwdProjection>,
         preludes: &Arc<CodexPreludeFeed>,
         roots: &[PathBuf],
+        scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
-        scan.with_line_observer("codex_prelude", preludes.observer(roots))
+        let legacy = scan.index.legacy_root_count().unwrap_or(roots.len());
+        scan.with_line_observer(
+            "codex_prelude",
+            preludes.observer_for_folders(roots, legacy, Some(scope)),
+        )
     }
 }
 
@@ -78,6 +86,23 @@ mod native_lines {
     use std::path::Path;
 
     impl Codex {
+        /// Exclude provider bookkeeping files that can never be sessions.
+        /// Codex has no such files under its transcript roots.
+        pub(in crate::snapshots) fn excludes_transcript(_path: &Path) -> bool {
+            false
+        }
+
+        /// Codex launch workers use lowercase UUIDs because UUID case is insignificant.
+        /// Other parsed session IDs keep their exact spelling.
+        pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
+            super::identity::resolve_codex_identity(id)
+        }
+
+        /// A rollout path alone cannot rule out a launch event for its session.
+        pub(in crate::snapshots) fn skips_launch_lookup(_path: &Path) -> bool {
+            false
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let recognized = value
                 .pointer("/token_count/info/total_token_usage")

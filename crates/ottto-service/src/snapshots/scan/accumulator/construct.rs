@@ -210,13 +210,21 @@ impl SnapshotAccumulator {
                     identity_conflict: metadata.identity_conflicts.contains(identity.as_str()),
                     detail_incomplete: metadata.state_census_unscoped_incomplete
                         || metadata.sidecar_census_unscoped_incomplete,
-                    rollout_file_matches: codex_sidecar_rollout_file_matches(
-                        path,
-                        file_metadata,
-                        thread,
-                        rollout_extent,
-                        created_thread,
-                    ),
+                    rollout_file_matches: !thread
+                        .and_then(|row| row.rollout_path.as_deref())
+                        .is_some_and(|locator| {
+                            metadata
+                                .admission
+                                .as_ref()
+                                .is_some_and(|scope| scope.excluded(std::path::Path::new(locator)))
+                        })
+                        && codex_sidecar_rollout_file_matches(
+                            path,
+                            file_metadata,
+                            thread,
+                            rollout_extent,
+                            created_thread,
+                        ),
                     child_created_at_nanos: (parent.is_some() || parentless_creation_bound)
                         .then_some(thread)
                         .flatten()
