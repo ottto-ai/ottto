@@ -17,9 +17,10 @@
 //! built lazily inside a lend on the first count, at most once per page, and
 //! dropped when the page completes, before any save, upload or wait.
 //! The main process holds at most two meters (scan lane and continuation).
-//! The locked composition worker holds at most one, built only for owned
-//! Codex text with window counting on. Its synchronous read drops the lend
+//! The locked composition worker holds at most one counter, built only for
+//! owned text with window counting on. Its synchronous read drops the lend
 //! before save, upload, wait or return, including on cut, error and unwind.
+//! The counter may stay built, but not lent, until its pass ends ([`PassMeter`]).
 //! Each meter has a 48 MiB build peak and a 40 MiB held limit. A meter
 //! is never stored in shared caches, cursors, Tail heads or facts, or any
 //! stored row: it is not `Clone` and appears in no heap-bound field list.

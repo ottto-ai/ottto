@@ -110,8 +110,10 @@ file-system hint / periodic listing → select file → read new bytes from save
   during build and 40 MiB while held. The main process has at most two meters
   (sync lane and continuation worker). The locked composition worker has at most one,
   built lazily for owned Codex text with window counting enabled. Claude text uses the
-  same lent slot: a built meter is dropped before a Claude count, which reads static
-  tables and frees its scratch on return. Each synchronous
+  same slot for its word memory (1 MiB): whichever counter is built is dropped before the
+  other is made. In the composition worker only, one pass counter may stay built, but not
+  lent, through that pass's saves and uploads; it is dropped when the pass ends, also on an
+  error or unwind, and is never stored. Each synchronous
   file read drops its lend before save, upload, wait or return, including on a
   deadline cut, error or unwind. The o200k rank table is generated
   at build time, its token bytes stored transformed (XORed with a key of their offset), and linked as
