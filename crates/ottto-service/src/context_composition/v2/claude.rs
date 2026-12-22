@@ -140,8 +140,10 @@ fn charged(
     // A record that states cache writes by lifetime and zero everywhere
     // else is not a prompt size (seen where a session resumes): taken as
     // one, the next request's whole prompt would land on what just arrived.
-    let no_size =
-        |types: &InputTypes| types[0] == 0 && types[3] == 0 && cache_write.unwrap_or(0) == 0;
+    let no_size = |types: &InputTypes| {
+        let split = types[1].saturating_add(types[2]);
+        types[0] == 0 && types[3] == 0 && cache_write.unwrap_or(0) == 0 && split > 0
+    };
     let types = types.filter(|types| !no_size(types));
     Usage {
         input: types.map(|types| {
