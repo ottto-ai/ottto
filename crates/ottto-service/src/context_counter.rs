@@ -370,6 +370,10 @@ impl Row {
 
 /// The most text one window holds uncounted.
 pub(crate) const HELD_BYTES: usize = 256 * 1024;
+/// What one held item and one part of it take besides text, rounded up for
+/// spare capacity and the allocator.
+const HELD_ITEM: usize = 256;
+pub(crate) const HELD_PART: usize = 64;
 
 /// An item's text, held until its step is known to be divided: a step that
 /// lands on one row gives that row everything, whatever it weighs.
@@ -379,6 +383,15 @@ pub(crate) struct HeldText {
     /// Tokens around the text, and of the item's images.
     pub(crate) frame: u64,
     pub(crate) images: u64,
+}
+
+impl HeldText {
+    /// What it adds to [`HELD_BYTES`]. Entries count too: tiny or empty texts
+    /// are bounded like long ones.
+    fn bytes(&self) -> usize {
+        let parts = self.parts.iter().map(|part| HELD_PART + part.len());
+        HELD_ITEM + parts.sum::<usize>()
+    }
 }
 
 /// The weight of a held item. `None` keeps the weight it entered with.
@@ -471,6 +484,9 @@ pub(crate) struct Window {
     /// Text not counted yet. Never saved: a read ends with [`Self::settle`].
     #[serde(skip)]
     held: Vec<Held>,
+    /// The sum of [`HeldText::bytes`] over `held`.
+    #[serde(skip)]
+    held_bytes: usize,
     /// Credited and not yet taken by `drain`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     out: Vec<DaySums>,
@@ -631,7 +647,14 @@ impl Window {
         }
         self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING]);
         let now = self.requests;
-        self.held.retain(|held| held.requests == now);
+        let bytes = &mut self.held_bytes;
+        self.held.retain(|held| {
+            let waits = held.requests == now;
+            if !waits {
+                *bytes -= held.text.bytes();
+            }
+            waits
+        });
     }
 
     /// Lengths land on the request that measured them, capped at `cap`; at
@@ -752,6 +775,7 @@ impl Window {
         let Some(row) = self.rows.iter().position(|row| row.k == *key) else {
             return;
         };
+        self.held_bytes += text.bytes();
         self.held.push(Held {
             row,
             requests: self.requests,
@@ -759,8 +783,7 @@ impl Window {
             text,
             weigh,
         });
-        let parts = self.held.iter().flat_map(|held| &held.text.parts);
-        if parts.map(|part| part.len()).sum::<usize>() > HELD_BYTES {
+        if self.held_bytes > HELD_BYTES {
             self.settle();
         }
     }
@@ -780,7 +803,10 @@ impl Window {
             };
             if !slots.contains(&slot) {
                 self.held.push(held);
-            } else if let Some(weight) = (held.weigh)(&held.text) {
+                continue;
+            }
+            self.held_bytes -= held.text.bytes();
+            if let Some(weight) = (held.weigh)(&held.text) {
                 let row = &mut self.rows[held.row];
                 let others = row.weight(slot).unwrap_or(0).saturating_sub(held.weight);
                 row.set_weight(slot, others.saturating_add(weight));
@@ -1007,6 +1033,7 @@ impl Window {
 
     pub(crate) fn heap_bytes(&self) -> usize {
         size_of::<Self>()
+            + self.held_bytes
             + self.rows.capacity() * size_of::<Row>()
             + self
                 .rows

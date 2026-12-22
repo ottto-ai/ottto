@@ -190,8 +190,6 @@ impl Weight {
     fn new(text: Joined, frame: u64, images: u64, tool_search: bool) -> Self {
         let length = tokens_for_chars(text.chars());
         let (counted, held) = match text.into_visible() {
-            // The definitions a search loads are not in its text.
-            _ if tool_search => (None, None),
             Visible::Length => (None, None),
             Visible::Counted(tokens) => (Some(tokens.saturating_add(frame)), None),
             Visible::Held(parts, _) => {
@@ -487,6 +485,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         .as_ref()
         .and_then(|message| message.content.elements())
         .unwrap_or_default();
+    let mut has_result = false;
     // Keep reply items in block order. Open calls before handling any results.
     for block in &blocks {
         let Some(block_text) = block.text() else {
@@ -507,6 +506,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 continue;
             }
             Some("tool_use") => {}
+            Some("tool_result") => {
+                has_result = true;
+                continue;
+            }
             _ => continue,
         }
         let id = block.id.str();
@@ -569,8 +572,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     // The carrying request is still ahead. Estimate with the current window model.
     let rule = ImageRule::claude(out.counter(state, copied).and_then(|w| w.model()));
     let counting = window && weighs_text(out.counter(state, copied));
-    let mut user_text = Joined::counting(counting);
-    let mut has_result = false;
+    // Beside a result, a line's own text enters no row.
+    let mut user_text = Joined::counting(counting && !has_result);
     let content_is_string = message
         .as_ref()
         .is_some_and(|message| message.content.str().is_some());
@@ -584,7 +587,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         };
         match block.kind.str().as_deref().unwrap_or("") {
             "tool_result" => {
-                has_result = true;
                 // A result whose call is not in the file: the classifier's
                 // class for a call with no name.
                 let id = block.tool_use_id.str();
@@ -603,8 +605,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                             None,
                         )
                     });
-                let (visible, images) =
-                    content_text_and_images(block.content, rule, Joined::counting(counting));
+                // The definitions a search loads are not in its text.
+                let search = call.tool.as_str() == "ToolSearch";
+                let visible = Joined::counting(counting && !search);
+                let (visible, images) = content_text_and_images(block.content, rule, visible);
                 let tokens = tokens_for_chars(visible.chars());
                 // Split over the call's shares (a command's segments, a read
                 // of several files).
@@ -621,7 +625,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let key = result_key(&call, labels && origin_labels, command, images.count);
                     let hidden = persisted_output(block.content, tokens);
                     let length = tokens.saturating_add(images.tokens);
-                    let search = call.tool.as_str() == "ToolSearch";
                     let weight = Weight::new(visible, RESULT_FRAME, images.tokens, search);
                     let (named, status) = if let (Some(skill), Some(id)) = (skill, id) {
                         let (named, status) = skill_result(

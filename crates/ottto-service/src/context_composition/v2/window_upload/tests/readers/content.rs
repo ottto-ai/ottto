@@ -104,8 +104,10 @@ fn counting_moves_shares_and_conserves_the_session_day() {
         assert_eq!(counted.head, resumed.head);
         assert_eq!(json!(counted.wire_rows()), json!(resumed.wire_rows()));
     }
-    let share = |sums: &DaySums| row(sums, "git").2[1];
-    assert_ne!(share(&plain), share(&counted));
+    // By length 2, 1 and 4. By count 4, 3 and 7.
+    let shares = |sums: &DaySums| ["git", "by_you", "reminders"].map(|part| row(sums, part).2[1]);
+    assert_eq!(shares(&plain), [11, 6, 23]);
+    assert_eq!(shares(&counted), [11, 9, 20]);
     assert_eq!(plain.head, counted.head);
     for sums in [&plain, &counted] {
         let windows: Vec<u64> = (sums.windows.iter())
@@ -134,6 +136,7 @@ fn skipping_undivided_steps_changes_no_share() {
     };
     let mut first = bash();
     first["message"]["model"] = json!(MODEL);
+    first["message"]["usage"]["output_tokens"] = json!(0);
     let lines = [
         first,
         pair(),
@@ -169,6 +172,71 @@ fn skipping_undivided_steps_changes_no_share() {
     assert_eq!(skipped.windows.len(), 2);
     let lengths = run(&lines, false);
     assert_ne!(json!(lengths.wire_rows()), json!(full.wire_rows()));
+}
+
+/// [behaviour] Counted text, an image and a tool search share one step, and
+/// the next request is on another model: the same shares wherever a read ends.
+#[test]
+fn text_shares_with_an_image_and_a_search_at_any_cut() {
+    let mut first = bash();
+    first["message"]["model"] = json!(MODEL);
+    first["message"]["usage"]["output_tokens"] = json!(0);
+    let calls = first["message"]["content"].as_array_mut().unwrap();
+    calls.push(json!({"type":"tool_use","id":"search","name":"ToolSearch","input":{}}));
+    let mut search = result("abcd");
+    search["message"]["content"][0]["tool_use_id"] = json!("search");
+    // The result weighs 4 + 39, the search 41 and the prompt 3.
+    let mut next = reply("next", 60 + 87);
+    next["message"]["model"] = json!("claude-next-9");
+    let output = blocks(json!([{"type":"text","text":"one"}, image(PNG)]));
+    let lines = [first, output, search, prompt(), next].map(|line: Value| line.to_string());
+    for split in 0..lines.len() {
+        let sums = pages(Source::Claude, &lines, split);
+        let got = ["git", "built_in_other", "by_you"].map(|part| row(&sums, part).2[1]);
+        assert_eq!(got, [43, 41, 3], "cut at {split}");
+    }
+}
+
+/// [behaviour] A read that fails with text still waiting counts it before the
+/// counter goes: a later save could not.
+#[test]
+fn a_failed_read_counts_the_text_it_holds() {
+    use crate::context_composition::v2::{file::read_lines, reader::FAIL_LINE_AT};
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    let dir = ScratchDir::new("claude-read-error");
+    let path = dir.join(KEY);
+    let read = format!("{}\n{}\n", bash(), result("one"));
+    let text = format!("{read}{}\n", reply("next", 100));
+    fs::write(&path, &text).unwrap();
+    let (_, mut state) = enabled();
+    let before = counts();
+    FAIL_LINE_AT.set(Some(read.len() as u64));
+    let error = with_sink(|out| {
+        let file = File::open(&path).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        let end = text.len() as u64;
+        read_lines(file, 0, end, Source::Claude, &mut state, out, until).unwrap_err()
+    });
+    assert_eq!(error.bytes, read.len() as u64);
+    // Built once, for this count, and dropped with the read.
+    assert_eq!(counts()[0], before[0] + 1);
+    assert_eq!(counts()[2], before[2] + 1);
+    assert!(!meter::lent_for_test());
+}
+
+/// [behaviour] An item of many empty blocks is counted on arrival, not held.
+#[test]
+fn many_empty_blocks_are_not_held() {
+    use crate::context_composition::v2::decode::{Joined, Visible};
+    use crate::context_counter::{HELD_BYTES, HELD_PART};
+    with_test_lend(|| {
+        let mut joined = Joined::counting(true);
+        for _ in 0..HELD_BYTES / HELD_PART {
+            joined.push("");
+        }
+        joined.push("");
+        assert!(matches!(joined.into_visible(), Visible::Counted(0)));
+    });
 }
 
 /// [behaviour] What is not visible text, or is too long, keeps its length.

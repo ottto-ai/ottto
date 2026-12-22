@@ -681,8 +681,12 @@ pub(crate) fn count_claude(text: &str) -> Option<u64> {
         }
         if matches!(slot.state, SlotState::Unbuilt) {
             let started = Instant::now();
-            if let Some(words) = ctok::Words::new() {
-                slot.hold(Counter::Claude(Box::new(words)), started);
+            match ctok::Words::new() {
+                Some(words) => slot.hold(Counter::Claude(Box::new(words)), started),
+                None => {
+                    event(MeterEvent::BuildFailed);
+                    slot.state = SlotState::Failed;
+                }
             }
         }
         let counted = catch_unwind(AssertUnwindSafe(|| match &mut slot.state {

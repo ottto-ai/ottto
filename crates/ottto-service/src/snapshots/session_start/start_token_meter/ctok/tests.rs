@@ -50,6 +50,15 @@ fn remembered_words_count_like_plain_ones() {
     assert!(words.slots.iter().any(|slot| slot[KEY_BYTES] != 0));
     assert!(full.slots.iter().all(|slot| *slot == entry(b"\xff", GAP)));
     assert_eq!(size_of_val(&words.slots[..]), 1024 * 1024);
+
+    // A word met before is looked up, not counted again.
+    let mut words = Words::new().unwrap();
+    let word = entry(b"word", 0);
+    assert_eq!(super::count("word", &mut words), 1);
+    let mut known = words.slots.iter_mut();
+    let known = known.find(|slot| slot[..=KEY_BYTES] == word[..=KEY_BYTES]);
+    known.unwrap()[31] = 9;
+    assert_eq!(super::count("word", &mut words), 9);
 }
 
 /// [behaviour] Why a word can be counted alone: in every piece an end marker
