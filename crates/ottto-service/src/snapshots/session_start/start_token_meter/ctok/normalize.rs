@@ -1,6 +1,6 @@
 //! ctok's v4.8 normalization, run boundaries and marked text stream.
 
-use super::{Tiles, BOW, EOW, SHIFT};
+use super::{Stream, BOW, EOW, SHIFT};
 use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization;
 
@@ -156,7 +156,7 @@ fn border(c: char) -> bool {
     flags(c) & BORDER != 0
 }
 
-pub(super) fn mark(body: &str, tiles: &mut Tiles) {
+pub(super) fn mark(body: &str, tiles: &mut impl Stream) {
     let mut runs = runs(body).peekable();
     let mut prev = Run::default();
     let mut before_quote = false;
@@ -194,14 +194,20 @@ pub(super) fn mark(body: &str, tiles: &mut Tiles) {
             tiles.push(' ');
         }
         let held = body == " " && prev_eow;
-        let shift = kind == WORD && !fused && upper(first) && !body.chars().skip(1).any(upper);
+        // A whole word's count depends on nothing but its text.
+        let known = bow && kind == WORD && tiles.word(body);
+        if bow && kind != WORD {
+            tiles.edge();
+        }
+        let shift =
+            !known && kind == WORD && !fused && upper(first) && !body.chars().skip(1).any(upper);
         if shift {
             tiles.push(SHIFT);
         }
-        if bow {
+        if bow && !known {
             tiles.push(BOW);
         }
-        if !held {
+        if !held && !known {
             for c in body.chars() {
                 if shift && !matches!(c, 'İ' | 'ẞ' | 'ϴ') {
                     for lower in c.to_lowercase() {
@@ -212,8 +218,9 @@ pub(super) fn mark(body: &str, tiles: &mut Tiles) {
                 }
             }
         }
-        if eow {
+        if eow && !known {
             tiles.push(EOW);
+            tiles.edge();
         }
         seam = held;
         prev_eow = eow;

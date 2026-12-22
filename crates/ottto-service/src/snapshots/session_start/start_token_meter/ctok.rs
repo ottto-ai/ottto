@@ -47,6 +47,18 @@ fn floor(c: char) -> u64 {
     bytes.len() as u64
 }
 
+// Takes the marked stream. No piece crosses a marked word's edge, so what
+// lies between two edges is counted alone (`Words`) or in one run (`Tiles`).
+trait Stream {
+    fn push(&mut self, c: char);
+    fn edge(&mut self) {}
+    /// A marked word starts. True when its count was remembered, so the
+    /// caller pushes nothing for it.
+    fn word(&mut self, _body: &str) -> bool {
+        false
+    }
+}
+
 // Min-cost segmentation of the marked stream. On each new character,
 // follow reverse trie edges to every possible tile start. Only the last
 // 32 prefix costs matter. Equal-cost splits give the same count.
@@ -58,7 +70,7 @@ struct Tiles {
     cost: u64,
 }
 
-impl Tiles {
+impl Stream for Tiles {
     fn push(&mut self, c: char) {
         let nodes = TRIE.as_chunks::<8>().0;
         let key = c as u32;
@@ -88,14 +100,155 @@ impl Tiles {
     }
 }
 
-pub(super) fn count(text: &str) -> u64 {
+const KEY_BYTES: usize = 30;
+const GAP: u8 = 64;
+const SLOTS: usize = 32 * 1024;
+const PROBES: usize = 4;
+
+// A marked word's own text or a gap's marked text, its length (with `GAP`)
+// and its count. Length zero is a free slot.
+type Entry = [u8; 32];
+
+fn entry(text: &[u8], kind: u8) -> Entry {
+    let mut entry = [0; 32];
+    entry[..text.len()].copy_from_slice(text);
+    entry[KEY_BYTES] = text.len() as u8 | kind;
+    entry
+}
+
+/// Counts of the words, and of the texts between them, met so far: 1 MiB,
+/// never more. A text whose slots are all taken is counted and not kept.
+/// The page owner's slot holds it for one pass, never a cache or a file.
+pub(super) struct Words {
+    slots: Vec<Entry>,
+    total: u64,
+    gap: Entry,
+    gap_len: usize,
+    // Set while the current text is counted: where to keep it, if anywhere.
+    tiles: Tiles,
+    counting: bool,
+    keep: Option<(usize, Entry)>,
+}
+
+impl Words {
+    /// `None` when the allocator refuses the memory.
+    pub(super) fn new() -> Option<Self> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(SLOTS).ok()?;
+        slots.resize(SLOTS, [0; 32]);
+        Some(Self {
+            slots,
+            total: 0,
+            gap: [0; 32],
+            gap_len: 0,
+            tiles: Tiles::default(),
+            counting: false,
+            keep: None,
+        })
+    }
+
+    /// Adds a remembered count, or starts counting and says so.
+    fn recall(&mut self, entry: Entry) -> bool {
+        let hash = entry.as_chunks::<8>().0.iter().fold(0u64, |hash, word| {
+            (hash.rotate_left(29) ^ u64::from_le_bytes(*word)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        });
+        self.keep = None;
+        self.counting = true;
+        for i in 0..PROBES {
+            let at = ((hash >> 49) as usize + i) % SLOTS;
+            let known = &self.slots[at];
+            if known[KEY_BYTES] == 0 {
+                self.keep = Some((at, entry));
+                break;
+            }
+            if known[..=KEY_BYTES] == entry[..=KEY_BYTES] {
+                self.total += u64::from(known[31]);
+                self.counting = false;
+                break;
+            }
+        }
+        !self.counting
+    }
+
+    fn count_gap(&mut self) {
+        let gap = self.gap;
+        let text = std::str::from_utf8(&gap[..std::mem::take(&mut self.gap_len)]).unwrap();
+        text.chars().for_each(|c| self.tiles.push(c));
+    }
+}
+
+impl Stream for Words {
+    fn push(&mut self, c: char) {
+        if !self.counting {
+            let end = self.gap_len + c.len_utf8();
+            if end <= KEY_BYTES {
+                c.encode_utf8(&mut self.gap[self.gap_len..]);
+                self.gap_len = end;
+                return;
+            }
+            self.keep = None;
+            self.counting = true;
+            self.count_gap();
+        }
+        self.tiles.push(c);
+    }
+
+    fn edge(&mut self) {
+        if self.gap_len > 0 {
+            if self.recall(entry(&self.gap[..self.gap_len], GAP)) {
+                self.gap_len = 0;
+            } else {
+                self.count_gap();
+            }
+        }
+        if std::mem::take(&mut self.counting) {
+            let cost = self.tiles.cost;
+            if let Some((at, mut entry)) = self.keep.take() {
+                // At most one token per byte and marker, so it fits.
+                entry[31] = cost as u8;
+                self.slots[at] = entry;
+            }
+            self.total += cost;
+            self.tiles.pos = 0;
+            self.tiles.cost = 0;
+        }
+    }
+
+    fn word(&mut self, body: &str) -> bool {
+        self.edge();
+        if body.len() <= KEY_BYTES {
+            return self.recall(entry(body.as_bytes(), 0));
+        }
+        self.counting = true;
+        false
+    }
+}
+
+pub(super) fn count(text: &str, words: &mut Words) -> u64 {
+    count_with(text, |body| {
+        words.total = 0;
+        normalize::mark(body, words);
+        words.edge();
+        words.total
+    })
+}
+
+/// [`count`] with no memory: the same numbers, slower.
+pub(super) fn count_plain(text: &str) -> u64 {
+    count_with(text, |body| {
+        let mut tiles = Tiles::default();
+        normalize::mark(body, &mut tiles);
+        tiles.cost
+    })
+}
+
+fn count_with(text: &str, body_cost: impl FnOnce(&str) -> u64) -> u64 {
     let normalized = normalize::prepare(text);
     let body = normalized.trim_end_matches('\n');
-    let mut tiles = Tiles::default();
-    normalize::mark(body, &mut tiles);
+    let cost = body_cost(body);
     let n = normalized.len() - body.len();
     if n == 0 {
-        return tiles.cost;
+        return cost;
     }
     // Price final newlines with the two from the frame, then take out
     // the tile already paid by that frame.
@@ -103,5 +256,5 @@ pub(super) fn count(text: &str) -> u64 {
     for _ in 0..n + 2 {
         tail.push('\n');
     }
-    tiles.cost + tail.cost - 1
+    cost + tail.cost - 1
 }

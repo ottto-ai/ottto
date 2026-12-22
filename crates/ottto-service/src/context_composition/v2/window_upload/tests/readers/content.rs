@@ -126,6 +126,58 @@ fn counting_moves_shares_and_conserves_the_session_day() {
     }
 }
 
+/// [behaviour] One read counts only the steps it divides. A save after every
+/// line counts every text. Both give the same rows, with a step on one row, a
+/// request that reports no input and a compaction's own opening in between.
+#[test]
+fn skipping_undivided_steps_changes_no_share() {
+    let reply = |id: &str, input: Option<u64>| {
+        let mut line = reply(id, input.unwrap_or_default());
+        line["message"]["model"] = json!(MODEL);
+        if input.is_none() {
+            line["message"].as_object_mut().unwrap().remove("usage");
+        }
+        line
+    };
+    let mut first = bash();
+    first["message"]["model"] = json!(MODEL);
+    let lines = [
+        first,
+        pair(),
+        reply("one row", Some(100)),
+        prompt(),
+        prompt(),
+        reminder(),
+        reply("divided", Some(141)),
+        prompt(),
+        reply("not measured", None),
+        reminder(),
+        reply("joined", Some(200)),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary",
+            "compactMetadata":{"preTokens":210}}),
+        prompt(),
+        reminder(),
+        with(
+            reply("opening", Some(50)),
+            "timestamp",
+            json!("2026-01-01T00:00:02Z"),
+        ),
+        prompt(),
+        reminder(),
+        reply("after", Some(87)),
+    ];
+    let run = |lines: &[Value], saves| {
+        let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+        read_since(Source::Claude, lines, true, CopiedMode::Own, 0, 1, saves)
+    };
+    let (skipped, full) = with_test_lend(|| (run(&lines, false), run(&lines, true)));
+    assert_eq!(skipped.head, full.head);
+    assert_eq!(json!(skipped.wire_rows()), json!(full.wire_rows()));
+    assert_eq!(skipped.windows.len(), 2);
+    let lengths = run(&lines, false);
+    assert_ne!(json!(lengths.wire_rows()), json!(full.wire_rows()));
+}
+
 /// [behaviour] What is not visible text, or is too long, keeps its length.
 #[test]
 fn documents_references_and_long_texts_keep_their_length() {

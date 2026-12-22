@@ -347,13 +347,17 @@ impl Row {
 
     fn merge(&mut self, slot: usize, length: u64, weight: u64) {
         let length = self.split[slot].unwrap_or_default().saturating_add(length);
-        if let Some(i) = delta_index(slot) {
-            let weight = self.weight(slot).unwrap_or(0).saturating_add(weight);
+        let weight = self.weight(slot).unwrap_or(0).saturating_add(weight);
+        self.split[slot] = Some(length);
+        self.set_weight(slot, weight);
+    }
+
+    fn set_weight(&mut self, slot: usize, weight: u64) {
+        if let (Some(i), Some(length)) = (delta_index(slot), self.split[slot]) {
             // A difference too large to save leaves this aggregate weighted by length.
             let delta = weight as i128 - length as i128;
             self.w[i] = i32::try_from(delta).unwrap_or_default();
         }
-        self.split[slot] = Some(length);
     }
 
     fn take_length(&mut self, slot: usize) -> Option<u64> {
@@ -361,6 +365,39 @@ impl Row {
             self.w[i] = 0;
         }
         self.split[slot].take()
+    }
+}
+
+/// The most text one window holds uncounted.
+pub(crate) const HELD_BYTES: usize = 256 * 1024;
+
+/// An item's text, held until its step is known to be divided: a step that
+/// lands on one row gives that row everything, whatever it weighs.
+#[derive(Clone, Default)]
+pub(crate) struct HeldText {
+    pub(crate) parts: Vec<Box<str>>,
+    /// Tokens around the text, and of the item's images.
+    pub(crate) frame: u64,
+    pub(crate) images: u64,
+}
+
+/// The weight of a held item. `None` keeps the weight it entered with.
+pub(crate) type Weigh = fn(&HeldText) -> Option<u64>;
+
+#[derive(Clone)]
+struct Held {
+    row: usize,
+    /// Requests started when it entered: an earlier one than now is `INCOMING`.
+    requests: u64,
+    weight: u64,
+    text: HeldText,
+    weigh: Weigh,
+}
+
+/// Keep transcript text out of diagnostic output.
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
     }
 }
 
@@ -431,6 +468,9 @@ pub(crate) struct Window {
     /// one). Set by the reader on every read; never saved.
     #[serde(skip)]
     day_limit: Option<Day>,
+    /// Text not counted yet. Never saved: a read ends with [`Self::settle`].
+    #[serde(skip)]
+    held: Vec<Held>,
     /// Credited and not yet taken by `drain`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     out: Vec<DaySums>,
@@ -590,6 +630,8 @@ impl Window {
             Some(last) => self.growth(input - last),
         }
         self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING]);
+        let now = self.requests;
+        self.held.retain(|held| held.requests == now);
     }
 
     /// Lengths land on the request that measured them, capped at `cap`; at
@@ -654,6 +696,11 @@ impl Window {
         if total == 0 {
             return;
         }
+        let entered = |row: &&Row| slots.iter().any(|&slot| row.split[slot].is_some());
+        let one_row = self.rows.iter().filter(entered).count() == 1;
+        if !one_row {
+            self.weigh_held(slots);
+        }
         let weight = |row: &Row| {
             slots
                 .iter()
@@ -663,8 +710,7 @@ impl Window {
         let weights: Vec<u64> = self.rows.iter().map(weight).collect();
         let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
         let whole = items == 1 && slots.iter().any(|&slot| self.whole[slot]);
-        let entered = |row: &&Row| slots.iter().any(|&slot| row.split[slot].is_some());
-        let exact = self.rows.iter().filter(entered).count() == 1 || whole;
+        let exact = one_row || whole;
         if weights.iter().all(|&weight| weight == 0) {
             match slots.iter().find_map(|&slot| self.first[slot]) {
                 Some(index) => self.place(index, total, exact),
@@ -692,6 +738,54 @@ impl Window {
     pub(crate) fn entered_weighted(&mut self, key: Key, length: u64, weight: u64) {
         self.items[WAITING] += 1;
         self.hold(key, length, weight, WAITING);
+    }
+
+    /// Whether what enters now can be divided. Before the first request it
+    /// cannot: the opening takes that request's whole input.
+    pub(crate) fn divides_next(&self) -> bool {
+        self.requests > 0
+    }
+
+    /// Holds the text of an item that entered `key` with `weight`, to weigh it
+    /// only if its step is divided.
+    pub(crate) fn hold_text(&mut self, key: &Key, weight: u64, text: HeldText, weigh: Weigh) {
+        let Some(row) = self.rows.iter().position(|row| row.k == *key) else {
+            return;
+        };
+        self.held.push(Held {
+            row,
+            requests: self.requests,
+            weight,
+            text,
+            weigh,
+        });
+        let parts = self.held.iter().flat_map(|held| &held.text.parts);
+        if parts.map(|part| part.len()).sum::<usize>() > HELD_BYTES {
+            self.settle();
+        }
+    }
+
+    /// Weighs everything still held. A read ends with this, while it can still
+    /// count: the next one may add a row to the same step.
+    pub(crate) fn settle(&mut self) {
+        self.weigh_held(&[INCOMING, WAITING]);
+    }
+
+    fn weigh_held(&mut self, slots: &[usize]) {
+        for held in take(&mut self.held) {
+            let slot = if held.requests < self.requests {
+                INCOMING
+            } else {
+                WAITING
+            };
+            if !slots.contains(&slot) {
+                self.held.push(held);
+            } else if let Some(weight) = (held.weigh)(&held.text) {
+                let row = &mut self.rows[held.row];
+                let others = row.weight(slot).unwrap_or(0).saturating_sub(held.weight);
+                row.set_weight(slot, others.saturating_add(weight));
+            }
+        }
     }
 
     fn hold(&mut self, key: Key, length: u64, weight: u64, slot: usize) -> usize {
