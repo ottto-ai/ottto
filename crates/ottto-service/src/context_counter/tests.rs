@@ -954,6 +954,33 @@ fn thinking_reported_late_never_credits_more_than_the_output() {
 }
 
 #[test]
+fn each_request_says_where_its_types_cut_the_start() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], None);
+    w.entered(Key::part("a"), 50);
+    for at in [2, 3] {
+        w.reply_starts(Some(at), None);
+        charged(&mut w, [100, 0, 50, 0], None);
+    }
+    // The prompt shrinks; the cache read proves 40 tokens of the start.
+    w.reply_starts(Some(4), None);
+    charged(&mut w, [40, 0, 0, 20], None);
+    w.close();
+    let mut starts = w.drain().remove(0).starts;
+    starts.sort();
+    let cut = |cuts, requests| (1, None, cuts, requests);
+    assert_eq!(
+        starts,
+        [
+            cut([40, 40, 40, 40], 1),
+            cut([100, 0, 0, 100], 1),
+            cut([100, 100, 100, 100], 2),
+        ]
+    );
+}
+
+#[test]
 fn a_compaction_starts_the_order_again() {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);

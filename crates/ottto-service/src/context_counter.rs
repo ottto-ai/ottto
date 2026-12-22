@@ -101,6 +101,12 @@ const OUTPUT: usize = 4;
 /// Numbers per window (its start), key and model.
 pub(crate) type Windows<T> = Vec<(i64, Vec<(Key, Model, T)>)>;
 
+/// How requests cut a window's start (the `opening` at the front of its
+/// prompt): the window, the model, then the start's length and where cache
+/// read, cache write (1 hour) and cache write (5 minutes) ended inside it,
+/// and the requests that cut it so. What dividing a start into parts needs.
+pub(crate) type StartCuts = (i64, Model, [u64; 4], u64);
+
 /// One window's rows: key, model and cells.
 pub(crate) type WindowRows = Vec<(Key, Model, Cells)>;
 
@@ -140,6 +146,8 @@ pub(crate) struct DaySums {
     /// checkpoints, where none was.
     #[serde(default)]
     pub(crate) types_counted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) starts: Vec<StartCuts>,
 }
 
 impl Default for DaySums {
@@ -153,6 +161,7 @@ impl Default for DaySums {
             cache_counted: true,
             types: Vec::new(),
             types_counted: true,
+            starts: Vec::new(),
         }
     }
 }
@@ -211,6 +220,13 @@ impl DaySums {
             && self.windows.is_empty()
             && self.tools.is_empty()
             && self.types.is_empty()
+            && self.starts.is_empty()
+    }
+
+    fn start_cut(&mut self, window: i64, model: &Model, cuts: [u64; 4], requests: u64) {
+        let found = |s: &StartCuts| s.0 == window && s.1 == *model && s.2 == cuts;
+        let new = || (window, model.clone(), cuts, 0);
+        bump(&mut slot(&mut self.starts, found, new).3, requests);
     }
 
     fn add_cache(&mut self, (kind, replies, tokens, missing): CacheRow) {
@@ -250,6 +266,9 @@ impl DaySums {
             for (_, model, _) in rows {
                 hidden(model);
             }
+        }
+        for (_, model, ..) in &mut self.starts {
+            hidden(model);
         }
         let mut changed = 0;
         for (_, rows) in &mut self.windows {
@@ -303,6 +322,9 @@ impl DaySums {
                 }
             }
         }
+        for (window, model, cuts, requests) in &more.starts {
+            self.start_cut(*window, model, *cuts, *requests);
+        }
         for row in &more.cache {
             self.add_cache(*row);
         }
@@ -339,6 +361,7 @@ impl DaySums {
         self.cache.capacity() * size_of::<CacheRow>()
             + rows_heap(&self.windows)
             + rows_heap(&self.types)
+            + self.starts.capacity() * size_of::<StartCuts>()
             + self.tools.capacity() * size_of::<(Box<str>, u64, u64)>()
             + self
                 .tools
@@ -719,6 +742,7 @@ impl Window {
                     bump(&mut row.t[kind], tokens);
                 }
             });
+            self.start_cuts(types);
         }
         self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING]);
     }
@@ -734,6 +758,28 @@ impl Window {
         if self.order.total() > prompt {
             self.order = Order::default();
         }
+    }
+
+    /// Notes where this request's types cut the window's start, while the
+    /// start is still at the front of the prompt.
+    fn start_cuts(&mut self, types: InputTypes) {
+        let Some((row, length)) = self.order.front() else {
+            return;
+        };
+        if self
+            .rows
+            .get(row)
+            .is_none_or(|row| row.k != Key::part("opening"))
+        {
+            return;
+        }
+        let mut cuts = [length; 4];
+        let mut end = 0u64;
+        for (cut, tokens) in cuts[1..].iter_mut().zip(types) {
+            end = end.saturating_add(tokens);
+            *cut = end.min(length);
+        }
+        day_sums(&mut self.out, self.day).start_cut(self.start, &self.model, cuts, 1);
     }
 
     /// Tokens of a prompt of `total` that no item holds get their own key,

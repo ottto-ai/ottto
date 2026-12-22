@@ -960,6 +960,9 @@ When a prompt gets smaller and nothing says what left, the part the request
 read from the cache keeps its keys and the rest goes to the key `not_placed`,
 as does growth no item explains. Output is credited once to its own request:
 thinking takes the provider's count and the reply's items share the rest.
+A day also keeps how its requests cut each window's start (`starts`: the
+start's length and where each cache type ended inside it, with a request
+count), which is what dividing a start into parts needs.
 A day counted partly by a build without this keeps `types_counted` false.
 A window saved without an order restores one from what each key placed when
 that adds up to its prompt, and otherwise holds its old prompt as

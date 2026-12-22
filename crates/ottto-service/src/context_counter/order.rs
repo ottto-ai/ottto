@@ -64,6 +64,11 @@ impl Order {
         total.saturating_sub(held)
     }
 
+    /// What the prompt starts with: its row and tokens.
+    pub(super) fn front(&self) -> Option<(usize, u64)> {
+        self.0.first().map(|&(row, tokens)| (row as usize, tokens))
+    }
+
     /// Calls `add(row, type, tokens)` for every piece of the prompt, in
     /// order, where `type` indexes `types`. The pieces of one type add up to
     /// its number when the order holds the whole prompt.
