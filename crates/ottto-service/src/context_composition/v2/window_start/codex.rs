@@ -3,7 +3,7 @@
 use super::super::codex::{agent_message, content_labels, AgentMessage};
 use super::super::decode::{BlockView, CodexPayload, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
-use super::{Group, Key, Parts, Places};
+use super::{checked_name, Group, Key, Parts, Places};
 use crate::codex_prelude_footprint::{
     base_instructions, declares_fork, response_item_kind, ResponseItem, BASE_INSTRUCTIONS_KIND,
     HOST_SKILLS_KIND, PROJECT_DOC_SEPARATOR,
@@ -17,10 +17,6 @@ use crate::start_token_meter;
 use serde_json::Value;
 
 use Group::{ConversationKept, FixedFront, Summary, YourSetup};
-
-fn checked_name(raw: &str, labels: bool) -> Option<Box<str>> {
-    labels.then(|| names::tool_name(raw)).flatten()
-}
 
 const SYSTEM: Key = Key::Start(FixedFront, "system", None);
 const OTHER: Key = Key::Start(YourSetup, "other", None);

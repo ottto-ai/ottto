@@ -1,6 +1,6 @@
 //! Ordered evidence and prefix charges for one measured window start.
 
-use crate::composition_kinds::{split_tokens, Part};
+use crate::composition_kinds::{names, split_tokens, Part};
 use std::collections::HashMap;
 
 pub(super) mod codex;
@@ -19,6 +19,11 @@ pub(super) enum Group {
 pub(super) enum Key {
     Start(Group, &'static str, Option<Box<str>>),
     Item(Part),
+}
+
+/// A name as the rows of its calls carry it, only with readable labels.
+fn checked_name(raw: &str, labels: bool) -> Option<Box<str>> {
+    labels.then(|| names::tool_name(raw)).flatten()
 }
 
 /// Every name needs readable labels. A server named on its own, not through
