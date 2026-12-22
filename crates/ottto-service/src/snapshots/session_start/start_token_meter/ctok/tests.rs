@@ -1,7 +1,7 @@
 use super::*;
 use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counters;
 use crate::start_token_meter::{
-    count, count_claude, lifetime_high_water, with_test_lend, Lend, MeterSlot, MAX_TEXT_BYTES,
+    count, count_claude, take_high_water, with_test_lend, Lend, MeterSlot, MAX_TEXT_BYTES,
 };
 
 /// [behaviour] ctok 1.4.0 v4.8 content counts, without the six-token frame.
@@ -95,6 +95,7 @@ fn no_piece_crosses_a_word_edge() {
 /// other's first.
 #[test]
 fn a_claude_count_drops_the_built_meter_first() {
+    take_high_water();
     let before = counters();
     assert_eq!(count_claude("word"), None, "no lend");
     let lend = Lend::open(MeterSlot::default());
@@ -103,7 +104,7 @@ fn a_claude_count_drops_the_built_meter_first() {
     let lend = Lend::open(lend.close());
     assert_eq!(count("hello"), Some(1));
     drop(lend);
-    assert_eq!(lifetime_high_water(), 1);
+    assert_eq!(take_high_water(), 1);
     let after = counters();
     let change = |i: usize| after[i] - before[i];
     assert_eq!((change(0), change(2), change(7)), (3, 3, 1));

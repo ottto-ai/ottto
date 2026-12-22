@@ -962,7 +962,9 @@ newest, and every model uses it, also one whose name is new or unknown: only
 the split of a measured total depends on it. Each text block is counted
 alone. A tool result adds five tokens once, a prompt or a rendered addition
 four. The counter runs offline and its estimate only sets a split weight, in
-the same length unit images use: no count, method or text is saved or sent.
+the same length unit images use. Text and method are never saved or sent. An
+open step saves that weight, as before, and uploads carry the shares made
+from it.
 Rebuilt attachment fields, documents, tool references, ToolSearch results
 and items with a text block over 2 MiB keep their previous weights. Replies still split by
 length, and session starts do not use it. New vocabularies come only from
@@ -977,7 +979,8 @@ Text over the bound, and what a read still holds when it returns, is counted
 at once: held text is never saved. The rule for what is a row lives only in
 `split`. While counting, the lent slot holds the counts of up to 32K words
 and texts between words (1 MiB), for one pass. Longer words, and any that
-find no free place, are counted each time.
+find no free place, are counted each time. A 2 MiB block that needs Unicode
+normalization can take up to 30 MiB of scratch until its count ends.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
