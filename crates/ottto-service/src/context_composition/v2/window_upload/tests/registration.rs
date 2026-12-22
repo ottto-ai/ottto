@@ -27,16 +27,11 @@ fn delayed_day_keeps_legacy_receipts_and_never_serializes_a_registration_id() {
             bad_days: BTreeSet::new(),
             owner_conflict: false,
             held_days: BTreeMap::new(),
-            delivery: Delivery {
-                ack: UploadAck::default(),
-                queue: vec![],
-                owed: BTreeSet::new(),
-                dirty: false,
-            },
+            delivery: Delivery::default(),
         };
         stage.stage(
             &sender,
-            &state.counts[0],
+            (0, &state.counts[0]),
             file,
             KEY,
             &info(),

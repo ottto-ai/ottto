@@ -236,21 +236,25 @@ impl OracleServer {
                         "post",
                         vec![("entities", Scalar::U64(items.len() as u64))],
                     );
-                    let answers = script_worker.lock().unwrap().pop_front().unwrap_or_else(|| {
-                        let fallback = *fallback_worker.lock().unwrap();
-                        let mut keyed = by_session_worker.lock().unwrap();
-                        items
-                            .iter()
-                            .map(|item| {
-                                let session = item["source_session_id"].as_str().unwrap_or("");
-                                keyed
-                                    .iter_mut()
-                                    .find(|(key, _)| session.contains(key.as_str()))
-                                    .and_then(|(_, queued)| queued.pop_front())
-                                    .unwrap_or(fallback)
-                            })
-                            .collect()
-                    });
+                    let answers = script_worker
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            let fallback = *fallback_worker.lock().unwrap();
+                            let mut keyed = by_session_worker.lock().unwrap();
+                            items
+                                .iter()
+                                .map(|item| {
+                                    let session = item["source_session_id"].as_str().unwrap_or("");
+                                    keyed
+                                        .iter_mut()
+                                        .find(|(key, _)| session.contains(key.as_str()))
+                                        .and_then(|(_, queued)| queued.pop_front())
+                                        .unwrap_or(fallback)
+                                })
+                                .collect()
+                        });
                     assert_eq!(answers.len(), items.len(), "one answer per offered entity");
                     if answers.iter().any(|a| matches!(a, Answer::Dropped)) {
                         drop(stream);
@@ -636,19 +640,7 @@ impl OracleHome {
                 "sessionId":IDENTITY_PIPELINE_ROOT,"requestId":"req_2",
                 "message":{"id":"m2","model":"claude-haiku-4-5","usage":{"input_tokens":20,"output_tokens":2}}}),
         ];
-        std::fs::write(
-            &transcript,
-            rows.iter()
-                .map(|r| r.to_string() + "\n")
-                .collect::<String>(),
-        )
-        .unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(transcript)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(NOW - 3600))
-            .unwrap();
+        write_rows_at(&transcript, &rows);
         let cadence = Cadence::new(source);
         let support = fixture.base.join("oracle-support");
         let secrets = fixture.base.join("oracle-secrets");
@@ -2488,7 +2480,9 @@ pub(super) fn codex_join_ack_on_worker_stack(stack_bytes: usize) -> (usize, usiz
 }
 
 #[cfg(unix)]
-pub(super) fn codex_join_creator_overlap_on_worker_stack(stack_bytes: usize) -> (usize, usize, u64) {
+pub(super) fn codex_join_creator_overlap_on_worker_stack(
+    stack_bytes: usize,
+) -> (usize, usize, u64) {
     let _decoder = transition::codex_decoder_test_lock();
     let recording = Recording::start();
     let server = OracleServer::new(SnapshotSource::Codex, recording.handle());
@@ -2588,27 +2582,10 @@ fn codex_member(
     ])
 }
 
-fn write_jsonl(path: &Path, rows: &[Value]) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(
-        path,
-        rows.iter()
-            .map(|r| r.to_string() + "\n")
-            .collect::<String>(),
-    )
-    .unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(NOW - 3600))
-        .unwrap();
-}
-
 fn install_group(home: &OracleHome, overlap: bool) {
     let root = home.source.default_roots(&home.fixture.home)[0].clone();
     if overlap {
-        write_jsonl(
+        write_rows_at(
             &root.join("a.jsonl"),
             &codex_member(
                 IDENTITY_PIPELINE_ROOT,
@@ -2618,7 +2595,7 @@ fn install_group(home: &OracleHome, overlap: bool) {
                 "2026-11-01T07:00:00Z",
             ),
         );
-        write_jsonl(
+        write_rows_at(
             &root.join("b.jsonl"),
             &codex_member(
                 IDENTITY_PIPELINE_ROOT,
@@ -2649,7 +2626,7 @@ fn install_group(home: &OracleHome, overlap: bool) {
                 }
                 rows.extend(pair);
             }
-            write_jsonl(&root.join(format!("{name}.jsonl")), &rows);
+            write_rows_at(&root.join(format!("{name}.jsonl")), &rows);
         }
     }
 }
@@ -2766,7 +2743,7 @@ fn install_created_thread(home: &OracleHome, fork: bool, session: &str, priority
                 .remove("service_tier");
         }
     }
-    write_jsonl(&path, &rows);
+    write_rows_at(&path, &rows);
     let db = rusqlite::Connection::open(root.parent().unwrap().join("state_5.sqlite")).unwrap();
     db.execute_batch("CREATE TABLE IF NOT EXISTS threads (id TEXT NOT NULL,title TEXT,tokens_used INTEGER NOT NULL,thread_source TEXT,first_user_message TEXT,created_at_ms INTEGER,rollout_path TEXT); CREATE TABLE IF NOT EXISTS thread_spawn_edges(parent_thread_id TEXT NOT NULL,child_thread_id TEXT NOT NULL);").unwrap();
     db.execute("DELETE FROM threads WHERE id=?1", [session])
@@ -3011,7 +2988,7 @@ fn scheduling_corpus(home: &OracleHome, seed_only: bool) -> Vec<(PathBuf, String
             [0, 2, 1, 3, 4][n]
         };
         let path = root.join(format!("{folder}-member/{session}.jsonl"));
-        write_jsonl(&path, &rows);
+        write_rows_at(&path, &rows);
         paths.push((path, session.into()));
         if seed_only {
             break;
@@ -3361,7 +3338,7 @@ fn scheduling_equal_birth_twins(before_cutoff: bool) {
                             .map(|path| (path.to_string_lossy().into_owned(), birth))
                             .collect();
                         std::fs::remove_file(home.transcript()).unwrap();
-                        write_jsonl(&paths[0], std::slice::from_ref(&r1));
+                        write_rows_at(&paths[0], std::slice::from_ref(&r1));
                         let mut accepted = BTreeMap::new();
                         let seed = home.cycle(&server, &recording);
                         assert!(seed.finish.is_ok());
@@ -3370,7 +3347,7 @@ fn scheduling_equal_birth_twins(before_cutoff: bool) {
                         assert_eq!(accepted[IDENTITY_PIPELINE_ROOT]["body"]["request_count"], 1);
                         drop(seed);
 
-                        write_jsonl(&paths[1], std::slice::from_ref(&r1));
+                        write_rows_at(&paths[1], std::slice::from_ref(&r1));
                         home.age_listing();
                         home.now += 3600;
                         let first = home.cycle(&server, &recording);
@@ -3745,7 +3722,7 @@ fn scheduling_permutations_converge_to_the_same_bodies() {
                                     growth["timestamp"] = json!("2026-11-01T07:03:00Z");
                                     growth["message"]["timestamp"] = growth["timestamp"].clone();
                                     rows.push(growth);
-                                    write_jsonl(&paths[0].0, &rows);
+                                    write_rows_at(&paths[0].0, &rows);
                                     grown = true;
                                     home.now += 3600;
                                 } else if released
@@ -4043,7 +4020,7 @@ fn trio_home(
     let paths: [PathBuf; 3] = std::array::from_fn(|n| {
         let path = root.join(format!("{n}-trio/{}.jsonl", TRIO[n]));
         let (tokens, age) = (100 + n as u64, 3000 + 300 * n as u64);
-        write_jsonl(
+        write_rows_at(
             &path,
             &codex_member(
                 TRIO[n],
@@ -4119,7 +4096,10 @@ fn trio_acks(server: &OracleServer) -> [usize; 3] {
 /// `fingerprint` is held in retry custody: in the upload ledger until an
 /// index save transfers it, then in the saved index.
 fn trio_held(cycle: &Cycle, fingerprint: &str) -> bool {
-    cycle.progress.quarantined_fingerprints.contains_key(fingerprint)
+    cycle
+        .progress
+        .quarantined_fingerprints
+        .contains_key(fingerprint)
         || cycle
             .index
             .quarantined_snapshot_fingerprints
@@ -4806,6 +4786,18 @@ fn pi_session(id: &str, tokens: u64) -> Vec<Value> {
     ]
 }
 
+fn write_pi_tiers(home: &OracleHome) {
+    let old = home.source.default_roots(&home.fixture.home)[0].join("old.jsonl");
+    write_rows_at(&old, &pi_session("oracle-pi-old", 100));
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(NOW - 45 * 86_400))
+        .unwrap();
+    home.write_rows(&pi_session("oracle-pi-new", 10));
+}
+
 /// [money] Recency tiers end to end through the real prepare and finish: a
 /// 45-day-old Pi file waits while the destination walks 1, 3, 7, 14 and 30
 /// days; each advance asks for the next paced pass as a first import, the
@@ -4821,28 +4813,20 @@ fn tiers_advance_through_finish_and_pace_the_final_tier_gently() {
     let mut home = OracleHome::new(SnapshotSource::Pi, &server);
     home.row = "c30";
     let destination = snapshot_upload_destination_namespace(&home.device, "device-secret");
-    let old = home.source.default_roots(&home.fixture.home)[0].join("old.jsonl");
-    write_rows_at(&old, &pi_session("oracle-pi-old", 100));
-    std::fs::File::options()
-        .write(true)
-        .open(&old)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(NOW - 45 * 86_400))
-        .unwrap();
-    home.write_rows(&pi_session("oracle-pi-new", 10));
+    write_pi_tiers(&home);
     super::resource_schedule::with_power("ac", || {
         let support = home.support.clone();
-        let tier = || {
-            crate::backfill::load_backfill_state(&support)
-                .first_read_tiers
-                .get(&destination)
-                .map(|tier| tier.days)
-        };
-        assert_eq!(tier(), Some(1));
+        let state = || crate::backfill::load_backfill_state(&support);
+        let tier = || state().first_read_tiers[&destination].days;
+        // Block the temp write for the first tier advance.
+        let temp = crate::backfill::backfill_state_path(&support).with_extension("json.tmp");
+        std::fs::create_dir(&temp).unwrap();
+        home.daemon.take_history_wakes();
+        assert_eq!(tier(), 1);
         let mut walked = Vec::new();
         let mut tokens = Vec::new();
-        for _ in 0..8 {
-            let before = tier().unwrap();
+        for step in 0..9 {
+            let before = tier();
             let cycle = home.cycle(&server, &recording);
             assert!(cycle.finish.is_ok(), "{}", tier_trace(&home, &cycle));
             let read_old = cycle.finalized.iter().any(|item| item.input_tokens == 100);
@@ -4854,14 +4838,26 @@ fn tiers_advance_through_finish_and_pace_the_final_tier_gently() {
             tokens.extend(cycle.finalized.iter().map(|item| item.input_tokens));
             let first_import =
                 with_source_cadence(SnapshotSource::Pi, |cadence| cadence.paced_first_import());
-            let days = tier().unwrap();
+            let days = tier();
+            if step == 0 {
+                std::fs::remove_dir(&temp).unwrap();
+                assert_eq!(days, 1);
+            }
+            let done = state().destination_completed("pi", &destination);
+            assert_eq!(
+                home.daemon.take_history_wakes(),
+                usize::from(days != before) + usize::from(done)
+            );
             if walked.last().map_or(1, |(days, _)| *days) != days {
                 walked.push((days, first_import));
             }
-            if read_old {
+            if done {
                 break;
             }
         }
+        assert!(state().destination_completed("pi", &destination));
+        assert!(home.cycle(&server, &recording).finish.is_ok());
+        assert_eq!(home.daemon.take_history_wakes(), 0);
         assert_eq!(
             walked,
             vec![
@@ -4906,15 +4902,7 @@ fn a_terminal_answer_in_a_tier_lets_the_tier_advance() {
         let mut home = OracleHome::new(SnapshotSource::Pi, &server);
         home.row = "c31";
         let destination = snapshot_upload_destination_namespace(&home.device, "device-secret");
-        let old = home.source.default_roots(&home.fixture.home)[0].join("old.jsonl");
-        write_rows_at(&old, &pi_session("oracle-pi-old", 100));
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(NOW - 45 * 86_400))
-            .unwrap();
-        home.write_rows(&pi_session("oracle-pi-new", 10));
+        write_pi_tiers(&home);
         let (mut advanced, mut trace) = (false, String::new());
         for _ in 0..3 {
             let cycle = home.cycle(&server, &recording);
@@ -5072,7 +5060,9 @@ fn a_failed_prepare_never_holds_a_tier_and_a_return_earns_its_own_claim() {
     );
     crate::backfill::record_first_census(&support, claude, &destination, AT, true).unwrap();
     assert_eq!(
-        state().first_read_tier(&destination, claude).map(|(d, _)| d),
+        state()
+            .first_read_tier(&destination, claude)
+            .map(|(d, _)| d),
         Some(30),
         "an anchored pass rejoins at the destination's tier"
     );
@@ -5080,7 +5070,11 @@ fn a_failed_prepare_never_holds_a_tier_and_a_return_earns_its_own_claim() {
     assert_eq!(pass(codex), None);
     assert_eq!(pass(pi), None, "the returned Claude holds the tier");
     assert!(pass(claude).is_some());
-    assert_eq!(claim(claude), claim(codex), "its own 30-day tier earns the claim");
+    assert_eq!(
+        claim(claude),
+        claim(codex),
+        "its own 30-day tier earns the claim"
+    );
     assert!(claim(claude).is_some());
 }
 
@@ -5101,7 +5095,10 @@ fn account_holds_alone_do_not_hold_a_tier() {
     use crate::snapshot_sync::finish::tier_settled;
     assert!(tier_settled(true, false, &holds(&[], &[], 0)));
     assert!(tier_settled(false, true, &holds(&["a"], &["a"], 0)));
-    assert!(tier_settled(false, true, &holds(&[], &[], 0)), "persisted account holds");
+    assert!(
+        tier_settled(false, true, &holds(&[], &[], 0)),
+        "persisted account holds"
+    );
     assert!(!tier_settled(false, false, &holds(&["a"], &["a"], 0)));
     assert!(!tier_settled(false, true, &holds(&["a", "b"], &["a"], 0)));
     assert!(!tier_settled(false, true, &holds(&["a"], &["a"], 1)));

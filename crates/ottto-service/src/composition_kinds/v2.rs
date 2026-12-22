@@ -405,7 +405,7 @@ pub(super) fn claude_bash_named(ctx: &LineCtx, input: &Value) -> (CallClass, Opt
     let script = input.get("command").and_then(Value::as_str);
     let (segments, names) = classify_and_name(script.unwrap_or(""), ctx.cwd);
     let class = CallClass::from_shares(ToolKey::new("Bash"), shell_shares(&segments));
-    let name = script.map(|_| super::names::combined(names, "several commands"));
+    let name = script.map(|_| super::names::every_command(names));
     (class, name)
 }
 

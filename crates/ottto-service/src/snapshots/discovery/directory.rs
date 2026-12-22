@@ -656,9 +656,8 @@ pub(in crate::snapshots) fn reconcile_missing_index_entries_with_side(
     let lower_bound = after
         .clone()
         .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-    let growth_roots = (source == SnapshotSource::ClaudeCode
-        && sampled_audit::growth_active(index))
-    .then(|| snapshot.scan_roots.clone());
+    let growth_roots = (source.retains_growth_debt() && sampled_audit::growth_active(index))
+        .then(|| snapshot.scan_roots.clone());
     // Restored residue whose status is unknown shares this page's limit.
     // It can lie behind a saved cursor; no separate metadata sweep runs.
     let mut page = if growth_roots.is_some() {

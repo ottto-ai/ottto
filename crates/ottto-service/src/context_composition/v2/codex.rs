@@ -212,6 +212,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     };
     out.stats.lines += 1;
     let ts = line_timestamp(view.timestamp, view.ts);
+    if out.before_import(ts) {
+        return;
+    }
     let ts_secs = ts.map(|ts| ts.unix_timestamp());
     let ts_ms = ts.and_then(line_timestamp_ms);
     state.note_ts(ts_secs);
@@ -635,7 +638,11 @@ fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
         return;
     };
     let copied = is_copied(state.copied, view.ordinal);
-    let ts_ms = line_timestamp(view.timestamp, view.ts).and_then(line_timestamp_ms);
+    let ts = line_timestamp(view.timestamp, view.ts);
+    if out.before_import(ts) {
+        return;
+    }
+    let ts_ms = ts.and_then(line_timestamp_ms);
     let model = state.counts.last().and_then(|r| r.next_model.clone());
     if let Some(w) = out.counter(state, copied) {
         w.note_time(ts_ms);

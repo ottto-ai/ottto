@@ -12,7 +12,11 @@ fn command_rows_carry_names_only() {
         ("/bin/private --flag", "other"),
         ("cd dir", "other"),
         ("rg 'ls && cat' | sort | sort", "rg + sort"),
-        ("cat a; rg b; ls; git diff", "several commands"),
+        ("cat a; rg b; ls; git diff", "cat + git diff + ls + rg"),
+        (
+            "cat a; rg b; ls; git diff; head c; sed d; tail e | wc -l",
+            "cat + git diff + head + ls + rg + sed + tail + wc",
+        ),
         ("timeout 1 private --arg | head", "head + other"),
     ] {
         assert_eq!(&*command_name(input), expected, "{input}");
@@ -20,6 +24,23 @@ fn command_rows_carry_names_only() {
     assert_eq!(
         shell::classify_shell("rtk cat f", None)[0].class,
         shell::ShellClass::Other
+    );
+}
+
+#[test]
+fn commands_join_every_program_and_parts_keep_three_kinds() {
+    assert_eq!(
+        &*every_command(["wc", "cat", "head", "ls", "cat"]),
+        "cat + head + ls + wc"
+    );
+    assert_eq!(&*every_command(std::iter::empty()), "other");
+    assert_eq!(
+        &*combined(["web", "git", "search"], "several kinds"),
+        "git + search + web"
+    );
+    assert_eq!(
+        &*combined(["web", "git", "search", "addon"], "several kinds"),
+        "several kinds"
     );
 }
 

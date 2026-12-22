@@ -105,6 +105,16 @@ impl SnapshotSource {
         }
     }
 
+    /// Whether this source retains file growth as debt across passes.
+    /// Unsampled reads of such files also pass through Full admission.
+    pub(super) const fn retains_growth_debt(self) -> bool {
+        match self {
+            Self::Codex => false,
+            Self::ClaudeCode => true,
+            Self::Pi => false,
+        }
+    }
+
     pub fn parser_version(self) -> &'static str {
         match self {
             SnapshotSource::Codex => CODEX_SNAPSHOT_PARSER_VERSION,
