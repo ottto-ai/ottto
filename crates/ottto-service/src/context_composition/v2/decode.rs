@@ -10,6 +10,7 @@
 
 use super::super::image_size::{ImageRule, Images};
 use super::super::measure::python_json_dumps;
+use crate::context_counter::HELD_BYTES;
 use crate::start_token_meter::count_claude;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -432,19 +433,41 @@ pub(super) fn line_timestamp_ms(ts: OffsetDateTime) -> Option<i64> {
 // Text measurement.
 // -------------------------------------------------------------------------
 
-/// The character length of texts joined by `\n`, and their estimated tokens
-/// while every part is visible text the local counter took.
-#[derive(Debug, Default, Clone, Copy)]
+/// The character length of texts joined by `\n`, and the visible text itself
+/// while every part of it can be counted.
+#[derive(Default)]
 pub(super) struct Joined {
     chars: usize,
     parts: usize,
-    tokens: Option<u64>,
+    visible: Visible,
+}
+
+#[derive(Default)]
+pub(super) enum Visible {
+    /// Only the length is known.
+    #[default]
+    Length,
+    /// Not counted yet, and its bytes: at most [`HELD_BYTES`].
+    Held(Vec<Box<str>>, usize),
+    /// Too long to hold, so counted on arrival.
+    Counted(u64),
+}
+
+/// The estimated tokens of texts, each counted alone.
+pub(super) fn count_parts(parts: &[Box<str>]) -> Option<u64> {
+    parts.iter().try_fold(0u64, |sum, part| {
+        Some(sum.saturating_add(count_claude(part)?))
+    })
 }
 
 impl Joined {
     pub(super) fn counting(on: bool) -> Self {
         Self {
-            tokens: on.then_some(0),
+            visible: if on {
+                Visible::Held(Vec::new(), 0)
+            } else {
+                Visible::Length
+            },
             ..Self::default()
         }
     }
@@ -453,26 +476,36 @@ impl Joined {
     pub(super) fn push_chars(&mut self, chars: usize) {
         self.chars += chars;
         self.parts += 1;
-        self.tokens = None;
+        self.visible = Visible::Length;
     }
 
     pub(super) fn push(&mut self, text: &str) {
-        let tokens = self
-            .tokens
-            .and_then(|sum| Some(sum.saturating_add(count_claude(text)?)));
+        let visible = match std::mem::take(&mut self.visible) {
+            Visible::Length => None,
+            Visible::Held(mut parts, bytes) if bytes + text.len() <= HELD_BYTES => {
+                parts.push(text.into());
+                Some(Visible::Held(parts, bytes + text.len()))
+            }
+            Visible::Held(parts, _) => count_parts(&parts)
+                .and_then(|sum| Some(sum.saturating_add(count_claude(text)?)))
+                .map(Visible::Counted),
+            Visible::Counted(sum) => {
+                count_claude(text).map(|more| Visible::Counted(sum.saturating_add(more)))
+            }
+        };
         self.push_chars(text.chars().count());
-        self.tokens = tokens;
+        self.visible = visible.unwrap_or_default();
     }
 
-    pub(super) fn tokens(self) -> Option<u64> {
-        self.tokens
+    pub(super) fn into_visible(self) -> Visible {
+        self.visible
     }
 
-    pub(super) fn chars(self) -> usize {
+    pub(super) fn chars(&self) -> usize {
         self.chars + self.parts.saturating_sub(1)
     }
 
-    pub(super) fn is_empty(self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.chars() == 0
     }
 }

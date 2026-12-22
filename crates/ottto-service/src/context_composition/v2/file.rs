@@ -500,9 +500,10 @@ pub(super) fn read_lines(
         let event = match reader.next_event() {
             Ok(event) => event,
             Err(_) => {
+                out.settle_text(state);
                 return Err(ReadError {
                     bytes: reader.position() - offset,
-                })
+                });
             }
         };
         match event {
@@ -521,6 +522,8 @@ pub(super) fn read_lines(
         }
         buffer_bytes = buffer_bytes.max(reader.buffer_bytes());
     }
+    // Text is never saved, and the counter is lent only until here.
+    out.settle_text(state);
     Ok(ReadEnd {
         offset: reader.position(),
         bytes: reader.position() - offset,

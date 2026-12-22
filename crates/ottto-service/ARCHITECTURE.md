@@ -964,6 +964,16 @@ fields, documents, tool references, ToolSearch results and text over 2 MiB
 keep their previous weights. Replies still split by length, and session
 starts do not use it. New vocabularies come only from public ctok releases.
 
+An item enters with its length weight and its text is held in memory, at
+most 256 KiB per window. `Window::split` counts held text only when the
+step it divides landed on several rows. A step on one row gives that row
+everything, and a window's opening is never divided, so neither is counted
+and no share changes. Every read counts what it still holds before it
+returns: held text is never saved. The rule for what is a row lives only in
+`split`. While counting, the lent slot holds the counts of up to 32K words
+and texts between words (1 MiB), for one pass. A full table keeps what it
+has, and text outside it is counted as usual.
+
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
 the current epoch. Both logout and account switch advance the epoch before

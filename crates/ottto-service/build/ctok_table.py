@@ -29,6 +29,10 @@ model = _model("v4.8")
 assert not (model.frame_bow or model.turn_markers or model.fold_quotes or model.allcaps_min)
 assert max(map(len, model.vocab)) <= 32
 assert {n.BOW_G, n.EOW_G, n.SHIFT_G} <= model.vocab
+# No piece crosses a word's edge, so `Words` can count each word alone.
+for piece in model.vocab:
+    assert n.EOW_G not in piece[:-1] and n.SHIFT_G not in piece[1:]
+    assert n.BOW_G not in piece.removeprefix(n.SHIFT_G)[1:]
 dst = Path(__file__).resolve().parents[1] / "src/snapshots/session_start/start_token_meter/ctok"
 
 # A breadth-first reverse trie. Keep ASCII directly addressable from the root.

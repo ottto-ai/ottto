@@ -1726,8 +1726,8 @@ pub(super) fn run_source(
     );
     let started = Instant::now();
     let cpu_started = thread_cpu_micros();
-    // One meter for the whole Codex pass, dropped before its report.
-    let meter = (source == Source::Codex).then(crate::start_token_meter::PassMeter::open);
+    // One counter for the whole pass, dropped before its report.
+    let meter = crate::start_token_meter::PassMeter::open();
     let mut stats = run_source_inner(run, source, roots, target, cutoff);
     drop(meter);
     finish(&mut stats, started, cpu_started);

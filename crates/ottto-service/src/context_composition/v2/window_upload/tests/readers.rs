@@ -46,6 +46,7 @@ fn read_since(
                 continue;
             }
             let offset = n as u64 + 1;
+            out.settle_text(&mut state);
             state = save(&mut state, offset, offset);
             index
                 .begin_counts(
