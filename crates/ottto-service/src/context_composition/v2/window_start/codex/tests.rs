@@ -108,7 +108,7 @@ fn first_then_compacted() {
             let rows = start.rows(&tally, true).unwrap();
             assert_eq!(rows.iter().map(|r| r.tokens[0]).sum::<u64>(), len - 1);
             assert!(
-                matches!(&rows[1].key, Key::Start(FixedFront, "tool_full", Some(n)) if n.as_ref() == "kit/run")
+                matches!(&rows[1].key, Key::Start(FixedFront, "tool_full", Some(n)) if n.as_ref() == "run")
             );
             assert_eq!(rows[2].size_tokens, Some(count("Ask")));
             if len == common {
@@ -175,7 +175,8 @@ fn ordered_setup_preserves_occurrences() {
             [1, 0]
         );
         let skills = "### Available skills\n- pack:one [loc]: A\n- pack:one: B\n- unsafe/path: C\n### End\n- skip\n";
-        let listed = "Deferred\n- blue: A\nRemoved\n- old\nAdded\n- red\n";
+        let listed =
+            "Deferred\n- mcp__blue: A\n- kit: B\nRemoved\n- mcp__old\nAdded\n- mcp__apps__red\n";
         let instructions = format!("Top{PROJECT_DOC_SEPARATOR}Local");
         for labels in [false, true] {
             let mut start = Pending::first(&json!({})).unwrap();
@@ -227,8 +228,8 @@ fn ordered_setup_preserves_occurrences() {
                         Some("pack:one"),
                         Some("pack:one"),
                         None,
-                        None,
-                        None,
+                        Some("blue"),
+                        Some("apps/red"),
                         None,
                         None
                     ]

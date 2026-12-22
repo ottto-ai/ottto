@@ -67,11 +67,35 @@ fn fit_requires_positive_close_evidence() {
     }
 }
 
+/// [format] A server named on its own needs both settings. Its loaded tools
+/// and everything else need readable labels only.
+#[test]
+fn server_names_need_harvesting_too() {
+    for (labels, harvesting, tool, server) in [
+        (true, true, true, true),
+        (true, false, true, false),
+        (false, true, false, false),
+        (false, false, false, false),
+    ] {
+        for (kind, kept) in [
+            ("tool_full", tool),
+            ("skill", tool),
+            ("server_listed", server),
+            ("server_instructions", server),
+        ] {
+            let mut parts = Parts::default();
+            parts.push(Key::Start(Group::YourSetup, kind, Some("name".into())), 1);
+            parts.hide_names(labels, harvesting);
+            assert!(matches!(&parts.0[0].0, Key::Start(_, _, name) if name.is_some() == kept));
+        }
+    }
+}
+
 /// [behaviour] Hiding two names merges their sizes and charges once per start.
 #[test]
 fn hidden_rows_count_starts_once() {
     let mut places = parts(&[4, 6]).fit(10, true).unwrap();
-    places.hide_names();
+    places.hide_names(false, true);
     let tally = [Tally {
         length: 10,
         read_end: 5,

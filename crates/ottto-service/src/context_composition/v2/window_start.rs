@@ -21,6 +21,12 @@ pub(super) enum Key {
     Item(Part),
 }
 
+/// Every name needs readable labels. A server named on its own, not through
+/// one of its loaded tools, also needs MCP inventory harvesting.
+fn name_allowed(kind: &str, labels: bool, harvesting: bool) -> bool {
+    labels && (harvesting || !matches!(kind, "server_listed" | "server_instructions"))
+}
+
 #[derive(Default)]
 pub(super) struct Parts(Vec<(Key, u64)>);
 
@@ -29,9 +35,11 @@ impl Parts {
         self.0.push((key, weight));
     }
 
-    pub(super) fn hide_names(&mut self) {
+    fn hide_names(&mut self, labels: bool, harvesting: bool) {
         for (key, _) in &mut self.0 {
-            if let Key::Start(_, _, name) = key {
+            if let Key::Start(_, kind, name) = key
+                && !name_allowed(kind, labels, harvesting)
+            {
                 *name = None;
             }
         }
@@ -77,8 +85,8 @@ pub(super) struct Row {
 }
 
 impl Places {
-    pub(super) fn hide_names(&mut self) {
-        self.0.hide_names();
+    pub(super) fn hide_names(&mut self, labels: bool, harvesting: bool) {
+        self.0.hide_names(labels, harvesting);
     }
 
     /// One day and model. Only the slice containing the first request owns

@@ -2,7 +2,7 @@
 
 use super::super::codex::{agent_message, content_labels, AgentMessage};
 use super::super::decode::{BlockView, CodexPayload, Raw, ToolView};
-use super::super::file::{tool_entries, Source};
+use super::super::file::{loaded_name, tool_entries, Source};
 use super::{Group, Key, Parts, Places};
 use crate::codex_prelude_footprint::{
     base_instructions, declares_fork, response_item_kind, ResponseItem, BASE_INSTRUCTIONS_KIND,
@@ -17,6 +17,10 @@ use crate::start_token_meter;
 use serde_json::Value;
 
 use Group::{ConversationKept, FixedFront, Summary, YourSetup};
+
+fn checked_name(raw: &str, labels: bool) -> Option<Box<str>> {
+    labels.then(|| names::tool_name(raw)).flatten()
+}
 
 const SYSTEM: Key = Key::Start(FixedFront, "system", None);
 const OTHER: Key = Key::Start(YourSetup, "other", None);
@@ -343,9 +347,15 @@ impl Pending {
                         .map(Into::into);
                     Key::Start(YourSetup, "skill", name)
                 }
-                // Keep one occurrence per namespace. Listed names are withheld
-                // even with readable labels enabled.
-                Some(_) if active && !skills => Key::Start(YourSetup, "server_listed", None),
+                Some(body) if active && !skills => {
+                    let raw = body.split_once(':').map_or(body, |(name, _)| name).trim();
+                    match raw.strip_prefix("mcp__") {
+                        Some(server) => {
+                            Key::Start(YourSetup, "server_listed", checked_name(server, labels))
+                        }
+                        None => Key::Start(FixedFront, "tool_listed", checked_name(raw, labels)),
+                    }
+                }
                 _ => OTHER,
             };
             (key, end)
@@ -373,11 +383,7 @@ impl Pending {
                     Key::Start(
                         YourSetup,
                         "server_instructions",
-                        if labels {
-                            names::tool_name(server)
-                        } else {
-                            None
-                        },
+                        checked_name(server, labels),
                     )
                 } else {
                     SYSTEM
@@ -387,11 +393,12 @@ impl Pending {
                     if pieces.is_empty() {
                         pieces.push((wrapper.clone(), span.start));
                     }
-                    let name = if labels {
-                        names::tool_name(&format!("{}/{name}", namespace.name))
+                    let name = if mcp {
+                        format!("{}/{name}", namespace.name)
                     } else {
-                        None
+                        name
                     };
+                    let name = labels.then(|| loaded_name(&name, labels));
                     pieces.push((Key::Start(group, "tool_full", name), span.end));
                 }
                 pieces.push((wrapper, namespace.text.len()));

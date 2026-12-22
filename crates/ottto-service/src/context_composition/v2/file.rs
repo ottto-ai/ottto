@@ -136,12 +136,17 @@ pub(super) fn tool_list<'a>(
         });
     }
     for (raw, size) in list {
-        let hash = stable_hash(raw.as_bytes());
-        let name = match kinds::split_mcp_name(&raw) {
-            Some((s, t)) if crate::hex::is_uuid(s) => kinds::names::connector_name(t, t),
-            _ => raw,
-        };
-        w.listed(hash, kinds::names::visible(&name, labels), size);
+        w.listed(stable_hash(raw.as_bytes()), loaded_name(&raw, labels), size);
+    }
+}
+
+/// The name a loaded definition shares with the rows of its calls.
+pub(super) fn loaded_name(raw: &str, labels: bool) -> Box<str> {
+    match kinds::split_mcp_name(raw) {
+        Some((s, t)) if crate::hex::is_uuid(s) => {
+            kinds::names::visible(&kinds::names::connector_name(t, t), labels)
+        }
+        _ => kinds::names::visible(raw, labels),
     }
 }
 
