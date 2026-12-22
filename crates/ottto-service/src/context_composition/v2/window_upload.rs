@@ -1470,15 +1470,7 @@ impl Receipt {
 
     fn project(&self, sums: &DaySums) -> (DaySums, usize) {
         let mut sums = sums.clone();
-        let mut hidden = 0;
-        for (_, rows) in &mut sums.windows {
-            for (_, model, _) in rows {
-                if model.as_deref().is_some_and(|m| !model_id_ok(m)) {
-                    *model = None;
-                    hidden += 1;
-                }
-            }
-        }
+        let hidden = sums.hide_models(|model| !model_id_ok(model));
         // Nulling unsafe models can also collapse two keys.
         (
             projected_sums(&sums, self.claude, self.withheld, self.skills_cache),

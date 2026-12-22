@@ -949,6 +949,22 @@ Unsupported or uncountable text keeps its length with no allowance. This
 changes attribution only. Lengths, measured totals and the evidence for
 whole cells stay the same.
 
+Each key also gets its tokens by how the provider charged them: cache read,
+cache write (1 hour), cache write (5 minutes), input and output. An open
+window keeps the order of what its prompt holds (`context_counter/order.rs`):
+a list of key and tokens, appended where tokens are placed and deleted with
+the window. Each request with a usage record is walked from the front of
+that order, in the order a provider charges a prompt, so for one request the
+keys of a type add up to the record's number. Nothing is kept per request.
+When a prompt gets smaller and nothing says what left, the part the request
+read from the cache keeps its keys and the rest goes to the key `not_placed`,
+as does growth no item explains. Output is credited once to its own request:
+thinking takes the provider's count and the reply's items share the rest.
+A day counted partly by a build without this keeps `types_counted` false.
+A window saved without an order restores one from what each key placed when
+that adds up to its prompt, and otherwise holds its old prompt as
+`not_placed`. These totals are saved and not uploaded yet.
+
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
 the current epoch. Both logout and account switch advance the epoch before

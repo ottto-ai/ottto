@@ -19,6 +19,8 @@ enum Event {
     Reply(Option<i64>, Option<Box<str>>),
     SuspectRequest,
     Measured(Option<u64>, Option<u64>, Option<u64>),
+    /// The four input token types, then output and thinking.
+    Charged(InputTypes, Option<u64>, Option<u64>),
     Entered(Key, u64),
     EnteredWeighted(Key, u64, u64),
     ReplyItem(Key, u64),
@@ -49,6 +51,13 @@ fn apply(w: &mut Window, event: &Event) {
         Event::SuspectRequest => w.suspect_request(),
         Event::Measured(input, output, thinking) => w.measured(Usage {
             input: *input,
+            types: None,
+            output: *output,
+            thinking: *thinking,
+        }),
+        Event::Charged(types, output, thinking) => w.measured(Usage {
+            input: None,
+            types: Some(*types),
             output: *output,
             thinking: *thinking,
         }),
@@ -160,6 +169,20 @@ fn units(days: &[DaySums]) -> Value {
         .collect()
 }
 
+/// Each day's tokens by type: window, key, model, then cache read, cache
+/// write (1 hour), cache write (5 minutes), input and output.
+fn types(days: &[DaySums]) -> Value {
+    days.iter()
+        .map(|day| {
+            let mut rows: Vec<_> = (day.types.iter())
+                .flat_map(|(window, rows)| rows.iter().map(move |(k, m, c)| (window, k, m, c)))
+                .collect();
+            rows.sort();
+            json!({ "day": day_text(day.day), "counted": day.types_counted, "rows": rows })
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 struct Case {
     format: u32,
@@ -174,7 +197,7 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
         env!("CARGO_MANIFEST_DIR"),
         "/fixtures/context_counter/cases"
     );
-    let mut seen = 0;
+    let (mut seen, mut typed) = (0, 0);
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
         let case: Case = serde_json::from_slice(&std::fs::read(&path).unwrap())
@@ -193,23 +216,28 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
             Mode::IdleAndSavedEachEvent,
             Mode::RolledAndSavedEachEvent,
         ] {
-            assert_eq!(
-                units(&replay(&case.events, mode)),
-                case.expect["units"],
-                "{}",
-                path.display()
-            );
+            let days = replay(&case.events, mode);
+            // A case states its units, its tokens by type, or both.
+            if let Some(expect) = case.expect.get("units") {
+                assert_eq!(units(&days), *expect, "{}", path.display());
+            }
+            if let Some(expect) = case.expect.get("types") {
+                assert_eq!(types(&days), *expect, "{}", path.display());
+                typed += 1;
+            }
         }
         seen += 1;
     }
-    assert!(seen >= 13);
+    assert!(seen >= 14 && typed >= 5);
 }
 
 /// Paths in `source` (comments skipped) that start outside std, serde and
-/// the module itself: imports, re-exports and fully written paths.
+/// the module itself: imports, re-exports and fully written paths. `order`
+/// is the module's own file.
 fn outside_paths(source: &str) -> Vec<String> {
-    const ROOTS: [&str; 12] = [
+    const ROOTS: [&str; 13] = [
         "std", "serde", "u8", "u16", "u32", "u64", "u128", "usize", "i32", "i64", "str", "bool",
+        "order",
     ];
     let mut found = Vec::new();
     for line in source.lines().map(str::trim_start) {
@@ -220,7 +248,8 @@ fn outside_paths(source: &str) -> Vec<String> {
             .trim_start_matches("pub(crate) ")
             .trim_start_matches("pub ");
         if let Some(path) = words.strip_prefix("use ") {
-            if !path.starts_with("std::") && !path.starts_with("serde::") {
+            let own = path.starts_with("order::");
+            if !path.starts_with("std::") && !path.starts_with("serde::") && !own {
                 found.push(line.to_string());
             }
         }
@@ -247,6 +276,12 @@ fn outside_paths(source: &str) -> Vec<String> {
 fn only_std_and_serde() {
     let source = include_str!("../context_counter.rs");
     assert_eq!(outside_paths(source), Vec::<String>::new());
+    // The order's own tests sit below its code and use the test crates.
+    let order = include_str!("order.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    assert_eq!(outside_paths(order), Vec::<String>::new());
     for outside in [
         "use crate::upload_policy;",
         "pub(crate) use serde_json::Value;",
@@ -796,4 +831,136 @@ fn split_tokens_matches_the_sorted_128_bit_split() {
             "{total} {weights:?}"
         );
     }
+}
+
+fn charged(w: &mut Window, types: InputTypes, output: Option<u64>) {
+    w.measured(Usage {
+        types: Some(types),
+        output,
+        ..Usage::default()
+    });
+}
+
+/// A key's tokens by type in the window that started at 1.
+fn typed(day: &mut DaySums, part: &str) -> TypeCells {
+    *day.type_cells(1, &Key::part(part), &None)
+}
+
+#[test]
+fn a_window_saved_without_an_order_charges_what_each_key_placed() {
+    let mut w = opened_window();
+    w.entered(Key::part("a"), 50);
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(150), Some(0), None));
+    w.idle();
+    // The previous reader saved no order and no day's types.
+    let mut saved = json!(w);
+    assert_eq!(saved["order"], json!([[0, 100], [1, 50]]));
+    saved.as_object_mut().unwrap().remove("order");
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    w.entered(Key::part("b"), 10);
+    w.reply_starts(None, None);
+    charged(&mut w, [150, 0, 10, 0], None);
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "opening"), [100, 0, 0, 0, 0]);
+    assert_eq!(typed(&mut day, "a"), [50, 0, 0, 0, 0]);
+    assert_eq!(typed(&mut day, "b"), [0, 0, 10, 0, 0]);
+    assert!(day.types_counted);
+    let head = [0u64; 9];
+    let older = json!({ "day": day.day, "head": head, "windows": [], "tools": [] });
+    let older: DaySums = serde_json::from_value(older).unwrap();
+    day.merge(&older);
+    assert!(!day.types_counted);
+}
+
+#[test]
+fn an_older_window_whose_keys_do_not_add_up_keeps_no_positions() {
+    let mut w = opened_window();
+    w.reply_starts(None, None);
+    // The prompt shrank under the previous reader, which wrote 9 tokens.
+    apply(&mut w, &Event::Measured(Some(60), Some(9), None));
+    let mut saved = json!(w);
+    saved.as_object_mut().unwrap().remove("order");
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    w.idle();
+    w.reply_starts(None, None);
+    charged(&mut w, [60, 0, 0, 0], Some(3));
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "not_placed"), [60, 0, 0, 0, 0]);
+    assert_eq!(typed(&mut day, "opening"), [0; 5]);
+    // The older reply's output is not credited; the new reply's is.
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 3]);
+}
+
+#[test]
+fn a_pass_that_ends_inside_a_reply_still_credits_its_output_once() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 0, 10], Some(40));
+    // The pass ends before the reply's items are read.
+    w.idle();
+    w.reply_item(Key::part("tool_call_text"), 30);
+    w.reply_item(Key::part("reply_text"), 10);
+    // A later line of the same reply reports more output.
+    charged(&mut w, [0, 0, 0, 10], Some(60));
+    w.idle();
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 40 + 5]);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 15]);
+    assert_eq!(typed(&mut day, "opening"), [0, 0, 0, 10, 0]);
+}
+
+#[test]
+fn thinking_reported_late_never_credits_more_than_the_output() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 0, 10], Some(100));
+    w.idle();
+    w.measured(Usage {
+        output: Some(100),
+        thinking: Some(60),
+        ..Usage::default()
+    });
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "reply_text")[OUTPUT], 100);
+    assert_eq!(typed(&mut day, "thinking")[OUTPUT], 0);
+}
+
+#[test]
+fn a_compaction_starts_the_order_again() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 500, 0], None);
+    w.compacted(None, Some(2));
+    assert!(json!(w).get("order").is_none());
+    w.reply_starts(Some(3), None);
+    charged(&mut w, [0, 0, 80, 0], None);
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "opening"), [0, 0, 500, 0, 0]);
+    assert_eq!(
+        *day.type_cells(3, &Key::part("opening"), &None),
+        [0, 0, 80, 0, 0]
+    );
+    assert_eq!(
+        day.types.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
+        2
+    );
+}
+
+#[test]
+fn hidden_models_are_cleared_in_cells_and_types_alike() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), Some("secret"));
+    charged(&mut w, [0, 0, 0, 10], Some(4));
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.hide_models(|model| model == "secret"), 1);
+    assert_eq!(typed(&mut day, "opening"), [0, 0, 0, 10, 0]);
+    assert_eq!(typed(&mut day, "reply_text")[OUTPUT], 4);
+    assert_eq!(day.hide_models(|model| model == "secret"), 0);
 }

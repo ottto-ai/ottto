@@ -15,14 +15,15 @@ use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
     claude_never_counted, claude_never_counted_type, content_chars_and_images, decode_view,
     line_timestamp, line_timestamp_ms, reads_like_value, rendered_chars, tokens_for_chars,
-    BlockView, ClaudeLine, Joined, MessageView, OutputDetailsView, PermissionView, Raw, Rendering,
-    UsageView,
+    BlockView, CacheCreationView, ClaudeLine, Joined, MessageView, OutputDetailsView,
+    PermissionView, Raw, Rendering, UsageView,
 };
 use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
 use crate::context_counter::{CacheChange, CallStatus, Key, Usage};
+use crate::snapshots::claude_request_money::{claude_cache_creation, CacheCreation};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
 use serde::Deserialize;
 use serde_json::Value;
@@ -93,33 +94,77 @@ pub(super) fn usage(raw: Raw) -> Option<Usage> {
                 .u64(),
             _ => None,
         };
-        let cache_read = view.cache_read_input_tokens.u64();
-        let cache_write = view.cache_creation_input_tokens.u64();
-        let cached = u64::saturating_add(cache_read.unwrap_or(0), cache_write.unwrap_or(0));
-        Some(Usage {
-            input: view
-                .input_tokens
-                .u64()
-                .map(|tokens| tokens.saturating_add(cached)),
-            output: view.output_tokens.u64(),
+        let kept = view.cache_creation;
+        let (five_m, one_h) = match kept.text() {
+            Some(text) if kept.is_object() => {
+                let kept = serde_json::from_str::<CacheCreationView>(text).ok()?;
+                (
+                    kept.ephemeral_5m_input_tokens.u64(),
+                    kept.ephemeral_1h_input_tokens.u64(),
+                )
+            }
+            _ => (None, None),
+        };
+        Some(charged(
+            view.input_tokens.u64(),
+            view.cache_read_input_tokens.u64(),
+            view.cache_creation_input_tokens.u64(),
+            (five_m, one_h),
+            view.output_tokens.u64(),
             thinking,
-        })
+        ))
     };
     typed().or_else(|| usage_tree(raw))
+}
+
+/// One reply's numbers as the counter takes them. A prompt is its input and
+/// what it read from and wrote to the cache; without an input count there
+/// is no prompt size. Cache writes follow the cost reader's own rule: a
+/// stated split by lifetime wins over the flat total, and a flat total
+/// alone is the 5 minute kind.
+fn charged(
+    input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    (five_m, one_h): (Option<u64>, Option<u64>),
+    output: Option<u64>,
+    thinking: Option<u64>,
+) -> Usage {
+    let (five_m, one_h) = (five_m.unwrap_or(0), one_h.unwrap_or(0));
+    let (five_m, one_h) = match claude_cache_creation(cache_write.unwrap_or(0), five_m, one_h) {
+        CacheCreation::Split { five_m, one_h } => (five_m, one_h),
+        CacheCreation::Unattributed(flat) => (flat, 0),
+        CacheCreation::Contradictory => (five_m, one_h),
+    };
+    let types = input.map(|input| [cache_read.unwrap_or(0), one_h, five_m, input]);
+    Usage {
+        input: types.map(|types| {
+            types
+                .iter()
+                .fold(0, |sum: u64, more| sum.saturating_add(*more))
+        }),
+        types,
+        output,
+        thinking,
+    }
 }
 
 /// `usage` read whole, for text a typed view could read differently.
 fn usage_tree(raw: Raw) -> Option<Usage> {
     let value = raw.value().filter(Value::is_object)?;
     let number = |key: &str| value[key].as_u64();
-    let cache_read = number("cache_read_input_tokens");
-    let cache_write = number("cache_creation_input_tokens");
-    let cached = u64::saturating_add(cache_read.unwrap_or(0), cache_write.unwrap_or(0));
-    Some(Usage {
-        input: number("input_tokens").map(|tokens| tokens.saturating_add(cached)),
-        output: number("output_tokens"),
-        thinking: value["output_tokens_details"]["thinking_tokens"].as_u64(),
-    })
+    let kept = |key: &str| value["cache_creation"][key].as_u64();
+    Some(charged(
+        number("input_tokens"),
+        number("cache_read_input_tokens"),
+        number("cache_creation_input_tokens"),
+        (
+            kept("ephemeral_5m_input_tokens"),
+            kept("ephemeral_1h_input_tokens"),
+        ),
+        number("output_tokens"),
+        value["output_tokens_details"]["thinking_tokens"].as_u64(),
+    ))
 }
 
 /// The user turned the call down: `permissionDecision.decision` is "reject".
