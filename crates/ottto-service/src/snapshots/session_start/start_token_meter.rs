@@ -1,5 +1,6 @@
 //! The start-token meter: exact o200k_base token counts (tiktoken
-//! `encode_ordinary` semantics) for Codex starts and context splits.
+//! `encode_ordinary` semantics) for Codex starts and context splits. Claude
+//! context splits use estimated counts from [`ctok`] in the same lent slot.
 //!
 //! The rank table is generated at build time (`build/o200k_table.rs`) and
 //! linked as static bytes, read in place: no vocabulary is parsed or copied
@@ -27,6 +28,7 @@
 //! `start_tokens_unavailable = meter_unavailable`. Nothing else in the parse
 //! changes. Composition uses the original length on failure.
 
+mod ctok;
 mod table_format;
 
 use std::cell::RefCell;
@@ -419,6 +421,14 @@ pub(crate) struct MeterSlot {
 }
 
 impl MeterSlot {
+    /// Drops a built meter and counts its drop. The rebuild budget stays.
+    fn discard(&mut self) {
+        drop(Self {
+            state: std::mem::take(&mut self.state),
+            rebuilds: 0,
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self.state, SlotState::Unbuilt)
@@ -621,11 +631,7 @@ pub(super) fn count_start_within(text: &str, spans: &[Range<usize>]) -> Option<(
                 // The meter may be inconsistent: drop it. The next count
                 // rebuilds it, so this text's failure never changes another
                 // start's outcome.
-                let built = std::mem::take(&mut slot.state);
-                drop(MeterSlot {
-                    state: built,
-                    rebuilds: 0,
-                });
+                slot.discard();
                 slot.rebuilds = slot.rebuilds.saturating_add(1);
                 if slot.rebuilds > MAX_REBUILDS {
                     slot.state = SlotState::Failed;
@@ -633,6 +639,31 @@ pub(super) fn count_start_within(text: &str, spans: &[Range<usize>]) -> Option<(
                 None
             }
         }
+    })
+}
+
+/// Estimated tokens of visible Claude text, with no frame around it ([`ctok`]).
+/// `None`: no lend open, a text over [`MAX_TEXT_BYTES`] or a caught panic.
+pub(crate) fn count_claude(text: &str) -> Option<u64> {
+    let event = crate::local_resource_diagnostics::start_token_meter_event;
+    if text.len() > MAX_TEXT_BYTES {
+        event(MeterEvent::TextOverBound);
+        return None;
+    }
+    LENT.with(|lent| {
+        let mut lent = lent.borrow_mut();
+        let Some(slot) = lent.as_mut() else {
+            event(MeterEvent::OutOfScope);
+            return None;
+        };
+        // A slot holds one counter: a built meter goes before this one runs.
+        // This one reads static tables and frees its scratch on return.
+        if matches!(slot.state, SlotState::Built(..)) {
+            slot.discard();
+        }
+        catch_unwind(|| ctok::count(text))
+            .map_err(|_| event(MeterEvent::Panicked))
+            .ok()
     })
 }
 

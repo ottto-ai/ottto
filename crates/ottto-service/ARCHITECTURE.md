@@ -109,7 +109,9 @@ file-system hint / periodic listing → select file → read new bytes from save
   each meter has its own fixed MeterBound allowance outside the cache, at most 48 MiB
   during build and 40 MiB while held. The main process has at most two meters
   (sync lane and continuation worker). The locked composition worker has at most one,
-  built lazily for owned Codex text with window counting enabled. Each synchronous
+  built lazily for owned Codex text with window counting enabled. Claude text uses the
+  same lent slot: a built meter is dropped before a Claude count, which reads static
+  tables and frees its scratch on return. Each synchronous
   file read drops its lend before save, upload, wait or return, including on a
   deadline cut, error or unwind. The o200k rank table is generated
   at build time, its token bytes stored transformed (XORed with a key of their offset), and linked as
@@ -951,6 +953,16 @@ the existing proportions apply. Images keep their original estimates.
 Unsupported or uncountable text keeps its length with no allowance. This
 changes attribution only. Lengths, measured totals and the evidence for
 whole cells stay the same.
+
+For Claude Code, visible text shares measured growth by an estimated count
+from the ctok port (`start_token_meter/ctok`), for four model IDs matched
+exactly. Each text block is counted alone. A tool result adds five tokens
+once, a prompt or a rendered addition four. The counter runs offline and its
+estimate only sets a split weight, in the same length unit images use: no
+count, method or text is saved or sent. Any other model, rebuilt attachment
+fields, documents, tool references, ToolSearch results and text over 2 MiB
+keep their previous weights. Replies still split by length, and session
+starts do not use it. New vocabularies come only from public ctok releases.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
