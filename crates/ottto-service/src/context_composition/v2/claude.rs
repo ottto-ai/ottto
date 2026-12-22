@@ -171,23 +171,15 @@ fn persisted_output(content: Raw, tokens: u64) -> Option<u64> {
     Some(full().unwrap_or_default().saturating_sub(tokens))
 }
 
-/// The models whose text the local counter was checked against, by exact ID.
-/// Any other name keeps length weights: never match a part of a name or
-/// assume that a newer model counts the same way.
-fn counts_text(model: Option<&str>) -> bool {
-    matches!(
-        model,
-        Some("claude-opus-5-5" | "claude-fable-5-2" | "claude-opus-5" | "claude-fable-5")
-    )
-}
-
 // Tokens around one tool result, and around one prompt or addition.
 const RESULT_FRAME: u64 = 5;
 const ADDED_FRAME: u64 = 4;
 
-/// Whether text entering `w` now is worth reading for its count.
+/// Whether text entering `w` now is worth reading for its count. The model
+/// does not matter: there is one vocabulary, the newest, and a new or unknown
+/// name uses it too. The measured total bounds what a wrong guess can move.
 fn weighs_text(w: Option<&mut Window>) -> bool {
-    w.is_some_and(|w| w.divides_next() && counts_text(w.model()))
+    w.is_some_and(|w| w.divides_next())
 }
 
 /// The split weight an item enters with. When it stands for text still to

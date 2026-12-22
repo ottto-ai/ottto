@@ -63,29 +63,22 @@ fn python_counts_set_the_split_through_the_reader() {
     });
 }
 
-/// [behaviour] Only the four checked names are counted. A part of a name, a
-/// gateway's spelling and a missing name keep length weights.
+/// [behaviour] Every model is counted with the one vocabulary: a new release,
+/// a name never seen, a gateway's spelling, an older model and no name at all.
 #[test]
-fn only_the_checked_models_are_counted() {
+fn an_unknown_model_is_counted_with_the_newest_vocabulary() {
     let split = |id| shares(id, vec![pair(), prompt()], 7, ["git", "by_you"]);
     with_test_lend(|| {
         for id in [
-            "claude-opus-5-5",
-            "claude-opus-5",
-            "claude-fable-5-2",
-            "claude-fable-5",
-        ] {
-            assert_eq!(split(Some(id)), [4, 3], "{id}");
-        }
-        for id in [
-            None,
-            Some("unknown"),
-            Some("claude-opus-5-50"),
-            Some("gateway/claude-opus-5-5"),
+            MODEL,
+            Some("claude-opus-5-6"),
+            Some("claude-next-9"),
             Some("global.anthropic.claude-fable-5-2"),
             Some("claude-sonnet-4-6"),
+            Some("unknown"),
+            None,
         ] {
-            assert_eq!(split(id), [5, 2], "{id:?}");
+            assert_eq!(split(id), [4, 3], "{id:?}");
         }
     });
     assert_eq!(split(MODEL), [5, 2], "no lend: lengths");
