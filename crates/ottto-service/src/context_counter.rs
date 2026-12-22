@@ -6,6 +6,7 @@
 
 use serde::ser::{SerializeTuple, Serializer};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::mem::{size_of, take};
 
 mod order;
@@ -69,12 +70,18 @@ const SUSPECT: usize = 8;
 
 /// One row in wire order: part, tool, command, file type, model, the first nine cells,
 /// the window's start, then tokens measured alone and optional images.
-pub(crate) struct WireRow<'a>(i64, &'a Key, &'a Model, &'a Cells);
+/// Rows with token types always include images before the five totals.
+pub(crate) struct WireRow<'a>(i64, &'a Key, &'a Model, &'a Cells, Option<&'a TypeCells>);
 
 impl Serialize for WireRow<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let WireRow(window, Key(part, tool, command, file_type), model, cells) = self;
-        let mut row = serializer.serialize_tuple(16 + usize::from(cells[IMAGES] != 0))?;
+        let WireRow(window, Key(part, tool, command, file_type), model, cells, types) = *self;
+        let width = if types.is_some() {
+            22
+        } else {
+            16 + usize::from(cells[IMAGES] != 0)
+        };
+        let mut row = serializer.serialize_tuple(width)?;
         row.serialize_element(part)?;
         row.serialize_element(tool)?;
         row.serialize_element(command)?;
@@ -83,10 +90,17 @@ impl Serialize for WireRow<'_> {
         for cell in &cells[..EXACT] {
             row.serialize_element(cell)?;
         }
-        row.serialize_element(window)?;
+        row.serialize_element(&window)?;
         row.serialize_element(&cells[EXACT])?;
-        if cells[IMAGES] != 0 {
+        if types.is_some() || cells[IMAGES] != 0 {
             row.serialize_element(&cells[IMAGES])?;
+        }
+        if let Some(types) = types {
+            for &tokens in types {
+                // The receiver stores signed counts. Never truncate a measured total.
+                let tokens = i64::try_from(tokens).map_err(serde::ser::Error::custom)?;
+                row.serialize_element(&tokens)?;
+            }
         }
         row.end()
     }
@@ -350,11 +364,42 @@ impl DaySums {
     /// Rows in wire shape, sorted by (window, part, tool, command, file type, model).
     pub(crate) fn wire_rows(&self) -> Vec<WireRow<'_>> {
         let mut rows: Vec<WireRow<'_>> = (self.windows.iter())
-            .flat_map(|(w, keyed)| keyed.iter().map(move |(k, m, c)| WireRow(*w, k, m, c)))
+            .flat_map(|(w, keyed)| {
+                keyed
+                    .iter()
+                    .map(move |(k, m, c)| WireRow(*w, k, m, c, None))
+            })
             .filter(|row| *row.3 != [0; 11])
             .collect();
         rows.sort_unstable_by_key(|row| (row.0, row.1, row.2));
         rows
+    }
+
+    /// Join the projected lists in wire order. A reply can have only output,
+    /// and a call can have no charged tokens. Both belong to their own window.
+    pub(crate) fn wire_rows_with_types(&self) -> Vec<WireRow<'_>> {
+        let mut rows: BTreeMap<_, (&Cells, &TypeCells)> = BTreeMap::new();
+        for (window, items) in &self.windows {
+            for (key, model, cells) in items {
+                if *cells != [0; 11] {
+                    rows.insert((*window, key, model), (cells, &[0; 5]));
+                }
+            }
+        }
+        for (window, items) in &self.types {
+            for (key, model, types) in items {
+                if *types != [0; 5] {
+                    rows.entry((*window, key, model))
+                        .or_insert((&[0; 11], &[0; 5]))
+                        .1 = types;
+                }
+            }
+        }
+        rows.into_iter()
+            .map(|((window, key, model), (cells, types))| {
+                WireRow(window, key, model, cells, Some(types))
+            })
+            .collect()
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {

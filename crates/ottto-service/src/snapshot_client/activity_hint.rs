@@ -40,6 +40,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         _ => None,
     };
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
+    hint.session_days_token_types_ok = flag("session_days_token_types_ok") == Some(true);
     hint.window_labels_on_since = text("window_labels_on_since");
     hint.config_root_enabled = value
         .get("config_root_sources")
@@ -105,11 +106,24 @@ mod tests {
         let older = decode_activity_hint(value.clone()).unwrap();
         assert_eq!(older.session_days, Some(true));
         assert!(!older.session_days_skills_cache_ok);
+        assert!(!older.session_days_token_types_ok);
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
             value["session_days_skills_cache_ok"] = flag.clone();
             let hint = decode_activity_hint(value.clone()).unwrap();
             assert_eq!(hint.session_days, Some(true));
             assert_eq!(hint.session_days_skills_cache_ok, flag == true);
+        }
+        value["session_days_skills_cache_ok"] = json!(false);
+        for flag in [json!(true), json!(false), json!("true"), Value::Null] {
+            value["session_days_token_types_ok"] = flag.clone();
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            assert_eq!(hint.session_days, Some(true));
+            assert!(!hint.session_days_skills_cache_ok);
+            assert_eq!(hint.session_days_token_types_ok, flag == true);
+            assert!(serde_json::to_value(hint)
+                .unwrap()
+                .get("session_days_token_types_ok")
+                .is_none());
         }
         assert_eq!(older.window_labels_on_since, None);
         for stamp in [Value::Null, json!(42)] {

@@ -966,7 +966,20 @@ count), which is what dividing a start into parts needs.
 A day counted partly by a build without this keeps `types_counted` false.
 A window saved without an order restores one from what each key placed when
 that adds up to its prompt, and otherwise holds its old prompt as
-`not_placed`. These totals are saved and not uploaded yet.
+`not_placed`.
+
+For Claude Code and Codex, a fresh activity hint with
+`session_days_token_types_ok: true` and a fully counted day select 22 cells
+for every row of the unit. The receipt keeps that choice for all pieces of
+the wire revision, including deferred pieces rebuilt from the shard.
+Changing the hint alone does not reopen an answered revision.
+After masking and merging, rows join on window start, key and model.
+The sender includes a row if either set of counts is nonzero. It always
+sends exact tokens and images, followed by the five totals in the order
+above, filling missing counts with zeros. This includes `not_placed`
+and output that no later request carried. Otherwise the sender uses the
+original rows with nonzero ordinary counts, 16 cells plus images when
+nonzero, and omits the five totals.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through

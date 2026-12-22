@@ -191,3 +191,91 @@ fn session_day_lists_match_sender() {
         })
     );
 }
+
+fn send_day(session: &str, sums: DaySums, token_types: bool) -> Example {
+    let mut example = Example::new(|r| {
+        r.session = session.into();
+        r.generation = 3_703_478_580_823_859_201;
+        r.units = BTreeMap::from([(sums.day, (7, sums))]);
+    });
+    example.now = OffsetDateTime::from_unix_timestamp(TODAY * 86400).unwrap();
+    example.relay.live = Some(Hint {
+        token_types,
+        ..hint("a", TODAY)
+    });
+    example.pass(false);
+    assert_eq!(example.relay.bodies.len(), 1);
+    example
+}
+
+#[test]
+fn saved_types_leave_original_post_bytes_unchanged_without_both_conditions() {
+    let mut window = Window::default();
+    whole(&mut window);
+    window.close();
+    let mut sums = window.drain().pop().unwrap();
+    let measured = DaySums {
+        day: sums.day,
+        types: vec![(
+            START,
+            vec![
+                (
+                    Key::part("opening"),
+                    Some("model-a".into()),
+                    [1, 2, 3, 4, 5],
+                ),
+                (Key::part("not_placed"), None, [0, 0, 0, 6, 0]),
+            ],
+        )],
+        ..Default::default()
+    };
+    let expected = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/context_counter/bodies/whole.json"
+    ));
+    let mut old = json!(sums);
+    old.as_object_mut().unwrap().remove("types_counted");
+    let mut mixed: DaySums = serde_json::from_value(old).unwrap();
+    mixed.merge(&measured);
+    assert!(!mixed.types_counted);
+    sums.merge(&measured);
+    assert!(sums.types_counted);
+    for (day, flag) in [(sums, false), (mixed, true)] {
+        let mut example = send_day("whole", day, flag);
+        assert_eq!(example.relay.last_body.as_slice(), expected);
+        example.relay.live.as_mut().unwrap().token_types = true;
+        example.pass(false);
+        assert_eq!(example.relay.bodies.len(), 1);
+    }
+}
+
+#[test]
+fn token_types_match_shared_body_including_uncarried_output_and_unplaced_input() {
+    let mut window = Window::default();
+    window.reply_starts(Some(START), Some("model-a"));
+    window.measured(Usage {
+        types: Some([10, 20, 30, 40]),
+        ..Default::default()
+    });
+    // No item explains the ten added tokens. Nothing carries the final reply.
+    window.reply_starts(Some(START + 1000), Some("model-a"));
+    window.measured(Usage {
+        types: Some([100, 0, 0, 10]),
+        output: Some(17),
+        ..Default::default()
+    });
+    window.tool_result([(read_key("other"), 0)], CallStatus::Ok, None, false, 1);
+    window.close();
+    let example = send_day("token-types", window.drain().pop().unwrap(), true);
+    let expected = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/context_counter/bodies/token_types.json"
+    ));
+    assert_eq!(example.relay.last_body.as_slice(), expected);
+    let rows = example.relay.bodies[0]["units"][0]["rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row.as_array().unwrap().len() == 22));
+    assert!(example.ack().windows.values().next().unwrap().token_types);
+}

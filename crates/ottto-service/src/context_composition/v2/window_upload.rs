@@ -39,6 +39,9 @@ pub(super) struct Hint {
     // Retain the counting decision across failed fetches. Sending still needs a fresh hint.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills_cache: bool,
+    // Only a live response can select the row shape. Both readers always count.
+    #[serde(skip)]
+    token_types: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -107,6 +110,7 @@ impl FetchedHint {
             at,
             folders: h.config_root_enabled,
             skills_cache: h.session_days_skills_cache_ok,
+            token_types: h.session_days_token_types_ok,
         });
         Ok(fetched)
     }
@@ -1373,6 +1377,9 @@ pub(super) struct Receipt {
     folder: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills_cache: bool,
+    // Freeze the whole unit's shape, including pieces rebuilt from the shard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    token_types: bool,
     #[serde(skip)]
     claude: bool,
     // Detect a legacy cache without retaining its pieces.
@@ -1584,7 +1591,11 @@ impl Receipt {
         if let Some(id) = &self.folder {
             base["config_root_id"] = json!(id);
         }
-        let rows = s.wire_rows();
+        let rows = if self.token_types {
+            s.wire_rows_with_types()
+        } else {
+            s.wire_rows()
+        };
         let h = s.head;
         let values = json!({
             "requests": h[0],
@@ -1874,6 +1885,7 @@ impl Projections {
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
+                token_types: gate.fresh_hint && gate.current.token_types && sums.types_counted,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),

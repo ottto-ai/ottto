@@ -2198,6 +2198,7 @@ pub(in crate::context_composition::v2) mod pieces;
 mod readers;
 mod registration;
 mod shards;
+mod token_types;
 mod vectors;
 mod write_bytes;
 
