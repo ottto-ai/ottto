@@ -88,12 +88,18 @@ impl Saved {
         }
     }
 
-    pub(in super::super) fn compacted(&mut self, checkpoint: Option<(Raw, &Input)>) {
+    pub(in super::super) fn discard_pending(&mut self) -> bool {
+        let changed = self.previous.is_some() || self.pending.is_some();
+        self.previous = None;
+        self.pending = None;
+        changed
+    }
+
+    pub(in super::super) fn compacted(&mut self, raw: Raw, input: &Input) {
         self.pending = self
             .previous
             .take()
-            .zip(checkpoint)
-            .and_then(|(previous, (raw, input))| Pending::replacement(raw, previous, input))
+            .and_then(|previous| Pending::replacement(raw, previous, input))
             .map(|p| Box::new((Origin::AfterCompaction, p)));
     }
 
@@ -131,7 +137,7 @@ impl Saved {
         units: &BTreeMap<Day, (u64, DaySums)>,
     ) {
         if open.is_none() {
-            self.compacted(None);
+            self.discard_pending();
         }
         if self.windows.is_empty() {
             return;

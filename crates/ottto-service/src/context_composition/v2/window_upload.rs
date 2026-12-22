@@ -1036,7 +1036,9 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
     let Some(r) = records.last_mut() else {
         return false;
     };
-    let Some(w) = &mut r.window else { return false };
+    let Some(w) = &mut r.window else {
+        return close && r.starts.discard_pending();
+    };
     if close {
         w.close();
     } else {

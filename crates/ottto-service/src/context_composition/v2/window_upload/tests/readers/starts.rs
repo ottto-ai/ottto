@@ -189,6 +189,12 @@ fn copied_history_and_inconsistent_charges_keep_openings() {
     assert_eq!(project(&copied, sums, true), (sums.clone(), vec![]));
     assert_eq!(row(sums, "opening").2[1], 123);
 
+    let mut broken = lines[..9].to_vec();
+    broken.insert(6, "{".into());
+    let interrupted = page_record(Source::Codex, &broken, 7, |_, _, _| {});
+    let sums = &interrupted.units[&10].1;
+    assert_eq!(project(&interrupted, sums, true), (sums.clone(), vec![]));
+
     let record = page_record(Source::Codex, &lines, 0, |_, _, _| {});
     let mut sums = record.units[&10].1.clone();
     sums.starts[0].2[1] -= 1;

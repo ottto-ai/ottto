@@ -185,20 +185,21 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     if !state.request1_closed {
         state.request1_closed = request1_input_closed(line, state.agent_path.as_deref());
     }
-    if codex_never_counted(line) {
+    let skipped = codex_never_counted(line);
+    if skipped {
         out.stats.prefix_skipped += 1;
-        if !state.counts.is_empty()
-            && (codex_usage_record(line)
-                || out
+        if state.counts.is_empty()
+            || (!codex_usage_record(line)
+                && !out
                     .start_counter(&mut state.counts, false)
                     .is_some_and(|(starts, _)| starts.waiting()))
         {
-            skipped_record(out, state, line);
+            return;
         }
-        return;
     }
     let Ok(text) = std::str::from_utf8(line) else {
-        out.stats.bad_lines += 1;
+        out.stats.bad_lines += u64::from(!skipped);
+        discard_start(out, state);
         return;
     };
     let text = text.trim();
@@ -207,28 +208,46 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
     if !text.starts_with('{') {
         if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-            out.stats.bad_lines += 1;
+            out.stats.bad_lines += u64::from(!skipped);
+            discard_start(out, state);
         }
         return;
     }
     let owned: Option<String>;
     let Some(view) = decode_view!(text, owned, CodexLine) else {
-        out.stats.bad_lines += 1;
+        out.stats.bad_lines += u64::from(!skipped);
+        discard_start(out, state);
         return;
     };
-    out.stats.lines += 1;
+    out.stats.lines += u64::from(!skipped);
     let ts = line_timestamp(view.timestamp, view.ts);
     if out.before_import(ts) {
+        if !is_copied(state.copied, view.ordinal) {
+            discard_start(out, state);
+        }
         return;
     }
     let ts_secs = ts.map(|ts| ts.unix_timestamp());
     let ts_ms = ts.and_then(line_timestamp_ms);
+    let line_type = view.kind.str();
+    if skipped {
+        // Reasoning still closes a pending start. Usage must follow the
+        // same acceptance path regardless of field order.
+        let copied = is_copied(state.copied, view.ordinal);
+        match line_type.as_deref() {
+            Some("response_item") => {
+                start_line(out, state, copied, "response_item", view.payload, ts)
+            }
+            Some("token_usage_record") => usage_record(out, state, copied, ts_ms, view.payload),
+            _ => {}
+        }
+        return;
+    }
     state.note_ts(ts_secs);
     if state.copied == CopiedMode::Excluded {
         state.copied_lines += 1;
         return;
     }
-    let line_type = view.kind.str();
     let compacted = line_type.as_deref() == Some("compacted");
     if compacted {
         state.open.clear();
@@ -258,8 +277,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             out.stats.unanswered_calls += state.close_calls();
             let copied = is_copied(state.copied, view.ordinal);
             out.compacted(state, copied, None, ts_ms);
-            if let Some((starts, _)) = out.start_counter(&mut state.counts, copied) {
-                starts.compacted(None);
+            if !copied {
+                discard_start(out, state);
             }
         }
         return;
@@ -680,38 +699,17 @@ fn start_line(
     };
     if let Some((starts, _)) = out.start_counter(&mut state.counts, copied) {
         if kind == "compacted" {
-            starts.compacted(Some((raw, &input)));
+            starts.compacted(raw, &input);
         } else {
             starts.observe(raw, &input);
         }
     }
 }
 
-/// Prefix-skipped reasoning still closes a pending start. Usage follows
-/// exactly the same acceptance path regardless of field order.
-fn skipped_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
-    let Ok(text) = std::str::from_utf8(line) else {
-        return;
-    };
-    let owned: Option<String>;
-    let Some(view) = decode_view!(text, owned, CodexLine) else {
-        return;
-    };
-    let copied = is_copied(state.copied, view.ordinal);
-    let ts = line_timestamp(view.timestamp, view.ts);
-    if out.before_import(ts) {
-        return;
-    }
-    match view.kind.str().as_deref() {
-        Some("response_item") => start_line(out, state, copied, "response_item", view.payload, ts),
-        Some("token_usage_record") => usage_record(
-            out,
-            state,
-            copied,
-            ts.and_then(line_timestamp_ms),
-            view.payload,
-        ),
-        _ => {}
+// A gap can hide input or the receipt that preceded a compaction.
+fn discard_start(out: &LineSink, state: &mut ParseState) {
+    if let Some((starts, _)) = out.start_counter(&mut state.counts, false) {
+        starts.discard_pending();
     }
 }
 
