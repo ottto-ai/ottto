@@ -899,18 +899,40 @@ fn a_pass_that_ends_inside_a_reply_still_credits_its_output_once() {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);
     charged(&mut w, [0, 0, 0, 10], Some(40));
-    // The pass ends before the reply's items are read.
+    // The pass ends before the reply's items are read: its output waits,
+    // and its day is not finished.
     w.idle();
+    assert!(!w.current_reply_measured());
     w.reply_item(Key::part("tool_call_text"), 30);
+    w.idle();
+    assert!(w.current_reply_measured());
     w.reply_item(Key::part("reply_text"), 10);
     // A later line of the same reply reports more output.
     charged(&mut w, [0, 0, 0, 10], Some(60));
     w.idle();
     w.close();
     let mut day = w.drain().remove(0);
-    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 40 + 5]);
-    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 15]);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 40 + 15]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 5]);
     assert_eq!(typed(&mut day, "opening"), [0, 0, 0, 10, 0]);
+}
+
+#[test]
+fn a_request_that_repeats_an_earlier_one_is_not_charged_again() {
+    let mut w = opened_window();
+    w.reply_starts(Some(2), None);
+    w.suspect_request();
+    charged(&mut w, [100, 0, 20, 0], Some(7));
+    w.reply_item(Key::part("reply_text"), 7);
+    w.reply_starts(Some(3), None);
+    charged(&mut w, [120, 0, 7, 0], Some(1));
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.head[8], 1);
+    // Only the last request is charged; the order still follows the prompt.
+    assert_eq!(typed(&mut day, "opening"), [100, 0, 0, 0, 0]);
+    assert_eq!(typed(&mut day, "not_placed"), [20, 0, 0, 0, 0]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 7, 0, 1]);
 }
 
 #[test]
@@ -918,6 +940,7 @@ fn thinking_reported_late_never_credits_more_than_the_output() {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);
     charged(&mut w, [0, 0, 0, 10], Some(100));
+    w.reply_item(Key::part("reply_text"), 10);
     w.idle();
     w.measured(Usage {
         output: Some(100),

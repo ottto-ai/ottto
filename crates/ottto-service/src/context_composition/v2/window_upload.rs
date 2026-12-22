@@ -1274,11 +1274,6 @@ impl LineSink<'_> {
             }
         }
     }
-    pub(super) fn suspect_request(&mut self, state: &mut ParseState, copied: bool) {
-        if let Some(w) = self.counter(state, copied) {
-            w.suspect_request();
-        }
-    }
 }
 
 impl Gate {

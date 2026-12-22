@@ -22,7 +22,7 @@ use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
-use crate::context_counter::{CacheChange, CallStatus, Key, Usage};
+use crate::context_counter::{CacheChange, CallStatus, InputTypes, Key, Usage};
 use crate::snapshots::claude_request_money::{claude_cache_creation, CacheCreation};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
 use serde::Deserialize;
@@ -137,6 +137,12 @@ fn charged(
         CacheCreation::Contradictory => (five_m, one_h),
     };
     let types = input.map(|input| [cache_read.unwrap_or(0), one_h, five_m, input]);
+    // A record that states cache writes by lifetime and zero everywhere
+    // else is not a prompt size (seen where a session resumes): taken as
+    // one, the next request's whole prompt would land on what just arrived.
+    let no_size =
+        |types: &InputTypes| types[0] == 0 && types[3] == 0 && cache_write.unwrap_or(0) == 0;
+    let types = types.filter(|types| !no_size(types));
     Usage {
         input: types.map(|types| {
             types
@@ -422,6 +428,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
 
     let reply = window && line_type == "assistant";
     let mut new_request = false;
+    let suspect;
     if line_type == "assistant" {
         state.request1_closed = true;
         let id: Option<Box<str>> = message
@@ -441,22 +448,25 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         if reply && counted {
             state.skill_links.clear();
         }
+        suspect = out.replay.line(ts_secs.filter(|_| !copied), new_request);
         if reply && let Some(w) = out.counter(state, copied) {
             if counted {
                 let model = message.as_ref().and_then(|m| m.model.str());
                 w.reply_starts(ts_ms, model.as_deref());
             }
+            // Before its numbers: a repeated request is not charged again.
+            if suspect {
+                w.suspect_request();
+            }
             if let Some(usage) = message.as_ref().and_then(|m| usage(m.usage)) {
                 w.measured(usage);
             }
         }
+    } else {
+        suspect = out.replay.line(ts_secs.filter(|_| !copied), false);
     }
-
-    if out.replay.line(ts_secs.filter(|_| !copied), new_request) {
+    if suspect {
         out.stats.replay_suspect_requests += 1;
-        if reply {
-            out.suspect_request(state, copied);
-        }
     }
     if reply && let Some(message) = &message {
         cache_change(out, state, line, message);
