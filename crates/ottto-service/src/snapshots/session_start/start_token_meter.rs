@@ -549,7 +549,8 @@ impl Drop for Lend {
 }
 
 /// Tokens of `text` under the lent meter, building it on first use.
-/// `None`: no lend open, or the meter is unavailable on this page.
+/// `None`: no lend open, a text over [`MAX_TEXT_BYTES`], or the meter is
+/// unavailable on this page.
 pub(crate) fn count(text: &str) -> Option<u64> {
     count_within(text, &[]).map(|(tokens, _)| tokens)
 }
