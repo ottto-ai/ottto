@@ -1,7 +1,8 @@
 use super::*;
 use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counters;
 use crate::start_token_meter::{
-    count, count_claude, take_high_water, with_test_lend, Lend, MeterSlot, MAX_TEXT_BYTES,
+    count, count_claude, take_high_water, with_test_lend, Lend, MeterSlot, PassMeter,
+    MAX_TEXT_BYTES,
 };
 
 /// [behaviour] ctok 1.4.0 v4.8 content counts, without the six-token frame.
@@ -129,6 +130,26 @@ fn a_claude_count_drops_the_built_meter_first() {
     let after = counters();
     let change = |i: usize| after[i] - before[i];
     assert_eq!((change(0), change(2), change(7)), (3, 3, 1));
+}
+
+/// [behaviour] A refused word memory is reported once per read. The counts stay
+/// right, and the next read of the pass asks again.
+#[test]
+fn a_refused_word_memory_is_reported_once_and_asked_for_again() {
+    let before = counters();
+    let pass = PassMeter::open();
+    for refused in [true, false] {
+        REFUSE.set(refused);
+        let _lend = Lend::for_composition();
+        for _ in 0..2 {
+            assert_eq!(count_claude("word"), Some(1));
+        }
+    }
+    drop(pass);
+    let after = counters();
+    let change = |i: usize| after[i] - before[i];
+    // Built, dropped, build failed.
+    assert_eq!((change(0), change(2), change(4)), (1, 1, 1));
 }
 
 /// [behaviour] The bound is on the whole text, checked before counting.
