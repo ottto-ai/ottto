@@ -4,7 +4,7 @@ fn parts(weights: &[u64]) -> Parts {
     let mut parts = Parts::default();
     for (name, weight) in ["first", "second", "third"].into_iter().zip(weights) {
         parts.push(
-            Key::Start(Group::YourSetup, "skill", Some(name.into())),
+            Key::Start(Group::YourSetup, Kind::Skill, Some(name.into())),
             *weight,
         );
     }
@@ -78,10 +78,10 @@ fn server_names_need_harvesting_too() {
         (false, false, false, false),
     ] {
         for (kind, kept) in [
-            ("tool_full", tool),
-            ("skill", tool),
-            ("server_listed", server),
-            ("server_instructions", server),
+            (Kind::ToolFull, tool),
+            (Kind::Skill, tool),
+            (Kind::ServerListed, server),
+            (Kind::ServerInstructions, server),
         ] {
             let mut parts = Parts::default();
             parts.push(Key::Start(Group::YourSetup, kind, Some("name".into())), 1);

@@ -1,12 +1,16 @@
 //! Ordered evidence and prefix charges for one measured window start.
 
 use crate::composition_kinds::{names, split_tokens, Part};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub(super) mod claude;
 pub(super) mod codex;
+mod saved;
+pub(super) use saved::Saved;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Group {
     FixedFront,
     YourSetup,
@@ -14,12 +18,47 @@ pub(super) enum Group {
     ConversationKept,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Kind {
+    System,
+    Other,
+    Summary,
+    KeptImages,
+    KeptToolResults,
+    KeptMessages,
+    Instructions,
+    InstructionsUser,
+    Hooks,
+    Memory,
+    PluginNotice,
+    Skill,
+    ServerListed,
+    ToolListed,
+    ServerInstructions,
+    ToolFull,
+}
+
+mod item {
+    use super::super::aggregate::Id;
+    use super::{Deserialize, Part, Serialize};
+
+    pub(super) fn serialize<S: serde::Serializer>(part: &Part, s: S) -> Result<S::Ok, S::Error> {
+        Id(*part).serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Part, D::Error> {
+        Ok(Id::<Part>::deserialize(d)?.0)
+    }
+}
+
 /// Ordinary items share the first measurement and its cache boundaries, but
 /// have no start group and never contribute to the start part rows.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
 pub(super) enum Key {
-    Start(Group, &'static str, Option<Box<str>>),
-    Item(Part),
+    Start(Group, Kind, Option<Box<str>>),
+    Item(#[serde(with = "item")] Part),
 }
 
 /// A name as the rows of its calls carry it, only with readable labels.
@@ -29,16 +68,28 @@ fn checked_name(raw: &str, labels: bool) -> Option<Box<str>> {
 
 /// Every name needs readable labels. A server named on its own, not through
 /// one of its loaded tools, also needs MCP inventory harvesting.
-fn name_allowed(kind: &str, labels: bool, harvesting: bool) -> bool {
-    labels && (harvesting || !matches!(kind, "server_listed" | "server_instructions"))
+fn name_allowed(kind: &Kind, labels: bool, harvesting: bool) -> bool {
+    labels && (harvesting || !matches!(kind, Kind::ServerListed | Kind::ServerInstructions))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Parts(Vec<(Key, u64)>);
 
 impl Parts {
     pub(super) fn push(&mut self, key: Key, weight: u64) {
         self.0.push((key, weight));
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(Key, u64)>()
+            + self
+                .0
+                .iter()
+                .map(|(key, _)| match key {
+                    Key::Start(_, _, Some(name)) => name.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
     }
 
     fn hide_names(&mut self, labels: bool, harvesting: bool) {
@@ -72,6 +123,7 @@ impl Parts {
 }
 
 /// Exclusive ends, still in prompt order. Repeats can straddle a cache cut.
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Places(Parts);
 
 pub(super) struct Tally {
@@ -113,6 +165,9 @@ impl Places {
         let mut indices = HashMap::new();
         let mut start = 0;
         for (key, end) in places {
+            if *end < start {
+                return None;
+            }
             let index = *indices.entry(key).or_insert_with(|| {
                 rows.push(Row {
                     key: key.clone(),

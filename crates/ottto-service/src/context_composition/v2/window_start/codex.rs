@@ -3,7 +3,7 @@
 use super::super::codex::{agent_message, content_labels, AgentMessage};
 use super::super::decode::{BlockView, CodexPayload, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
-use super::{checked_name, Group, Key, Parts, Places};
+use super::{checked_name, Group, Key, Kind, Parts, Places};
 use crate::codex_prelude_footprint::{
     base_instructions, declares_fork, response_item_kind, ResponseItem, BASE_INSTRUCTIONS_KIND,
     HOST_SKILLS_KIND, PROJECT_DOC_SEPARATOR,
@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use Group::{ConversationKept, FixedFront, Summary, YourSetup};
 
-const SYSTEM: Key = Key::Start(FixedFront, "system", None);
-const OTHER: Key = Key::Start(YourSetup, "other", None);
+const SYSTEM: Key = Key::Start(FixedFront, Kind::System, None);
+const OTHER: Key = Key::Start(YourSetup, Kind::Other, None);
 
 /// Borrowed only for the current item. The reader owns copy filtering,
 /// turn/model selection and acceptance of native usage records.
@@ -30,9 +30,9 @@ pub(in super::super) struct Input<'a> {
     pub(in super::super) labels: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(in super::super) struct Pending {
-    parts: Parts,
+    pub(super) parts: Parts,
     expected_base: Option<[u8; 32]>,
     fallback: Option<u64>,
     base: bool,
@@ -40,6 +40,13 @@ pub(in super::super) struct Pending {
     seen_mcp: bool,
     closed: bool,
     incomplete: bool,
+}
+
+/// The two fields the installed history must repeat. Keep no raw response id.
+pub(super) fn usage_digest(record: &Value) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let fields = (record["response_id"].as_str()?, record.get("usage")?);
+    Some(Sha256::digest(serde_json::to_vec(&fields).ok()?).into())
 }
 
 impl Pending {
@@ -72,7 +79,7 @@ impl Pending {
     /// The embedded receipt is evidence for the summary, never a new charge.
     pub(in super::super) fn replacement(
         checkpoint: Raw,
-        previous: &Value,
+        previous: [u8; 32],
         input: &Input,
     ) -> Option<Self> {
         #[derive(serde::Deserialize)]
@@ -86,13 +93,12 @@ impl Pending {
         let embedded = &checkpoint.latest_token_usage_record;
         let id = checkpoint.compaction_response_id.as_str();
         if id.is_empty()
-            || previous["response_id"].as_str()? != id
             || embedded["response_id"].as_str()? != id
-            || previous["usage"] != embedded["usage"]
+            || usage_digest(embedded)? != previous
         {
             return None;
         }
-        let mut summary = Some(previous["usage"]["output_tokens"].as_u64()?);
+        let mut summary = Some(embedded["usage"]["output_tokens"].as_u64()?);
         let mut start = Self::new();
         for raw in checkpoint.replacement_history {
             let payload: CodexPayload = serde_json::from_str(raw.text()?).ok()?;
@@ -102,7 +108,7 @@ impl Pending {
             ) {
                 start
                     .parts
-                    .push(Key::Start(Summary, "summary", None), summary.take()?);
+                    .push(Key::Start(Summary, Kind::Summary, None), summary.take()?);
             } else {
                 start.item(raw, &payload, input, true)?;
             }
@@ -124,6 +130,9 @@ impl Pending {
     }
 
     pub(in super::super) fn finish(mut self, measured_input: u64) -> Option<Places> {
+        if self.parts.0.is_empty() {
+            return None;
+        }
         if !self.base {
             self.parts.0.splice(
                 1..1,
@@ -212,7 +221,7 @@ impl Pending {
                 Some("image" | "input_image" | "output_image")
             ) {
                 let key = if installed {
-                    Key::Start(ConversationKept, "kept_images", None)
+                    Key::Start(ConversationKept, Kind::KeptImages, None)
                 } else {
                     let Verdict::Count { part, .. } = kinds::image(&ctx, None) else {
                         return None;
@@ -248,8 +257,10 @@ impl Pending {
                     self.message_text(part, label, &text, installed, input.labels)?;
                     continue;
                 }
-                ResponseItem::ToolOutput => Key::Start(ConversationKept, "kept_tool_results", None),
-                _ if installed => Key::Start(ConversationKept, "kept_messages", None),
+                ResponseItem::ToolOutput => {
+                    Key::Start(ConversationKept, Kind::KeptToolResults, None)
+                }
+                _ if installed => Key::Start(ConversationKept, Kind::KeptMessages, None),
                 _ => Key::Item(Part::ByAgent),
             };
             self.parts.push(key, start_token_meter::count_start(&text)?);
@@ -269,19 +280,19 @@ impl Pending {
             // The first typed block is the first ordinary item. Fit it in
             // place so a read ending in the prompt never spills into setup.
             Part::ByYou | Part::ByAgent if !installed => Key::Item(part),
-            Part::ByYou | Part::ByAgent => Key::Start(ConversationKept, "kept_messages", None),
+            Part::ByYou | Part::ByAgent => Key::Start(ConversationKept, Kind::KeptMessages, None),
             Part::InstructionsReloaded => {
-                let key = Key::Start(YourSetup, "instructions", None);
+                let key = Key::Start(YourSetup, Kind::Instructions, None);
                 if let Some((left, right)) = text.split_once(PROJECT_DOC_SEPARATOR)
                     && !right.contains(PROJECT_DOC_SEPARATOR)
                 {
                     // Codex puts the user's own file before the project's.
-                    let user = Key::Start(YourSetup, "instructions_user", None);
+                    let user = Key::Start(YourSetup, Kind::InstructionsUser, None);
                     return self.segments(text, [(user, left.len()), (key, text.len())]);
                 }
                 key
             }
-            Part::HookOutput => Key::Start(YourSetup, "hooks", None),
+            Part::HookOutput => Key::Start(YourSetup, Kind::Hooks, None),
             Part::Environment => SYSTEM,
             _ if label == BASE_INSTRUCTIONS_KIND => {
                 let digest = codex_system_digest(text);
@@ -295,11 +306,13 @@ impl Pending {
             _ if matches!(label, HOST_SKILLS_KIND | "tools.deferred_namespaces") => {
                 return self.list(text, label == HOST_SKILLS_KIND, labels);
             }
-            _ if label.starts_with("memories.") => Key::Start(YourSetup, "memory", None),
+            _ if label.starts_with("memories.") => Key::Start(YourSetup, Kind::Memory, None),
             _ if label.starts_with("plugins.") || label.starts_with("apps.") => {
-                Key::Start(YourSetup, "plugin_notice", None)
+                Key::Start(YourSetup, Kind::PluginNotice, None)
             }
-            _ if label.starts_with("exec.") => Key::Start(ConversationKept, "kept_messages", None),
+            _ if label.starts_with("exec.") => {
+                Key::Start(ConversationKept, Kind::KeptMessages, None)
+            }
             _ if label.starts_with("generic.developer") || label.starts_with("tools.") => OTHER,
             _ => SYSTEM,
         };
@@ -343,15 +356,15 @@ impl Pending {
                         .as_deref()
                         .and_then(|s| s.strip_prefix("Skill/"))
                         .map(Into::into);
-                    Key::Start(YourSetup, "skill", name)
+                    Key::Start(YourSetup, Kind::Skill, name)
                 }
                 Some(body) if active && !skills => {
                     let raw = body.split_once(':').map_or(body, |(name, _)| name).trim();
                     match raw.strip_prefix("mcp__") {
                         Some(server) => {
-                            Key::Start(YourSetup, "server_listed", checked_name(server, labels))
+                            Key::Start(YourSetup, Kind::ServerListed, checked_name(server, labels))
                         }
-                        None => Key::Start(FixedFront, "tool_listed", checked_name(raw, labels)),
+                        None => Key::Start(FixedFront, Kind::ToolListed, checked_name(raw, labels)),
                     }
                 }
                 _ => OTHER,
@@ -380,7 +393,7 @@ impl Pending {
                 let wrapper = if let Some(server) = namespace.name.strip_prefix("mcp__") {
                     Key::Start(
                         YourSetup,
-                        "server_instructions",
+                        Kind::ServerInstructions,
                         checked_name(server, labels),
                     )
                 } else {
@@ -397,7 +410,7 @@ impl Pending {
                         name
                     };
                     let name = labels.then(|| loaded_name(&name, labels));
-                    pieces.push((Key::Start(group, "tool_full", name), span.end));
+                    pieces.push((Key::Start(group, Kind::ToolFull, name), span.end));
                 }
                 pieces.push((wrapper, namespace.text.len()));
                 self.segments(&namespace.text, pieces)?;

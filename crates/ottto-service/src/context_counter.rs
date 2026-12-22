@@ -825,6 +825,15 @@ impl Window {
         self.last_input.is_none() || self.type_rules == TYPE_RULES
     }
 
+    pub(crate) fn start_ms(&self) -> i64 {
+        self.start
+    }
+
+    pub(crate) fn opening_input(&self) -> Option<u64> {
+        self.last_input
+            .filter(|_| self.requests == 1 && self.measured && !self.repeated)
+    }
+
     pub(crate) fn measured(&mut self, usage: Usage) {
         if self.requests == 0 {
             return;

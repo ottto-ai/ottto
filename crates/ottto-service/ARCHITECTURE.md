@@ -1020,6 +1020,16 @@ and output that no later request carried. Otherwise the sender uses the
 original rows with nonzero ordinary counts, 16 cells plus images when
 nonzero, and omits the five totals.
 
+The Codex reader weighs owned input items from the outer header or a
+verified replacement history until the first measured request. A file's
+count record keeps the pending weights, checked labels and local digests
+for matching base instructions and the preceding usage record across reads.
+A complete start that fits the measurement keeps ordered end positions once
+per window. Its first drained tally fixes its day after the receipt floor.
+Closing a window drops pending evidence. Places remain while that window
+is open or a retained day still names it. Label withdrawal masks names in
+both pending and fitted parts. The uploaded opening remains undivided.
+
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
 the current epoch. Both logout and account switch advance the epoch before

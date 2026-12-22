@@ -83,11 +83,12 @@ fn first_then_compacted() {
         let checkpoint = Raw(Some(&checkpoint));
         assert!(Pending::replacement(
             checkpoint,
-            &json!({"response_id":"wrong","usage":{"output_tokens":33}}),
+            usage_digest(&json!({"response_id":"wrong","usage":{"output_tokens":33}})).unwrap(),
             &input
         )
         .is_none());
-        let mut next = Pending::replacement(checkpoint, &previous, &input).unwrap();
+        let mut next =
+            Pending::replacement(checkpoint, usage_digest(&previous).unwrap(), &input).unwrap();
         feed(
             &mut next,
             &input,
@@ -108,7 +109,7 @@ fn first_then_compacted() {
             let rows = start.rows(&tally, true).unwrap();
             assert_eq!(rows.iter().map(|r| r.tokens[0]).sum::<u64>(), len - 1);
             assert!(
-                matches!(&rows[1].key, Key::Start(FixedFront, "tool_full", Some(n)) if n.as_ref() == "run")
+                matches!(&rows[1].key, Key::Start(FixedFront, Kind::ToolFull, Some(n)) if n.as_ref() == "run")
             );
             assert_eq!(rows[2].size_tokens, Some(count("Ask")));
             if len == common {
@@ -118,20 +119,26 @@ fn first_then_compacted() {
             } else {
                 assert!(matches!(
                     rows[2].key,
-                    Key::Start(ConversationKept, "kept_messages", None)
+                    Key::Start(ConversationKept, Kind::KeptMessages, None)
                 ));
-                assert!(matches!(rows[3].key, Key::Start(Summary, "summary", None)));
+                assert!(matches!(
+                    rows[3].key,
+                    Key::Start(Summary, Kind::Summary, None)
+                ));
                 assert_eq!(rows[3].size_tokens, Some(33));
                 assert!(matches!(
                     rows[4].key,
-                    Key::Start(ConversationKept, "kept_tool_results", None)
+                    Key::Start(ConversationKept, Kind::KeptToolResults, None)
                 ));
                 assert!(matches!(
                     rows[5].key,
-                    Key::Start(ConversationKept, "kept_images", None)
+                    Key::Start(ConversationKept, Kind::KeptImages, None)
                 ));
                 assert_eq!(rows[5].size_tokens, Some(1040));
-                assert!(matches!(rows[6].key, Key::Start(YourSetup, "hooks", None)));
+                assert!(matches!(
+                    rows[6].key,
+                    Key::Start(YourSetup, Kind::Hooks, None)
+                ));
             }
         }
     });
@@ -197,7 +204,7 @@ fn ordered_setup_preserves_occurrences() {
             let mut kinds = Vec::new();
             for (key, _) in &start.parts.0 {
                 if let Key::Start(YourSetup, kind, name) = key
-                    && *kind != "other"
+                    && *kind != Kind::Other
                 {
                     kinds.push(*kind);
                     names.push(name.as_deref());
@@ -206,16 +213,16 @@ fn ordered_setup_preserves_occurrences() {
             assert_eq!(
                 kinds,
                 [
-                    "server_instructions",
-                    "tool_full",
-                    "server_instructions",
-                    "skill",
-                    "skill",
-                    "skill",
-                    "server_listed",
-                    "server_listed",
-                    "instructions_user",
-                    "instructions"
+                    Kind::ServerInstructions,
+                    Kind::ToolFull,
+                    Kind::ServerInstructions,
+                    Kind::Skill,
+                    Kind::Skill,
+                    Kind::Skill,
+                    Kind::ServerListed,
+                    Kind::ServerListed,
+                    Kind::InstructionsUser,
+                    Kind::Instructions
                 ]
             );
             if labels {
@@ -244,7 +251,7 @@ fn ordered_setup_preserves_occurrences() {
                 .filter(|row| {
                     matches!(
                         row.key,
-                        Key::Start(_, "instructions" | "instructions_user", None)
+                        Key::Start(_, Kind::Instructions | Kind::InstructionsUser, None)
                     )
                 })
                 .map(|row| (row.size_tokens.unwrap(), row.starts))

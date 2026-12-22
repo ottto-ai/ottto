@@ -9,6 +9,7 @@ use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
+use super::window_start::Saved;
 use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window};
 use crate::snapshot_client::{
@@ -42,6 +43,9 @@ pub(super) struct Hint {
     // Only a live response can select the row shape. Both readers always count.
     #[serde(skip)]
     token_types: bool,
+    // Only a live response can let a server be named on its own.
+    #[serde(skip)]
+    harvesting: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -111,6 +115,8 @@ impl FetchedHint {
             folders: h.config_root_enabled,
             skills_cache: h.session_days_skills_cache_ok,
             token_types: h.session_days_token_types_ok,
+            harvesting: h.mcp_inventory_harvest_enabled
+                && !crate::mcp_inventory::local_harvest_disabled(&ottto_core::default_support_dir()),
         });
         Ok(fetched)
     }
@@ -919,6 +925,7 @@ impl Gate {
                     gate.day(destination),
                     gate.current.folders,
                     gate.current.skills_cache,
+                    gate.current.harvesting,
                     gate.active(),
                 )
             };
@@ -993,6 +1000,8 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) turn_model_missing: bool,
     window: Option<Box<Window>>,
+    #[serde(default, skip_serializing_if = "Saved::is_empty")]
+    starts: Saved,
     // Only older checkpoints kept excess loads outside the open window.
     #[serde(default)]
     extra_other_loads: u64,
@@ -1010,6 +1019,7 @@ pub(super) fn heap(records: &[Record]) -> usize {
     let mut bytes = std::mem::size_of_val(records);
     for r in records {
         bytes += r.next_model.as_deref().map_or(0, str::len);
+        bytes += r.starts.heap_bytes();
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
     }
@@ -1053,6 +1063,7 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
         r.limit = None;
         r.window = None;
     }
+    r.starts.retain(r.window.as_deref(), &r.units);
     true
 }
 
@@ -1097,6 +1108,7 @@ impl Record {
             for (_, sums) in self.units.values_mut() {
                 *sums = projected_sums(sums, gate.claude, true, true);
             }
+            self.starts.hide_names();
             self.withheld = true;
         }
         self.labels_on_since = stamp;
@@ -1209,6 +1221,7 @@ impl Index {
                 next_model: None,
                 turn_model_missing: false,
                 window: from_zero.then(Box::default),
+                starts: Saved::default(),
                 extra_other_loads: 0,
                 units: BTreeMap::new(),
                 floor: 0,
@@ -1259,9 +1272,16 @@ impl LineSink<'_> {
         state: &'a mut ParseState,
         copied: bool,
     ) -> Option<&'a mut Window> {
-        let r = state.counts.last_mut()?;
+        self.start_counter(&mut state.counts, copied)?.1
+    }
+    pub(super) fn start_counter<'a>(
+        &self,
+        records: &'a mut [Record],
+        copied: bool,
+    ) -> Option<(&'a mut Saved, Option<&'a mut Window>)> {
+        let r = records.last_mut()?;
         (!copied && r.limit.is_some()).then_some(())?;
-        r.window.as_deref_mut()
+        Some((&mut r.starts, r.window.as_deref_mut()))
     }
     /// Weighs the text a read still holds, before its state is saved.
     pub(super) fn settle_text(&mut self, state: &mut ParseState) {
@@ -1451,6 +1471,7 @@ impl Gate {
                 }
                 true
             });
+            r.starts.retain(r.window.as_deref(), &r.units);
         }
     }
 }

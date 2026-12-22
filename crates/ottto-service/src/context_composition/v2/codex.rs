@@ -20,6 +20,7 @@ use super::decode::{
     SessionMetaView,
 };
 use super::file::{result_key, tool_list, LineSink, Source};
+use super::window_start::codex::Input;
 use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
@@ -186,8 +187,13 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
     if codex_never_counted(line) {
         out.stats.prefix_skipped += 1;
-        if !state.counts.is_empty() && codex_usage_record(line) {
-            usage_record(out, state, line);
+        if !state.counts.is_empty()
+            && (codex_usage_record(line)
+                || out
+                    .start_counter(&mut state.counts, false)
+                    .is_some_and(|(starts, _)| starts.waiting()))
+        {
+            skipped_record(out, state, line);
         }
         return;
     }
@@ -231,6 +237,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         let copied = is_copied(state.copied, view.ordinal);
         out.compacted(state, copied, None, ts_ms);
     }
+    if let Some(kind @ ("session_meta" | "response_item" | "compacted")) = line_type.as_deref() {
+        let copied = is_copied(state.copied, view.ordinal);
+        start_line(out, state, copied, kind, view.payload, ts);
+    }
     let payload_owned: Option<String>;
     let payload: Option<CodexPayload> = match view.payload.text() {
         Some(payload_text) if view.payload.is_object() => {
@@ -248,6 +258,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             out.stats.unanswered_calls += state.close_calls();
             let copied = is_copied(state.copied, view.ordinal);
             out.compacted(state, copied, None, ts_ms);
+            if let Some((starts, _)) = out.start_counter(&mut state.counts, copied) {
+                starts.compacted(None);
+            }
         }
         return;
     }
@@ -284,14 +297,12 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let model = state.counts.last().and_then(|r| r.next_model.clone());
     // An event repeats what a response item already said.
     let reply_line = counting && line_type.as_deref() != Some("event_msg");
+    // A late type field can put a usage record past the line-head check.
+    if line_type.as_deref() == Some("token_usage_record") {
+        usage_record(out, state, copied, ts_ms, view.payload);
+    }
     if let Some(w) = out.counter(state, copied) {
         w.note_time(ts_ms);
-        // A late type field can put a usage record past the line-head check.
-        if line_type.as_deref() == Some("token_usage_record")
-            && let Some(usage) = usage(view.payload)
-        {
-            reply(w, ts_ms, model.as_deref()).measured(usage);
-        }
         if compacted {
             let history = payload.replacement_history.elements().unwrap_or_default();
             tool_list(w, history, labels, Source::Codex);
@@ -628,8 +639,57 @@ fn is_copied(mode: CopiedMode, ordinal: Raw) -> bool {
     }
 }
 
-/// Read the measurement even when the daily reader skips the line by prefix.
-fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
+fn start_line(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    copied: bool,
+    kind: &str,
+    raw: Raw,
+    ts: Option<time::OffsetDateTime>,
+) {
+    let Some((starts, Some(window))) = out.start_counter(&mut state.counts, copied) else {
+        return;
+    };
+    if kind == "session_meta" {
+        if !window.divides_next()
+            && state.own_lines == 0
+            && state.copied_lines == 0
+            && !state.request1_closed
+        {
+            // Only the outer header may open a session start.
+            starts.first(raw);
+        }
+        return;
+    }
+    if kind != "compacted" && !starts.waiting() {
+        return;
+    }
+    let author = if state.agent_author {
+        Author::Agent
+    } else {
+        Author::You
+    };
+    let images = image_rule(out, state, copied);
+    let ctx = out.ctx(state, state.cwd.as_deref().map(Path::new), false, author);
+    let labels = out.counter_labels(state, ts);
+    let input = Input {
+        ctx,
+        images,
+        labels,
+        agent_path: state.agent_path.as_deref(),
+    };
+    if let Some((starts, _)) = out.start_counter(&mut state.counts, copied) {
+        if kind == "compacted" {
+            starts.compacted(Some((raw, &input)));
+        } else {
+            starts.observe(raw, &input);
+        }
+    }
+}
+
+/// Prefix-skipped reasoning still closes a pending start. Usage follows
+/// exactly the same acceptance path regardless of field order.
+fn skipped_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     let Ok(text) = std::str::from_utf8(line) else {
         return;
     };
@@ -642,18 +702,42 @@ fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     if out.before_import(ts) {
         return;
     }
-    let ts_ms = ts.and_then(line_timestamp_ms);
+    match view.kind.str().as_deref() {
+        Some("response_item") => start_line(out, state, copied, "response_item", view.payload, ts),
+        Some("token_usage_record") => usage_record(
+            out,
+            state,
+            copied,
+            ts.and_then(line_timestamp_ms),
+            view.payload,
+        ),
+        _ => {}
+    }
+}
+
+fn usage_record(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    copied: bool,
+    ts_ms: Option<i64>,
+    payload: Raw,
+) {
     let model = state.counts.last().and_then(|r| r.next_model.clone());
-    if let Some(w) = out.counter(state, copied) {
+    let Some((starts, window)) = out.start_counter(&mut state.counts, copied) else {
+        return;
+    };
+    let value = payload.value().unwrap_or_default();
+    starts.receipt(&value);
+    if let Some(w) = window {
         w.note_time(ts_ms);
-        if let Some(usage) = usage(view.payload) {
+        if let Some(usage) = usage(&value) {
             reply(w, ts_ms, model.as_deref()).measured(usage);
+            starts.measured(w);
         }
     }
 }
 
-fn usage(payload: Raw) -> Option<Usage> {
-    let value = payload.value()?;
+fn usage(value: &Value) -> Option<Usage> {
     let usage = value.get("usage")?.as_object()?;
     let number = |key: &str| usage.get(key).and_then(Value::as_u64);
     let input = number("input_tokens");
