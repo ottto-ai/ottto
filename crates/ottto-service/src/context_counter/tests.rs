@@ -898,6 +898,7 @@ fn held_text_follows_its_step_is_bounded_and_falls_back_to_length() {
     assert_eq!(day.cells(1, &b, &None)[TOKENS], 10);
     assert_eq!(w.held.len(), 1);
     assert!(!format!("{w:?}").contains("\"x\""));
+    assert!(!json!(w).to_string().contains("\"x\""));
 
     w.entered_weighted(b.clone(), 30, 30);
     w.reply_starts(None, None);
@@ -907,9 +908,21 @@ fn held_text_follows_its_step_is_bounded_and_falls_back_to_length() {
     assert_eq!(day.cells(1, &b, &None)[TOKENS], 30);
 
     w.entered_weighted(a.clone(), 1, 1);
-    w.hold_text(&a, 1, text(HELD_BYTES), slow_weight);
+    let most = HELD_BYTES - 2 * HELD_ITEM - 2 * HELD_PART;
+    w.hold_text(&a, 1, text(most), slow_weight);
     assert_eq!(w.held.len(), 1);
     w.entered_weighted(b.clone(), 1, 1);
     w.hold_text(&b, 1, text(1), slow_weight);
     assert!(w.held.is_empty(), "over the bound: weighed on arrival");
+
+    // Entries count too: tiny and empty texts cannot pile up.
+    for n in 0..4 * HELD_BYTES / HELD_ITEM {
+        w.entered_weighted(a.clone(), 1, 1);
+        w.hold_text(&a, 1, text(n % 2), slow_weight);
+        assert!(w.held.len() * HELD_ITEM < HELD_BYTES);
+        let bytes = w.held.iter().map(|held| held.text.bytes()).sum::<usize>();
+        assert_eq!(w.held_bytes, bytes);
+    }
+    w.settle();
+    assert_eq!(w.held_bytes, 0);
 }

@@ -10,7 +10,7 @@
 
 use super::super::image_size::{ImageRule, Images};
 use super::super::measure::python_json_dumps;
-use crate::context_counter::HELD_BYTES;
+use crate::context_counter::{HELD_BYTES, HELD_PART};
 use crate::start_token_meter::count_claude;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -447,7 +447,8 @@ pub(super) enum Visible {
     /// Only the length is known.
     #[default]
     Length,
-    /// Not counted yet, and its bytes: at most [`HELD_BYTES`].
+    /// Not counted yet, and its bytes with [`HELD_PART`] for each part: at
+    /// most [`HELD_BYTES`].
     Held(Vec<Box<str>>, usize),
     /// Too long to hold, so counted on arrival.
     Counted(u64),
@@ -482,9 +483,9 @@ impl Joined {
     pub(super) fn push(&mut self, text: &str) {
         let visible = match std::mem::take(&mut self.visible) {
             Visible::Length => None,
-            Visible::Held(mut parts, bytes) if bytes + text.len() <= HELD_BYTES => {
+            Visible::Held(mut parts, bytes) if bytes + HELD_PART + text.len() <= HELD_BYTES => {
                 parts.push(text.into());
-                Some(Visible::Held(parts, bytes + text.len()))
+                Some(Visible::Held(parts, bytes + HELD_PART + text.len()))
             }
             Visible::Held(parts, _) => count_parts(&parts)
                 .and_then(|sum| Some(sum.saturating_add(count_claude(text)?)))
