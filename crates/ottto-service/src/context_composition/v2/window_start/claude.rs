@@ -846,3 +846,6 @@ fn identifier(row: &str) -> bool {
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
 }
+
+#[cfg(test)]
+mod tests;
