@@ -135,6 +135,16 @@ class ServiceCaps(unittest.TestCase):
         self.check("Caps: none new", status=0)
         self.check(ROW.replace("display", "drops"))
 
+    def test_window_names_that_are_not_limits(self):
+        """[regress] A context window's name list or file name is quiet. A row window is not."""
+        quiet = 'const WINDOW_BUILTINS: &str = "a";\nconst WINDOW_LOCK_FILE_NAME: &str = "b";\n'
+        self.revisions({}, {FILE: quiet})
+        self.check(status=0)
+        self.head = self.repo.commit({FILE: quiet + "const ROW_WINDOW: usize = 5;\nconst MAX_WINDOW_NAME: usize = 9;\n"})
+        output = self.check()
+        self.assertIn(f"{FILE}:3: ROW_WINDOW", output)
+        self.assertIn(f"{FILE}:4: MAX_WINDOW_NAME", output)
+
     def test_split_moves_only_existing_sites(self):
         """[behaviour] A split carries existing bounds with it. A new one still needs review."""
         moved = f"{SRC}/rows.rs"

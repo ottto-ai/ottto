@@ -19,7 +19,8 @@ from pathlib import Path
 import rust_source_tree as rust
 from check_source_layout import CRATE, SCOPE_DIR, is_test_file
 
-NAME = re.compile(r"MAX|LIMIT|BUDGET|WINDOW|TRUNCAT|(?:^|_)CAP(?:_|$)")
+# A context window's name lists and file names are not limits.
+NAME = re.compile(r"MAX|LIMIT|BUDGET|WINDOW(?!\w*_(?:BUILTINS|NAME)$)|TRUNCAT|(?:^|_)CAP(?:_|$)")
 SQL = re.compile(r"\bLIMIT\s+([0-9]+)\b", re.I)
 ROW = re.compile(r"Caps:\s+(\S+)\s*\|\s*(pacing|wire|safety|display|nonlimit|drops)\s*\|\s*(\S.*)")
 
