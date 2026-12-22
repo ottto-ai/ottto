@@ -3,6 +3,8 @@
 use crate::composition_kinds::{split_tokens, Part};
 use std::collections::HashMap;
 
+pub(super) mod codex;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Group {
     FixedFront,
