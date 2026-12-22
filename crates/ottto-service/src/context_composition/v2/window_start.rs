@@ -3,6 +3,7 @@
 use crate::composition_kinds::{names, split_tokens, Part};
 use std::collections::HashMap;
 
+pub(super) mod claude;
 pub(super) mod codex;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
