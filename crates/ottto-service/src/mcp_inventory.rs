@@ -1206,7 +1206,10 @@ fn toml_edit_value_to_json(value: &toml_edit::Value) -> Option<Value> {
     }
 }
 
+mod grant_wait;
+use grant_wait::InventoryOutcome;
 mod managed_policy;
+pub(crate) mod plugin_origin;
 mod project_config;
 pub(crate) mod tool_catalog;
 
@@ -2284,7 +2287,7 @@ fn inventory_harvest_enabled(hint: &ActivityHintResponse) -> bool {
 // Scheduler + per-source harvest
 // ---------------------------------------------------------------------------
 
-/// Spawn the configured-MCP harvest loop: run-at-start, then every 6 h.
+/// Spawn the configured-MCP harvest loop: hourly until connected, then every 6 h.
 ///
 /// Independent of the 5-minute snapshot sync (see `MCP_HARVEST_INTERVAL`).
 /// Gating is implicit and safe: harvest only runs for sources the relay device
@@ -2299,14 +2302,9 @@ fn spawn_inventory_sync(feed: Option<Arc<CodexVersionFeed>>) -> Result<()> {
     std::thread::Builder::new()
         .name("ottto-mcp-inventory-sync".to_string())
         .spawn(move || loop {
-            if let Err(error) = harvest_all_once(&home, &support_dir, feed.as_deref()) {
-                eprintln!(
-                    "mcp inventory harvest skipped: {}",
-                    crate::snapshot_sync::safe_error(&error)
-                );
-            }
+            let interval = grant_wait::harvest_once(&home, &support_dir, feed.as_deref());
             project_config::log_refused();
-            std::thread::sleep(MCP_HARVEST_INTERVAL);
+            std::thread::sleep(interval);
         })
         .map_err(|error| anyhow!("spawn mcp inventory sync: {error}"))?;
     Ok(())
@@ -2317,17 +2315,22 @@ fn harvest_all_once(
     home: &Path,
     support_dir: &Path,
     feed: Option<&CodexVersionFeed>,
-) -> Result<()> {
+    devices: &ottto_core::FileDeviceStore,
+    credentials: impl FnOnce() -> Result<(LocalDeviceBinding, String)>,
+) -> Result<InventoryOutcome> {
     let _stage = StageWindow::begin("unknown", "offpass_mcp_inventory");
     // Local kill-switch: a user can disable the harvest on their own machine
     // (independent of the org setting) by setting `OTTTO_MCP_HARVEST_DISABLED` or
     // dropping `<support>/mcp_inventory/disabled`. Checked first, so a disabled
     // machine does nothing — no credentials read, no network.
     if local_harvest_disabled(support_dir) {
-        return tool_catalog::stop_for_kill_switch(support_dir);
+        tool_catalog::stop_for_kill_switch(support_dir)?;
+        return Ok(InventoryOutcome::Complete);
     }
-    let _catalog_pass = tool_catalog::begin_pass(support_dir); // before the credentials
-    let (device, device_secret) = load_snapshot_device_credentials()?;
+    let _catalog_pass = tool_catalog::begin_pass(support_dir);
+    let Some((device, device_secret)) = grant_wait::granted_device(devices, credentials)? else {
+        return Ok(InventoryOutcome::WaitingForGrant);
+    };
     let Some(machine_id) = crate::snapshot_sync::snapshot_machine_id(&device)? else {
         return Err(anyhow!("machine identity is missing"));
     };
@@ -2365,7 +2368,7 @@ fn harvest_all_once(
             failed.len()
         ));
     }
-    Ok(())
+    Ok(InventoryOutcome::Complete)
 }
 
 /// Harvest + (conditionally) upload the configured-MCP inventory for one agent
@@ -2737,7 +2740,7 @@ mod tests {
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 0);
     }
 
-    fn test_home(name: &str) -> PathBuf {
+    pub(super) fn test_home(name: &str) -> PathBuf {
         let counter = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir()
             .join("ottto-mcp-inventory-tests")

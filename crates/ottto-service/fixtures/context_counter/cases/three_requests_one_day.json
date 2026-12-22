@@ -1,0 +1,226 @@
+{
+ "format": 1,
+ "counting_version": 1,
+ "about": "Three requests on one day: a result, the text of its call, a reply, thinking, and growth nothing explains. Every step has one key, so every placed token is exact. The result's length 40 is capped at its step's growth, 35.",
+ "events": [
+  {
+   "entered": [
+    [
+     "by_you",
+     null,
+     null,
+     null
+    ],
+    10
+   ]
+  },
+  {
+   "reply": [
+    1797501600000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    100,
+    20,
+    5
+   ]
+  },
+  {
+   "tool_result": [
+    [
+     [
+      [
+       "file_tool",
+       "Read",
+       null,
+       "none"
+      ],
+      40
+     ]
+    ],
+    "ok",
+    null,
+    false,
+    0
+   ]
+  },
+  {
+   "reply_item": [
+    [
+     "tool_call_text",
+     "Read",
+     null,
+     null
+    ],
+    3
+   ]
+  },
+  {
+   "reply": [
+    1797501610000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    135,
+    10,
+    null
+   ]
+  },
+  {
+   "reply_item": [
+    [
+     "reply_text",
+     null,
+     null,
+     null
+    ],
+    2
+   ]
+  },
+  {
+   "reply": [
+    1797501620000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    150,
+    null,
+    null
+   ]
+  },
+  "close"
+ ],
+ "expect": {
+  "units": [
+   {
+    "day": "2026-12-17",
+    "requests": 3,
+    "unmeasured_requests": 0,
+    "windows_started": 1,
+    "start_input_sum": 100,
+    "compactions": 0,
+    "compaction_input_sum": 0,
+    "unplaced_tokens": 5,
+    "removed_tokens": 0,
+    "suspect_requests": 0,
+    "rows": [
+     [
+      "by_you",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      0,
+      10,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      0
+     ],
+     [
+      "file_tool",
+      "Read",
+      null,
+      "none",
+      "model-a",
+      1,
+      15,
+      35,
+      15,
+      0,
+      0,
+      0,
+      0,
+      2,
+      1797501600000,
+      15
+     ],
+     [
+      "opening",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      100,
+      0,
+      200,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      100
+     ],
+     [
+      "reply_text",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      10,
+      2,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      10
+     ],
+     [
+      "thinking",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      5,
+      0,
+      5,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      5
+     ],
+     [
+      "tool_call_text",
+      "Read",
+      null,
+      null,
+      "model-a",
+      0,
+      15,
+      3,
+      15,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      15
+     ]
+    ],
+    "tools": []
+   }
+  ]
+ }
+}

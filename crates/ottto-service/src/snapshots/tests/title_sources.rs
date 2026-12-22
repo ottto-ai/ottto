@@ -106,3 +106,23 @@ fn claude_latest_valid_custom_title_beats_generated_and_automatic_desktop_names(
     assert_eq!(wire["session_display_name"], "Paper crane");
     assert_eq!(wire["session_display_name_source"], "custom_title");
 }
+
+#[test]
+fn codex_parser_ignores_function_call_names_as_titles() {
+    let item = parse_one_codex_jsonl(
+        "codex-tool-name",
+        concat!(
+            "{\"timestamp\":\"2026-05-14T09:19:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019e2523-aa35-7b62-a712-00c2a0fea2ff\"}}\n",
+            "{\"timestamp\":\"2026-05-14T09:20:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"call-1\",\"arguments\":\"{}\"}}\n",
+            "{\"timestamp\":\"2026-05-14T09:21:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"write_stdin\",\"call_id\":\"call-2\",\"arguments\":\"{}\"}}\n",
+            "{\"timestamp\":\"2026-05-14T09:22:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":40,\"output_tokens\":25,\"request_count\":3},\"model\":\"gpt-5.5\"}}}\n"
+        ),
+        "2026-05-14T09:23:00Z",
+        "file-fingerprint".to_string(),
+    );
+
+    assert_eq!(item.session_display_name, None);
+    assert_eq!(item.session_display_name_source, None);
+    assert_eq!(item.input_tokens, 100);
+    assert_eq!(item.model_usage[0].model, "gpt-5.5");
+}

@@ -15,6 +15,9 @@ impl OwnedSourceScan {
     ) {
         #[cfg(test)]
         twin_diagnostics::event(&candidate.path, || "candidate dequeued".into());
+        if self.index.admission.excluded(&candidate.path) {
+            return;
+        }
         // Pulled/forced candidates obey the same walk's growth fence.
         if self.index.traversal.as_ref().is_some_and(|walk| {
             walk.residue
@@ -772,7 +775,7 @@ impl OwnedSourceScan {
                 }
             }
         }
-        if self.source == SnapshotSource::ClaudeCode
+        if self.source.retains_growth_debt()
             && file_sampling.is_none()
             && !sampled_audit::growth_read_admitted(
                 &mut self.index,
@@ -952,6 +955,7 @@ impl OwnedSourceScan {
                             && claude_request_census::held_candidates(main, record.request_hashes())
                                 .next()
                                 .is_some()
+                            && !self.index.unavailable(key)
                             && Path::new(key).is_file()
                     });
                 mains.map(|(key, _)| key.clone()).collect()
@@ -977,6 +981,7 @@ impl OwnedSourceScan {
                             && claude_request_census::held_candidates(twin, record.request_hashes())
                                 .next()
                                 .is_some()
+                            && !self.index.unavailable(key)
                             && Path::new(key).is_file()
                     });
                 twins.map(|(key, _)| key.clone()).collect()

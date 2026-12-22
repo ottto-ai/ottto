@@ -50,6 +50,30 @@ const PROVIDER_AGENT_KINDS: [&str; 10] = [
 ];
 /// Codex's built-in subagent roles.
 const PROVIDER_AGENT_ROLES: [&str; 3] = ["default", "explorer", "worker"];
+/// Fixed product tool names that may be sent without readable labels.
+pub(crate) const WINDOW_BUILTINS: &str =
+    "Agent Artifact ArtifactCheck ArtifactComments ArtifactData AskUserQuestion Bash BashOutput \
+    CronCreate CronDelete CronList DesignSync Edit EnterPlanMode EnterWorktree ExitPlanMode \
+    ExitWorktree FetchInboxMessage Glob Grep KillShell LS LSP ListAgents ListMcpResourcesTool \
+    ListPlugins ListSkills McpTaskCheck Mermaid Monitor MultiEdit NotebookEdit NotebookRead \
+    PublishPlugin PushNotification Read ReadMcpResourceTool ReadNotifications RemoteTrigger \
+    ReportFindings ScheduleWakeup SearchPlugins SearchSkills SendMessage SendUserFile \
+    ShareOnboardingGuide Skill SlashCommand SubagentHandback SuggestPluginInstall SuggestSkills \
+    Task TaskCreate TaskGet TaskList TaskOutput TaskStop TaskUpdate TodoWrite ToolSearch WebFetch \
+    WebSearch Workflow Write apply_patch bash close_agent computer container.exec exec exec_command \
+    fetch followup_task image_query interrupt_agent kill kill_command list_agents local_shell \
+    read read_file read_stdout request_user_input_async resume_agent run_command search_query \
+    send_input send_message send_message_to_user_async shell shell_command sleep spawn_agent \
+    update_plan view view_image wait wait_agent web.run web.search web_fetch web_search \
+    write_stdin";
+
+pub(crate) fn withheld_window_tool(name: &str) -> &'static str {
+    WINDOW_BUILTINS
+        .split_ascii_whitespace()
+        .find(|&tool| tool == name)
+        .unwrap_or("other")
+}
+
 /// `names_withheld_contract` from a server that accepts the withheld totals. Its
 /// request schemas refuse unknown fields, so nothing else may send them.
 const NAMES_WITHHELD_CONTRACT: &str = "v1";
@@ -301,6 +325,7 @@ pub(crate) fn apply_upload_policy_with_scheduler_labels(
     host_dispatch_supported: bool,
 ) {
     let scheduler_labels = policy.scheduler_labels(receiver_supports);
+    let mut origins = None;
     let mut links_over_limit = 0_u64;
     for item in snapshots {
         let mut fingerprint_needs_refresh =
@@ -325,8 +350,27 @@ pub(crate) fn apply_upload_policy_with_scheduler_labels(
         {
             item.session_start = None;
         }
+        if let Some(start) = item.session_start.as_mut() {
+            start.apply_instruction_policy(source.missing_instruction_files());
+        }
         if !policy.names() {
             fingerprint_needs_refresh |= hide_names(item);
+        } else if let Some(rows) = item
+            .session_start
+            .as_deref_mut()
+            .and_then(|s| s.start_mcp_servers.as_mut())
+        {
+            for row in rows {
+                if let Some(plugin) = &row.plugin {
+                    let origins = origins.get_or_insert_with(|| {
+                        crate::snapshot_sync::home_dir()
+                            .ok()
+                            .map(|home| crate::mcp_inventory::plugin_origin::Origins::new(&home))
+                            .unwrap_or_default()
+                    });
+                    row.origin = origins.lookup(plugin);
+                }
+            }
         }
         if fingerprint_needs_refresh {
             item.snapshot_fingerprint = snapshot_fingerprint(source, item);

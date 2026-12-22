@@ -626,12 +626,13 @@ impl ClaudeTitleMetadata {
                 index.claude_desktop_title_files.values(),
                 |cli_session_id| {
                     let file_name = format!("{cli_session_id}.jsonl");
-                    claude_transcript_live_window(index.files.keys().map(Path::new).filter(
-                        |path| {
+                    claude_transcript_live_window(
+                        index,
+                        index.files.keys().map(Path::new).filter(|path| {
                             path.file_name().and_then(|name| name.to_str())
                                 == Some(file_name.as_str())
-                        },
-                    ))
+                        }),
+                    )
                 },
             );
         }
@@ -790,11 +791,14 @@ fn claude_desktop_spawn_lineage<'a>(
 /// The live window across every indexed transcript file of one session, or
 /// None when there is none or any of them cannot be dated.
 fn claude_transcript_live_window<'p>(
+    index: &ScanIndex,
     paths: impl Iterator<Item = &'p Path>,
 ) -> Option<ClaudeTranscriptLiveWindow> {
     let mut union: Option<ClaudeTranscriptLiveWindow> = None;
     for path in paths {
-        let window = claude_transcript_file_live_window(path)?;
+        let window = index
+            .admission
+            .probe(path, claude_transcript_file_live_window)??;
         union = Some(match union {
             None => window,
             Some(union) => ClaudeTranscriptLiveWindow {

@@ -268,8 +268,9 @@ fn schedule_claude_twins(
     // child, an unidentified twin, a changed or unverified other home)
     // forces the whole family, and so does any other forced cause.
     let settled = |key: &String| {
-        let path = Path::new(key);
-        std::fs::metadata(path).is_ok_and(|meta| index.listing_unchanged(path, &meta))
+        index.admission.probe(Path::new(key), |path| {
+            std::fs::metadata(path).is_ok_and(|meta| index.listing_unchanged(path, &meta))
+        }) == Some(true)
     };
     let mut scoped = BTreeMap::new();
     let mut seeds = Vec::new();
@@ -355,7 +356,9 @@ fn pull_in_forced_families(
     .into_iter()
     .inspect(|_| crate::local_resource_diagnostics::forced_family_member_pulled())
     .chain(schedule.root_homes.iter().map(PathBuf::from))
-    .filter(|path| !already_identified.contains(&local_index_key(path)))
+    .filter(|path| {
+        !index.admission.excluded(path) && !already_identified.contains(&local_index_key(path))
+    })
     .collect::<BTreeSet<_>>();
     if let Some(traversal) = index.traversal.as_mut() {
         traversal.pending_candidates.retain(|pending| {
@@ -424,6 +427,7 @@ pub(crate) struct OwnedSourceScan {
     pub(in crate::snapshots) discovered_file_count: usize,
     pub(in crate::snapshots) census_unix_seconds: Option<u64>,
     pub(in crate::snapshots) census: ScanCensus,
+    folders: crate::snapshot_roots::folders::Page,
     pub(in crate::snapshots) snapshots: Vec<SnapshotItem>,
     pub(in crate::snapshots) scanned_file_count: usize,
     pub(in crate::snapshots) scanned_session_count: usize,
@@ -509,6 +513,19 @@ pub(crate) enum OwnedSourceScanStep {
 }
 
 impl OwnedSourceScan {
+    pub(crate) fn with_folders(
+        mut self,
+        home: &Path,
+        roots: &[PathBuf],
+        hint: &crate::snapshot_client::ActivityHintResponse,
+    ) -> Self {
+        if hint.config_root_enabled && hint.source == self.source.api_slug() {
+            self.folders = crate::snapshot_roots::folders::Page::capture(self.source, home, roots)
+                .unwrap_or_default();
+        }
+        self
+    }
+
     #[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
     pub(crate) fn new(
         source: SnapshotSource,
@@ -661,6 +678,7 @@ impl OwnedSourceScan {
             semantic_noop_count: 0,
             history_upgrade: HistoryPage::with_twin_groups(Default::default(), BTreeSet::new()),
             residue_index_keys: Default::default(),
+            folders: Default::default(),
             newer_build_held: Default::default(),
             settled_residue_index_keys: Default::default(),
             pending_finalization: Vec::new(),
@@ -803,8 +821,7 @@ impl OwnedSourceScan {
         }
         let progress =
             ensure_bounded_traversal(source, roots, index, collected_at, backfill_window_days);
-        let growth_active =
-            source == SnapshotSource::ClaudeCode && sampled_audit::growth_active(index);
+        let growth_active = source.retains_growth_debt() && sampled_audit::growth_active(index);
         if growth_active {
             sampled_audit::prune_growth_retention(index, sampled_scan::now_seconds());
         }
@@ -877,6 +894,15 @@ impl OwnedSourceScan {
             sampled_audit::expired_growth_claims(source, index, sampled_scan::now_seconds());
         #[cfg(test)]
         trace_projection::permute_candidates(index.traversal.as_mut().expect("traversal"));
+        if index.admission.has_exclusions() {
+            let scope = &index.admission;
+            index
+                .traversal
+                .as_mut()
+                .expect("traversal")
+                .pending_candidates
+                .retain(|c| !scope.excluded(&c.path));
+        }
         let tier_gate = TierGate::new(source, index);
         let mut selection_traversal = index.traversal.take().expect("traversal initialized");
         let traversal = &mut selection_traversal;
@@ -1481,6 +1507,7 @@ impl OwnedSourceScan {
             )
             .with_forced_pending(forced_pending_entries),
             residue_index_keys,
+            folders: Default::default(),
             newer_build_held: BTreeSet::new(),
             settled_residue_index_keys,
             pending_finalization,

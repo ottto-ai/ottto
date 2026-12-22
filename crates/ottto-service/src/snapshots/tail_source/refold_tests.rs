@@ -53,6 +53,109 @@ fn fresh(route: &Route, path: &Path) -> Vec<SnapshotItem> {
     native.unwrap().snapshots
 }
 
+/// [behaviour] A rewritten boundary keeps its old clock but lands after more
+/// responses. Full and restored reads keep both positions and count it once.
+#[test]
+fn compaction_replays_across_tail_pages() {
+    fn owned(item: &SnapshotItem) -> SnapshotItem {
+        let mut result = item.clone();
+        set_claude_compaction_scalars(
+            &mut result,
+            &item.claude_context_curve_boundaries,
+            item.claude_usage_occurrences.values(),
+            false,
+            |_| true,
+        );
+        result
+    }
+
+    let totals = |row: &SnapshotItem| {
+        [
+            row.compaction_total_pre_tokens,
+            row.compaction_total_post_tokens,
+            row.compaction_total_cumulative_dropped_tokens,
+            row.compaction_total_duration_ms,
+        ]
+    };
+    let at = Some("2026-10-20T10:00:30Z");
+    for (name, timestamp, paired, extra, second_pre, count) in [
+        ("replay", at, false, 0, 900, 1),
+        ("linked", at, true, 0, 900, 1),
+        ("paged", at, false, 64, 900, 65),
+        ("distinct", at, false, 0, 901, 2),
+        ("untimed", None, false, 0, 900, 2),
+    ] {
+        let markers = |pre: u64| {
+            let mut rows = vec![json!({
+                "type":"system", "subtype":"compact_boundary", "uuid":format!("b-{pre}"),
+                "timestamp":timestamp, "compactMetadata":{"preTokens":pre, "postTokens":80,
+                    "cumulativeDroppedTokens":820, "durationMs":17}
+            })
+            .to_string()];
+            if paired {
+                rows.push(
+                    json!({
+                        "type":"user", "isCompactSummary":true, "parentUuid":"b-900",
+                        "uuid":"summary", "timestamp":"2026-10-20T10:00:31Z"
+                    })
+                    .to_string(),
+                );
+            }
+            rows
+        };
+        // lines adds one other boundary per four responses. The paged case
+        // stores the original on page one and a replay on page two.
+        let mut prefix = lines(2 + 4 * extra);
+        prefix.splice(2..2, markers(900));
+        let mut route = route();
+        let (_, control) = route.complete("control.jsonl", &prefix, None, |_| {});
+        let original = owned(&control.unwrap().snapshots[0]);
+        let expected = if second_pre == 901 {
+            [1801, 160, 1640, 34].map(Some)
+        } else {
+            totals(&original)
+        };
+        if extra > 0 {
+            prefix.extend(markers(900));
+        }
+        let (path, key) = super::tests::committed_lines(&mut route, "a.jsonl", &prefix);
+        let appended = markers(second_pre);
+        let suffix = appended.join("\n") + "\n";
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(suffix.as_bytes())
+            .unwrap();
+        let (restored, bytes) = stored_finish(&route, &path, &key);
+        assert_eq!(bytes, suffix.len() as u64, "{name}");
+        let full = fresh(&route, &path);
+        assert_eq!(wire(&restored), wire(&full), "{name}");
+        for item in [&full[0], &restored[0]] {
+            let folded = owned(item);
+            assert_eq!(
+                folded.compaction_events, original.compaction_events,
+                "{name}"
+            );
+            assert_eq!(
+                folded.claude_context_curve_boundaries.len(),
+                original.claude_context_curve_boundaries.len()
+                    + usize::from(extra > 0)
+                    + appended.len(),
+                "{name}"
+            );
+            for result in [item, &folded] {
+                assert_eq!(
+                    result.compaction_timestamps, original.compaction_timestamps,
+                    "{name}"
+                );
+                assert_eq!(result.compaction_count, Some(count), "{name}");
+                assert_eq!(totals(result), expected, "{name}");
+            }
+        }
+    }
+}
+
 /// [money] Golden: every selection that continues an unchanged
 /// file from stored state reads no transcript byte, and its wire bodies and
 /// envelopes equal a fresh native read's, byte for byte. A grown file selected

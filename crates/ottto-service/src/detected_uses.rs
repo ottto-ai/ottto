@@ -520,6 +520,7 @@ mod tests {
             request_contributions: Box::new([]),
             cache_observations: None,
             cache_pause_counts: None,
+            context_size_counts: None,
             claude_subagent_builtin: None,
             cache_observations_state: None,
             cache_base_head_etag: None,

@@ -1332,6 +1332,15 @@ class StatusFixtureCatalogTests(unittest.TestCase):
         self.assertEqual(tuple(n for n in registered if n.startswith("claude_status_")),
                          STATUS_FIXTURE_NAMES)
         self.assertEqual(tuple(n for n in registered if not n.startswith("claude_status_")), (
+            "claude_folder_first", "claude_folder_first_control",
+            "claude_folder_copy", "claude_folder_copy_control",
+            "codex_folder_first", "codex_folder_first_control",
+            "codex_folder_creator", "codex_folder_creator_control",
+            "codex_folder_empty", "codex_folder_collision_held", "codex_folder_old_unseen",
+            "codex_folder_process_seen", "claude_folder_duplicate_only",
+            "claude_folder_stopped", "claude_folder_unchanged_readd", "claude_folder_divergent_union",
+            "claude_folder_omit_left_small", "claude_folder_omit_left_large",
+            "claude_folder_omit_right_small", "claude_folder_omit_right_large",
             "claude_bad_record_sibling", "claude_paused_suffix", "codex_bad_record_sibling",
             "claude_witnessed_family_growth", "claude_witness_legacy_owner_root",
             "claude_listed_witness_placement",

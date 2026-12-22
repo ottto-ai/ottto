@@ -202,13 +202,63 @@ pub(crate) fn classify_shell(script: &str, cwd: Option<&Path>) -> Vec<ShellSegme
     let mut state = EvalState {
         base: cwd.map(|cwd| normalize_lexically(&cwd.to_string_lossy())),
         vars: Vec::new(),
+        naming: None,
     };
     let mut out = Vec::new();
     eval_script(script, &mut state, &mut out, 0);
     out
 }
 
+/// Only the naming pass unwraps additional commands. Classification keeps
+/// its own wrapper rules and does no name lookup.
+#[derive(Default)]
+struct Naming {
+    stage: Option<&'static str>,
+    names: Vec<&'static str>,
+    /// Strip a leading `rtk` (the naming pass). Without it the names ride on
+    /// the classification pass, which keeps `rtk` and notes that it saw one.
+    strip_rtk: bool,
+    saw_rtk: bool,
+}
+
+pub(super) fn command_names(script: &str) -> Vec<&'static str> {
+    let mut state = EvalState {
+        base: None,
+        vars: Vec::new(),
+        naming: Some(Naming {
+            strip_rtk: true,
+            ..Naming::default()
+        }),
+    };
+    eval_script(script, &mut state, &mut Vec::new(), 0);
+    state.naming.unwrap().names
+}
+
+/// `classify_shell(script, cwd)` and `command_names(script)` from one pass.
+/// The two passes differ only where the naming pass strips `rtk` (the folder
+/// changes paths, never names), so a script with one is named in its own pass.
+pub(crate) fn classify_and_name(
+    script: &str,
+    cwd: Option<&Path>,
+) -> (Vec<ShellSegment>, Vec<&'static str>) {
+    let mut state = EvalState {
+        base: cwd.map(|cwd| normalize_lexically(&cwd.to_string_lossy())),
+        vars: Vec::new(),
+        naming: Some(Naming::default()),
+    };
+    let mut out = Vec::new();
+    eval_script(script, &mut state, &mut out, 0);
+    let naming = state.naming.unwrap();
+    let names = if naming.saw_rtk {
+        command_names(script)
+    } else {
+        naming.names
+    };
+    (out, names)
+}
+
 struct EvalState {
+    naming: Option<Naming>,
     /// The folder relative paths join to; `None` when unknown.
     base: Option<String>,
     vars: Vec<(String, String)>,
@@ -639,6 +689,12 @@ fn eval_pipeline(
     let mut prints = false;
     for (index, stage) in stages.into_iter().enumerate() {
         let stage = eval_command(stage, index, state, depth);
+        if let Some(naming) = &mut state.naming {
+            let name = naming.stage.take();
+            if !matches!(stage, Stage::Silent) || name == Some("cat") {
+                naming.names.extend(name);
+            }
+        }
         prints |= !matches!(stage, Stage::Silent);
         match stage {
             Stage::Silent | Stage::Filter => {}
@@ -894,10 +950,24 @@ fn eval_words(
     state: &mut EvalState,
     depth: u8,
 ) -> Stage {
+    let mut words = words;
+    while let Some(naming) = &mut state.naming
+        && words.len() > 1
+        && program_name(&words[0].text) == "rtk"
+    {
+        if !naming.strip_rtk {
+            naming.saw_rtk = true;
+            break;
+        }
+        words = &words[1..];
+    }
     let Some(first) = words.first() else {
         return Stage::Silent;
     };
     let program = program_name(&first.text);
+    if let Some(naming) = &mut state.naming {
+        naming.stage = Some(super::names::fixed_command(program, None));
+    }
     let args = &words[1..];
     let rest_after = |skip: usize| &words[skip.min(words.len())..];
     match program {
@@ -1045,9 +1115,19 @@ fn eval_words(
             let mut nested = EvalState {
                 base: state.base.clone(),
                 vars: state.vars.clone(),
+                naming: state.naming.as_ref().map(|naming| Naming {
+                    strip_rtk: naming.strip_rtk,
+                    ..Naming::default()
+                }),
             };
             let mut segments = Vec::new();
             eval_script(&script, &mut nested, &mut segments, depth + 1);
+            if let Some(naming) = &mut state.naming {
+                let nested = nested.naming.unwrap();
+                naming.stage = None;
+                naming.saw_rtk |= nested.saw_rtk;
+                naming.names.extend(nested.names);
+            }
             return Stage::Nested(segments);
         }
         return Stage::Class(class_by_name(program), Vec::new());
@@ -1059,6 +1139,13 @@ fn eval_words(
         return eval_git(args, state);
     }
     if program == "gh" {
+        if let Some(naming) = &mut state.naming {
+            let sub = args.iter().find(|word| !word.text.starts_with('-'));
+            naming.stage = Some(super::names::fixed_command(
+                "gh",
+                sub.map(|w| w.text.as_str()),
+            ));
+        }
         return Stage::Class(ShellClass::Git, Vec::new());
     }
     if SEARCH.contains(&program) {
@@ -1156,6 +1243,9 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
     let Some(subcommand) = args.get(index).map(|word| word.text.as_str()) else {
         return Stage::Class(ShellClass::Git, Vec::new());
     };
+    if let Some(naming) = &mut state.naming {
+        naming.stage = Some(super::names::fixed_command("git", Some(subcommand)));
+    }
     let rest = &args[index + 1..];
     match subcommand {
         "grep" | "ls-files" | "ls-tree" => Stage::Class(ShellClass::Search, Vec::new()),
