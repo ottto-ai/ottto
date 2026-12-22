@@ -377,9 +377,7 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
             if !file_type.is_file() || !transcript_path_admitted(source, &path) {
                 continue;
             }
-            if source == SnapshotSource::ClaudeCode
-                && claude_transcript_excluded_from_snapshots(&path)
-            {
+            if sources::with_codec!(source, S => S::excludes_transcript(&path)) {
                 debt.excluded(&path);
                 continue;
             }
@@ -820,8 +818,7 @@ pub(in crate::snapshots) fn collect_recent_jsonl_files(
         }
         // Claude's Workflow-tool journal is bookkeeping, never a session. Drop
         // it before it can be fingerprinted, indexed, or parsed.
-        if source == SnapshotSource::ClaudeCode && claude_transcript_excluded_from_snapshots(&path)
-        {
+        if sources::with_codec!(source, S => S::excludes_transcript(&path)) {
             continue;
         }
         let metadata = match entry.metadata() {
