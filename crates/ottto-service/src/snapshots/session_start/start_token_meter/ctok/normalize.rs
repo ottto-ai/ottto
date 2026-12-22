@@ -52,53 +52,76 @@ fn newer(c: char) -> bool {
         .is_some_and(|r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]) <= key)
 }
 
+/// Text that cleaning leaves as it is.
+fn plain(text: &str) -> bool {
+    text.bytes()
+        .all(|b| matches!(b, b'\t' | b'\n' | b' '..=b'~'))
+}
+
 pub(super) fn prepare(text: &str) -> Cow<'_, str> {
     let raw = namespaces(text);
-    if raw
-        .bytes()
-        .all(|b| matches!(b, b'\t' | b'\n' | b' '..=b'~'))
-    {
+    if plain(&raw) {
         return raw;
     }
     let mut out = String::with_capacity(raw.len());
     let mut thai = false;
-    let mut append = |c: char| {
-        if c.is_control() && !matches!(c, '\0' | '\t' | '\n') {
-            return;
+    let mut rest = &*raw;
+    while !rest.is_empty() {
+        // NFC can change an ASCII character only through a mark right after
+        // it. So it runs on each stretch of other characters, with the one
+        // ASCII character before it, and the rest is copied.
+        let other = rest.bytes().position(|b| !b.is_ascii());
+        let (ascii, tail) = rest.split_at(other.map_or(rest.len(), |i| i.saturating_sub(1)));
+        if plain(ascii) {
+            out.push_str(ascii);
+            thai &= ascii.is_empty();
+        } else {
+            ascii.chars().for_each(|c| append(&mut out, &mut thai, c));
         }
-        let fold = thai && c == '\u{e32}';
-        thai = c == '\u{e4d}';
-        match c {
-            _ if fold => {
-                out.pop();
-                out.push('\u{e33}');
-            }
-            '\u{e000}'..='\u{f8ff}' => (),
-            '\u{fdd0}'..='\u{fdd6}' => {
-                out.push(char::from_u32(c as u32 - 0xfdd0 + 0xe000).unwrap())
-            }
-            '\0'
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}' => out.push(' '),
-            _ => out.push(c),
+        let mut after = tail.char_indices().skip(1);
+        let end = after.find(|(_, c)| c.is_ascii());
+        let (stretch, next) = tail.split_at(end.map_or(tail.len(), |(i, _)| i));
+        let mut start = 0;
+        for (i, c) in stretch
+            .char_indices()
+            .filter(|&(_, c)| !c.is_ascii() && newer(c))
+        {
+            let known = stretch[start..i].nfc();
+            known.for_each(|c| append(&mut out, &mut thai, c));
+            append(&mut out, &mut thai, c);
+            start = i + c.len_utf8();
         }
-    };
-    let mut start = 0;
-    for (i, c) in raw
-        .char_indices()
-        .filter(|&(_, c)| !c.is_ascii() && newer(c))
-    {
-        raw[start..i].nfc().for_each(&mut append);
-        append(c);
-        start = i + c.len_utf8();
+        let known = stretch[start..].nfc();
+        known.for_each(|c| append(&mut out, &mut thai, c));
+        rest = next;
     }
-    raw[start..].nfc().for_each(append);
     Cow::Owned(out)
+}
+
+/// Adds one normalized character. `thai`: the last one can fuse with the next.
+fn append(out: &mut String, thai: &mut bool, c: char) {
+    if c.is_control() && !matches!(c, '\0' | '\t' | '\n') {
+        return;
+    }
+    let fold = *thai && c == '\u{e32}';
+    *thai = c == '\u{e4d}';
+    match c {
+        _ if fold => {
+            out.pop();
+            out.push('\u{e33}');
+        }
+        '\u{e000}'..='\u{f8ff}' => (),
+        '\u{fdd0}'..='\u{fdd6}' => out.push(char::from_u32(c as u32 - 0xfdd0 + 0xe000).unwrap()),
+        '\0'
+        | '\u{a0}'
+        | '\u{1680}'
+        | '\u{2000}'..='\u{200a}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{202f}'
+        | '\u{205f}' => out.push(' '),
+        _ => out.push(c),
+    }
 }
 
 const WORD: u8 = 0;

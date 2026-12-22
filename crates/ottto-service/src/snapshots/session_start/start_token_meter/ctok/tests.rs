@@ -61,6 +61,27 @@ fn remembered_words_count_like_plain_ones() {
     assert_eq!(super::count("word", &mut words), 9);
 }
 
+/// [behaviour] Copying plain stretches cleans a text as normalizing all of it
+/// does: a mark joins the letter before it, and a dropped control character
+/// does not part two characters that fuse.
+#[test]
+fn plain_stretches_are_copied_and_marks_still_join() {
+    for (text, clean) in [
+        ("plain e\u{301} plain", "plain \u{e9} plain"),
+        ("e\u{301}e\u{301}", "\u{e9}\u{e9}"),
+        ("\u{301}ab", "\u{301}ab"),
+        ("ab\u{301}\u{327}", "ab\u{327}\u{301}"),
+        ("a\u{1b}b\0\u{e9}", "ab \u{e9}"),
+        ("\u{e4d}\u{e32}", "\u{e33}"),
+        ("\u{e4d}\r\u{e32}", "\u{e33}"),
+        ("\u{e4d}\r\r\r\u{e32}", "\u{e33}"),
+        ("\u{e4d}a\u{e32}", "\u{e4d}a\u{e32}"),
+        ("\u{e4d}abc\u{e32}", "\u{e4d}abc\u{e32}"),
+    ] {
+        assert_eq!(normalize::prepare(text), clean, "{text:?}");
+    }
+}
+
 /// [behaviour] Why a word can be counted alone: in every piece an end marker
 /// is last, and a start marker is first or right after a shift marker. A new
 /// vocabulary must keep this. The trie is read from a piece's last character.
