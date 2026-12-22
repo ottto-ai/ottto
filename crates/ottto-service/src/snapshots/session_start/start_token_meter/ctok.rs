@@ -9,6 +9,8 @@ mod normalize;
 #[cfg(test)]
 mod tests;
 
+use std::hash::{DefaultHasher, Hasher};
+
 const BOW: char = '\u{fdd0}';
 const EOW: char = '\u{fdd1}';
 const SHIFT: char = '\u{fdd3}';
@@ -105,6 +107,13 @@ const GAP: u8 = 64;
 const SLOTS: usize = 32 * 1024;
 const PROBES: usize = 4;
 
+/// Shorter sections cost about as much to look up as to count.
+const SECTION_BYTES: usize = 64;
+const SECTIONS: usize = 8 * 1024;
+
+// A section's hash, its length and its count. Length zero is a free slot.
+type Section = (u64, u32, u32);
+
 // A marked word's own text or a gap's marked text, its length (with `GAP`)
 // and its count. Length zero is a free slot.
 type Entry = [u8; 32];
@@ -122,11 +131,13 @@ thread_local! {
     static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Counts of the words, and of the texts between them, met so far: 1 MiB,
-/// never more. A text whose slots are all taken is counted and not kept.
-/// The page owner's slot holds it for one pass, never a cache or a file.
+/// Counts of the words, of the texts between them (1 MiB) and of the sections
+/// (128 KiB) met so far, never more. What finds no free slot is counted and
+/// not kept. The page owner's slot holds it for one pass, never a cache or a
+/// file.
 pub(super) struct Words {
     slots: Vec<Entry>,
+    sections: Vec<Section>,
     total: u64,
     gap: Entry,
     gap_len: usize,
@@ -146,8 +157,12 @@ impl Words {
         let mut slots = Vec::new();
         slots.try_reserve_exact(SLOTS).ok()?;
         slots.resize(SLOTS, [0; 32]);
+        let mut sections = Vec::new();
+        sections.try_reserve_exact(SECTIONS).ok()?;
+        sections.resize(SECTIONS, (0, 0, 0));
         Some(Self {
             slots,
+            sections,
             total: 0,
             gap: [0; 32],
             gap_len: 0,
@@ -155,6 +170,37 @@ impl Words {
             counting: false,
             keep: None,
         })
+    }
+
+    /// The count of one section ([`section_end`]). A repeated one is looked up
+    /// by its length and a 64-bit hash: transcripts repeat the same
+    /// instructions and output many times.
+    fn section(&mut self, text: &str) -> u64 {
+        let mut keep = None;
+        if text.len() >= SECTION_BYTES {
+            let mut hash = DefaultHasher::new();
+            hash.write(text.as_bytes());
+            let (hash, len) = (hash.finish(), text.len() as u32);
+            for i in 0..PROBES {
+                let at = (hash as usize % SECTIONS + i) % SECTIONS;
+                match self.sections[at] {
+                    (_, 0, _) => {
+                        keep = Some((at, hash, len));
+                        break;
+                    }
+                    (h, l, count) if (h, l) == (hash, len) => return u64::from(count),
+                    _ => (),
+                }
+            }
+        }
+        self.total = 0;
+        normalize::mark(text, self);
+        self.edge();
+        if let Some((at, hash, len)) = keep {
+            // A section has at most a few tokens per byte, so it fits.
+            self.sections[at] = (hash, len, self.total as u32);
+        }
+        self.total
     }
 
     /// Adds a remembered count, or starts counting and says so.
@@ -234,12 +280,25 @@ impl Stream for Words {
     }
 }
 
+/// Where a cleaned text can be cut: after a line break that a letter follows.
+/// The letter starts a marked word, so no piece crosses the cut, and what
+/// `mark` carries over a line break is what it starts a text with.
+fn section_end(text: &str) -> usize {
+    let next = |i: usize| text.as_bytes().get(i + 1);
+    text.match_indices('\n')
+        .find(|&(i, _)| next(i).is_some_and(u8::is_ascii_alphabetic))
+        .map_or(text.len(), |(i, _)| i + 1)
+}
+
 pub(super) fn count(text: &str, words: &mut Words) -> u64 {
-    count_with(text, |body| {
-        words.total = 0;
-        normalize::mark(body, words);
-        words.edge();
-        words.total
+    count_with(text, |mut body| {
+        let mut total = 0;
+        while !body.is_empty() {
+            let (section, rest) = body.split_at(section_end(body));
+            total += words.section(section);
+            body = rest;
+        }
+        total
     })
 }
 
