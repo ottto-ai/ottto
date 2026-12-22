@@ -3,8 +3,8 @@ regex 2026.5.9, passing the unpacked wheel directory as argument.
 No Python dependency at build time.
 
 Take a new vocabulary only from a public ctok release, and pin its hash here.
-Never query a provider's counting endpoint to build, check or extend it. A
-model that no release covers keeps length weights.
+Never query a provider's counting endpoint to build, tune, check or extend it.
+A model that no release covers uses this newest vocabulary.
 """
 import hashlib
 import struct

@@ -226,7 +226,7 @@ fn notice_discloses_source_and_limitations() {
         .unwrap();
     let words = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
     for statement in [
-        "independent open-source reconstruction",
+        "independent and unofficial open-source reconstruction",
         "not made or endorsed by Anthropic",
         "may differ from the counts and billing of the model provider",
     ] {

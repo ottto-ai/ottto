@@ -23,10 +23,11 @@ order.
 The text meter for Claude content in crates/ottto-service includes a Rust port of
 ctok 1.4.0 (https://github.com/sanderland/ctok) and its vocabulary, Copyright (c)
 2026 Sander Land, under the MIT License (see LICENSE-THIRD-PARTY.html). ctok is an
-independent open-source reconstruction; it is not made or endorsed by Anthropic.
-Counts from it may differ from the counts and billing of the model provider. Its
-character tables are generated from the Unicode Character Database, Copyright (c)
-Unicode, Inc., under the Unicode License v3 (see LICENSE-THIRD-PARTY.html).
+independent and unofficial open-source reconstruction; it is not made or endorsed
+by Anthropic. Counts from it may differ from the counts and billing of the model
+provider. Its character tables are generated from the Unicode Character Database,
+Copyright (c) Unicode, Inc., under the Unicode License v3 (see
+LICENSE-THIRD-PARTY.html).
 
 Ottto and the Ottto logo are trademarks of Ron Shub.
 Use of the Ottto name and marks is governed by TRADEMARKS.md, which also gives

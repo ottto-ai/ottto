@@ -547,9 +547,8 @@ replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),
 windows, compactions, tokens, images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
-For supported Claude models, the Mac estimates the size of visible text
-locally, without a network request, to divide a measured increase between
-parts. The measured total stays the same.
+For Claude Code, the Mac estimates the size of visible text locally,
+without a network request, to divide a measured increase between parts. The measured total stays the same.
 These uploads exclude file names, command arguments and transcript text.
 
 After the server confirms daily counts for an agent and account, the next
