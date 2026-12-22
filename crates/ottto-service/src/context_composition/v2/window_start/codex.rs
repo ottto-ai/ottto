@@ -279,7 +279,9 @@ impl Pending {
                 if let Some((left, right)) = text.split_once(PROJECT_DOC_SEPARATOR)
                     && !right.contains(PROJECT_DOC_SEPARATOR)
                 {
-                    return self.segments(text, [(key.clone(), left.len()), (key, text.len())]);
+                    // Codex puts the user's own file before the project's.
+                    let user = Key::Start(YourSetup, "instructions_user", None);
+                    return self.segments(text, [(user, left.len()), (key, text.len())]);
                 }
                 key
             }

@@ -214,7 +214,7 @@ fn ordered_setup_preserves_occurrences() {
                     "skill",
                     "server_listed",
                     "server_listed",
-                    "instructions",
+                    "instructions_user",
                     "instructions"
                 ]
             );
@@ -239,12 +239,19 @@ fn ordered_setup_preserves_occurrences() {
             }
             let measured = start.parts.0.iter().map(|(_, w)| w).sum();
             let rows = start.finish(measured).unwrap().rows(&[], true).unwrap();
-            let instructions_row = rows
+            let sizes: Vec<_> = rows
                 .iter()
-                .find(|row| matches!(row.key, Key::Start(_, "instructions", None)))
-                .unwrap();
-            assert_eq!(instructions_row.size_tokens, Some(count(&instructions)));
-            assert_eq!(instructions_row.starts, 1);
+                .filter(|row| {
+                    matches!(
+                        row.key,
+                        Key::Start(_, "instructions" | "instructions_user", None)
+                    )
+                })
+                .map(|row| (row.size_tokens.unwrap(), row.starts))
+                .collect();
+            assert_eq!(sizes.len(), 2);
+            assert_eq!(sizes[0].0 + sizes[1].0, count(&instructions));
+            assert!(sizes.iter().all(|(_, starts)| *starts == 1));
         }
     });
 }
