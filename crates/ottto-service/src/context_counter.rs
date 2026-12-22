@@ -685,9 +685,14 @@ impl Window {
     }
 
     /// Before the first reply the next item also needs a request boundary.
-    /// A reply whose output still waits for its items can credit its day.
     pub(crate) fn current_reply_measured(&self) -> bool {
-        self.requests == 0 || (self.measured && self.output_owed() == 0)
+        self.requests == 0 || self.measured
+    }
+
+    /// Nothing of the open reply can still credit its day: it is measured
+    /// and none of its output waits for an item.
+    pub(crate) fn current_reply_settled(&self) -> bool {
+        self.current_reply_measured() && self.output_owed() == 0
     }
 
     pub(crate) fn measured(&mut self, usage: Usage) {

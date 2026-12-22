@@ -902,10 +902,10 @@ fn a_pass_that_ends_inside_a_reply_still_credits_its_output_once() {
     // The pass ends before the reply's items are read: its output waits,
     // and its day is not finished.
     w.idle();
-    assert!(!w.current_reply_measured());
+    assert!(w.current_reply_measured() && !w.current_reply_settled());
     w.reply_item(Key::part("tool_call_text"), 30);
     w.idle();
-    assert!(w.current_reply_measured());
+    assert!(w.current_reply_settled());
     w.reply_item(Key::part("reply_text"), 10);
     // A later line of the same reply reports more output.
     charged(&mut w, [0, 0, 0, 10], Some(60));

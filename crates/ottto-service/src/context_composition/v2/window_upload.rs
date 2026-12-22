@@ -1423,7 +1423,7 @@ impl Gate {
             // Request days never decrease. A pending reply can still credit
             // the latest day on measurement or cold close, even at EOF.
             let caught_up =
-                caught_up && r.window.as_ref().is_none_or(|w| w.current_reply_measured());
+                caught_up && r.window.as_ref().is_none_or(|w| w.current_reply_settled());
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
             r.units.retain(|&day, (revision, _)| {
