@@ -116,6 +116,12 @@ fn entry(text: &[u8], kind: u8) -> Entry {
     entry
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Set: the word memory is refused, as by the allocator.
+    static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Counts of the words, and of the texts between them, met so far: 1 MiB,
 /// never more. A text whose slots are all taken is counted and not kept.
 /// The page owner's slot holds it for one pass, never a cache or a file.
@@ -133,6 +139,10 @@ pub(super) struct Words {
 impl Words {
     /// `None` when the allocator refuses the memory.
     pub(super) fn new() -> Option<Self> {
+        #[cfg(test)]
+        if REFUSE.get() {
+            return None;
+        }
         let mut slots = Vec::new();
         slots.try_reserve_exact(SLOTS).ok()?;
         slots.resize(SLOTS, [0; 32]);
