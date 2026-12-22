@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 use std::time::{Duration, Instant};
 use time::{Date, Month, OffsetDateTime};
 
@@ -114,7 +115,7 @@ impl Reading {
                         harvest::Mode::Forward,
                         offset,
                         end,
-                        Some(2),
+                        Some(window_upload::FirstRead::Born(2)),
                         1,
                         100,
                     )
@@ -123,6 +124,7 @@ impl Reading {
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
                 replay_seed: None,
+                history_cutoff: None,
                 sink: Sink {
                     base: &base,
                     agg: &mut self.agg,
@@ -857,7 +859,7 @@ impl Env {
             names_withheld: false,
         });
         fs::create_dir_all(&self.root).unwrap();
-        run_source(&mut run, source, std::slice::from_ref(&self.root), target)
+        run_source(&mut run, source, from_ref(&self.root), target, None)
     }
 
     fn scope(&self, source: Source) -> super::scope::Scope {
@@ -1174,7 +1176,7 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
             large_set_aside: None,
             start_verdicts: Default::default(),
         };
-        let stats = run_source(&mut run, source, std::slice::from_ref(&env.root), None);
+        let stats = run_source(&mut run, source, from_ref(&env.root), None, None);
         assert!(stats.cut);
         assert_eq!(
             (
@@ -1948,12 +1950,7 @@ fn scope_key_is_stable_across_worktrees() {
             large_turn: Some(Source::Claude),
             large_set_aside: None,
         };
-        run_source(
-            &mut run,
-            Source::Claude,
-            std::slice::from_ref(&env_root),
-            None,
-        )
+        run_source(&mut run, Source::Claude, from_ref(&env_root), None, None)
     };
     // Installed before the session starts, so its transcript is new bytes.
     fs::create_dir_all(&env_root).unwrap();
@@ -2423,7 +2420,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
             large_turn: Some(Source::Claude),
             large_set_aside: None,
         };
-        run_source(&mut run, Source::Claude, std::slice::from_ref(&root), None)
+        run_source(&mut run, Source::Claude, from_ref(&root), None, None)
     };
     // Installed before the main checkout's session starts (new bytes).
     fs::create_dir_all(&root).unwrap();
@@ -4510,6 +4507,96 @@ fn shard_checkpoint_and_scope_hashes_keep_their_stored_values() {
         super::aggregate::session_hash("019a-session"),
         0x9558_5134_05c3_35a9
     );
+}
+
+impl Env {
+    fn history(
+        &self,
+        source: Source,
+        now: OffsetDateTime,
+        destination: &str,
+        cutoff: checkpoint::Stamp,
+    ) -> SourceStats {
+        let mut run = Run {
+            clock: &self.clock,
+            roster: None,
+            start_verdicts: crate::snapshots::start_verdict_store::load(
+                &self.state,
+                destination,
+                now.unix_timestamp(),
+            ),
+            state_dir: self.state.clone(),
+            now,
+            deadline: Instant::now() + Duration::from_secs(120),
+            resolver: &mut FolderResolver::default(),
+            repair_left: 0,
+            repair_budget: REPAIR_BYTES_PER_DAY,
+            large_turn: None,
+            large_set_aside: None,
+        };
+        run_source(&mut run, source, from_ref(&self.root), None, Some(cutoff))
+    }
+}
+
+#[test]
+fn import_needs_a_saved_opening_here_even_after_the_ordinary_wait() {
+    for source in [Source::Claude, Source::Codex] {
+        let env = Env::uninstalled("composition-history-proof");
+        let (path, born, _) = opening_verdict_fixture(&env, source);
+        env.run(source, born, None);
+        let at = born + time::Duration::days(1);
+        let stamp = checkpoint::stamp(&fs::metadata(&path).unwrap());
+        let history = |destination, cutoff| env.history(source, at, destination, cutoff);
+        let here = "synthetic-destination";
+        assert_eq!(history(here, stamp).files_read, 0);
+        record_opening_verdict(&env, source, &path, at, false);
+        assert_eq!(history("other", stamp).files_read, 0);
+        assert_eq!(history(here, (stamp.0 + 1, 0)).bytes_head, 0);
+        assert_eq!(
+            history(here, (born.unix_timestamp(), 0)).bytes_new,
+            fs::metadata(&path).unwrap().len()
+        );
+        assert!(opening_tokens(&env.scope(source).agg) > 0);
+        assert_eq!(history(here, stamp).bytes_new, 0);
+        env.cleanup();
+    }
+}
+
+#[test]
+fn imported_prefix_and_forward_appends_match_one_read_even_with_stale_pins() {
+    let source = Source::Claude;
+    let env = Env::uninstalled("composition-history-append");
+    let now = base_now();
+    let path = env.root.join("p/s1.jsonl");
+    let turn = |n| claude_turn(&env.cwd(), now.date(), n);
+    write_records(&path, &turn(1));
+    env.run(source, now, None);
+    let original = read_index(&env.state, source);
+    record_opening_verdict(&env, source, &path, now, false);
+    let mut extra = body(&turn(2));
+    extra.push('{');
+    harvest::tests::set_grow_before_open(&path, extra.into_bytes());
+    let history = || env.history(source, now, "synthetic-destination", (0, 0));
+    assert_eq!(history().bytes_new, fs::metadata(&path).unwrap().len() - 1);
+    let mut stale = read_index(&env.state, source);
+    stale.files = original.files;
+    checkpoint::write_json(&harvest::index_path(&env.state, source), &stale).unwrap();
+    File::options()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"}\n")
+        .unwrap();
+    assert_eq!(history().bytes_new, 3);
+    append_records(&path, &turn(3));
+    assert_eq!(
+        env.run(source, now, None).bytes_new,
+        body(&turn(3)).len() as u64
+    );
+    let mut full = Reading::in_workspace(&env.workspace);
+    full.read(source, &path, 1, &[]);
+    assert_same_totals(&env.scope(source).agg, &full.agg);
+    env.cleanup();
 }
 
 mod session_ids_and_openings;

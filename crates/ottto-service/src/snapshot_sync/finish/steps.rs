@@ -463,6 +463,7 @@ pub(super) fn settle_pass_and_markers(
         ) {
             // Every participant reads the next tier now; the final at background QoS.
             Ok(Some((wake, first_import))) => {
+                env.daemon.wake_composition_history();
                 for participant in wake {
                     continuation::request_resident_scan_on_power(participant, first_import, power);
                 }
@@ -485,6 +486,10 @@ pub(super) fn settle_pass_and_markers(
             upload_destination_namespace,
             scan_started_at,
         )?;
+        // The last tier has no advance. Later replays are not imports.
+        if first_read_bootstrap {
+            env.daemon.wake_composition_history();
+        }
     }
     Ok(())
 }

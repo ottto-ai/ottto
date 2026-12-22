@@ -3,6 +3,7 @@ use super::super::aggregate::{self, Sink};
 use super::super::checkpoint::{Checkpoint, Status, StoredParse};
 use super::super::file::Names;
 use super::super::reader::{LineEvent, LineReader};
+use super::FirstRead::Born;
 use super::*;
 use crate::context_counter::Key;
 use serde_json::Value;
@@ -43,7 +44,7 @@ pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(2), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(2)), 1, 100)
         .unwrap();
     (index, state)
 }
@@ -52,6 +53,7 @@ fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
     f(&mut LineSink {
         replay: Default::default(),
         replay_seed: None,
+        history_cutoff: None,
         sink: Sink {
             base: &Default::default(),
             agg: &mut Default::default(),
@@ -296,7 +298,7 @@ fn deferred_read(server_since: &str, confirmed: i64) {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
         .unwrap();
     with_sink(|out| {
         // Each subsequent request must grow to credit the preceding call.
@@ -752,7 +754,7 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
         index.gate = refresh_at(&dir, SOURCE, now, on.clone());
         assert_eq!(index.gate.labels_confirmed_at, Some(now + 1));
         index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
+            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(now)), 1, 100)
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
@@ -821,8 +823,9 @@ fn failed_clock_write_masks_both_products_even_after_a_successful_sample() {
             session: "session".into(),
             ..Default::default()
         };
+        let first = Some(Born(now + 2));
         index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now + 2), 1, 100)
+            .begin_counts(&mut state, Mode::Forward, 0, 30, first, 1, 100)
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
@@ -946,7 +949,7 @@ fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last:
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
         .unwrap();
     with_sink(|out| {
         for (name, at, input) in [
@@ -998,7 +1001,7 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(now)), 1, 100)
         .unwrap();
     with_sink(|out| {
         let visible = |at: i64| {
@@ -2167,21 +2170,12 @@ fn piece_over_post_bound_goes_alone() {
 
 #[test]
 fn batch_respects_envelope_commas_and_unit_count() {
-    let mut ack = UploadAck::default();
-    let key = "unit".to_owned();
-    let piece = to_raw_value(&json!({"piece": 0})).unwrap();
-    let pair_bytes = 2 * piece.get().len() + 1;
-    ack.windows.insert(
-        key.clone(),
-        Receipt {
-            frozen: vec![piece],
-            ..Default::default()
-        },
-    );
-    let queue = vec![(key, 0); 2001];
-    assert_eq!(batch(&ack, &queue, 100).len(), 2000);
-    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes).len(), 2);
-    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes + 1).len(), 1);
+    let bytes = to_raw_value(&json!({"piece": 0})).unwrap().get().len();
+    let pair_bytes = 2 * bytes + 1;
+    let lengths = || std::iter::repeat_n(bytes, 2001);
+    assert_eq!(batch(lengths(), 100), 2000);
+    assert_eq!(batch(lengths(), POST_BYTES - pair_bytes), 2);
+    assert_eq!(batch(lengths(), POST_BYTES - pair_bytes + 1), 1);
 }
 
 #[test]
@@ -2200,7 +2194,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 pub(in crate::context_composition::v2) mod marker;
-mod pieces;
+pub(in crate::context_composition::v2) mod pieces;
 mod readers;
 mod registration;
 mod shards;
@@ -2355,7 +2349,7 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 42, Some(born), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 42, Some(Born(born)), 1, 100)
         .unwrap();
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
@@ -2365,8 +2359,9 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
         session: "new".into(),
         ..Default::default()
     };
+    let first = Some(Born(born + 1));
     index
-        .begin_counts(&mut fresh, Mode::Forward, 0, 42, Some(born + 1), 1, 101)
+        .begin_counts(&mut fresh, Mode::Forward, 0, 42, first, 1, 101)
         .unwrap();
     assert_eq!(fresh.counts[0].start, 0);
     assert!(fresh.counts[0].window.is_some());
@@ -2683,7 +2678,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         details_enabled: true,
         names_withheld: false,
     };
-    let stats = run_source(&mut run, SOURCE, &[], Some(target));
+    let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
     assert_eq!(stats.files_read, 0);
     assert_eq!(stats.windows["scopes_loaded"], 1);
     assert_eq!(e.relay.bodies.len(), 2);

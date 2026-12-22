@@ -926,7 +926,7 @@ fn last_index_saved_after_deadline_cannot_arm_a_followup_even_without_a_cut() {
         large_set_aside: None,
         start_verdicts: Default::default(),
     };
-    let stats = run_source(&mut run, Source::Claude, &[], None);
+    let stats = run_source(&mut run, Source::Claude, &[], None, None);
     assert!(harvest::index_path(&env.state, Source::Claude).is_file());
     assert!(!stats.cut);
     assert!(!stats.first_install_finished());
@@ -1487,4 +1487,208 @@ fn pending_old_health_keeps_positive_audit_differences_and_posts_once() {
     assert_eq!(poster.calls[0].1["bytes_read"], 1734);
     assert!(health::take_pending(&dir, day + 1).is_none());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn history_wakes_coalesce_without_consuming_install_or_early_activity() {
+    use harvest::Wake;
+    let at = base_now();
+    let dir = scratch("composition-history-wake");
+    let wake = harvest::RegistrationWake::default();
+    wake.history();
+    wake.history();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    let floor = wake.arm(install_notice(at), at, start).unwrap();
+    assert_eq!(wake.wait(&dir, deadline, floor), Wake::History);
+    wake.activity(
+        Codex,
+        "here",
+        || Some(at + time::Duration::minutes(2)),
+        || true,
+    );
+    wake.history();
+    wake.history();
+    assert_eq!(wake.wait(&dir, deadline, floor), Wake::History);
+    assert_eq!(
+        wake.wait(&dir, deadline, start),
+        Wake::Early(at.unix_timestamp())
+    );
+    wake.history();
+    assert_eq!(wake.wait(&dir, start, start), Wake::Hourly);
+    assert_eq!(wake.wait(&dir, deadline, start), Wake::History);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn history_uses_saved_backlog_without_reserving_or_spending_the_followup() {
+    let at = base_now();
+    let env = Env::uninstalled("composition-history-slot");
+    first_install(&env, at);
+    let mut record = saved_run(&env);
+    let streak = Backlog {
+        day: day_of(at.date()),
+        bytes: 1234,
+        growth_days: 4,
+    };
+    record.backlog.insert("codex".into(), streak);
+    let path = env.state.join("run.json");
+    checkpoint::write_json(&path, &record).unwrap();
+    let before = fs::read(&path).unwrap();
+    let mut cache =
+        harvest::WorktreeCache::read_request(&br#"{"seen":{}, "history":true}"#[..]).unwrap();
+    let mut pass = cache
+        .reserve_or_map(&env.state, at, &env.clock, Some("a"), |_| {
+            panic!("idle map")
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(pass.record.repair_used, REPAIR_BYTES_PER_DAY);
+    assert_eq!(
+        harvest::large_turn(streak.day, pass.record.repair_used),
+        None
+    );
+    assert_eq!(pass.record.backlog["codex"], streak);
+    pass.source_finished(Codex, &env.run(Source::Codex, at, None));
+    assert!(pass.finish(&env.state, "here".into()).unwrap().is_none());
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert!(reserve(&env, at + time::Duration::hours(1), "a").is_some());
+    env.cleanup();
+}
+
+#[test]
+fn history_follows_the_last_finished_tier_then_the_full_census_window() {
+    use crate::backfill::*;
+    let dir = scratch("composition-history-tier");
+    record_first_census(&dir, Codex, "here", "2026-11-01T10:00:00.123Z", true).unwrap();
+    let cutoff = || harvest::history_cutoff(&load_backfill_state(&dir), "here", Codex);
+    assert_eq!(cutoff(), None);
+    for _ in 0..2 {
+        record_first_read_tier_pass(&dir, Codex, "here", &[Codex]).unwrap();
+    }
+    let mut state = load_backfill_state(&dir);
+    assert_eq!(harvest::history_cutoff(&state, "here", ClaudeCode), None);
+    assert_eq!(harvest::history_cutoff(&state, "away", Codex), None);
+    let anchor = OffsetDateTime::parse(
+        "2026-11-01T10:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap()
+    .unix_timestamp();
+    assert_eq!(cutoff(), Some((anchor - 3 * 86400, 123_000_000)));
+    mark_backfill_complete_for_destination(&mut state, Codex, "here");
+    assert_eq!(
+        harvest::history_cutoff(&state, "here", Codex),
+        Some((anchor - 60 * 86400, 123_000_000))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn history_skips_an_unchanged_pin_that_named_no_folder() {
+    let env = Env::uninstalled("composition-history-unscoped");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/s1.jsonl");
+    write_records(&path, &claude_turn("", now.date(), 1));
+    env.run(source, now, None);
+    record_opening_verdict(&env, source, &path, now, false);
+    let history = || env.history(source, now, "synthetic-destination", (0, 0));
+    assert_eq!(history().unscoped, 1);
+    assert_eq!(history().bytes_head, 0);
+    env.cleanup();
+}
+
+#[test]
+fn failed_history_reads_leave_the_boundary_and_count_healthy_siblings() {
+    let source = Source::Claude;
+    let now = base_now();
+    for fault in ["partial", "error", "cut", "replacement", "shrink"] {
+        let env = Env::uninstalled(&format!("composition-history-{fault}"));
+        let path = env.root.join("p/bad.jsonl");
+        let good = env.root.join("p/good.jsonl");
+        let rows = claude_turn(&env.cwd(), now.date(), 1);
+        write_records(&path, &rows);
+        if fault == "partial" {
+            File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"{")
+                .unwrap();
+        }
+        // A real deadline stops later shards. Other misses must let siblings run.
+        if fault != "cut" {
+            write_records(
+                &good,
+                &as_session(claude_turn(&env.cwd(), now.date(), 2), "good"),
+            );
+            record_opening_verdict(&env, source, &good, now, false);
+        }
+        record_opening_verdict(&env, source, &path, now, false);
+        env.run(source, now, None);
+        let original = fs::metadata(&path).unwrap().len();
+        match fault {
+            "error" => harvest::tests::set_fail_read(Some(&path)),
+            "cut" => harvest::tests::cut_read(&path),
+            "replacement" => rewrite_by_rename(&path, &rows),
+            "shrink" => write_records(&path, &rows[..1]),
+            _ => {}
+        }
+        let stats = env.history(source, now, "synthetic-destination", (0, 0));
+        harvest::tests::set_fail_read(None);
+        assert_eq!(stats.cut, fault == "cut");
+        if matches!(fault, "error" | "cut" | "partial") {
+            assert_eq!(stats.windows["history_files_skipped"], 1, "{fault}");
+        }
+        let index = read_index(&env.state, source);
+        let pin = index
+            .files
+            .values()
+            .find(|p| Path::new(&p.path) == path)
+            .unwrap();
+        assert_eq!((pin.failures, pin.quarantined), (0, false));
+        if fault != "shrink" {
+            assert_eq!(pin.start, original, "{fault}");
+        }
+        assert_eq!(stats.files_failed, 0);
+        if fault == "cut" {
+            assert_eq!(stats.bytes_new, 0);
+        } else {
+            assert_eq!(
+                stats.bytes_new,
+                fs::metadata(&good).unwrap().len(),
+                "{fault}"
+            );
+            assert_eq!(
+                v2_rows(&env.scope(source).agg),
+                v2_rows(&read_whole(source, &[&good]).agg)
+            );
+        }
+        env.cleanup();
+    }
+}
+
+#[test]
+fn history_preserves_a_concurrent_new_opening_until_its_answer_arrives() {
+    let source = Source::Claude;
+    let env = Env::uninstalled("composition-history-concurrent");
+    let (old, born, _) = opening_verdict_fixture(&env, source);
+    env.run(source, born, None);
+    record_opening_verdict(&env, source, &old, born, true);
+    let new = env.root.join("p/new.jsonl");
+    write_records(
+        &new,
+        &as_session(claude_turn(&env.cwd(), born.date(), 8), "new"),
+    );
+    let now = OffsetDateTime::now_utc() + time::Duration::minutes(2);
+    let stats = env.history(source, now, "synthetic-destination", (0, 0));
+    assert_eq!(stats.bytes_new, fs::metadata(&old).unwrap().len());
+    assert_eq!(stats.verdict_deferred, 1);
+    record_opening_verdict(&env, source, &new, now, false);
+    assert_eq!(
+        env.run(source, now, None).bytes_new,
+        fs::metadata(&new).unwrap().len()
+    );
+    env.cleanup();
 }
