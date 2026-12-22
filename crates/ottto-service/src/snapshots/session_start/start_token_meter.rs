@@ -47,6 +47,11 @@ pub(crate) use table_format::{fnv1a_extend, hash as fnv1a, FNV1A_BASIS};
 /// (`meter_unavailable`) before anything is allocated for it.
 const MAX_PIECE_BYTES: usize = 1024 * 1024;
 
+/// The longest text one count takes: many short pieces pass the piece bound,
+/// so this bounds a count's CPU. Only a Codex start's own count is exempt
+/// ([`count_start_within`]).
+const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
 /// The most merged pieces one meter remembers, and the longest it keeps.
 /// About 9% of pieces need a merge, nearly all of them 16 bytes or less, and
 /// most repeat within a pass: a remembered count skips the merge. Full, the
@@ -544,15 +549,33 @@ impl Drop for Lend {
 }
 
 /// Tokens of `text` under the lent meter, building it on first use.
-/// `None`: no lend open, or the meter is unavailable on this page.
+/// `None`: no lend open, a text over [`MAX_TEXT_BYTES`], or the meter is
+/// unavailable on this page.
 pub(crate) fn count(text: &str) -> Option<u64> {
     count_within(text, &[]).map(|(tokens, _)| tokens)
 }
 
 /// [`count`], and in the same pass the tokens wholly inside each of `spans`
 /// (ascending, disjoint byte ranges of `text`), in their order. A token that
-/// crosses a span's edge is in the total and in no span.
+/// crosses a span's edge is in the total and in no span. `None` also for a
+/// text over [`MAX_TEXT_BYTES`], before a meter is built for it.
 pub(crate) fn count_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, Vec<u64>)> {
+    if text.len() > MAX_TEXT_BYTES {
+        crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::TextOverBound);
+        return None;
+    }
+    count_start_within(text, spans)
+}
+
+/// [`count`] for a Codex start: see [`count_start_within`].
+pub(super) fn count_start(text: &str) -> Option<u64> {
+    count_start_within(text, &[]).map(|(tokens, _)| tokens)
+}
+
+/// [`count_within`] with no bound on the whole text, for a Codex start alone:
+/// its opening must keep its exact total and spans however long it is. Each
+/// piece still has [`MAX_PIECE_BYTES`].
+pub(super) fn count_start_within(text: &str, spans: &[Range<usize>]) -> Option<(u64, Vec<u64>)> {
     let mut within = vec![0; spans.len()];
     LENT.with(|lent| {
         let mut lent = lent.borrow_mut();
@@ -628,6 +651,8 @@ pub(crate) enum MeterEvent {
     PieceOverBound,
     /// A piece's merge scratch could not be reserved: the count fails closed.
     AllocFailed,
+    /// A text longer than the whole-text bound: the count fails closed.
+    TextOverBound,
 }
 
 /// No step may hold a lent meter on this thread at `boundary` (the start of
