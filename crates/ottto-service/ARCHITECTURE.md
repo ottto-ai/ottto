@@ -1003,6 +1003,10 @@ Days counted under this build's rules have 22, adding the five totals
 in the order above. After masking and merging, rows join on window start,
 key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
+For Codex days with 22-column rows, the first piece also carries
+`start_parts`, with `[0]` when no start could be divided. If the table
+would exceed the piece size limit, the sender omits it and keeps the
+openings whole. Claude Code always sends whole openings without this table.
 
 Only a day due to send 22 columns waits for its open reply to settle, and
 for two days at most: then it is sent short of the output no item took.
@@ -1010,6 +1014,24 @@ The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an
 invalid answer the same build retries only when the layout changes.
+
+The Codex reader weighs owned input items from the outer header or a
+verified replacement history until the first measured request. A file's
+count record keeps the pending weights, checked labels and local digests
+for matching base instructions and the preceding usage record across reads.
+A complete start that fits the measurement keeps ordered end positions once
+per window. Its first drained tally fixes its day after the receipt floor.
+Closing a window drops pending evidence. Places remain while that window
+is open or a retained day still names it. Label withdrawal masks names in
+both pending and fitted parts.
+
+Dividing happens on a unit's sums when its rows are made for sending
+(`window_start/unit.rs`). Each start's `opening` row becomes one row per
+group (`start_*` for a file's first window, `restart_*` after a compaction)
+and `by_you` for a first typed message, and the parts of a group add up to
+its row for each token type. If evidence is incomplete, any weight is
+unknown or zero, or the total differs from the measurement by 10% or more,
+the start keeps its one `opening` row and sends no parts.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

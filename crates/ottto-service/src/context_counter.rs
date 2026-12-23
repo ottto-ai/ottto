@@ -45,15 +45,15 @@ impl Key {
 /// tokens measured alone and images.
 pub(crate) type Cells = [u64; 11];
 const CALLS: usize = 0;
-const TOKENS: usize = 1;
+pub(crate) const TOKENS: usize = 1;
 const LENGTH: usize = 2;
-const READS: usize = 3;
+pub(crate) const READS: usize = 3;
 const FAILED: usize = 4;
 const CUT: usize = 5;
 const HIDDEN: usize = 6;
 const UNKNOWN: usize = 7;
 const FIRST: usize = 8;
-const EXACT: usize = 9;
+pub(crate) const EXACT: usize = 9;
 const IMAGES: usize = 10;
 
 // A day's own numbers, in wire order.
@@ -276,11 +276,11 @@ impl DaySums {
         row.3 = sum(row.3, missing);
     }
 
-    fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
+    pub(crate) fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
         keyed(&mut self.windows, window, key, model)
     }
 
-    fn type_cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut TypeCells {
+    pub(crate) fn type_cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut TypeCells {
         keyed(&mut self.types, window, key, model)
     }
 
@@ -843,6 +843,15 @@ impl Window {
     /// are not counted by type until it is compacted.
     fn typed(&self) -> bool {
         self.last_input.is_none() || self.type_rules == TYPE_RULES
+    }
+
+    pub(crate) fn start_ms(&self) -> i64 {
+        self.start
+    }
+
+    pub(crate) fn opening_input(&self) -> Option<u64> {
+        self.last_input
+            .filter(|_| self.requests == 1 && self.measured && !self.repeated)
     }
 
     /// Such a window is not this build's to count by type: every day it

@@ -580,6 +580,17 @@ Future dates according to the Mac at read time, missing or invalid times
 and disabled labels also mask those names. A result can use a name only
 if the call and any inner tool that supplied it also qualify. A change to
 either time masks pending counts.
+
+When daily counts include tokens by type, Ottto can break down the start
+of a Codex context window into parts. These include instructions, tools,
+MCP server and skill listings, memory, hook output, a compaction summary
+and conversation kept after compaction. For each part, the upload includes
+the checked model ID, token charges by type, how many windows started with
+it, its size at the latest such start and the time of that start. With
+readable labels on, a part can include the checked name of a tool, MCP
+server or skill. With labels off, parts have no names. The text of each
+part stays on the Mac.
+
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),

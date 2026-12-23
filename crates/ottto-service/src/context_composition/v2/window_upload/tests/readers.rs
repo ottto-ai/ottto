@@ -1,5 +1,6 @@
 //! Synthetic lines through both handlers, with a checkpoint after each line.
 mod content;
+mod starts;
 
 use super::*;
 use crate::context_composition::tests::PNG;
@@ -1551,6 +1552,20 @@ fn codex_pages(lines: &[String], split: usize) -> DaySums {
 }
 
 fn pages(source: Source, lines: &[String], split: usize) -> DaySums {
+    page_record(source, lines, split, |_, _, _| {})
+        .units
+        .pop_first()
+        .unwrap()
+        .1
+         .1
+}
+
+fn page_record(
+    source: Source,
+    lines: &[String],
+    split: usize,
+    prepare: impl Fn(&mut Index, &mut ParseState, bool),
+) -> Record {
     use crate::context_composition::v2::file::read_lines;
     let dir = ScratchDir::new("page-weights");
     let path = dir.join(KEY);
@@ -1563,6 +1578,7 @@ fn pages(source: Source, lines: &[String], split: usize) -> DaySums {
         if end == offset {
             continue;
         }
+        prepare(&mut index, &mut state, offset > 0);
         if offset > 0 {
             index
                 .begin_counts(&mut state, Mode::Forward, offset, end, None, 2, 100)
@@ -1586,7 +1602,7 @@ fn pages(source: Source, lines: &[String], split: usize) -> DaySums {
         state = save(&mut state, 1, offset);
     }
     finish(&mut state.counts, 3, true);
-    state.counts.remove(0).units.pop_first().unwrap().1 .1
+    state.counts.remove(0)
 }
 
 #[test]

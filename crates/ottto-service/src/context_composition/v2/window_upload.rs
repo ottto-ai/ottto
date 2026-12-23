@@ -10,6 +10,7 @@ use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
+use super::window_start::Saved;
 use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window, TYPE_RULES};
 use crate::snapshot_client::{
@@ -1028,6 +1029,13 @@ impl Gate {
     }
 }
 
+/// Starts only divide what is counted elsewhere. Those a later build saved in
+/// words this one does not know are left whole; the counts stay.
+fn known_starts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Saved, D::Error> {
+    let saved = Box::<RawValue>::deserialize(d)?;
+    Ok(serde_json::from_str(saved.get()).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     destination: String,
@@ -1052,6 +1060,12 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) turn_model_missing: bool,
     window: Option<Box<Window>>,
+    #[serde(
+        default,
+        deserialize_with = "known_starts",
+        skip_serializing_if = "Saved::is_empty"
+    )]
+    starts: Saved,
     // Only older checkpoints kept excess loads outside the open window.
     #[serde(default)]
     extra_other_loads: u64,
@@ -1069,6 +1083,7 @@ pub(super) fn heap(records: &[Record]) -> usize {
     let mut bytes = std::mem::size_of_val(records);
     for r in records {
         bytes += r.next_model.as_deref().map_or(0, str::len);
+        bytes += r.starts.heap_bytes();
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
     }
@@ -1085,7 +1100,9 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
     let Some(r) = records.last_mut() else {
         return false;
     };
-    let Some(w) = &mut r.window else { return false };
+    let Some(w) = &mut r.window else {
+        return close && r.starts.discard_pending();
+    };
     if close {
         w.close();
     } else {
@@ -1112,6 +1129,7 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
         r.limit = None;
         r.window = None;
     }
+    r.starts.retain(r.window.as_deref(), &r.units);
     true
 }
 
@@ -1156,6 +1174,7 @@ impl Record {
             for (_, sums) in self.units.values_mut() {
                 *sums = projected_sums(sums, gate.claude, true, true);
             }
+            self.starts.hide_names();
             self.withheld = true;
         }
         self.labels_on_since = stamp;
@@ -1268,6 +1287,7 @@ impl Index {
                 next_model: None,
                 turn_model_missing: false,
                 window: from_zero.then(Box::default),
+                starts: Saved::default(),
                 extra_other_loads: 0,
                 units: BTreeMap::new(),
                 floor: 0,
@@ -1318,9 +1338,16 @@ impl LineSink<'_> {
         state: &'a mut ParseState,
         copied: bool,
     ) -> Option<&'a mut Window> {
-        let r = state.counts.last_mut()?;
+        self.start_counter(&mut state.counts, copied)?.1
+    }
+    pub(super) fn start_counter<'a>(
+        &self,
+        records: &'a mut [Record],
+        copied: bool,
+    ) -> Option<(&'a mut Saved, Option<&'a mut Window>)> {
+        let r = records.last_mut()?;
         (!copied && r.limit.is_some()).then_some(())?;
-        r.window.as_deref_mut()
+        Some((&mut r.starts, r.window.as_deref_mut()))
     }
     /// Weighs the text a read still holds, before its state is saved.
     pub(super) fn settle_text(&mut self, state: &mut ParseState) {
@@ -1510,6 +1537,7 @@ impl Gate {
                 }
                 true
             });
+            r.starts.retain(r.window.as_deref(), &r.units);
         }
     }
 }
@@ -1636,7 +1664,34 @@ impl Receipt {
         key: &str,
         info: &ScopeInfo,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
+        // Only Codex measures starts. Even an empty result reports that
+        // measurement, unless the table is too long for the first piece.
+        if self.by_column
+            && s.counted_by_type()
+            && !self.claude
+            && let Ok(pieces) = self.pieces_of(r, s, key, info, Some(&r.starts))
+        {
+            return Ok(pieces);
+        }
+        self.pieces_of(r, s, key, info, None)
+    }
+
+    fn pieces_of(
+        &self,
+        r: &Record,
+        s: &DaySums,
+        key: &str,
+        info: &ScopeInfo,
+        starts: Option<&Saved>,
+    ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
         let (s, hidden) = self.project(s);
+        let (s, start_parts) = match starts {
+            Some(starts) => {
+                let (divided, parts) = starts.divide_openings(s, !self.withheld);
+                (divided, Some(parts))
+            }
+            None => (s, None),
+        };
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
@@ -1687,6 +1742,9 @@ impl Receipt {
             } else {
                 json!(s.tools)
             };
+        }
+        if let Some(parts) = start_parts.filter(|_| !rows.is_empty()) {
+            piece["start_parts"] = columns::table(&parts)?;
         }
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = if self.by_column {
