@@ -189,8 +189,10 @@ ottto cloud connect --source bedrock --json --watch
 
 The user's request authorizes creating the AWS stack. Use their AWS CLI
 sign-in and add `--profile NAME` if they use one. The stack creates one
-read-only role. Add `--metrics` only if they ask for CloudWatch usage numbers
-and `--reconnect` only if they ask to replace an existing connection.
+read-only role. It also reads Bedrock usage numbers from CloudWatch, and that
+permission can read every CloudWatch metric in the account (see
+`docs/cloud-connectors.md`); add `--billing-only` only if they ask for cost
+alone, and `--reconnect` only if they ask to replace an existing connection.
 
 When `approval_required` appears, tell the user where to approve, using
 `detail.where` and `detail.browser_url` when present. The user approves in

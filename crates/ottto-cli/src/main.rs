@@ -157,7 +157,7 @@ struct CloudArgs {
 enum CloudCommand {
     #[command(
         about = "Connect Amazon Bedrock billing from this Mac",
-        after_help = "Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume."
+        after_help = "Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume.\n\nThe default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only."
     )]
     Connect(CloudConnectArgs),
     #[command(about = "Show connectors and any setup in progress")]
@@ -170,7 +170,14 @@ enum CloudCommand {
 struct CloudConnectArgs {
     #[arg(long, value_enum, help = "Cloud billing source")]
     source: CloudSourceArg,
-    #[arg(long, help = "Also read Bedrock usage numbers from CloudWatch")]
+    #[arg(
+        long,
+        help = "Read Bedrock cost only, without CloudWatch usage numbers"
+    )]
+    billing_only: bool,
+    /// Usage numbers are the default; resume commands name this flag so a rerun sends
+    /// the same request.
+    #[arg(long, hide = true, conflicts_with = "billing_only")]
     metrics: bool,
     #[arg(long, help = "Replace the AWS account already connected")]
     reconnect: bool,
@@ -190,6 +197,18 @@ struct CloudConnectArgs {
     /// read first so a rerun stops once it saved or ended.
     #[arg(long, hide = true, value_name = "ID", requires = "request_id", value_parser = cloud_connect::valid_attempt)]
     attempt: Option<String>,
+}
+
+impl CloudConnectArgs {
+    /// CloudWatch usage numbers, like the browser connect, unless `--billing-only`.
+    fn reads_metrics(&self) -> bool {
+        if self.metrics || self.billing_only {
+            return self.metrics;
+        }
+        // A resume command names one of the two flags. One that names neither came from a
+        // CLI before usage numbers were the default, and meant cost only.
+        self.request_id.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Args)]
