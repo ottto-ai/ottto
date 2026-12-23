@@ -1426,8 +1426,10 @@ counts, with no paths or values:
   (the same number as `uploaded`), `upload_left_no_day`,
   `upload_start_unclear` and `upload_start_day`, counted in folders. There a
   folder left out is counted in the passes that look at it: once, then again
-  after it is used or after about a week, not in every pass. Counts and that
-  one date only.
+  when older work in it is read or after about a week, not in every pass. On
+  the day of the sign-in itself the daily line shows the start day ahead and
+  counts nothing; folders are counted from the first day on. The two
+  footprint lines count from the first pass. Counts and that one date only.
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and
   their charged RAM (cwd allocations plus a fixed per-file slot), capped at
   4 MiB with at most 8 cwds per file.
