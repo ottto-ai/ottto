@@ -43,8 +43,6 @@ pub(super) struct Hint {
     // Only a live response can select the row shape. Both readers always count.
     #[serde(skip)]
     token_types: bool,
-    #[serde(skip)]
-    start_parts: bool,
     // Only a live response can let an instruction file be named by its path.
     #[serde(skip)]
     instruction_paths: bool,
@@ -119,7 +117,6 @@ impl FetchedHint {
             // The server names the lowest counting rules it accepts. A
             // build under them sends no tokens by type.
             token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
-            start_parts: h.session_days_start_parts_ok,
             instruction_paths: h.workspace_labels_explicit == Some(true),
         });
         Ok(fetched)
@@ -1412,8 +1409,6 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     token_types: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    start_parts: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     instruction_paths: bool,
     #[serde(skip)]
     claude: bool,
@@ -1607,9 +1602,10 @@ impl Receipt {
         key: &str,
         info: &ScopeInfo,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
-        let divided = self.token_types && self.start_parts;
         // Parts too long for the first piece must not hold back the counts.
-        if divided && let Ok(pieces) = self.pieces_of(r, s, key, info, true) {
+        if self.token_types
+            && let Ok(pieces) = self.pieces_of(r, s, key, info, true)
+        {
             return Ok(pieces);
         }
         self.pieces_of(r, s, key, info, false)
@@ -1959,7 +1955,6 @@ impl Projections {
                 claude: gate.claude,
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
                 token_types,
-                start_parts: gate.fresh_hint && gate.current.start_parts,
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
@@ -2343,10 +2338,10 @@ pub(super) fn send(
         return None;
     }
     // A same-day hint can be newer in the pass than in the install record.
-    gate.current.token_types &= pass
-        .latest
-        .get(&gate.current.destination)
-        .is_none_or(|&at| gate.current.at >= at);
+    let newest =
+        (pass.latest.get(&gate.current.destination)).is_none_or(|&at| gate.current.at >= at);
+    gate.current.token_types &= newest;
+    gate.current.instruction_paths &= newest;
     let build =
         ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
     let folders = if gate.current.folders {

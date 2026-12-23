@@ -134,8 +134,11 @@ fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
         .collect();
     assert!(posted.len() > 1);
     assert_eq!(posted[0]["pieces"], posted.len());
+    // Measured, with no start in it to divide; only the first piece says so.
+    assert_eq!(posted[0]["start_parts"], json!([]));
     let mut count = 0;
-    for piece in &posted {
+    for (i, piece) in posted.iter().enumerate() {
+        assert_eq!(piece.get("start_parts").is_some(), i == 0);
         assert!(piece.to_string().len() <= PIECE_BYTES);
         let rows = piece["rows"].as_array().unwrap();
         assert!(rows.iter().all(|row| row.as_array().unwrap().len() == 22));

@@ -44,7 +44,6 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .get("session_days_token_types_ok")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    hint.session_days_start_parts_ok = flag("session_days_start_parts_ok") == Some(true);
     hint.window_labels_on_since = text("window_labels_on_since");
     hint.config_root_enabled = value
         .get("config_root_sources")
@@ -111,7 +110,6 @@ mod tests {
         assert_eq!(older.session_days, Some(true));
         assert!(!older.session_days_skills_cache_ok);
         assert_eq!(older.session_days_token_types_ok, 0);
-        assert!(!older.session_days_start_parts_ok);
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
             value["session_days_skills_cache_ok"] = flag.clone();
             let hint = decode_activity_hint(value.clone()).unwrap();
@@ -119,12 +117,6 @@ mod tests {
             assert_eq!(hint.session_days_skills_cache_ok, flag == true);
         }
         value["session_days_skills_cache_ok"] = json!(false);
-        for flag in [json!(true), json!(false), json!("true"), Value::Null] {
-            value["session_days_start_parts_ok"] = flag.clone();
-            let hint = decode_activity_hint(value.clone()).unwrap();
-            assert_eq!(hint.session_days_token_types_ok, 0);
-            assert_eq!(hint.session_days_start_parts_ok, flag == true);
-        }
         // A number: the lowest counting rules the server accepts. Anything
         // else, a plain yes included, accepts none.
         let answers = [

@@ -1022,8 +1022,10 @@ After masking and merging, rows join on window start, key and model.
 The sender includes a row if either set of counts is nonzero. It always
 sends exact tokens and images, followed by the five totals in the order
 above, filling missing counts with zeros. This includes `not_placed`
-and output that no later request carried. With `session_days_start_parts_ok:
-true` as well, such a unit's first piece also carries `start_parts` (below).
+and output that no later request carried. Such a unit's
+first piece also carries `start_parts` (below), an empty list when no start
+in it could be divided. It is left out only when it is too long for the
+piece; the starts then stay whole.
 Otherwise the sender uses the original rows with nonzero ordinary counts, 16 cells plus images when
 nonzero, and omits the five totals.
 
