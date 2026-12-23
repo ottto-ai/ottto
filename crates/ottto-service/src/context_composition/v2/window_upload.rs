@@ -855,6 +855,7 @@ impl Gate {
             stats,
         )?;
         gate.restore_check(index);
+        stats.server_day = gate.counting().then(|| gate.day(&gate.current.destination));
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
         }

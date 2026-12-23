@@ -6,13 +6,17 @@ use crate::context_composition::v2::KEEP_DAYS;
 use crate::context_counter::Day;
 use std::path::Path;
 
+pub(in crate::context_composition::v2) fn valid_days(days: u64) -> bool {
+    (1..=KEEP_DAYS as u64).contains(&days)
+}
+
 pub(in crate::context_composition::v2) fn kept_days(gate: &Gate) -> Option<(u64, Day)> {
     let days = gate.current.recount_days;
     if !gate.by_column()
         || !gate.active()
         || !gate.recent()
         || gate.clock_unreadable
-        || !(1..=KEEP_DAYS as u64).contains(&days)
+        || !valid_days(days)
     {
         return None;
     }

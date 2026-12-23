@@ -3,7 +3,7 @@
 use super::super::checkpoint::{read_json, write_json, Index, Pin};
 use super::super::file::Source;
 use super::super::upload::UploadTarget;
-use super::super::window_upload::recount::{kept_days, swapped};
+use super::super::window_upload::recount::{kept_days, swapped, valid_days};
 use super::super::window_upload::{absent, Gate, GENERATION_RANDOM_BITS};
 use super::super::STATE_SCHEMA;
 use super::{day_of, index_path, Run, SourceStats};
@@ -194,6 +194,21 @@ impl Entry {
 }
 
 impl Journal {
+    fn has_history(&self) -> bool {
+        self.lost != 0
+            || !self.files.is_empty()
+            || !self.unread.is_empty()
+            || self.done != 0
+            || !self.left.is_empty()
+    }
+
+    fn clean_install(&self) -> bool {
+        self.rule == TYPE_RULES
+            && self.selected.is_none()
+            && self.active.is_none()
+            && !self.has_history()
+    }
+
     fn todo(&self) -> usize {
         self.unread.len() + self.files.values().filter(|e| e.ended.is_none()).count()
     }
@@ -329,8 +344,8 @@ impl Journal {
         }
     }
 
-    fn line(&self, run: &Run, source: Source, today: Day, report: Report) -> String {
-        let at = run.now.format(&Rfc3339).unwrap_or_default();
+    fn line(&self, now: OffsetDateTime, source: Source, today: Day, report: Report) -> String {
+        let at = now.format(&Rfc3339).unwrap_or_default();
         let watched = self
             .files
             .values()
@@ -342,6 +357,51 @@ impl Journal {
             source.label(), self.rule, self.todo(), self.done, self.repaired, report.reads, report.posts,
             self.lost, report.not_chosen, self.left, report.tries, u8::from(report.start_unclear), report.stats.windows
         )
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(in crate::context_composition::v2) enum Action {
+    Work,
+    Line(String),
+    Nothing,
+}
+
+// The first hint can save a second setup. Only the second hint can authorize work.
+pub(in crate::context_composition::v2) fn local(
+    dir: &Path,
+    source: Source,
+    now: OffsetDateTime,
+    days: u64,
+    server_day: Option<Day>,
+) -> Action {
+    let enabled = valid_days(days);
+    let journal = match load(&journal_path(dir, source)) {
+        Ok(Saved::Known(journal)) => journal,
+        _ if enabled => return Action::Work,
+        Ok(Saved::Damaged) => Box::new(Journal {
+            rule: TYPE_RULES,
+            lost: 1,
+            ..Default::default()
+        }),
+        _ => return Action::Nothing,
+    };
+    // Without a server day the local clock cannot prove a watch has ended.
+    let today = server_day.unwrap_or(Day::MIN);
+    let open = journal.active.is_some()
+        || !journal.unread.is_empty()
+        || journal
+            .files
+            .values()
+            .any(|e| e.ended.is_none() || e.behind.is_some() || e.watched(today));
+    let selected = journal.rule == TYPE_RULES && journal.selected.is_some() && journal.lost == 0;
+    if open || (enabled && !selected && !journal.clean_install()) {
+        return Action::Work;
+    }
+    if journal.has_history() {
+        Action::Line(journal.line(now, source, today, Report::default()))
+    } else {
+        Action::Nothing
     }
 }
 
@@ -369,19 +429,14 @@ pub(in crate::context_composition::v2) fn step(
         let Saved::Known(j) = load(&path).ok()? else {
             return None;
         };
-        if j.lost == 0
-            && j.files.is_empty()
-            && j.unread.is_empty()
-            && j.done == 0
-            && j.left.is_empty()
-        {
+        if !j.has_history() {
             return None;
         }
         let day = j
             .bound
             .as_ref()
             .map_or(0, |b| index.gate.day(&b.destination));
-        return Some(j.line(run, source, day, report));
+        return Some(j.line(run.now, source, day, report));
     };
     let (days, cut) = *cut.get_or_insert(range);
     if days != range.0 {
@@ -396,12 +451,10 @@ pub(in crate::context_composition::v2) fn step(
         ..Default::default()
     };
     let mut journal = match load(&path) {
-        Ok(Saved::Known(j)) if j.rule == TYPE_RULES && j.selected.is_none() && j.lost == 0 => {
-            return None
-        }
+        Ok(Saved::Known(j)) if j.clean_install() => return None,
         Ok(Saved::Known(j)) => j,
         Ok(Saved::Missing) if first.is_none() => {
-            return Some(blank.line(run, source, today, report))
+            return Some(blank.line(run.now, source, today, report))
         }
         Ok(Saved::Missing) => {
             blank.rule = 0;
@@ -416,11 +469,11 @@ pub(in crate::context_composition::v2) fn step(
         }
         Ok(Saved::Newer(_)) => {
             report.stats.count("journal_newer", 1);
-            return Some(blank.line(run, source, today, report));
+            return Some(blank.line(run.now, source, today, report));
         }
         Err(_) => {
             report.stats.count("journal_error", 1);
-            return Some(blank.line(run, source, today, report));
+            return Some(blank.line(run.now, source, today, report));
         }
     };
     if first.is_some() && (journal.lost == 0 || journal.rule < TYPE_RULES) {
@@ -448,5 +501,5 @@ pub(in crate::context_composition::v2) fn step(
         }
         drop(meter);
     }
-    Some(journal.line(run, source, today, report))
+    Some(journal.line(run.now, source, today, report))
 }

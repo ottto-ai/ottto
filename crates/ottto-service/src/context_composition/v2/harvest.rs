@@ -821,6 +821,13 @@ pub(super) fn run_for_device(
         large_turn: large_turn(today, repair_used),
         large_set_aside: None,
     };
+    #[derive(Default)]
+    struct NormalHint {
+        days: u64,
+        server_day: Option<crate::context_counter::Day>,
+        opted_out: bool,
+    }
+
     // Each pass takes its own roster, relay token and activity hint.
     let mut cut = None;
     let mut run_app = |run: &mut Run,
@@ -854,31 +861,55 @@ pub(super) fn run_for_device(
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
         let fetched = match relay_token.as_deref() {
             Some(token) => client_uploader::fetch_hint(&dir, clock, || {
-                crate::snapshot_sync::small_source_upload(snapshot_source, || {
-                    client.get_activity_hint(token)
-                })
+                let fetch = || client.get_activity_hint(token);
+                if reservation.is_some() {
+                    crate::snapshot_sync::small_source_upload(snapshot_source, fetch)
+                } else {
+                    // Like the sender's refresh, leave source backoff to the normal pass.
+                    fetch()
+                }
             }),
             None => None,
         };
-        if !harvest_allowed(
-            &marker,
-            &destination,
-            fetched
+        let mut observed = NormalHint::default();
+        let (policy, names_withheld) = if reservation.is_some() {
+            observed.days = fetched
                 .as_ref()
-                .map(|hint| hint.context_footprint_harvest_enabled),
-        ) {
-            let mut stats = SourceStats::default();
-            if let Some(hint) = fetched {
-                Gate::disable(run, source, &hint.server_time, &mut stats);
-            }
-            clock.finish_source(&mut stats);
-            if reservation.is_some() {
+                .filter(|hint| hint.source == snapshot_source.api_slug())
+                .map_or(0, |hint| hint.session_days_recount_days);
+            if !harvest_allowed(
+                &marker,
+                &destination,
+                fetched
+                    .as_ref()
+                    .map(|hint| hint.context_footprint_harvest_enabled),
+            ) {
+                let mut stats = SourceStats::default();
+                if let Some(hint) = fetched {
+                    Gate::disable(run, source, &hint.server_time, &mut stats);
+                }
+                clock.finish_source(&mut stats);
                 eprintln!("{}", stats.session_days(source));
                 health.remove(agent_source_label(snapshot_source));
+                observed.opted_out = true;
+                return Some(observed);
             }
-            return Some(());
-        }
-        let rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
+            let rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
+            (rules.policy, rules.names_withheld)
+        } else {
+            // Only the normal pass updates the saved opt-out and footprint settings.
+            let Some(hint) = fetched.as_ref().filter(|hint| {
+                hint.source == snapshot_source.api_slug() && hint.context_footprint_harvest_enabled
+            }) else {
+                clock.finish_source(&mut SourceStats::default());
+                return Some(observed);
+            };
+            // Session days never use the withheld daily totals contract.
+            (
+                crate::upload_policy::SnapshotUploadPolicy::from_hint(hint),
+                false,
+            )
+        };
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
@@ -895,9 +926,9 @@ pub(super) fn run_for_device(
             uploader: uploader as &mut dyn Uploader,
             machine_id: &machine_id,
             destination: &destination,
-            policy: rules.policy,
+            policy,
             details_enabled,
-            names_withheld: rules.names_withheld,
+            names_withheld,
             start,
         });
         let Some(reservation) = reservation else {
@@ -906,7 +937,7 @@ pub(super) fn run_for_device(
             {
                 eprintln!("{line}");
             }
-            return Some(());
+            return Some(observed);
         };
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
@@ -927,9 +958,12 @@ pub(super) fn run_for_device(
             OffsetDateTime::now_utc(),
         ));
         print_metrics(source, &stats, now);
-        Some(())
+        observed.server_day = stats.server_day;
+        Some(observed)
     };
-    for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
+    let sources = source_order(slot);
+    let mut hints = sources.map(|_| NormalHint::default());
+    for (n, (snapshot_source, source)) in sources.into_iter().enumerate() {
         // The day's agent read first without taking its turn: the other may.
         if n == 1 && run.large_turn.is_some() {
             run.large_turn = Some(source);
@@ -937,8 +971,9 @@ pub(super) fn run_for_device(
         if !enabled.contains(&snapshot_source) {
             continue;
         }
-        if run_app(&mut run, snapshot_source, source, Some(&mut reservation)).is_none() {
-            reservation.first_binding = None;
+        match run_app(&mut run, snapshot_source, source, Some(&mut reservation)) {
+            Some(observed) => hints[n] = observed,
+            None => reservation.first_binding = None,
         }
     }
     reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
@@ -949,9 +984,16 @@ pub(super) fn run_for_device(
             error.kind()
         ),
     }
-    for (snapshot_source, source) in source_order(slot) {
-        if enabled.contains(&snapshot_source) {
-            let _ = run_app(&mut run, snapshot_source, source, None);
+    for ((snapshot_source, source), hint) in sources.into_iter().zip(hints) {
+        if !enabled.contains(&snapshot_source) {
+            continue;
+        }
+        match recount::local(&dir, source, now, hint.days, hint.server_day) {
+            recount::Action::Work if !hint.opted_out => {
+                let _ = run_app(&mut run, snapshot_source, source, None);
+            }
+            recount::Action::Line(line) => eprintln!("{line}"),
+            recount::Action::Work | recount::Action::Nothing => {}
         }
     }
     Ok(())
@@ -1461,6 +1503,9 @@ pub(super) struct Run<'a> {
 pub(super) struct SourceStats {
     #[cfg_attr(test, serde(skip))]
     pub(super) first_install_saved_in_time: bool,
+    // The pin index omits its gate on disk. Keep its day for local watch expiry.
+    #[cfg_attr(test, serde(skip))]
+    pub(super) server_day: Option<crate::context_counter::Day>,
     pub(super) windows: BTreeMap<String, usize>,
     pub(super) session_writes: window_upload::SessionWrites,
     pub(super) bytes_new: u64,

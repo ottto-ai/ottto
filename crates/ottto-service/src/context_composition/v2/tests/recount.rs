@@ -421,3 +421,78 @@ fn a_changed_binding_ends_pending_files_without_selecting_again() {
     }
     env.cleanup();
 }
+
+#[test]
+fn local_decision_skips_empty_installs_and_reports_settled_totals_without_setup() {
+    use harvest::recount::{local, Action};
+    let env = Env::new("recount-local");
+    let now = OffsetDateTime::from_unix_timestamp(i64::from(TODAY) * 86_400).unwrap();
+    let path = journal(&env);
+    let stats = env.run(SOURCE, base_now(), Some(&mut Server(TODAY, true, 14)));
+    assert_eq!(stats.server_day, Some(TODAY));
+    let decide = |days| local(&env.state, SOURCE, now, days, stats.server_day);
+    assert_eq!(decide(14), Action::Nothing);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(decide(0), Action::Nothing);
+    assert_eq!(decide(93), Action::Nothing);
+    assert_eq!(decide(14), Action::Work);
+    assert!(!path.exists());
+
+    let mut settled = empty();
+    settled["selected"] = json!(TODAY - 2);
+    settled["done"] = json!(3);
+    settled["repaired"] = json!(1);
+    settled["left"] = json!({"gone": 2});
+    checkpoint::write_json(&path, &settled).unwrap();
+    let written = checkpoint::IO_BYTES.with(|io| io.get().1);
+    let expected = Action::Line(format!(
+        "context_composition_v2_recount at=2026-01-14T00:00:00Z source=claude-code rule={TYPE_RULES} todo=0 done=3 repaired=1 watched=0 behind=0 reads=0 posts=0 journal_lost=0 not_chosen={{}} left={{\"gone\": 2}} tries=0 start_unclear=0 counts={{}}"
+    ));
+    assert_eq!(decide(14), expected);
+    assert_eq!(decide(0), expected);
+    assert_eq!(checkpoint::IO_BYTES.with(|io| io.get().1), written);
+
+    settled["rule"] = json!(TYPE_RULES - 1);
+    checkpoint::write_json(&path, &settled).unwrap();
+    assert_eq!(decide(14), Action::Work);
+    let mut lost = empty();
+    lost["lost"] = json!(1);
+    checkpoint::write_json(&path, &lost).unwrap();
+    assert_eq!(decide(14), Action::Work);
+    assert!(matches!(decide(0), Action::Line(line) if line.contains("journal_lost=1")));
+    env.cleanup();
+}
+
+#[test]
+fn local_decision_keeps_open_work_even_when_the_switch_is_off() {
+    use harvest::recount::{local, Action};
+    let env = Env::new("recount-open");
+    let now = OffsetDateTime::from_unix_timestamp(i64::from(TODAY) * 86_400).unwrap();
+    let decide = |day| local(&env.state, SOURCE, now, 0, day);
+    let mut saved = empty();
+    saved["selected"] = json!(TODAY - 1);
+    for (field, value) in [
+        ("unread", json!(["pending"])),
+        ("active", json!("reading")),
+        ("files", json!({"pending":{"tries":0}})),
+        (
+            "files",
+            json!({"late":{"tries":1,"ended":"gave_up","behind":TODAY,"posted_until":TODAY}}),
+        ),
+        (
+            "files",
+            json!({"watch":{"tries":1,"ended":"gave_up","posted_until":TODAY + 1}}),
+        ),
+    ] {
+        let mut open = saved.clone();
+        open[field] = value;
+        checkpoint::write_json(&journal(&env), &open).unwrap();
+        assert_eq!(decide(Some(TODAY)), Action::Work);
+    }
+    assert_eq!(decide(None), Action::Work);
+    assert!(matches!(decide(Some(TODAY + 1)), Action::Line(_)));
+    saved["files"]["ended"] = json!({"tries":1,"ended":"stuck","posted_until":TODAY + 1});
+    checkpoint::write_json(&journal(&env), &saved).unwrap();
+    assert!(matches!(decide(Some(TODAY)), Action::Line(_)));
+    env.cleanup();
+}
