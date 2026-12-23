@@ -1,6 +1,8 @@
 //! Start one stdio MCP server and read its tool list through the JSON-RPC handshake.
 
-use super::{project_config, McpToolInput, HANDSHAKE_TIMEOUT, MCP_PROTOCOL_VERSION};
+#[cfg(unix)]
+use super::project_config;
+use super::{McpToolInput, HANDSHAKE_TIMEOUT, MCP_PROTOCOL_VERSION};
 use crate::command_env::SpawnEnv;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};

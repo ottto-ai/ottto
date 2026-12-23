@@ -2,7 +2,7 @@
 
 use super::loading::claude_settings_paths;
 use super::managed_policy;
-use super::project_config::ProjectReads;
+use super::project_config::{self, ProjectReads};
 use super::{ConfiguredServer, McpCapabilityInput, ServerSource, Transport};
 use crate::snapshots::SnapshotSource;
 use serde_json::{json, Map, Value};

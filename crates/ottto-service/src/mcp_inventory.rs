@@ -303,16 +303,15 @@ use loading::{
 mod managed_policy;
 pub(crate) mod plugin_origin;
 mod probe;
-#[cfg(all(unix, test))]
-use probe::harvest_stdio_bounded;
 #[cfg(unix)]
 use probe::McpProbeDeferred;
 use probe::{claude_login_of_server, harvest_stdio};
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use probe::{
-    initialize_request, initialized_notification, instructions_chars, parse_tools,
-    reap_unless_refreshing, tools_list_request,
+    harvest_stdio_bounded, initialize_request, initialized_notification, tools_list_request,
 };
+#[cfg(test)]
+use probe::{instructions_chars, parse_tools, reap_unless_refreshing};
 mod project_config;
 pub(crate) mod tool_catalog;
 
