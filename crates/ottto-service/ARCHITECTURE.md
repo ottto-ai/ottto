@@ -1109,6 +1109,9 @@ a failed read this pass or a pending repair or restart.
 `charge_left_waiting` counts a typed day once when the sender saves
 acceptance of all its pieces with the charge still pending. Later
 settlement can send a revised day.
+`charge_days_held` counts the days a pass held past the two-day hold
+because the save of a settled charge failed. It counts per pass, so a day
+held on three passes counts three times.
 
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.

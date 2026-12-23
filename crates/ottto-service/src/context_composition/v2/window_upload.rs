@@ -2086,11 +2086,15 @@ impl Projections {
             let typed = by_column && sums.counted_by_type();
             let waiting = typed && pending_day == Some(day);
             let today = gate.day(&record.destination);
-            if record.destination != gate.current.destination
-                || day > today
-                || (waiting && today.saturating_sub(day) <= hold_days)
-                || !receipt.owed(revision, sender.build, by_column)
-            {
+            let age = today.saturating_sub(day);
+            let owed = record.destination == gate.current.destination
+                && day <= today
+                && receipt.owed(revision, sender.build, by_column);
+            if !owed || (waiting && age <= hold_days) {
+                // Counted only: a day this pass would have sent had the save not failed.
+                if owed && age > CHARGE_HOLD_DAYS {
+                    stats.count("charge_days_held", 1);
+                }
                 self.held_days.insert(id, shard);
                 continue;
             }

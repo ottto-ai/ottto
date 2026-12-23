@@ -447,6 +447,7 @@ fn a_failed_charge_save_still_sends_the_other_days() {
     let stats = e.run(false);
     assert!(!stats.windows.contains_key("scope_failed"));
     assert!(!stats.windows.contains_key("charge_left_waiting"));
+    assert_eq!(stats.windows["charge_days_held"], 1);
     assert_eq!(e.relay.bodies.len(), 1);
     let units = e.relay.bodies[0]["units"].as_array().unwrap();
     assert_eq!(units.len(), 1);
@@ -456,6 +457,7 @@ fn a_failed_charge_save_still_sends_the_other_days() {
 
     let stats = e.run(false);
     assert!(!stats.windows.contains_key("charge_left_waiting"));
+    assert!(!stats.windows.contains_key("charge_days_held"));
     assert_eq!(e.relay.bodies.len(), 2);
     let decoded = decode(&e.relay.bodies[1]);
     let units = decoded["units"].as_array().unwrap();
