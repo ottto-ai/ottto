@@ -85,8 +85,6 @@ pub(super) struct UploadTarget<'a> {
     /// When this account took this Mac over from another one, in unix seconds:
     /// labels may have been off for that one.
     pub(super) account_since: Option<i64>,
-    /// The settings here are this pass's own answer, not remembered ones.
-    pub(super) answered: bool,
     /// The first day that may go, when an earlier account's history stays
     /// behind. Totals on this Mac keep every day.
     pub(super) start: Option<Day>,

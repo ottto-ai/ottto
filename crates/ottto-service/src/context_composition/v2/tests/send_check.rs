@@ -134,7 +134,6 @@ fn run_pass(
         names_withheld: true,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
-        answered: false,
         start,
     };
     let snapshots = match source {

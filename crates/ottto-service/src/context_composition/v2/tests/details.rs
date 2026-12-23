@@ -20,7 +20,6 @@ pub(super) fn payload(scope: &Scope, enabled: bool, labels: bool) -> Value {
         names_withheld: false,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
-        answered: false,
         start: None,
     };
     let now = base_now();
@@ -381,7 +380,6 @@ fn actual_reader_stored_state_and_wire_agree_on_session_winner() {
         names_withheld: false,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
-        answered: false,
         start: None,
     };
     let now = base_now();
@@ -430,7 +428,6 @@ fn capability_change_refreshes_acked_scope_without_transcript_changes() {
             names_withheld: false,
             labels_switched: crate::snapshot_client::LabelsSwitch::Never,
             account_since: None,
-            answered: false,
             start: None,
         };
         assert_eq!(

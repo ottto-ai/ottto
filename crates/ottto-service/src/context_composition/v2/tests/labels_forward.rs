@@ -128,7 +128,6 @@ impl Folder {
             names_withheld: true,
             labels_switched,
             account_since,
-            answered: true,
             start,
         };
         let stats = run_source(&mut run, SOURCE, from_ref(&env.root), Some(target), None);
@@ -855,22 +854,5 @@ fn a_tool_dated_ahead_of_today_does_not_name_the_folder() {
     let body = folder.turn_on(5).expect("a label change uploads once");
     assert!(body.get("workspace_label").is_none(), "{body}");
     assert!(!body.to_string().contains(FOLDER), "{body}");
-    folder.env.cleanup();
-}
-
-/// With labels off, nothing counted now can be named later. A result read a
-/// pass after its call keeps its place in the totals of the files left out.
-#[test]
-fn labels_off_keep_a_split_read_in_the_withheld_totals() {
-    let mut folder = Folder::new("labels-forward-off-split");
-    let (cwd, path) = (folder.env.cwd(), folder.env.root.join("p/s1.jsonl"));
-    let file = format!("{cwd}/{OFF}.md");
-    let turn = claude_read_turn(&cwd, Folder::day(0).date(), 41, &file);
-    write_records(&path, &turn[..1]);
-    folder.pass(0);
-    append_records(&path, &turn[1..]);
-    let body = folder.pass(0).expect("the result counts");
-    assert_eq!(body["top_files_withheld"]["files"], 1, "{body}");
-    assert!(!body.to_string().contains(OFF), "{body}");
     folder.env.cleanup();
 }

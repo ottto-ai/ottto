@@ -81,7 +81,6 @@ fn upload_history(
         names_withheld: false,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
-        answered: false,
         start: None,
     };
     run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))

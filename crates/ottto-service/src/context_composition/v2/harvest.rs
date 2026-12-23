@@ -886,13 +886,11 @@ pub(super) fn run_for_device(
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
-        // An answer for another app says nothing about this one's names.
-        let answer = fetched
+        let labels_switched = fetched
             .as_ref()
-            .filter(|hint| hint.source == snapshot_source.api_slug());
-        let answered = answer.is_some();
-        let labels_switched =
-            answer.map_or_else(Default::default, |hint| hint.labels_switched_on_at);
+            // An answer for another app says nothing about this one's names.
+            .filter(|hint| hint.source == snapshot_source.api_slug())
+            .map_or_else(Default::default, |hint| hint.labels_switched_on_at);
         let mut uploader = relay_token.map(|token| ClientUploader {
             clock,
             state_dir: &dir,
@@ -911,7 +909,6 @@ pub(super) fn run_for_device(
             names_withheld: rules.names_withheld,
             labels_switched,
             account_since: backfill.taken_over_at(),
-            answered,
             start,
         });
         let agent = agent_source_label(snapshot_source);
