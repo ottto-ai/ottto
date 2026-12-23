@@ -545,7 +545,8 @@ either time masks pending counts.
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),
-windows, compactions, tokens, images, calls and their outcomes, first-call
+windows, compactions, tokens (including input by how it was charged, and output),
+images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
 For Claude Code, the Mac estimates the size of visible text locally,
 without a network request, to divide a measured increase between parts. The measured total stays the same.
