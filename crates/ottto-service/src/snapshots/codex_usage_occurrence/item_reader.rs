@@ -151,17 +151,19 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_random_turn_keeps_an_ordered_turn_closed() {
+    fn a_closed_turn_stays_closed_after_a_turn_of_the_other_kind() {
         let ordered = "0199f7a0-0000-7000-8000-000000000002";
         let random = "ffffffff-ffff-4000-8000-000000000001";
-        let mut state = CodexCharged::new(true);
-        for id in [ordered, random] {
-            state.turn_line("task_started", Some(id));
-            state.turn_line("task_complete", Some(id));
+        for (first, second) in [(ordered, random), (random, ordered)] {
+            let mut state = CodexCharged::new(true);
+            for id in [first, second] {
+                state.turn_line("task_started", Some(id));
+                state.turn_line("task_complete", Some(id));
+            }
+            let mut state: CodexCharged = serde_json::from_value(json!(state)).unwrap();
+            state.turn_line("task_started", Some(first));
+            assert!(!state.bills(record(first), "thread"), "{first}");
         }
-        let mut state: CodexCharged = serde_json::from_value(json!(state)).unwrap();
-        state.turn_line("task_started", Some(ordered));
-        assert!(!state.bills(record(ordered), "thread"));
     }
 
     #[test]
