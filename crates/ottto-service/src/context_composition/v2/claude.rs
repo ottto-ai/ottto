@@ -844,10 +844,8 @@ fn arrival(w: &mut Window, part: Part, item: &Value, content: &Value) {
                 w.arrived(WakeReason::BackgroundCommand);
             }
         }
-        kind @ (Some("human") | None)
-            if matches!(part, Part::ByYou | Part::ByAgent)
-                && (kind.is_some() || item["humanTurn"] == true) =>
-        {
+        Some("human") => w.arrived(WakeReason::User),
+        None if matches!(part, Part::ByYou | Part::ByAgent) && item["humanTurn"] == true => {
             w.arrived(WakeReason::User);
         }
         _ => {}

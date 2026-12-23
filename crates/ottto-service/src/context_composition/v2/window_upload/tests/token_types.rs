@@ -44,7 +44,7 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
             (
                 WakeReason::User,
                 Some("unsafe-1.txt".into()),
-                [2, 2, 1, 1, 1],
+                [2, 5, 5, 1, 1],
             ),
         ]);
         record.window = None;
@@ -65,7 +65,7 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
     assert_eq!(
         decoded["units"][0]["wake_ups"],
         json!([
-            ["user", null, 3, 3, 3, 4, 5],
+            ["user", null, 3, 6, 7, 4, 5],
             ["unknown", null, 1, 0, 0, 0, 1]
         ])
     );
@@ -504,6 +504,15 @@ fn a_wake_alone_cannot_create_a_unit() {
             }),
         );
     }
+    // A saved unit takes the counts without changing its revision or rows.
+    let mut saved = state.counts.clone();
+    let mut day = rows(1, 1);
+    day.day = 11;
+    saved[0].units.insert(11, (1, day.clone()));
+    finish(&mut saved, 2, false);
+    day.wake_ups = Some(vec![(WakeReason::Unknown, None, [1, 0, 0, 0, 0])]);
+    assert_eq!(saved[0].units[&11], (1, day));
+
     finish(&mut state.counts, 2, false);
     assert!(!state.counts[0].units.contains_key(&11));
     let w = state.counts[0].window.as_deref_mut().unwrap();
@@ -524,4 +533,49 @@ fn a_wake_alone_cannot_create_a_unit() {
         json!(state.counts[0].units[&11].1.wake_ups),
         json!([["unknown", null, [1, 0, 0, 0, 0]]])
     );
+}
+
+#[test]
+fn worked_wake_example_uses_the_sent_reason_and_model_positions() {
+    let (_, state) = enabled();
+    let mut day = rows(4, 1);
+    let model = Some(Box::<str>::from("claude-opus-5-6"));
+    let keys = [
+        Key(
+            "file_tool".into(),
+            Some("Read".into()),
+            None,
+            Some("py".into()),
+        ),
+        Key(
+            "shell_read".into(),
+            Some("Bash".into()),
+            Some("cat".into()),
+            None,
+        ),
+        Key::part("start_fixed_front"),
+        Key::part("not_placed"),
+    ];
+    for ((key, name, _), expected) in day.windows[0].1.iter_mut().zip(keys) {
+        *key = expected;
+        *name = model.clone();
+    }
+    day.wake_ups = Some(vec![(WakeReason::User, model, [3, 20680, 10380, 0, 12])]);
+    let receipt = Receipt {
+        by_column: true,
+        claude: true,
+        ..Default::default()
+    };
+    let (_, pieces) = receipt
+        .pieces(&state.counts[0], &day, KEY, &info())
+        .unwrap();
+    let mut units: Vec<_> = pieces
+        .map(|piece| serde_json::to_value(piece).unwrap())
+        .collect();
+    let names = columns::name_positions(&mut units);
+    assert_eq!(names[8], "claude-opus-5-6");
+    assert_eq!(names[9], "user");
+    assert!(units[0]
+        .to_string()
+        .contains(r#""wake_ups":[1,9,8,3,20680,10380,0,12]"#));
 }

@@ -644,18 +644,17 @@ fn is_copied(mode: CopiedMode, ordinal: Raw) -> bool {
 
 /// Read the measurement even when the daily reader skips the line by prefix.
 fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
-    let Ok(text) = std::str::from_utf8(line) else {
+    let mut lost_interval = || {
         if let Some(w) = out.counter(state, false) {
             w.lost_interval();
         }
-        return;
+    };
+    let Ok(text) = std::str::from_utf8(line) else {
+        return lost_interval();
     };
     let owned: Option<String>;
     let Some(view) = decode_view!(text, owned, CodexLine) else {
-        if let Some(w) = out.counter(state, false) {
-            w.lost_interval();
-        }
-        return;
+        return lost_interval();
     };
     let copied = is_copied(state.copied, view.ordinal);
     let ts = line_timestamp(view.timestamp, view.ts);

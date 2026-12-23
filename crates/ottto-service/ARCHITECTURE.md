@@ -1054,8 +1054,9 @@ charged request in this file and sums their four input counts. The same
 charge supplies the item totals and these counts when it lands. The first
 request sets the clock. A compaction keeps it and any arrivals waiting
 for the next request. Old saves without the clock, a dropped window or an
-uncertain interval leave the affected day's field absent. A measured day
-without a long pause sends `[0]`.
+uncertain interval leave the affected day's field absent. A lost interval
+affects the day of the next charged request, so an earlier day with no
+more charges keeps its count. A measured day without a long pause sends `[0]`.
 Claude Code uses explicit human and peer markers and command completion
 notices. Several distinct arrivals count once under `several`. With no
 proven arrival the reason is `unknown`, including every Codex request.

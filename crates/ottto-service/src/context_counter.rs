@@ -213,8 +213,11 @@ impl WakeClock {
         );
         match (previous, at) {
             (Previous::Start, Some(_)) => {}
-            (Previous::At(last), Some(now)) if now >= last => {
-                if now.saturating_sub(last) > 3_600_000 {
+            (Previous::At(last), Some(now)) => {
+                if now < last {
+                    self.previous = previous;
+                    sums.wake_ups = None;
+                } else if now.saturating_sub(last) > 3_600_000 {
                     let [read, hour, short, input] = types;
                     sums.add_wake(reason, model, [1, read, hour, short, input]);
                 }
