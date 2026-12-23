@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -214,6 +215,59 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("always()", rust["if"])
         gate = next(step for step in rust["steps"] if step.get("name") == "Require Rust children")
         self.assertIn("needs.mac-needed.result == 'success'", gate["env"]["MAC_NEEDED"])
+
+    def test_receipts_are_downloaded_by_name(self):
+        # A pattern that matches one artifact unpacks without the artifact's folder.
+        for workflow in (self.ci, self.main):
+            for job in workflow["jobs"].values():
+                for step in job.get("steps", []):
+                    if step.get("uses", "").startswith("actions/download-artifact@"):
+                        with self.subTest(step=step.get("name")):
+                            self.assertIn("name", step["with"])
+                            self.assertNotIn("pattern", step["with"])
+
+    def test_the_coverage_check_finds_each_modes_receipts(self):
+        """Run the check's own commands on exactly the folders its downloads make."""
+        steps = self.ci["jobs"]["rust"]["steps"]
+        both = "github.event_name == 'merge_group' || inputs.rust_compare"
+        modes = {both: {"linux", "split", "compare"}, f"({both}) && env.RUST_MODE != 'linux'": {"split", "compare"},
+                 "inputs.rust_compare": {"compare"}}
+        verify = next(step for step in steps if step.get("name") == "Verify Rust coverage")
+        self.assertEqual(verify["if"], both)
+        downloads = [step for step in steps if step.get("uses", "").startswith("actions/download-artifact@")]
+        sha = "a" * 40
+
+        def check(mode, skip=None):
+            with tempfile.TemporaryDirectory() as temp:
+                names = set()
+                for step in downloads:
+                    name, attempt = step["with"]["name"].split("-${{", 1)
+                    self.assertEqual(attempt, " github.run_attempt }}")
+                    if mode not in modes[step["if"]] or name == skip:
+                        continue
+                    names.add(name)
+                    folder = Path(step["with"]["path"].replace("${{ runner.temp }}", temp))
+                    folder.mkdir(parents=True)
+                    for workspace in ("runtime", "connectors"):
+                        ids = [f"{workspace}/unit src/lib.rs\tworks"]
+                        (folder / f"{workspace}.json").write_text(
+                            json.dumps({"sha": sha, "executed": ids, "mac_catalog": ids}), encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", "-c", verify["run"]], cwd=ROOT, capture_output=True, text=True,
+                    env={**os.environ, "RUNNER_TEMP": temp, "GITHUB_SHA": sha, "GITHUB_RUN_ATTEMPT": "1",
+                         "RUST_MODE": mode, "PYTHONDONTWRITEBYTECODE": "1"})
+                return names, proc
+
+        receipts = {"linux": {"rust-coverage-ubuntu"}, "split": {"rust-coverage-ubuntu", "rust-coverage-macos"},
+                    "compare": {"rust-coverage-ubuntu", "rust-coverage-macos", "rust-coverage-macos-full"}}
+        for mode, expected in receipts.items():
+            with self.subTest(mode=mode):
+                names, proc = check(mode)
+                self.assertEqual(names, expected)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            for missing in expected:
+                with self.subTest(mode=mode, missing=missing):
+                    self.assertNotEqual(check(mode, skip=missing)[1].returncode, 0)
 
     def test_both_mac_jobs_run_the_same_commands(self):
         queue = {step["name"]: step for step in self.ci["jobs"]["rust-macos"]["steps"]}
