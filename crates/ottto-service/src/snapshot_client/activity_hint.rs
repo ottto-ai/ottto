@@ -41,10 +41,9 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         _ => None,
     };
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
-    hint.session_days_token_types_ok = value
-        .get("session_days_token_types_ok")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let number = |key| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+    hint.session_days_token_types_ok = number("session_days_token_types_ok");
+    hint.session_days_recount_days = number("session_days_recount_days");
     hint.window_labels_on_since = text("window_labels_on_since");
     hint.config_root_enabled = value
         .get("config_root_sources")
@@ -111,6 +110,27 @@ mod tests {
         assert_eq!(older.session_days, Some(true));
         assert!(!older.session_days_skills_cache_ok);
         assert_eq!(older.session_days_token_types_ok, 0);
+        assert_eq!(older.session_days_recount_days, 0);
+        for (field, days) in [
+            (json!(0), 0),
+            (json!(1), 1),
+            (json!(14), 14),
+            (json!(92), 92),
+            (json!(93), 93),
+            (json!(-1), 0),
+            (json!(1.5), 0),
+            (json!("14"), 0),
+            (json!(true), 0),
+            (Value::Null, 0),
+        ] {
+            value["session_days_recount_days"] = field;
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            assert_eq!(hint.session_days_recount_days, days);
+            assert!(serde_json::to_value(hint)
+                .unwrap()
+                .get("session_days_recount_days")
+                .is_none());
+        }
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
             value["session_days_skills_cache_ok"] = flag.clone();
             let hint = decode_activity_hint(value.clone()).unwrap();

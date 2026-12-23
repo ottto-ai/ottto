@@ -1,5 +1,6 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
 mod columns;
+pub(super) mod recount;
 mod skills_cache;
 use skills_cache::{project_key, projected_sums};
 
@@ -44,6 +45,8 @@ pub(super) struct Hint {
     // Only a live response can select the upload layout. Both readers always count.
     #[serde(skip)]
     token_types: bool,
+    #[serde(skip)]
+    recount_days: u64,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -115,6 +118,7 @@ impl FetchedHint {
             // The server names the lowest counting rules it accepts. A
             // build under them sends no tokens by type.
             token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
+            recount_days: h.session_days_recount_days,
         });
         Ok(fetched)
     }
@@ -986,7 +990,7 @@ impl Gate {
             eprintln!("session_days erased={}", before - records.len());
         }
     }
-    fn day(&self, dest: &str) -> i32 {
+    pub(super) fn day(&self, dest: &str) -> i32 {
         (self.latest.get(dest).copied().unwrap_or_default() / 86_400_000_000_000) as i32
     }
 }

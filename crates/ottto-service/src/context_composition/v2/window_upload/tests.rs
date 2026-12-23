@@ -2207,6 +2207,7 @@ pub(in crate::context_composition::v2) mod marker;
 mod masks;
 pub(in crate::context_composition::v2) mod pieces;
 mod readers;
+pub(in crate::context_composition::v2) mod recount;
 mod registration;
 mod shards;
 mod token_types;

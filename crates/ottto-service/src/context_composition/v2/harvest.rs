@@ -821,35 +821,28 @@ pub(super) fn run_for_device(
         large_turn: large_turn(today, repair_used),
         large_set_aside: None,
     };
-    for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
-        // The day's agent read first without taking its turn: the other may.
-        if n == 1 && run.large_turn.is_some() {
-            run.large_turn = Some(source);
-        }
-        if !enabled.contains(&snapshot_source) {
-            continue;
-        }
+    // Each pass takes its own roster, relay token and activity hint.
+    let mut cut = None;
+    let mut run_app = |run: &mut Run,
+                       snapshot_source: SnapshotSource,
+                       source: Source,
+                       reservation: Option<&mut Reservation>| {
         if Instant::now() >= run.deadline {
-            reservation.first_binding = None;
-            continue;
+            return None;
         }
-        let Ok(roster) =
+        let roster =
             crate::snapshot_roots::confirmed::Scope::capture(support_dir, home, snapshot_source)
-        else {
-            reservation.first_binding = None;
-            continue;
-        };
+                .ok()?;
         let mut roots = match crate::snapshot_roots::registered_scan_roots(snapshot_source, home) {
             Ok(roots) => roots,
             Err(error) => {
-                reservation.first_binding = None;
                 // A partial root list would start missing transcripts over.
                 eprintln!(
                     "context composition run skipped for {}: {}",
                     agent_source_label(snapshot_source),
                     crate::snapshot_sync::safe_error(&error)
                 );
-                continue;
+                return None;
             }
         };
         roster.append(&mut roots);
@@ -876,12 +869,14 @@ pub(super) fn run_for_device(
         ) {
             let mut stats = SourceStats::default();
             if let Some(hint) = fetched {
-                Gate::disable(&run, source, &hint.server_time, &mut stats);
+                Gate::disable(run, source, &hint.server_time, &mut stats);
             }
             clock.finish_source(&mut stats);
-            eprintln!("{}", stats.session_days(source));
-            health.remove(agent_source_label(snapshot_source));
-            continue;
+            if reservation.is_some() {
+                eprintln!("{}", stats.session_days(source));
+                health.remove(agent_source_label(snapshot_source));
+            }
+            return Some(());
         }
         let rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
@@ -905,10 +900,18 @@ pub(super) fn run_for_device(
             names_withheld: rules.names_withheld,
             start,
         });
+        let Some(reservation) = reservation else {
+            if let Some(mut target) = target
+                && let Some(line) = recount::step(run, source, &roots, &mut target, &mut cut)
+            {
+                eprintln!("{line}");
+            }
+            return Some(());
+        };
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
-        let mut stats = run_source(&mut run, source, &roots, target, cutoff);
+        let mut stats = run_source(run, source, &roots, target, cutoff);
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);
         let growth_days = reservation
@@ -924,14 +927,32 @@ pub(super) fn run_for_device(
             OffsetDateTime::now_utc(),
         ));
         print_metrics(source, &stats, now);
+        Some(())
+    };
+    for (n, (snapshot_source, source)) in source_order(slot).into_iter().enumerate() {
+        // The day's agent read first without taking its turn: the other may.
+        if n == 1 && run.large_turn.is_some() {
+            run.large_turn = Some(source);
+        }
+        if !enabled.contains(&snapshot_source) {
+            continue;
+        }
+        if run_app(&mut run, snapshot_source, source, Some(&mut reservation)).is_none() {
+            reservation.first_binding = None;
+        }
     }
     reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
-    match reservation.finish(&dir, namespace) {
+    match reservation.finish(&dir, namespace.clone()) {
         Ok(install) => worktrees.install = install,
         Err(error) => eprintln!(
             "context composition final run.json save failed: {}",
             error.kind()
         ),
+    }
+    for (snapshot_source, source) in source_order(slot) {
+        if enabled.contains(&snapshot_source) {
+            let _ = run_app(&mut run, snapshot_source, source, None);
+        }
     }
     Ok(())
 }
