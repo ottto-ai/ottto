@@ -24,8 +24,10 @@ fn legacy_first_prompt_fact_does_not_supply_job_state() {
 
 use crate::snapshots::sampled_scan::transition_fixture::line_restart;
 
+// The Responses page carries each request's rule epoch (3 since the advisor
+// split); the page layout is unchanged.
 const PRE_DIGEST_CLAUDE_SHA256: &str =
-    "fa0c0b1fb5ae81b176e246e85450c5e8414a151c1dad3d53aad2e1179ec92975";
+    "f3bdc92f9eb1269e3c007a9eedfb79d38ab3c85e8228bdedc10b5434e236f37e";
 const PRE_DIGEST_CODEX_SHA256: &str =
     "b87cc0d5c69f93adf3600e651dc9ca90dddfb4127c4a660cc527e3ade7acdd2a";
 const PRE_DIGEST_PI_SHA256: &str =
