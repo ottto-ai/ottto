@@ -110,7 +110,7 @@ file-system hint / periodic listing → select file → read new bytes from save
   during build and 40 MiB while held. The main process has at most two meters
   (sync lane and continuation worker). The locked composition worker has at most one,
   built lazily for owned Codex text with window counting enabled. Claude text uses the
-  same slot for its word memory (1 MiB): whichever counter is built is dropped before the
+  same slot for its word memory (1.1 MiB): whichever counter is built is dropped before the
   other is made. In the composition worker only, one pass counter may stay built, but not
   lent, through that pass's saves and uploads; it is dropped when the pass ends, also on an
   error or unwind, and is never stored. Each synchronous
@@ -1032,9 +1032,11 @@ opening is never divided, so neither needs a count and no share changes.
 Text over the bound, and what a read still holds when it returns, is counted
 at once: held text is never saved. The rule for what is a row lives only in
 `split`. While counting, the lent slot holds the counts of up to 32K words
-and texts between words (1 MiB), for one pass. Longer words, and any that
-find no free place, are counted each time. A 2 MiB block that needs Unicode
-normalization can take up to 30 MiB of scratch until its count ends.
+and texts between words (1 MiB), and of up to 8K sections of 64 bytes or more
+(128 KiB, by length and a hash seeded anew each pass, no text), for one pass.
+A section ends after a line break that an ASCII letter follows. Longer words,
+and any that find no free place, are counted each time. A 2 MiB block that needs
+Unicode normalization can take up to 30 MiB of scratch until its count ends.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
