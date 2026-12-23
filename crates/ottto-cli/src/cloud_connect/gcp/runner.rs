@@ -388,6 +388,11 @@ impl Runner {
                 skip = true;
                 continue;
             }
+            // Removing anything by hand is safe only after a cancel settled the
+            // attempt, and undo runs only then. It prints the same instructions.
+            if !undo && line.starts_with("Remove by hand ") {
+                break;
+            }
             let safe = sanitize_for_terminal(line);
             if self.human {
                 eprintln!("{safe}");

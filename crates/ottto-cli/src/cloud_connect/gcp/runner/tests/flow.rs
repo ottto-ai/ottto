@@ -23,8 +23,10 @@ case "$2" in
       limited|empty)
         if [ "$(cat "$HOME/case")" = limited ]; then
           echo '  1) my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC' >&2
+          echo 'Stopped: Only 50 projects were checked. Run again with --table P.D.T to choose a table.' >&2
+        else
+          echo 'Stopped: Only 50 projects were checked. Give the export with --table.' >&2
         fi
-        echo 'Stopped: Only 50 projects were checked. Run again with --table P.D.T.' >&2
         exit 4 ;;
     esac
     echo '{"gcloud_account":"test@example.com","target":{"project_id":"my-test","location":"EU","billing_export_table":"my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC"}}'
@@ -102,12 +104,16 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
                     "script":{"version":GCP_SCRIPT_PIN.0,"sha256":GCP_SCRIPT_PIN.1}}})
             }
             "cloud_connect_status" => json!({"source":"vertex","attempt_id":ID,
-                "state":if case=="poll" {"cli_approval"} else {"cli_pending"},"input_revision":1}),
-            "cloud_connect_submit" if case == "refused" => json!({"cloud_error":{
-                "code":"attempt_not_open","message":"The attempt ended.","next_action":"restart"
-            }}),
+                "state":if case.starts_with("poll") {"cli_approval"} else {"cli_pending"},"input_revision":1}),
+            "cloud_connect_submit" | "cloud_connect_poll" if case.ends_with("refused") => {
+                json!({"cloud_error":{
+                    "code":"attempt_not_open","message":"The attempt ended.","next_action":"restart"
+                }})
+            }
             "cloud_connect_submit" | "cloud_connect_poll" => json!({"source":"vertex",
                 "attempt_id":ID,"state":"saved","older_access_instructions":WARNING}),
+            "cloud_connect_cancel" if case == "undo-bedrock" => json!({"source":"bedrock",
+                "state":"cancelled","attempt_id":ID}),
             "cloud_connect_cancel" => json!({"source":"vertex","state":"cancelled","attempt_id":ID,
                 "ended_attempt_cleanup":{"attempt_id":ID,"setup_code":CODE,"table":TABLE,
                     "location":"EU","view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_projects":[]}}),
@@ -135,7 +141,7 @@ fn invoke(case: &str) {
     let home = PathBuf::from(std::env::var_os(HOME).unwrap());
     let mut invocation = cloud_invocation(home.join("socket"));
     let mut args = vec!["ottto", "cloud"];
-    if matches!(case, "undo" | "undo-failed") {
+    if case.starts_with("undo") {
         args.extend(["cancel", "--attempt", ID, "--undo"]);
     } else if case == "status-failed" {
         args.extend(["status", "--attempt", ID]);
@@ -144,11 +150,11 @@ fn invoke(case: &str) {
     } else {
         let timeout = match case {
             "short" | "pending" => "301",
-            "poll" => "30",
+            "poll" | "poll-refused" => "30",
             _ => "600",
         };
         args.extend(["connect", "--source", "vertex", "--timeout", timeout]);
-        if matches!(case, "poll" | "pending") {
+        if matches!(case, "poll" | "poll-refused" | "pending") {
             args.extend([
                 "--attempt",
                 ID,
@@ -237,6 +243,9 @@ fn vertex_command_flow() {
         let failed = payload(&exercise(case, &[command]));
         assert_eq!(failed.get("source"), Some(&source));
     }
+    let undo = payload(&exercise("undo-bedrock", &["cloud_connect_cancel"]));
+    assert_eq!(undo["source"], "bedrock");
+    assert_eq!(undo["code"], "undo_unavailable");
     for (case, choices) in [("limited", json!([TABLE])), ("empty", json!([]))] {
         let limited = payload(&exercise(case, &["cloud_status", "discover"]));
         assert_eq!(limited["code"], "table_choice_needed");
@@ -256,6 +265,16 @@ fn vertex_command_flow() {
         &["cloud_status", "cloud_connect_status", "cloud_connect_poll"],
     ));
     assert_eq!(poll["status"], "saved");
+    // A resume that only waits must still say how to settle what setup made.
+    let refused = payload(&exercise(
+        "poll-refused",
+        &["cloud_status", "cloud_connect_status", "cloud_connect_poll"],
+    ));
+    assert!(refused["message"]
+        .as_str()
+        .unwrap()
+        .contains("Google access may already exist."));
+    assert_eq!(refused["cleanup"]["verified"], false);
 
     let outdated = payload(&exercise("service29", &["cloud_status"]));
     assert_eq!(outdated["code"], "service_outdated");
@@ -318,9 +337,9 @@ fn vertex_command_flow() {
             action == "run_again"
         );
         if case == "fail6" {
-            assert!(failed["reason"]
-                .as_str()
-                .unwrap()
+            // Manual removal waits for a settled cancel. Undo shows it below.
+            assert!(!failed
+                .to_string()
                 .contains("Delete only the verified view."));
         }
     }

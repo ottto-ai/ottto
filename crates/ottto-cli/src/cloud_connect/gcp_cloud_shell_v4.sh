@@ -250,7 +250,7 @@ list_tables() {
   done
 }
 discover() {
-  local current projects p found='' choices t n=0 answer checked=0 incomplete=0
+  local current projects p found='' choices t n=0 answer checked=0 others=0 incomplete=0
   current=$(gc config get-value project 2>/dev/null) || current=''
   if [[ "$current" =~ $PROJECT_RE ]]; then
     found=$(list_tables "$current")
@@ -259,11 +259,15 @@ discover() {
   if [ -z "$found" ]; then say "Looking in your other projects (up to 50)..."; fi
   projects=$(gc projects list --format='value(projectId)' --limit=51 2>/dev/null) \
     || die 3 "Could not list your projects. Give the export with --table."
-  if [ "$(printf '%s\n' "$projects" | wc -l)" -gt 50 ]; then incomplete=1; fi
+  # Count the current project once, whether or not the list includes it.
+  for p in $projects; do
+    if [[ "$p" =~ $PROJECT_RE && "$p" != "$current" ]]; then others=$((others + 1)); fi
+  done
+  if [ $((checked + others)) -gt 50 ]; then incomplete=1; fi
   if [ -z "$found" ] || [ "$incomplete" = 1 ]; then
     for p in $projects; do
       if [[ "$p" =~ $PROJECT_RE && "$p" != "$current" ]]; then
-        if [ "$checked" = 50 ]; then incomplete=1; break; fi
+        if [ "$checked" = 50 ]; then break; fi
         found+=$'\n'"$(list_tables "$p")"
         checked=$((checked + 1))
       fi
@@ -283,7 +287,7 @@ discover() {
     }
   } END { for (a in best) print best[a] }' | sort)
   if [ -z "$choices" ]; then
-    if [ "$incomplete" = 1 ]; then die 3 "Only 50 projects were checked. Give the export with --table."; fi
+    if [ "$incomplete" = 1 ]; then die 4 "Only 50 projects were checked. Give the export with --table."; fi
     die 3 "No billing export table found. Turn on the export at https://console.cloud.google.com/billing/export."
   fi
   if [[ "$choices" == *$'\n'* ]]; then
@@ -772,7 +776,7 @@ print_plan() {
   say "Ottto will set up read-only access in $PROJECT as $ACCT."
   say "It turns on Google APIs, sets up an identity pool and grants BigQuery Job User in $PROJECT."
   say "It uses dataset $VIEW_DS and view $VIEW_ID."
-  say "Only project owners can see this dataset."
+  say "Only project owners, and you if you created it, can see this dataset."
   say "Ottto can read a view of your Vertex AI costs and of partner models (Claude, Mistral, Codestral, Jamba, Llama, Muse, Grok) bought through Google Cloud Marketplace from Anthropic, Mistral, AI21, xAI or Meta."
   say "It covers every project on billing account $BILLING_ACCOUNT, now and later. The view has 13 columns and 3 labels. Nothing else in BigQuery."
   say "Ottto shows your Vertex AI costs and your partner models bought through Google Cloud Marketplace (for example Claude)."
@@ -793,16 +797,17 @@ precheck_metrics_roles() {
     fi
   done
 }
-# BigQuery may list the person who created the dataset as an owner.
+# BigQuery may list the person who created the dataset as an owner. Only accept
+# the account running this setup, which already owns the billing export.
 check_dataset_acl() {
   if ! request GET "$VIEW_DS_URL?$ACL_GET"; then
     http_error
     die 5 "Could not check who can access $VIEW_DS."
   fi
-  jq -e '
+  jq -e --arg me "$ACCT" '
     (.access | type == "array") and
-    all(.access[]; .role == "OWNER" and
-      (.specialGroup == "projectOwners" or (.userByEmail | type == "string")))
+    all(.access[]; .role == "OWNER" and (.specialGroup == "projectOwners" or
+      ((.userByEmail | type == "string") and (.userByEmail | ascii_downcase) == ($me | ascii_downcase))))
   ' "$WORK/reply" >/dev/null 2>&1 \
     || die 6 "Someone else can read $VIEW_DS. Remove them, then run again."
 }
@@ -871,7 +876,7 @@ ensure_dataset() {
   if [ "$DATASET_STATE" = missing ]; then
     body=$(jq -cn --arg p "$PROJECT" --arg d "$VIEW_DS" --arg loc "$LOC" --arg pin "$PIN26" '
       {datasetReference:{projectId:$p,datasetId:$d},location:$loc,labels:{ottto_creator_pin:$pin},
-        description:"Ottto read-only access. Each view inside belongs to one Ottto connection. Only project owners can see it.",
+        description:"Ottto read-only access. Each view inside belongs to one Ottto connection. Only project owners and its creator can see it.",
         access:[{role:"OWNER",specialGroup:"projectOwners"}]}')
     if request POST "$BQ_PROJECT/datasets?accessPolicyVersion=3" "$body"; then
       check_dataset_acl

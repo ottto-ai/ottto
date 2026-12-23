@@ -241,11 +241,35 @@ fn check_setup_timeout(seconds: u64) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Once Google resources may exist, every failure names the command that settles
+/// the attempt. Only a settled cancel can authorize undo.
 pub(super) fn connect(
     invocation: &Invocation,
     args: &mut CloudConnectFlags,
     deadline: Instant,
     result: &mut ResultState,
+) -> Result<(), Failure> {
+    let mut may_exist = false;
+    set_up(invocation, args, deadline, result, &mut may_exist).map_err(|mut error| {
+        if may_exist {
+            if result.cleanup.is_none() {
+                result.cleanup = result
+                    .attempt_id
+                    .as_deref()
+                    .map(|id| unverified_cleanup(id, invocation.output_mode));
+            }
+            error.message = format!("{} Google access may already exist.", error.message).into();
+        }
+        error
+    })
+}
+
+fn set_up(
+    invocation: &Invocation,
+    args: &mut CloudConnectFlags,
+    deadline: Instant,
+    result: &mut ResultState,
+    may_exist: &mut bool,
 ) -> Result<(), Failure> {
     // Even a failed preflight must preserve a targeted resume.
     result.request_id = args.request_id.clone();
@@ -275,6 +299,7 @@ pub(super) fn connect(
         if let Expect::Gcp { target, .. } = &expect {
             result.target = Some(summary(target)?);
         }
+        *may_exist = true;
         let current = call(invocation, deadline, |timeout_ms| {
             Command::CloudConnectStatus {
                 attempt_id: Some(id.clone()),
@@ -308,7 +333,7 @@ pub(super) fn connect(
         observed_aws_account_id: None,
         gcp_target: Some(target.clone()),
     };
-    let attempt = call(invocation, deadline, |timeout_ms| {
+    let mut attempt = call(invocation, deadline, |timeout_ms| {
         Command::CloudConnectEnsure {
             body: body.clone(),
             timeout_ms,
@@ -410,6 +435,7 @@ pub(super) fn connect(
             || terminal(&current)
         {
             drop(lock);
+            *may_exist = true;
             return poll(invocation, deadline, result, current, &id, &expect);
         }
         if deadline.saturating_duration_since(Instant::now()) < APPLY_BUDGET {
@@ -432,38 +458,27 @@ pub(super) fn connect(
         ];
         target_flags(&mut argv, args.table.as_deref(), &args.metrics_project);
         progress(invocation, "setup_running", json!({"attempt_id":id}));
-        // From the first Google write, even a lost submit reply needs a way to
-        // settle this attempt. Only a settled cancel can authorize undo.
-        let apply_and_wait = |result: &mut ResultState| {
-            runner.run(&work, &argv, deadline, &mut result.choices)?;
-            let output = work.result()?;
-            check_setup(&output, &expect, result)?;
-            let body = CloudConnectSubmit::Gcp {
-                input_revision: revision,
-                request_id: new_request_id()?,
-                gcp_result: Box::new(output),
-                expect: expect.clone(),
-            };
-            let submitted = call(invocation, deadline, |timeout_ms| {
-                Command::CloudConnectSubmit {
-                    attempt_id: id.clone(),
-                    body: body.clone(),
-                    timeout_ms,
-                }
-            })?;
-            progress(invocation, "submitted", json!({"attempt_id":id}));
-            drop(work);
-            drop(lock);
-            poll(invocation, deadline, result, submitted, &id, &expect)
+        *may_exist = true;
+        runner.run(&work, &argv, deadline, &mut result.choices)?;
+        let output = work.result()?;
+        check_setup(&output, &expect, result)?;
+        let body = CloudConnectSubmit::Gcp {
+            input_revision: revision,
+            request_id: new_request_id()?,
+            gcp_result: Box::new(output),
+            expect: expect.clone(),
         };
-        return apply_and_wait(result).map_err(|mut error| {
-            if result.cleanup.is_none() {
-                result.cleanup = Some(unverified_cleanup(&id, invocation.output_mode));
+        attempt = call(invocation, deadline, |timeout_ms| {
+            Command::CloudConnectSubmit {
+                attempt_id: id.clone(),
+                body: body.clone(),
+                timeout_ms,
             }
-            error.message = format!("{} Google access may already exist.", error.message).into();
-            error
-        });
+        })?;
+        progress(invocation, "submitted", json!({"attempt_id":id}));
     }
+    // An attempt past setup already has Google resources, also when another run made them.
+    *may_exist = true;
     poll(invocation, deadline, result, attempt, &id, &expect)
 }
 

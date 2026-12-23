@@ -183,13 +183,12 @@ struct ResultState {
 
 impl ResultState {
     fn record_state(&mut self, attempt: &Value) {
-        if self.source.is_none() {
-            self.source = match string(attempt, "source") {
-                Some("bedrock") => Some("bedrock"),
-                Some("vertex") => Some("vertex"),
-                _ => None,
-            };
-        }
+        // The attempt's own source wins over what the command implied.
+        self.source = match string(attempt, "source") {
+            Some("bedrock") => Some("bedrock"),
+            Some("vertex") => Some("vertex"),
+            _ => self.source,
+        };
         self.state = string(attempt, "state").map(str::to_owned);
         if attempt["source"] == "vertex" && attempt["state"] == "saved" {
             self.older_access_instructions =

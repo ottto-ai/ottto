@@ -100,8 +100,8 @@ already exist. To abandon the attempt, run the printed cancel command
 (`cleanup.settle_argv` in JSON). Cancelling leaves the Google resources in place.
 Only use the undo command printed by a settled cancel reply. It repeats
 the check before removing anything. A restart may print a separate cancel
-command for the previous attempt. If setup or undo cannot verify ownership, follow
-the manual removal instructions in `reason` only after verifying the resources.
+command for the previous attempt. If undo cannot verify ownership, follow the
+manual removal instructions in `reason` only after verifying the resources.
 If a network error interrupted undo, you can try undo again.
 
 Set `--timeout` to at least 600 seconds for setup. A resume that only waits
@@ -123,7 +123,8 @@ ottto cloud cancel --attempt <id> --json
 ```
 
 If an attempt lookup or cancel fails before the service identifies the source,
-the JSON result has `"source": null`. An explicit `--undo` identifies Vertex.
+the JSON result has `"source": null`. With `--undo` it is `vertex` unless the
+service names another source.
 
 Status is read-only. Cancel ends the selected setup from this Mac, or confirms
 that it already ended or saved. Any AWS stack remains in your account. When
