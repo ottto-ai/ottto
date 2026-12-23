@@ -173,8 +173,8 @@ fn names(paths: impl IntoIterator<Item = PathBuf>) -> BTreeSet<String> {
 
 /// Claude Code: every use is a transcript line read by snapshot sync, the
 /// first as a whole-file read and each later one as added lines. Answers the
-/// folders one pass of `account` reads.
-fn claude_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<String> {
+/// folders one pass of `account` reads, and how many it left out.
+fn claude_folders(mac: &Mac, root: &Path, account: &PassAccount) -> (BTreeSet<String>, usize) {
     let transcripts = root.join("transcripts");
     fs::create_dir_all(&transcripts).unwrap();
     let projection = Arc::new(CwdProjection::default());
@@ -200,17 +200,15 @@ fn claude_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<Str
             );
         }
     }
-    names(
-        pass_workspaces(&projection, now, account, &mut 0)
-            .into_iter()
-            .map(|workspace| workspace.path),
-    )
+    let (workspaces, left) = pass_workspaces(&projection, now, account, &mut 0);
+    let taken = names(workspaces.into_iter().map(|workspace| workspace.path));
+    (taken, left)
 }
 
 /// Codex: every use is a fresh session start. Answers the folders one pass
-/// of `account` selects; a session with no start time builds no upload in
-/// any case.
-fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<String> {
+/// of `account` selects, and how many session starts it left out; a session
+/// with no start time builds no upload in any case.
+fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> (BTreeSet<String>, usize) {
     let meta = |n: usize, dir: &Path, at: Option<String>| {
         let mut payload = json!({"id": format!("s{n}"), "cwd": dir, "context_window": 1000});
         if let Some(at) = at {
@@ -230,9 +228,8 @@ fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<Stri
             sessions.push(rows);
         }
     }
-    names(crate::codex_prelude_footprint::tests::folders_taken(
-        &sessions, account,
-    ))
+    let (taken, left) = crate::codex_prelude_footprint::tests::folders_taken(&sessions, account);
+    (names(taken), left)
 }
 
 /// [regress] The upload of recently used folders ignored the saved start of
@@ -326,16 +323,75 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
             &[],
         ),
     ];
-    type Folders = fn(&Mac, &Path, &PassAccount) -> BTreeSet<String>;
-    let apps: [(&str, Folders); 2] = [("claude", claude_folders), ("codex", codex_folders)];
     for (case, setup, expected) in cases {
-        for (app, taken) in apps {
+        for (app, taken) in APPS {
             let mac = Mac::new("folders");
             let device = setup(&mac);
             let root = test_scratch::ScratchDir::new("footprint-switch-work");
             let expected: BTreeSet<String> = expected.iter().map(|name| name.to_string()).collect();
-            let taken = taken(&mac, &root, &mac.pass(&device));
+            let (taken, _) = taken(&mac, &root, &mac.pass(&device));
             assert_eq!(taken, expected, "{app}: {case}");
+        }
+    }
+}
+
+type Folders = fn(&Mac, &Path, &PassAccount) -> (BTreeSet<String>, usize);
+const APPS: [(&str, Folders); 2] = [("claude", claude_folders), ("codex", codex_folders)];
+
+/// The pass's log line lets a reader tell "went, from this day" from
+/// "nothing went because the start is unclear": it counts what went and what
+/// the saved start left out (folders for Claude Code, session starts for
+/// Codex, where one folder was used in two sessions), and names the first
+/// day that goes. An unclear start, and no start, name no day.
+#[test]
+#[serial_test::serial]
+fn a_pass_log_line_counts_what_a_saved_start_left_out() {
+    type Setup = fn(&Mac) -> LocalDeviceBinding;
+    type Start = fn(&Mac) -> String;
+    let cases: [(&str, Setup, [usize; 2], Start); 3] = [
+        (
+            "start fresh",
+            |mac| {
+                mac.sign_in("a", None);
+                mac.sign_in("b", Some(mac.noon(-4)))
+            },
+            [6, 7],
+            |mac| format!("x_start_unclear=0 x_start_day={}", mac.noon(-3).date()),
+        ),
+        (
+            "bring past usage",
+            |mac| {
+                mac.sign_in("a", None);
+                mac.sign_in("b", None)
+            },
+            [0, 0],
+            |_| "x_start_unclear=0".to_string(),
+        ),
+        (
+            "a start that cannot be read",
+            |mac| {
+                mac.sign_in("a", None);
+                let device = mac.sign_in("b", Some(mac.noon(-4)));
+                fs::write(crate::backfill::backfill_state_path(&mac.support), b"{").unwrap();
+                device
+            },
+            [9, 10],
+            |_| "x_start_unclear=1".to_string(),
+        ),
+    ];
+    for (case, setup, expected, start) in cases {
+        for ((app, taken), expected) in APPS.into_iter().zip(expected) {
+            let mac = Mac::new("log");
+            let device = setup(&mac);
+            let root = test_scratch::ScratchDir::new("footprint-switch-work");
+            let account = mac.pass(&device);
+            let (_, left) = taken(&mac, &root, &account);
+            assert_eq!(left, expected, "{app}: {case}");
+            assert_eq!(
+                account.log_fields("x", 2, left),
+                format!("x_sent=2 x_left_no_day={left} {}", start(&mac)),
+                "{app}: {case}"
+            );
         }
     }
 }

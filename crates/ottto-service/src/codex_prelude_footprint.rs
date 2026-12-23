@@ -1432,14 +1432,14 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let deadline = Instant::now() + CYCLE_BUDGET;
     roster.append(&mut roots);
     folders.extend(roster.folders());
-    let candidates = select_registered(
+    let (candidates, left) = select_for_account(
         feed,
         &roots,
         support_dir,
         &identity,
         deadline,
         &folders,
-        &|day| account.takes(day),
+        &account,
     );
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
     for (prelude, workspace, codex_home, skill_tokens, shared_root) in candidates {
@@ -1489,8 +1489,10 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
         }
     }
     eprintln!(
-        "codex_session_start_harvest_metrics discovered={} uploaded={uploaded} skipped={skipped} failed={failed} {}",
-        uploaded + skipped + failed, feed.metrics()
+        "codex_session_start_harvest_metrics discovered={} uploaded={uploaded} skipped={skipped} failed={failed} {} {}",
+        uploaded + skipped + failed,
+        account.log_fields("codex_prelude", uploaded, left),
+        feed.metrics()
     );
     Ok(())
 }
@@ -1506,6 +1508,34 @@ fn select_candidates(
     deadline: Instant,
 ) -> Vec<Candidate> {
     select_registered(feed, roots, support_dir, identity, deadline, &[], &|_| true)
+}
+/// [`select_registered`] for the sessions `account` takes. With them, how
+/// many session starts were left out for their day.
+fn select_for_account(
+    feed: &CodexPreludeFeed,
+    roots: &[PathBuf],
+    support_dir: &Path,
+    identity: &str,
+    deadline: Instant,
+    folders: &[crate::snapshot_roots::folders::Folder],
+    account: &PassAccount,
+) -> (Vec<Candidate>, usize) {
+    let left = std::cell::Cell::new(0usize);
+    let takes = |day| {
+        let takes = account.takes(day);
+        left.set(left.get() + usize::from(!takes));
+        takes
+    };
+    let chosen = select_registered(
+        feed,
+        roots,
+        support_dir,
+        identity,
+        deadline,
+        folders,
+        &takes,
+    );
+    (chosen, left.get())
 }
 /// `takes` answers whether the account takes a session that started on a
 /// UTC day, or one whose start time is not known.

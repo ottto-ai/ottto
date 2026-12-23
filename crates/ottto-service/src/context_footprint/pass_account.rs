@@ -82,6 +82,25 @@ impl PassAccount {
         }
     }
 
+    /// What the pass's log line says about the saved start, for the check
+    /// after an install: how many went (`sent`), how many the start left out
+    /// (`left_no_day`), whether nothing can go because the start is unclear,
+    /// and the first day that goes when one is known. Counts and that one
+    /// date only.
+    pub(crate) fn log_fields(&self, prefix: &str, sent: usize, left_no_day: usize) -> String {
+        let first = self.days.as_ref().map(|days| *days.start());
+        let unclear = first == Some(UtcDay::MAX);
+        let mut fields = format!(
+            "{prefix}_sent={sent} {prefix}_left_no_day={left_no_day} {prefix}_start_unclear={}",
+            u8::from(unclear)
+        );
+        let first = first.filter(|_| !unclear);
+        if let Some(day) = first.and_then(|day| time::Date::from_julian_day(day).ok()) {
+            fields.push_str(&format!(" {prefix}_start_day={day}"));
+        }
+        fields
+    }
+
     /// Read right before each send: the device file and the account file
     /// still say what the pass began with, and no identity change (logout,
     /// registration, claim) is in progress. Once false, false for the rest

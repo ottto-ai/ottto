@@ -594,10 +594,12 @@ fn harvest_recent_workspaces(
     account: &PassAccount,
 ) -> Result<ContextHarvestOutcome> {
     let mut path_scopes = 0;
-    let workspaces = pass_workspaces(projection, SystemTime::now(), account, &mut path_scopes);
+    let (workspaces, left) =
+        pass_workspaces(projection, SystemTime::now(), account, &mut path_scopes);
     if workspaces.is_empty() {
         eprintln!(
-            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 discovery_path_scopes={path_scopes} {}",
+            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 discovery_path_scopes={path_scopes} {} {}",
+            account.log_fields("footprint", 0, left),
             projection.metrics()
         );
         return Ok(ContextHarvestOutcome::default());
@@ -728,7 +730,7 @@ fn harvest_recent_workspaces(
         }
     }
     eprintln!(
-        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {}",
+        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {} {}",
         uploaded + skipped + failed,
         uploaded,
         skipped,
@@ -741,6 +743,7 @@ fn harvest_recent_workspaces(
         trust.files_skipped,
         trusted_workspaces,
         empty_folder_workspaces,
+        account.log_fields("footprint", uploaded, left),
         projection.metrics()
     );
     if failed > 0 && uploaded == 0 && skipped == 0 {
@@ -750,17 +753,18 @@ fn harvest_recent_workspaces(
 }
 
 /// The folders one pass reads: the most recently used ones, and only those
-/// `account` takes.
+/// `account` takes. With them, how many folders in the list it does not take.
 fn pass_workspaces(
     projection: &CwdProjection,
     now: SystemTime,
     account: &PassAccount,
     path_scopes: &mut usize,
-) -> Vec<WorkspaceCandidate> {
+) -> (Vec<WorkspaceCandidate>, usize) {
     let cwds = projection.recent_cwds(now, |day| account.takes(day));
+    let left = projection.cwds_left(|day| account.takes(day));
     let mut workspaces = discover_workspaces(cwds, path_scopes, repository_scope);
     workspaces.truncate(MAX_WORKSPACES_PER_CYCLE);
-    workspaces
+    (workspaces, left)
 }
 
 /// Every workspace that ran failed. The pass's refusals still schedule the
@@ -2072,6 +2076,17 @@ impl CwdProjection {
             }
         }
         out
+    }
+
+    /// How many cwds in the list have no day the account `takes`. Counted
+    /// only: none of them is read or named.
+    fn cwds_left(&self, takes: impl Fn(Option<UtcDay>) -> bool) -> usize {
+        let projection = self.lock();
+        let mut taken: BTreeMap<&str, bool> = BTreeMap::new();
+        for (cwd, day) in projection.files.values().flat_map(|file| &file.cwds) {
+            *taken.entry(cwd.as_str()).or_default() |= takes(*day);
+        }
+        taken.values().filter(|taken| !**taken).count()
     }
 
     fn metrics(&self) -> String {

@@ -1404,6 +1404,19 @@ counts, with no paths or values:
   folder.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
+- `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,
+  `footprint_start_day` (this cycle): what the start saved for the signed-in
+  account did to this upload. `footprint_sent` is the folders uploaded, the
+  same number as `uploaded`. `footprint_left_no_day` is the folders in the list
+  that were left out because none of their recorded uses is on a day this
+  account takes (0 when no start is saved). `footprint_start_unclear` is 1
+  when a start was saved but cannot be read or is not this account's, so
+  nothing goes; otherwise 0. `footprint_start_day` is the first UTC day that
+  goes; it is absent when no start is saved and when the start is unclear.
+  The Codex line `codex_session_start_harvest_metrics` carries the same four
+  as `codex_prelude_sent`, `codex_prelude_left_no_day`,
+  `codex_prelude_start_unclear` and `codex_prelude_start_day`, counted in
+  session starts. Counts and that one date only.
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and
   their charged RAM (cwd allocations plus a fixed per-file slot), capped at
   4 MiB with at most 8 cwds per file.
