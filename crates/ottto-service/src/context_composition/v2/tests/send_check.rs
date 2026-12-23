@@ -251,9 +251,10 @@ impl Handover {
             signed_in,
         };
         write_records(&handover.path, &handover.work(0, BEFORE));
-        append_records(&handover.path, &handover.work(1, BEFORE));
-        let sent = handover.pass(1, "a", "device-a");
+        let sent = handover.pass(0, "a", "device-a");
         assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
+        append_records(&handover.path, &handover.work(1, BEFORE));
+        assert_eq!(handover.pass(1, "a", "device-a").len(), 1);
         // Written before the change, not read by "a".
         append_records(&handover.path, &handover.work(1, BEFORE));
         handover.sign_in("b", start);
