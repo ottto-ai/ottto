@@ -1918,11 +1918,14 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
+        // A day waits for its open reply's output through the two days a
+        // file takes to go cold, not for a session that never writes again.
         let pending_day = record
             .window
             .as_deref()
             .and_then(Window::unsettled_reply_day)
-            .map(|day| day.max(record.floor));
+            .map(|day| day.max(record.floor))
+            .filter(|&day| gate.day(&record.destination).saturating_sub(day) <= 2);
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);

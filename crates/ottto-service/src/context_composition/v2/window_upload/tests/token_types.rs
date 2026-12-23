@@ -315,6 +315,31 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
     }
 }
 
+#[test]
+fn a_typed_day_stops_waiting_for_owed_output_after_two_days() {
+    let mut e = Example::new(|r| {
+        let w = r.window.as_mut().unwrap();
+        w.measured(crate::context_counter::Usage {
+            types: Some([0, 0, 0, 10]),
+            output: Some(40),
+            ..Default::default()
+        });
+        finish(std::slice::from_mut(r), 2, false);
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    e.run(false);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+    // The session never wrote again: its day goes out short of that output.
+    e.relay.live.as_mut().unwrap().at += DAY * 1_000_000;
+    e.run(false);
+    let decoded = decode(&e.relay.bodies[0]);
+    let unit = &decoded["units"][0];
+    assert_eq!(unit["day"], "1970-01-11");
+    let row = unit["rows"][0].as_array().unwrap();
+    assert_eq!((row.len(), &row[20], &row[21]), (22, &json!(10), &json!(0)));
+}
+
 fn closed_day(r: &mut Record) {
     r.window = None;
     r.generation = 41;

@@ -1037,10 +1037,35 @@ fn a_day_saved_without_rules_or_under_other_rules_is_not_counted_by_type() {
         ..DaySums::default()
     };
     assert!(!other.counted_by_type());
+    // A day two rule numbers counted is counted under neither.
     other.merge(&day);
-    assert!(other.counted_by_type());
+    assert_eq!(other.type_rules, 0);
     day.merge(&older);
     assert!(!day.counted_by_type());
+}
+
+#[test]
+fn a_window_a_newer_build_measured_is_not_counted_by_type_either() {
+    let mut w = opened_window();
+    w.reply_starts(None, None);
+    charged(&mut w, [0, 0, 100, 0], Some(1));
+    w.idle();
+    assert!(w.drain().remove(0).counted_by_type());
+    let mut saved = json!(w);
+    assert!(saved.get("order").is_some());
+    saved["type_rules"] = json!(TYPE_RULES + 1);
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    // A request not measured before the pass ends still marks its day.
+    w.reply_starts(None, None);
+    w.idle();
+    assert!(!w.drain().remove(0).counted_by_type());
+    charged(&mut w, [100, 0, 10, 0], Some(5));
+    w.idle();
+    let day = w.drain().remove(0);
+    assert!(day.types.is_empty() && !day.counted_by_type());
+    // Nothing is left that the newer build could take for its own order.
+    let saved = json!(w);
+    assert_eq!((saved.get("order"), saved.get("type_rules")), (None, None));
 }
 
 #[test]

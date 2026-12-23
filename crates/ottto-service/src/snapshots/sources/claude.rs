@@ -132,7 +132,8 @@ mod native_lines {
         apply_claude_code_line, claude_code_delta_usage, claude_fork_line_provenance,
         claude_request_census, claude_request_money, claude_subagent_identity, scan,
         ClaudeFileBirth, ClaudeFinish, ClaudeForkLineProvenance, FinishCapture, FinishFacts,
-        FinishInputs, NativeLines, OpenFacts, SnapshotAccumulator, UsageEvidence, UsageShape,
+        FinishInputs, NativeLines, OpenFacts, ScanIndex, SnapshotAccumulator, UsageEvidence,
+        UsageShape,
     };
     use serde_json::Value;
     use std::fs::{self, File};
@@ -146,6 +147,13 @@ mod native_lines {
         /// The Workflow journal under Claude Code's roots is bookkeeping and never a session.
         pub(in crate::snapshots) fn excludes_transcript(path: &Path) -> bool {
             super::subagent_identity::claude_transcript_excluded_from_snapshots(path)
+        }
+
+        /// Withdraws what an earlier read of this file proved. The scan calls it
+        /// where a failed or refused read makes that proof invalid.
+        /// Claude Code keeps that evidence in the file's request census record.
+        pub(in crate::snapshots) fn withdraw_read_evidence(index: &mut ScanIndex, path: &Path) {
+            claude_request_census::invalidate_claude_request_census(index, path);
         }
 
         /// Top-level Claude sessions use their parsed session ID as the launch worker ID.

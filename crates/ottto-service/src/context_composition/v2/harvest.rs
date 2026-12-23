@@ -1,7 +1,7 @@
 //! The run: gate, discovery, budgets, reading, commit per scope and upload.
 //!
-//! The loop wakes hourly and runs once per 8-hour UTC slot (`RUN_SLOT_SECS`),
-//! after the daemon has been up for `MIN_UPTIME`, at utility QoS. It allows
+//! After `MIN_UPTIME` the loop wakes hourly at utility QoS. It runs once per
+//! 8-hour UTC slot (`RUN_SLOT_SECS`) and again on a build change. It allows
 //! one follow-up after first install. Activity after the first
 //! day imports can bring that hourly pass forward to ten minutes after start.
 //! We leave ten minutes for the hourly worker to start in the same slot.
@@ -1035,6 +1035,19 @@ pub(super) fn begin_run_for_binding(
     binding: Option<&str>,
     early: Option<i64>,
 ) -> Result<Option<Reservation>> {
+    let build =
+        ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
+    begin_run_for_build(dir, now, clock, binding, early, build)
+}
+
+pub(super) fn begin_run_for_build(
+    dir: &Path,
+    now: OffsetDateTime,
+    clock: &window_upload::PassClock,
+    binding: Option<&str>,
+    early: Option<i64>,
+    build: String,
+) -> Result<Option<Reservation>> {
     let today = day_of(now.date());
     let path = dir.join("run.json");
     let saved = read_json::<RunRecord>(&path);
@@ -1061,13 +1074,15 @@ pub(super) fn begin_run_for_binding(
         None => (WAKE_INTERVAL, "used trigger=hourly"),
     };
     // Consume the exception in both the working copy and its reservation.
-    // A newer slot always takes the ordinary path. A clock rollback or
-    // daemon restart cannot bring the hourly pass forward.
+    // Only an ordinary wake can reopen the current slot after an update.
+    // A pending first follow-up still checks its binding and minimum delay.
     let pending = record.first_followup.take();
-    if let Some(started) = record
-        .last_run_started
-        .filter(|&start| run_slot(start) >= slot)
-    {
+    let after_update =
+        early.is_none() && pending.is_none() && record.last_run_build.as_ref() != Some(&build);
+    if let Some(started) = record.last_run_started.filter(|&start| {
+        let previous = run_slot(start);
+        previous > slot || (previous == slot && !after_update)
+    }) {
         if pending.is_none() {
             return Ok(None);
         }
@@ -1084,6 +1099,7 @@ pub(super) fn begin_run_for_binding(
     record.last_run_day = Some(today);
     let previous_start = record.last_run_started;
     record.last_run_started = Some(now.unix_timestamp());
+    record.last_run_build = Some(build);
     super::checkpoint::create_dir_durable(dir)?;
     clock.sample_clock(dir, now);
     if record.repair_day != today {
