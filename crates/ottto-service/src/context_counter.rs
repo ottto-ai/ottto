@@ -98,6 +98,11 @@ impl Serialize for WireRow<'_> {
 pub(crate) type TypeCells = [u64; 5];
 const OUTPUT: usize = 4;
 
+/// The rules tokens are counted by type under. Raise it whenever a change
+/// moves a token between rows or types: a day or a window counted under
+/// other rules, or by a build that had none (zero), is never sent by type.
+pub(crate) const TYPE_RULES: u8 = 1;
+
 /// Numbers per window (its start), key and model.
 pub(crate) type Windows<T> = Vec<(i64, Vec<(Key, Model, T)>)>;
 
@@ -142,10 +147,11 @@ pub(crate) struct DaySums {
     /// Each row's tokens by type, beside its cells in `windows`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) types: Windows<TypeCells>,
-    /// Every request credited here was counted by type. Absent in older
-    /// checkpoints, where none was.
+    /// The `TYPE_RULES` every request credited here was counted by type
+    /// under: the lowest of them. Absent in older checkpoints, where none
+    /// was.
     #[serde(default)]
-    pub(crate) types_counted: bool,
+    pub(crate) type_rules: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) starts: Vec<StartCuts>,
 }
@@ -160,7 +166,7 @@ impl Default for DaySums {
             cache: Vec::new(),
             cache_counted: true,
             types: Vec::new(),
-            types_counted: true,
+            type_rules: TYPE_RULES,
             starts: Vec::new(),
         }
     }
@@ -221,6 +227,11 @@ impl DaySums {
             && self.tools.is_empty()
             && self.types.is_empty()
             && self.starts.is_empty()
+    }
+
+    /// Every request credited here was counted by type under today's rules.
+    pub(crate) fn counted_by_type(&self) -> bool {
+        self.type_rules == TYPE_RULES
     }
 
     fn start_cut(&mut self, window: i64, model: &Model, cuts: [u64; 4], requests: u64) {
@@ -313,7 +324,7 @@ impl DaySums {
         sizes_add: bool,
     ) {
         self.cache_counted &= more.cache_counted;
-        self.types_counted &= more.types_counted;
+        self.type_rules = self.type_rules.min(more.type_rules);
         for (window, rows) in &more.types {
             for (k, model, cells) in rows {
                 let mine = keyed(&mut self.types, *window, &key(k), model);
@@ -362,6 +373,9 @@ impl DaySums {
             + rows_heap(&self.windows)
             + rows_heap(&self.types)
             + self.starts.capacity() * size_of::<StartCuts>()
+            + (self.starts.iter())
+                .map(|start| start.1.as_deref().map_or(0, str::len))
+                .sum::<usize>()
             + self.tools.capacity() * size_of::<(Box<str>, u64, u64)>()
             + self
                 .tools
@@ -538,15 +552,23 @@ pub(crate) struct Window {
     /// Credited and not yet taken by `drain`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     out: Vec<DaySums>,
-    /// What the prompt holds, in prompt order. Absent in older checkpoints.
+    /// What the prompt holds, in prompt order.
     #[serde(skip_serializing_if = "Order::is_empty")]
     order: Order,
+    /// The `TYPE_RULES` this window's order was built under, set by its
+    /// first measured request. Absent in older checkpoints.
+    #[serde(skip_serializing_if = "no_rules")]
+    type_rules: u8,
     /// Thinking and other output of the open reply already credited.
     #[serde(skip_serializing_if = "no_output")]
     output_credited: [u64; 2],
     /// The open reply may repeat an earlier one: it is not charged again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     repeated: bool,
+}
+
+fn no_rules(rules: &u8) -> bool {
+    *rules == 0
 }
 
 fn no_output(credited: &[u64; 2]) -> bool {
@@ -695,6 +717,13 @@ impl Window {
         self.current_reply_measured() && self.output_owed() == 0
     }
 
+    /// The window's order follows its whole prompt under today's rules. A
+    /// window another build measured first has no such order: its tokens
+    /// are not counted by type until it is compacted.
+    fn typed(&self) -> bool {
+        self.last_input.is_none() || self.type_rules == TYPE_RULES
+    }
+
     pub(crate) fn measured(&mut self, usage: Usage) {
         if self.requests == 0 {
             return;
@@ -720,13 +749,11 @@ impl Window {
         };
         match self.last_input.replace(input) {
             None => {
+                self.type_rules = TYPE_RULES;
                 self.head(START_INPUT, input);
                 self.place_part("opening", input);
             }
             Some(last) => {
-                if self.order.is_empty() {
-                    self.order_of_an_older_window(last);
-                }
                 self.not_placed(last);
                 if input < last {
                     self.head(REMOVED, last - input);
@@ -739,8 +766,13 @@ impl Window {
                 }
             }
         }
+        if !self.typed() {
+            self.order = Order::default();
+            let today = day_sums(&mut self.out, self.day);
+            today.type_rules = today.type_rules.min(self.type_rules);
+        }
         self.not_placed(input);
-        if let Some(types) = usage.types.filter(|_| !self.repeated) {
+        if let Some(types) = usage.types.filter(|_| self.typed() && !self.repeated) {
             let rows = &mut self.rows;
             self.order.walk(types, |row, kind, tokens| {
                 if let Some(row) = rows.get_mut(row) {
@@ -750,19 +782,6 @@ impl Window {
             self.start_cuts(types);
         }
         self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING]);
-    }
-
-    /// An older checkpoint kept no order. What each key placed is known;
-    /// where is not, and seldom matters: nearly every request reads or
-    /// writes the whole earlier prompt as one. When the keys do not add up
-    /// to more than the prompt (it shrank), nothing is assumed.
-    fn order_of_an_older_window(&mut self, prompt: u64) {
-        for (index, row) in self.rows.iter().enumerate() {
-            self.order.push(index, row.n[PLACED]);
-        }
-        if self.order.total() > prompt {
-            self.order = Order::default();
-        }
     }
 
     /// Notes where this request's types cut the window's start, while the
@@ -791,7 +810,7 @@ impl Window {
     /// at the prompt's end, so every token of a request lands on a row.
     fn not_placed(&mut self, total: u64) {
         let short = self.order.short_of(total);
-        if short > 0 {
+        if short > 0 && self.typed() {
             let index = self.index(Key::part("not_placed"));
             self.order.push(index, short);
         }
@@ -799,10 +818,7 @@ impl Window {
 
     /// Output of the open reply that no key has yet.
     fn output_owed(&self) -> u64 {
-        // A reply an older checkpoint left open was written before its day
-        // was counted by type.
-        let older = self.order.is_empty() && self.last_input.is_some();
-        if self.repeated || older {
+        if self.repeated || !self.typed() {
             return 0;
         }
         let [thinking, rest] = self.output_credited;
@@ -882,7 +898,9 @@ impl Window {
         if tokens == 0 {
             return;
         }
-        self.order.push(index, tokens);
+        if self.typed() {
+            self.order.push(index, tokens);
+        }
         let row = &mut self.rows[index];
         bump(&mut row.n[PLACED], tokens);
         bump(&mut row.n[WEIGHTED], tokens.saturating_mul(self.requests));

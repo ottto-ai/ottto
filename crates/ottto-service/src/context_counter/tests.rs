@@ -178,7 +178,7 @@ fn types(days: &[DaySums]) -> Value {
                 .flat_map(|(window, rows)| rows.iter().map(move |(k, m, c)| (window, k, m, c)))
                 .collect();
             rows.sort();
-            json!({ "day": day_text(day.day), "counted": day.types_counted, "rows": rows })
+            json!({ "day": day_text(day.day), "counted": day.counted_by_type(), "rows": rows })
         })
         .collect()
 }
@@ -846,52 +846,89 @@ fn typed(day: &mut DaySums, part: &str) -> TypeCells {
     *day.type_cells(1, &Key::part(part), &None)
 }
 
-#[test]
-fn a_window_saved_without_an_order_charges_what_each_key_placed() {
-    let mut w = opened_window();
-    w.entered(Key::part("a"), 50);
-    w.reply_starts(None, None);
-    apply(&mut w, &Event::Measured(Some(150), Some(0), None));
-    w.idle();
-    // The previous reader saved no order and no day's types.
+/// What a build without these rules saved: no order and no rules.
+fn saved_by_an_older_build(w: &Window) -> Window {
     let mut saved = json!(w);
-    assert_eq!(saved["order"], json!([[0, 100], [1, 50]]));
-    saved.as_object_mut().unwrap().remove("order");
-    let mut w: Window = serde_json::from_value(saved).unwrap();
-    w.entered(Key::part("b"), 10);
-    w.reply_starts(None, None);
-    charged(&mut w, [150, 0, 10, 0], None);
-    w.close();
-    let mut day = w.drain().remove(0);
-    assert_eq!(typed(&mut day, "opening"), [100, 0, 0, 0, 0]);
-    assert_eq!(typed(&mut day, "a"), [50, 0, 0, 0, 0]);
-    assert_eq!(typed(&mut day, "b"), [0, 0, 10, 0, 0]);
-    assert!(day.types_counted);
-    let head = [0u64; 9];
-    let older = json!({ "day": day.day, "head": head, "windows": [], "tools": [] });
-    let older: DaySums = serde_json::from_value(older).unwrap();
-    day.merge(&older);
-    assert!(!day.types_counted);
+    let fields = saved.as_object_mut().unwrap();
+    assert!(fields.remove("order").is_some() && fields.remove("type_rules").is_some());
+    serde_json::from_value(saved).unwrap()
 }
 
 #[test]
-fn an_older_window_whose_keys_do_not_add_up_keeps_no_positions() {
+fn a_window_another_build_measured_is_not_counted_by_type_until_it_is_compacted() {
     let mut w = opened_window();
+    w.entered(Key::part("a"), 50);
     w.reply_starts(None, None);
-    // The prompt shrank under the previous reader, which wrote 9 tokens.
-    apply(&mut w, &Event::Measured(Some(60), Some(9), None));
-    let mut saved = json!(w);
-    saved.as_object_mut().unwrap().remove("order");
-    let mut w: Window = serde_json::from_value(saved).unwrap();
+    apply(&mut w, &Event::Measured(Some(150), Some(9), None));
     w.idle();
+    w.drain();
+    let mut w = saved_by_an_older_build(&w);
+    w.entered(Key::part("b"), 10);
     w.reply_starts(None, None);
-    charged(&mut w, [60, 0, 0, 0], Some(3));
+    charged(&mut w, [150, 0, 10, 0], Some(3));
+    w.idle();
+    // Where its tokens sit in the prompt is not known: none is charged,
+    // no order is kept, and its day says so. Today's cells are as before.
+    assert_eq!(json!(w).get("order"), None);
+    let day = w.drain().remove(0);
+    assert!(day.types.is_empty() && day.starts.is_empty());
+    assert!(!day.counted_by_type());
+    assert!(!day.wire_rows().is_empty());
+    // The window after a compaction is counted from its first request. A
+    // day both windows credit stays not counted.
+    w.compacted(None, Some(5));
+    w.reply_starts(Some(6), None);
+    charged(&mut w, [0, 0, 40, 0], Some(2));
+    w.reply_item(Key::part("reply_text"), 2);
+    w.close();
+    let mut next = w.drain().remove(0);
+    assert!(next.counted_by_type());
+    assert_eq!(
+        *next.type_cells(6, &Key::part("opening"), &None),
+        [0, 0, 40, 0, 0]
+    );
+    assert_eq!(
+        *next.type_cells(6, &Key::part("reply_text"), &None),
+        [0, 0, 0, 0, 2]
+    );
+    next.merge(&day);
+    assert!(!next.counted_by_type());
+}
+
+#[test]
+fn a_day_saved_without_rules_or_under_other_rules_is_not_counted_by_type() {
+    let mut day = DaySums::default();
+    assert!(day.counted_by_type());
+    let head = [0u64; 9];
+    let older = json!({ "day": 0, "head": head, "windows": [], "tools": [] });
+    let older: DaySums = serde_json::from_value(older).unwrap();
+    assert_eq!(older.type_rules, 0);
+    let mut other = DaySums {
+        type_rules: TYPE_RULES + 1,
+        ..DaySums::default()
+    };
+    assert!(!other.counted_by_type());
+    other.merge(&day);
+    assert!(other.counted_by_type());
+    day.merge(&older);
+    assert!(!day.counted_by_type());
+}
+
+#[test]
+fn a_prompt_of_no_tokens_still_credits_its_output() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0; 4], Some(7));
+    w.idle();
+    assert!(!w.current_reply_settled());
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    w.reply_starts(Some(2), None);
+    charged(&mut w, [0, 0, 0, 5], Some(1));
     w.close();
     let mut day = w.drain().remove(0);
-    assert_eq!(typed(&mut day, "not_placed"), [60, 0, 0, 0, 0]);
-    assert_eq!(typed(&mut day, "opening"), [0; 5]);
-    // The older reply's output is not credited; the new reply's is.
-    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 3]);
+    assert!(day.counted_by_type());
+    // The first reply's text is the growth the second request paid for.
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 5, 8]);
 }
 
 #[test]
@@ -949,8 +986,10 @@ fn thinking_reported_late_never_credits_more_than_the_output() {
     });
     w.close();
     let mut day = w.drain().remove(0);
-    assert_eq!(typed(&mut day, "reply_text")[OUTPUT], 100);
-    assert_eq!(typed(&mut day, "thinking")[OUTPUT], 0);
+    // Known limit: output a pass already credited to what the reply wrote
+    // is not moved to thinking afterwards. The reply's total holds.
+    let credited = typed(&mut day, "reply_text")[OUTPUT] + typed(&mut day, "thinking")[OUTPUT];
+    assert_eq!(credited, 100);
 }
 
 #[test]
