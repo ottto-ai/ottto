@@ -1,6 +1,6 @@
 //! Synthetic lines through both handlers, with a checkpoint after each line.
 mod content;
-mod starts;
+pub(super) mod starts;
 
 use super::*;
 use crate::context_composition::tests::PNG;

@@ -145,21 +145,86 @@ fn old_index_rewrite_then_index_loss_preserve_the_recount_clock() {
 // Midnight on January 14, 2026, in the server's units.
 const TODAY: i32 = 20_467;
 
-struct Server(i32, bool, u64);
+// These cases serve one file. Scripted split answers only test the signal.
+// A first serve replaces
+// all prior days, later serves of the same generation replace only their day.
+#[derive(Default)]
+struct Server {
+    day: i32,
+    typed: bool,
+    days: u64,
+    generation: u64,
+    served: BTreeMap<String, Value>,
+    posts: Vec<Value>,
+    deny_at: Option<usize>,
+    checks: std::cell::Cell<usize>,
+    seconds: u64,
+    history: Option<checkpoint::Stamp>,
+    pieces: std::collections::VecDeque<&'static str>,
+}
 
 impl Uploader for Server {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         Ok(window_upload::tests::recount::fetched(
-            self.0, self.1, self.2,
+            self.day, self.typed, self.days,
         ))
     }
 
     fn upload(&mut self, _: &Value) -> anyhow::Result<UploadReceipt> {
-        panic!("selection cannot upload")
+        Ok(UploadReceipt::default())
+    }
+
+    fn binding_current(&self, _: &str) -> bool {
+        self.checks.set(self.checks.get() + 1);
+        self.deny_at != Some(self.checks.get())
+    }
+
+    fn post_windows(&mut self, bytes: &[u8]) -> anyhow::Result<window_upload::Reply> {
+        let body = window_upload::tests::recount::decode(&serde_json::from_slice(bytes)?);
+        assert!(body.get("replaces_from").is_none());
+        let mut replies = Vec::new();
+        for unit in body["units"].as_array().unwrap() {
+            if let Some(word) = self.pieces.pop_front() {
+                replies.push(word.into());
+                continue;
+            }
+            assert_eq!(unit["pieces"], 1);
+            assert_eq!(unit["start_offset"], 0);
+            self.posts.push(unit.clone());
+            let generation = unit["generation"].as_u64().unwrap();
+            let day = unit["day"].as_str().unwrap();
+            let revision = unit["revision"].as_u64().unwrap();
+            if generation > self.generation {
+                self.served.clear();
+                self.generation = generation;
+            }
+            if generation < self.generation
+                || self
+                    .served
+                    .get(day)
+                    .is_some_and(|u| u["revision"].as_u64().unwrap() > revision)
+            {
+                replies.push("stale".into());
+            } else {
+                self.served.insert(day.into(), unit.clone());
+                replies.push("stored".into());
+            }
+        }
+        Ok(window_upload::Reply::Answers(replies))
     }
 }
 
 impl Server {
+    fn new(day: i32, typed: bool, days: u64) -> Self {
+        Self {
+            day,
+            typed,
+            days,
+            seconds: 600,
+            ..Default::default()
+        }
+    }
+
     fn target(&mut self, start: Option<Day>) -> UploadTarget<'_> {
         UploadTarget {
             uploader: self,
@@ -179,7 +244,7 @@ impl Server {
         start: Option<Day>,
         cut: &mut Option<(u64, Day)>,
     ) -> Option<String> {
-        let now = OffsetDateTime::from_unix_timestamp(i64::from(self.0) * 86_400).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(i64::from(self.day) * 86_400).unwrap();
         let mut run = Run {
             clock: &env.clock,
             roster: None,
@@ -190,20 +255,21 @@ impl Server {
             ),
             state_dir: env.state.clone(),
             now,
-            deadline: Instant::now() + Duration::from_secs(600),
+            deadline: Instant::now() + Duration::from_secs(self.seconds),
             resolver: &mut FolderResolver::default(),
             repair_left: 0,
             repair_budget: REPAIR_BYTES_PER_DAY,
             large_turn: None,
             large_set_aside: None,
         };
+        let history = self.history;
         harvest::recount::step(
             &mut run,
             source,
             from_ref(&env.root),
             &mut self.target(start),
             cut,
-            None,
+            history,
         )
     }
 }
@@ -216,30 +282,30 @@ fn only_a_live_typed_hint_in_range_selects_files_and_the_apps_share_one_cut() {
     fs::remove_file(&other).unwrap();
     let mut cut = None;
     for (typed, days) in [(false, 14), (true, 0), (true, 93), (true, u64::MAX)] {
-        assert!(Server(TODAY, typed, days)
+        assert!(Server::new(TODAY, typed, days)
             .step(&env, SOURCE, None, &mut cut)
             .is_none());
         assert_eq!(cut, None);
         assert!(!journal(&env).exists());
     }
-    assert!(Server(TODAY - 1, true, 14)
+    assert!(Server::new(TODAY - 1, true, 14)
         .step(&env, SOURCE, None, &mut cut)
         .is_none());
     assert_eq!(cut, None);
-    let line = Server(TODAY, true, 14)
+    let line = Server::new(TODAY, true, 14)
         .step(&env, SOURCE, None, &mut cut)
         .unwrap();
     assert_eq!(cut, Some((14, TODAY - 13)));
     assert_eq!(line, format!("context_composition_v2_recount at=2026-01-14T00:00:00Z source=claude-code rule={TYPE_RULES} todo=0 done=0 repaired=0 watched=0 behind=0 reads=0 posts=0 journal_lost=0 not_chosen={{}} left={{}} tries=0 start_unclear=0 counts={{}}"));
-    assert!(Server(TODAY, true, 0)
+    assert!(Server::new(TODAY, true, 0)
         .step(&env, SOURCE, None, &mut None)
         .is_none());
     let codex = Source::Codex;
-    assert!(Server(TODAY + 1, true, 1)
+    assert!(Server::new(TODAY + 1, true, 1)
         .step(&env, codex, None, &mut cut)
         .is_none());
     assert!(!other.exists());
-    assert!(Server(TODAY + 1, true, 14)
+    assert!(Server::new(TODAY + 1, true, 14)
         .step(&env, codex, None, &mut cut)
         .is_some());
     assert_eq!(
@@ -248,7 +314,7 @@ fn only_a_live_typed_hint_in_range_selects_files_and_the_apps_share_one_cut() {
     );
     for days in [1, 92] {
         let mut fresh = None;
-        assert!(Server(TODAY + 1, true, days)
+        assert!(Server::new(TODAY + 1, true, days)
             .step(&env, codex, None, &mut fresh)
             .is_some());
         assert_eq!(fresh, Some((days, TODAY + 2 - days as i32)));
@@ -261,7 +327,7 @@ fn first_install_stays_silent_even_with_a_recount_hint() {
     let env = Env::uninstalled("recount-silent");
     write_session(&env, SOURCE, "session", base_now().date());
     assert!(env.run(SOURCE, base_now(), None).first_install_finished());
-    assert!(Server(TODAY, true, 14)
+    assert!(Server::new(TODAY, true, 14)
         .step(&env, SOURCE, None, &mut None)
         .is_none());
     assert_eq!(
@@ -276,10 +342,14 @@ fn the_first_kept_session_day_follows_the_daily_account_choice() {
     use crate::backfill::{apply_claim_backfill_policy, load_backfill_state};
     let env = Env::new("recount-start");
     fs::remove_file(journal(&env)).unwrap();
-    let mut server = Server(TODAY, true, 14);
+    let mut server = Server::new(TODAY, true, 14);
     let start = |user| harvest::saved_start(&load_backfill_state(&env.state), Some(user));
     let first = |start| {
-        harvest::recount::first_kept_day(&Server(TODAY, true, 14).target(start), TODAY - 13, TODAY)
+        harvest::recount::first_kept_day(
+            &Server::new(TODAY, true, 14).target(start),
+            TODAY - 13,
+            TODAY,
+        )
     };
     apply_claim_backfill_policy(&env.state, Some("from"), Some("2026-01-10T12:00:00Z"), "a")
         .unwrap();
@@ -356,7 +426,7 @@ fn choose_by_current_write_time_once_and_retry_only_unread_metadata() {
             .unwrap()
     };
     let select = |day| {
-        Server(day, true, 14)
+        Server::new(day, true, 14)
             .step(&env, SOURCE, None, &mut None)
             .unwrap()
     };
@@ -368,7 +438,7 @@ fn choose_by_current_write_time_once_and_retry_only_unread_metadata() {
     assert_eq!(saved()["unread"], json!(["unread"]));
     assert_eq!(saved()["bound"]["destination"], "a");
     let before_off = saved();
-    let off = Server(TODAY, true, 0)
+    let off = Server::new(TODAY, true, 0)
         .step(&env, SOURCE, None, &mut None)
         .unwrap();
     assert!(off.contains("todo=2 "));
@@ -392,7 +462,7 @@ fn a_changed_binding_ends_pending_files_without_selecting_again() {
     let env = Env::new("recount-binding");
     fs::remove_file(journal(&env)).unwrap();
     let select = || {
-        Server(TODAY, true, 14)
+        Server::new(TODAY, true, 14)
             .step(&env, SOURCE, None, &mut None)
             .unwrap()
     };
@@ -429,7 +499,7 @@ fn local_decision_skips_empty_installs_and_reports_settled_totals_without_setup(
     let env = Env::new("recount-local");
     let now = OffsetDateTime::from_unix_timestamp(i64::from(TODAY) * 86_400).unwrap();
     let path = journal(&env);
-    let stats = env.run(SOURCE, base_now(), Some(&mut Server(TODAY, true, 14)));
+    let stats = env.run(SOURCE, base_now(), Some(&mut Server::new(TODAY, true, 14)));
     assert_eq!(stats.server_day, Some(TODAY));
     let decide = |days| local(&env.state, SOURCE, now, days, stats.server_day);
     assert_eq!(decide(14), Action::Nothing);
@@ -496,4 +566,555 @@ fn local_decision_keeps_open_work_even_when_the_switch_is_off() {
     checkpoint::write_json(&journal(&env), &saved).unwrap();
     assert!(matches!(decide(Some(TODAY)), Action::Line(_)));
     env.cleanup();
+}
+
+fn midnight(day: i32) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(i64::from(day) * 86_400).unwrap()
+}
+
+fn turn(cwd: &str, day: i32, n: u32) -> Vec<Value> {
+    let mut lines = claude_turn(cwd, midnight(day).date(), n);
+    let reply = &mut lines[1];
+    reply["requestId"] = json!(format!("r{n}"));
+    reply["message"]["stop_reason"] = json!("tool_use");
+    reply["message"]["usage"] = json!({"input_tokens":100+n,"output_tokens":4});
+    lines
+}
+
+struct Case {
+    env: Env,
+    source: Source,
+    path: PathBuf,
+    key: String,
+    journal: PathBuf,
+    server: Server,
+    first: i32,
+    live: u64,
+    posted: u64,
+}
+
+impl Case {
+    fn new(name: &str) -> Self {
+        Self::import(name, SOURCE, 1)
+    }
+
+    fn import(name: &str, source: Source, days: i32) -> Self {
+        let env = Env::uninstalled(name);
+        // Put each synthetic usage after file birth, even on a coarse clock.
+        let first = (OffsetDateTime::now_utc().unix_timestamp() / 86_400) as i32 + 1;
+        let last = first + days - 1;
+        let now = midnight(last);
+        let mut server = Server::new(last, true, 14);
+        let path = if source == SOURCE {
+            let path = env.root.join("p/session.jsonl");
+            let lines = (0..days)
+                .flat_map(|i| turn(&env.cwd(), first + i, i as u32 + 1))
+                .collect::<Vec<_>>();
+            write_records(&path, &lines);
+            path
+        } else {
+            let path = env
+                .root
+                .join("2026/rollout-2026-10-22T00-00-00-session.jsonl");
+            let mut lines = window_upload::tests::recount::sequence()
+                .iter()
+                .map(|s| {
+                    let s = s
+                        .replace("1970-01-11", &midnight(first).date().to_string())
+                        .replace("1970-01-12", &now.date().to_string());
+                    serde_json::from_str::<Value>(&s).unwrap()
+                })
+                .collect::<Vec<_>>();
+            lines[0]["payload"]["cwd"] = json!(env.cwd());
+            lines[0]["payload"]["id"] = json!("session");
+            write_records(&path, &lines);
+            path
+        };
+        env.run(source, now, Some(&mut server));
+        record_opening_verdict(&env, source, &path, now, false);
+        let imported = env.history(source, now, "synthetic-destination", (0, 0));
+        assert_eq!(imported.bytes_new, fs::metadata(&path).unwrap().len());
+        env.run(source, now, Some(&mut server));
+        assert!(!server.served.is_empty());
+        let live = server.generation;
+        let index = read_index(&env.state, source);
+        let key = index.files.keys().next().unwrap().clone();
+        let journal = env.state.join(format!("recount-{}.json", source.label()));
+        fs::remove_file(&journal).unwrap();
+        server.step(&env, source, None, &mut None).unwrap();
+        let posted = (index.last_window_ms + 1) << 21;
+        let mut case = Self {
+            env,
+            source,
+            path,
+            key,
+            journal,
+            server,
+            first,
+            live,
+            posted,
+        };
+        case.change(|j, k| {
+            j["highest"] = json!(posted);
+            j["files"][k] = json!({"tries":1,"gen":posted,"live":live,"posted_day":last,"posted_until":last+14});
+        });
+        // Model a whole post applied with the answer lost.
+        case.server.generation = posted;
+        for unit in case.server.served.values_mut() {
+            unit["generation"] = json!(posted);
+        }
+        case.server.posts.clear();
+        case
+    }
+
+    fn saved(&self) -> Value {
+        checkpoint::read_json(&self.journal).unwrap().unwrap()
+    }
+
+    fn change(&self, edit: impl FnOnce(&mut Value, &str)) {
+        let mut saved = self.saved();
+        edit(&mut saved, &self.key);
+        checkpoint::write_json(&self.journal, &saved).unwrap();
+    }
+
+    fn behind(&self) {
+        self.change(|j, k| {
+            j["files"][k]["tries"] = json!(0);
+            j["files"][k]["behind"] = json!(self.server.day);
+        });
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        self.env.scope(self.source).files.remove(&self.key).unwrap()
+    }
+
+    fn generation(&self) -> u64 {
+        json!(self.checkpoint().parse.counts.last().unwrap())["generation"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn normal(&mut self) -> SourceStats {
+        self.env.run(
+            self.source,
+            midnight(self.server.day),
+            Some(&mut self.server),
+        )
+    }
+
+    fn grow(&mut self, day: i32, n: u32) -> SourceStats {
+        self.server.day = day;
+        append_records(&self.path, &turn(&self.env.cwd(), day, n));
+        self.normal()
+    }
+
+    fn step(&mut self) -> String {
+        self.server
+            .step(&self.env, self.source, None, &mut None)
+            .unwrap()
+    }
+}
+
+#[test]
+fn lost_answer_then_growth_repairs_in_same_run() {
+    for (end, days) in [
+        (None, 14),
+        (Some("gave_up"), 14),
+        (Some("too_big"), 14),
+        (Some("damaged"), 0),
+    ] {
+        let mut c = Case::new("recount-growth");
+        if let Some(reason) = end {
+            c.change(|j, k| {
+                j["files"][k]["tries"] = json!(3);
+                j["files"][k]["ended"] = json!(reason);
+                j["left"][reason] = json!(1);
+            });
+        }
+        c.server.days = days;
+        let next = c.first + 1;
+        assert_eq!(c.grow(next, 2).windows["stale"], 1);
+        let saved = c.saved();
+        assert_eq!(saved["files"][&c.key]["behind"], next);
+        assert_eq!(saved["files"][&c.key]["tries"], 0);
+        assert_eq!(c.server.served.len(), 1);
+        let line = c.step();
+        assert!(line.contains("done=1 repaired=1 watched=0 behind=0 reads=1 posts=0"));
+        assert!(line.contains("left={} tries=1"));
+        assert!(line.contains(r#""stored": 2"#));
+        assert_eq!(c.server.served.len(), 2);
+        assert_eq!(
+            c.server.served[&midnight(next).date().to_string()]["requests"],
+            1
+        );
+        assert!(c.generation() > c.posted);
+        assert_eq!(c.saved()["files"], json!({}));
+        c.env.cleanup();
+    }
+}
+
+#[test]
+fn only_whole_stale_unit_of_live_watched_record_repairs() {
+    for second in ["stored", "expired", "stale"] {
+        let mut c = Case::new("recount-pieces");
+        let mut scope = c.env.scope(SOURCE);
+        let path = scope_path(&c.env.state, SOURCE, &scope.scope_id);
+        let shard = scope::shard_id(&c.key);
+        let generation = scope.begin_masks(&path).unwrap();
+        let cp = scope.files.get_mut(&c.key).unwrap();
+        window_upload::tests::recount::split_day(&mut cp.parse.counts[0], c.first);
+        scope
+            .save_shard(&path, shard, generation, |_, _| {})
+            .unwrap();
+        scope
+            .publish_masks(&path, SOURCE, generation, &mut 0)
+            .unwrap();
+        let mut index = read_index(&c.env.state, SOURCE);
+        index.owe(&scope.scope_id, BTreeSet::from([shard]));
+        checkpoint::write_json(&harvest::index_path(&c.env.state, SOURCE), &index).unwrap();
+        c.server.pieces = ["stale", second].into();
+        c.normal();
+        assert!(c.server.pieces.is_empty());
+        assert_eq!(
+            c.saved()["files"][&c.key]["behind"].is_number(),
+            second == "stale"
+        );
+        c.env.cleanup();
+    }
+    for reason in [
+        "older",
+        "expired",
+        "absent",
+        "stuck",
+        "other_machine",
+        "accepted",
+        "live",
+    ] {
+        let mut c = Case::new("recount-signal");
+        c.change(|j, k| match reason {
+            "older" => j["files"][k]["live"] = json!(c.live + 1),
+            "expired" => j["files"][k]["posted_until"] = json!(c.first),
+            "absent" => j["files"][k]["posted_until"] = Value::Null,
+            "stuck" => j["files"][k]["ended"] = json!("stuck"),
+            "other_machine" => j["bound"]["machine_id"] = json!("other"),
+            _ => {}
+        });
+        if reason == "accepted" {
+            c.server.generation = c.live;
+        }
+        let result = c.grow(c.first + 1, 2);
+        assert_eq!(
+            result.windows[if reason == "accepted" {
+                "stored"
+            } else {
+                "stale"
+            }],
+            1
+        );
+        assert_eq!(
+            c.saved()["files"][&c.key]["behind"].is_number(),
+            reason == "live"
+        );
+        c.env.cleanup();
+    }
+}
+
+#[test]
+fn lower_revision_of_same_generation_costs_one_read() {
+    let mut c = Case::new("recount-revision");
+    c.server.generation = c.live;
+    let unit = c.server.served.values_mut().next().unwrap();
+    unit["generation"] = json!(c.live);
+    unit["revision"] = json!(i64::MAX);
+    assert_eq!(c.grow(c.first, 2).windows["stale"], 1);
+    assert!(c.step().contains("behind=0 reads=1"));
+    assert!(c.step().contains("behind=0 reads=0"));
+    assert_eq!(c.server.served.values().next().unwrap()["requests"], 2);
+    c.env.cleanup();
+}
+
+#[test]
+fn repaired_file_never_signals_again() {
+    let mut c = Case::new("recount-once");
+    c.behind();
+    assert!(c.step().contains("repaired=1"));
+    c.server.generation += 1;
+    assert_eq!(c.grow(c.first + 1, 2).windows["stale"], 1);
+    assert!(c.step().contains("repaired=1 watched=0 behind=0 reads=0"));
+    c.env.cleanup();
+}
+
+#[test]
+fn three_failed_repairs_end_as_stuck() {
+    let mut c = Case::new("recount-stuck");
+    c.behind();
+    for attempt in 1..=3 {
+        file::CUT_AFTER_LINES.set(Some(1));
+        harvest::recount::CRASH_AT.set(Some("read"));
+        assert!(c.step().contains("repair_stopped"));
+        assert_eq!(file::CUT_AFTER_LINES.get(), None);
+        if attempt == 1 {
+            assert_eq!(c.grow(c.first + 1, 2).windows["stale"], 1);
+        }
+        let saved = c.saved();
+        assert_eq!(saved["active"], c.key);
+        assert_eq!(saved["files"][&c.key]["tries"], attempt);
+        assert_eq!(c.generation(), c.live);
+    }
+    let line = c.step();
+    assert!(line.contains(r#"left={"stuck": 1} tries=0"#));
+    assert!(line.contains("watched=0 behind=0 reads=0"));
+    assert_eq!(c.grow(c.first + 2, 3).windows["stale"], 1);
+    assert_eq!(c.saved()["files"], json!({}));
+    assert_eq!(c.generation(), c.live);
+    c.env.cleanup();
+}
+
+#[test]
+fn behind_outlives_watch_attempts_and_rule_number() {
+    let mut c = Case::new("recount-watch");
+    c.change(|j, k| {
+        j["files"][k]["tries"] = json!(3);
+        j["files"][k]["ended"] = json!("gave_up");
+        j["left"]["gave_up"] = json!(1);
+    });
+    assert_eq!(c.grow(c.first + 13, 2).windows["stale"], 1);
+    c.server.seconds = 300;
+    assert!(c.step().contains("behind=1 reads=0"));
+    c.change(|j, _| j["rule"] = json!(TYPE_RULES - 1));
+    c.server.day += 1;
+    c.server.seconds = 600;
+    assert!(c
+        .step()
+        .contains("done=1 repaired=1 watched=0 behind=0 reads=1"));
+    assert_eq!(c.server.served.len(), 1);
+    assert!(c
+        .server
+        .served
+        .contains_key(&midnight(c.first + 13).date().to_string()));
+    c.env.cleanup();
+}
+
+#[test]
+fn repair_waits_unread_while_a_shown_day_would_be_held() {
+    for old in [false, true] {
+        let mut c = Case::new("recount-busy");
+        let mut open = turn(&c.env.cwd(), c.first, 2);
+        open[1]["message"]["stop_reason"] = Value::Null;
+        append_records(&c.path, &open[..2]);
+        c.normal();
+        let mut scope = c.env.scope(SOURCE);
+        let cp = scope.files.get_mut(&c.key).unwrap();
+        let mut record = json!(cp.parse.counts.last().unwrap());
+        assert!(record["window"]["charge"].is_object());
+        if old {
+            record["window"]["type_rules"] = json!(TYPE_RULES - 1);
+            record["window"]["charge"] = Value::Null;
+            cp.parse.counts = vec![serde_json::from_value(record).unwrap()];
+            let path = scope_path(&c.env.state, SOURCE, &scope.scope_id);
+            let generation = scope.begin_masks(&path).unwrap();
+            scope
+                .save_shard(&path, scope::shard_id(&c.key), generation, |_, _| {})
+                .unwrap();
+            scope
+                .publish_masks(&path, SOURCE, generation, &mut 0)
+                .unwrap();
+        }
+        c.behind();
+        let bytes = checkpoint::TRANSCRIPT_BYTES.get();
+        let shown = c.server.served.clone();
+        for day in c.first..=c.first + 2 {
+            c.server.day = day;
+            assert!(c.step().contains("behind=1 reads=0"));
+            assert_eq!(c.saved()["files"][&c.key]["tries"], 0);
+            assert_eq!(c.server.served, shown);
+        }
+        assert_eq!(checkpoint::TRANSCRIPT_BYTES.get(), bytes);
+        if old {
+            c.server.day += 1;
+        } else {
+            c.grow(c.first + 2, 3);
+        }
+        assert!(c.step().contains("repaired=1 watched=0 behind=0 reads=1"));
+        assert!(c
+            .server
+            .served
+            .contains_key(&midnight(c.first).date().to_string()));
+        c.env.cleanup();
+    }
+}
+
+#[test]
+fn admission_failure_before_a_read_uses_no_try_and_a_later_failure_keeps_the_old_count() {
+    for deny in [2, 3] {
+        let mut c = Case::new("recount-admission");
+        c.behind();
+        c.server.checks.set(0);
+        c.server.deny_at = Some(deny);
+        let before = checkpoint::TRANSCRIPT_BYTES.get();
+        let line = c.step();
+        assert!(line.contains("fenced"));
+        assert_eq!(c.saved()["files"][&c.key]["tries"], deny - 2);
+        assert_eq!(checkpoint::TRANSCRIPT_BYTES.get() == before, deny == 2);
+        assert_eq!(c.generation(), c.live);
+        assert!(c.server.posts.is_empty());
+        c.env.cleanup();
+    }
+}
+
+#[test]
+fn a_stop_at_each_repair_write_keeps_the_duty_to_send() {
+    for point in [
+        "index", "active", "read", "shard", "manifest", "closed", "sent",
+    ] {
+        let mut c = Case::new("recount-stop");
+        c.behind();
+        harvest::recount::CRASH_AT.set(Some(point));
+        assert!(c.step().contains("repair_stopped"));
+        assert_eq!(harvest::recount::CRASH_AT.get(), None);
+        let published = matches!(point, "manifest" | "closed" | "sent");
+        let generation = c.generation();
+        assert_eq!(generation > c.posted, published);
+        assert_eq!(generation == c.live, !published);
+        assert_eq!(
+            c.saved()["done"],
+            u64::from(matches!(point, "closed" | "sent"))
+        );
+        let index = read_index(&c.env.state, SOURCE);
+        let id = index.files[&c.key].scope.as_ref().unwrap();
+        assert!(index.owed_windows.contains(id));
+        assert!(index.owed_shards[id].contains(&scope::shard_id(&c.key)));
+        c.normal();
+        let line = c.step();
+        assert!(line.contains("done=1 repaired=1"));
+        assert_eq!(line.contains("reads=0"), published);
+        assert_eq!(c.server.posts.len(), 1);
+        assert_eq!(c.server.generation, c.generation());
+        assert!(c.generation() > c.posted);
+        assert!(read_index(&c.env.state, SOURCE).owed_windows.is_empty());
+        c.env.cleanup();
+    }
+}
+
+#[test]
+fn repair_keeps_daily_totals_prints_and_pause_counts() {
+    let mut c = Case::import("recount-totals", SOURCE, 2);
+    let before = c.env.scope(SOURCE);
+    let pin = read_index(&c.env.state, SOURCE).files;
+    let first = &before.files[&c.key];
+    let manifest = scope_path(&c.env.state, SOURCE, &before.scope_id);
+    let totals = || checkpoint::read_json::<Value>(&manifest).unwrap().unwrap()["totals"].clone();
+    let original = totals();
+    let plain = c.server.served.clone();
+    let latest = midnight(c.first + 1).date().to_string();
+    assert!(!plain[&latest]["wake_ups"].as_array().unwrap().is_empty());
+    c.behind();
+    // An append after the pass belongs to the next ordinary read.
+    append_records(&c.path, &turn(&c.env.cwd(), c.first + 1, 3));
+    assert!(c.step().contains("repaired=1"));
+    let after = c.env.scope(SOURCE);
+    let new = &after.files[&c.key];
+    assert_eq!(before.agg, after.agg);
+    assert_eq!(before.generation, after.generation);
+    assert_eq!(original, totals());
+    assert_eq!(pin, read_index(&c.env.state, SOURCE).files);
+    assert_eq!(
+        (first.offset, first.head, first.tail),
+        (new.offset, new.head, new.tail)
+    );
+    assert_eq!(json!(first.contribution), json!(new.contribution));
+    for field in ["open", "min_ts", "own_lines", "copied_lines"] {
+        assert_eq!(json!(first.parse)[field], json!(new.parse)[field]);
+    }
+    let record = json!(new.parse.counts.last().unwrap());
+    assert_eq!(record["through"], first.offset);
+    assert_eq!(record["floor"], 0);
+    assert_eq!(c.server.served.len(), plain.len());
+    for (day, unit) in plain {
+        assert_eq!(c.server.served[&day]["wake_ups"], unit["wake_ups"]);
+        assert_eq!(c.server.served[&day]["requests"], 1);
+    }
+    assert!(c.normal().bytes_new > 0);
+    assert_eq!(c.server.served[&latest]["requests"], 2);
+    c.env.cleanup();
+}
+
+#[test]
+fn codex_starts_are_still_divided_after_the_swap() {
+    let mut c = Case::import("recount-starts", Source::Codex, 2);
+    let day = midnight(c.first).date().to_string();
+    let parts = c.server.served[&day]["start_parts"].clone();
+    assert!(!parts.as_array().unwrap().is_empty());
+    c.behind();
+    // The last charge can still be waiting on a reply item.
+    c.server.day += 3;
+    assert!(c.step().contains("repaired=1"));
+    assert_eq!(c.server.served[&day]["start_parts"], parts);
+    assert!(c.server.served[&day]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r[0] != "opening"));
+    c.env.cleanup();
+}
+
+#[test]
+fn repair_resends_only_days_the_account_brought_to_this_machine() {
+    use crate::backfill::{apply_claim_backfill_policy, load_backfill_state};
+    for full in [false, true] {
+        for enabled in [false, true] {
+            let mut c = Case::import("recount-account", SOURCE, 2);
+            c.behind();
+            let dir = &c.env.state;
+            let saved = format!("{}T12:00:00Z", midnight(c.first).date());
+            apply_claim_backfill_policy(dir, Some("from"), Some(&saved), "a").unwrap();
+            let user = if full {
+                apply_claim_backfill_policy(dir, Some("full"), None, "b").unwrap();
+                "b"
+            } else {
+                "a"
+            };
+            let start = harvest::saved_start(&load_backfill_state(dir), Some(user));
+            c.server.days = if enabled { 14 } else { 0 };
+            let line = c.server.step(&c.env, SOURCE, start, &mut None).unwrap();
+            assert!(line.contains("repaired=1"));
+            c.normal();
+            let days = c
+                .server
+                .posts
+                .iter()
+                .map(|u| u["day"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            let first = c.first + i32::from(!full);
+            let expected = (first..=c.first + 1)
+                .map(|d| midnight(d).date().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(days, expected);
+            let record = json!(c.checkpoint().parse.counts.last().unwrap());
+            assert_eq!(record["floor"], 0);
+            assert_eq!(record["units"].as_object().unwrap().len(), expected.len());
+            c.env.cleanup();
+        }
+    }
+}
+
+#[test]
+fn off_uses_the_saved_range_and_a_repair_accepts_a_bad_line() {
+    let mut c = Case::import("recount-range", SOURCE, 2);
+    c.server.days = 0;
+    c.change(|j, k| j["files"][k]["posted_until"] = json!(c.server.day + 1));
+    let mut file = fs::OpenOptions::new().append(true).open(&c.path).unwrap();
+    file.write_all(b"{\n").unwrap();
+    append_records(&c.path, &turn(&c.env.cwd(), c.first + 1, 3));
+    assert_eq!(c.normal().lines.bad_lines, 1);
+    c.behind();
+    c.server.posts.clear();
+    assert!(c.step().contains("repaired=1"));
+    assert_eq!(c.server.posts.len(), 1);
+    assert_eq!(
+        c.server.posts[0]["day"],
+        midnight(c.first + 1).date().to_string()
+    );
+    assert_eq!(c.server.posts[0]["requests"], 2);
+    c.env.cleanup();
 }

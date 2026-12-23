@@ -34,7 +34,7 @@ pub(in crate::context_composition::v2::window_upload) fn inline_names(mut body: 
     body
 }
 
-pub(in crate::context_composition::v2::window_upload) fn decode(body: &Value) -> Value {
+pub(in crate::context_composition::v2) fn decode(body: &Value) -> Value {
     if body.get("names").is_none() {
         return body.clone();
     }

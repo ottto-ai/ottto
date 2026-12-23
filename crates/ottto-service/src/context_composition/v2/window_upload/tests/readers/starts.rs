@@ -10,7 +10,7 @@ fn native(turn: &str, id: &str, usage: [u64; 4], totals: [u64; 4]) -> Value {
         "usage":tokens(usage),"thread_token_usage":tokens(totals)})
 }
 
-fn sequence() -> Vec<String> {
+pub(in crate::context_composition::v2) fn sequence() -> Vec<String> {
     let message = |role: &str, label: &str, text: &str| {
         json!({
             "type":"message","role":role,"content":[{"type":"input_text","text":text}],
