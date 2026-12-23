@@ -1588,6 +1588,7 @@ impl Example {
             names_withheld: false,
             labels_switched: crate::snapshot_client::LabelsSwitch::Never,
             account_since: None,
+            answered: false,
             start: None,
         };
         let mut stats = SourceStats {
@@ -2701,6 +2702,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         names_withheld: false,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
+        answered: false,
         start: None,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);

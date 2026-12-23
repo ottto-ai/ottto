@@ -864,8 +864,12 @@ impl Gate {
                 // folders wait for a pass with a current one.
                 target.labels_switched = Default::default();
             }
-            gate.names_all_days =
-                target.start.is_none() && target.names_from() == Some(super::upload::ALL_DAYS);
+            // Labels are off in this pass's own answer: what is counted now
+            // is stored under a day before any later switch-on, and names go
+            // only from the day after one.
+            let off = target.answered && !gate.stale_hint && !target.policy.names();
+            gate.names_all_days = target.start.is_none()
+                && (off || target.names_from() == Some(super::upload::ALL_DAYS));
         }
         Some(gate)
     }

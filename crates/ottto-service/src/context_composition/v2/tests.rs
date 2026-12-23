@@ -860,6 +860,7 @@ impl Env {
             names_withheld: false,
             labels_switched: crate::snapshot_client::LabelsSwitch::Never,
             account_since: None,
+            answered: false,
             start: None,
         });
         fs::create_dir_all(&self.root).unwrap();
@@ -3170,6 +3171,7 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
             names_withheld: false,
             labels_switched: crate::snapshot_client::LabelsSwitch::Never,
             account_since: None,
+            answered: false,
             start: None,
         };
         let (request, _) =
@@ -3358,6 +3360,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         names_withheld: false,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
+        answered: false,
         start: None,
     };
     let (request, dropped) =
