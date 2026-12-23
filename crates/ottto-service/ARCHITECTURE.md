@@ -1289,7 +1289,7 @@ or sit beside it, and not all of them say what the code does:
 |---|---|
 | `snapshots/` | The local read path: discovery, file readers, reduction to usage, the scan index, the state database and the wire model. No network. |
 | `snapshot_sync/` | The upload cycle per source. Usage flows one way, to the server; the cycle also handles the server's answers and check-in. |
-| `snapshot_client.rs` | The main HTTP client for the Ottto server: snapshot uploads and most other relay calls. A few calls are made elsewhere (`control/backend_http.rs`). `snapshot_client/ack.rs` validates snapshot acknowledgements. `snapshot_client/wire.rs` defines collector and agent status payloads. |
+| `snapshot_client.rs` | The main HTTP client for the Ottto server: snapshot uploads and most other relay calls. A few calls are made elsewhere (`control/backend_http.rs`). `snapshot_client/ack.rs` validates snapshot acknowledgements. `snapshot_client/wire.rs` defines collector and agent status payloads. Collector and agent status, local health, provider daily references, inventories and context footprints share a sender in `snapshot_client/compressed_post.rs`. It gzips bodies of at least 512 bytes when the compressed body and extra header together are smaller than the original JSON. After a 415 response to a gzip body, the sender does not replay the refused body and uses plain JSON for later sends until the process restarts. |
 | `snapshot_retry.rs` | Response size limits. It holds no retry logic; that is in `snapshot_sync/retry.rs` and `net_resilience.rs`. |
 | `retry_tls.rs` | The TLS connector behind the daemon's HTTP agents. |
 | `snapshot_audit.rs` | The `snapshot-audit` command: a privacy-safe local report. |

@@ -2276,7 +2276,7 @@ done
                         }
                     }
                 }
-                let text = String::from_utf8_lossy(&request).to_string();
+                let text = crate::snapshot_sync::decoded_http_request(&request);
                 captured.lock().unwrap().push(text.clone());
                 let (status, body) = if text.contains("/relay-token") {
                     (
