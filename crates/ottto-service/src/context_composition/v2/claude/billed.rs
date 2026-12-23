@@ -11,6 +11,7 @@ pub(in super::super) struct ClaudeBilled {
 pub(super) enum BilledLine {
     First,
     Later,
+    BeforeBirth,
     No,
 }
 
@@ -33,7 +34,10 @@ impl ClaudeBilled {
         }
         // Replayed lines keep their original times. A user line can run
         // ahead of the reply clock, so only billed replies advance it.
-        if at < own_from || at <= self.newest || (self.newest.is_none() && suspect) {
+        if at.is_some() && at < own_from {
+            return BilledLine::BeforeBirth;
+        }
+        if at <= self.newest || (self.newest.is_none() && suspect) {
             return BilledLine::No;
         }
         self.reply = key;

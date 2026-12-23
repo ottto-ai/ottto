@@ -225,6 +225,41 @@ fn read_from(case: &Case, cuts: bool, birth: i64) -> Record {
 }
 
 #[test]
+fn ordinary_unit_bytes_include_growth_at_compaction() {
+    let (_, state) = counted();
+    let bytes = |day: &DaySums| {
+        let mut receipt = Receipt {
+            revision: 1,
+            ..Default::default()
+        };
+        receipt.freeze(&state.counts[0], day, KEY, &info()).unwrap();
+        assert_eq!(receipt.frozen.len(), 1);
+        receipt.frozen[0].get().to_owned()
+    };
+    let mut w = Window::default();
+    w.reply_starts(Some(10 * DAY), None);
+    w.measured(crate::context_counter::Usage {
+        input: Some(1150),
+        ..Default::default()
+    });
+    w.compacted(Some(1200), Some(10 * DAY + 1));
+    let expected = DaySums {
+        day: 10,
+        head: [2, 0, 1, 1150, 1, 1200, 50, 0, 0],
+        windows: vec![(
+            10 * DAY,
+            vec![(
+                Key::part("opening"),
+                None,
+                [0, 1150, 0, 1150, 0, 0, 0, 0, 0, 1150, 0],
+            )],
+        )],
+        ..Default::default()
+    };
+    assert_eq!(bytes(&w.drain()[0]), bytes(&expected));
+}
+
+#[test]
 fn ordinary_unit_bytes() {
     let mut hashes = Vec::new();
     for case in cases() {
@@ -424,13 +459,6 @@ fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
                 continue;
             }
             Source::Claude => claude_cost(&money::billed_items(&case.lines, None)),
-            Source::Codex if case.name == "inside" => {
-                assert_eq!(
-                    actual.values().copied().collect::<Vec<_>>(),
-                    [[225408, 0, 0, 1267, 1143]]
-                );
-                continue;
-            }
             Source::Codex => codex_cost(&case.lines),
         };
         let day = &record.units.values().next().unwrap().1;
@@ -472,7 +500,9 @@ fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
                 assert_eq!(*full, [0, 0, 0, 400000, 0]);
                 *full = [0, 0, 0, 200000, 0];
             }
-            "thread" | "missing" | "outside" | "closed" | "decrease" => assert!(actual.is_empty()),
+            "thread" | "missing" | "outside" | "closed" | "inside" | "decrease" => {
+                assert!(actual.is_empty())
+            }
             "synthetic" => assert_eq!(
                 actual.values().copied().collect::<Vec<_>>(),
                 [[0, 0, 100, 0, 5]]
@@ -489,6 +519,26 @@ fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
         }
         assert_eq!(actual, cost, "{}", case.name);
     }
+}
+
+#[test]
+fn before_birth_counts_one_declined_reply_across_usage_lines() {
+    let (_, mut state) = enabled();
+    state.own_from = Some((money::birth() + 30) * 1000);
+    let mut stats = SourceStats::default();
+    with_sink(|out| {
+        for time in ["07:00:01", "07:00:02"] {
+            let line = assistant("a", time, 0, 100, 5);
+            claude::handle_line(out, &mut state, line.to_string().as_bytes());
+        }
+        stats.lines = *out.stats;
+    });
+    finish(&mut state.counts, 1, true);
+    assert!(item_totals(&state.counts[0]).is_empty());
+    assert_eq!(stats.lines.replies_before_birth, 1);
+    assert!(stats
+        .session_days(Source::Claude)
+        .contains(r#""replies_before_birth": 1"#));
 }
 
 #[test]

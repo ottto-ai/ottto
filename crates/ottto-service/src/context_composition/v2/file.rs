@@ -60,6 +60,8 @@ pub(super) struct LineStats {
     #[cfg_attr(test, serde(default, skip))]
     pub(super) cache_ignored_late_numbers: usize,
     #[cfg_attr(test, serde(skip))]
+    pub(super) replies_before_birth: usize,
+    #[cfg_attr(test, serde(skip))]
     pub(super) history_lines_skipped: usize,
 }
 

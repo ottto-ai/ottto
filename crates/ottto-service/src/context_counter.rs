@@ -889,7 +889,7 @@ impl Window {
                 Some(last) => self.growth(input - last),
             }
             self.in_step = false;
-            self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING]);
+            self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING], false);
             let now = self.requests;
             let bytes = &mut self.held_bytes;
             self.held.retain(|held| {
@@ -1026,14 +1026,22 @@ impl Window {
 
     /// Lengths land on the request that measured them, capped at `cap`; at
     /// the window's end, on its last request, uncapped.
-    fn credit_lengths(&mut self, cap: u64, slots: &[usize]) {
+    fn credit_lengths(&mut self, cap: u64, slots: &[usize], keep_marks: bool) {
         for &slot in slots {
             self.items[slot] = 0;
             self.whole[slot] = false;
-            self.first[slot] = None;
+            if !keep_marks {
+                self.first[slot] = None;
+            }
         }
         for row in &mut self.rows {
-            let length = slots.iter().filter_map(|&slot| row.take_length(slot));
+            let length = slots.iter().filter_map(|&slot| {
+                let length = row.take_length(slot)?;
+                if keep_marks {
+                    row.split[slot] = Some(0);
+                }
+                Some(length)
+            });
             let length = length.fold(0, u64::saturating_add).min(cap);
             if length > 0 {
                 let today = day_sums(&mut self.out, self.day);
@@ -1082,26 +1090,31 @@ impl Window {
     }
 
     /// Shares `total` over the rows by the weights in `slots`. When every
-    /// weight is zero the first key that entered this step takes it all.
+    /// weight is zero the first key takes it all, except after idle settlement.
     /// Exact when one key entered (length 0 included), or the step's one
     /// item was a cell read off whole.
     fn split(&mut self, total: u64, slots: &[usize], reply: bool) {
         if total == 0 {
             return;
         }
-        let entered = |row: &&Row| slots.iter().any(|&slot| row.split[slot].is_some());
-        let one_row = self.rows.iter().filter(entered).count() == 1;
+        let entered = |row: &Row| slots.iter().any(|&slot| row.split[slot].is_some());
+        let one_row = self.rows.iter().filter(|row| entered(row)).count() == 1;
         if !one_row {
             self.weigh_held(slots);
         }
+        let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
         let weight = |row: &Row| {
+            // Settlement already credited the lengths. If only marks
+            // remain, each distinct key gets an equal share.
+            if items == 0 {
+                return u64::from(entered(row));
+            }
             slots
                 .iter()
                 .filter_map(|&slot| row.weight(slot))
                 .fold(0, u64::saturating_add)
         };
         let weights: Vec<u64> = self.rows.iter().map(weight).collect();
-        let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
         let whole = items == 1 && slots.iter().any(|&slot| self.whole[slot]);
         let exact = one_row || whole;
         if weights.iter().all(|&weight| weight == 0) {
@@ -1350,26 +1363,18 @@ impl Window {
         }
     }
 
-    /// Credit an idle window as at close, retaining the first item of each
-    /// split for growth on resume. Its length has already been credited.
+    /// Credit an idle window as at close, retaining every split key for
+    /// growth on resume. Its length has already been credited.
     pub(crate) fn settle_idle(&mut self) {
-        if self.requests == 0 {
-            return;
-        }
-        let first = self.first;
-        self.close();
-        for (slot, index) in first.into_iter().enumerate() {
-            if let Some(index) = index
-                && let Some(row) = self.rows.get_mut(index)
-            {
-                self.first[slot] = Some(index);
-                row.split[slot] = Some(0);
-            }
-        }
+        self.finish(true);
     }
 
     /// The window ends here without another measurement.
     pub(crate) fn close(&mut self) {
+        self.finish(false);
+    }
+
+    fn finish(&mut self, keep_marks: bool) {
         if self.requests == 0 {
             return;
         }
@@ -1379,7 +1384,11 @@ impl Window {
         self.measured = true;
         self.land();
         self.credit_items(false);
-        self.credit_lengths(u64::MAX, &[PREVIOUS_REPLY, INCOMING, WAITING, REPLY]);
+        self.credit_lengths(
+            u64::MAX,
+            &[PREVIOUS_REPLY, INCOMING, WAITING, REPLY],
+            keep_marks,
+        );
         self.credit_reads();
         self.disown_types();
     }
@@ -1389,13 +1398,10 @@ impl Window {
     pub(crate) fn compacted(&mut self, input: Option<u64>, ts_ms: Option<i64>) {
         if input.is_some() {
             self.reply_starts(ts_ms, None);
-            // A reported size is not an unexplained request.
-            let prior = day_sums(&mut self.out, self.day).head[UNPLACED];
             self.measured(Usage {
                 input,
                 ..Usage::default()
             });
-            day_sums(&mut self.out, self.day).head[UNPLACED] = prior;
         }
         self.note_time(ts_ms);
         if self.requests > 0 {

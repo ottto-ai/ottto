@@ -977,15 +977,21 @@ use the original request day and include requests declined for type totals.
 Claude Code uses the cost reader's reply key and usage fields. Each file
 keeps the last billed key's hash and the newest billed usage time. Another
 key needs a later time at or after file birth. The ordinary copy allowance
-of one minute does not apply. The replay age check remains a diagnostic
+of one minute does not apply. A reply dated before file birth is charged
+by the file it was copied from, and if that file is gone before counting,
+no file charges it, so this rule can put the day's type totals below cost
+but never above it. The pass log counts these declines as
+`replies_before_birth`. The replay age check remains a diagnostic
 and guards the first charge. A record summing several prompts cannot
 supply one order. Codex uses native records and the thread counter
 intervals from the cost reader. The file retains the current interval,
-open turn and highest closed turn id. Counting can begin inside a turn.
+open turn and last closed turn id. Only UUIDv7 turn ids are compared in
+time order. Other ids are checked for an exact reopen. Counting from
+byte zero requires a turn start. A mid-file read can begin inside a turn.
 A restatement, partial overlap or out-of-turn record gets no charge.
 Declined requests leave the order alone. If their ordinary measurements
 put growth out of step with the order, missing growth goes to `not_placed`.
-A compaction size alone adds no unexplained request tokens.
+A compaction size can add ordinary unplaced growth without a type charge.
 When a prompt gets smaller and nothing says what left, the part the request
 read from the cache keeps its keys and the rest goes to the key `not_placed`,
 as does growth no item explains. Output is credited once to its own request:
@@ -1027,11 +1033,15 @@ release it if the day was counted under this build's rules.
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
 window and prompt order stay available until more than fourteen idle
-days have passed. A resumed request can still place growth on the first
-item of a settled reply. A restart that skips bytes drops the window
+days have passed. A session resumed after up to fourteen idle days continues
+the same window, so ordinary counts also grow where counting previously
+stopped until the next compaction. If only settled keys remain, they share
+growth equally. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
 Only a day due to send 22 columns waits for its open reply to settle.
+A last Claude Code reply without a stop reason holds that day until the
+third UTC day unless the reply settles sooner.
 The hold expires when the server reaches the third UTC day after that day,
 48 to 72 hours after the last usage line. The next upload includes ordinary
 counts and any type totals already credited. The pending charge stays with

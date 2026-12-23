@@ -522,6 +522,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             ) {
             let mut billed = r.claude_billed.take().unwrap_or_default();
             let admission = billed.line(line.reply.as_deref(), ts_ms, own_from, suspect);
+            if counted && matches!(admission, BilledLine::BeforeBirth) {
+                out.stats.replies_before_birth += 1;
+            }
             if billed.has_reply() {
                 r.claude_billed = Some(billed);
             }

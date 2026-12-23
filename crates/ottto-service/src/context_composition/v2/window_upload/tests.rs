@@ -1887,7 +1887,7 @@ fn owed_unit_retries_with_file_absent() {
         e.relay.bodies[1]["contract"],
         "context_composition_session_days:v2"
     );
-    assert_eq!(e.relay.bodies[1]["counting_version"], TYPE_RULES);
+    assert_eq!(e.relay.bodies[1]["counting_version"], 2);
 }
 
 fn pieces(s: DaySums) -> Vec<Value> {

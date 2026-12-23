@@ -274,8 +274,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         )
         && let Some(r) = out.counting_record(&mut state.counts, copied)
     {
-        r.codex_billed
-            .get_or_insert_default()
+        r.codex_billing()
             .turn_line(payload_type, payload.turn_id.str().as_deref());
     }
     // The window counter is on for this line, and the line is the session's own.
@@ -672,7 +671,7 @@ fn measure(out: &LineSink, state: &mut ParseState, copied: bool, ts_ms: Option<i
     let thinking = number("reasoning_output_tokens");
     let read = number("cached_input_tokens").unwrap_or(0);
     let written = number("cache_write_input_tokens").unwrap_or(0);
-    let coverage = r.codex_billed.get_or_insert_default();
+    let coverage = r.codex_billing();
     let billed = coverage.bills(value, &state.session);
     if coverage.is_empty() {
         r.codex_billed = None;

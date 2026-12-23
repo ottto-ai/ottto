@@ -1255,6 +1255,41 @@ fn idle_settlement_preserves_growth_without_recrediting_lengths_calls_or_reads()
 }
 
 #[test]
+fn idle_settlement_keeps_both_keys_of_a_divided_reply() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(12));
+    for part in ["reply_text", "tool_call_text"] {
+        w.reply_item(Key::part(part), 6);
+    }
+    w.idle();
+    let mut day = w.drain().remove(0);
+    let mut uninterrupted = w.clone();
+    let mut closed = w.clone();
+    closed.close();
+    w.settle_idle();
+    let settled = w.drain();
+    assert_eq!(settled, closed.drain());
+    let mut resumed: Window = serde_json::from_value(json!(w)).unwrap();
+    let mut expected = day.clone();
+    day.merge(&settled[0]);
+    for (window, sums) in [
+        (&mut uninterrupted, &mut expected),
+        (&mut resumed, &mut day),
+    ] {
+        window.reply_starts(Some(2), None);
+        charged(window, [100, 0, 12, 0], Some(0));
+        window.close();
+        sums.merge(&window.drain()[0]);
+    }
+    assert_eq!(day, expected);
+    for part in ["reply_text", "tool_call_text"] {
+        let cells = day.cells(1, &Key::part(part), &None);
+        assert_eq!((cells[TOKENS], cells[LENGTH], cells[EXACT]), (6, 6, 0));
+    }
+}
+
+#[test]
 fn idle_settlement_counts_an_unmeasured_reply_once() {
     let mut w = opened_window();
     w.reply_starts(Some(2), None);

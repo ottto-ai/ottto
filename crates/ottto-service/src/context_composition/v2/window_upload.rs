@@ -1093,6 +1093,11 @@ fn mask_window(window: &mut Window, claude: bool) {
 }
 
 impl Record {
+    pub(super) fn codex_billing(&mut self) -> &mut crate::snapshots::CodexBilled {
+        self.codex_billed
+            .get_or_insert_with(|| crate::snapshots::CodexBilled::new(self.from_zero))
+    }
+
     // Older senders sometimes withheld only in the receipt. Invalidate the
     // confirmation so apply_labels masks the whole window before reuse, even
     // when the receipt's day has already been cleared from the record.
@@ -1837,6 +1842,12 @@ impl SourceStats {
             + install
             + clock;
         let mut counts = self.windows.clone();
+        if self.lines.replies_before_birth > 0 {
+            counts.insert(
+                "replies_before_birth".into(),
+                self.lines.replies_before_birth,
+            );
+        }
         if self.lines.history_lines_skipped > 0 {
             counts.insert(
                 "history_lines_skipped".into(),

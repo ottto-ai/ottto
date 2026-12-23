@@ -22,7 +22,22 @@ fn valid(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_TURN_ID_BYTES
 }
 
+fn time_ordered(id: &str) -> bool {
+    crate::hex::is_uuid(id) && id.as_bytes()[14] == b'7'
+}
+
 impl CodexBilled {
+    pub(crate) fn new(from_zero: bool) -> Self {
+        Self {
+            turn: if from_zero {
+                Turn::Closed
+            } else {
+                Turn::Unknown
+            },
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.covered.is_none() && matches!(self.turn, Turn::Unknown)
     }
@@ -38,14 +53,15 @@ impl CodexBilled {
 
     pub(crate) fn turn_line(&mut self, kind: &str, id: Option<&str>) {
         if let Turn::Open(open) = std::mem::replace(&mut self.turn, Turn::Closed) {
-            self.closed = self.closed.take().max(Some(open));
+            self.closed = Some(open);
         }
         let Some(id) = id.filter(|id| valid(id)) else {
             return;
         };
-        // Turn ids increase with time. Keep only the highest closed id and
-        // decline out-of-order starts as well as reopens.
-        if self.closed.as_deref().is_some_and(|last| id <= last) {
+        // Only UUIDv7 ids sort by time. Other ids can prove an exact reopen.
+        if self.closed.as_deref().is_some_and(|last| {
+            id == last || (time_ordered(id) && time_ordered(last) && id <= last)
+        }) {
             return;
         }
         if kind == "task_started" {
@@ -96,20 +112,48 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn coverage_precedes_turn_checks_and_survives_restore() {
+    fn record(turn: &str) -> Value {
         let tokens = json!({"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,
             "reasoning_output_tokens":0,"total_tokens":12});
-        let record = |turn| {
-            json!({"thread_id":"thread","response_id":"a","turn_id":turn,
+        json!({"thread_id":"thread","response_id":"a","turn_id":turn,
             "usage":tokens,"thread_token_usage":tokens})
-        };
+    }
+
+    #[test]
+    fn random_turns_only_exclude_an_exact_reopen() {
+        let random = "ffffffff-ffff-4000-8000-000000000001";
+        let ordered = "0199f7a0-0000-7000-8000-000000000002";
+        let mut state = CodexBilled::new(true);
+        state.turn_line("task_started", Some(random));
+        state.turn_line("task_complete", Some(random));
+        let mut reopened = state.clone();
+        reopened.turn_line("task_started", Some(random));
+        assert!(!reopened.bills(record(random), "thread"));
+        state.turn_line("task_started", Some(ordered));
+        assert!(state.bills(record(ordered), "thread"));
+    }
+
+    #[test]
+    fn earlier_ordered_turns_stay_closed() {
+        let mut state = CodexBilled::new(true);
+        let earlier = "0199f7a0-0000-7000-8000-000000000001";
+        state.turn_line(
+            "task_complete",
+            Some("0199f7a0-0001-7000-8000-000000000001"),
+        );
+        state.turn_line("task_started", Some(earlier));
+        assert!(!state.bills(record(earlier), "thread"));
+    }
+
+    #[test]
+    fn coverage_precedes_turn_checks_and_survives_restore() {
         let mut state = CodexBilled::default();
         state.turn_line("task_started", Some("1"));
         assert!(!state.bills(record("2"), "thread"));
         let mut state: CodexBilled = serde_json::from_value(json!(state)).unwrap();
         assert!(!state.bills(record("1"), "thread"));
         assert!(state.heap_bytes() > 0);
-        assert!(CodexBilled::default().bills(record("1"), "thread"));
+        assert!(CodexBilled::new(false).bills(record("1"), "thread"));
+        assert!(!CodexBilled::new(true).bills(record("1"), "thread"));
     }
 }
