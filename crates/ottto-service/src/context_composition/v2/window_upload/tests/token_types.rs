@@ -1,5 +1,15 @@
-//! The session-day row shape is selected once per wire revision.
+//! One layout per pass, with row width selected independently for each day.
 use super::*;
+use columns::tests::{decode, inline_names};
+
+// A body can grow when most names occur only once. Check the original
+// packing size with the names back in their cells, before gzip.
+pub(super) fn check_large_body(body: &[u8]) {
+    let packed = inline_names(serde_json::from_slice(body).unwrap());
+    if packed.to_string().len() > POST_BYTES {
+        assert_eq!(packed["units"].as_array().unwrap().len(), 1);
+    }
+}
 
 #[test]
 fn masked_tools_and_unsafe_models_merge_before_the_join() {
@@ -36,7 +46,8 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
     for raw in ["tool_0", "tool_1", "secret_tool", "unsafe"] {
         assert!(!text.contains(raw));
     }
-    let rows = body["units"][0]["rows"].as_array().unwrap();
+    let decoded = decode(body);
+    let rows = decoded["units"][0]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows {
         assert_eq!(row[1], "other");
@@ -101,65 +112,72 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
             );
             let receipt = staged.delivery.ack.windows.values().next().unwrap();
             let piece: Value = serde_json::from_str(receipt.frozen[0].get()).unwrap();
-            assert_eq!(
-                piece["rows"][0].as_array().unwrap().len(),
-                if fresh && accepted { 22 } else { 16 }
-            );
-            assert_eq!(receipt.token_types, fresh && accepted);
+            assert!(piece.get("names").is_none());
+            if fresh && accepted {
+                assert_eq!(piece["rows"][0], 1);
+                assert_eq!(piece["rows"][1], "addon");
+                assert_eq!(piece["rows"].as_array().unwrap().len(), 23);
+            } else {
+                assert_eq!(piece["rows"][0].as_array().unwrap().len(), 16);
+                assert!(json!(receipt).get("by_column").is_none());
+            }
+            assert_eq!(receipt.by_column, fresh && accepted);
         }
     }
 }
 
 #[test]
 fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
-    let mut sums = rows(3500, 56);
+    let mut sums = rows(4200, 56);
     for (window, items) in &sums.windows {
         let types = items
             .iter()
-            .map(|(key, model, _)| (key.clone(), model.clone(), [i64::MAX as u64; 5]))
+            .enumerate()
+            .map(|(i, (key, model, _))| {
+                (key.clone(), model.clone(), [i64::MAX as u64 - i as u64; 5])
+            })
             .collect();
         sums.types.push((*window, types));
     }
+    let mut first = Receipt {
+        revision: 7,
+        by_column: true,
+        claude: true,
+        ..Default::default()
+    };
     let mut e = Example::new(|record| {
         record.window = None;
+        first.freeze(record, &sums, KEY, &info()).unwrap();
         record.units.insert(10, (7, sums));
     });
+    assert!(first.frozen.iter().map(|p| p.get().len()).sum::<usize>() > POST_BYTES);
     e.relay.live.as_mut().unwrap().token_types = true;
     e.run(false);
-    let posted: Vec<_> = e
-        .relay
-        .bodies
-        .iter()
-        .flat_map(|body| body["units"].as_array().unwrap())
-        .collect();
+    let mut posted = Vec::new();
+    let mut count = 0u64;
+    for body in &e.relay.bodies {
+        assert!(body["names"].is_array());
+        for piece in body["units"].as_array().unwrap() {
+            assert!(piece.to_string().len() <= PIECE_BYTES);
+            assert_eq!(piece["rows"].as_array().unwrap().len(), 23);
+            count += piece["rows"][0].as_u64().unwrap();
+        }
+        let mut packed = inline_names(body.clone());
+        posted.append(packed["units"].as_array_mut().unwrap());
+    }
     assert!(posted.len() > 1);
     assert_eq!(posted[0]["pieces"], posted.len());
     // Measured, with no start in it to divide; only the first piece says so.
-    assert_eq!(posted[0]["start_parts"], json!([]));
-    let mut count = 0;
-    for (i, piece) in posted.iter().enumerate() {
-        assert_eq!(piece.get("start_parts").is_some(), i == 0);
-        assert!(piece.to_string().len() <= PIECE_BYTES);
-        let rows = piece["rows"].as_array().unwrap();
-        assert!(rows.iter().all(|row| row.as_array().unwrap().len() == 22));
-        count += rows.len();
-    }
-    assert_eq!(count, 3500);
+    assert_eq!(posted[0]["start_parts"], json!([0]));
+    assert!(posted[1..].iter().all(|p| p.get("start_parts").is_none()));
+    assert_eq!(count, 4200);
 
-    let mut receipt = e.ack().windows.into_values().next().unwrap();
-    assert!(receipt.answered && receipt.token_types);
-    let path = scope_path(&e.dir, SOURCE, SCOPE);
-    let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
-        .unwrap()
-        .unwrap();
-    scope.load_shard(&path, shard_id(KEY)).unwrap();
-    let record = &scope.files[KEY].parse.counts[0];
-    receipt
-        .freeze(record, &record.units[&10].1, KEY, &scope.info)
-        .unwrap();
-    assert_eq!(receipt.frozen.len(), posted.len());
-    for (piece, rebuilt) in posted.iter().zip(&receipt.frozen) {
-        assert_eq!(piece.to_string(), rebuilt.get());
+    let receipt = e.ack().windows.into_values().next().unwrap();
+    assert!(receipt.answered && receipt.by_column);
+    assert_eq!(first.frozen.len(), posted.len());
+    for (rebuilt, original) in posted.iter().zip(&first.frozen) {
+        assert!(original.get().len() <= PIECE_BYTES);
+        assert_eq!(rebuilt.to_string(), original.get());
     }
 }
 
@@ -195,7 +213,7 @@ fn same_key_keeps_its_window_and_model_and_omits_all_zero_rows() {
             ],
         ),
     ];
-    let rows = json!(sums.wire_rows_with_types());
+    let rows = json!(sums.column_rows());
     let actual: Vec<_> = rows
         .as_array()
         .unwrap()
@@ -232,7 +250,9 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
         });
         e.relay.live.as_mut().unwrap().token_types = flag;
         e.run(false);
-        let first = e.relay.bodies[0]["units"].as_array().unwrap();
+        assert_eq!(e.relay.bodies[0].get("names").is_some(), flag);
+        let decoded = decode(&e.relay.bodies[0]);
+        let first = decoded["units"].as_array().unwrap();
         assert_eq!(first[0]["day"], "1970-01-10");
         if flag && counted {
             assert_eq!(first.len(), 1);
@@ -241,7 +261,10 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
         } else {
             assert_eq!(first.len(), 2);
             assert_eq!(first[1]["day"], "1970-01-11");
-            assert_eq!(first[1]["rows"][0].as_array().unwrap().len(), 16);
+            assert_eq!(
+                first[1]["rows"][0].as_array().unwrap().len(),
+                if flag { 17 } else { 16 }
+            );
             // The next shard save puts the changed legacy day back on the list.
             e.index.owed_windows.insert(SCOPE.into());
         }
@@ -255,12 +278,17 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
         e.run(false);
         e.run(false);
         assert_eq!(e.relay.bodies.len(), 2);
-        let units = e.relay.bodies[1]["units"].as_array().unwrap();
+        let decoded = decode(&e.relay.bodies[1]);
+        let units = decoded["units"].as_array().unwrap();
         assert_eq!(units.len(), 1);
         assert_eq!(units[0]["day"], "1970-01-11");
         let rows = units[0]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
-        let width = if flag && counted { 22 } else { 16 };
+        let width = match (flag, counted) {
+            (true, true) => 22,
+            (true, false) => 17,
+            (false, _) => 16,
+        };
         for row in rows {
             assert_eq!(row.as_array().unwrap().len(), width);
         }
@@ -300,13 +328,23 @@ fn older_same_day_hint_cannot_enable_token_types() {
     assert_eq!(e.relay.last_body, legacy.relay.last_body);
     e.relay.live.as_mut().unwrap().at = t + 3;
     e.run(false);
-    let row = &e.relay.bodies[1]["units"][0]["rows"][0];
+    assert!(e.relay.bodies[1]["names"].is_array());
+    let row = &decode(&e.relay.bodies[1])["units"][0]["rows"][0];
     assert_eq!(row.as_array().unwrap().len(), 22);
 }
 
 #[test]
 fn invalid_day_retries_only_when_the_shape_changes_on_the_same_build() {
-    let mut e = Example::new(closed_day);
+    for (rules, width) in [(TYPE_RULES, 22), (0, 17)] {
+        invalid_day_retry(rules, width);
+    }
+}
+
+fn invalid_day_retry(rules: u8, column_width: usize) {
+    let mut e = Example::new(|r| {
+        closed_day(r);
+        r.units.get_mut(&10).unwrap().1.type_rules = rules;
+    });
     for _ in 0..2 {
         e.relay
             .replies
@@ -318,8 +356,9 @@ fn invalid_day_retries_only_when_the_shape_changes_on_the_same_build() {
         assert_eq!(e.relay.bodies.len(), posts);
     }
     let mut revision = 0;
-    for (body, width) in e.relay.bodies.iter().zip([22, 16, 22]) {
-        let unit = &body["units"][0];
+    for (body, width) in e.relay.bodies.iter().zip([column_width, 16, column_width]) {
+        assert_eq!(body.get("names").is_some(), width == column_width);
+        let unit = &decode(body)["units"][0];
         assert_eq!(unit["rows"][0].as_array().unwrap().len(), width);
         let next = unit["revision"].as_u64().unwrap();
         assert!(next > revision);

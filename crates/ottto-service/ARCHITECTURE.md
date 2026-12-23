@@ -1008,26 +1008,29 @@ either order, and output a pass credited to what a reply wrote is not moved
 to thinking if the thinking count arrives in a later pass.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
-is a number: the lowest `TYPE_RULES` the server accepts (absent, zero or not
-a number: none). A fresh hint whose number is not above this build's
-`TYPE_RULES`, and a day counted under today's rules, select 22 cells
-for every row of the unit. If the open reply is unsettled, only its day
-waits when this shape is selected. Within a pass the receipt keeps one
-shape for all pieces, including those rebuilt from the shard. A later
-attempt chooses again under a higher wire revision.
-Changing the hint alone does not reopen an answered revision.
-After an invalid answer the same build tries the day again only in the other
-shape, when the server's flag has changed.
-After masking and merging, rows join on window start, key and model.
-The sender includes a row if either set of counts is nonzero. It always
-sends exact tokens and images, followed by the five totals in the order
-above, filling missing counts with zeros. This includes `not_placed`
-and output that no later request carried. Such a unit's
-first piece also carries `start_parts` (below), an empty list when no start
-in it could be divided. It is left out only when it is too long for the
-piece; the starts then stay whole.
-Otherwise the sender uses the original rows with nonzero ordinary counts, 16 cells plus images when
-nonzero, and omits the five totals.
+is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
+one through this build's rule number selects columns for the entire pass.
+Otherwise the original body stays byte for byte the same, with no `names`
+and only rows with nonzero ordinary counts, 16 cells plus images when nonzero.
+
+Each table by column is `[row count, column, ...]`. Equal cells share one
+value, other columns list one cell per row and an empty table is `[0]`.
+Pieces are split and packed with text inline. At assembly the sender
+replaces text cells with positions in one `names` list per body.
+Item tables always include exact tokens and images, giving 17 columns.
+Days counted under this build's rules have 22, adding the five totals
+in the order above. After masking and merging, rows join on window start,
+key and model. Either set of counts can keep a row, including `not_placed`
+and output no later request carried. Missing counts are zero.
+The first piece of such a day also carries `start_parts` (below), `[0]`
+when no start in it could be divided. It is left out only when it is too
+long for the piece; the starts then stay whole.
+
+Only a day due to send 22 columns waits for its open reply to settle.
+The receipt keeps the layout for all pieces, including those rebuilt from
+the shard. A later attempt chooses again under a higher wire revision.
+Changing the hint alone does not reopen an answered revision. After an
+invalid answer the same build retries only when the layout changes.
 
 The Codex reader weighs owned input items from the outer header or a
 verified replacement history until the first measured request. A file's

@@ -1,6 +1,7 @@
 //! Shared session-day POST fixtures, captured before compression.
 use super::*;
 use crate::context_counter::{CallStatus, Usage};
+use columns::tests::decode;
 
 const START: i64 = 1_797_501_600_000; // 2026-12-17
 const TODAY: i64 = START / DAY + 2;
@@ -192,15 +193,21 @@ fn session_day_lists_match_sender() {
     );
 }
 
-fn send_day(session: &str, sums: DaySums, token_types: bool) -> Example {
+fn send_days(
+    session: &str,
+    days: impl IntoIterator<Item = DaySums>,
+    token_types: bool,
+    skills_cache: bool,
+) -> Example {
     let mut example = Example::new(|r| {
         r.session = session.into();
         r.generation = 3_703_478_580_823_859_201;
-        r.units = BTreeMap::from([(sums.day, (7, sums))]);
+        r.units = days.into_iter().map(|sums| (sums.day, (7, sums))).collect();
     });
     example.now = OffsetDateTime::from_unix_timestamp(TODAY * 86400).unwrap();
     example.relay.live = Some(Hint {
         token_types,
+        skills_cache,
         ..hint("a", TODAY)
     });
     example.pass(false);
@@ -209,7 +216,7 @@ fn send_day(session: &str, sums: DaySums, token_types: bool) -> Example {
 }
 
 #[test]
-fn saved_types_leave_original_post_bytes_unchanged_without_both_conditions() {
+fn saved_types_leave_original_post_bytes_unchanged_without_permission() {
     let mut window = Window::default();
     whole(&mut window);
     window.close();
@@ -240,8 +247,8 @@ fn saved_types_leave_original_post_bytes_unchanged_without_both_conditions() {
     assert!(!mixed.counted_by_type());
     sums.merge(&measured);
     assert!(sums.counted_by_type());
-    for (day, flag) in [(sums, false), (mixed, true)] {
-        let mut example = send_day("whole", day, flag);
+    for day in [sums, mixed] {
+        let mut example = send_days("whole", [day], false, false);
         assert_eq!(example.relay.last_body.as_slice(), expected);
         example.relay.live.as_mut().unwrap().token_types = true;
         example.pass(false);
@@ -250,15 +257,51 @@ fn saved_types_leave_original_post_bytes_unchanged_without_both_conditions() {
 }
 
 #[test]
+fn other_rules_keep_only_ordinary_rows_and_always_include_images() {
+    let mut window = Window::default();
+    whole(&mut window);
+    window.close();
+    let mut sums = window.drain().pop().unwrap();
+    sums.types.push((
+        START,
+        vec![(Key::part("reply_text"), None, [0, 0, 0, 0, 7])],
+    ));
+    let mut expected = json!(sums.wire_rows());
+    for row in expected.as_array_mut().unwrap() {
+        row.as_array_mut().unwrap().resize(17, json!(0));
+    }
+    for rules in [0, TYPE_RULES + 1] {
+        sums.type_rules = rules;
+        let example = send_days("whole", [sums.clone()], true, false);
+        let body = &example.relay.bodies[0];
+        assert!(body["names"].is_array());
+        assert_eq!(decode(body)["units"][0]["rows"], expected);
+    }
+}
+
+#[test]
 fn token_types_match_shared_body_including_uncarried_output_and_unplaced_input() {
     let mut window = Window::default();
-    window.reply_starts(Some(START), Some("model-a"));
+    measured(&mut window, START - DAY, "model-a", 30);
+    window.cache_change(crate::context_counter::CacheChange::Tools, Some(10));
+    window.close();
+    let mut ordinary = window.drain().pop().unwrap();
+    ordinary.type_rules = 0;
+
+    let mut window = Window::default();
+    split(&mut window);
+    window.close();
+    let mut divided = window.drain().pop().unwrap();
+    divided.type_rules = 0;
+
+    let mut window = Window::default();
+    window.reply_starts(Some(START + DAY), Some("model-a"));
     window.measured(Usage {
         types: Some([10, 20, 30, 40]),
         ..Default::default()
     });
     // No item explains the ten added tokens. Nothing carries the final reply.
-    window.reply_starts(Some(START + 1000), Some("model-a"));
+    window.reply_starts(Some(START + DAY + 1000), Some("model-a"));
     window.measured(Usage {
         types: Some([100, 0, 0, 10]),
         output: Some(17),
@@ -266,16 +309,40 @@ fn token_types_match_shared_body_including_uncarried_output_and_unplaced_input()
     });
     window.tool_result([(read_key("other"), 0)], CallStatus::Ok, None, false, 1);
     window.close();
-    let example = send_day("token-types", window.drain().pop().unwrap(), true);
+    let counted = window.drain().pop().unwrap();
+    let days = [ordinary, divided, counted];
+    let expected_rows: Vec<_> = days.iter().map(|sums| json!(sums.column_rows())).collect();
+    let example = send_days("token-types", days, true, true);
     let expected = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/fixtures/context_counter/bodies/token_types.json"
     ));
-    assert_eq!(example.relay.last_body.as_slice(), expected);
-    let rows = example.relay.bodies[0]["units"][0]["rows"]
-        .as_array()
-        .unwrap();
-    assert_eq!(rows.len(), 4);
-    assert!(rows.iter().all(|row| row.as_array().unwrap().len() == 22));
-    assert!(example.ack().windows.values().next().unwrap().token_types);
+    let actual = &example.relay.last_body;
+    assert_eq!(actual.len(), expected.len());
+    if let Some(index) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+        panic!("column body differs at byte {index}");
+    }
+
+    let decoded = decode(&example.relay.bodies[0]);
+    let units = decoded["units"].as_array().unwrap();
+    assert_eq!(units.len(), 4);
+    assert_eq!(units[0]["rows"], expected_rows[0]);
+    assert_eq!(
+        units[0]["cache_changes"],
+        json!([["tools_changed", 1, 10, 0]])
+    );
+    assert_eq!(units[1]["tools"], json!([["Read", 600, 1]]));
+    assert_eq!(units[1]["cache_changes"], json!([]));
+    assert_eq!(units[1]["rows"].as_array().unwrap().len(), 5000);
+    assert!(units[2].get("tools").is_none() && units[2].get("cache_changes").is_none());
+    let split_rows = expected_rows[1].as_array().unwrap();
+    assert_eq!(units[1]["rows"].as_array().unwrap(), &split_rows[..5000]);
+    assert_eq!(units[2]["rows"].as_array().unwrap(), &split_rows[5000..]);
+    assert_eq!(units[3]["rows"], expected_rows[2]);
+    // Only the day counted by type says that it looked for starts to divide.
+    assert!(units[..3].iter().all(|u| u.get("start_parts").is_none()));
+    assert_eq!(units[3]["start_parts"], json!([]));
+    assert_eq!(units[3]["rows"][1][20], 10);
+    assert_eq!(units[3]["rows"][3][21], 17);
+    assert!(example.ack().windows.values().all(|r| r.by_column));
 }

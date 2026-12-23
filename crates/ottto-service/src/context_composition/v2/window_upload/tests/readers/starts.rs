@@ -363,18 +363,18 @@ fn parts_too_long_for_a_piece_leave_the_opening() {
     let sums = &record.units[&10].1;
     let first = |record: &Record| {
         let receipt = Receipt {
-            token_types: true,
+            by_column: true,
             ..Default::default()
         };
         let (_, mut pieces) = receipt.pieces(record, sums, "key", &info()).unwrap();
         json!(pieces.next().unwrap())
     };
     let openings = |piece: &Value| {
-        let rows = piece["rows"].as_array().unwrap();
-        rows.iter().filter(|row| row[0] == "opening").count()
+        let kinds = piece["rows"][1].as_array().unwrap();
+        kinds.iter().filter(|kind| *kind == "opening").count()
     };
     let divided = first(&record);
-    assert!(!divided["start_parts"].as_array().unwrap().is_empty());
+    assert!(divided["start_parts"][0].as_u64().unwrap() > 0);
     assert_eq!(openings(&divided), 0);
     let mut long = record.clone();
     long.starts.lengthen_names(PIECE_BYTES);
