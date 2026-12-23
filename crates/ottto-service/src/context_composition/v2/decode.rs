@@ -214,6 +214,8 @@ pub(super) struct ClaudeLine<'a> {
     pub(super) tool_use_result: Raw<'a>,
     #[serde(borrow)]
     pub(super) shape: Raw<'a>,
+    #[serde(rename = "requestRef", borrow)]
+    pub(super) request_ref: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]

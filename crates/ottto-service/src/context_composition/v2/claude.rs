@@ -19,6 +19,7 @@ use super::decode::{
     OutputDetailsView, PermissionView, Raw, Rendering, UsageView, Visible,
 };
 use super::file::{result_key, LineSink, Source};
+use super::window_start::claude::{At, Reply};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
@@ -372,6 +373,67 @@ fn skill_result(
 }
 
 /// Handle one Claude Code line.
+/// Indexes an owned line for the window start that may use it.
+fn start_line(
+    out: &LineSink,
+    state: &mut ParseState,
+    (kind, text): (&str, &str),
+    author: Author,
+    labels: Option<bool>,
+    (compacted, copied): (bool, bool),
+) {
+    let Some(at) = out.place.as_ref().map(|place| place.at) else {
+        return;
+    };
+    let cwd = state.cwd.as_deref().map(Path::new);
+    let ctx = out.ctx(state, cwd, state.has_rendered, author);
+    let Some((starts, window)) = out.start_counter(&mut state.counts, copied) else {
+        return;
+    };
+    if compacted {
+        starts.claude().open(true);
+    } else if state.own_lines == 1 && window.is_some_and(|w| !w.divides_next()) {
+        // Only a window read from its file's first own line has all of it.
+        starts.claude().open(false);
+    }
+    if starts.reads_line(kind) {
+        starts.claude().line(at, text, &ctx, labels);
+    }
+}
+
+/// Divides the window start its first measured reply answers.
+fn start_reply(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    request: Raw,
+    author: Author,
+    labels: bool,
+) {
+    let cwd = state.cwd.as_deref().map(Path::new);
+    let ctx = out.ctx(state, cwd, state.has_rendered, author);
+    let Some((starts, Some(window))) = out.start_counter(&mut state.counts, false) else {
+        return;
+    };
+    let request = request.str();
+    let reply = Reply {
+        request: request.as_deref().unwrap_or(""),
+        measured_input: 0,
+        ctx,
+        images: ImageRule::claude(window.model()),
+        labels,
+    };
+    if let Some(place) = &mut out.place {
+        // A request's lines are earlier in the file, each read at most twice:
+        // for its own text and for the fields that cut another line's text.
+        let mut left = 2 * place.at.offset;
+        let read = |at: At| {
+            left = left.checked_sub(at.len)?;
+            place.read(at)
+        };
+        starts.replied(window, reply, read, |raw| out.names.instruction_path(raw));
+    }
+}
+
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     if claude_never_counted(line) {
         out.stats.prefix_skipped += 1;
@@ -480,6 +542,20 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         out.compacted(state, copied, pre_tokens, ts_ms);
     }
 
+    let author = if state.agent_author || view.is_sidechain.bool() == Some(true) {
+        Author::Agent
+    } else {
+        Author::You
+    };
+    start_line(
+        out,
+        state,
+        (line_type, text),
+        author,
+        ts.map(|_| labels),
+        (compacted, copied),
+    );
+
     let reply = window && line_type == "assistant";
     let mut new_request = false;
     let suspect;
@@ -515,6 +591,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if let Some(usage) = message.as_ref().and_then(|m| usage(m.usage)) {
                 w.measured(usage);
             }
+            start_reply(out, state, view.request_ref, author, labels);
         }
     } else {
         suspect = out.replay.line(ts_secs.filter(|_| !copied), false);
@@ -525,11 +602,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     if reply && let Some(message) = &message {
         cache_change(out, state, line, message);
     }
-    let author = if state.agent_author || view.is_sidechain.bool() == Some(true) {
-        Author::Agent
-    } else {
-        Author::You
-    };
     let cwd = state.cwd.clone();
     let ctx = out.ctx(
         state,

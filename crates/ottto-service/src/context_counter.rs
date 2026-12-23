@@ -849,6 +849,10 @@ impl Window {
         self.start
     }
 
+    pub(crate) fn past_first_request(&self) -> bool {
+        self.requests > 1
+    }
+
     pub(crate) fn opening_input(&self) -> Option<u64> {
         self.last_input
             .filter(|_| self.requests == 1 && self.measured && !self.repeated)

@@ -1028,10 +1028,9 @@ Days counted under this build's rules have 22, adding the five totals
 in the order above. After masking and merging, rows join on window start,
 key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
-For Codex days with 22-column rows, the first piece also carries
-`start_parts`, with `[0]` when no start could be divided. If the table
-would exceed the piece size limit, the sender omits it and keeps the
-openings whole. Claude Code always sends whole openings without this table.
+The first piece of such a day also carries `start_parts` (below), `[0]`
+when no start in it could be divided. It is left out only when it is too
+long for the piece; the starts then stay whole.
 
 Only a day due to send 22 columns waits for its open reply to settle, and
 for two days at most: then it is sent short of the output no item took.
@@ -1050,13 +1049,21 @@ Closing a window drops pending evidence. Places remain while that window
 is open or a retained day still names it. Label withdrawal masks names in
 both pending and fitted parts.
 
+The Claude Code reader instead indexes the client's own log of a request:
+its shape (system text and tools), each message body and the request that
+names them. The file's count record keeps, by hash, only their places in the
+file, and only while a window waits for its first reply; shapes stay for the
+file, because a request after a compaction can use an earlier one. The first
+measured reply reads that one request's lines again by place, weighs them
+and drops the index. Neither the index nor a checkpoint holds text.
+
 Dividing happens on a unit's sums when its rows are made for sending
 (`window_start/unit.rs`). Each start's `opening` row becomes one row per
 group (`start_*` for a file's first window, `restart_*` after a compaction)
 and `by_you` for a first typed message, and the parts of a group add up to
-its row for each token type. If evidence is incomplete, any weight is
-unknown or zero, or the total differs from the measurement by 10% or more,
-the start keeps its one `opening` row and sends no parts.
+its row for each token type. A start whose request is not in the file, that
+holds a block with no known weight, or whose parts miss the measured size by
+10% or more keeps its one `opening` row and sends no parts.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through

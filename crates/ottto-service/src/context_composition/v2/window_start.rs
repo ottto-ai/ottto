@@ -4,6 +4,7 @@ use crate::composition_kinds::{names, split_tokens, Part};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub(super) mod claude;
 pub(super) mod codex;
 mod saved;
 mod unit;
@@ -27,12 +28,15 @@ pub(super) enum Kind {
     KeptImages,
     KeptToolResults,
     KeptMessages,
+    KeptSkill,
+    KeptFiles,
     Instructions,
     InstructionsUser,
     Hooks,
     Memory,
     PluginNotice,
     Skill,
+    Agent,
     ServerListed,
     ToolListed,
     ServerInstructions,
@@ -72,6 +76,22 @@ fn identifier(word: &str) -> bool {
         && (word.chars()).all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
 }
 
+/// Which names a unit's parts may carry.
+#[derive(Clone, Copy, Default)]
+pub(super) struct NameRules {
+    /// Readable labels: every name needs them.
+    pub(super) labels: bool,
+    /// The folder names setting, sent as on: also needed for the path of an
+    /// instruction file.
+    pub(super) paths: bool,
+}
+
+impl NameRules {
+    fn allow(self, kind: Kind) -> bool {
+        self.labels && (self.paths || kind != Kind::Instructions)
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Parts(Vec<(Key, u64)>);
 
@@ -92,9 +112,11 @@ impl Parts {
                 .sum::<usize>()
     }
 
-    fn hide_names(&mut self) {
+    fn hide_names(&mut self, names: NameRules) {
         for (key, _) in &mut self.0 {
-            if let Key::Start(_, _, name) = key {
+            if let Key::Start(_, kind, name) = key
+                && !names.allow(*kind)
+            {
                 *name = None;
             }
         }
@@ -156,8 +178,8 @@ impl Places {
         *names.next().unwrap() = "n".repeat(bytes).into();
     }
 
-    pub(super) fn hide_names(&mut self) {
-        self.0.hide_names();
+    pub(super) fn hide_names(&mut self, names: NameRules) {
+        self.0.hide_names(names);
     }
 
     /// One day and model. Only the slice containing the first request owns
