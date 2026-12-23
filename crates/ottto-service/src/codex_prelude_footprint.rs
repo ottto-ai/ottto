@@ -1447,11 +1447,9 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
         &account,
     );
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+    // Once the account check has failed nothing more goes.
+    let candidates = account.until_stopped(deadline, candidates);
     for (prelude, workspace, codex_home, skill_tokens, shared_root) in candidates {
-        // Once the account check has failed nothing more goes.
-        if Instant::now() >= deadline || account.stopped() {
-            break;
-        }
         let mut request = build_request(RequestInputs {
             login: enabled.map(|hint| login::Capture {
                 folders: &folders,

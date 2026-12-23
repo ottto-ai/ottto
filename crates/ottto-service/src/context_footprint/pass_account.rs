@@ -111,9 +111,21 @@ impl PassAccount {
         self.still_signed_in_and(|| true)
     }
 
-    /// Whether a check has failed: the pass has nothing more to send.
-    pub(crate) fn stopped(&self) -> bool {
-        self.left.load(Ordering::Acquire)
+    /// `items` one by one, until `deadline` or until a check of this pass has
+    /// failed: from then on the pass has nothing more to send, so it takes no
+    /// further item.
+    pub(crate) fn until_stopped<'a, I>(
+        &'a self,
+        deadline: std::time::Instant,
+        items: I,
+    ) -> impl Iterator<Item = I::Item> + 'a
+    where
+        I: IntoIterator,
+        I::IntoIter: 'a,
+    {
+        let goes_on =
+            move || std::time::Instant::now() < deadline && !self.left.load(Ordering::Acquire);
+        items.into_iter().take_while(move |_| goes_on())
     }
 
     /// As [`Self::still_signed_in`], with the caller's own `reads` made before

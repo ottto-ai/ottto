@@ -602,3 +602,40 @@ fn an_account_change_during_a_pass_stops_its_uploads() {
         }
     }
 }
+
+/// [regress] After a pass's account check had failed, the pass still went on
+/// to every remaining folder (for Claude Code it started a read in each),
+/// though nothing of them could be sent. Both passes now take their folders
+/// through `until_stopped`: once a check has failed, or the pass's time is
+/// up, no further folder is taken.
+#[test]
+#[serial_test::serial]
+fn a_pass_takes_no_further_folder_after_its_account_check_failed() {
+    let mac = Mac::new("further");
+    let device = mac.sign_in("a", None);
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(600);
+
+    // Signed in throughout: every folder is taken.
+    let account = mac.pass(&device);
+    let mut taken = Vec::new();
+    for folder in account.until_stopped(later, 1..=3) {
+        taken.push((folder, account.still_signed_in()));
+    }
+    assert_eq!(taken, [(1, true), (2, true), (3, true)]);
+
+    // Another account signs in while the second folder is worked on.
+    let account = mac.pass(&device);
+    let mut taken = Vec::new();
+    for folder in account.until_stopped(later, 1..=3) {
+        if folder == 2 {
+            mac.sign_in("b", Some(mac.noon(0)));
+        }
+        taken.push((folder, account.still_signed_in()));
+    }
+    assert_eq!(taken, [(1, true), (2, false)]);
+
+    // A pass whose time is up takes none.
+    let account = mac.pass(&mac.files_of("a"));
+    let now = std::time::Instant::now();
+    assert_eq!(account.until_stopped(now, 1..=3).count(), 0);
+}
