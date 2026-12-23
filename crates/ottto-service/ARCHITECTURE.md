@@ -970,8 +970,12 @@ that order, in the order a provider charges a prompt, so for one request the
 keys of a type add up to the record's number. One charge waits on the
 window until the next request, a compaction or settlement. At the end of a
 pass a finished reply with an item or only thinking can settle immediately.
-Usage lines of a pending reply can raise its numbers. A decrease cancels
-the charge. The last usage line supplies its day. Ordinary counts still
+Usage lines of a pending reply can raise its numbers. They are compared in
+the order of their own times, as the cost reader compares them: a lower line
+written again at the charge's time or before it changes nothing. A decrease
+at a later time, a higher line dated before the charge, or two lines of one
+time that disagree cancel the charge. Without both times the written order
+decides. The line with the latest time supplies the day. Ordinary counts still
 use the original request day and include requests declined for type totals.
 
 Claude Code uses the cost reader's reply key and usage fields. Each file

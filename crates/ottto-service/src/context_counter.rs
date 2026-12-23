@@ -6,6 +6,7 @@
 
 use serde::ser::{SerializeTuple, Serializer};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::mem::{size_of, take};
 
@@ -468,6 +469,13 @@ impl Charge {
     fn input(&self) -> u64 {
         self.types.into_iter().fold(0, u64::saturating_add)
     }
+
+    /// No counter is lower than in `other`.
+    fn covers(&self, other: &Self) -> bool {
+        self.output >= other.output
+            && self.thinking >= other.thinking
+            && self.types.into_iter().zip(other.types).all(|(a, b)| a >= b)
+    }
 }
 
 /// What the transcript itself says about how a call ended. Nothing is
@@ -906,18 +914,25 @@ impl Window {
         }
     }
 
-    /// A later usage line can refine a waiting charge. A falling counter
-    /// conflicts with the earlier observation and cancels this charge.
+    /// A later usage line can refine a waiting charge. The cost reader
+    /// puts a reply's lines in the order of their own times before it
+    /// compares them, so a line written again at the charge's time or
+    /// before it may be lower and changes nothing. A counter that falls at
+    /// a later time, or two lines that disagree, cancel this charge.
     pub(crate) fn recharged(&mut self, charge: Charge) {
         self.disown_types();
         let Some(old) = self.charge.take() else {
             return;
         };
-        if old.output <= charge.output
-            && old.thinking <= charge.thinking
-            && old.types.into_iter().zip(charge.types).all(|(a, b)| a <= b)
-        {
+        let time = match (old.at, charge.at) {
+            (Some(old), Some(new)) => new.cmp(&old),
+            // Without both times only the written order is left.
+            _ => Ordering::Greater,
+        };
+        if time != Ordering::Less && charge.covers(&old) {
             self.keep_charge(charge);
+        } else if time != Ordering::Greater && old.covers(&charge) {
+            self.charge = Some(old);
         }
     }
 

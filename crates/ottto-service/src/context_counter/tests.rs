@@ -1114,6 +1114,46 @@ fn thinking_reported_late_never_credits_more_than_the_output() {
 }
 
 #[test]
+fn a_line_written_again_is_compared_in_the_order_of_its_own_time() {
+    let charge = |at, output, thinking| Charge {
+        types: [0, 0, 0, 10],
+        output,
+        thinking,
+        done: false,
+        at: Some(at),
+    };
+    // What waits after a first line at time 5 and then `next`.
+    let after = |next: Charge| {
+        let mut w = Window::default();
+        w.reply_starts(Some(1), None);
+        let usage = Usage {
+            input: Some(10),
+            output: Some(100),
+            thinking: Some(60),
+        };
+        w.measured_with_charge(usage, Some(charge(5, 100, 60)));
+        w.recharged(next);
+        w.charge.as_ref().map(|c| (c.at, c.output, c.thinking))
+    };
+    let unchanged = Some((Some(5), 100, 60));
+    // Lower at the same time or before it changes nothing.
+    assert_eq!(after(charge(5, 100, 0)), unchanged);
+    assert_eq!(after(charge(4, 40, 0)), unchanged);
+    // Higher at the same time or later replaces it.
+    assert_eq!(after(charge(5, 120, 60)), Some((Some(5), 120, 60)));
+    assert_eq!(after(charge(6, 120, 80)), Some((Some(6), 120, 80)));
+    // A fall at a later time, a higher line before it, and two lines of
+    // one time that disagree each cancel the charge.
+    assert_eq!(after(charge(6, 100, 0)), None);
+    assert_eq!(after(charge(4, 120, 60)), None);
+    assert_eq!(after(charge(5, 120, 0)), None);
+    // Without a time only the written order is left.
+    let mut untimed = charge(5, 100, 0);
+    untimed.at = None;
+    assert_eq!(after(untimed), None);
+}
+
+#[test]
 fn each_request_says_where_its_types_cut_the_start() {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);

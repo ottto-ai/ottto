@@ -37,6 +37,10 @@ fn cases() -> Vec<Case> {
     last["message"]["usage"]["reasoning_output_tokens"] = json!(60);
     let mut down = first.clone();
     down["message"]["usage"]["reasoning_output_tokens"] = json!(60);
+    // Lines of one reply written again with lower numbers, at their own times.
+    let mut early = assistant("a", "10:00:00", 0, 100, 40);
+    early["message"]["stop_reason"] = Value::Null;
+    let plain = assistant("a", "10:00:01", 0, 100, 100);
     let mut midnight = assistant("a", "23:59:58", 0, 100, 9);
     midnight["message"]["stop_reason"] = Value::Null;
     let mut next = assistant("a", "00:00:02", 0, 100, 9);
@@ -78,11 +82,30 @@ fn cases() -> Vec<Case> {
                 assistant("b", "11:00:00", 100, 10, 3),
             ],
         ),
-        claude("late", vec![first, last]),
+        claude("late", vec![first.clone(), last.clone()]),
         claude(
-            "decrease",
-            vec![down, assistant("a", "10:00:01", 0, 100, 100)],
+            "rewritten",
+            vec![first.clone(), last.clone(), plain.clone()],
         ),
+        claude(
+            "rewritten early",
+            vec![first.clone(), last.clone(), early, plain.clone()],
+        ),
+        claude(
+            "rewritten later",
+            vec![
+                first.clone(),
+                last,
+                assistant("b", "10:00:10", 100, 10, 3),
+                plain.clone(),
+            ],
+        ),
+        claude("rewritten open", vec![down.clone(), first]),
+        claude(
+            "disagree",
+            vec![down.clone(), assistant("a", "10:00:00", 0, 100, 120)],
+        ),
+        claude("decrease", vec![down, plain]),
         claude(
             "synthetic",
             vec![
@@ -481,7 +504,7 @@ fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
                 assert_eq!(*full, [100, 0, 110, 0, 8]);
                 *full = [0, 0, 100, 0, 5];
             }
-            "late" => {
+            "late" | "rewritten" | "rewritten early" | "rewritten open" => {
                 assert_eq!(part("thinking")[4], 60);
                 assert_eq!(part("reply_text")[4], 40);
             }
@@ -500,9 +523,13 @@ fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
                 assert_eq!(*full, [0, 0, 0, 400000, 0]);
                 *full = [0, 0, 0, 200000, 0];
             }
-            "thread" | "missing" | "outside" | "closed" | "inside" | "decrease" => {
+            "thread" | "missing" | "outside" | "closed" | "inside" | "decrease" | "disagree" => {
                 assert!(actual.is_empty())
             }
+            "rewritten later" => assert_eq!(
+                actual.values().copied().collect::<Vec<_>>(),
+                [[100, 0, 110, 0, 103]]
+            ),
             "synthetic" => assert_eq!(
                 actual.values().copied().collect::<Vec<_>>(),
                 [[0, 0, 100, 0, 5]]
