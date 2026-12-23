@@ -408,8 +408,9 @@ fn release_retired_sets(tx: &mut dyn Transaction, h: &Header, kind: &str) -> Res
         else {
             continue;
         };
-        if retired_value(interning::read(tx, class, set))?.is_some() {
-            tx.adjust_refs(&key, -(count.min(refs) as i64))?;
+        // A count already below this row's own share may belong to a live row.
+        if count <= refs && retired_value(interning::read(tx, class, set))?.is_some() {
+            tx.adjust_refs(&key, -(count as i64))?;
         }
     }
     Ok(())

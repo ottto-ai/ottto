@@ -1993,6 +1993,32 @@ fn retired_witness_releases_valid_sets_beside_invalid_and_live_references() {
 }
 
 #[test]
+fn retired_witness_keeps_a_set_counted_below_its_own_share() {
+    let (_scratch, mut db) = Scratch::store();
+    let mut tx = db.begin(TxnMode::Write).unwrap();
+    let (set, _) =
+        interning::resolve(&mut tx, "requests", &serde_json::json!(["undercounted"])).unwrap();
+    let key = mapper::key("proof.usage", "synthetic-witness", 1).unwrap();
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "legacy_excluded_request_id_hashes": {
+            "a": {"$request_set":set},
+            "b": {"$request_set":set}
+        }
+    }))
+    .unwrap();
+    tx.put(RowInput {
+        key: &key,
+        fixed: &Fixed::None,
+        value_version: 1,
+        value: &raw,
+    })
+    .unwrap();
+    mapper::remove(&mut tx, &key).unwrap();
+    assert!(tx.get(&key).unwrap().is_none());
+    assert_eq!(set_refs(&mut tx, &RowKey::RequestSet(set)), Some(1));
+}
+
+#[test]
 fn removing_a_live_census_row_still_requires_valid_references() {
     let (_scratch, mut db) = Scratch::store();
     let mut tx = db.begin(TxnMode::Write).unwrap();
