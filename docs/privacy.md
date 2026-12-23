@@ -860,6 +860,17 @@ setting, exclude the account signed in to Codex's default sign-in there, or
 create `~/Library/Application Support/Ottto/codex-daily-aggregates-disabled` to
 stop reads on this Mac.
 
+Claude plan limits: the daemon reads the access token of each Claude Code login
+it collects from, and sends it only to Anthropic, at `api.anthropic.com`. The
+usage request (`/api/oauth/usage`) reads that login's plan limits. The profile
+request (`/api/oauth/profile`) checks which account the token belongs to, and
+runs only when the local Claude files disagree about the account; the daemon
+keeps only one-way hashes of the account and organization ids from its answer.
+The token is never stored, logged or sent to Ottto, and an expired token is not
+sent. Turning off **Keep my Claude accounts signed in** stops the scheduled
+requests; **Refresh limits**, setup and account checks still make them. Details:
+[How Ottto sees your Claude accounts](claude-accounts.md).
+
 Claude Code runs started by the daemon: while **Keep my Claude accounts signed
 in** is on (it is on until you turn it off), when a Claude login's access token
 is within five minutes of expiring or has expired, the daemon runs
