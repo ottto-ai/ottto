@@ -1,3 +1,4 @@
+mod claude_advisor_transcript_tests;
 mod job_template;
 mod source_registration;
 mod title_sources;
