@@ -4611,6 +4611,7 @@ mod details;
 mod fixture_readings;
 mod full_reads;
 mod line_reads;
+mod recount;
 mod runs;
 mod send_check;
 mod upload_policy_tests;

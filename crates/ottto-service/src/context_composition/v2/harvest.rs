@@ -76,6 +76,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 mod client_uploader;
 mod commit;
+pub(super) mod recount;
 use client_uploader::ClientUploader;
 use commit::run_source_inner;
 

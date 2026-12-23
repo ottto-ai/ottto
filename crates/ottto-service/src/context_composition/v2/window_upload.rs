@@ -589,7 +589,7 @@ fn clock_temp(name: &str) -> bool {
 }
 
 // A dangling link is unreadable, not absent.
-fn absent(path: &Path) -> bool {
+pub(super) fn absent(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
@@ -1059,10 +1059,18 @@ pub(super) fn heap(records: &[Record]) -> usize {
     bytes
 }
 
-fn generation(last: &mut u64, now: u64) -> Option<u64> {
+pub(super) const GENERATION_RANDOM_BITS: u32 = 21;
+
+// A recount can reserve this lower bound on a copy of the clock before reading.
+pub(super) fn next_generation(last: &mut u64, now: u64) -> Option<u64> {
     *last = now.max(last.checked_add(1)?);
-    let random = getrandom::u64().ok()? >> 43;
-    (*last < 1 << 42).then_some((*last << 21) | random)
+    (*last < 1 << 42).then_some(*last << GENERATION_RANDOM_BITS)
+}
+
+fn generation(last: &mut u64, now: u64) -> Option<u64> {
+    let base = next_generation(last, now)?;
+    let random = getrandom::u64().ok()? >> (u64::BITS - GENERATION_RANDOM_BITS);
+    Some(base | random)
 }
 
 pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool {

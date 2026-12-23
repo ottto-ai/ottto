@@ -18,8 +18,8 @@ use super::super::{COPIED_SLACK_SECS, FORGET_MISSING_DAYS, PARSER_VERSION, STATE
 use super::tests;
 use super::{
     cancel_grant, find_scope, finish, grant, index_path, larger_copy, opening_verdict_pending,
-    retire_install_backlog, scope_retired, thread_cpu_micros, tidy_index, walk, Found, Mode, Run,
-    Scoping, SourceStats,
+    recount, retire_install_backlog, scope_retired, thread_cpu_micros, tidy_index, walk, Found,
+    Mode, Run, Scoping, SourceStats,
 };
 use crate::composition_kinds::GitRootCache;
 use anyhow::Result;
@@ -298,6 +298,17 @@ pub(super) fn run_source_inner(
         Ok(Some(index)) if valid => index,
         _ => Index::new(now_secs),
     };
+    // Only a first install needs the journal to be durable before its witness.
+    match recount::begin(&run.state_dir, source, first_run, &mut index) {
+        Ok(bytes) => stats.state_bytes += bytes,
+        Err(_) => {
+            stats.scan_errors += 1;
+            if first_run {
+                finish(&mut stats, started, cpu_started);
+                return stats;
+            }
+        }
+    }
     if agent_reset {
         stats.bad_state += 1;
         stats.agent_resets += 1;
