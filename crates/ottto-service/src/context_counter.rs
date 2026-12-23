@@ -845,7 +845,8 @@ pub(crate) struct Window {
     /// The open request may repeat an earlier one: its size opens no start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     may_repeat: bool,
-    /// A compaction opened this window. Absent in older checkpoints.
+    /// A compaction opened this window, and no reply is counted as the first
+    /// after it yet. Absent in older checkpoints.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     after_compaction: bool,
 }
@@ -897,9 +898,11 @@ impl Window {
     }
 
     pub(crate) fn cache_change(&mut self, kind: CacheChange, tokens: Option<u64>) {
-        // The first reply after a compaction misses the cache because its
-        // prompt is new, whatever the reported reason.
-        let kind = if self.after_compaction && self.requests <= 1 {
+        // A compaction replaces the prompt: its first reply is counted apart,
+        // whatever the reported reason, and only one reply can be the first.
+        // Zero requests: see below.
+        let first = self.requests <= 1 && std::mem::take(&mut self.after_compaction);
+        let kind = if first {
             CacheChange::AfterCompaction
         } else {
             kind

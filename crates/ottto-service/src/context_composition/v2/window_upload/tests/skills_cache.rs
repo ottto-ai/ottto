@@ -207,6 +207,17 @@ fn the_first_reply_after_a_compaction_is_counted_apart() {
         assert_eq!(serde_json::from_value::<DaySums>(saved).unwrap(), sums);
     }
 
+    // Two replies under one message id: only one can be the first.
+    let mut twin = lines[2].clone();
+    twin["requestId"] = json!("another");
+    let mut twins = lines.clone();
+    twins[3] = twin;
+    for chunked in [false, true] {
+        let (_, sums) = counter(&twins, chunked, None);
+        assert_eq!(sums.after_compaction, Some((1, 2000, 0)));
+        assert_eq!(sums.cache.len(), 3);
+    }
+
     // The compaction of a copied history opened no window here.
     lines[1] = inherited(boundary());
     let (_, sums) = counter(&lines, true, None);
@@ -220,6 +231,47 @@ fn the_first_reply_after_a_compaction_is_counted_apart() {
     let (_, sums) = counter(&lines, true, None);
     assert_eq!(sums.after_compaction, None);
     assert_eq!(sums.cache.len(), 2);
+}
+
+#[test]
+fn the_compaction_type_is_the_last_row_of_the_column_layout() {
+    let mut first = change("z", "tools_changed", 9);
+    first["message"]["diagnostics"]["cache_miss_reason"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_missed_input_tokens");
+    let lines = [
+        boundary(),
+        first,
+        change("t", "tools_changed", 4),
+        change("s", "system_changed", 3),
+        change("m", "model_changed", 2),
+        change("a", "messages_changed", 1),
+    ];
+    let (_, sums) = counter(&lines, true, None);
+    let (_, state) = counted();
+    for skills_cache in [true, false] {
+        let mut receipt = Receipt {
+            revision: 7,
+            claude: true,
+            by_column: true,
+            skills_cache,
+            ..Default::default()
+        };
+        receipt
+            .freeze(&state.counts[0], &sums, KEY, &info())
+            .unwrap();
+        let unit: Value = serde_json::from_str(receipt.frozen[0].get()).unwrap();
+        let types = [
+            "messages_changed",
+            "model_changed",
+            "system_changed",
+            "tools_changed",
+            "after_compaction",
+        ];
+        let sent = json!([5, types, 1, [1, 2, 3, 4, 0], [0, 0, 0, 0, 1]]);
+        assert_eq!(unit.get("cache_changes"), skills_cache.then_some(&sent));
+    }
 }
 
 #[test]
@@ -810,6 +862,8 @@ fn a_skill_loaded_without_a_call_is_named_by_its_folder() {
         ("/work/app/web/.claude/skills/demo", None),
         ("/home/me/.claude/plugins/cache/p/1.0/skills/demo", None),
         ("/tmp/bundled-skills/2.1/ab12/demo", None),
+        ("/work/app/bundled-skills/web/.claude/skills/review", None),
+        ("/work/app/bundled-skills/web/x/review", None),
         ("/work/app/.claude/skills/bearer token", None),
     ] {
         assert_eq!(
@@ -818,6 +872,8 @@ fn a_skill_loaded_without_a_call_is_named_by_its_folder() {
             "{folder}"
         );
     }
+    let own = text("/home/me/.claude/skills/demo");
+    assert_eq!(loaded_skill(&own, None), None);
 
     let mut loaded = body("x");
     loaded.as_object_mut().unwrap().remove("sourceToolUseID");
