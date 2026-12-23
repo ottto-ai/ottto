@@ -18,8 +18,13 @@ ottto cloud connect --source bedrock --profile billing --json --watch
 
 The CLI uses your AWS sign-in to create one CloudFormation stack with a read-only
 role in `us-east-1`. AWS billing permissions cover more than Bedrock. Ottto
-reads Bedrock costs and reads Bedrock CloudWatch usage numbers only if you
-add `--metrics`. Use `--reconnect` to replace a connected AWS account.
+reads Bedrock costs and Bedrock CloudWatch usage numbers in that account, as the
+browser setup does; add `--billing-only` to read costs alone. AWS cannot limit
+CloudWatch read permission to Bedrock: the role can read every CloudWatch metric
+in the account, in every region. If the account is a CloudWatch cross-account
+monitoring account, that includes metrics its linked source accounts share with
+it. Ottto reads only the `AWS/Bedrock` metrics. Use `--reconnect` to replace a
+connected AWS account.
 
 Approve saving the connection with Touch ID in the Ottto app or a passkey in
 your browser. Ottto checks access before saving, then emails workspace admins

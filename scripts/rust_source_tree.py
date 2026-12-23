@@ -50,6 +50,7 @@ CLOSE = {")", "]", "}"}
 SEMI_ONLY = {"use", "const", "static", "type", "extern-crate"}
 QUALIFIERS = {"default", "async", "unsafe", "safe"}
 KEYWORDS = {"fn", "struct", "enum", "union", "trait", "impl", "mod", "use", "type", "static", "const"}
+CFG_ATTR = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
 TEST_ATTR = re.compile(r"^#\[(?:\w+::)*test(?:\(.*\))?\]$", re.DOTALL)
 
 
@@ -392,6 +393,31 @@ def attr_path(attrs: list[str]) -> str | None:
 def module_attrs(attrs: list[str]) -> frozenset[str]:
     """Attributes of a module declaration that apply to everything in it (not `#[path]`)."""
     return frozenset(attr for attr in attrs if attr_path([attr]) is None and not attr.startswith("#[doc"))
+
+
+def test_only(attrs) -> bool:
+    """True when a `#[cfg(...)]` among `attrs` keeps the item out of production:
+    `cfg(test)` or `cfg(all(..., test, ...))`. `any(...)` and `not(test)` do not."""
+    for attr in attrs:
+        found = CFG_ATTR.match(attr.strip())
+        if not found:
+            continue
+        condition = re.sub(r"\s+", "", found.group(1))
+        if condition == "test":
+            return True
+        if condition.startswith("all(") and condition.endswith(")"):
+            depth, part, parts = 0, "", []
+            for char in condition[4:-1]:
+                depth += char == "("
+                depth -= char == ")"
+                if char == "," and depth == 0:
+                    parts.append(part)
+                    part = ""
+                else:
+                    part += char
+            if "test" in [*parts, part]:
+                return True
+    return False
 
 
 def is_test_attr(attr: str) -> bool:

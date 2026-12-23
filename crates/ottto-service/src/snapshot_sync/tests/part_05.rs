@@ -313,7 +313,7 @@ fn read_complete_http_request(stream: &mut std::net::TcpStream) -> String {
 }
 
 // For server fixtures that inspect decoded JSON.
-fn decoded_http_request(request: &[u8]) -> String {
+pub(crate) fn decoded_http_request(request: &[u8]) -> String {
     let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
         return String::from_utf8_lossy(request).into_owned();
     };
