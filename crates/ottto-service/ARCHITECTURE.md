@@ -14,7 +14,9 @@ file-system hint / periodic listing → select file → read new bytes from save
 
 - **Discovery.** The recursive watcher (`snapshot_watcher.rs`) turns file-system events into
   hints. File-system events are advisory and can be missed, so a periodic listing that compares
-  size, modification time and file identity remains the safety net (`snapshot_roots.rs`). A file
+  size, modification time and file identity remains the safety net (`snapshot_roots.rs`). On macOS
+  the open-file limit bounds how many folders one process can watch. The service raises the limit
+  at start; if the watcher is still refused, listings and the scan cadence carry on without it. A file
   whose length grew past its saved size is never dropped from discovery because of its age. A file
   never read, last modified more than 60 days before the walk, is not read for the first time;
   a file already read, owed or queued keeps the walk's window.
