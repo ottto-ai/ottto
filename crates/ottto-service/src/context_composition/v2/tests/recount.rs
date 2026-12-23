@@ -151,6 +151,7 @@ const TODAY: i32 = 20_467;
 struct Server {
     day: i32,
     typed: bool,
+    skills_cache: bool,
     days: u64,
     generation: u64,
     served: BTreeMap<String, Value>,
@@ -165,7 +166,10 @@ struct Server {
 impl Uploader for Server {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         Ok(window_upload::tests::recount::fetched(
-            self.day, self.typed, self.days,
+            self.day,
+            self.typed,
+            self.days,
+            self.skills_cache,
         ))
     }
 
@@ -609,6 +613,15 @@ impl Case {
     }
 
     fn import(name: &str, source: Source, days: i32) -> Self {
+        Self::import_with(name, source, days, |_| {})
+    }
+
+    fn import_with(
+        name: &str,
+        source: Source,
+        days: i32,
+        prepare: impl FnOnce(&mut Vec<Value>),
+    ) -> Self {
         let env = Env::uninstalled(name);
         // Put each synthetic usage after file birth, even on a coarse clock.
         let first = (OffsetDateTime::now_utc().unix_timestamp() / 86_400) as i32 + 1;
@@ -617,9 +630,10 @@ impl Case {
         let mut server = Server::new(last, true, 14);
         let path = if source == SOURCE {
             let path = env.root.join("p/session.jsonl");
-            let lines = (0..days)
+            let mut lines = (0..days)
                 .flat_map(|i| turn(&env.cwd(), first + i, i as u32 + 1))
                 .collect::<Vec<_>>();
+            prepare(&mut lines);
             write_records(&path, &lines);
             path
         } else {
@@ -1331,5 +1345,43 @@ fn a_later_denial_still_sends_the_first_repair() {
     assert!(line.contains("repaired=1"));
     assert_eq!(c.server.posts.len(), 1);
     assert!(c.server.generation > c.posted);
+    c.env.cleanup();
+}
+
+#[test]
+fn enabling_cache_rows_cannot_revive_a_day_before_the_account_start() {
+    let mut c = Case::import_with("recount-cache", SOURCE, 2, |lines| {
+        // A copied opening suppresses the request, but its continuation
+        // still supplies a cache diagnostic on the first day.
+        let mut reply = lines[1].clone();
+        reply["message"]["model"] = json!("claude-haiku-4-5");
+        reply["message"]["content"] = json!([]);
+        let mut copy = reply.clone();
+        copy["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"});
+        reply["message"]["diagnostics"] = json!({"cache_miss_reason":{
+            "type":"model_changed", "cache_missed_input_tokens":7
+        }});
+        lines.splice(..3, [copy, reply]);
+    });
+    let old = midnight(c.first).date().to_string();
+    assert!(!c.server.served.contains_key(&old));
+    let before = json!(c.checkpoint().parse.counts[0]);
+    assert_eq!(before["window"]["out"][0]["day"], c.first);
+    assert_eq!(before["window"]["out"][0]["cache"][0][1], 1);
+    c.behind();
+    let start = day_of(midnight(c.first + 1).date());
+    assert!(c
+        .server
+        .step(&c.env, SOURCE, Some(start), &mut None)
+        .unwrap()
+        .contains("repaired=1"));
+    c.server.skills_cache = true;
+    assert!(c.grow(c.first + 1, 3).bytes_new > 0);
+    assert!(c
+        .server
+        .posts
+        .iter()
+        .any(|u| u.get("cache_changes").is_some()));
+    assert!(c.server.posts.iter().all(|u| u["day"] != old));
     c.env.cleanup();
 }

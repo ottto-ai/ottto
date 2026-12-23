@@ -129,6 +129,13 @@ impl Record {
 
     pub(in crate::context_composition::v2) fn trim(&mut self, first: Day, gate: &Gate, hide: bool) {
         self.units = self.units.split_off(&first);
+        // After finish only deferred extras remain. Enabling cache rows later
+        // could turn one of them into an earlier day on its own.
+        if let Some(window) = &mut self.window {
+            for sums in window.drain().into_iter().filter(|s| s.day >= first) {
+                window.defer_extras(&sums);
+            }
+        }
         self.starts.retain(self.window.as_deref(), &self.units);
         if hide {
             self.withhold(gate);
