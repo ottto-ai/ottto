@@ -434,8 +434,14 @@ fn choose_by_current_write_time_once_and_retry_only_unread_metadata() {
     let line = select(TODAY);
     assert!(line.contains("todo=2 "));
     assert!(line.contains(r#"not_chosen={"archived": 1, "gone": 1, "no_folder": 1, "quarantined": 1, "restart_at_end": 1, "too_old": 1, "waiting": 1}"#));
-    assert_eq!(saved()["files"]["edge"]["tries"], 0);
-    assert_eq!(saved()["unread"], json!(["unread"]));
+    assert_eq!(
+        saved()["files"][window_upload::file_key("edge")]["tries"],
+        0
+    );
+    assert_eq!(
+        saved()["unread"],
+        json!([window_upload::file_key("unread")])
+    );
     assert_eq!(saved()["bound"]["destination"], "a");
     let before_off = saved();
     let off = Server::new(TODAY, true, 0)
@@ -450,8 +456,13 @@ fn choose_by_current_write_time_once_and_retry_only_unread_metadata() {
     assert!(select(TODAY + 1).contains("not_chosen={}"));
     assert_eq!(saved()["selected"], TODAY);
     assert_eq!(saved()["unread"], json!([]));
-    assert_eq!(saved()["files"]["unread"]["tries"], 0);
-    assert!(saved()["files"].get("old").is_none());
+    assert_eq!(
+        saved()["files"][window_upload::file_key("unread")]["tries"],
+        0
+    );
+    assert!(saved()["files"]
+        .get(window_upload::file_key("old"))
+        .is_none());
     assert!(select(TODAY + 14).contains(r#"left={"waited": 2}"#));
     assert_eq!(checkpoint::TRANSCRIPT_BYTES.get(), before);
     env.cleanup();
@@ -642,6 +653,9 @@ impl Case {
         let journal = env.state.join(format!("recount-{}.json", source.label()));
         fs::remove_file(&journal).unwrap();
         server.step(&env, source, None, &mut None).unwrap();
+        let selected = fs::read_to_string(&journal).unwrap();
+        assert!(!selected.contains(&key));
+        assert!(selected.contains(&window_upload::file_key(&key)));
         let posted = (index.last_window_ms + 1) << 21;
         let mut case = Self {
             env,
@@ -673,7 +687,7 @@ impl Case {
 
     fn change(&self, edit: impl FnOnce(&mut Value, &str)) {
         let mut saved = self.saved();
-        edit(&mut saved, &self.key);
+        edit(&mut saved, &window_upload::file_key(&self.key));
         checkpoint::write_json(&self.journal, &saved).unwrap();
     }
 
@@ -735,8 +749,11 @@ fn lost_answer_then_growth_repairs_in_same_run() {
         let next = c.first + 1;
         assert_eq!(c.grow(next, 2).windows["stale"], 1);
         let saved = c.saved();
-        assert_eq!(saved["files"][&c.key]["behind"], next);
-        assert_eq!(saved["files"][&c.key]["tries"], 0);
+        assert_eq!(
+            saved["files"][window_upload::file_key(&c.key)]["behind"],
+            next
+        );
+        assert_eq!(saved["files"][window_upload::file_key(&c.key)]["tries"], 0);
         assert_eq!(c.server.served.len(), 1);
         let line = c.step();
         assert!(line.contains("done=1 repaired=1 watched=0 behind=0 reads=1 posts=0"));
@@ -776,7 +793,7 @@ fn only_whole_stale_unit_of_live_watched_record_repairs() {
         c.normal();
         assert!(c.server.pieces.is_empty());
         assert_eq!(
-            c.saved()["files"][&c.key]["behind"].is_number(),
+            c.saved()["files"][window_upload::file_key(&c.key)]["behind"].is_number(),
             second == "stale"
         );
         c.env.cleanup();
@@ -812,7 +829,7 @@ fn only_whole_stale_unit_of_live_watched_record_repairs() {
             1
         );
         assert_eq!(
-            c.saved()["files"][&c.key]["behind"].is_number(),
+            c.saved()["files"][window_upload::file_key(&c.key)]["behind"].is_number(),
             reason == "live"
         );
         c.env.cleanup();
@@ -857,8 +874,11 @@ fn three_failed_repairs_end_as_stuck() {
             assert_eq!(c.grow(c.first + 1, 2).windows["stale"], 1);
         }
         let saved = c.saved();
-        assert_eq!(saved["active"], c.key);
-        assert_eq!(saved["files"][&c.key]["tries"], attempt);
+        assert_eq!(saved["active"], window_upload::file_key(&c.key));
+        assert_eq!(
+            saved["files"][window_upload::file_key(&c.key)]["tries"],
+            attempt
+        );
         assert_eq!(c.generation(), c.live);
     }
     let line = c.step();
@@ -926,7 +946,10 @@ fn repair_waits_unread_while_a_shown_day_would_be_held() {
         for day in c.first..=c.first + 2 {
             c.server.day = day;
             assert!(c.step().contains("behind=1 reads=0"));
-            assert_eq!(c.saved()["files"][&c.key]["tries"], 0);
+            assert_eq!(
+                c.saved()["files"][window_upload::file_key(&c.key)]["tries"],
+                0
+            );
             assert_eq!(c.server.served, shown);
         }
         assert_eq!(checkpoint::TRANSCRIPT_BYTES.get(), bytes);
@@ -954,7 +977,10 @@ fn admission_failure_before_a_read_uses_no_try_and_a_later_failure_keeps_the_old
         let before = checkpoint::TRANSCRIPT_BYTES.get();
         let line = c.step();
         assert!(line.contains("fenced"));
-        assert_eq!(c.saved()["files"][&c.key]["tries"], deny - 2);
+        assert_eq!(
+            c.saved()["files"][window_upload::file_key(&c.key)]["tries"],
+            deny - 2
+        );
         assert_eq!(checkpoint::TRANSCRIPT_BYTES.get() == before, deny == 2);
         assert_eq!(c.generation(), c.live);
         assert!(c.server.posts.is_empty());

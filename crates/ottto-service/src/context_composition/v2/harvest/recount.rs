@@ -83,7 +83,10 @@ fn load(path: &Path) -> io::Result<Saved> {
     Ok(match serde_json::from_slice::<Journal>(&bytes) {
         Ok(j) if j.schema != SCHEMA => Saved::Newer(0),
         Ok(j) if j.rule > TYPE_RULES => Saved::Newer(j.highest),
-        Ok(j) => Saved::Known(Box::new(j)),
+        Ok(mut j) => {
+            j.hash_legacy_keys();
+            Saved::Known(Box::new(j))
+        }
         // A different shape can still be a valid journal from a later build.
         Err(_) if serde_json::from_slice::<&serde_json::value::RawValue>(&bytes).is_ok() => {
             Saved::Newer(0)
@@ -93,6 +96,34 @@ fn load(path: &Path) -> io::Result<Saved> {
 }
 
 impl Journal {
+    // Earlier local journals used pin names directly. Normalize them before
+    // any writer, including the normal sender, can save another observation.
+    fn hash_legacy_keys(&mut self) {
+        fn legacy(key: &str) -> bool {
+            key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        fn id(key: String) -> String {
+            if legacy(&key) {
+                window_upload::file_key(&key)
+            } else {
+                key
+            }
+        }
+        if self.files.keys().any(|k| legacy(k)) {
+            self.files = std::mem::take(&mut self.files)
+                .into_iter()
+                .map(|(k, e)| (id(k), e))
+                .collect();
+        }
+        if self.unread.iter().any(|k| legacy(k)) {
+            self.unread = std::mem::take(&mut self.unread)
+                .into_iter()
+                .map(id)
+                .collect();
+        }
+        self.active = self.active.take().map(id);
+    }
+
     fn save(&self, path: &Path) -> io::Result<u64> {
         write_json(path, self)
     }
@@ -165,6 +196,7 @@ struct Selection<'a> {
     source: Source,
     roots: &'a [PathBuf],
     index: &'a Index,
+    pins: &'a BTreeMap<String, String>,
     today: Day,
     cut: Option<Day>,
 }
@@ -275,8 +307,9 @@ impl Journal {
 
     fn close_swapped(&mut self, pass: &Selection) -> Result<(), ()> {
         let mut closed = Vec::new();
-        for (key, entry) in &self.files {
+        for (id, entry) in &self.files {
             if let Some(generation) = entry.r#gen
+                && let Some(key) = pass.pins.get(id)
                 && let Some(scope) = pass
                     .index
                     .files
@@ -284,7 +317,7 @@ impl Journal {
                     .and_then(|pin| pin.scope.as_deref())
                 && swapped(pass.dir, pass.source, scope, key, generation)?
             {
-                closed.push(key.clone());
+                closed.push(id.clone());
             }
         }
         for key in closed {
@@ -396,11 +429,14 @@ impl Journal {
         };
         if choosing {
             for (key, pin) in &pass.index.files {
-                consider(key, Some(pin));
+                consider(&window_upload::file_key(key), Some(pin));
             }
         } else {
             for key in &unread {
-                consider(key, pass.index.files.get(key));
+                consider(
+                    key,
+                    pass.pins.get(key).and_then(|k| pass.index.files.get(k)),
+                );
             }
         }
         Ok(changed)
@@ -561,7 +597,19 @@ pub(in crate::context_composition::v2) fn step(
             destination: destination.into(),
             machine_id: target.machine_id.into(),
         };
+        // Only the upload hash belongs on disk. Resolve it against the existing
+        // pins for this pass without walking transcript folders again.
+        let mut pins = BTreeMap::new();
+        if !journal.files.is_empty() || !journal.unread.is_empty() {
+            for key in index.files.keys() {
+                let id = window_upload::file_key(key);
+                if journal.files.contains_key(&id) || journal.unread.contains(&id) {
+                    pins.insert(id, key.clone());
+                }
+            }
+        }
         let pass = Selection {
+            pins: &pins,
             dir: &run.state_dir,
             roster: run.roster.as_ref(),
             source,
@@ -580,6 +628,7 @@ pub(in crate::context_composition::v2) fn step(
         };
         if selected && journal.files.values().any(|e| e.behind.is_some()) {
             let repairs = Repairs {
+                pins,
                 run,
                 source,
                 roots,
@@ -619,6 +668,7 @@ pub(in crate::context_composition::v2) fn stop(point: &str) -> Result<(), ()> {
 }
 
 struct Repairs<'a, 'r> {
+    pins: BTreeMap<String, String>,
     run: &'a Run<'r>,
     source: Source,
     roots: &'a [PathBuf],
@@ -907,7 +957,7 @@ impl Repairs<'_, '_> {
     // Repeat this before each group of swaps. An intervening send can retire
     // any marks whose old counts were already answered.
     fn owe(&self, keys: &[String], index: &mut Index, stats: &mut SourceStats) -> Result<(), ()> {
-        for key in keys {
+        for key in keys.iter().filter_map(|id| self.pins.get(id)) {
             if let Some(scope) = index.files.get(key).and_then(|pin| pin.scope.clone()) {
                 index.owe(&scope, BTreeSet::from([shard_id(key)]));
             }
@@ -968,7 +1018,12 @@ impl Repairs<'_, '_> {
                 break;
             }
             let first = first_kept_day(target, cut, self.today).ok_or(())?;
-            let result = match self.check(index, &sender, key, entry, posted) {
+            let Some(pin) = self.pins.get(key) else {
+                journal.end_repair(key, "gone", self.today);
+                journal.save_selection(&self.path, &mut report.stats)?;
+                continue;
+            };
+            let result = match self.check(index, &sender, pin, entry, posted) {
                 Ok(ready) => {
                     if !owed {
                         self.owe(&keys, index, &mut report.stats)?;
@@ -999,7 +1054,7 @@ impl Repairs<'_, '_> {
                     #[cfg(test)]
                     stop("active")?;
                     report.reads += 1;
-                    let result = self.read_whole(index, key, ready, posted, first);
+                    let result = self.read_whole(index, pin, ready, posted, first);
                     if matches!(result, Err(Held::Wait)) {
                         journal.files.get_mut(key).ok_or(())?.wait_until =
                             Some(self.today.saturating_add(2));

@@ -1585,6 +1585,12 @@ impl Gate {
     }
 }
 
+pub(super) fn file_key(key: &str) -> String {
+    let mut file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
+    file.truncate(32);
+    file
+}
+
 fn stale_mixed(results: &[Answer]) -> bool {
     results.contains(&Answer::Stale) && results.contains(&Answer::Accepted)
 }
@@ -1760,12 +1766,11 @@ impl Receipt {
             }
             None => (s, None),
         };
-        let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
             "session_id": r.session,
             "day": date.to_string(),
-            "file_key": &file[..32],
+            "file_key": file_key(key),
             "generation": r.generation,
             "start_offset": r.start,
             "revision": self.wire_revision.unwrap_or(self.revision),
