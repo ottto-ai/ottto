@@ -214,7 +214,7 @@ pub const TEMPLATE_ORIGIN: &str =
 
 pub const GCP_SCRIPT_PIN: (&str, &str) = (
     "v4",
-    "abce3b8b98bf431faac0d95cc79c086e36b2a8c8c0cb331a064824682e3de32d",
+    "109298d1fde911d73aeacfb257e3bee53c2fcfe3821f44e732d140cdfab5f92e",
 );
 
 /// Immutable object versions and their digests, published once. An absent pin keeps CLI setup

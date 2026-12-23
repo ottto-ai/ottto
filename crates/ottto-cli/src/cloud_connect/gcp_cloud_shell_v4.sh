@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Ottto: read-only access to Vertex AI billing and optional usage. Script v4.
-# Run in Google Cloud Shell with the setup code from the Ottto page.
-set +x
+# Run with the pin-only setup code from the Ottto CLI.
+set +ax
 set -euf -o pipefail
 export LC_ALL=C
 umask 077
@@ -22,10 +22,9 @@ valid_table() {
   [[ "$1" =~ $TABLE_RE ]] && [ "${#BASH_REMATCH[1]}" -le 1024 ] && [ "${#BASH_REMATCH[2]}" -le 1000 ]
 }
 
-SETUP_RE='^OTTTO-SETUP-([a-z2-7]{26})([.](occ_[a-z2-7]{26}[.][A-Za-z0-9_-]{43}))?$'
+SETUP_RE='^OTTTO-SETUP-([a-z2-7]{26})$'
 [[ "${1:-}" =~ $SETUP_RE ]] || die 2 "Run with the setup code from the Ottto page."
 PIN26=${BASH_REMATCH[1]}
-CALLBACK_TOKEN=${BASH_REMATCH[3]:-}
 shift
 P8=${PIN26:0:8}
 POOL=ottto-$P8
@@ -88,12 +87,6 @@ if [ "$UNDO" = 1 ]; then
 elif [ -n "$LOC$VIEW_ARG" ]; then
   die 2 "Use --location and --view with --undo."
 fi
-if [ -n "$CALLBACK_TOKEN" ] && { [ -n "$DEST" ] || [ "$UNDO" = 1 ]; }; then
-  die 2 "Use a setup code without a callback token with --result-file or --undo."
-fi
-API=${OTTTO_API:-https://api.ottto.net}
-API_RE='^(https://[A-Za-z0-9.-]{1,253}|http://(localhost|127[.]0[.]0[.]1))(:[0-9]{1,5})?$'
-[[ "$API" =~ $API_RE ]] || die 2 "OTTTO_API must be an https address."
 
 split_table() {
   PROJECT=${TABLE%%.*}
@@ -176,22 +169,22 @@ on_exit() {
 }
 trap on_exit EXIT
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ottto-gcp.XXXXXXXX") || die 3 "Could not make a private temporary directory."
+# Drop any inherited export attribute before storing the token.
+unset TOKEN
 TOKEN=$(gc auth print-access-token 2>/dev/null) || die 3 "Could not sign in to Google Cloud."
 [[ -n "$TOKEN" && "$TOKEN" != *[$'\r\n']* ]] || die 3 "Could not sign in to Google Cloud."
-printf 'Authorization: Bearer %s\n' "$TOKEN" > "$WORK/google.header"
-unset TOKEN
 
 # Keep Google response bodies private, even when a request fails.
 request() {
-  local method=$1 url=$2 body=${3:-} etag=${4:-} header=${5:-$WORK/google.header}
-  set -- -q -s --max-time 30 -X "$method" -H "@$header" -o "$WORK/reply" -w '%{http_code}'
+  local method=$1 url=$2 body=${3:-} etag=${4:-}
+  set -- -q -s --max-time 30 -X "$method" -o "$WORK/reply" -w '%{http_code}'
   if [ -n "$body" ]; then
     printf '%s' "$body" > "$WORK/request" || die "$EXIT_STAGE" "Could not prepare a Google Cloud request."
     set -- "$@" -H 'Content-Type: application/json' --data-binary "@$WORK/request"
   fi
   if [ -n "$etag" ]; then set -- "$@" -H "If-Match: $etag"; fi
   : > "$WORK/reply"
-  HTTP_STATUS=$(curl "$@" "$url" </dev/null 2>/dev/null) || HTTP_STATUS=000
+  HTTP_STATUS=$(curl "$@" -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") "$url" </dev/null 2>/dev/null) || HTTP_STATUS=000
   HTTP_REASON=''
   [[ "$HTTP_STATUS" == 2[0-9][0-9] ]] && return 0
   HTTP_REASON=$(jq -r '.error.errors[0].reason // .error.status // empty' "$WORK/reply" 2>/dev/null) || HTTP_REASON=''
@@ -257,16 +250,22 @@ list_tables() {
   done
 }
 discover() {
-  local current projects p found='' choices t n=0 answer
+  local current projects p found='' choices t n=0 answer checked=0 incomplete=0
   current=$(gc config get-value project 2>/dev/null) || current=''
-  if [[ "$current" =~ $PROJECT_RE ]]; then found=$(list_tables "$current"); fi
-  if [ -z "$found" ]; then
-    say "Looking in your other projects (up to 50)..."
-    projects=$(gc projects list --format='value(projectId)' --limit=50 2>/dev/null) \
-      || die 3 "Could not list your projects. Give the export with --table."
+  if [[ "$current" =~ $PROJECT_RE ]]; then
+    found=$(list_tables "$current")
+    checked=1
+  fi
+  if [ -z "$found" ]; then say "Looking in your other projects (up to 50)..."; fi
+  projects=$(gc projects list --format='value(projectId)' --limit=51 2>/dev/null) \
+    || die 3 "Could not list your projects. Give the export with --table."
+  if [ "$(printf '%s\n' "$projects" | wc -l)" -gt 50 ]; then incomplete=1; fi
+  if [ -z "$found" ] || [ "$incomplete" = 1 ]; then
     for p in $projects; do
       if [[ "$p" =~ $PROJECT_RE && "$p" != "$current" ]]; then
+        if [ "$checked" = 50 ]; then incomplete=1; break; fi
         found+=$'\n'"$(list_tables "$p")"
+        checked=$((checked + 1))
       fi
     done
   fi
@@ -283,10 +282,18 @@ discover() {
       best[$0] = $0
     }
   } END { for (a in best) print best[a] }' | sort)
-  [ -n "$choices" ] || die 3 "No billing export table found. Turn on the export at https://console.cloud.google.com/billing/export."
-  if [[ "$choices" != *$'\n'* ]]; then TABLE=$choices; return; fi
-  say "Found several billing tables:"
+  if [ -z "$choices" ]; then
+    if [ "$incomplete" = 1 ]; then die 3 "Only 50 projects were checked. Give the export with --table."; fi
+    die 3 "No billing export table found. Turn on the export at https://console.cloud.google.com/billing/export."
+  fi
+  if [[ "$choices" == *$'\n'* ]]; then
+    say "Found several billing tables:"
+  elif [ "$incomplete" = 0 ]; then
+    TABLE=$choices
+    return
+  fi
   for t in $choices; do n=$((n + 1)); say "  $n) $t"; done
+  if [ "$incomplete" = 1 ]; then die 4 "Only 50 projects were checked. Run again with --table P.D.T to choose a table."; fi
   if [ "$HAS_TTY" = 0 ] && [ "$PLAN" = 0 ] && [ "$YES" = 0 ]; then
     die 4 "Run again with --table P.D.T and --yes to proceed."
   fi
@@ -380,7 +387,7 @@ fi
 VIEW_ENTRY=$(jq -Scn --arg p "$PROJECT" --arg d "$VIEW_DS" --arg v "$VIEW_ID" \
   '{view:{projectId:$p,datasetId:$d,tableId:$v}}')
 
-# Used by apply, undo, and removal of inherited default grants.
+# Add or remove the authorized view on the billing export dataset.
 acl_mutate() {
   local dataset_url=$1 action=$2 entry=$3 etag changed delay
   for delay in 1 2 4 0; do
@@ -504,6 +511,13 @@ retry_query() {
   done
 }
 
+view_matches() {
+  jq -e --arg query "$VIEW_SQL" --arg pin "$PIN26" '
+    .type == "VIEW" and .view.query == $query and .view.useLegacySql == false and
+    .labels.ottto_creator_pin == $pin
+  ' "$WORK/reply" >/dev/null 2>&1
+}
+
 # A missing object supplies no ownership evidence. Every object that remains must
 # independently match, so interrupted apply and undo can resume safely.
 undo_state() {
@@ -512,8 +526,7 @@ undo_state() {
   UNDO_VIEW=0 UNDO_POOL=0 UNDO_PROVIDER=0 UNDO_DATASET=0
 
   if retry_request GET "$VIEW_URL"; then
-    jq -e --arg query "$VIEW_SQL" '.type == "VIEW" and .view.query == $query and .view.useLegacySql == false' \
-      "$WORK/reply" >/dev/null 2>&1 || return 1
+    view_matches || return 1
     UNDO_VIEW=1
   elif [ "$HTTP_STATUS" != 404 ]; then
     return 1
@@ -710,6 +723,8 @@ if [ "$UNDO" = 1 ]; then undo; exit 0; fi
 
 dataset_state() {
   if request GET "$VIEW_DS_URL?datasetView=METADATA"; then
+    jq -e '.labels.ottto_creator_pin | strings | test("^[a-z2-7]{26}$") and length == 26' "$WORK/reply" >/dev/null 2>&1 \
+      || die 6 "Dataset $VIEW_DS exists and was not created by Ottto, so ask its owner to rename or remove it, then run again."
     jq -e --arg loc "$LOC" '(.location | ascii_downcase) == ($loc | ascii_downcase)' "$WORK/reply" >/dev/null 2>&1 \
       || die 6 "Dataset $VIEW_DS is in a different location."
     DATASET_STATE=present
@@ -722,7 +737,7 @@ dataset_state() {
 }
 view_state() {
   if request GET "$VIEW_URL"; then
-    if jq -e --arg query "$VIEW_SQL" '.type == "VIEW" and .view.query == $query' "$WORK/reply" >/dev/null 2>&1; then
+    if view_matches; then
       VIEW_STATE=matches
     else
       VIEW_STATE=differs
@@ -778,13 +793,57 @@ precheck_metrics_roles() {
     fi
   done
 }
+# BigQuery may list the person who created the dataset as an owner.
+check_dataset_acl() {
+  if ! request GET "$VIEW_DS_URL?$ACL_GET"; then
+    http_error
+    die 5 "Could not check who can access $VIEW_DS."
+  fi
+  jq -e '
+    (.access | type == "array") and
+    all(.access[]; .role == "OWNER" and
+      (.specialGroup == "projectOwners" or (.userByEmail | type == "string")))
+  ' "$WORK/reply" >/dev/null 2>&1 \
+    || die 6 "Someone else can read $VIEW_DS. Remove them, then run again."
+}
+
+check_view_policy() {
+  local safe
+  if ! retry_request POST "$VIEW_URL:getIamPolicy" '{"options":{"requestedPolicyVersion":3}}'; then
+    die 5 "Could not check the grants on $VIEW."
+  fi
+  safe=$(jq -r --arg member "$MEMBER" '
+    if type != "object" or (has("bindings") and (.bindings | type != "array")) then
+      error("invalid policy")
+    else
+      all(.bindings[]?;
+        .role == "roles/bigquery.dataViewer" and (has("condition") | not) and
+        (.members | type == "array") and all(.members[]; . == $member))
+    end
+  ' "$WORK/reply" 2>/dev/null) || die 5 "Could not read the grants on $VIEW."
+  case "$safe" in
+    true) ;;
+    false) die 6 "Someone else can read $VIEW. Remove them, then run again." ;;
+    *) die 5 "Could not read the grants on $VIEW." ;;
+  esac
+}
+
 scan_leftovers
 print_plan
 precheck_metrics_roles
+if [ "$PLAN" = 0 ]; then EXIT_STAGE=5; fi
+dataset_state
+VIEW_STATE=missing
+if [ "$DATASET_STATE" = present ]; then
+  check_dataset_acl
+  view_state
+  case "$VIEW_STATE" in
+    matches) check_view_policy ;;
+    differs) die 6 "View $VIEW differs from this setup. Start a new connection." ;;
+  esac
+fi
+EXIT_STAGE=3
 if [ "$PLAN" = 1 ]; then
-  dataset_state
-  VIEW_STATE=missing
-  if [ "$DATASET_STATE" = present ]; then view_state; fi
   if [ "$JSON" = 1 ]; then
     jq -cn --arg project "$PROJECT" --arg number "$NUM" --arg table "$TABLE" --arg location "$LOC" \
       --arg dataset "$VIEW_DS" --arg view "$VIEW" --arg pool "$POOL" --arg provider "$PROVIDER" \
@@ -806,23 +865,6 @@ if [ "$PLAN" = 1 ]; then
   exit 0
 fi
 
-DEFAULT_READERS='{"role":"READER","specialGroup":"projectReaders"}'
-DEFAULT_WRITERS='{"role":"WRITER","specialGroup":"projectWriters"}'
-check_dataset_acl() {
-  local allow_defaults=$1
-  if ! request GET "$VIEW_DS_URL?$ACL_GET"; then
-    http_error
-    die 5 "Could not check who can access $VIEW_DS."
-  fi
-  jq -e --argjson allow_defaults "$allow_defaults" \
-    --argjson readers "$DEFAULT_READERS" --argjson writers "$DEFAULT_WRITERS" '
-    ((.access // []) | type == "array") and
-    all(.access[]?; .role == "OWNER" or (.view | type == "object") or
-      ($allow_defaults and (. == $readers or . == $writers)))
-  ' "$WORK/reply" >/dev/null 2>&1 \
-    || die 6 "Someone else can read $VIEW_DS. Remove them, then run again."
-}
-
 ensure_dataset() {
   local body
   dataset_state
@@ -832,7 +874,7 @@ ensure_dataset() {
         description:"Ottto read-only access. Each view inside belongs to one Ottto connection. Only project owners can see it.",
         access:[{role:"OWNER",specialGroup:"projectOwners"}]}')
     if request POST "$BQ_PROJECT/datasets?accessPolicyVersion=3" "$body"; then
-      check_dataset_acl false
+      check_dataset_acl
       return
     elif [ "$HTTP_STATUS" != 409 ]; then
       http_error
@@ -841,20 +883,17 @@ ensure_dataset() {
     dataset_state
     [ "$DATASET_STATE" = present ] || die 5 "Could not check the dataset after a concurrent create."
   fi
-  check_dataset_acl true
-  acl_mutate "$VIEW_DS_URL" remove "$DEFAULT_READERS"
-  acl_mutate "$VIEW_DS_URL" remove "$DEFAULT_WRITERS"
-  check_dataset_acl false
+  check_dataset_acl
 }
 
 ensure_view() {
   local body
   view_state
   if [ "$VIEW_STATE" = missing ]; then
-    body=$(jq -cn --arg p "$PROJECT" --arg d "$VIEW_DS" --arg v "$VIEW_ID" --arg sql "$VIEW_SQL" --arg p8 "$P8" '
+    body=$(jq -cn --arg p "$PROJECT" --arg d "$VIEW_DS" --arg v "$VIEW_ID" --arg sql "$VIEW_SQL" --arg p8 "$P8" --arg pin "$PIN26" '
       {tableReference:{projectId:$p,datasetId:$d,tableId:$v},view:{query:$sql,useLegacySql:false},
         description:"Ottto script v4, connection \($p8): cost rows for Vertex AI and AI partner models bought through Google Cloud Marketplace, 13 columns.",
-        labels:{ottto:"v4"}}')
+        labels:{ottto:"v4",ottto_creator_pin:$pin}}')
     if ! request POST "$VIEW_DS_URL/tables" "$body" && [ "$HTTP_STATUS" != 409 ]; then
       http_error
       die 5 "Could not create view $VIEW."
@@ -996,6 +1035,7 @@ for p in $METRICS; do
 done
 ensure_dataset
 ensure_view
+check_view_policy
 acl_mutate "$EXPORT_URL" add "$VIEW_ENTRY"
 VIEW_AUTHORIZED=1
 ensure_identity
@@ -1035,23 +1075,9 @@ if [ -n "$DEST" ]; then
   esac
   RESULT_TMP=''
   say "Done. Saved the result."
-else
-  SENT=0
-  if [ -n "$CALLBACK_TOKEN" ]; then
-    printf 'Authorization: Bearer %s\n' "$CALLBACK_TOKEN" > "$WORK/callback.header"
-    if retry_request POST "$API/api/v1/cloud-connect/callback" "$BODY" '' "$WORK/callback.header"; then
-      SENT=1
-    else
-      http_error
-      say "Could not reach Ottto."
-    fi
-  fi
-  if [ "$SENT" = 1 ]; then
-    say "Done. This tab can close. The Ottto page updates by itself."
-  elif [ "$JSON" = 0 ]; then
-    say "Done. Paste this code on the Ottto page:"
-    printf 'OTTTO1.%s\n' "$(printf '%s' "$BODY" | base64 | tr -d '\n' | tr '+/' '-_' | tr -d '=')"
-  fi
+elif [ "$JSON" = 0 ]; then
+  say "Done. Paste this code on the Ottto page:"
+  printf 'OTTTO1.%s\n' "$(printf '%s' "$BODY" | base64 | tr -d '\n' | tr '+/' '-_' | tr -d '=')"
 fi
 if [ "$JSON" = 1 ]; then printf '%s\n' "$BODY"; fi
 say "To remove it later, use Disconnect on the Ottto page and run the undo command it shows."
