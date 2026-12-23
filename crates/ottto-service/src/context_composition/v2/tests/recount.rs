@@ -330,9 +330,10 @@ fn first_install_stays_silent_even_with_a_recount_hint() {
     let env = Env::uninstalled("recount-silent");
     write_session(&env, SOURCE, "session", base_now().date());
     assert!(env.run(SOURCE, base_now(), None).first_install_finished());
-    assert!(Server::new(TODAY, true, 14)
-        .step(&env, SOURCE, None, &mut None)
-        .is_none());
+    assert_eq!(
+        harvest::recount::local(&env.state, SOURCE, base_now(), 14, Some(TODAY)),
+        harvest::recount::Action::Nothing
+    );
     assert_eq!(
         checkpoint::read_json::<Value>(&journal(&env)).unwrap(),
         Some(empty())
@@ -543,42 +544,52 @@ fn local_decision_skips_empty_installs_and_reports_settled_totals_without_setup(
     let mut lost = empty();
     lost["lost"] = json!(1);
     checkpoint::write_json(&path, &lost).unwrap();
-    assert_eq!(decide(14), Action::Work);
-    assert!(matches!(decide(0), Action::Line(line) if line.contains("journal_lost=1")));
+    for days in [0, 14] {
+        assert!(matches!(decide(days), Action::Line(line) if line.contains("journal_lost=1")));
+    }
+    fs::write(&path, b"{").unwrap();
+    assert!(matches!(decide(14), Action::Line(line) if line.contains("journal_lost=1")));
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+    lost["rule"] = json!(TYPE_RULES + 1);
+    checkpoint::write_json(&path, &lost).unwrap();
+    assert!(matches!(decide(14), Action::Line(line) if line.contains("journal_newer")));
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(decide(14), Action::Line(line) if line.contains("journal_error")));
     env.cleanup();
 }
 
 #[test]
-fn local_decision_keeps_open_work_even_when_the_switch_is_off() {
+fn only_a_refused_day_needs_setup_with_the_switch_off() {
     use harvest::recount::{local, Action};
     let env = Env::new("recount-open");
-    let now = OffsetDateTime::from_unix_timestamp(i64::from(TODAY) * 86_400).unwrap();
-    let decide = |day| local(&env.state, SOURCE, now, 0, day);
+    let now = midnight(TODAY);
+    let decide = |days, day| local(&env.state, SOURCE, now, days, day);
     let mut saved = empty();
     saved["selected"] = json!(TODAY - 1);
     for (field, value) in [
         ("unread", json!(["pending"])),
-        ("active", json!("reading")),
         ("files", json!({"pending":{"tries":0}})),
-        (
-            "files",
-            json!({"late":{"tries":1,"ended":"gave_up","behind":TODAY,"posted_until":TODAY}}),
-        ),
-        (
-            "files",
-            json!({"watch":{"tries":1,"ended":"gave_up","posted_until":TODAY + 1}}),
-        ),
     ] {
         let mut open = saved.clone();
         open[field] = value;
         checkpoint::write_json(&journal(&env), &open).unwrap();
-        assert_eq!(decide(Some(TODAY)), Action::Work);
+        assert!(matches!(decide(0, Some(TODAY)), Action::Line(_)));
+        assert_eq!(decide(14, Some(TODAY)), Action::Work);
     }
-    assert_eq!(decide(None), Action::Work);
-    assert!(matches!(decide(Some(TODAY + 1)), Action::Line(_)));
-    saved["files"]["ended"] = json!({"tries":1,"ended":"stuck","posted_until":TODAY + 1});
+    saved["files"]["watch"] = json!({"tries":1,"ended":"gave_up","posted_until":TODAY + 1});
     checkpoint::write_json(&journal(&env), &saved).unwrap();
-    assert!(matches!(decide(Some(TODAY)), Action::Line(_)));
+    for days in [0, 14] {
+        assert!(matches!(decide(days, None), Action::Line(line) if line.contains("watched=1")));
+        assert!(
+            matches!(decide(days, Some(TODAY + 1)), Action::Line(line) if line.contains("watched=0"))
+        );
+    }
+    saved["files"]["watch"]["behind"] = json!(TODAY);
+    checkpoint::write_json(&journal(&env), &saved).unwrap();
+    for days in [0, 14] {
+        assert_eq!(decide(days, Some(TODAY + 1)), Action::Work);
+    }
     env.cleanup();
 }
 

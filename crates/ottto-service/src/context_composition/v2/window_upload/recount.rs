@@ -10,21 +10,27 @@ pub(in crate::context_composition::v2) fn valid_days(days: u64) -> bool {
     (1..=KEEP_DAYS as u64).contains(&days)
 }
 
-pub(in crate::context_composition::v2) fn kept_days(gate: &Gate) -> Option<(u64, Day)> {
-    let days = gate.current.recount_days;
-    if !gate.by_column()
-        || !gate.active()
-        || !gate.recent()
-        || gate.clock_unreadable
-        || !valid_days(days)
-    {
-        return None;
-    }
-    let today = gate.day(&gate.current.destination);
-    Some((days, today - (days as Day - 1)))
-}
-
 impl Gate {
+    pub(in crate::context_composition::v2) fn recount_range(
+        &self,
+        shared: &mut Option<(u64, Day)>,
+    ) -> Option<(Day, Option<Day>)> {
+        if !self.fresh_hint || !self.active() || !self.recent() || self.clock_unreadable {
+            return None;
+        }
+        let today = self.day(&self.current.destination);
+        let days = self.current.recount_days;
+        if days == 0 {
+            return Some((today, None));
+        }
+        if !self.by_column() || !valid_days(days) {
+            return None;
+        }
+        let span = days as Day - 1;
+        let (width, cut) = *shared.get_or_insert((days, today - span));
+        (width == days).then_some((cut + span, Some(cut)))
+    }
+
     pub(in crate::context_composition::v2) fn recount_identity(&self) -> Option<(u64, u64, &str)> {
         Some((self.era?, self.epoch, &self.current.destination))
     }
@@ -55,15 +61,6 @@ use crate::context_composition::v2::harvest::recount::NewCount;
 use std::fs::{File, Metadata};
 
 impl Gate {
-    pub(in crate::context_composition::v2) fn repair_day(&self) -> Option<Day> {
-        (self.current.recount_days == 0
-            && self.fresh_hint
-            && self.active()
-            && self.recent()
-            && !self.clock_unreadable)
-            .then(|| self.day(&self.current.destination))
-    }
-
     pub(in crate::context_composition::v2) fn first(
         &self,
         metadata: &Metadata,

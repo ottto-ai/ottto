@@ -10,7 +10,7 @@ use super::super::file::{new_parse_state_through, read_lines, Names};
 use super::super::scope::{load_manifest, scope_path, shard_id, Handed, ShardRef};
 use super::super::upload::UploadTarget;
 use super::super::upload::{ack_path, UploadAck};
-use super::super::window_upload::recount::{kept_days, swapped, valid_days};
+use super::super::window_upload::recount::{swapped, valid_days};
 #[cfg(test)]
 use super::super::window_upload::tests::recount::{stop, CRASHED};
 use super::super::window_upload::{self, next_generation, FirstRead, Opened, Sender};
@@ -296,13 +296,6 @@ impl Journal {
             || !self.left.is_empty()
     }
 
-    fn clean_install(&self) -> bool {
-        self.rule == TYPE_RULES
-            && self.selected.is_none()
-            && self.active.is_none()
-            && !self.has_history()
-    }
-
     fn todo(&self) -> usize {
         self.unread.len() + self.files.values().filter(|e| e.ended.is_none()).count()
     }
@@ -345,10 +338,9 @@ impl Journal {
         }
     }
 
-    fn choose(&mut self, pass: &Selection, binding: Binding, report: &mut Report) -> bool {
-        let previous = self.files.len();
+    fn choose(&mut self, pass: &Selection, binding: Binding, report: &mut Report) {
         self.close_swapped(pass);
-        let mut changed = self.active.take().is_some() || self.bound.is_none();
+        self.active = None;
         if let Some(old) = &self.bound
             && *old != binding
         {
@@ -363,11 +355,10 @@ impl Journal {
             }
             self.files.clear();
             self.unread.clear();
-            changed = true;
         }
         self.bound = Some(binding);
         if pass.cut.is_none() {
-            return changed || self.files.len() != previous;
+            return;
         }
         let choosing = self.rule < TYPE_RULES;
         if choosing {
@@ -390,25 +381,23 @@ impl Journal {
             });
         }
         let Some(selected) = self.selected else {
-            return changed;
+            return;
         };
         let expired = pass.today.saturating_sub(selected) >= MAX_WAIT_DAYS;
         for entry in self.files.values_mut() {
             if expired && entry.ended.is_none() && entry.behind.is_none() {
                 entry.ended = Some("waited".into());
                 *self.left.entry("waited".into()).or_default() += 1;
-                changed = true;
             }
         }
         self.files
             .retain(|_, e| e.ended.is_none() || e.behind.is_some() || e.watched(pass.today));
         let unread = std::mem::take(&mut self.unread);
-        changed |= choosing || self.files.len() != previous || !unread.is_empty();
         if expired {
             if !unread.is_empty() {
                 *self.left.entry("waited".into()).or_default() += unread.len() as u64;
             }
-            return changed;
+            return;
         }
         let mut consider = |key: &str, pin: Option<&Pin>| {
             let reason = match pin.map(|pin| pass.skip(pin, selected)) {
@@ -437,7 +426,6 @@ impl Journal {
                 );
             }
         }
-        changed
     }
 
     fn save_selection(&self, path: &Path, stats: &mut SourceStats) -> Result<(), ()> {
@@ -479,33 +467,37 @@ pub(in crate::context_composition::v2) fn local(
     server_day: Option<Day>,
 ) -> Action {
     let enabled = valid_days(days);
-    let journal = match load(&journal_path(dir, source)) {
-        Ok(Saved::Known(journal)) => journal,
-        _ if enabled => return Action::Work,
-        Ok(Saved::Damaged) => Box::new(Journal {
-            rule: TYPE_RULES,
-            lost: 1,
-            ..Default::default()
-        }),
-        _ => return Action::Nothing,
+    let mut report = Report::default();
+    let mut blank = Journal {
+        rule: TYPE_RULES,
+        ..Default::default()
     };
-    // Without a server day the local clock cannot prove a watch has ended.
     let today = server_day.unwrap_or(Day::MIN);
-    let open = journal.active.is_some()
-        || !journal.unread.is_empty()
-        || journal
-            .files
-            .values()
-            .any(|e| e.ended.is_none() || e.behind.is_some() || e.watched(today));
-    let selected = journal.rule == TYPE_RULES && journal.selected.is_some() && journal.lost == 0;
-    if open || (enabled && !selected && !journal.clean_install()) {
-        return Action::Work;
+    match load(&journal_path(dir, source)) {
+        Ok(Saved::Missing) => {
+            return if enabled {
+                Action::Work
+            } else {
+                Action::Nothing
+            }
+        }
+        Ok(Saved::Known(j)) => {
+            if j.files.values().any(|e| e.behind.is_some())
+                || (enabled && (j.rule < TYPE_RULES || j.todo() != 0))
+            {
+                return Action::Work;
+            }
+            return if j.has_history() {
+                Action::Line(j.line(now, source, today, report))
+            } else {
+                Action::Nothing
+            };
+        }
+        Ok(Saved::Damaged) => blank.lost = 1,
+        Ok(Saved::Newer(_)) => report.stats.count("journal_newer", 1),
+        Err(_) => report.stats.count("journal_error", 1),
     }
-    if journal.has_history() {
-        Action::Line(journal.line(now, source, today, Report::default()))
-    } else {
-        Action::Nothing
-    }
+    Action::Line(blank.line(now, source, today, report))
 }
 
 pub(in crate::context_composition::v2) fn step(
@@ -528,66 +520,22 @@ pub(in crate::context_composition::v2) fn step(
     let mut index = index?;
     index.gate = gate?;
     let path = journal_path(&run.state_dir, source);
-    let (today, cut, off) = if let Some(range) = kept_days(&index.gate) {
-        let (days, cut) = *cut.get_or_insert(range);
-        if days != range.0 {
-            return None;
-        }
-        (cut + (days as Day - 1), Some(cut), None)
-    } else {
-        let Saved::Known(j) = load(&path).ok()? else {
-            return None;
-        };
-        if !j.has_history() {
-            return None;
-        }
-        let day = j
-            .bound
-            .as_ref()
-            .map_or(0, |b| index.gate.day(&b.destination));
-        let Some(today) = index
-            .gate
-            .repair_day()
-            .filter(|_| j.files.values().any(|e| e.behind.is_some()))
-        else {
-            return Some(j.line(run.now, source, day, report));
-        };
-        (today, None, Some(j))
+    let (today, cut) = index.gate.recount_range(cut)?;
+    let mut journal = match load(&path).ok()? {
+        Saved::Known(j) => j,
+        Saved::Missing if cut.is_some() => Box::new(Journal {
+            schema: SCHEMA,
+            ..Default::default()
+        }),
+        _ => return None,
     };
-    let first = first_kept_day(target, cut.unwrap_or(today), today);
-    report.start_unclear = first.is_none();
-    let mut blank = Journal {
-        schema: SCHEMA,
-        rule: TYPE_RULES,
-        ..Default::default()
-    };
-    let mut journal = match off.map_or_else(|| load(&path), |j| Ok(Saved::Known(j))) {
-        Ok(Saved::Known(j)) if j.clean_install() => return None,
-        Ok(Saved::Known(j)) => j,
-        Ok(Saved::Missing) if first.is_none() => {
-            return Some(blank.line(run.now, source, today, report))
-        }
-        Ok(Saved::Missing) => {
-            blank.rule = 0;
-            Box::new(blank)
-        }
-        Ok(Saved::Damaged) => {
-            blank.lost = 1;
-            if first.is_some() {
-                let _ = blank.save_selection(&path, &mut report.stats);
-            }
-            Box::new(blank)
-        }
-        Ok(Saved::Newer(_)) => {
-            report.stats.count("journal_newer", 1);
-            return Some(blank.line(run.now, source, today, report));
-        }
-        Err(_) => {
-            report.stats.count("journal_error", 1);
-            return Some(blank.line(run.now, source, today, report));
-        }
-    };
-    if first.is_some() && (journal.lost == 0 || journal.rule < TYPE_RULES) {
+    if cut.is_none() && !journal.files.values().any(|e| e.behind.is_some()) {
+        return journal
+            .has_history()
+            .then(|| journal.line(run.now, source, today, report));
+    }
+    report.start_unclear = first_kept_day(target, cut.unwrap_or(today), today).is_none();
+    if !report.start_unclear {
         let (era, epoch, destination) = index.gate.recount_identity()?;
         let binding = Binding {
             era,
@@ -616,9 +564,10 @@ pub(in crate::context_composition::v2) fn step(
             today,
             cut,
         };
-        let selected = !journal.choose(&pass, binding, &mut report)
-            || journal.save_selection(&path, &mut report.stats).is_ok();
-        if selected && journal.files.values().any(|e| e.behind.is_some()) {
+        journal.choose(&pass, binding, &mut report);
+        if journal.save_selection(&path, &mut report.stats).is_ok()
+            && journal.files.values().any(|e| e.behind.is_some())
+        {
             let repairs = Repairs {
                 pins,
                 run,
