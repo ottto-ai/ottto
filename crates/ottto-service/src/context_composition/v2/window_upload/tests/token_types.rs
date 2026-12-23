@@ -356,15 +356,19 @@ fn waiting_day() -> (Example, u16) {
 fn a_typed_day_stops_waiting_for_owed_output_after_two_days() {
     let (mut e, _) = waiting_day();
     e.relay.live.as_mut().unwrap().at += DAY * 1_000_000;
-    // Stop after publication, before reserving or posting the new revision.
+    // Publication succeeded. The retry must reload the landed charge.
     marker::FAIL_MARKER.set(true);
-    assert_eq!(e.run(false).windows["scope_failed"], 1);
+    e.relay.fail_after = Some(0);
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("scope_failed"));
+    assert_eq!(stats.windows["reservations"], 1);
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
     assert!(marker::saved_record(&e)
         .window
         .unwrap()
         .current_reply_settled());
+    e.relay.fail_after = None;
     e.run(false);
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 1);
@@ -406,7 +410,7 @@ fn a_failed_save_keeps_the_day_held() {
             e.relay.live.as_mut().unwrap().at = hint("a", 10 + age).at;
             super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
             let stats = e.run(false);
-            assert_eq!(stats.windows["scope_failed"], 1);
+            assert!(!stats.windows.contains_key("scope_failed"));
             assert!(!stats.windows.contains_key("charge_left_waiting"));
             assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
             assert!(e.index.owed_windows.contains(SCOPE));
@@ -432,6 +436,51 @@ fn a_failed_save_keeps_the_day_held() {
             assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
         }
     }
+}
+
+#[test]
+fn a_failed_charge_save_still_sends_the_other_days() {
+    let (mut e, other) = waiting_day();
+    e.index.owed_shards.get_mut(SCOPE).unwrap().insert(other);
+    e.relay.live.as_mut().unwrap().at = hint("a", 13).at;
+    super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("scope_failed"));
+    assert!(!stats.windows.contains_key("charge_left_waiting"));
+    assert_eq!(e.relay.bodies.len(), 1);
+    let units = e.relay.bodies[0]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0]["generation"], 77);
+    assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+    assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([shard_id(KEY)]));
+
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("charge_left_waiting"));
+    assert_eq!(e.relay.bodies.len(), 2);
+    let decoded = decode(&e.relay.bodies[1]);
+    let units = decoded["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0]["generation"], 41);
+    assert_eq!(units[0]["day"], "1970-01-11");
+    assert_eq!(units[0]["rows"][0][17], 10);
+    assert_eq!(units[0]["rows"][1][21], 40);
+    assert_eq!(marker::saved_record(&e).pending_day(), None);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn a_failed_fallback_counts_the_scope_once() {
+    let (mut e, other) = waiting_day();
+    e.index.owed_shards.get_mut(SCOPE).unwrap().insert(other);
+    e.relay.live.as_mut().unwrap().at = hint("a", 13).at;
+    super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
+    marker::FAIL_MARKER.set(true);
+    let stats = e.run(false);
+    assert!(!marker::FAIL_MARKER.get());
+    assert_eq!(stats.windows["scope_failed"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+    assert!(e.index.owed_windows.contains(SCOPE));
 }
 
 #[test]

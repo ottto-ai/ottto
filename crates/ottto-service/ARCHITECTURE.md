@@ -1091,15 +1091,18 @@ This uses the same settlement as an idle read and leaves the window and
 repair data intact. Before posting, the sender verifies and publishes the
 replacement shards together with any masking changes under the account
 and label fence.
-A failed save or verification holds the scope for retry through D+5.
-From D+6 a failed save triggers one fresh preparation from the published
-manifest without settlement. Younger charges still within their retry
-period stay held. An account or label fence failure stops publication
-and delivery for that scope.
+
+If a save or verification fails after settlement starts, the sender
+prepares the scope once more from disk with settlement disabled. This
+second preparation holds only days with a still-pending charge through
+D+5. From D+6 those days can go out with the charge still pending.
+Other days follow the usual delivery rules. If preparation fails again,
+the sender skips the scope for this pass. An account or label fence
+failure stops publication and delivery for that scope.
 
 Settlement needs a matching, caught-up pin and checkpoint. A file selected
 for reading, awaiting repair or restart, quarantined or with a failed read
-sends its day after the normal hold with the charge still pending.
+normally sends its day after the two-day hold with the charge still pending.
 A later visit to the shard by the reader can still settle an idle
 quarantined file. The reader skips a pending charge with unread data,
 a failed read this pass or a pending repair or restart.
