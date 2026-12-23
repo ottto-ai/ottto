@@ -1940,19 +1940,31 @@ impl Projections {
                 continue;
             }
             let by_column = gate.fresh_hint && gate.current.token_types;
+            let typed = by_column && sums.counted_by_type();
             if record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
-                || (by_column && sums.counted_by_type() && pending_day == Some(day))
+                || (typed && pending_day == Some(day))
                 || !receipt.owed(revision, sender.build, by_column)
             {
                 self.held_days.insert(id, shard);
+                continue;
+            }
+            // A reply crossing midnight can leave only type totals on its
+            // last day. Never send an empty replacement in a narrower layout.
+            let skills_cache = gate.claude && gate.fresh_hint && gate.current.skills_cache;
+            let sends_cache = skills_cache && sums.cache_counted && !sums.cache.is_empty();
+            if !typed && !sums.types.is_empty() && !sums.has_ordinary_counts() && !sends_cache {
+                // A later hint can enable these totals only under matching rules.
+                if sums.counted_by_type() {
+                    self.held_days.insert(id, shard);
+                }
                 continue;
             }
             let mut next = Receipt {
                 revision,
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
-                skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
+                skills_cache,
                 by_column,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,

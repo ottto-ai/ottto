@@ -241,11 +241,13 @@ fn add_cells(mine: &mut Cells, more: &Cells) {
 }
 
 impl DaySums {
+    pub(crate) fn has_ordinary_counts(&self) -> bool {
+        self.head != [0; 9] || !self.windows.is_empty() || !self.tools.is_empty()
+    }
+
     pub(crate) fn cache_only(&self) -> bool {
         !self.cache.is_empty()
-            && self.head == [0; 9]
-            && self.windows.is_empty()
-            && self.tools.is_empty()
+            && !self.has_ordinary_counts()
             && self.types.is_empty()
             && self.starts.is_empty()
     }

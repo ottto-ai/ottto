@@ -1016,6 +1016,9 @@ Days counted under this build's rules have 22, adding the five totals
 in the order above. After masking and merging, rows join on window start,
 key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
+A reply crossing midnight can leave only type totals on its last day.
+Layouts that omit those totals skip the empty unit. A later hint can
+release it if the day was counted under this build's rules.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
@@ -1025,9 +1028,10 @@ item of a settled reply. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
 Only a day due to send 22 columns waits for its open reply to settle.
-After the next two server days, the upload includes the ordinary counts and
-any type totals already credited. The whole pending charge stays with the
-window. If it settles later, a new revision includes its totals.
+The hold expires when the server reaches the third UTC day after that day,
+48 to 72 hours after the last usage line. The next upload includes ordinary
+counts and any type totals already credited. The pending charge stays with
+the window. If it settles later, a new revision includes its totals.
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an
