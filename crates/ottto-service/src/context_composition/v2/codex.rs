@@ -274,7 +274,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         )
         && let Some(r) = out.counting_record(&mut state.counts, copied)
     {
-        r.codex_billing()
+        r.codex_charges()
             .turn_line(payload_type, payload.turn_id.str().as_deref());
     }
     // The window counter is on for this line, and the line is the session's own.
@@ -671,16 +671,16 @@ fn measure(out: &LineSink, state: &mut ParseState, copied: bool, ts_ms: Option<i
     let thinking = number("reasoning_output_tokens");
     let read = number("cached_input_tokens").unwrap_or(0);
     let written = number("cache_write_input_tokens").unwrap_or(0);
-    let coverage = r.codex_billing();
-    let billed = coverage.bills(value, &state.session);
+    let coverage = r.codex_charges();
+    let charged = coverage.bills(value, &state.session);
     if coverage.is_empty() {
-        r.codex_billed = None;
+        r.codex_charged = None;
     }
     if let Some(w) = r.window.as_deref_mut() {
         // As before, the ordinary size includes the full reported cache,
         // even if an inconsistent input field is smaller.
         let input = input.map(|n| n.max(read.saturating_add(written)));
-        let bill = billed.then(|| {
+        let bill = charged.then(|| {
             // Codex includes reads and writes in the whole input count.
             let fresh = input
                 .unwrap_or_default()

@@ -8,7 +8,7 @@
 //! and deferred-tools records are never counted, and copied history is found
 //! by its `forkedFrom` marker, else by its timestamp, not its record id.
 
-mod billed;
+mod charged;
 use super::super::image_size::{ImageRule, Images};
 use super::super::measure::{basename_stem, image_tokens, python_json_dumps, serialize_attachment};
 use super::aggregate::{Day, Slot};
@@ -28,8 +28,8 @@ use crate::context_counter::{
 };
 use crate::snapshots::claude_request_money::{claude_cache_creation, CacheCreation};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
-use billed::BilledLine;
-pub(super) use billed::ClaudeBilled;
+use charged::ChargedLine;
+pub(super) use charged::ClaudeCharged;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
@@ -512,7 +512,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             && let Some(r) = out.counting_record(&mut state.counts, copied)
             && let Some(m) = &message
             && let Some(value) = m.usage.value()
-            && let Some(line) = crate::snapshots::claude_billed_line(
+            && let Some(line) = crate::snapshots::claude_charged_line(
                 m.id.str().as_deref(),
                 view.request_id
                     .str()
@@ -520,13 +520,13 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     .as_deref(),
                 value,
             ) {
-            let mut billed = r.claude_billed.take().unwrap_or_default();
-            let admission = billed.line(line.reply.as_deref(), ts_ms, own_from, suspect);
-            if counted && matches!(admission, BilledLine::BeforeBirth) {
+            let mut charges = r.claude_charged.take().unwrap_or_default();
+            let admission = charges.line(line.reply.as_deref(), ts_ms, own_from, suspect);
+            if counted && matches!(admission, ChargedLine::BeforeBirth) {
                 out.stats.replies_before_birth += 1;
             }
-            if billed.has_reply() {
-                r.claude_billed = Some(billed);
+            if charges.has_reply() {
+                r.claude_charged = Some(charges);
             }
             Some((
                 admission,
@@ -551,10 +551,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             }
             if let Some(usage) = message.as_ref().and_then(|m| usage(m.usage)) {
                 match bill {
-                    Some((BilledLine::First, charge)) => {
+                    Some((ChargedLine::First, charge)) => {
                         w.measured_with_charge(usage, Some(charge))
                     }
-                    Some((BilledLine::Later, charge)) => {
+                    Some((ChargedLine::Later, charge)) => {
                         w.measured(usage);
                         w.recharged(charge);
                     }

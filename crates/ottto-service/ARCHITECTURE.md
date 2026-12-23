@@ -975,7 +975,7 @@ the charge. The last usage line supplies its day. Ordinary counts still
 use the original request day and include requests declined for type totals.
 
 Claude Code uses the cost reader's reply key and usage fields. Each file
-keeps the last billed key's hash and the newest billed usage time. Another
+keeps the last charged key's hash and the newest charged usage time. Another
 key needs a later time at or after file birth. The ordinary copy allowance
 of one minute does not apply. A reply dated before file birth is charged
 by the file it was copied from, and if that file is gone before counting,
@@ -1016,6 +1016,8 @@ is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
 one through this build's rule number selects columns for the entire pass.
 Otherwise the original body stays byte for byte the same, with no `names`
 and only rows with nonzero ordinary counts, 16 cells plus images when nonzero.
+Shared cases and by-row bodies keep `counting_version` 1, while a by-column
+body carries the rule number of its typed days (`TYPE_RULES`, currently 2).
 
 Each table by column is `[row count, column, ...]`. Equal cells share one
 value, other columns list one cell per row and an empty table is `[0]`.

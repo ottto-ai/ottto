@@ -4,18 +4,18 @@ use super::line::{
 };
 use serde_json::{json, Value};
 
-pub(crate) struct ClaudeBilledLine {
+pub(crate) struct ClaudeChargedLine {
     pub(crate) reply: Option<String>,
     pub(crate) types: [u64; 4],
     pub(crate) output: u64,
     pub(crate) thinking: u64,
 }
 
-pub(crate) fn claude_billed_line(
+pub(crate) fn claude_charged_line(
     message: Option<&str>,
     request: Option<&str>,
     usage: Value,
-) -> Option<ClaudeBilledLine> {
+) -> Option<ClaudeChargedLine> {
     let mut record = json!({"message":{"id":message},"requestId":request});
     record["message"]["usage"] = usage;
     let billed = claude_code_delta_usage(&record)?;
@@ -25,7 +25,7 @@ pub(crate) fn claude_billed_line(
     {
         return None;
     }
-    Some(ClaudeBilledLine {
+    Some(ClaudeChargedLine {
         reply: claude_code_usage_dedup_key(&record),
         types: [
             billed.cache_read_tokens,
@@ -47,7 +47,7 @@ mod tests {
         let one = json!({"input_tokens":3, "cache_read_input_tokens":5,
             "cache_creation":{"ephemeral_1h_input_tokens":7,"ephemeral_5m_input_tokens":2}});
         let read = |id, calls: Value| {
-            claude_billed_line(
+            claude_charged_line(
                 Some("m"),
                 Some(id),
                 json!({"input_tokens":0,

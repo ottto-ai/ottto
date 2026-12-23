@@ -454,7 +454,7 @@ pub(crate) struct Usage {
     pub(crate) thinking: Option<u64>,
 }
 
-/// A single billed request. Usage can grow until the reply finishes.
+/// A single charged request. Usage can grow until the reply finishes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Charge {
     pub(crate) types: InputTypes,
@@ -692,7 +692,7 @@ pub(crate) struct Window {
     type_rules: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     charge: Option<Charge>,
-    /// Only a billed measurement with a matching baseline extends the order.
+    /// Only a charged measurement with a matching baseline extends the order.
     #[serde(skip)]
     in_step: bool,
 }

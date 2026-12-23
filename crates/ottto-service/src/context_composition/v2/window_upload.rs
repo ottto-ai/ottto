@@ -993,9 +993,9 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_model: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) claude_billed: Option<super::claude::ClaudeBilled>,
+    pub(super) claude_charged: Option<super::claude::ClaudeCharged>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) codex_billed: Option<crate::snapshots::CodexBilled>,
+    pub(super) codex_charged: Option<crate::snapshots::CodexCharged>,
     // A missing turn model disables sizing but preserves pending request attribution.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) turn_model_missing: bool,
@@ -1016,8 +1016,8 @@ pub(super) struct Record {
 pub(super) fn heap(records: &[Record]) -> usize {
     let mut bytes = std::mem::size_of_val(records);
     for r in records {
-        if let Some(billed) = &r.codex_billed {
-            bytes += billed.heap_bytes();
+        if let Some(charged) = &r.codex_charged {
+            bytes += charged.heap_bytes();
         }
         bytes += r.next_model.as_deref().map_or(0, str::len);
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
@@ -1093,9 +1093,9 @@ fn mask_window(window: &mut Window, claude: bool) {
 }
 
 impl Record {
-    pub(super) fn codex_billing(&mut self) -> &mut crate::snapshots::CodexBilled {
-        self.codex_billed
-            .get_or_insert_with(|| crate::snapshots::CodexBilled::new(self.from_zero))
+    pub(super) fn codex_charges(&mut self) -> &mut crate::snapshots::CodexCharged {
+        self.codex_charged
+            .get_or_insert_with(|| crate::snapshots::CodexCharged::new(self.from_zero))
     }
 
     // Older senders sometimes withheld only in the receipt. Invalidate the
@@ -1243,8 +1243,8 @@ impl Index {
                 agent: s.agent_author,
                 withheld: gate.current.labels_on_since.is_none(),
                 next_model: None,
-                claude_billed: None,
-                codex_billed: None,
+                claude_charged: None,
+                codex_charged: None,
                 turn_model_missing: false,
                 window: from_zero.then(Box::default),
                 extra_other_loads: 0,
@@ -1469,6 +1469,10 @@ pub(super) fn as_saved(ack: &mut UploadAck) {
 pub(super) type MaskStamp = (String, Option<i128>, Option<i64>);
 
 impl Gate {
+    fn by_column(&self) -> bool {
+        self.fresh_hint && self.current.token_types
+    }
+
     fn mask_stamp(&self) -> MaskStamp {
         (
             self.current.destination.clone(),
@@ -1956,7 +1960,7 @@ impl Projections {
             if receipt.answered && receipt.revision == revision {
                 continue;
             }
-            let by_column = gate.fresh_hint && gate.current.token_types;
+            let by_column = gate.by_column();
             let typed = by_column && sums.counted_by_type();
             if record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
@@ -2390,8 +2394,7 @@ pub(super) fn send(
         "agent_source": source.label(),
         "machine_id": target.machine_id,
         "collector_version": super::COLLECTOR_VERSION,
-        // The rule number of every day in this body that is sent by type.
-        "counting_version": TYPE_RULES,
+        "counting_version": if gate.by_column() { TYPE_RULES } else { 1 },
         "captured_at": run.now.format(&Rfc3339).ok()?,
         "units": []
     });

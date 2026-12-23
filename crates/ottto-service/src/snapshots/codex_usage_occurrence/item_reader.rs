@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct CodexBilled {
+pub(crate) struct CodexCharged {
     covered: Option<(T6, T6, String, bool)>,
     turn: Turn,
     closed: Option<String>,
@@ -26,7 +26,7 @@ fn time_ordered(id: &str) -> bool {
     crate::hex::is_uuid(id) && id.as_bytes()[14] == b'7'
 }
 
-impl CodexBilled {
+impl CodexCharged {
     pub(crate) fn new(from_zero: bool) -> Self {
         Self {
             turn: if from_zero {
@@ -123,7 +123,7 @@ mod tests {
     fn random_turns_only_exclude_an_exact_reopen() {
         let random = "ffffffff-ffff-4000-8000-000000000001";
         let ordered = "0199f7a0-0000-7000-8000-000000000002";
-        let mut state = CodexBilled::new(true);
+        let mut state = CodexCharged::new(true);
         state.turn_line("task_started", Some(random));
         state.turn_line("task_complete", Some(random));
         let mut reopened = state.clone();
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn earlier_ordered_turns_stay_closed() {
-        let mut state = CodexBilled::new(true);
+        let mut state = CodexCharged::new(true);
         let earlier = "0199f7a0-0000-7000-8000-000000000001";
         state.turn_line(
             "task_complete",
@@ -147,13 +147,13 @@ mod tests {
 
     #[test]
     fn coverage_precedes_turn_checks_and_survives_restore() {
-        let mut state = CodexBilled::default();
+        let mut state = CodexCharged::default();
         state.turn_line("task_started", Some("1"));
         assert!(!state.bills(record("2"), "thread"));
-        let mut state: CodexBilled = serde_json::from_value(json!(state)).unwrap();
+        let mut state: CodexCharged = serde_json::from_value(json!(state)).unwrap();
         assert!(!state.bills(record("1"), "thread"));
         assert!(state.heap_bytes() > 0);
-        assert!(CodexBilled::new(false).bills(record("1"), "thread"));
-        assert!(!CodexBilled::new(true).bills(record("1"), "thread"));
+        assert!(CodexCharged::new(false).bills(record("1"), "thread"));
+        assert!(!CodexCharged::new(true).bills(record("1"), "thread"));
     }
 }
