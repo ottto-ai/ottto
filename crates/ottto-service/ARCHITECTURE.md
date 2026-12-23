@@ -961,32 +961,6 @@ Unsupported or uncountable text keeps its length with no allowance. This
 changes attribution only. Lengths, measured totals and the evidence for
 whole cells stay the same.
 
-For Claude Code, visible text shares measured growth by an estimated count
-from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
-newest, and every model uses it, also one whose name is new or unknown: only
-the split of a measured total depends on it. Each text block is counted
-alone. A tool result adds five tokens once, a prompt or a rendered addition
-four. The counter runs offline and its estimate only sets a split weight, in
-the same length unit images use. Text and method are never saved or sent. An
-open step saves that weight, as before, and uploads carry the shares made
-from it.
-Rebuilt attachment fields, documents, tool references, ToolSearch results
-and items with a text block over 2 MiB keep their previous weights. Replies still split by
-length, and session starts do not use it. New vocabularies come only from
-public ctok releases.
-
-An item enters with its length weight and its text is held in memory, at
-most 256 KiB per window with its entries, and as much for the item being
-read. `Window::split` counts held text when the step it divides landed on
-several rows. A step on one row gives that row everything, and a window's
-opening is never divided, so neither needs a count and no share changes.
-Text over the bound, and what a read still holds when it returns, is counted
-at once: held text is never saved. The rule for what is a row lives only in
-`split`. While counting, the lent slot holds the counts of up to 32K words
-and texts between words (1 MiB), for one pass. Longer words, and any that
-find no free place, are counted each time. A 2 MiB block that needs Unicode
-normalization can take up to 30 MiB of scratch until its count ends.
-
 Each key also gets its tokens by how the provider charged them: cache read,
 cache write (1 hour), cache write (5 minutes), input and output. An open
 window keeps the order of what its prompt holds (`context_counter/order.rs`):
