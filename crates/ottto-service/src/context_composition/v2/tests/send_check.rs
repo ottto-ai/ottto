@@ -604,6 +604,9 @@ fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
         Some(day_of(day(2).date()))
     );
     assert_eq!(first(Some("soon"), Some("b"), false), Some(Day::MAX));
+    // The last second of the calendar, written an hour west of UTC.
+    let late = "9999-12-31T23:59:59-01:00";
+    assert_eq!(first(Some(late), Some("b"), false), Some(Day::MAX));
     assert_eq!(first(None, None, true), Some(Day::MAX));
     // Saved for another account, or for none.
     assert_eq!(first(Some(&saved), Some("a"), false), Some(Day::MAX));
