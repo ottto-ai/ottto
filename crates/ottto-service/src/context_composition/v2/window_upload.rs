@@ -1523,6 +1523,17 @@ impl Gate {
         self.fresh_hint && self.current.token_types
     }
 
+    // Hold the whole pending charge through the next two server days.
+    // A later settlement can still send a revised day.
+    pub(super) fn pending_day(&self, record: &Record) -> Option<i32> {
+        record
+            .window
+            .as_deref()
+            .and_then(Window::unsettled_reply_day)
+            .map(|day| day.max(record.floor))
+            .filter(|&day| self.day(&record.destination).saturating_sub(day) <= 2)
+    }
+
     fn mask_stamp(&self) -> MaskStamp {
         (
             self.current.destination.clone(),
@@ -2069,14 +2080,7 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
-        // Hold the whole pending charge through the next two server days.
-        // A later settlement can still send a revised day.
-        let pending_day = record
-            .window
-            .as_deref()
-            .and_then(Window::unsettled_reply_day)
-            .map(|day| day.max(record.floor))
-            .filter(|&day| gate.day(&record.destination).saturating_sub(day) <= 2);
+        let pending_day = gate.pending_day(record);
         let begin = self.delivery.queue.len();
         let mut first_count = record.start == 0 && record.floor == 0;
         for (&day, &(revision, ref sums)) in &record.units {
@@ -2129,19 +2133,14 @@ impl Projections {
                 }
                 continue;
             }
-            let mut next = Receipt {
+            let mut next = sender.receipt(
+                record,
+                file,
                 revision,
-                wire_revision: Some(self.sequence.max(revision)),
-                claude: gate.claude,
-                skills_cache,
-                by_column,
-                shard: Some(shard),
-                withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
-                folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
-                // The count outlives each new attempt; only an accepted answer clears it.
-                not_applied: receipt.not_applied,
-                ..Default::default()
-            };
+                self.sequence,
+                receipt,
+                (by_column, skills_cache),
+            );
             let Ok((hidden, pieces)) = next.pieces(record, sums, key, info) else {
                 stats.count("oversize", 1);
                 self.held_days.insert(id, shard);
@@ -2268,7 +2267,40 @@ fn admit<T>(
     Some(post(target))
 }
 
+/// Persist the wire revision before any pieces can be sent.
+fn reserve(marker: &Path, sequence: u64, stats: &mut SourceStats) -> Result<(), ()> {
+    stats.state_bytes += write_json(marker, &sequence).map_err(|_| ())?;
+    stats.count("reservations", 1);
+    Ok(())
+}
+
 impl Sender<'_> {
+    /// Keep the mask and retry count across attempts.
+    fn receipt(
+        &self,
+        record: &Record,
+        file: &Path,
+        revision: u64,
+        wire: u64,
+        prior: &Receipt,
+        (by_column, skills_cache): (bool, bool),
+    ) -> Receipt {
+        let gate = self.gate;
+        Receipt {
+            revision,
+            wire_revision: Some(wire.max(revision)),
+            claude: gate.claude,
+            skills_cache,
+            by_column,
+            shard: prior.shard,
+            withheld: gate.clock_unreadable || record.withheld || prior.withheld,
+            folder: self.folders.as_ref().and_then(|p| p.transcript_id(file)),
+            // The count outlives each new attempt; only an accepted answer clears it.
+            not_applied: prior.not_applied,
+            ..Default::default()
+        }
+    }
+
     // Visit all selected shards before retiring receipts or reserving a
     // revision. A damaged shard must never look like a removal.
     fn prepare(
@@ -2469,8 +2501,7 @@ impl Sender<'_> {
                 .fold(staged.sequence, |seq, (key, ..)| {
                     seq.max(delivery.ack.windows[key].revision)
                 });
-            stats.state_bytes += write_json(&marker, &sequence).map_err(|_| ())?;
-            stats.count("reservations", 1);
+            reserve(&marker, sequence, stats)?;
         }
         scope.files.clear();
         Ok((
@@ -2508,6 +2539,102 @@ impl Sender<'_> {
                 .uploader
                 .binding_current(&self.gate.current.destination)
     }
+
+    /// Start each pass with the header used to size its posts.
+    fn body(&self, run: &Run, source: Source, machine_id: &str) -> Option<Value> {
+        Some(json!({
+            "contract": "context_composition_session_days:v2",
+            "agent_source": source.label(),
+            "machine_id": machine_id,
+            "collector_version": super::COLLECTOR_VERSION,
+            "counting_version": if self.gate.by_column() { TYPE_RULES } else { 1 },
+            "captured_at": run.now.format(&Rfc3339).ok()?,
+            "units": []
+        }))
+    }
+}
+
+struct Opened {
+    build: String,
+    gate: Gate,
+    source: Source,
+}
+
+impl Opened {
+    /// Refresh the hint and check that the pass can still send.
+    fn new(
+        run: &Run,
+        source: Source,
+        index: &mut Index,
+        target: &mut UploadTarget,
+        stats: &mut SourceStats,
+    ) -> Option<Self> {
+        let pass = &index.gate;
+        (pass.counting() && !stats.cut).then_some(())?;
+        let hint = target.uploader.window_hint().ok()?;
+        let Some(mut gate) = Gate::refresh(
+            (&run.state_dir, run.clock),
+            OffsetDateTime::now_utc,
+            source,
+            hint,
+            Some(target),
+            Some(pass),
+            stats,
+        ) else {
+            stats.count("fenced", 1);
+            return None;
+        };
+        gate.restore_check(index);
+        let pass = &index.gate;
+        if !gate.same_pass(pass)
+            || !gate.fresh_hint
+            || !gate.active()
+            || !gate.recent()
+            || gate.current.folders != pass.current.folders
+        {
+            stats.count("fenced", 1);
+            return None;
+        }
+        // A same-day hint can be newer in the pass than in the install record.
+        gate.current.token_types &= pass
+            .latest
+            .get(&gate.current.destination)
+            .is_none_or(|&at| gate.current.at >= at);
+        let build =
+            ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
+        Some(Self {
+            build,
+            gate,
+            source,
+        })
+    }
+
+    /// Capture folder assignments once for the pass.
+    fn sender(&self) -> Option<Sender<'_>> {
+        let folders = if self.gate.current.folders {
+            let (product, _) = super::harvest::source_order(0)
+                .into_iter()
+                .find(|p| p.1 == self.source)?;
+            let home = crate::snapshot_sync::home_dir().ok()?;
+            crate::snapshot_roots::folders::Page::capture(product, &home, &[]).ok()
+        } else {
+            None
+        };
+        Some(Sender {
+            gate: &self.gate,
+            folders,
+            build: &self.build,
+        })
+    }
+}
+
+/// Replace text with name positions only for column layouts.
+fn encode(body: &mut Value, mut units: Vec<Value>, by_column: bool) -> Option<Vec<u8>> {
+    if by_column {
+        body["names"] = Value::from(columns::name_positions(&mut units));
+    }
+    body["units"] = Value::Array(units);
+    serde_json::to_vec(body).ok()
 }
 
 pub(super) fn send(
@@ -2518,62 +2645,9 @@ pub(super) fn send(
     handed: &mut super::scope::Handed,
     stats: &mut SourceStats,
 ) -> Option<()> {
-    let pass = &index.gate;
-    (pass.counting() && !stats.cut).then_some(())?;
-    let hint = target.uploader.window_hint().ok()?;
-    let Some(mut gate) = Gate::refresh(
-        (&run.state_dir, run.clock),
-        OffsetDateTime::now_utc,
-        source,
-        hint,
-        Some(target),
-        Some(pass),
-        stats,
-    ) else {
-        stats.count("fenced", 1);
-        return None;
-    };
-    gate.restore_check(index);
-    let pass = &index.gate;
-    if !gate.same_pass(pass)
-        || !gate.fresh_hint
-        || !gate.active()
-        || !gate.recent()
-        || gate.current.folders != pass.current.folders
-    {
-        stats.count("fenced", 1);
-        return None;
-    }
-    // A same-day hint can be newer in the pass than in the install record.
-    gate.current.token_types &= pass
-        .latest
-        .get(&gate.current.destination)
-        .is_none_or(|&at| gate.current.at >= at);
-    let build =
-        ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
-    let folders = if gate.current.folders {
-        let (product, _) = super::harvest::source_order(0)
-            .into_iter()
-            .find(|p| p.1 == source)?;
-        let home = crate::snapshot_sync::home_dir().ok()?;
-        crate::snapshot_roots::folders::Page::capture(product, &home, &[]).ok()
-    } else {
-        None
-    };
-    let sender = Sender {
-        gate: &gate,
-        folders,
-        build: &build,
-    };
-    let mut body = json!({
-        "contract": "context_composition_session_days:v2",
-        "agent_source": source.label(),
-        "machine_id": target.machine_id,
-        "collector_version": super::COLLECTOR_VERSION,
-        "counting_version": if gate.by_column() { TYPE_RULES } else { 1 },
-        "captured_at": run.now.format(&Rfc3339).ok()?,
-        "units": []
-    });
+    let opened = Opened::new(run, source, index, target, stats)?;
+    let sender = opened.sender()?;
+    let mut body = sender.body(run, source, target.machine_id)?;
     let overhead = body.to_string().len();
     for id in index.owed_windows.clone() {
         if index.quarantined_scopes.contains_key(&id) || index.initializing_windows.contains(&id) {
@@ -2608,14 +2682,10 @@ pub(super) fn send(
             }
             // Every piece of a pass is staged under one hint, so a body has
             // one layout. Text becomes positions only when every unit says so.
-            if keys
+            let by_column = keys
                 .iter()
-                .all(|(key, ..)| delivery.ack.windows[key].by_column)
-            {
-                body["names"] = Value::from(columns::name_positions(&mut units));
-            }
-            body["units"] = Value::Array(units);
-            let bytes = serde_json::to_vec(&body).ok()?;
+                .all(|(key, ..)| delivery.ack.windows[key].by_column);
+            let bytes = encode(&mut body, units, by_column)?;
             #[cfg(test)]
             tests::body_prepared(run);
             let Some(reply) = sender.admitted(run, source, target, |target| {
@@ -2662,7 +2732,7 @@ pub(super) fn send(
                             .get(k)
                             .map_or_else(|| a.frozen.len(), |day| day.lengths.len());
                         if *piece + 1 == pieces && results.len() == pieces {
-                            saved.gate.confirmed |= a.answer(&results, pieces, &build);
+                            saved.gate.confirmed |= a.answer(&results, pieces, sender.build);
                             if stale_mixed(&results) {
                                 stats.count("stale_mixed", 1);
                             } else if results.contains(&Answer::Invalid) {
@@ -2709,7 +2779,9 @@ pub(super) fn send(
                 }
             }
         }
-        index.window_masks.insert(id.clone(), gate.mask_stamp());
+        index
+            .window_masks
+            .insert(id.clone(), sender.gate.mask_stamp());
         if delivery.owed.is_empty() {
             index.owed_windows.remove(&id);
             index.owed_shards.remove(&id);
