@@ -1049,9 +1049,10 @@ holds a block with no known weight, or whose parts miss the measured size by
 10% or more keeps its one `opening` row and sends no parts.
 
 A Claude Code part takes a name only from a line whose own time allows it. A
-body has no time in the log and goes by the line before it. An instruction
-file is named only when its real place, links followed, is inside the
-checkout. Its folder lookups have a cache of their own, so they never change
+body has no time in the log and goes by the last line with one. A line that
+is skipped or cannot be read withdraws that permission until the next line
+with a time. An instruction file is named only when its real place, links
+followed, is in the checkout itself, not outside it or in one nested in it. Its folder lookups have a cache of their own, so they never change
 the file names of ordinary rows.
 
 For Claude Code, visible text shares measured growth by an estimated count

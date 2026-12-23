@@ -372,33 +372,35 @@ fn skill_result(
     )
 }
 
+/// Withdraws the permission the last dated line gave to a body after it.
+fn take_names(out: &LineSink, state: &mut ParseState) -> bool {
+    out.start_counter(&mut state.counts, false)
+        .is_some_and(|(starts, _)| starts.allow_names(false))
+}
+
 /// Index an owned line and reuse any value decoded for its start.
 fn start_line(
     out: &LineSink,
     state: &mut ParseState,
     (kind, text, attachment): (&str, &str, Raw),
     author: Author,
-    labels: Option<bool>,
+    (labels, named): (Option<bool>, bool),
     (compacted, copied): (bool, bool),
 ) -> Option<Value> {
-    let at = out.place.as_ref()?.at;
+    let at = out.place.as_ref().map(|place| place.at);
     let cwd = state.cwd.as_deref().map(Path::new);
     let ctx = out.ctx(state, cwd, state.has_rendered, author);
-    // Every dated line counts here, also a copied one or a kind the index skips.
-    if let (Some(labels), Some((starts, _))) = (labels, out.start_counter(&mut state.counts, false))
-    {
-        starts.dated(labels);
-    }
-    let (starts, window) = out.start_counter(&mut state.counts, copied)?;
-    if compacted {
+    let (starts, window) = out.start_counter(&mut state.counts, false)?;
+    if copied || at.is_none() {
+        // Not indexed, but a body after it still goes by its time.
+    } else if compacted {
         starts.claude().open(true);
     } else if state.own_lines == 1 && window.is_some_and(|w| !w.divides_next()) {
         // Only a window read from its file's first own line has all of it.
         starts.claude().open(false);
     }
-    if !starts.reads_line(kind) {
-        return None;
-    }
+    starts.allow_names(labels.unwrap_or(named));
+    let at = at.filter(|_| !copied && starts.reads_line(kind))?;
     starts
         .claude()
         .line(at, text, &ctx, labels, (kind, attachment))
@@ -441,6 +443,9 @@ fn start_reply(
 }
 
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
+    // Whatever makes this line return early, no body after it is named by an
+    // older one: only `start_line` gives the permission back.
+    let named = take_names(out, state);
     if claude_never_counted(line) {
         out.stats.prefix_skipped += 1;
         return;
@@ -558,7 +563,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         state,
         (line_type, text, view.attachment),
         author,
-        ts.map(|_| labels),
+        (ts.map(|_| labels), named),
         (compacted, copied),
     );
 

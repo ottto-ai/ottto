@@ -1860,12 +1860,13 @@ fn a_full_cache_stops_looking_up_and_counts() {
 fn an_instruction_file_is_named_only_inside_its_checkout() {
     let scratch = crate::test_scratch::ScratchDir::new("composition-instruction-paths");
     let root = scratch.canonicalize().unwrap();
-    for folder in ["repo/.git", "repo/docs", "outside/sub"] {
+    for folder in ["repo/.git", "repo/docs", "repo/vendor/.git", "outside/sub"] {
         std::fs::create_dir_all(root.join(folder)).unwrap();
     }
     for file in [
         "repo/AGENTS.md",
         "repo/docs/a.md",
+        "repo/vendor/AGENTS.md",
         "outside/team.md",
         "outside/AGENTS.md",
     ] {
@@ -1875,6 +1876,7 @@ fn an_instruction_file_is_named_only_inside_its_checkout() {
         std::os::unix::fs::symlink(root.join(to), root.join(at)).unwrap();
     };
     link("repo/AGENTS.md", "repo/CLAUDE.md");
+    link("repo/vendor/AGENTS.md", "repo/VENDOR.md");
     link("outside", "repo/linked");
     link("outside/team.md", "repo/team.md");
     link("outside/sub", "repo/sub");
@@ -1888,6 +1890,7 @@ fn an_instruction_file_is_named_only_inside_its_checkout() {
         ("repo/docs/../AGENTS.md", Some("AGENTS.md")),
         // The link comes first, so this is the file outside.
         ("repo/sub/../AGENTS.md", None),
+        ("repo/VENDOR.md", None),
         ("repo/linked/team.md", None),
         ("repo/team.md", None),
         ("repo/gone.md", None),

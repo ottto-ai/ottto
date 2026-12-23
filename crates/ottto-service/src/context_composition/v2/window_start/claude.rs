@@ -297,8 +297,8 @@ impl Starts {
         });
     }
 
-    pub(super) fn dated(&mut self, labels: bool) {
-        self.named = labels;
+    pub(super) fn allow_names(&mut self, allowed: bool) -> bool {
+        std::mem::replace(&mut self.named, allowed)
     }
 
     pub(super) fn waiting(&self) -> Option<Origin> {
@@ -339,7 +339,7 @@ impl Starts {
             ..at
         };
         if let Some(labels) = labels {
-            self.dated(labels);
+            self.allow_names(labels);
         }
         let owned: Option<String>;
         let line = decode_view!(text, owned, LogLine)?;

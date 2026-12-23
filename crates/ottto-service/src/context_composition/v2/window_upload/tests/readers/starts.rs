@@ -218,14 +218,24 @@ fn a_claude_body_goes_by_the_last_dated_line() {
     let named = tools(&lines, 0);
     assert_eq!(named.len(), 2);
     assert!(named.iter().all(Option::is_some));
-    let skipped = json!({"type":"system","subtype":"informational",
-        "timestamp":"1969-12-31T23:59:02Z"});
-    lines.insert(2, skipped.to_string());
-    for split in [0, 2, 3, 4] {
-        let tools = tools(&lines, split);
-        assert_eq!(tools.len(), 2, "saved after {split}");
-        assert_eq!(tools.iter().flatten().count(), 1, "saved after {split}");
-        assert!(tools.iter().flatten().all(|name| !name.contains("red")));
+    // Read but not indexed, skipped before decoding, and not readable.
+    for skipped in [
+        r#"{"type":"system","subtype":"informational","timestamp":"1969-12-31T23:59:02Z"}"#,
+        r#"{"attachment":{"type":"prompt_snapshot"},"type":"attachment","timestamp":"1969-12-31T23:59:02Z"}"#,
+        r#"{"type":"system","timestamp":"#,
+    ] {
+        let mut lines = lines.clone();
+        lines.insert(2, skipped.to_string());
+        for split in [0, 2, 3, 4] {
+            let tools = tools(&lines, split);
+            assert_eq!(tools.len(), 2, "{skipped} saved after {split}");
+            assert_eq!(
+                tools.iter().flatten().count(),
+                1,
+                "{skipped} saved after {split}"
+            );
+            assert!(tools.iter().flatten().all(|name| !name.contains("red")));
+        }
     }
 }
 

@@ -872,7 +872,8 @@ impl GitRootCache {
 impl GitRootCache {
     /// An instruction file's absolute path relative to the root of any
     /// checkout of this repository, or `None` when the file is not proven to
-    /// be in one: a link that leads out of the checkout is not.
+    /// be in one: a link that leads out of the checkout, or into another one
+    /// nested in it, is not.
     pub(crate) fn path_in_repository(&mut self, raw: &str, hash: &str) -> Option<String> {
         if !self.lookup || !raw.starts_with('/') {
             return None;
@@ -891,7 +892,9 @@ impl GitRootCache {
         // leads elsewhere than the shortened path says.
         let file = Path::new(raw).canonicalize().ok()?;
         let same = raw == path || Path::new(&path).canonicalize().ok()? == file;
-        (same && file.starts_with(root.canonicalize().ok()?)).then_some(relative)
+        // The nearest checkout: one nested inside this one is not this one.
+        let nearest = own.root_of(file.parent()?.to_str()?)?;
+        (same && root.canonicalize().ok()? == Path::new(&nearest)).then_some(relative)
     }
 }
 
