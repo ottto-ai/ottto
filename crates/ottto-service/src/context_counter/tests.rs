@@ -51,16 +51,26 @@ fn apply(w: &mut Window, event: &Event) {
         Event::SuspectRequest => w.suspect_request(),
         Event::Measured(input, output, thinking) => w.measured(Usage {
             input: *input,
-            types: None,
             output: *output,
             thinking: *thinking,
         }),
-        Event::Charged(types, output, thinking) => w.measured(Usage {
-            input: None,
-            types: Some(*types),
-            output: *output,
-            thinking: *thinking,
-        }),
+        Event::Charged(types, output, thinking) => {
+            let bill = Charge {
+                types: *types,
+                output: output.unwrap_or_default(),
+                thinking: thinking.unwrap_or_default(),
+                done: true,
+                at: None,
+            };
+            w.measured_with_charge(
+                Usage {
+                    input: Some(bill.input()),
+                    output: *output,
+                    thinking: *thinking,
+                },
+                Some(bill),
+            );
+        }
         Event::Entered(key, length) => w.entered(key.clone(), *length),
         Event::EnteredWeighted(key, length, weight) => {
             w.entered_weighted(key.clone(), *length, *weight)
@@ -834,11 +844,7 @@ fn split_tokens_matches_the_sorted_128_bit_split() {
 }
 
 fn charged(w: &mut Window, types: InputTypes, output: Option<u64>) {
-    w.measured(Usage {
-        types: Some(types),
-        output,
-        ..Usage::default()
-    });
+    apply(w, &Event::Charged(types, output, None));
 }
 
 /// A key's tokens by type in the window that started at 1.
@@ -859,7 +865,7 @@ fn a_window_another_build_measured_is_not_counted_by_type_until_it_is_compacted(
     let mut w = opened_window();
     w.entered(Key::part("a"), 50);
     w.reply_starts(None, None);
-    apply(&mut w, &Event::Measured(Some(150), Some(9), None));
+    charged(&mut w, [100, 0, 50, 0], Some(9));
     w.idle();
     w.drain();
     let mut w = saved_by_an_older_build(&w);
@@ -936,30 +942,45 @@ fn a_pass_that_ends_inside_a_reply_still_credits_its_output_once() {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);
     charged(&mut w, [0, 0, 0, 10], Some(40));
+    w.charge.as_mut().unwrap().done = false;
     // The pass ends before the reply's items are read: its output waits,
     // and its day is not finished.
     w.idle();
     assert!(w.current_reply_measured() && !w.current_reply_settled());
     w.reply_item(Key::part("tool_call_text"), 30);
     w.idle();
-    assert!(w.current_reply_settled());
+    assert!(!w.current_reply_settled());
     w.reply_item(Key::part("reply_text"), 10);
     // A later line of the same reply reports more output.
-    charged(&mut w, [0, 0, 0, 10], Some(60));
+    w.recharged(Charge {
+        types: [0, 0, 0, 10],
+        output: 60,
+        done: true,
+        ..Default::default()
+    });
     w.idle();
+    assert!(w.current_reply_settled());
     w.close();
     let mut day = w.drain().remove(0);
-    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 40 + 15]);
-    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 5]);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 45]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 15]);
     assert_eq!(typed(&mut day, "opening"), [0, 0, 0, 10, 0]);
 }
 
 #[test]
 fn a_request_that_repeats_an_earlier_one_is_not_charged_again() {
-    let mut w = opened_window();
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(0));
+    w.idle();
+    w.drain();
     w.reply_starts(Some(2), None);
     w.suspect_request();
-    charged(&mut w, [100, 0, 20, 0], Some(7));
+    w.measured(Usage {
+        input: Some(120),
+        output: Some(7),
+        thinking: None,
+    });
     w.reply_item(Key::part("reply_text"), 7);
     w.reply_starts(Some(3), None);
     charged(&mut w, [120, 0, 7, 0], Some(1));
@@ -968,8 +989,8 @@ fn a_request_that_repeats_an_earlier_one_is_not_charged_again() {
     assert_eq!(day.head[8], 1);
     // Only the last request is charged; the order still follows the prompt.
     assert_eq!(typed(&mut day, "opening"), [100, 0, 0, 0, 0]);
-    assert_eq!(typed(&mut day, "not_placed"), [20, 0, 0, 0, 0]);
-    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 7, 0, 1]);
+    assert_eq!(typed(&mut day, "not_placed"), [20, 0, 7, 0, 0]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 1]);
 }
 
 #[test]
@@ -977,19 +998,22 @@ fn thinking_reported_late_never_credits_more_than_the_output() {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);
     charged(&mut w, [0, 0, 0, 10], Some(100));
+    w.charge.as_mut().unwrap().done = false;
     w.reply_item(Key::part("reply_text"), 10);
     w.idle();
-    w.measured(Usage {
-        output: Some(100),
-        thinking: Some(60),
-        ..Usage::default()
+    assert_eq!(w.unsettled_reply_day(), Some(0));
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    w.recharged(Charge {
+        types: [0, 0, 0, 10],
+        output: 100,
+        thinking: 60,
+        done: true,
+        at: Some(2),
     });
     w.close();
     let mut day = w.drain().remove(0);
-    // Known limit: output a pass already credited to what the reply wrote
-    // is not moved to thinking afterwards. The reply's total holds.
-    let credited = typed(&mut day, "reply_text")[OUTPUT] + typed(&mut day, "thinking")[OUTPUT];
-    assert_eq!(credited, 100);
+    assert_eq!(typed(&mut day, "thinking")[OUTPUT], 60);
+    assert_eq!(typed(&mut day, "reply_text")[OUTPUT], 40);
 }
 
 #[test]
