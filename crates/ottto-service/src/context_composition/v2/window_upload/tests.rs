@@ -1594,7 +1594,7 @@ impl Example {
             stats.record_ack(result.ack);
         }
         let (index, handed) = (&mut self.index, &mut self.handed);
-        send(&run, SOURCE, index, &mut target, handed, &mut stats);
+        send(&run, SOURCE, index, &mut target, handed, &mut stats, None);
         (stats, target.details_enabled)
     }
 

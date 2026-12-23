@@ -299,16 +299,20 @@ pub(super) fn run_source_inner(
         _ => Index::new(now_secs),
     };
     // Only a first install needs the journal to be durable before its witness.
-    match recount::begin(&run.state_dir, source, first_run, &mut index) {
-        Ok(bytes) => stats.state_bytes += bytes,
+    let mut watch = match recount::begin(&run.state_dir, source, first_run, &mut index) {
+        Ok((bytes, watch)) => {
+            stats.state_bytes += bytes;
+            watch
+        }
         Err(_) => {
             stats.scan_errors += 1;
             if first_run {
                 finish(&mut stats, started, cpu_started);
                 return stats;
             }
+            None
         }
-    }
+    };
     if agent_reset {
         stats.bad_state += 1;
         stats.agent_resets += 1;
@@ -907,7 +911,15 @@ pub(super) fn run_source_inner(
             thread_cpu_micros()
         };
         let start = upload_clock();
-        window_upload::send(run, source, &mut index, target, &mut handed, &mut stats);
+        window_upload::send(
+            run,
+            source,
+            &mut index,
+            target,
+            &mut handed,
+            &mut stats,
+            watch.as_deref_mut(),
+        );
         if let Some((start, end)) = start.zip(upload_clock()) {
             stats.session_writes.upload_us = end.saturating_sub(start);
         }

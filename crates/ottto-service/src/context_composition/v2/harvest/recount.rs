@@ -39,7 +39,7 @@ struct Entry {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Journal {
+pub(in crate::context_composition::v2) struct Journal {
     schema: u32,
     rule: u8,
     bound: Option<Binding>,
@@ -96,7 +96,7 @@ pub(super) fn begin(
     source: Source,
     first_run: bool,
     index: &mut Index,
-) -> io::Result<u64> {
+) -> io::Result<(u64, Option<Box<Journal>>)> {
     let path = journal_path(dir, source);
     let saved = load(&path)?;
     let highest = match &saved {
@@ -107,7 +107,11 @@ pub(super) fn begin(
     index.last_window_ms = index.last_window_ms.max(highest >> GENERATION_RANDOM_BITS);
     let lost = matches!(saved, Saved::Damaged);
     if matches!(saved, Saved::Newer(_)) || (!first_run && !lost) {
-        return Ok(0);
+        let watch = match saved {
+            Saved::Known(j) if j.files.values().any(|e| e.posted_until.is_some()) => Some(j),
+            _ => None,
+        };
+        return Ok((0, watch));
     }
     Journal {
         schema: SCHEMA,
@@ -117,6 +121,7 @@ pub(super) fn begin(
         ..Default::default()
     }
     .save(&path)
+    .map(|bytes| (bytes, None))
 }
 
 const SELECTION_DAYS: Day = 14;
@@ -194,6 +199,50 @@ impl Entry {
 }
 
 impl Journal {
+    // Reuse the journal read for the generation clock. Persist the signal before
+    // the stale receipt can retire the last evidence of a missed upload.
+    pub(in crate::context_composition::v2) fn signal(
+        &mut self,
+        run: &Run,
+        source: Source,
+        gate: &Gate,
+        machine: &str,
+        key: &str,
+        stats: &mut SourceStats,
+    ) -> Option<()> {
+        let (era, epoch, destination) = gate.recount_identity()?;
+        if !self.bound.as_ref().is_some_and(|b| {
+            b.era == era
+                && b.epoch == epoch
+                && b.destination == destination
+                && b.machine_id == machine
+        }) {
+            return Some(());
+        }
+        let (prefix, day) = key.rsplit_once('/')?;
+        let (dest, generation) = prefix.rsplit_once('/')?;
+        let generation = generation.parse::<u64>().ok()?;
+        let day = day.parse::<Day>().ok()?;
+        let today = gate.day(destination);
+        let Some(entry) = self
+            .files
+            .values_mut()
+            .find(|e| dest == destination && e.live == Some(generation) && e.watched(today))
+        else {
+            return Some(());
+        };
+        if entry.behind >= Some(day) {
+            return Some(());
+        }
+        if entry.behind.is_none() {
+            entry.tries = 0;
+            entry.wait_until = None;
+        }
+        entry.behind = Some(day);
+        self.save_selection(&journal_path(&run.state_dir, source), stats)
+            .ok()
+    }
+
     fn has_history(&self) -> bool {
         self.lost != 0
             || !self.files.is_empty()
@@ -337,11 +386,11 @@ impl Journal {
         Ok(changed)
     }
 
-    fn save_selection(&self, path: &Path, stats: &mut SourceStats) {
-        match self.save(path) {
-            Ok(bytes) => stats.state_bytes += bytes,
-            Err(_) => stats.count("journal_error", 1),
-        }
+    fn save_selection(&self, path: &Path, stats: &mut SourceStats) -> Result<(), ()> {
+        stats.state_bytes += self
+            .save(path)
+            .map_err(|_| stats.count("journal_error", 1))?;
+        Ok(())
     }
 
     fn line(&self, now: OffsetDateTime, source: Source, today: Day, report: Report) -> String {
@@ -463,7 +512,7 @@ pub(in crate::context_composition::v2) fn step(
         Ok(Saved::Damaged) => {
             blank.lost = 1;
             if first.is_some() {
-                blank.save_selection(&path, &mut report.stats);
+                let _ = blank.save_selection(&path, &mut report.stats);
             }
             Box::new(blank)
         }
@@ -495,7 +544,9 @@ pub(in crate::context_composition::v2) fn step(
         };
         let meter = crate::start_token_meter::PassMeter::open();
         match journal.choose(&pass, binding, &mut report) {
-            Ok(true) => journal.save_selection(&path, &mut report.stats),
+            Ok(true) => {
+                let _ = journal.save_selection(&path, &mut report.stats);
+            }
             Ok(false) => {}
             Err(()) => report.stats.count("checkpoint_error", 1),
         }

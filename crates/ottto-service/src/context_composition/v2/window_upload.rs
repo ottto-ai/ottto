@@ -2657,6 +2657,7 @@ pub(super) fn send(
     target: &mut UploadTarget,
     handed: &mut super::scope::Handed,
     stats: &mut SourceStats,
+    mut watch: Option<&mut super::harvest::recount::Journal>,
 ) -> Option<()> {
     let opened = Opened::new(run, source, index, target, stats)?;
     let sender = opened.sender()?;
@@ -2745,6 +2746,18 @@ pub(super) fn send(
                             .get(k)
                             .map_or_else(|| a.frozen.len(), |day| day.lengths.len());
                         if *piece + 1 == pieces && results.len() == pieces {
+                            if let Some(journal) = watch.as_deref_mut()
+                                && results.iter().all(|word| *word == Answer::Stale)
+                            {
+                                journal.signal(
+                                    run,
+                                    source,
+                                    sender.gate,
+                                    target.machine_id,
+                                    k,
+                                    stats,
+                                )?;
+                            }
                             saved.gate.confirmed |= a.answer(&results, pieces, sender.build);
                             if stale_mixed(&results) {
                                 stats.count("stale_mixed", 1);
