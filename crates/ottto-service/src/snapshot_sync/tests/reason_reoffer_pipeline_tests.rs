@@ -41,6 +41,8 @@ enum Answer {
     /// Permanent refusal with this wire reason.
     Refuse(&'static str),
     Retryable(&'static str),
+    /// The hint reached a newer receiver than the batch POST.
+    MixedReceivers,
     Accept,
     /// `unchanged` with an `unchanged_basis`: the server did not store it.
     Unstored,
@@ -193,6 +195,9 @@ impl ReofferServer {
                         "last_data_at":null,"record_count_15m":0,"record_count_24h":0,
                         "local_usage_reconciliation_enabled":true,"backfill_window_days":183,
                         "recommended_scan_after":"2099-01-01T00:00:00Z"});
+                    if *current.lock().unwrap() == Answer::MixedReceivers {
+                        hint["entrypoint_inherited_supported"] = true.into();
+                    }
                     if cache.load(Ordering::Relaxed) {
                         hint["session_cache_observations_contract"] =
                             "session_cache_observations:v1".into();
@@ -212,6 +217,7 @@ impl ReofferServer {
                         value["cache_state_ack_contract"].clone(),
                     ));
                     let outage = match *current.lock().unwrap() {
+                        Answer::MixedReceivers => Some("422 Unprocessable Entity"),
                         Answer::Shed => Some("503 Service Unavailable"),
                         Answer::ServerError => Some("500 Internal Server Error"),
                         Answer::Dropped => {
@@ -332,7 +338,10 @@ impl ReofferServer {
                         Answer::Conflict => {
                             outcome["conflict_entities"] = references.into();
                         }
-                        Answer::Shed | Answer::ServerError | Answer::Dropped => {
+                        Answer::MixedReceivers
+                        | Answer::Shed
+                        | Answer::ServerError
+                        | Answer::Dropped => {
                             unreachable!("answered above")
                         }
                     }

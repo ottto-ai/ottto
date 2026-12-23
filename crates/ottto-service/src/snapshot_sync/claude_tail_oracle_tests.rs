@@ -69,7 +69,7 @@ fn hinted(c: &Corpus, index: ScanIndex, limit: usize, sampled: bool, hints: &[Pa
 
 /// Commit the native page's exact ACKs and context receipts to the same
 /// live database; the next caller gets the production cold load.
-fn commit(session: &StateV2ColdSession, page: Page) -> ScanIndex {
+pub(super) fn commit(session: &StateV2ColdSession, page: Page) -> ScanIndex {
     commit_with_progress(session, page).0
 }
 
@@ -149,7 +149,7 @@ fn placement_corpus(name: &str) -> (Corpus, PathBuf) {
     (c, path)
 }
 
-fn accounts(result: &RouteResult) -> BTreeSet<String> {
+pub(super) fn accounts(result: &RouteResult) -> BTreeSet<String> {
     fn walk(value: &serde_json::Value, out: &mut BTreeSet<String>) {
         match value {
             serde_json::Value::Object(fields) => {
