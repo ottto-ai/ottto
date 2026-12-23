@@ -179,14 +179,18 @@ fn discover(
     Ok((target, account.into()))
 }
 
+fn unverified_script() -> Failure {
+    Failure::new(
+        "gcp_script_unverified",
+        "Update Ottto or connect on the web.",
+        "use_web",
+    )
+}
+
 fn checked_code(attempt: &Value, target: &GcpTarget) -> Result<String, Failure> {
     let gcp = &attempt["gcp"];
     if gcp["script"]["version"] != GCP_SCRIPT_PIN.0 || gcp["script"]["sha256"] != GCP_SCRIPT_PIN.1 {
-        return Err(Failure::new(
-            "gcp_script_unverified",
-            "Update Ottto or connect on the web.",
-            "use_web",
-        ));
+        return Err(unverified_script());
     }
     string(gcp, "setup_code")
         .filter(|code| target.view(code).is_some())
@@ -390,7 +394,7 @@ pub(super) fn connect(
             }
             println!("Next, approve saving with Touch ID.");
         }
-        let lock = runner.lock(&code)?;
+        let lock = runner.lock()?;
         capable(&status(invocation, deadline, result)?)?;
         let current = call(invocation, deadline, |timeout_ms| {
             Command::CloudConnectStatus {
@@ -512,7 +516,7 @@ pub(super) fn undo(value: &Value, id: &str, mode: OutputMode) -> Result<(), Fail
         )
     })?;
     let runner = Runner::new(mode == OutputMode::Human)?;
-    let _lock = runner.lock(&data.setup_code)?;
+    let _lock = runner.lock()?;
     let deadline = Instant::now() + Duration::from_secs(1200);
     let account = runner.account(deadline)?;
     if !account_valid(&account) {

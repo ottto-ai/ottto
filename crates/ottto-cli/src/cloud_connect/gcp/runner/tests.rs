@@ -1,6 +1,7 @@
 pub(super) mod flow;
 
 use super::*;
+use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 fn stub() -> Runner {
@@ -14,21 +15,40 @@ fn stub() -> Runner {
 /// [format] The embedded bytes match the server's v4 pin.
 #[test]
 fn embedded_script_digest() {
-    let work = Work::new().unwrap();
-    work.file("script").unwrap().write_all(SCRIPT).unwrap();
-    let output = Command::new("/usr/bin/shasum")
-        .args(["-a", "256"])
-        .arg(work.0.join("script"))
-        .output()
-        .unwrap();
-    assert!(output.status.success());
+    verify_script(SCRIPT).unwrap();
     assert_eq!(
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .split_whitespace()
-            .next(),
-        Some(ottto_protocol::GCP_SCRIPT_PIN.1)
+        verify_script(&SCRIPT[1..]).unwrap_err().code,
+        "gcp_script_unverified"
     );
+}
+
+#[test]
+fn script_runs_from_memory_with_literal_arguments() {
+    let work = Work::new().unwrap();
+    let output = stub()
+        .script(
+            &work,
+            br#"test ! -e setup.sh && ! read -r line && echo "$0 $1""#,
+            &["$HOME".into()],
+            Instant::now() + Duration::from_secs(10),
+            &mut vec![],
+        )
+        .unwrap();
+    assert_eq!(output.trim(), "ottto-gcp $HOME");
+}
+
+#[test]
+fn apply_and_undo_share_one_lock() {
+    let home = Work::new().unwrap();
+    let mut runner = stub();
+    runner.user.home = home.0.clone();
+    let guard = runner.lock().unwrap();
+    assert_eq!(runner.lock().unwrap_err().code, "connect_busy");
+    drop(guard);
+    drop(runner.lock().unwrap());
+    let mut entries = fs::read_dir(home.0.join("Library/Application Support/Ottto")).unwrap();
+    assert_eq!(entries.next().unwrap().unwrap().file_name(), "vertex.lock");
+    assert!(entries.next().is_none());
 }
 
 /// [behaviour] No inherited tool or configuration can change the resolved command.

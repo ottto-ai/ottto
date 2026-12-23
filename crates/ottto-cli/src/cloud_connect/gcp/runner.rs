@@ -6,9 +6,11 @@ use ottto_core::{
     session_launch::{launch_user, LaunchUser},
 };
 use ottto_protocol::{gcp_export_table, GcpSetupResult};
+use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::os::unix::{
+    ffi::OsStrExt,
     fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     process::CommandExt,
 };
@@ -19,6 +21,13 @@ use std::time::{Duration, Instant};
 
 const SCRIPT: &[u8] = include_bytes!("../gcp_cloud_shell_v4.sh");
 const SYSTEM: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+fn verify_script(script: &[u8]) -> Result<(), Failure> {
+    if format!("{:x}", Sha256::digest(script)) != ottto_protocol::GCP_SCRIPT_PIN.1 {
+        return Err(super::unverified_script());
+    }
+    Ok(())
+}
 
 unsafe extern "C" {
     fn setsid() -> i32;
@@ -220,7 +229,7 @@ impl Runner {
         })
     }
 
-    pub(super) fn lock(&self, code: &str) -> Result<File, Failure> {
+    pub(super) fn lock(&self) -> Result<File, Failure> {
         // Use the OS account's state folder even when the caller overrides HOME.
         let dir = self.user.home.join("Library/Application Support/Ottto");
         fs::DirBuilder::new()
@@ -233,12 +242,12 @@ impl Runner {
             .truncate(false)
             .write(true)
             .mode(0o600)
-            .open(dir.join(format!("{code}.lock")))
+            .open(dir.join("vertex.lock"))
             .map_err(internal)?;
         file.try_lock().map_err(|_| {
             Failure::new(
                 "connect_busy",
-                "Another setup or undo is running for this connection.",
+                "Another Vertex setup or undo is running on this Mac.",
                 "run_again",
             )
         })?;
@@ -265,6 +274,7 @@ impl Runner {
         choices: &mut Vec<String>,
     ) -> Result<String, Failure> {
         let _signals = Signals::install()?;
+        verify_script(SCRIPT)?;
         #[cfg(not(test))]
         let script = SCRIPT;
         #[cfg(test)]
@@ -280,9 +290,11 @@ impl Runner {
         deadline: Instant,
         choices: &mut Vec<String>,
     ) -> Result<String, Failure> {
-        work.file("setup.sh")?.write_all(script).map_err(internal)?;
         let mut cmd = Command::new("/bin/bash");
-        cmd.arg(work.0.join("setup.sh")).args(args);
+        cmd.arg("-c")
+            .arg(OsStr::from_bytes(script))
+            .arg("ottto-gcp")
+            .args(args);
         self.execute(work, &mut cmd, deadline, choices)
     }
 

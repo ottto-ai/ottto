@@ -1782,6 +1782,8 @@ never sees a key.
   stack ARN before submission. Cancellation can return a separate delete command for
   an ARN verified in the relevant account.
 - **Vertex.** The CLI runs the embedded script once for read-only discovery.
+  Before discovery, apply and undo, it verifies the embedded bytes against the
+  compiled SHA-256 pin and passes them directly to Bash with `-c`.
   A device-signed ensure can wake an idle app before the CLI checks its live
   capability. Before applying, the CLI compares the server script version and
   SHA-256 with the compiled pin, checks the signer capability and re-reads the
@@ -1790,9 +1792,9 @@ never sees a key.
   The service stores no setup state. Only an explicit undo after a settled
   cancel can remove resources.
 - **Local serialization.** Apply and undo take an exclusive lock on the same
-  per-code file under the OS user's `Library/Application Support/Ottto` directory.
+  `vertex.lock` file under the OS user's `Library/Application Support/Ottto` directory.
   The CLI closes the file to release the lock and leaves the empty file in place
-  so two processes cannot lock different files for the same code.
+  so concurrent processes always lock the same file.
 
 ## Local health diagnostics
 
