@@ -24,7 +24,7 @@ use super::window_start::codex::Input;
 use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
-use crate::context_counter::{CallStatus, Key, Usage, Window};
+use crate::context_counter::{CallStatus, Charge, Key, Usage, Window};
 use crate::start_token_meter;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -298,6 +298,16 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         state.copied_lines += 1;
     } else {
         state.own_lines += 1;
+    }
+    if line_type.as_deref() == Some("event_msg")
+        && matches!(
+            payload_type,
+            "task_started" | "task_complete" | "turn_aborted"
+        )
+        && let Some(r) = out.counting_record(&mut state.counts, copied)
+    {
+        r.codex_charges()
+            .turn_line(payload_type, payload.turn_id.str().as_deref());
     }
     // The window counter is on for this line, and the line is the session's own.
     let counting = out.counter(state, copied).is_some();
@@ -720,39 +730,57 @@ fn usage_record(
     ts_ms: Option<i64>,
     payload: Raw,
 ) {
-    let model = state.counts.last().and_then(|r| r.next_model.clone());
-    let Some((starts, window)) = out.start_counter(&mut state.counts, copied) else {
+    let Some(r) = out.counting_record(&mut state.counts, copied) else {
         return;
     };
+    // A start reads the receipt even when the record carries no usage.
     let value = payload.value().unwrap_or_default();
-    starts.receipt(&value);
-    if let Some(w) = window {
+    r.starts.receipt(&value);
+    if let Some(w) = r.window.as_deref_mut() {
         w.note_time(ts_ms);
-        if let Some(usage) = usage(&value) {
-            reply(w, ts_ms, model.as_deref()).measured(usage);
-            starts.measured(w);
-        }
     }
-}
-
-fn usage(value: &Value) -> Option<Usage> {
-    let usage = value.get("usage")?.as_object()?;
+    let Some(usage) = value.get("usage").and_then(Value::as_object) else {
+        return;
+    };
     let number = |key: &str| usage.get(key).and_then(Value::as_u64);
     let input = number("input_tokens");
-    // Codex reports the whole prompt as input, cached and written tokens
-    // included. The cache read is never cut down to fit it.
-    let types = input.map(|input| {
-        let read = number("cached_input_tokens").unwrap_or(0);
-        let written = number("cache_write_input_tokens").unwrap_or(0);
-        let fresh = input.saturating_sub(read).saturating_sub(written);
-        [read, 0, written, fresh]
-    });
-    Some(Usage {
-        input,
-        types,
-        output: number("output_tokens"),
-        thinking: number("reasoning_output_tokens"),
-    })
+    let output = number("output_tokens");
+    let thinking = number("reasoning_output_tokens");
+    let read = number("cached_input_tokens").unwrap_or(0);
+    let written = number("cache_write_input_tokens").unwrap_or(0);
+    let coverage = r.codex_charges();
+    let charged = coverage.bills(value, &state.session);
+    if coverage.is_empty() {
+        r.codex_charged = None;
+    }
+    if let Some(w) = r.window.as_deref_mut() {
+        // As before, the ordinary size includes the full reported cache,
+        // even if an inconsistent input field is smaller.
+        let input = input.map(|n| n.max(read.saturating_add(written)));
+        let bill = charged.then(|| {
+            // Codex includes reads and writes in the whole input count.
+            let fresh = input
+                .unwrap_or_default()
+                .saturating_sub(read)
+                .saturating_sub(written);
+            Charge {
+                types: [read, 0, written, fresh],
+                output: output.unwrap_or_default(),
+                thinking: thinking.unwrap_or_default(),
+                at: ts_ms,
+                done: true,
+            }
+        });
+        reply(w, ts_ms, r.next_model.as_deref()).measured_with_charge(
+            Usage {
+                input,
+                output,
+                thinking,
+            },
+            bill,
+        );
+        r.starts.measured(w);
+    }
 }
 
 /// Codex writes a reply's items before its measurement. The first item

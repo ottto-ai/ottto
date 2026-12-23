@@ -1121,7 +1121,7 @@ fn process_scope(
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
-                && checkpoint.compact(generation)
+                && checkpoint.compact_idle(generation, run.now.unix_timestamp())
             {
                 compacted += 1;
             }
@@ -1512,6 +1512,17 @@ fn read_file(
             (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
         )
         .map_err(|_| ReadFailed)?;
+    // A copied reply can precede birth by milliseconds. Keep an earlier
+    // checkpoint time if a replacement file has a later birth second.
+    state.own_from = Some(
+        metadata
+            .created()
+            .ok()
+            .and_then(|birth| birth.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|age| i64::try_from(age.as_millis()).ok())
+            .filter(|ms| ms.div_euclid(1000) <= checkpoint.created)
+            .unwrap_or_else(|| checkpoint.created.saturating_mul(1000)),
+    );
     state.start_measured =
         run.start_verdicts
             .get(source.label(), &state.session, run.now.unix_timestamp())

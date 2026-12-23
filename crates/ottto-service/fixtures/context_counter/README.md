@@ -1,8 +1,9 @@
 # Shared context counter cases
 
 Each `cases/*.json` describes one stream of reader inputs. Require both
-`format: 1` (case syntax) and `counting_version: 1` (the rules used by the
-upload examples in `bodies/`). Reject missing or unknown versions. `about`
+`format: 1` (case syntax) and `counting_version: 1`. Cases and by-row bodies
+keep `counting_version` 1, while a by-column body carries the rule number
+of its typed days, currently 2. Reject missing or unknown versions. `about`
 explains the example. Start with an empty window, apply `events` in order,
 drain the counter and compare the resulting JSON values with `expect.units`.
 Object field order is immaterial. Array order matters.

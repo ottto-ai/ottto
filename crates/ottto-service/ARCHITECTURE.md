@@ -965,9 +965,48 @@ Each key also gets its tokens by how the provider charged them: cache read,
 cache write (1 hour), cache write (5 minutes), input and output. An open
 window keeps the order of what its prompt holds (`context_counter/order.rs`):
 a list of key and tokens, appended where tokens are placed and deleted with
-the window. Each request with a usage record is walked from the front of
+the window. Each admitted request is walked from the front of
 that order, in the order a provider charges a prompt, so for one request the
-keys of a type add up to the record's number. Nothing is kept per request.
+keys of a type add up to the record's number. One charge waits on the
+window until the next request, a compaction or settlement. At the end of a
+pass a finished reply with an item or only thinking can settle immediately.
+Usage lines of a pending reply can raise its numbers. They are compared in
+the order of their own times, as the cost reader compares them: a lower line
+written again at the charge's time or before it changes nothing. A decrease
+at a later time, a higher line dated before the charge, or two lines of one
+time that disagree cancel the charge. Without both times the written order
+decides. Only the charge's latest numbers and time are kept, so a line is
+compared with those alone and not with every earlier line, as the cost reader
+compares it. A cancelled charge stays cancelled, and a line read after the
+charge has landed changes nothing. The line with the latest time supplies
+the day. Ordinary counts still
+use the original request day and include requests declined for type totals.
+
+Claude Code uses the cost reader's reply key and usage fields. Each file
+keeps the last charged key's hash and the newest charged usage time. Another
+key needs a later time at or after file birth. The ordinary copy allowance
+of one minute does not apply. A reply dated before file birth is charged
+by the file it was copied from. If that file is gone before counting,
+the day's type totals can fall below cost. If two folders store the same
+session under the same name, replies written after the later file's
+creation can count twice, once in each file. The pass log's
+`replies_before_birth` counts only declined replies dated within 60 seconds
+before file creation because the reader treats older lines as copies.
+The replay age check remains a diagnostic and guards the first charge.
+A record summing several prompts cannot supply one order.
+
+Codex uses native records and the thread counter
+intervals from the cost reader. The file retains the current interval,
+open turn, highest closed UUIDv7 turn id and last closed id of any other
+kind. A new UUIDv7 id must exceed the saved one. Other ids are checked
+for an exact reopen. A mid-file read can begin inside a turn. Counting
+from byte zero requires a turn start. In that case, Codex state first
+created mid-turn starts closed, so the rest of that turn gets no type
+totals.
+A restatement, partial overlap or out-of-turn record gets no charge.
+Declined requests leave the order alone. If their ordinary measurements
+put growth out of step with the order, missing growth goes to `not_placed`.
+A compaction size can add ordinary unplaced growth without a type charge.
 When a prompt gets smaller and nothing says what left, the part the request
 read from the cache keeps its keys and the rest goes to the key `not_placed`,
 as does growth no item explains. Output is credited once to its own request:
@@ -979,19 +1018,21 @@ needs.
 The rules above carry a number (`TYPE_RULES`), raised whenever a change
 moves a token between keys or types. A day keeps the number its requests
 were counted under, and zero when they differ or a build without these
-rules counted one; a window keeps the number its order was built under. A
-day or window under another number is not counted by type: a window another
-build measured first, older or newer, keeps no order or number and adds no
-totals until it is compacted, and every day it credits is marked zero. Known
-limits: two items that enter on one request can share a cache boundary in
-either order, and output a pass credited to what a reply wrote is not moved
-to thinking if the thinking count arrives in a later pass.
+rules counted one. A window records the number at its first request because
+a charge can arrive before the ordinary prompt size. An open window with
+missing or different rules drops its order, number and waiting charge.
+Until compaction it adds no type totals and marks every day it credits zero.
+Rules 2 use the request checks above. Two items entering on the same request can
+share a cache boundary in either order. Claude Code's string stop reason
+marks a finished reply. A later replay cannot revise a settled charge.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
 one through this build's rule number selects columns for the entire pass.
 Otherwise the original body stays byte for byte the same, with no `names`
 and only rows with nonzero ordinary counts, 16 cells plus images when nonzero.
+Shared cases and by-row bodies keep `counting_version` 1, while a by-column
+body carries the rule number of its typed days (`TYPE_RULES`, currently 2).
 
 Each table by column is `[row count, column, ...]`. Equal cells share one
 value, other columns list one cell per row and an empty table is `[0]`.
@@ -1006,12 +1047,34 @@ The first piece of such a day also carries `start_parts` (below), `[0]`
 when no start in it could be divided. It is left out only when it is too
 long for the piece; the starts then stay whole.
 
-Only a day due to send 22 columns waits for its open reply to settle, and
-for two days at most: then it is sent short of the output no item took.
+A reply crossing midnight can leave only type totals on its last day.
+Layouts that omit those totals skip the empty unit. A later hint can
+release it if the day was counted under this build's rules.
+
+When a shard is visited, a file idle for more than two days, with no
+pending or current read, settles its last reply, lengths and calls. Its
+window and prompt order stay available until more than fourteen idle
+days have passed. A session resumed after up to fourteen idle days continues
+the same window, so ordinary counts also grow where counting previously
+stopped until the next compaction. If only settled keys remain, they share
+growth equally. A restart that skips bytes drops the window
+immediately. Neither settlement nor closing reads the transcript.
+
+Only a day due to send 22 columns waits for its open reply to settle.
+A last Claude Code reply without a stop reason holds that day until the
+third UTC day unless the reply settles sooner.
+The hold expires when the server reaches the third UTC day after that day,
+48 to 72 hours after the last usage line. The next upload includes ordinary
+counts and any type totals already credited. The pending charge stays with
+the window. If it settles later, a new revision includes its totals.
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an
 invalid answer the same build retries only when the layout changes.
+A unit answered `not_applied` stays owed and is sent again on the next pass
+while the other units in the body keep their answers. Resending has an end:
+after three such answers in a row the build leaves the unit as it leaves an
+invalid one. An accepted answer clears the count.
 
 The Codex reader weighs owned input items from the outer header or a
 verified replacement history until the first measured request. A file's
