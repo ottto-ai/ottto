@@ -27,6 +27,14 @@ fn the_pass_line_tells_a_start_date_from_an_unclear_one() {
             values[name].parse().unwrap()
         };
 
+        // The day of the sign-in itself: the first day has not come, no folder
+        // is looked at, and the line shows the day that is still ahead.
+        let (line, _) = fields(&handover, 1);
+        assert_eq!(
+            line,
+            format!("upload_sent=0 upload_left_no_day=0 upload_start_unclear=0 upload_start_day={first}")
+        );
+
         // Nothing since the start: the folder is left out, and counted.
         let (line, values) = fields(&handover, 2);
         assert_eq!(count(&values, "upload_sent"), 0, "{line}");

@@ -908,6 +908,8 @@ pub(super) fn run_for_device(
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
         let mut stats = run_source(&mut run, source, &roots, target, cutoff);
+        // A pass that could not upload at all still says which start it had.
+        stats.upload_start = start;
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);
         let growth_days = reservation
@@ -1525,7 +1527,8 @@ pub(super) struct SourceStats {
     pub(super) uploaded: u64,
     pub(super) upload_unchanged: u64,
     pub(super) upload_failed: u64,
-    /// Folders the daily upload left out: no day since the account's start.
+    /// Folders the daily upload looked at and left out: no day since the
+    /// account's start. Stays 0 until the start's first day has come.
     pub(super) upload_left_no_day: u64,
     /// The first day the daily upload takes, when the account has a start.
     /// A day that is no date is an unclear start: nothing goes.
