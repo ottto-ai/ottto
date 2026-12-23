@@ -515,9 +515,11 @@ pub(crate) fn record_claude_history_list_intent(state_dir: &Path) -> Result<()> 
 ///
 /// - `policy == Some("from")` with a parseable RFC3339 `cutoff_at` persists the
 ///   cutoff for `user_id`.
-/// - Any other policy (`"full"`, absent field from an old backend, an unknown
-///   future value, or `"from"` without a usable cutoff) means full-backfill
-///   behavior: an existing cutoff issued for a DIFFERENT user is cleared, but a
+/// - `"from"` without a usable `cutoff_at` still starts fresh, from this Mac's
+///   time now. It is never earlier than a start already saved here, and the
+///   same claim applied again keeps the start it saved first.
+/// - Any other policy (`"full"`, absent field from an old backend or an unknown
+///   future value) means full-backfill behavior: an existing cutoff issued for a DIFFERENT user is cleared, but a
 ///   cutoff already issued for the SAME user is kept — the backend returns
 ///   `full` on same-user re-claims precisely because the daemon must not
 ///   resurrect pre-cutoff history it skipped earlier.
@@ -546,18 +548,29 @@ pub fn apply_claim_backfill_policy_for_destination(
     user_id: &str,
     destination_namespace: Option<&str>,
 ) -> Result<()> {
+    let from = policy == Some("from");
+    let usable = cutoff_at.filter(|at| parse_rfc3339(at).is_some());
+    let now = time::OffsetDateTime::now_utc();
+    let now_text = now
+        .format(&time::format_description::well_known::Rfc3339)
+        .context("format the sign-in time")?;
+    let mut kept = false;
     update_backfill_state(state_dir, |state| {
         state.claim_backfill_policy_full = policy == Some("full");
-        let parsed_cutoff = cutoff_at.and_then(parse_rfc3339);
-        let new_cutoff = match (policy, parsed_cutoff) {
-            (Some("from"), Some(_)) => cutoff_at.map(str::to_string),
-            (Some("from"), None) => {
-                eprintln!(
-                "ottto-service: claim completion returned backfill_policy=from without a usable cutoff timestamp; falling back to full backfill"
-            );
-                None
+        let new_cutoff = match usable {
+            _ if !from => None,
+            Some(cutoff) => Some(cutoff.to_string()),
+            None => {
+                let same_claim = destination_namespace.is_some()
+                    && state.backfill_cutoff_user_id.as_deref() == Some(user_id)
+                    && state.backfill_cutoff_destination_namespace.as_deref()
+                        == destination_namespace;
+                let saved = state.backfill_cutoff_at.clone().filter(|saved| {
+                    parse_rfc3339(saved).is_some_and(|saved| same_claim || saved > now)
+                });
+                kept = saved.is_some();
+                saved.or(Some(now_text))
             }
-            _ => None,
         };
         if let Some(cutoff) = new_cutoff {
             // A new cutoff belongs to this claim's destination. Re-applying
@@ -579,7 +592,15 @@ pub fn apply_claim_backfill_policy_for_destination(
             state.backfill_cutoff_user_id = None;
             state.backfill_cutoff_destination_namespace = None;
         }
-    })
+    })?;
+    if from && usable.is_none() {
+        eprintln!(
+            "ottto-service: claim_start_unusable count=1 missing={} kept_saved_start={}",
+            u8::from(cutoff_at.is_none()),
+            u8::from(kept)
+        );
+    }
+    Ok(())
 }
 
 /// StateMissing N2: a Claude census completed under the history gate clears
@@ -1469,17 +1490,58 @@ mod tests {
         }
     }
 
+    /// A fresh start whose time is missing or unreadable once sent the
+    /// earlier account's whole history to the new one.
     #[test]
-    fn from_policy_without_parseable_cutoff_falls_back_to_full() {
-        let dir = temp_dir("policy-bad-cutoff");
-        apply_claim_backfill_policy(&dir, Some("from"), Some("not-a-timestamp"), "user_b")
-            .expect("apply unparseable cutoff");
-        let state = load_backfill_state(&dir);
-        assert_eq!(state.backfill_cutoff_at, None);
-        apply_claim_backfill_policy(&dir, Some("from"), None, "user_b")
-            .expect("apply missing cutoff");
-        assert_eq!(load_backfill_state(&dir).backfill_cutoff_at, None);
-        fs::remove_dir_all(&dir).ok();
+    fn from_policy_without_a_usable_cutoff_starts_at_sign_in() {
+        for unusable in [None, Some(""), Some("not-a-timestamp")] {
+            let dir = temp_dir("policy-bad-cutoff");
+            let claim = |cutoff, user, destination| {
+                let policy = Some("from");
+                apply_claim_backfill_policy_for_destination(
+                    &dir,
+                    policy,
+                    cutoff,
+                    user,
+                    destination,
+                )
+                .expect("persist claim");
+                load_backfill_state(&dir)
+            };
+            let start = |state: &BackfillState| {
+                parse_rfc3339(state.backfill_cutoff_at.as_deref().unwrap()).unwrap()
+            };
+            claim(Some("2026-07-06T10:00:00Z"), "user_a", Some("dest-a"));
+
+            let before = time::OffsetDateTime::now_utc();
+            let first = claim(unusable, "user_b", Some("dest-b"));
+            assert!((before..=time::OffsetDateTime::now_utc()).contains(&start(&first)));
+            assert_eq!(first.backfill_cutoff_user_id.as_deref(), Some("user_b"));
+            let destination = first.backfill_cutoff_destination_namespace.as_deref();
+            assert_eq!(destination, Some("dest-b"));
+            assert!(!first.claim_backfill_policy_full);
+            let mut history = vec![
+                cutoff_test_item("earlier-account", Some("2026-07-07T00:00:00Z"), None),
+                cutoff_test_item("live", Some("2999-01-01T00:00:00Z"), None),
+            ];
+            assert_eq!(apply_backfill_cutoff(&mut history, &first), 1);
+            assert_eq!(history[0].source_session_id, "live");
+
+            // The saved claim is applied again after a restart. Moving the
+            // start would drop what was used in between.
+            assert_eq!(claim(unusable, "user_b", Some("dest-b")), first);
+            // Another claim is a new start.
+            let next = claim(unusable, "user_c", Some("dest-c"));
+            assert!(start(&next) >= start(&first));
+            assert_eq!(next.backfill_cutoff_user_id.as_deref(), Some("user_c"));
+            // A Mac clock behind the saved start does not move it back.
+            claim(Some("2998-01-01T00:00:00Z"), "user_a", Some("dest-a"));
+            let held = claim(unusable, "user_b", Some("dest-b"));
+            let kept = held.backfill_cutoff_at.as_deref();
+            assert_eq!(kept, Some("2998-01-01T00:00:00Z"));
+            assert_eq!(held.backfill_cutoff_user_id.as_deref(), Some("user_b"));
+            fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]
