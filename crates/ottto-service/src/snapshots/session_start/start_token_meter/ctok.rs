@@ -138,7 +138,7 @@ thread_local! {
 pub(super) struct Words {
     slots: Vec<Entry>,
     sections: Vec<Section>,
-    // New for each pass, so no text can be made to share another's hash.
+    // A fresh state per build makes collisions hard to predict.
     seed: RandomState,
     total: u64,
     gap: Entry,

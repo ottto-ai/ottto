@@ -980,9 +980,9 @@ at once: held text is never saved. The rule for what is a row lives only in
 `split`. While counting, the lent slot holds the counts of up to 32K words
 and texts between words (1 MiB), and of up to 8K sections of 64 bytes or more
 (128 KiB, by length and a hash seeded anew each pass, no text), for one pass.
-A section ends after a line break that a letter follows. Longer words, and any
-that find no free place, are counted each time. A 2 MiB block that needs Unicode
-normalization can take up to 30 MiB of scratch until its count ends.
+A section ends after a line break that an ASCII letter follows. Longer words,
+and any that find no free place, are counted each time. A 2 MiB block that needs
+Unicode normalization can take up to 30 MiB of scratch until its count ends.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through
