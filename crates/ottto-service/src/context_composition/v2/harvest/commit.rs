@@ -857,6 +857,7 @@ pub(super) fn run_source_inner(
                 run.now,
                 window,
                 run.roster.as_ref(),
+                Some((&*run, &index.gate)),
                 Some(&mut handed),
             );
             count_upload(source, result, &mut stats);
@@ -1679,6 +1680,9 @@ fn upload_other_scopes(
     window: Window,
     stats: &mut SourceStats,
 ) {
+    if target.start.is_some_and(|first| first > window.today) {
+        return;
+    }
     for (scope_id, generation) in index.scope_generations.clone() {
         let scope_id = &scope_id;
         if done.contains(scope_id)
@@ -1691,7 +1695,7 @@ fn upload_other_scopes(
         let ack = read_json::<super::upload::UploadAck>(&ack_path)
             .ok()
             .flatten()
-            .filter(|ack| ack.destination == target.destination);
+            .filter(|ack| ack.destination == target.receipt_key());
         let due = ack.as_ref().map_or(true, |ack| {
             ack.generation < generation
                 || ack.upload_shape_changed(target)
@@ -1722,6 +1726,7 @@ fn upload_other_scopes(
             run.now,
             window,
             run.roster.as_ref(),
+            Some((run, &index.gate)),
             None,
         );
         count_upload(source, result, stats);

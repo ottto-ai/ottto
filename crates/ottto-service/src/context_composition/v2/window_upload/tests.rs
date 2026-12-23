@@ -1393,6 +1393,13 @@ pub(in crate::context_composition::v2) fn logout(dir: &Path) {
         credential_change(dir, true, false, || Ok(Some("a".into())), ADMISSION_LIMIT).unwrap();
 }
 
+// Both durable steps of an account change, without touching any real account.
+pub(in crate::context_composition::v2) fn change_account(dir: &Path) {
+    for resumed_only in [false, true] {
+        drop(credential_change(dir, false, resumed_only, || Ok(None), ADMISSION_LIMIT).unwrap());
+    }
+}
+
 struct Relay {
     live: Option<Hint>,
     replies: VecDeque<Value>,
@@ -1568,6 +1575,7 @@ impl Example {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
+            start: None,
         };
         let mut stats = SourceStats {
             cut,
@@ -2678,6 +2686,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         policy: Default::default(),
         details_enabled: true,
         names_withheld: false,
+        start: None,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
     assert_eq!(stats.files_read, 0);
