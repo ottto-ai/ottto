@@ -383,15 +383,19 @@ Code or Codex process can still belong to a launchd timer whose launcher has
 stopped or is still running. The provider must mark the run as headless, and
 its live process chain must reach launchd without a controlling terminal.
 This rules out interactive sessions in a terminal server the job left running.
-For Codex a bounded `lsof` lookup lists open rollouts for
-the same user. The daemon verifies the unique writer through its writable file
-descriptors. For Claude Code it verifies the unique session registration. Both
-the transcript and its earliest observed activity must start during that process.
+For Codex a bounded `lsof` lookup lists open rollouts for the same user, and
+the daemon checks that the sole listed process has the transcript open for
+writing. Before remembering a detached Codex match to a running timer, the
+daemon makes one fresh bounded `lsof` lookup and confirms the same process is
+still the sole listed process and still has the transcript open for writing.
+For Claude Code the daemon verifies the unique session registration. Both the
+transcript and its earliest observed activity must start during that process.
 The process and the timer in the user's GUI domain must have the same launchd
 label and resource and jetsam coalition IDs. A running timer must report one PID
 matching the previously observed launcher, which the daemon confirms is still
-running with the same start time. The helper's live chain must exclude that
-launcher, and Codex requires a complete open-file walk of its process tree.
+running with the same start time. The helper's live chain must exclude every
+running candidate launcher. For Codex, the matching running launcher also
+requires a complete open-file walk of its process tree.
 A bounded process lookup identifies one candidate job to check, and the daemon
 rechecks the process afterward. Unknown or changed evidence yields no detached
 match. This identifies the job, including one manually triggered, without

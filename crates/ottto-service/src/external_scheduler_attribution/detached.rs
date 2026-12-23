@@ -2,7 +2,9 @@
 //! process can still belong to both of the launch agent's coalitions.
 //! Treat launchctl's diagnostic text as optional and reject unknown shapes.
 
-use super::live_owner::{LiveScan, OwnerQuery, ProcessHost, ProcessRecord, RunningJob};
+use super::live_owner::{
+    DetachedCandidates, LiveScan, OwnerQuery, ProcessHost, ProcessRecord, RunningJob,
+};
 use crate::snapshots::SnapshotSource;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -80,22 +82,17 @@ fn verify_timer(
 
 pub(super) type Rollouts = BTreeMap<PathBuf, BTreeSet<u32>>;
 
-fn writer(
-    host: &impl ProcessHost,
-    path: &Path,
-    rollouts: &Rollouts,
-) -> Option<(u32, ProcessRecord)> {
-    let path = std::fs::canonicalize(path).ok()?;
-    let pids = rollouts.get(&path)?;
-    let pid = *pids.first()?;
-    if pids.len() != 1 {
-        return None;
-    }
+fn unique_writer(path: &Path, rollouts: &Rollouts) -> Option<u32> {
+    let pids = rollouts.get(path)?;
+    (pids.len() == 1).then_some(*pids.first()?)
+}
+
+fn writer(host: &impl ProcessHost, path: &Path, pid: u32) -> Option<(u32, ProcessRecord)> {
     let record = host.process(pid)?;
     if record.uid != host.user_id() {
         return None;
     }
-    writes(host, pid, &path).then_some((pid, record))
+    writes(host, pid, path).then_some((pid, record))
 }
 
 fn writes(host: &impl ProcessHost, pid: u32, path: &Path) -> bool {
@@ -145,24 +142,29 @@ impl super::ExternalSchedulerInventory {
             .live_scan()
             .detached_candidates(candidates, matches!(proof, OwnerProof::OpenRollout));
         let source_started_at = source_started_at?;
-        if candidates.is_empty() {
+        if candidates.eligible.is_empty() {
             return None;
         }
         let (pid, record) = match proof {
             OwnerProof::Registration => claude_owner?,
             OwnerProof::OpenRollout => {
+                let path = std::fs::canonicalize(query.transcript_path).ok()?;
                 let needs_files = self.live_scan().rollouts.is_none();
                 let files = needs_files.then(|| host.rollout_processes());
-                let mut live = self.live_scan();
-                if let Some(files) = files {
-                    live.rollouts.get_or_insert(files);
-                }
-                writer(host, query.transcript_path, live.rollouts.as_ref()?)?
+                let pid = {
+                    let mut live = self.live_scan();
+                    if let Some(files) = files {
+                        live.rollouts.get_or_insert(files);
+                    }
+                    unique_writer(&path, live.rollouts.as_ref()?)?
+                };
+                writer(host, &path, pid)?
             }
         };
         owner_label(
             host,
             query,
+            proof,
             source_started_at,
             (pid, record),
             &candidates,
@@ -174,9 +176,10 @@ impl super::ExternalSchedulerInventory {
 fn owner_label(
     host: &impl ProcessHost,
     query: &OwnerQuery<'_>,
+    proof: OwnerProof,
     source_started_at: &str,
     (pid, record): (u32, ProcessRecord),
-    candidates: &BTreeMap<&str, Option<RunningJob>>,
+    candidates: &DetachedCandidates<'_>,
     counts: &mut super::SchedulerScanCounts,
 ) -> Option<String> {
     let first = OffsetDateTime::parse(source_started_at, &Rfc3339).ok()?;
@@ -199,8 +202,11 @@ fn owner_label(
     let (label, pair) = identity(&body, &target)?;
     // Ask about only the exact GUI job named by the proven process.
     // Both IDs must survive the lookup. A reloaded job can reuse a label.
-    let running = *candidates.get(label)?;
-    if running.is_some_and(|job| chain.contains_key(&job.pid)) {
+    let running = *candidates.eligible.get(label)?;
+    if chain
+        .keys()
+        .any(|pid| candidates.running_pids.contains(pid))
+    {
         return None;
     }
     let job = format!("gui/{}/{label}", host.user_id());
@@ -214,16 +220,20 @@ fn owner_label(
     if identity(&report(host, &target, counts)?, &target)? != (label, pair) {
         return None;
     }
-    let owned = match query.source {
-        SnapshotSource::Codex => writes(
+    let owned = match (proof, running.is_some()) {
+        (OwnerProof::OpenRollout, true) => {
+            let path = std::fs::canonicalize(query.transcript_path).ok()?;
+            let fresh_pid = unique_writer(&path, &host.rollout_processes())?;
+            fresh_pid == pid && writer(host, &path, pid)? == (pid, record)
+        }
+        (OwnerProof::OpenRollout, false) => writes(
             host,
             pid,
             &std::fs::canonicalize(query.transcript_path).ok()?,
         ),
-        SnapshotSource::ClaudeCode => {
+        (OwnerProof::Registration, _) => {
             LiveScan::default().claude_owner(host, query)? == (pid, record)
         }
-        SnapshotSource::Pi => false,
     };
     (owned && host.process(pid) == Some(record)).then(|| label.to_string())
 }
