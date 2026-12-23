@@ -310,15 +310,15 @@ pub(crate) fn descriptor_limit() -> Option<usize> {
         .then(|| usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
 }
 
-/// Soft open-file limit the service runs with. launchd starts it with 256,
-/// which lets it watch only 21 transcript folders (`snapshot_watcher`); this
-/// allows 85. Child processes inherit it, so it stays at `FD_SETSIZE`.
-#[cfg(unix)]
+/// Lowest soft open-file limit the service asks for. notify watches at most a
+/// twelfth of the limit in folders: 21 at launchd's 256, 85 here. macOS itself
+/// raises the limit when the first watch starts, but doesn't document that.
+#[cfg(target_os = "macos")]
 const OPEN_FILE_LIMIT: libc::rlim_t = 1_024;
 
 /// Raise this process's soft open-file limit to [`OPEN_FILE_LIMIT`], or to the
 /// hard limit when that is lower. Never lowers it.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn raise_open_file_limit() -> std::io::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,

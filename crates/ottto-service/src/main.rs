@@ -679,8 +679,8 @@ fn run_startup_step(step: StartupStep) {
 fn prepare_to_serve(sweep_local_state: bool) {
     // First, so a fresh log starts with the startup row.
     ottto_service::rotate_service_log_at_startup();
-    // Before any worker or child process starts: they share or inherit it.
-    #[cfg(unix)]
+    // Before the snapshot watcher starts.
+    #[cfg(target_os = "macos")]
     if let Err(error) = ottto_service::control_plane_health::raise_open_file_limit() {
         eprintln!("open-file limit unchanged: {error}");
     }
