@@ -451,9 +451,26 @@ class Contract(unittest.TestCase):
                 self.assertIn(FACT_PAGES_OWN_DECISION.replace("__CHECK_FACT_TAGS__", call), probe)
                 self.assertNotIn("__FACT_PAGES__", probe)
 
+    def test_check_fact_tags_is_found_whatever_the_spacing(self):
+        for gap in ("  ", "\n    ", " /* the tag check */ ", " // the tag check\n"):
+            for known, call in ((INDEX_ONLY_FACT_TAGS, CHECK_FACT_TAGS_INDEX_ONLY),
+                                (WITH_SOURCE_FACT_TAGS, CHECK_FACT_TAGS_WITH_SOURCE)):
+                with self.subTest(gap=gap, call=call), tempfile.TemporaryDirectory() as tmp:
+                    old = Path(tmp)
+                    fixture(old, SOURCE_ONLY_FIXTURE)
+                    write(old, TAIL_LOAD, known.replace("fn check", f"fn{gap}check"))
+                    probe, classifier = per_file_probe(old)
+                    self.assertEqual(classifier, "check_fact_tags")
+                    self.assertIn(call, probe)
+
     def test_unknown_or_repeated_check_fact_tags_fails(self):
-        for text in ("pub(super) fn check_fact_tags(\n    index: &ScanIndex,\n)",
-                     INDEX_ONLY_FACT_TAGS + WITH_SOURCE_FACT_TAGS):
+        unknown = "pub(super) fn check_fact_tags(\n    index: &ScanIndex,\n)"
+        for text in (unknown, unknown.replace("fn check", "fn  check"),
+                     unknown.replace("fn check", "fn /* tags */ check"),
+                     unknown.replace("fn check", "fn r#check"),
+                     INDEX_ONLY_FACT_TAGS + WITH_SOURCE_FACT_TAGS,
+                     INDEX_ONLY_FACT_TAGS + "\n#[cfg(windows)]\n" + unknown,
+                     WITH_SOURCE_FACT_TAGS + "\n#[cfg(windows)]\n" + unknown):
             with tempfile.TemporaryDirectory() as tmp:
                 old = Path(tmp)
                 fixture(old, SOURCE_ONLY_FIXTURE)

@@ -928,8 +928,9 @@ LOAD_LOCKED_FORMS = (
      LOAD_LOCKED_WITH_CUSTODY),
     (re.compile(r"\bfn load_locked\(\s*\w+: &Path,?\s*\)"), LOAD_LOCKED_PATH_ONLY),
 )
+CHECK_FACT_TAGS_DECLARED = re.compile(r"\bfn\s+(?:r#)?check_fact_tags\b")
 CHECK_FACT_TAGS_FORMS = tuple(
-    (re.compile(r"\bfn check_fact_tags\(\s*" + source + r"\w+: &ScanIndex,\s*\w+: &str,"
+    (re.compile(r"\bfn\s+check_fact_tags\s*\(\s*" + source + r"\w+: &ScanIndex,\s*\w+: &str,"
                 r"\s*\w+: &TailHead,\s*(?:mut )?\w+: impl FnMut\(u64, Vec<u8>\),?\s*\)"), call)
     for source, call in ((r"\w+: SnapshotSource,\s*", CHECK_FACT_TAGS_WITH_SOURCE),
                          ("", CHECK_FACT_TAGS_INDEX_ONLY))
@@ -992,7 +993,13 @@ def per_file_probe(old):
     """The probe for the previous release's source, with how it decides a hold."""
     probe = PER_FILE_PROBE.replace("__BEGIN_PASS__", begin_pass_call(old))
     load = old / TAIL_LOAD
-    if load.is_file() and re.search(r"\bfn check_fact_tags\b", code_only(load.read_text())):
+    text = code_only(load.read_text()) if load.is_file() else ""
+    # Only a source that declares no check_fact_tags may use the older reading.
+    # Every declaration counts, so an unknown one beside a known one fails.
+    if declared := len(CHECK_FACT_TAGS_DECLARED.findall(text)):
+        if declared != 1:
+            raise RuntimeError(f"previous-release probe: check_fact_tags in {load} has {declared} "
+                               "declarations, expected exactly 1")
         call = api_call(old, TAIL_LOAD, CHECK_FACT_TAGS_FORMS, "check_fact_tags")
         own = FACT_PAGES_OWN_DECISION.replace("__CHECK_FACT_TAGS__", call)
         return probe.replace("__FACT_PAGES__", own), "check_fact_tags"
