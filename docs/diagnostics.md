@@ -1431,9 +1431,10 @@ counts, with no paths or values:
   the passes where it is due to be looked at (at first, when what is kept
   for it or a setting that shapes the upload changes, about weekly, and
   again after a receipt that could not be saved), not in every pass, and
-  never in a pass that cannot upload. For an account that started without its earlier
-  history, on the day of the sign-in itself the daily line shows the start
-  day ahead and counts nothing; folders are counted from the first day on.
+  it stays 0 in a pass that has no upload target. For an account that
+  started without its earlier history, on the day of the sign-in itself the
+  daily line shows the start day ahead and counts nothing; folders are
+  counted from the first day on.
   The two footprint lines count from the first pass. Counts and that one
   date only.
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and
