@@ -1925,6 +1925,14 @@ fn an_instruction_file_is_named_only_by_a_plain_path() {
     assert!(cache.roots.is_empty() && cache.hashes.is_empty());
     assert_eq!(cache.skipped(), 0);
 
+    // Past the most paths one scan remembers, a file has no name and is counted.
+    let mut full = GitRootCache::v2();
+    for index in 0..MAX_CACHED_FOLDERS {
+        assert_eq!(name(&mut full, &format!("gone/{index}.md")), None);
+    }
+    assert_eq!(name(&mut full, "repo/AGENTS.md"), None);
+    assert_eq!(full.skipped(), 1);
+
     // A checkout that appears is seen by the next scan.
     std::fs::create_dir(root.join("repo/docs/.git")).unwrap();
     assert_eq!(name(&mut GitRootCache::v2(), "repo/docs/a.md"), None);
