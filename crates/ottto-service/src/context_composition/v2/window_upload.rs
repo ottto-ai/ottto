@@ -2665,6 +2665,8 @@ pub(super) fn send(
                             saved.gate.confirmed |= a.answer(&results, pieces, &build);
                             if stale_mixed(&results) {
                                 stats.count("stale_mixed", 1);
+                            } else if results.contains(&Answer::Invalid) {
+                                stats.count("invalid_ended", 1);
                             } else if results.contains(&Answer::NotApplied)
                                 && a.not_applied >= Some(NOT_APPLIED_SENDS)
                             {

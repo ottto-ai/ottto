@@ -1105,6 +1105,8 @@ The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an
 invalid answer the same build retries only when the layout changes.
+The pass counts each invalid piece under `invalid` and each unit stopped
+by that answer once under `invalid_ended`.
 A unit answered `not_applied` stays owed and is sent again on the next pass
 while the other units in the body keep their answers. Resending has an end:
 after three such answers in a row the build leaves the unit as it leaves an

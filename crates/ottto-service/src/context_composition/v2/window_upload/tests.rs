@@ -2013,6 +2013,7 @@ fn answers_map_in_body_order() {
         .push_back(json!({"accepted":true,"results":["stored","invalid","replaced"]}));
     let stats = e.run(false);
     assert_eq!(stats.windows["invalid"], 1);
+    assert_eq!(stats.windows["invalid_ended"], 1);
     let ack = e.ack();
     for u in e.relay.bodies[0]["units"].as_array().unwrap() {
         let day = u["day"].as_str().unwrap()[8..].parse::<i32>().unwrap() - 1;
