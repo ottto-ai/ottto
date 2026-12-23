@@ -378,16 +378,16 @@ fn claude_request_counts(
         previous = Some(request);
     }
     // A pre-birth response outside the cache window can still be billed
-    // when no earlier holder proved a copy. Never send a partial size list.
+    // when no earlier holder proved a copy. An advisor part is billed under its
+    // own model and prompt, which no cell holds. Never send a partial size list.
+    let counted = || {
+        item.claude_usage_occurrences.values().filter(|occurrence| {
+            !fold.is_skipped(occurrence.sequence) && !occurrence.usage.is_zero()
+        })
+    };
     let sizes = (complete
-        && rows.len()
-            == item
-                .claude_usage_occurrences
-                .values()
-                .filter(|occurrence| {
-                    !fold.is_skipped(occurrence.sequence) && !occurrence.usage.is_zero()
-                })
-                .count())
+        && rows.len() == counted().count()
+        && counted().all(|occurrence| occurrence.advisor.is_empty()))
     .then(|| ContextSizeCounts::new(&rows, busts))
     .flatten();
     Some((

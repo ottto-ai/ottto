@@ -59,11 +59,14 @@ pub(in crate::snapshots) fn claude_code_delta_usage(value: &Value) -> Option<Usa
     // several calls. The top level never exceeds the iterations' sum and
     // equals it on almost every line, so each billed kind takes the larger of
     // the two, never both. Cache writes are normalized per entry first and
-    // keep their 5m and 1h buckets apart.
+    // keep their 5m and 1h buckets apart. Advisor iterations ran on another
+    // model and are billed at its rates: `claude_code_advisor_usage` reads
+    // them, and the top level never includes them.
     let mut usage = claude_code_usage_fields(root);
     let mut summed = UsageTotals::default();
     for iteration in claude_code_usage_iterations(root)
         .iter()
+        .filter(|iteration| claude_code_advisor_model(iteration).is_none())
         .map(claude_code_usage_fields)
     {
         summed.input_tokens = summed.input_tokens.saturating_add(iteration.input_tokens);
@@ -137,6 +140,81 @@ pub(in crate::snapshots) fn claude_code_usage_iterations(root: &Value) -> &[Valu
     root.get("iterations")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// The model of an advisor iteration (`"type": "advisor_message"`): a
+/// sub-inference the advisor tool ran on another model inside this response,
+/// billed at that model's rates. An entry naming no model is not split and
+/// stays in the response's own usage.
+fn claude_code_advisor_model(iteration: &Value) -> Option<&str> {
+    if iteration.get("type").and_then(Value::as_str) != Some("advisor_message") {
+        return None;
+    }
+    iteration
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+}
+
+/// The response's own usage and its advisor parts. Parts split only from a
+/// request the fold owns by itself: one with a request id and usage of its
+/// own. Otherwise they join the response's usage, priced at its model: the
+/// tokens still count once, and the fold's per-request moves stay exact.
+fn claude_code_split_advisor(
+    value: &Value,
+    mut usage: UsageTotals,
+    root: &Value,
+) -> (UsageTotals, Vec<ClaudeAdvisorUsage>) {
+    let advisor = claude_code_advisor_usage(root);
+    let owned = string_at(value, &["requestId"])
+        .or_else(|| string_at(value, &["request_id"]))
+        .is_some();
+    if advisor.is_empty() || (owned && !usage.is_zero()) {
+        return (usage, advisor);
+    }
+    for part in advisor {
+        let added = usage.add(&part.usage);
+        debug_assert!(added);
+    }
+    (usage, Vec::new())
+}
+
+/// One advisor model's usage inside one Claude response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::snapshots) struct ClaudeAdvisorUsage {
+    pub(in crate::snapshots) model: String,
+    /// Summed advisor counters; `request_count` 0, the response is the request.
+    pub(in crate::snapshots) usage: UsageTotals,
+    /// The largest single advisor prompt, for the advisor's context bucket.
+    pub(in crate::snapshots) effective_input_context: u64,
+}
+
+/// The response's advisor iterations, one entry per advisor model in first
+/// seen order. Empty for every response without the advisor tool.
+pub(in crate::snapshots) fn claude_code_advisor_usage(root: &Value) -> Vec<ClaudeAdvisorUsage> {
+    let mut parts: Vec<ClaudeAdvisorUsage> = Vec::new();
+    for iteration in claude_code_usage_iterations(root) {
+        let Some(model) = claude_code_advisor_model(iteration) else {
+            continue;
+        };
+        let mut usage = claude_code_usage_fields(iteration);
+        usage.request_count = 0;
+        let context = usage.effective_input_context();
+        match parts.iter_mut().find(|part| part.model == model) {
+            Some(part) => {
+                let added = part.usage.add(&usage);
+                debug_assert!(added);
+                part.effective_input_context = part.effective_input_context.max(context);
+            }
+            None => parts.push(ClaudeAdvisorUsage {
+                model: model.to_owned(),
+                usage,
+                effective_input_context: context,
+            }),
+        }
+    }
+    parts.retain(|part| !part.usage.is_zero());
+    parts
 }
 
 /// One usage object's own counters: a response's top level or one of its
@@ -239,7 +317,23 @@ pub(in crate::snapshots) fn claude_code_cache_creation_split(root: &Value) -> (u
 /// larger of the top level and the iterations' sum. This watermark reads the
 /// raw top level and single iterations, never that billing fold.
 pub(in crate::snapshots) fn claude_code_effective_input_context(root: &Value) -> u64 {
-    claude_code_usage_iterations(root)
+    let iterations = claude_code_usage_iterations(root);
+    // With the advisor tool the top level sums the executor's calls, so the
+    // executor's prompt is its largest call; the advisor's prompts are its own.
+    if iterations
+        .iter()
+        .any(|iteration| claude_code_advisor_model(iteration).is_some())
+    {
+        if let Some(largest) = iterations
+            .iter()
+            .filter(|iteration| claude_code_advisor_model(iteration).is_none())
+            .map(|iteration| claude_code_usage_fields(iteration).effective_input_context())
+            .max()
+        {
+            return largest;
+        }
+    }
+    iterations
         .iter()
         .map(|iteration| claude_code_usage_fields(iteration).effective_input_context())
         .fold(
@@ -599,12 +693,14 @@ pub(in crate::snapshots) fn apply_claude_code_line(
             .or_else(|| string_at(value, &["model"]))
             .or_else(|| string_at(value, &["payload", "model"]));
         // A call naming another model (a refusal fallback's declined first
-        // attempt) is billed here at the response's model; count it.
+        // attempt) is billed here at the response's model; count it. Advisor
+        // iterations are priced under their own model instead.
         if claude_code_usage_iterations(root).iter().any(|iteration| {
-            iteration
-                .get("model")
-                .and_then(Value::as_str)
-                .is_some_and(|other| Some(other) != model.as_deref())
+            claude_code_advisor_model(iteration).is_none()
+                && iteration
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|other| Some(other) != model.as_deref())
         }) {
             crate::local_resource_diagnostics::claude_usage_iteration_model_differs();
         }
@@ -625,6 +721,11 @@ pub(in crate::snapshots) fn apply_claude_code_line(
         // A record without the field stays effort-unknown, which is the honest
         // answer: the local OTLP sidecar no longer carries effort at all.
         let reasoning_effort = claude_transcript_effort(value);
+        let unnamed_advisor = claude_code_usage_iterations(root).iter().any(|iteration| {
+            iteration.get("type").and_then(Value::as_str) == Some("advisor_message")
+                && claude_code_advisor_model(iteration).is_none()
+        });
+        let (usage, advisor) = claude_code_split_advisor(value, usage, root);
         accumulator.observe_claude_response(
             value,
             usage,
@@ -633,6 +734,8 @@ pub(in crate::snapshots) fn apply_claude_code_line(
             timestamp,
             reasoning_effort,
             Some(effective_input_context),
+            advisor,
+            unnamed_advisor,
         );
     }
     accumulator.session_start.observe_claude_line(
