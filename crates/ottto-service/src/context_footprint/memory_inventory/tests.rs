@@ -856,7 +856,7 @@ fn stub_status(
             body.len()
         )
         .ok()?;
-        Some(String::from_utf8_lossy(&request).into_owned())
+        Some(crate::snapshot_sync::decoded_http_request(&request))
     });
     (client, address, server)
 }

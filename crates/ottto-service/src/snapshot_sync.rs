@@ -571,6 +571,9 @@ pub(crate) fn source_kind_for_test(source: SnapshotSource) -> SourceKind {
 }
 
 #[cfg(test)]
+pub(crate) use tests::decoded_http_request;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
