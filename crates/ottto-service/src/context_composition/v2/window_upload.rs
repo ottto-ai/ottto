@@ -2362,9 +2362,12 @@ pub(super) fn send(
                     units.push(json!(receipt.frozen[*i]));
                 }
             }
-            // Only pieces staged under this pass's hint enter the queue.
-            // Deferred pieces use that same receipt when rebuilt.
-            if gate.current.token_types {
+            // Every piece of a pass is staged under one hint, so a body has
+            // one layout. Text becomes positions only when every unit says so.
+            if keys
+                .iter()
+                .all(|(key, _)| delivery.ack.windows[key].by_column)
+            {
                 body["names"] = Value::from(columns::name_positions(&mut units));
             }
             body["units"] = Value::Array(units);
