@@ -70,16 +70,23 @@ const SUSPECT: usize = 8;
 
 /// One row in wire order: part, tool, command, file type, model, the first nine cells,
 /// the window's start, then tokens measured alone and optional images.
-/// Rows with token types always include images before the five totals.
-pub(crate) struct WireRow<'a>(i64, &'a Key, &'a Model, &'a Cells, Option<&'a TypeCells>);
+/// Column tables always include images, even without token types.
+pub(crate) struct WireRow<'a>(i64, &'a Key, &'a Model, &'a Cells, RowEnd<'a>);
+
+#[derive(Clone, Copy)]
+enum RowEnd<'a> {
+    OptionalImages,
+    Images,
+    Typed(&'a TypeCells),
+}
 
 impl Serialize for WireRow<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let WireRow(window, Key(part, tool, command, file_type), model, cells, types) = *self;
-        let width = if types.is_some() {
-            22
-        } else {
-            16 + usize::from(cells[IMAGES] != 0)
+        let WireRow(window, Key(part, tool, command, file_type), model, cells, end) = *self;
+        let width = match end {
+            RowEnd::OptionalImages => 16 + usize::from(cells[IMAGES] != 0),
+            RowEnd::Images => 17,
+            RowEnd::Typed(_) => 22,
         };
         let mut row = serializer.serialize_tuple(width)?;
         row.serialize_element(part)?;
@@ -92,10 +99,10 @@ impl Serialize for WireRow<'_> {
         }
         row.serialize_element(&window)?;
         row.serialize_element(&cells[EXACT])?;
-        if types.is_some() || cells[IMAGES] != 0 {
+        if width >= 17 {
             row.serialize_element(&cells[IMAGES])?;
         }
-        if let Some(types) = types {
+        if let RowEnd::Typed(types) = end {
             for &tokens in types {
                 // The receiver stores signed counts. Never truncate a measured total.
                 let tokens = i64::try_from(tokens).map_err(serde::ser::Error::custom)?;
@@ -322,6 +329,7 @@ impl DaySums {
     ) -> DaySums {
         let mut out = DaySums {
             day: self.day,
+            type_rules: self.type_rules,
             ..DaySums::default()
         };
         out.add(self, key, tool, true);
@@ -374,12 +382,12 @@ impl DaySums {
 
     /// Rows in wire shape, sorted by (window, part, tool, command, file type, model).
     pub(crate) fn wire_rows(&self) -> Vec<WireRow<'_>> {
+        self.ordinary_rows(RowEnd::OptionalImages)
+    }
+
+    fn ordinary_rows<'a>(&'a self, end: RowEnd<'a>) -> Vec<WireRow<'a>> {
         let mut rows: Vec<WireRow<'_>> = (self.windows.iter())
-            .flat_map(|(w, keyed)| {
-                keyed
-                    .iter()
-                    .map(move |(k, m, c)| WireRow(*w, k, m, c, None))
-            })
+            .flat_map(|(w, keyed)| keyed.iter().map(move |(k, m, c)| WireRow(*w, k, m, c, end)))
             .filter(|row| *row.3 != [0; 11])
             .collect();
         rows.sort_unstable_by_key(|row| (row.0, row.1, row.2));
@@ -388,7 +396,10 @@ impl DaySums {
 
     /// Join the projected lists in wire order. A reply can have only output,
     /// and a call can have no charged tokens. Both belong to their own window.
-    pub(crate) fn wire_rows_with_types(&self) -> Vec<WireRow<'_>> {
+    pub(crate) fn column_rows(&self) -> Vec<WireRow<'_>> {
+        if !self.counted_by_type() {
+            return self.ordinary_rows(RowEnd::Images);
+        }
         let mut rows: BTreeMap<_, (&Cells, &TypeCells)> = BTreeMap::new();
         for (window, items) in &self.windows {
             for (key, model, cells) in items {
@@ -408,7 +419,7 @@ impl DaySums {
         }
         rows.into_iter()
             .map(|((window, key, model), (cells, types))| {
-                WireRow(window, key, model, cells, Some(types))
+                WireRow(window, key, model, cells, RowEnd::Typed(types))
             })
             .collect()
     }

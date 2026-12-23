@@ -1,4 +1,5 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
+mod columns;
 mod skills_cache;
 use skills_cache::{project_key, projected_sums};
 
@@ -39,7 +40,7 @@ pub(super) struct Hint {
     // Retain the counting decision across failed fetches. Sending still needs a fresh hint.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills_cache: bool,
-    // Only a live response can select the row shape. Both readers always count.
+    // Only a live response can select the upload layout. Both readers always count.
     #[serde(skip)]
     token_types: bool,
 }
@@ -1379,9 +1380,9 @@ pub(super) struct Receipt {
     folder: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills_cache: bool,
-    // Freeze the whole unit's shape, including pieces rebuilt from the shard.
+    // Freeze the whole unit's layout, including pieces rebuilt from the shard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    token_types: bool,
+    by_column: bool,
     #[serde(skip)]
     claude: bool,
     // Detect a legacy cache without retaining its pieces.
@@ -1468,9 +1469,8 @@ impl Receipt {
         results.iter().all(|answer| *answer == Answer::Accepted)
     }
 
-    fn owed(&self, revision: u64, build: &str, token_types: bool) -> bool {
-        let refused =
-            self.invalid_build.as_deref() == Some(build) && self.token_types == token_types;
+    fn owed(&self, revision: u64, build: &str, by_column: bool) -> bool {
+        let refused = self.invalid_build.as_deref() == Some(build) && self.by_column == by_column;
         !refused && (!self.answered || revision > self.revision)
     }
 
@@ -1490,6 +1490,7 @@ fn masked_sums(sums: &DaySums) -> DaySums {
     projected_sums(sums, false, true, true)
 }
 
+const PIECE_ROWS: usize = 5000;
 const PIECE_BYTES: usize = 640 * 1024;
 const POST_BYTES: usize = 512_000;
 const POST_UNITS: usize = 2_000;
@@ -1595,8 +1596,8 @@ impl Receipt {
         if let Some(id) = &self.folder {
             base["config_root_id"] = json!(id);
         }
-        let rows = if self.token_types {
-            s.wire_rows_with_types()
+        let rows = if self.by_column {
+            s.column_rows()
         } else {
             s.wire_rows()
         };
@@ -1617,13 +1618,27 @@ impl Receipt {
         for (name, value) in values.as_object().unwrap() {
             piece[name] = value.clone();
         }
+        // Only piece zero carries the other tables.
         if !s.tools.is_empty() {
-            piece["tools"] = json!(s.tools);
+            piece["tools"] = if self.by_column {
+                columns::table(&s.tools)?
+            } else {
+                json!(s.tools)
+            };
         }
         if self.claude && self.skills_cache && s.cache_counted {
-            piece["cache_changes"] = json!(s.cache);
+            piece["cache_changes"] = if self.by_column {
+                columns::table(&s.cache)?
+            } else {
+                json!(s.cache)
+            };
         }
-        Ok((hidden, split_pieces(piece, base, &rows)?.into_iter()))
+        let pieces = if self.by_column {
+            columns::split(piece, base, &rows)?
+        } else {
+            split_pieces(piece, base, &rows)?
+        };
+        Ok((hidden, pieces.into_iter()))
     }
 }
 
@@ -1641,7 +1656,7 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
         let row = to_raw_value(row)?;
         let bytes = row.get().len() + 1;
         let held = pieces.last().unwrap().rows.len();
-        if size + bytes > PIECE_BYTES || held == 5000 {
+        if size + bytes > PIECE_BYTES || held == PIECE_ROWS {
             base["piece"] = json!(pieces.len());
             size = base.to_string().len();
             anyhow::ensure!(size + bytes <= PIECE_BYTES);
@@ -1657,8 +1672,8 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
     Ok(pieces)
 }
 
-/// A piece as its envelope serializes, with `rows` replaced by rows already
-/// written: the same bytes as the envelope holding those rows.
+/// The envelope plus the serialized entries of its `rows` array. These
+/// are either individual rows or the row count followed by columns.
 struct Piece {
     envelope: Value,
     rows: Vec<Box<RawValue>>,
@@ -1691,8 +1706,9 @@ impl Serialize for Piece {
     }
 }
 
-// Count the envelope once and commas only between units. A single large
-// piece travels alone, so taking a batch always advances a nonempty queue.
+// Pack the envelope, separators and independent pieces with text still
+// inline. Indexing names can change the final size. A single large piece
+// travels alone, so taking a batch always advances a nonempty queue.
 fn batch(lengths: impl Iterator<Item = usize>, overhead: usize) -> usize {
     let mut size = overhead;
     let mut count = 0;
@@ -1882,11 +1898,11 @@ impl Projections {
             if receipt.answered && receipt.revision == revision {
                 continue;
             }
-            let token_types = gate.fresh_hint && gate.current.token_types && sums.counted_by_type();
+            let by_column = gate.fresh_hint && gate.current.token_types;
             if record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
-                || (token_types && pending_day == Some(day))
-                || !receipt.owed(revision, sender.build, token_types)
+                || (by_column && sums.counted_by_type() && pending_day == Some(day))
+                || !receipt.owed(revision, sender.build, by_column)
             {
                 self.held_days.insert(id, shard);
                 continue;
@@ -1896,7 +1912,7 @@ impl Projections {
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
-                token_types,
+                by_column,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
@@ -2345,6 +2361,11 @@ pub(super) fn send(
                 } else {
                     units.push(json!(receipt.frozen[*i]));
                 }
+            }
+            // Only pieces staged under this pass's hint enter the queue.
+            // Deferred pieces use that same receipt when rebuilt.
+            if gate.current.token_types {
+                body["names"] = Value::from(columns::name_positions(&mut units));
             }
             body["units"] = Value::Array(units);
             let bytes = serde_json::to_vec(&body).ok()?;

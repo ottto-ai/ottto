@@ -1462,8 +1462,7 @@ impl Uploader for Relay {
             bytes
         });
         if body.len() > POST_BYTES {
-            let value: Value = serde_json::from_slice(body).unwrap();
-            assert_eq!(value["units"].as_array().unwrap().len(), 1);
+            token_types::check_large_body(body);
         }
         self.last_body = body.to_vec();
         let result = post(&client, "synthetic-relay", body);
