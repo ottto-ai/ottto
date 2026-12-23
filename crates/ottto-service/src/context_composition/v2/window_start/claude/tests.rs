@@ -446,6 +446,79 @@ fn instruction_files_by_place() {
     }
 }
 
+/// [behaviour] Memory notes sent quoted line by line are memory notes: the
+/// whole file, or the lines that were sent of a file cut short. A single
+/// quoted line that another text holds is not taken for the file.
+#[test]
+fn quoted_memory_notes() {
+    let open = "<system-reminder>\nCodebase and user instructions\n";
+    let close = "\n</system-reminder>";
+    let label = "\n---\nThe quoted notes below were saved earlier.\n";
+    let notes = "# Notes\n\n- First fact.\n- Second fact.\n";
+    let whole_file = "> # Notes\n>\n> - First fact.\n> - Second fact.";
+    let cut_short = "> # Notes\n>\n> - First fact.";
+    let aside = "Seen before:\n> # Notes\n> - Second fact.\n---\n";
+    let memory = json!({"path":"/work/repo/memory/MEMORY.md","type":"AutoMem","content":notes});
+    let inside = json!({"path":"/work/repo/docs/CLAUDE.md","type":"Project","content":"Inside."});
+    let rules = || Some(Key::Start(YourSetup, Kind::Instructions, None));
+    // The files as logged, then the text that was sent as spans in order.
+    let cases: [(Value, Vec<(Option<Key>, String)>); 3] = [
+        (
+            json!([inside, memory]),
+            vec![
+                (None, open.into()),
+                (rules(), "Inside.".into()),
+                (None, label.into()),
+                (Some(MEMORY), whole_file.into()),
+                (None, close.into()),
+            ],
+        ),
+        (
+            json!([inside, memory]),
+            vec![
+                (None, open.into()),
+                (rules(), "Inside.".into()),
+                (None, label.into()),
+                (Some(MEMORY), cut_short.into()),
+                (None, format!("\n> The notes were cut here.{close}")),
+            ],
+        ),
+        (
+            json!([memory]),
+            vec![
+                (None, format!("{open}{aside}")),
+                (Some(MEMORY), whole_file.into()),
+                (None, close.into()),
+            ],
+        ),
+    ];
+    for (files, spans) in cases {
+        start_token_meter::with_test_lend(|| {
+            let block: String = spans.iter().map(|(_, text)| text.as_str()).collect();
+            let mut file = File::default();
+            file.starts.open(false);
+            file.feed(&[
+                shape("s1", "Base.", json!([])),
+                attachment(json!({"type":"instructions","files":files}), &block),
+                body("b1", "user", json!(block)),
+                request("r1", "s1", &["b1"]),
+            ]);
+            let cuts: u64 = spans.iter().map(|(_, text)| count(text)).sum();
+            let whole = count("Base.") + cuts + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+            let places = file.reply("r1", whole, false).unwrap();
+            let found: Vec<_> = sizes(&places)
+                .into_iter()
+                .filter(|(key, _)| key.contains(" Instructions ") || key.contains(" Memory "))
+                .collect();
+            let expected: Vec<_> = spans
+                .iter()
+                .filter_map(|(key, text)| Some((show(key.as_ref()?), count(text))))
+                .collect();
+            assert_eq!(found, expected, "{block}");
+        });
+    }
+}
+
 /// [behaviour] Text that only looks like a listed name stays unnamed, a text
 /// two records wrote differently is not divided, and neither is a start whose
 /// logged line changed since it was indexed.
