@@ -544,8 +544,14 @@ pub(in crate::snapshots) fn apply_claude_code_line(
     // Raw session-origin from the Claude JSONL header/lines. entrypoint +
     // sessionKind are first-seen; isSidechain is per-line so any true marks the
     // whole session a subagent (Task tool sidechain).
-    if accumulator.origin.entrypoint.is_none() {
-        accumulator.origin.entrypoint = string_at(value, &["entrypoint"]);
+    if accumulator.origin.entrypoint.is_none()
+        && let Some(entrypoint) = string_at(value, &["entrypoint"])
+    {
+        accumulator.origin.entrypoint = Some(entrypoint);
+        accumulator.origin.entrypoint_inherited = value
+            .get("entrypointInherited")
+            .and_then(Value::as_bool)
+            .filter(|inherited| *inherited);
     }
     if accumulator.origin.session_kind.is_none() {
         accumulator.origin.session_kind = string_at(value, &["sessionKind"]);
