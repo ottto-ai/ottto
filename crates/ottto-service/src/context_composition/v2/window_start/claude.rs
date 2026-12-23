@@ -17,7 +17,6 @@
 //! section, and would weigh the bodies of requests no reply accepts. The cost
 //! is one more read of one request's lines per start.
 
-use super::super::aggregate::stable_hash;
 use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
 use super::saved::Origin;
@@ -233,8 +232,15 @@ struct ItemView<'a> {
     definition: Raw<'a>,
 }
 
+/// Knows a text or line again. Whole lines pass through it twice, some over
+/// 1 MB, so it takes eight bytes at a step. Saved: it must not change.
 fn key(text: &str) -> u64 {
-    stable_hash(text.as_bytes())
+    let step =
+        |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (words, rest) = text.as_bytes().as_chunks::<8>();
+    let words = words.iter().map(|word| u64::from_le_bytes(*word));
+    let rest = rest.iter().map(|byte| u64::from(*byte));
+    words.chain(rest).fold(0, step)
 }
 
 /// The classifier's context for a line past the first request.
