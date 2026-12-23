@@ -20,7 +20,7 @@ pub(crate) fn resolve(lines: &[Value]) -> (Slots, usize) {
     let book = acc.claude_responses.clone();
     let keys: Vec<_> = book.slot_keys().into_iter().map(str::to_owned).collect();
     acc.finalize_claude_responses();
-    let (responses, selectors) = book.into_parts();
+    let (responses, _, selectors) = book.into_parts();
     let mut conflicts = 0;
     let mut resolved = Vec::new();
     for response in responses {
