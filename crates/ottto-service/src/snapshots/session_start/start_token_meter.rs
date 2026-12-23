@@ -1,5 +1,7 @@
 //! The start-token meter: exact o200k_base token counts (tiktoken
-//! `encode_ordinary` semantics) for Codex starts and context splits.
+//! `encode_ordinary` semantics) for Codex starts and context splits. Claude
+//! context splits use estimated counts from [`ctok`] in the same lent slot,
+//! which then holds only that counter's word memory (1 MiB).
 //!
 //! The rank table is generated at build time (`build/o200k_table.rs`) and
 //! linked as static bytes, read in place: no vocabulary is parsed or copied
@@ -15,9 +17,10 @@
 //! built lazily inside a lend on the first count, at most once per page, and
 //! dropped when the page completes, before any save, upload or wait.
 //! The main process holds at most two meters (scan lane and continuation).
-//! The locked composition worker holds at most one, built only for owned
-//! Codex text with window counting on. Its synchronous read drops the lend
+//! The locked composition worker holds at most one counter, built only for
+//! owned text with window counting on. Its synchronous read drops the lend
 //! before save, upload, wait or return, including on cut, error and unwind.
+//! The counter may stay built, but not lent, until its pass ends ([`PassMeter`]).
 //! Each meter has a 48 MiB build peak and a 40 MiB held limit. A meter
 //! is never stored in shared caches, cursors, Tail heads or facts, or any
 //! stored row: it is not `Clone` and appears in no heap-bound field list.
@@ -27,6 +30,7 @@
 //! `start_tokens_unavailable = meter_unavailable`. Nothing else in the parse
 //! changes. Composition uses the original length on failure.
 
+mod ctok;
 mod table_format;
 
 use std::cell::RefCell;
@@ -398,11 +402,17 @@ fn lookahead_piece(text: &str, start: usize, end: usize) -> std::ops::Range<usiz
     start..end
 }
 
+/// What a slot holds: one of the two, never both.
+enum Counter {
+    Codex(Box<Meter>),
+    Claude(Box<ctok::Words>),
+}
+
 #[derive(Default)]
 enum SlotState {
     #[default]
     Unbuilt,
-    Built(Box<Meter>, Instant),
+    Built(Counter, Instant),
     /// A build failed on this page: no retry until the page ends.
     Failed,
 }
@@ -419,6 +429,36 @@ pub(crate) struct MeterSlot {
 }
 
 impl MeterSlot {
+    /// Drops a built meter and counts its drop. The rebuild budget stays.
+    fn discard(&mut self) {
+        drop(Self {
+            state: std::mem::take(&mut self.state),
+            rebuilds: 0,
+        });
+    }
+
+    /// Holds a counter whose build began at `started`.
+    fn hold(&mut self, counter: Counter, started: Instant) {
+        with_built(|built| {
+            let alive = built[0].fetch_add(1, Relaxed) + 1;
+            built[1].fetch_max(alive, Relaxed);
+            built[2].fetch_max(alive, Relaxed);
+        });
+        crate::local_resource_diagnostics::start_token_meter_built(started.elapsed());
+        self.state = SlotState::Built(counter, Instant::now());
+    }
+
+    /// A count panicked, so the counter may be inconsistent: drop it. The next
+    /// count rebuilds it, so this text's failure never changes another's outcome.
+    fn panicked(&mut self) {
+        crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::Panicked);
+        self.discard();
+        self.rebuilds = self.rebuilds.saturating_add(1);
+        if self.rebuilds > MAX_REBUILDS {
+            self.state = SlotState::Failed;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self.state, SlotState::Unbuilt)
@@ -583,18 +623,13 @@ pub(super) fn count_start_within(text: &str, spans: &[Range<usize>]) -> Option<(
             crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::OutOfScope);
             return None;
         };
+        if matches!(slot.state, SlotState::Built(Counter::Claude(_), _)) {
+            slot.discard();
+        }
         if matches!(slot.state, SlotState::Unbuilt) {
             let started = Instant::now();
             match catch_unwind(Meter::build) {
-                Ok(Some(meter)) => {
-                    with_built(|built| {
-                        let alive = built[0].fetch_add(1, Relaxed) + 1;
-                        built[1].fetch_max(alive, Relaxed);
-                        built[2].fetch_max(alive, Relaxed);
-                    });
-                    crate::local_resource_diagnostics::start_token_meter_built(started.elapsed());
-                    slot.state = SlotState::Built(Box::new(meter), Instant::now());
-                }
+                Ok(Some(meter)) => slot.hold(Counter::Codex(Box::new(meter)), started),
                 Ok(None) | Err(_) => {
                     crate::local_resource_diagnostics::start_token_meter_event(
                         MeterEvent::BuildFailed,
@@ -603,7 +638,7 @@ pub(super) fn count_start_within(text: &str, spans: &[Range<usize>]) -> Option<(
                 }
             }
         }
-        let SlotState::Built(meter, _) = &mut slot.state else {
+        let SlotState::Built(Counter::Codex(meter), _) = &mut slot.state else {
             return None;
         };
         match catch_unwind(AssertUnwindSafe(|| meter.count(text, spans, &mut within))) {
@@ -617,22 +652,51 @@ pub(super) fn count_start_within(text: &str, spans: &[Range<usize>]) -> Option<(
                 None
             }
             Err(_) => {
-                crate::local_resource_diagnostics::start_token_meter_event(MeterEvent::Panicked);
-                // The meter may be inconsistent: drop it. The next count
-                // rebuilds it, so this text's failure never changes another
-                // start's outcome.
-                let built = std::mem::take(&mut slot.state);
-                drop(MeterSlot {
-                    state: built,
-                    rebuilds: 0,
-                });
-                slot.rebuilds = slot.rebuilds.saturating_add(1);
-                if slot.rebuilds > MAX_REBUILDS {
-                    slot.state = SlotState::Failed;
-                }
+                slot.panicked();
                 None
             }
         }
+    })
+}
+
+/// Estimated tokens of visible Claude text, with no frame around it ([`ctok`]).
+/// `None`: no lend open, a text over [`MAX_TEXT_BYTES`] or a caught panic.
+pub(crate) fn count_claude(text: &str) -> Option<u64> {
+    let event = crate::local_resource_diagnostics::start_token_meter_event;
+    if text.len() > MAX_TEXT_BYTES {
+        event(MeterEvent::TextOverBound);
+        return None;
+    }
+    LENT.with(|lent| {
+        let mut lent = lent.borrow_mut();
+        let Some(slot) = lent.as_mut() else {
+            event(MeterEvent::OutOfScope);
+            return None;
+        };
+        // A slot holds one counter: a built meter goes before this one runs.
+        // This one reads static tables and holds only the counts of words it
+        // has met. Without that memory it still counts, more slowly.
+        if matches!(slot.state, SlotState::Built(Counter::Codex(_), _)) {
+            slot.discard();
+        }
+        if matches!(slot.state, SlotState::Unbuilt) {
+            let started = Instant::now();
+            match ctok::Words::new() {
+                Some(words) => slot.hold(Counter::Claude(Box::new(words)), started),
+                None => {
+                    event(MeterEvent::BuildFailed);
+                    slot.state = SlotState::Failed;
+                }
+            }
+        }
+        let counted = catch_unwind(AssertUnwindSafe(|| match &mut slot.state {
+            SlotState::Built(Counter::Claude(words), _) => ctok::count(text, words),
+            _ => ctok::count_plain(text),
+        }));
+        if counted.is_err() {
+            slot.panicked();
+        }
+        counted.ok()
     })
 }
 
