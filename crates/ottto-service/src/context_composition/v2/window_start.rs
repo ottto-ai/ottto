@@ -66,6 +66,14 @@ fn checked_name(raw: &str, labels: bool) -> Option<Box<str>> {
     labels.then(|| names::tool_name(raw)).flatten()
 }
 
+/// The name of a server or an agent. It owns tools and is not one, so the
+/// receiver takes one label for it, or the two labels its first double
+/// underscore or its slash separates. Any other name goes unsent: a name the
+/// receiver refuses costs the whole unit.
+fn owner_name(raw: &str, labels: bool) -> Option<Box<str>> {
+    checked_name(raw, labels).filter(|name| name.matches('/').count() <= 1)
+}
+
 /// One word a list can hold as a name, not a phrase.
 fn identifier(word: &str) -> bool {
     !word.is_empty()

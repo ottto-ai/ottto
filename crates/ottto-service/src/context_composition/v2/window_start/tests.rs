@@ -87,6 +87,52 @@ fn names_need_readable_labels() {
         .all(|(key, _)| matches!(key, Key::Start(_, _, None))));
 }
 
+/// [format] Every name a start part can carry follows the shared list. The
+/// receiver's own name rule is held to the same list, so a name it would
+/// refuse, and the whole unit with it, shows up here first.
+#[test]
+fn part_names_follow_the_shared_list() {
+    let list: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/context_counter/start_part_names.json"
+    )))
+    .unwrap();
+    let cases = list["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let raw = case[1].as_str().unwrap();
+        for kind in case[0].as_array().unwrap() {
+            let sent: Option<Box<str>> = match kind.as_str().unwrap() {
+                "server_listed" | "server_instructions" | "agent" => owner_name(raw, true),
+                // A loaded tool without this name goes by a general label.
+                "tool_listed" | "tool_full" => checked_name(raw, true),
+                "skill" => names::skill_name(raw, true)
+                    .as_deref()
+                    .and_then(|name| name.strip_prefix("Skill/"))
+                    .map(Into::into),
+                other => panic!("unknown kind {other}"),
+            };
+            assert_eq!(sent.as_deref(), case[2].as_str(), "{kind}: {raw}");
+        }
+        assert_eq!(owner_name(raw, false), None, "{raw}");
+        assert_eq!(checked_name(raw, false), None, "{raw}");
+    }
+}
+
+/// [format] A connector listed with a double underscore keeps one slash, as
+/// its rows did before, and a name with more than one goes unsent.
+#[test]
+fn a_server_name_has_at_most_one_slash() {
+    let name = |raw| owner_name(raw, true);
+    assert_eq!(
+        name("codex_apps__github").as_deref(),
+        Some("codex_apps/github")
+    );
+    assert_eq!(name("github").as_deref(), Some("github"));
+    assert_eq!(name("a/b/c"), None);
+    assert_eq!(name("a/b__c/d"), None);
+}
+
 /// [behaviour] Hiding two names merges their sizes and charges once per start.
 #[test]
 fn hidden_rows_count_starts_once() {

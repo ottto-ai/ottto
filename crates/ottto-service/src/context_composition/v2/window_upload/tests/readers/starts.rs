@@ -296,6 +296,43 @@ fn parts_too_long_for_a_piece_leave_the_opening() {
     assert_eq!(whole["requests"], divided["requests"]);
 }
 
+/// [behaviour] A list of parts that leaves no room for a row on the first
+/// piece is left out as well: the receiver takes it only beside rows.
+#[test]
+fn parts_never_stand_on_a_piece_without_rows() {
+    let record = page_record(Source::Codex, &sequence(), 0, |_, _, _| {});
+    let sums = &record.units[&10].1;
+    let first = |bytes: usize| {
+        let mut long = record.clone();
+        long.starts.lengthen_names(bytes);
+        let receipt = Receipt {
+            by_column: true,
+            ..Default::default()
+        };
+        let (_, mut pieces) = receipt.pieces(&long, sums, "key", &info()).unwrap();
+        json!(pieces.next().unwrap())
+    };
+    // Find the longest names that still leave the list on the first piece.
+    let (mut fits, mut over) = (1, PIECE_BYTES);
+    assert!(first(fits).get("start_parts").is_some());
+    assert!(first(over).get("start_parts").is_none());
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        if first(middle).get("start_parts").is_some() {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    let piece = first(fits);
+    assert!(piece["start_parts"][0].as_u64().unwrap() > 0);
+    assert!(piece["rows"][0].as_u64().unwrap() > 0);
+    // Without the list the day still goes, whole.
+    let whole = first(over);
+    assert!(whole["rows"][0].as_u64().unwrap() > 0);
+    assert_eq!(whole["requests"], piece["requests"]);
+}
+
 /// [compatibility] Starts a later build saved in words this one does not know
 /// are left whole, and the counts beside them stay.
 #[test]

@@ -1,0 +1,32 @@
+{
+ "note": "Shared start part name rule. Each case is [kinds, raw name, sent name]. For a start part of any of the kinds the Mac sends the third value as its name; null means the part goes without a name (tool_full then goes by a general label). The server must take every sent name for each of the kinds and store it unchanged.",
+ "cases": [
+  [["server_listed", "server_instructions", "agent"], "github", "github"],
+  [["server_listed", "server_instructions", "agent"], "codex_apps__github", "codex_apps/github"],
+  [["server_listed", "server_instructions", "agent"], "claude.ai Google Calendar", "claude.ai Google Calendar"],
+  [["server_listed", "server_instructions", "agent"], "plugin:design:figma", "plugin:design:figma"],
+  [["server_listed", "server_instructions", "agent"], "pr-review-toolkit:code-reviewer", "pr-review-toolkit:code-reviewer"],
+  [["server_listed", "server_instructions", "agent"], "a__b__c", "a/b__c"],
+  [["server_listed", "server_instructions", "agent"], "org/server", "org/server"],
+  [["server_listed", "server_instructions", "agent"], "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"],
+  [["server_listed", "server_instructions", "agent"], "a/b/c", null],
+  [["server_listed", "server_instructions", "agent"], "trailing__", null],
+  [["server_listed", "server_instructions", "agent"], "back\\slash", null],
+  [["server_listed", "server_instructions", "agent"], "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", null],
+  [["server_listed", "server_instructions", "agent"], "left__nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", null],
+  [["server_listed", "server_instructions", "agent"], "0f8fad5b-d9cb-469f-a165-70867728950e", null],
+  [["server_listed", "server_instructions", "agent"], "0123456789abcdef0123456789abcdef", null],
+  [["server_listed", "server_instructions", "agent"], "otel_collector", null],
+  [["tool_listed", "tool_full"], "Bash", "Bash"],
+  [["tool_listed", "tool_full"], "web.run", "web.run"],
+  [["tool_listed", "tool_full"], "mcp__github__search", "github/search"],
+  [["tool_listed", "tool_full"], "mcp__github/search", "github/search"],
+  [["tool_listed", "tool_full"], "mcp__codex_apps__github__search", "codex_apps/github__search"],
+  [["tool_listed", "tool_full"], "mcp__codex_apps__github/search", null],
+  [["tool_listed", "tool_full"], "mcp__github__a/b", null],
+  [["skill"], "pack:one", "pack:one"],
+  [["skill"], "my__skill", "my__skill"],
+  [["skill"], "apps/web:deploy", null],
+  [["skill"], "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", null]
+ ]
+}
