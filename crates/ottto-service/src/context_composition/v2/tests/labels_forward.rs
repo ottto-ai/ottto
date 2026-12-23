@@ -751,3 +751,108 @@ fn a_claude_result_is_named_with_its_call_only() {
 fn a_codex_result_is_named_with_its_call_only() {
     a_result_is_named_with_its_call_only(Source::Codex);
 }
+
+/// A cell's inner call without a time of its own, or from another day, cannot
+/// lend its name to the cell's result.
+#[test]
+fn a_codex_inner_call_without_the_cells_day_names_nothing() {
+    let start = Folder::day(0).date().midnight().assume_utc();
+    let at = |hours: i64| {
+        (start + time::Duration::hours(hours))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    for (case, inner_at, named) in [
+        ("the same day", Some(at(2)), true),
+        ("no time", None, false),
+        ("the day before", Some(at(-2)), false),
+    ] {
+        let env = Env::uninstalled("labels-forward-codex-inner");
+        env.install(Folder::day(0) - time::Duration::days(1));
+        let cwd = env.cwd();
+        let mut inner = json!({"type":"event_msg","payload":{"type":"item_completed",
+            "item":{"type":"McpToolCall","server":AFTER,"tool":"lookup",
+                "result":{"content":[{"type":"text","text":"issues"}]}}}});
+        if let Some(at) = inner_at {
+            inner["timestamp"] = json!(at);
+        }
+        let records = vec![
+            json!({"timestamp":at(1),"type":"session_meta","payload":{"id":"s1","cwd":cwd}}),
+            json!({"timestamp":at(1),"type":"response_item","payload":{"type":"custom_tool_call",
+                "name":"exec","call_id":"k1","input":"tools.exec_command({cmd: 'cat a.md'})"}}),
+            inner,
+            json!({"timestamp":at(3),"type":"response_item","payload":{
+                "type":"custom_tool_call_output","call_id":"k1",
+                "output":"cell output with issues"}}),
+        ];
+        let path = env.root.join("2026/rollout-2026-10-22T00-00-00-s1.jsonl");
+        write_records(&path, &records);
+        env.run(Source::Codex, Folder::day(0), None);
+        let agg = env.scope(Source::Codex).agg;
+        let stored = agg.all_tools.keys().any(|tool| tool.contains(AFTER))
+            || agg.all_parts.keys().any(|slot| slot.server.is_some());
+        assert_eq!(stored, named, "{case}");
+        env.cleanup();
+    }
+}
+
+/// A folder used once and then left alone still gets each file list by name,
+/// on the day the last day without names has left that list.
+#[test]
+fn a_quiet_folder_gets_its_file_lists_on_the_day_they_may_go() {
+    let mut folder = Folder::new("labels-forward-quiet-lists");
+    folder.setting.on = true;
+    folder.setting.switched = LabelsSwitch::At(Folder::day(0).unix_timestamp());
+    folder.work(1, "s1", AFTER);
+    let first = folder.pass(1).expect("the counted day uploads");
+    assert!(first.get("top_files_7d").is_none() && first.get("top_files").is_none());
+    for day in 2..7 {
+        assert_eq!(folder.pass(day), None, "day {day}");
+    }
+    let week = folder.pass(7).expect("the 7-day list may go by name");
+    let file = format!("{AFTER}.md");
+    assert_eq!(
+        rows(&week, "top_files_7d")[0]["relative_path_or_name"],
+        file
+    );
+    assert!(week.get("top_files").is_none());
+    for day in 8..30 {
+        folder.pass(day);
+    }
+    let month = folder.pass(30);
+    let month = month.unwrap_or_else(|| panic!("the 30-day list may go: {}", folder.last));
+    assert_eq!(rows(&month, "top_files")[0]["relative_path_or_name"], file);
+    folder.env.cleanup();
+}
+
+/// With a start date the all-time rows are a copy of the 30-day ones. After a
+/// real switch they carry no add-on name, like the totals they stand for.
+#[test]
+fn the_all_time_copy_under_a_start_date_names_no_add_on() {
+    let mut folder = Folder::new("labels-forward-start-copy");
+    folder.setting.on = true;
+    folder.setting.switched = LabelsSwitch::At(Folder::day(0).unix_timestamp());
+    folder.setting.start = Some(day_of(Folder::day(1).date()));
+    folder.work(1, "s1", AFTER);
+    let body = folder.pass(1).expect("the first own day uploads");
+    let named = |window: &str| {
+        let rows = rows(&body, "parts").iter();
+        rows.filter(|row| row["window"] == window && row.get("server").is_some())
+            .count()
+    };
+    assert_eq!((named("30d"), named("all")), (1, 0), "{body}");
+    folder.env.cleanup();
+}
+
+/// A tool dated ahead of today (a clock that ran fast) is no proof that the
+/// folder was used since labels came on.
+#[test]
+fn a_tool_dated_ahead_of_today_does_not_name_the_folder() {
+    let mut folder = Folder::new("labels-forward-ahead");
+    folder.work(7, "s1", AFTER);
+    folder.pass(7).expect("the counted day uploads");
+    let body = folder.turn_on(5).expect("a label change uploads once");
+    assert!(body.get("workspace_label").is_none(), "{body}");
+    assert!(!body.to_string().contains(FOLDER), "{body}");
+    folder.env.cleanup();
+}

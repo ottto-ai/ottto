@@ -124,6 +124,18 @@ impl UploadTarget<'_> {
         self.labels_from().filter(|_| self.policy.names())
     }
 
+    /// Whether the 7-day and the 30-day file list go by name on `today`: each
+    /// once every day it covers may be named.
+    pub(super) fn lists_named(&self, today: Day) -> (bool, bool) {
+        let window = Window::ending(today);
+        let window = self.start.map_or(window, |first| window.starting(first));
+        let named = |floor: Day| self.names_from().is_some_and(|from| from <= floor);
+        (
+            named(window.floor.max(today - 6)),
+            named(window.period_floor),
+        )
+    }
+
     /// Labels are on, but since when is not known in this pass. The server
     /// replaces its rows with what is sent, so nothing goes: rows without
     /// names would erase good ones.
@@ -216,6 +228,14 @@ impl UploadAck {
                 .is_some_and(|names| names != target.policy.names())
             || matches!(target.labels_switched, LabelsSwitch::At(at)
                 if self.names_enabled == Some(true) && self.posted_at < at && at <= now)
+            || {
+                // A file list goes by name from the day its last unnamed day
+                // leaves it. A quiet folder would miss that day otherwise.
+                let day =
+                    |at: i64| OffsetDateTime::from_unix_timestamp(at).map(|at| day_of(at.date()));
+                matches!((day(self.posted_at), day(now)), (Ok(then), Ok(today))
+                    if target.lists_named(then) != target.lists_named(today))
+            }
     }
 }
 
@@ -379,6 +399,7 @@ fn upload_known(
     let state_sha = state_sha(
         scope,
         target.names_from(),
+        target.lists_named(window.today),
         target.details_enabled,
         target.names_withheld && target.names_from() != Some(ALL_DAYS),
     );
@@ -475,6 +496,7 @@ fn save_kept(mut ack: UploadAck, path: &Path, disk: &mut OnDisk) -> AckWrite {
 fn state_sha(
     scope: &Scope,
     names_from: Option<Day>,
+    lists: (bool, bool),
     details_enabled: bool,
     files_withheld: bool,
 ) -> String {
@@ -501,7 +523,8 @@ fn state_sha(
     let labels = match names_from {
         None => "no-labels".into(),
         Some(ALL_DAYS) => "labels".into(),
-        Some(from) => format!("labels {from}"),
+        // The same totals upload differently once a list goes by name.
+        Some(from) => format!("labels {from} {} {}", lists.0, lists.1),
     };
     hashing.0.update(labels.as_bytes());
     hashing.0.update([0]);
@@ -796,8 +819,13 @@ pub(super) fn build_request(
     // since: a daily row alone may hold lines whose time is not known.
     let workspace_labels = target.policy.workspace()
         && target.labels_from().is_some_and(|from| {
+            // Days ahead of today (a clock that ran fast) prove nothing.
+            let first = from.max(target.start.unwrap_or(ALL_DAYS));
+            let days = first..=window.today;
             let mut tools = agg.sessions.values().filter_map(|s| s.tools.as_ref());
-            from == ALL_DAYS || tools.any(|tools| tools.keys().any(|(day, _)| *day >= from))
+            first == ALL_DAYS
+                || tools.any(|tools| tools.keys().any(|(day, _)| days.contains(day)))
+                || (agg.day_tools.keys()).any(|(day, tool)| days.contains(day) && !tool.is_empty())
         });
     let identity = &scope.info.identity;
     let mut checked = |label: Option<&String>, safe: fn(&str) -> Option<String>| {
@@ -976,7 +1004,9 @@ fn build_parts(
     let named = names_from.is_some();
     let mut rows = part_rows(&period, "30d", named, dropped);
     let (all, named) = if recent_only {
-        (&period, named)
+        // The copy of a limited upload is all-time by name only; it goes
+        // without add-on names like the totals it stands for.
+        (&period, named && names_from == Some(ALL_DAYS))
     } else {
         (&agg.all_parts, names_from == Some(ALL_DAYS))
     };

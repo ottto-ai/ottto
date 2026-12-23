@@ -588,13 +588,20 @@ pub fn apply_claim_backfill_policy_for_destination(
 }
 
 /// Save when `account` takes this Mac over from another account. Signing in
-/// again with the account that already did changes nothing.
-pub(crate) fn record_takeover(state_dir: &Path, account: &str, at: &str) -> Result<()> {
+/// again with the account that already did changes nothing, unless another
+/// one is signed in right now (`other_now`): then the time moves to `at`.
+pub(crate) fn record_takeover(
+    state_dir: &Path,
+    account: &str,
+    at: &str,
+    other_now: bool,
+) -> Result<()> {
     update_backfill_state(state_dir, |state| {
-        if state
-            .taken_over
-            .as_ref()
-            .is_none_or(|(by, _)| by != account)
+        if other_now
+            || state
+                .taken_over
+                .as_ref()
+                .is_none_or(|(by, _)| by != account)
         {
             state.taken_over = Some((account.to_owned(), at.to_owned()));
         }

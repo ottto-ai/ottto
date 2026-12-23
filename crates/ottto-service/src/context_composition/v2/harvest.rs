@@ -888,6 +888,8 @@ pub(super) fn run_for_device(
         });
         let labels_switched = fetched
             .as_ref()
+            // An answer for another app says nothing about this one's names.
+            .filter(|hint| hint.source == snapshot_source.api_slug())
             .map_or_else(Default::default, |hint| hint.labels_switched_on_at);
         let mut uploader = relay_token.map(|token| ClientUploader {
             clock,

@@ -35,6 +35,17 @@ impl Gate {
     }
 }
 
+/// An answer older than one already seen for the account is marked: the
+/// daily upload then treats the labels switch time as unknown.
+#[test]
+fn an_older_answer_is_marked_stale() {
+    let mut gate = Gate::default();
+    gate.observe(hint("a", 12), 1);
+    assert!(!gate.stale_hint);
+    gate.observe(hint("a", 11), 2);
+    assert!(gate.stale_hint);
+}
+
 pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);

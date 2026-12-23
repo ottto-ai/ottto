@@ -744,14 +744,17 @@ fn persist_claim_backfill_policy(
         let known = FileOwnerSnapshotNamespaceStore::default().load().ok();
         let unread = active.is_none() || known.is_none();
         let known = known.into_iter().flatten().map(|row| row.key.owner);
-        let mut others = known
-            .map(|owner| (owner.user_id, owner.organization_id))
-            .chain(active.as_ref().and_then(id));
-        if switched || unread || others.any(|other| other != own) {
+        let mut earlier = known.map(|owner| (owner.user_id, owner.organization_id));
+        // Another account is signed in until this sign-in finishes: its work
+        // goes on until now, also when an earlier try already saved a time.
+        let other_now =
+            switched || unread || active.as_ref().and_then(id).is_some_and(|a| a != own);
+        if other_now || earlier.any(|other| other != own) {
             let at = time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .or_state_poisoned()?;
-            crate::backfill::record_takeover(&support_dir, &format!("{}|{}", own.0, own.1), &at)
+            let account = format!("{}|{}", own.0, own.1);
+            crate::backfill::record_takeover(&support_dir, &account, &at, other_now)
                 .or_state_poisoned()?;
         }
     }

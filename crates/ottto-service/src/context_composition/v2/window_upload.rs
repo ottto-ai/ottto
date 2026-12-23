@@ -140,6 +140,9 @@ pub(super) struct Gate {
     checked_at: i64,
     #[serde(skip)]
     fresh_hint: bool,
+    /// This pass's answer is older than one already seen for the account.
+    #[serde(skip)]
+    stale_hint: bool,
     #[serde(skip)]
     claude: bool,
     // Local to this read or send. A failed clock sample is not a consent change.
@@ -798,6 +801,7 @@ impl Gate {
             let latest = self.latest.entry(h.destination.clone()).or_default();
             if h.at < *latest {
                 self.confirmed = false;
+                self.stale_hint = true;
             }
             *latest = (*latest).max(h.at);
         }
@@ -855,6 +859,11 @@ impl Gate {
         gate.restore_check(index);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
+            if gate.stale_hint {
+                // An older answer may be from before labels went off: the
+                // folders wait for a pass with a current one.
+                target.labels_switched = Default::default();
+            }
             gate.names_all_days =
                 target.start.is_none() && target.names_from() == Some(super::upload::ALL_DAYS);
         }

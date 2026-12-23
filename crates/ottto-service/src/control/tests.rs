@@ -16427,6 +16427,17 @@ fn a_takeover_is_saved_when_another_account_signs_in() {
     assert_eq!((by(0), by(1)), (None, None), "a first account, twice");
     assert_eq!((by(2), by(5)), (Some("b|org"), Some("a|org")));
     assert_eq!((&taken[3], &taken[4]), (&taken[2], &taken[2]));
+
+    // A sign-in of b that saved its time and then failed, while a stayed
+    // signed in and went on working: b's next sign-in moves the time.
+    let (dir, early) = (default_support_dir(), "2001-01-01T00:00:00Z");
+    crate::backfill::record_takeover(&dir, "b|org", early, true).unwrap();
+    let before = time::OffsetDateTime::now_utc().unix_timestamp();
+    let device = relogin_device("takeover-6", &["codex"]);
+    owner_return_credential_for_test(&device, "takeover-secret-6", "b");
+    let state = crate::backfill::load_backfill_state(&dir);
+    assert_eq!(state.taken_over.as_ref().unwrap().0, "b|org");
+    assert!(state.taken_over_at().unwrap() >= before);
 }
 
 #[test]
