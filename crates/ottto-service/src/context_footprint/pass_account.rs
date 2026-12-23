@@ -61,8 +61,7 @@ impl PassAccount {
         let first = if no_utc_date {
             Some(UtcDay::MAX)
         } else {
-            crate::context_composition::saved_start(&saved, signed_in.1.as_deref(), now)
-                .map(|(_, first)| first)
+            crate::context_composition::saved_start(&saved, signed_in.1.as_deref())
         };
         Self {
             device: device.clone(),
