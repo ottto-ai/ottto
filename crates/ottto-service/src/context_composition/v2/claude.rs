@@ -13,16 +13,16 @@ use super::super::measure::{basename_stem, image_tokens, python_json_dumps, seri
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
-    claude_never_counted, claude_never_counted_type, content_chars_and_images, decode_view,
-    line_timestamp, line_timestamp_ms, reads_like_value, rendered_chars, tokens_for_chars,
-    BlockView, ClaudeLine, Joined, MessageView, OutputDetailsView, PermissionView, Raw, Rendering,
-    UsageView,
+    claude_never_counted, claude_never_counted_type, content_text_and_images, count_parts,
+    decode_view, line_timestamp, line_timestamp_ms, reads_like_value, rendered_text,
+    tokens_for_chars, BlockView, ClaudeLine, Joined, MessageView, OutputDetailsView,
+    PermissionView, Raw, Rendering, UsageView, Visible,
 };
 use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
-use crate::context_counter::{CacheChange, CallStatus, Key, Usage};
+use crate::context_counter::{CacheChange, CallStatus, HeldText, Key, Usage, Window};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
 use serde::Deserialize;
 use serde_json::Value;
@@ -171,15 +171,67 @@ fn persisted_output(content: Raw, tokens: u64) -> Option<u64> {
     Some(full().unwrap_or_default().saturating_sub(tokens))
 }
 
+// Tokens around one tool result, and around one prompt or addition.
+const RESULT_FRAME: u64 = 5;
+const ADDED_FRAME: u64 = 4;
+
+/// Whether text entering `w` now is worth reading for its count. The model
+/// does not matter: there is one vocabulary, the newest, and a new or unknown
+/// name uses it too. The measured total bounds what a wrong guess can move.
+fn weighs_text(w: Option<&mut Window>) -> bool {
+    w.is_some_and(|w| w.divides_next())
+}
+
+/// The split weight an item enters with. When it stands for text still to
+/// count, that text comes along for [`Window::hold_text`].
+struct Weight(u64, Option<HeldText>);
+
+impl Weight {
+    fn new(text: Joined, frame: u64, images: u64, tool_search: bool) -> Self {
+        let length = tokens_for_chars(text.chars());
+        let (counted, held) = match text.into_visible() {
+            Visible::Length => (None, None),
+            Visible::Counted(tokens) => (Some(tokens.saturating_add(frame)), None),
+            Visible::Held(parts, _) => {
+                let held = HeldText {
+                    parts,
+                    frame,
+                    images,
+                };
+                (None, Some(held))
+            }
+        };
+        let weight = split_weight(length, counted, images, tool_search);
+        Self(weight, held)
+    }
+
+    fn weigh(held: &HeldText) -> Option<u64> {
+        let tokens = count_parts(&held.parts)?.saturating_add(held.frame);
+        Some(split_weight(0, Some(tokens), held.images, false))
+    }
+
+    /// The final weight, for an item that lands on several rows by itself.
+    fn now(self) -> u64 {
+        self.1.as_ref().and_then(Self::weigh).unwrap_or(self.0)
+    }
+
+    fn hold(self, w: &mut Window, key: &Key) {
+        if let Some(held) = self.1 {
+            w.hold_text(key, self.0, held, Self::weigh);
+        }
+    }
+}
+
 // Estimated tokens per text length unit. Refit after format or model changes.
-fn split_weight(text: u64, images: u64, tool_search: bool) -> u64 {
+// `counted` text needs no rate: only its unit changes.
+fn split_weight(text: u64, counted: Option<u64>, images: u64, tool_search: bool) -> u64 {
     const TEXT_HUNDREDTHS: u128 = 165;
     const TOOL_SEARCH: u128 = 67;
     let scale = |tokens: u128| (tokens * 100 + TEXT_HUNDREDTHS / 2) / TEXT_HUNDREDTHS;
-    let text_weight = if tool_search {
-        scale(u128::from(text) * TOOL_SEARCH)
-    } else {
-        u128::from(text)
+    let text_weight = match counted {
+        _ if tool_search => scale(u128::from(text) * TOOL_SEARCH),
+        Some(tokens) => scale(u128::from(tokens)),
+        None => u128::from(text),
     };
     let weight = text_weight + scale(u128::from(images));
     u64::try_from(weight).unwrap_or(text.saturating_add(images))
@@ -433,6 +485,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         .as_ref()
         .and_then(|message| message.content.elements())
         .unwrap_or_default();
+    let mut has_result = false;
     // Keep reply items in block order. Open calls before handling any results.
     for block in &blocks {
         let Some(block_text) = block.text() else {
@@ -453,6 +506,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 continue;
             }
             Some("tool_use") => {}
+            Some("tool_result") => {
+                has_result = true;
+                continue;
+            }
             _ => continue,
         }
         let id = block.id.str();
@@ -514,8 +571,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
 
     // The carrying request is still ahead. Estimate with the current window model.
     let rule = ImageRule::claude(out.counter(state, copied).and_then(|w| w.model()));
-    let mut user_text = Joined::default();
-    let mut has_result = false;
+    let counting = window && weighs_text(out.counter(state, copied));
+    // Beside a result, a line's own text enters no row.
+    let mut user_text = Joined::counting(counting && !has_result);
     let content_is_string = message
         .as_ref()
         .is_some_and(|message| message.content.str().is_some());
@@ -529,7 +587,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         };
         match block.kind.str().as_deref().unwrap_or("") {
             "tool_result" => {
-                has_result = true;
                 // A result whose call is not in the file: the classifier's
                 // class for a call with no name.
                 let id = block.tool_use_id.str();
@@ -548,8 +605,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                             None,
                         )
                     });
-                let (chars, images) = content_chars_and_images(block.content, rule);
-                let tokens = tokens_for_chars(chars);
+                // The definitions a search loads are not in its text.
+                let search = call.tool.as_str() == "ToolSearch";
+                let visible = Joined::counting(counting && !search);
+                let (visible, images) = content_text_and_images(block.content, rule, visible);
+                let tokens = tokens_for_chars(visible.chars());
                 // Split over the call's shares (a command's segments, a read
                 // of several files).
                 let cells = kinds::codex_cell(&call, &[], tokens);
@@ -565,7 +625,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let key = result_key(&call, labels && origin_labels, command, images.count);
                     let hidden = persisted_output(block.content, tokens);
                     let length = tokens.saturating_add(images.tokens);
-                    if let (Some(skill), Some(id)) = (skill, id) {
+                    let weight = Weight::new(visible, RESULT_FRAME, images.tokens, search);
+                    let (named, status) = if let (Some(skill), Some(id)) = (skill, id) {
                         let (named, status) = skill_result(
                             &skill,
                             view.tool_use_result,
@@ -578,27 +639,20 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         {
                             state.skill_links.insert(id.as_ref().into(), tool.clone());
                         }
-                        if let Some(w) = out.counter(state, copied) {
-                            w.tool_result_keyed(
-                                named,
-                                [(key, length)],
-                                status,
-                                hidden,
-                                false,
-                                images.count,
-                            );
-                        }
-                    } else if let Some(w) = out.counter(state, copied) {
-                        let search = call.tool.as_str() == "ToolSearch";
-                        let weight = split_weight(tokens, images.tokens, search);
+                        (named, status)
+                    } else {
+                        (None, status)
+                    };
+                    if let Some(w) = out.counter(state, copied) {
                         w.tool_result_weighted(
-                            None,
-                            [(key, length, weight)],
+                            named,
+                            [(key.clone(), length, weight.0)],
                             status,
                             hidden,
                             false,
                             images.count,
                         );
+                        weight.hold(w, &key);
                     }
                 }
                 out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
@@ -608,7 +662,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     let slot = Slot::plain(kind, part);
                     let tokens = raw_block.image_tokens(rule);
                     if window && let Some(w) = out.counter(state, copied) {
-                        let weight = split_weight(0, tokens, false);
+                        let weight = split_weight(0, None, tokens, false);
                         w.entered_weighted(Key::part(part.as_str()), tokens, weight);
                     }
                     out.composition(state, day, slot, tokens, 1, None, ts_secs, copied);
@@ -628,12 +682,13 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     if line_type == "user" && !has_result && (content_is_string || !user_text.is_empty()) {
         if let Ok(line_value) = serde_json::from_str::<Value>(text) {
             if let Verdict::Count { kind, part } = kinds::claude_user_text(&ctx, &line_value) {
-                let chars = match message.as_ref().and_then(|message| message.content.str()) {
-                    Some(content) => content.chars().count(),
-                    None => user_text.chars(),
-                };
+                if let Some(content) = message.as_ref().and_then(|message| message.content.str()) {
+                    user_text = Joined::counting(counting);
+                    user_text.push(&content);
+                }
                 let slot = Slot::plain(kind, part);
-                let tokens = tokens_for_chars(chars);
+                let tokens = tokens_for_chars(user_text.chars());
+                let weight = Weight::new(user_text, ADDED_FRAME, 0, false);
                 let linked = if window
                     && line_value["isMeta"] == true
                     && !view.is_compact_summary.truthy()
@@ -644,16 +699,28 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 } else {
                     None
                 };
-                if let Some(tool) = linked
-                    && let Some(w) = out.counter(state, copied)
-                {
-                    w.entered(skill_key(kinds::names::skill_tool(&tool, labels)), tokens);
-                    out.composition(state, day, slot, tokens, 0, None, ts_secs, copied);
-                } else {
-                    out.record(state, day, slot, tokens, 0, None, ts_secs, copied);
-                }
+                let key = match linked {
+                    Some(tool) => skill_key(kinds::names::skill_tool(&tool, labels)),
+                    None => Key::part(part.as_str()),
+                };
+                entered(out, state, copied, key, tokens, weight);
+                out.composition(state, day, slot, tokens, 0, None, ts_secs, copied);
             }
         }
+    }
+}
+
+fn entered(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    copied: bool,
+    key: Key,
+    tokens: u64,
+    weight: Weight,
+) {
+    if let Some(w) = out.counter(state, copied) {
+        w.entered_weighted(key.clone(), tokens, weight.0);
+        weight.hold(w, &key);
     }
 }
 
@@ -697,7 +764,10 @@ fn attachment(
     };
     // A measured opening can establish the file format even when it owns the weight.
     let outer = serde_json::from_str::<Rendering>(line).ok();
-    let rendered = outer.as_ref().and_then(|v| rendered_chars(v.rendered));
+    let counting = weighs_text(out.counter(state, copied));
+    let rendered = outer
+        .as_ref()
+        .and_then(|v| rendered_text(v.rendered, Joined::counting(counting)));
     state.has_outer_rendering |= !copied && rendered.is_some();
     let cancelled = state.has_outer_rendering
         && !copied
@@ -718,7 +788,8 @@ fn attachment(
     match kinds::claude_attachment(&ctx, &facts) {
         Verdict::Count { kind, part } => {
             let mut images = Images::default();
-            let chars = if att_type == "queued_command"
+            // Only a rendering is text the model saw. Fields keep their length.
+            let visible = if att_type == "queued_command"
                 && let Some(blocks) = att["prompt"].as_array()
             {
                 let rule = ImageRule::claude(out.counter(state, copied).and_then(|w| w.model()));
@@ -731,21 +802,29 @@ fn attachment(
                         _ => {}
                     }
                 }
-                rendered.unwrap_or(joined.chars())
+                rendered.unwrap_or(joined)
             } else {
-                rendered.unwrap_or_else(|| serialize_attachment(&att).chars().count())
+                rendered.unwrap_or_else(|| {
+                    let mut fields = Joined::default();
+                    fields.push_chars(serialize_attachment(&att).chars().count());
+                    fields
+                })
             };
-            let text = tokens_for_chars(chars);
+            let text = tokens_for_chars(visible.chars());
             let tokens = text.saturating_add(images.tokens);
+            let weight = Weight::new(visible, ADDED_FRAME, images.tokens, false);
             if att_type == "instructions" {
                 if let Some(shares) = instruction_shares(&ctx, &att, &facts) {
                     let weights: Vec<u64> = shares.iter().map(|(_, _, weight)| *weight).collect();
-                    for ((kind, part, _), tokens) in shares
+                    for (((kind, part, _), tokens), weight) in shares
                         .into_iter()
                         .zip(kinds::split_tokens(tokens, &weights))
+                        .zip(kinds::split_tokens(weight.now(), &weights))
                     {
                         let slot = Slot::plain(kind, part);
-                        out.record(state, day, slot, tokens, 0, None, ts, copied);
+                        let key = Key::part(part.as_str());
+                        entered(out, state, copied, key, tokens, Weight(weight, None));
+                        out.composition(state, day, slot, tokens, 0, None, ts, copied);
                     }
                     return;
                 }
@@ -754,14 +833,8 @@ fn attachment(
             // or changed file is context, not a read.
             let file = filename.filter(|_| kind == Kind::FilesRead);
             let slot = Slot::plain(kind, part);
-            if images.count == 0 {
-                out.record(state, day, slot, tokens, 0, file, ts, copied);
-                return;
-            }
-            if let Some(w) = out.counter(state, copied) {
-                let weight = split_weight(text, images.tokens, false);
-                w.entered_weighted(Key::part(part.as_str()), tokens, weight);
-            }
+            let key = Key::part(part.as_str());
+            entered(out, state, copied, key, tokens, weight);
             out.composition(state, day, slot, tokens, images.count, file, ts, copied);
         }
         Verdict::Skip(_) => out.stats.classifier_skipped += 1,

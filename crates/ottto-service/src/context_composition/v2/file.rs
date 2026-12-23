@@ -477,10 +477,10 @@ pub(super) fn read_lines(
 ) -> Result<ReadEnd, ReadError> {
     let mut reader = LineReader::open(file, offset, end).map_err(|_| ReadError { bytes: 0 })?;
     // A compaction can activate the window partway through this page.
-    let _meter = if source == Source::Codex && !state.counts.is_empty() {
-        crate::start_token_meter::Lend::for_composition()
-    } else {
+    let _meter = if state.counts.is_empty() {
         None
+    } else {
+        crate::start_token_meter::Lend::for_composition()
     };
     let mut cut = false;
     let mut count = 0u64;
@@ -500,9 +500,10 @@ pub(super) fn read_lines(
         let event = match reader.next_event() {
             Ok(event) => event,
             Err(_) => {
+                out.settle_text(state);
                 return Err(ReadError {
                     bytes: reader.position() - offset,
-                })
+                });
             }
         };
         match event {
@@ -521,6 +522,8 @@ pub(super) fn read_lines(
         }
         buffer_bytes = buffer_bytes.max(reader.buffer_bytes());
     }
+    // Text is never saved, and the counter is lent only until here.
+    out.settle_text(state);
     Ok(ReadEnd {
         offset: reader.position(),
         bytes: reader.position() - offset,

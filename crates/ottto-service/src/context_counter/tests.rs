@@ -797,3 +797,132 @@ fn split_tokens_matches_the_sorted_128_bit_split() {
         );
     }
 }
+
+thread_local! {
+    static WEIGHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stands in for a slow count: ten per byte, plus the frame.
+fn slow_weight(text: &HeldText) -> Option<u64> {
+    WEIGHED.set(WEIGHED.get() + 1);
+    let bytes: usize = text.parts.iter().map(|part| part.len()).sum();
+    Some(bytes as u64 * 10 + text.frame)
+}
+
+/// [behaviour] Holding text back changes no share, and only a step divided
+/// between rows is weighed: one row, the opening after a compaction and a
+/// step that did not grow are not.
+#[test]
+fn only_a_divided_step_weighs_its_text_and_no_share_changes() {
+    // Items by key, then the input that measures them. `None`: not measured,
+    // so its items join the next step.
+    let steps: [(&[&str], Option<u64>, usize); 9] = [
+        (&["a"], Some(150), 0),
+        (&["a", "a"], Some(190), 0),
+        (&["a", "b", "a"], Some(277), 3),
+        (&["b"], None, 0),
+        (&["a"], Some(340), 2),
+        (&["a", "b"], Some(340), 0),
+        // A compaction comes first here: this input is the whole opening.
+        (&["a", "b", "b"], Some(80), 0),
+        (&["b"], Some(95), 0),
+        (&["a", "b"], Some(133), 2),
+    ];
+    let run = |held: bool, saves: bool| {
+        let mut w = opened_window();
+        let mut weighed = Vec::new();
+        for (i, (keys, input, _)) in steps.iter().enumerate() {
+            WEIGHED.set(0);
+            if i == 6 {
+                w.compacted(None, Some(2));
+            }
+            for (n, key) in keys.iter().enumerate() {
+                let key = Key::part(key);
+                let text = HeldText {
+                    parts: vec!["x".repeat(n + i + 1).into()],
+                    frame: 5,
+                    images: 0,
+                };
+                let length = 3;
+                if held && w.divides_next() {
+                    w.entered_weighted(key.clone(), length, length);
+                    w.hold_text(&key, length, text, slow_weight);
+                } else if held {
+                    w.entered_weighted(key, length, length);
+                } else {
+                    w.entered_weighted(key, length, slow_weight(&text).unwrap());
+                }
+                if saves {
+                    w.settle();
+                    w = serde_json::from_value(json!(w)).unwrap();
+                }
+            }
+            w.reply_starts(None, None);
+            apply(&mut w, &Event::Measured(*input, Some(0), None));
+            weighed.push(WEIGHED.get());
+        }
+        assert!(w.held.is_empty());
+        w.close();
+        let mut day = DaySums::default();
+        w.drain().iter().for_each(|more| day.merge(more));
+        ((day.head, json!(day.wire_rows())), weighed)
+    };
+    let (full, _) = run(false, false);
+    let (skipped, weighed) = run(true, false);
+    assert_eq!(skipped, full);
+    assert_eq!(weighed, steps.map(|(.., weighed)| weighed));
+    assert_eq!(run(true, true).0, full, "a save counts what it holds");
+}
+
+/// [behaviour] The next step's text waits while this one is measured late,
+/// held text is bounded, and a failed count keeps the length.
+#[test]
+fn held_text_follows_its_step_is_bounded_and_falls_back_to_length() {
+    let text = |bytes: usize| HeldText {
+        parts: vec!["x".repeat(bytes).into()],
+        frame: 0,
+        images: 0,
+    };
+    let (a, b) = (Key::part("a"), Key::part("b"));
+    let mut w = opened_window();
+    for key in [&a, &b] {
+        w.entered_weighted(key.clone(), 10, 10);
+        w.hold_text(key, 10, text(if *key == a { 3 } else { 1 }), slow_weight);
+    }
+    w.reply_starts(None, None);
+    w.entered_weighted(a.clone(), 10, 10);
+    w.hold_text(&a, 10, text(1), |_| None);
+    apply(&mut w, &Event::Measured(Some(140), Some(0), None));
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.cells(1, &a, &None)[TOKENS], 30);
+    assert_eq!(day.cells(1, &b, &None)[TOKENS], 10);
+    assert_eq!(w.held.len(), 1);
+    assert!(!format!("{w:?}").contains("\"x\""));
+    assert!(!json!(w).to_string().contains("\"x\""));
+
+    w.entered_weighted(b.clone(), 30, 30);
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(180), Some(0), None));
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.cells(1, &a, &None)[TOKENS], 10);
+    assert_eq!(day.cells(1, &b, &None)[TOKENS], 30);
+
+    w.entered_weighted(a.clone(), 1, 1);
+    let most = HELD_BYTES - 2 * HELD_ITEM - 2 * HELD_PART;
+    w.hold_text(&a, 1, text(most), slow_weight);
+    assert_eq!(w.held.len(), 1);
+    w.entered_weighted(b.clone(), 1, 1);
+    w.hold_text(&b, 1, text(1), slow_weight);
+    assert!(w.held.is_empty(), "over the bound: weighed on arrival");
+
+    // Entries count too: tiny and empty texts cannot pile up.
+    for n in 0..4 * HELD_BYTES / HELD_ITEM {
+        w.entered_weighted(a.clone(), 1, 1);
+        w.hold_text(&a, 1, text(n % 2), slow_weight);
+        assert!(w.held.len() * HELD_ITEM < HELD_BYTES);
+        let bytes = w.held.iter().map(|held| held.text.bytes()).sum::<usize>();
+        assert_eq!(w.held_bytes, bytes);
+    }
+    w.settle();
+    assert_eq!(w.held_bytes, 0);
+}
