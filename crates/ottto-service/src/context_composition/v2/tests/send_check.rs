@@ -157,7 +157,7 @@ fn start_at<'a>(
 
 /// Whether a body has totals of day `n`, and whether it names `word`.
 fn has(body: &Value, n: i64, word: &str) -> (bool, bool) {
-    let date = super::super::measure::date_ymd(day(n).date());
+    let date = crate::context_composition::measure::date_ymd(day(n).date());
     let days = body["daily_aggregates"].as_array().unwrap();
     (
         days.iter()
