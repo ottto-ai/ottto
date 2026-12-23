@@ -464,7 +464,7 @@ fn a_receipt_without_its_first_day_is_checked_once_more() {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Released {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        windows: BTreeMap<String, Value>,
+        windows: BTreeMap<String, window_upload::Receipt>,
         #[serde(default)]
         details_enabled: bool,
         #[serde(default)]
@@ -487,12 +487,17 @@ fn a_receipt_without_its_first_day_is_checked_once_more() {
     // What a build from before the field reads, and what it saves again:
     // everything but the day, also with session-day entries in the receipt.
     let mut busy = written.clone();
-    busy["windows"] = json!({"synthetic": {"generation": 3}});
-    for mut receipt in [busy, written.clone()] {
+    busy["windows"] = json!({"synthetic": window_upload::Receipt::default()});
+    for (mut receipt, entries) in [(busy, 1), (written.clone(), 0)] {
         let released: Released = serde_json::from_value(receipt.clone()).unwrap();
         receipt.as_object_mut().unwrap().remove("names_from");
         assert_eq!(serde_json::to_value(&released).unwrap(), receipt);
         checkpoint::write_json(&path, &receipt).unwrap();
+        // This build reads what that one saved.
+        let read = checkpoint::read_json::<upload::UploadAck>(&path)
+            .unwrap()
+            .unwrap();
+        assert_eq!((read.windows.len(), read.names_from), (entries, None));
     }
     assert!(saved().get("names_from").is_none());
     assert_eq!(folder.pass(1), None, "the same rows: nothing to send");
