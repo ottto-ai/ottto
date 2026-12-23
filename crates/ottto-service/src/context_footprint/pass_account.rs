@@ -60,10 +60,14 @@ impl PassAccount {
         now: OffsetDateTime,
     ) -> Self {
         let signed_in = signed_in();
-        let mut saved = crate::backfill::load_backfill_state(support_dir);
         // A link to nothing opens as "no file", but something was saved here.
+        // Looked at on both sides of the read, so a link whose target comes
+        // back while the file is read does not pass for "nothing saved".
         let path = crate::backfill::backfill_state_path(support_dir);
-        saved.prior_history_unverified |= path.symlink_metadata().is_ok() && !path.exists();
+        let to_nothing = || path.symlink_metadata().is_ok() && !path.exists();
+        let before = to_nothing();
+        let mut saved = crate::backfill::load_backfill_state(support_dir);
+        saved.prior_history_unverified |= before || to_nothing();
         let first = crate::context_composition::saved_start(&saved, signed_in.1.as_deref());
         Self {
             device: device.clone(),
@@ -85,19 +89,20 @@ impl PassAccount {
     /// What the pass's log line says about the saved start, for the check
     /// after an install: how many went (`sent`), how many the start left out
     /// (`left_no_day`), whether nothing can go because the start is unclear,
-    /// and the first day that goes when one is known. An unclear start leaves
-    /// everything out, which its own field says once: the count is then 0,
-    /// as in the daily context upload's line. Counts and that one date only.
+    /// and the first day that goes when one is known. An unclear start is a
+    /// first day that is no date, as in the daily context upload's line. It
+    /// leaves everything out, which its own field says once: the count is
+    /// then 0. Counts and that one date only.
     pub(crate) fn log_fields(&self, prefix: &str, sent: usize, left_no_day: usize) -> String {
         let first = self.days.as_ref().map(|days| *days.start());
-        let unclear = first == Some(UtcDay::MAX);
+        let day = first.and_then(|day| time::Date::from_julian_day(day).ok());
+        let unclear = first.is_some() && day.is_none();
         let left_no_day = if unclear { 0 } else { left_no_day };
         let mut fields = format!(
             "{prefix}_sent={sent} {prefix}_left_no_day={left_no_day} {prefix}_start_unclear={}",
             u8::from(unclear)
         );
-        let first = first.filter(|_| !unclear);
-        if let Some(day) = first.and_then(|day| time::Date::from_julian_day(day).ok()) {
+        if let Some(day) = day {
             fields.push_str(&format!(" {prefix}_start_day={day}"));
         }
         fields

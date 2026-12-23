@@ -351,7 +351,34 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
     type Setup = fn(&Mac) -> LocalDeviceBinding;
     // What the line says after `x_sent=2 `.
     type Line = fn(&Mac, usize) -> String;
-    let cases: [(&str, Setup, [usize; 2], Line); 3] = [
+    let cases: [(&str, Setup, [usize; 2], Line); 5] = [
+        (
+            // Its first day is tomorrow: nothing goes yet, and the line says
+            // from when.
+            "start fresh today",
+            |mac| {
+                mac.sign_in("a", None);
+                mac.sign_in("b", Some(mac.noon(0)))
+            },
+            [9, 10],
+            |mac, left| {
+                let first = mac.noon(1).date();
+                format!("x_left_no_day={left} x_start_unclear=0 x_start_day={first}")
+            },
+        ),
+        (
+            "a start behind a link to nothing",
+            |mac| {
+                mac.sign_in("a", None);
+                let device = mac.sign_in("b", Some(mac.noon(-4)));
+                let path = crate::backfill::backfill_state_path(&mac.support);
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(mac.support.join("unmounted"), &path).unwrap();
+                device
+            },
+            [9, 10],
+            |_, _| "x_left_no_day=0 x_start_unclear=1".to_string(),
+        ),
         (
             "start fresh",
             |mac| {

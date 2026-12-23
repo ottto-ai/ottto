@@ -760,8 +760,7 @@ fn pass_workspaces(
     account: &PassAccount,
     path_scopes: &mut usize,
 ) -> (Vec<WorkspaceCandidate>, usize) {
-    let cwds = projection.recent_cwds(now, |day| account.takes(day));
-    let left = projection.cwds_left(|day| account.takes(day));
+    let (cwds, left) = projection.recent_cwds_and_left(now, |day| account.takes(day));
     let mut workspaces = discover_workspaces(cwds, path_scopes, repository_scope);
     workspaces.truncate(MAX_WORKSPACES_PER_CYCLE);
     (workspaces, left)
@@ -2062,6 +2061,17 @@ impl CwdProjection {
         now: SystemTime,
         takes: impl Fn(Option<UtcDay>) -> bool,
     ) -> BTreeMap<String, SystemTime> {
+        self.recent_cwds_and_left(now, takes).0
+    }
+
+    /// [`Self::recent_cwds`], and from the same look at the list how many
+    /// cwds have no day the account `takes`. Those are counted only: none
+    /// of them is read or named.
+    fn recent_cwds_and_left(
+        &self,
+        now: SystemTime,
+        takes: impl Fn(Option<UtcDay>) -> bool,
+    ) -> (BTreeMap<String, SystemTime>, usize) {
         let mut projection = self.lock();
         projection.files.retain(|_, file| {
             now.duration_since(file.mtime).unwrap_or(Duration::ZERO) <= RECENT_WORKSPACE_WINDOW
@@ -2069,24 +2079,22 @@ impl CwdProjection {
         projection.rebuild();
         projection.bytes = projection.files.values().map(projected_bytes).sum();
         let mut out: BTreeMap<String, SystemTime> = BTreeMap::new();
+        let mut refused: Vec<&str> = Vec::new();
         for file in projection.files.values() {
-            for (cwd, _) in file.cwds.iter().filter(|(_, day)| takes(*day)) {
+            for (cwd, day) in &file.cwds {
+                if !takes(*day) {
+                    refused.push(cwd);
+                    continue;
+                }
                 let last_seen = out.entry(cwd.clone()).or_insert(file.mtime);
                 *last_seen = (*last_seen).max(file.mtime);
             }
         }
-        out
-    }
-
-    /// How many cwds in the list have no day the account `takes`. Counted
-    /// only: none of them is read or named.
-    fn cwds_left(&self, takes: impl Fn(Option<UtcDay>) -> bool) -> usize {
-        let projection = self.lock();
-        let mut taken: BTreeMap<&str, bool> = BTreeMap::new();
-        for (cwd, day) in projection.files.values().flat_map(|file| &file.cwds) {
-            *taken.entry(cwd.as_str()).or_default() |= takes(*day);
-        }
-        taken.values().filter(|taken| !**taken).count()
+        // A cwd another file dates on a day the account takes is not left.
+        refused.retain(|cwd| !out.contains_key(*cwd));
+        refused.sort_unstable();
+        refused.dedup();
+        (out, refused.len())
     }
 
     fn metrics(&self) -> String {
