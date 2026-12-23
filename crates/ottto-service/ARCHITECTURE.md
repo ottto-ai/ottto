@@ -1153,8 +1153,10 @@ name, and the line's other copy of the block agrees
 (`names::connector_server`). The name is settled at that place, from that
 line (`Walk::settle`). A client older than the sentence settles no name
 (`names::names_connectors`), because there the same words would be the
-connector's own. An id that two places of one request settle differently, or
-that any place settles without a name, has none. An update the request does
+connector's own. A place settles only where its text opens its own line's
+block for the id; text that merely mentions the id settles nothing. An id
+that two places of one request settle differently, or that any place settles
+without a name, has none. An update the request does
 not show, an earlier start and another file are never used, and the lines
 are read once, with the rest of the start. The id is neither saved nor
 sent: the parts hold it only until the walk ends, where every one takes its
