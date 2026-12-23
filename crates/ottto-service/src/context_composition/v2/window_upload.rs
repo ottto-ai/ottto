@@ -43,6 +43,8 @@ pub(super) struct Hint {
     // Only a live response can select the row shape. Both readers always count.
     #[serde(skip)]
     token_types: bool,
+    #[serde(skip)]
+    start_parts: bool,
     // Only a live response can let a server be named on its own.
     #[serde(skip)]
     harvesting: bool,
@@ -115,6 +117,7 @@ impl FetchedHint {
             folders: h.config_root_enabled,
             skills_cache: h.session_days_skills_cache_ok,
             token_types: h.session_days_token_types_ok,
+            start_parts: h.session_days_start_parts_ok,
             harvesting: h.mcp_inventory_harvest_enabled
                 && !crate::mcp_inventory::local_harvest_disabled(&ottto_core::default_support_dir()),
         });
@@ -925,7 +928,6 @@ impl Gate {
                     gate.day(destination),
                     gate.current.folders,
                     gate.current.skills_cache,
-                    gate.current.harvesting,
                     gate.active(),
                 )
             };
@@ -1408,6 +1410,10 @@ pub(super) struct Receipt {
     // Freeze the whole unit's shape, including pieces rebuilt from the shard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     token_types: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    start_parts: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    harvesting: bool,
     #[serde(skip)]
     claude: bool,
     // Detect a legacy cache without retaining its pieces.
@@ -1598,7 +1604,14 @@ impl Receipt {
         key: &str,
         info: &ScopeInfo,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
-        let (s, hidden) = self.project(s);
+        let (mut s, hidden) = self.project(s);
+        let start_parts = (self.token_types && self.start_parts).then(|| {
+            let (divided, parts) =
+                r.starts
+                    .divide_openings(std::mem::take(&mut s), !self.withheld, self.harvesting);
+            s = divided;
+            parts
+        });
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
@@ -1644,6 +1657,9 @@ impl Receipt {
         }
         if !s.tools.is_empty() {
             piece["tools"] = json!(s.tools);
+        }
+        if let Some(parts) = start_parts {
+            piece["start_parts"] = json!(parts);
         }
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = json!(s.cache);
@@ -1915,6 +1931,8 @@ impl Projections {
                 claude: gate.claude,
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
                 token_types: gate.fresh_hint && gate.current.token_types && sums.counted_by_type(),
+                start_parts: gate.fresh_hint && gate.current.start_parts,
+                harvesting: gate.fresh_hint && gate.current.harvesting,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),

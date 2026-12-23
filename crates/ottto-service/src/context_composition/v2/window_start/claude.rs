@@ -20,7 +20,7 @@
 use super::super::aggregate::stable_hash;
 use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
-use super::{checked_name, Group, Key, Parts, Places};
+use super::{checked_name, Group, Key, Kind, Parts, Places};
 use crate::composition_kinds::shell::normalize_path;
 use crate::composition_kinds::{
     self as kinds, names, split_mcp_name, ClaudeAttachment, LineCtx, Part, Request1, Verdict,
@@ -38,13 +38,13 @@ const TOOL_TOKENS: u64 = 22;
 const MESSAGE_TOKENS: u64 = 4;
 const BLOCK_TOKENS: u64 = 1;
 
-const SYSTEM: Key = Key::Start(FixedFront, "system", None);
-const OTHER: Key = Key::Start(YourSetup, "other", None);
-const HOOKS: Key = Key::Start(YourSetup, "hooks", None);
-const MEMORY: Key = Key::Start(YourSetup, "memory", None);
-const SUMMARY: Key = Key::Start(Summary, "summary", None);
-const KEPT_MESSAGES: Key = Key::Start(ConversationKept, "kept_messages", None);
-const KEPT_RESULTS: Key = Key::Start(ConversationKept, "kept_tool_results", None);
+const SYSTEM: Key = Key::Start(FixedFront, Kind::System, None);
+const OTHER: Key = Key::Start(YourSetup, Kind::Other, None);
+const HOOKS: Key = Key::Start(YourSetup, Kind::Hooks, None);
+const MEMORY: Key = Key::Start(YourSetup, Kind::Memory, None);
+const SUMMARY: Key = Key::Start(Summary, Kind::Summary, None);
+const KEPT_MESSAGES: Key = Key::Start(ConversationKept, Kind::KeptMessages, None);
+const KEPT_RESULTS: Key = Key::Start(ConversationKept, Kind::KeptToolResults, None);
 
 /// Each starts a section at the start of its first line, in any order.
 const SECTIONS: [(&str, Section); 7] = [
@@ -438,7 +438,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
             FixedFront
         };
         let label = self.reply.labels.then(|| loaded_name(&name, true));
-        self.weigh(Key::Start(group, "tool_full", label), text)?;
+        self.weigh(Key::Start(group, Kind::ToolFull, label), text)?;
         self.push(SYSTEM, TOOL_TOKENS);
         Some(())
     }
@@ -521,7 +521,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
     /// The existing image rule, kept after a compaction, else an item.
     fn image(&mut self, raw: Raw) -> Option<()> {
         let key = if self.waiting.compacted {
-            Key::Start(ConversationKept, "kept_images", None)
+            Key::Start(ConversationKept, Kind::KeptImages, None)
         } else {
             let Verdict::Count { part, .. } = kinds::image(&later(&self.reply.ctx), None) else {
                 return None;
@@ -576,10 +576,10 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
             Part::Environment | Part::Reminders => SYSTEM,
             Part::HookOutput => HOOKS,
             Part::MemoryReloaded => MEMORY,
-            Part::InstructionsLater => Key::Start(YourSetup, "instructions", None),
-            Part::InstructionsReloaded | Part::SkillFile => kept("kept_skill"),
-            Part::FilesMentioned | Part::FilesChanged => kept("kept_files"),
-            Part::BackgroundReports => kept("kept_messages"),
+            Part::InstructionsLater => Key::Start(YourSetup, Kind::Instructions, None),
+            Part::InstructionsReloaded | Part::SkillFile => kept(Kind::KeptSkill),
+            Part::FilesMentioned | Part::FilesChanged => kept(Kind::KeptFiles),
+            Part::BackgroundReports => kept(Kind::KeptMessages),
             _ => OTHER,
         }
     }
@@ -641,7 +641,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
             Att::Instructions => self.instructions(text, &fields),
             Att::Nested => {
                 let name = self.path_name(&fields["path"]);
-                self.weigh(Key::Start(YourSetup, "instructions", name), text)
+                self.weigh(Key::Start(YourSetup, Kind::Instructions, name), text)
             }
             Att::Notes => self.notes(text, &fields),
             Att::Skills | Att::Agents | Att::Listed => self.list(att, text, &fields),
@@ -665,13 +665,13 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
             let key = if file["type"] == "AutoMem" {
                 MEMORY
             } else {
-                Key::Start(YourSetup, "instructions", self.path_name(&file["path"]))
+                Key::Start(YourSetup, Kind::Instructions, self.path_name(&file["path"]))
             };
             ends.extend([(OTHER, at), (key, end)]);
             from = end;
         }
         if ends.is_empty() {
-            return self.weigh(Key::Start(YourSetup, "instructions", None), text);
+            return self.weigh(Key::Start(YourSetup, Kind::Instructions, None), text);
         }
         ends.push((OTHER, text.len()));
         self.segments(text, ends)
@@ -712,9 +712,11 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
                     .or_else(|| identifier(row).then_some(row))
                     .map(|name| match split_mcp_name(name) {
                         Some((server, _)) => {
-                            Key::Start(YourSetup, "server_listed", checked_name(server, labels))
+                            Key::Start(YourSetup, Kind::ServerListed, checked_name(server, labels))
                         }
-                        None => Key::Start(FixedFront, "tool_listed", checked_name(name, labels)),
+                        None => {
+                            Key::Start(FixedFront, Kind::ToolListed, checked_name(name, labels))
+                        }
                     }),
                 Att::Agents => named.or_else(|| bullet(row)).map(|name| {
                     let group = if built_in.contains(&name) {
@@ -722,12 +724,12 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
                     } else {
                         YourSetup
                     };
-                    Key::Start(group, "agent", checked_name(name, labels))
+                    Key::Start(group, Kind::Agent, checked_name(name, labels))
                 }),
                 _ => bullet(row).map(|raw| {
                     let checked = labels.then(|| names::skill_name(raw, true)).flatten();
                     let name = checked.as_deref().and_then(|s| s.strip_prefix("Skill/"));
-                    Key::Start(YourSetup, "skill", name.map(Into::into))
+                    Key::Start(YourSetup, Kind::Skill, name.map(Into::into))
                 }),
             };
             ends.push((key.unwrap_or(OTHER), end));
@@ -779,7 +781,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
             let name = checked_name(name, self.reply.labels);
             ends.extend([
                 (OTHER, at),
-                (Key::Start(YourSetup, "server_instructions", name), end),
+                (Key::Start(YourSetup, Kind::ServerInstructions, name), end),
             ]);
             from = end;
         }

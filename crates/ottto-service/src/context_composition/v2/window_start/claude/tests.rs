@@ -78,7 +78,7 @@ fn text(text: &str) -> Value {
     json!({"type":"text","text":text})
 }
 
-fn named(group: Group, kind: &'static str, name: &str) -> Key {
+fn named(group: Group, kind: Kind, name: &str) -> Key {
     Key::Start(group, kind, Some(name.into()))
 }
 
@@ -92,7 +92,7 @@ fn show(key: &Key) -> String {
                 Summary => "summary",
                 ConversationKept => "kept",
             };
-            format!("{group} {kind} {}", name.as_deref().unwrap_or("-"))
+            format!("{group} {kind:?} {}", name.as_deref().unwrap_or("-"))
         }
         Key::Item(part) => format!("item {part:?}"),
     }
@@ -154,12 +154,12 @@ fn first_then_compacted() {
         let front = Expected::default()
             .add(SYSTEM, TOOL_LIST_TOKENS)
             .text(
-                named(FixedFront, "tool_full", "Read"),
+                named(FixedFront, Kind::ToolFull, "Read"),
                 &tools[0].to_string(),
             )
             .add(SYSTEM, TOOL_TOKENS)
             .text(
-                named(YourSetup, "tool_full", "kit/run"),
+                named(YourSetup, Kind::ToolFull, "kit/run"),
                 &tools[1].to_string(),
             )
             .add(SYSTEM, TOOL_TOKENS)
@@ -189,7 +189,7 @@ fn first_then_compacted() {
                 OTHER,
                 "<system-reminder>\nCodebase and user instructions\nContents of /work/repo/CLAUDE.md:\n",
             )
-            .text(named(YourSetup, "instructions", "CLAUDE.md"), "Use tabs.")
+            .text(named(YourSetup, Kind::Instructions, "CLAUDE.md"), "Use tabs.")
             .text(OTHER, "\n</system-reminder>")
             .add(SYSTEM, BLOCK_TOKENS)
             .text(Key::Item(Part::ByYou), "Fix the bug")
@@ -234,7 +234,10 @@ fn first_then_compacted() {
             .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
             .text(KEPT_RESULTS, "ok")
             .add(SYSTEM, BLOCK_TOKENS)
-            .text(Key::Start(ConversationKept, "kept_files", None), reference)
+            .text(
+                Key::Start(ConversationKept, Kind::KeptFiles, None),
+                reference,
+            )
             .add(SYSTEM, BLOCK_TOKENS)
             .text(Key::Item(Part::ByYou), "Go on")
             .add(SYSTEM, BLOCK_TOKENS);
@@ -273,15 +276,15 @@ fn sections_in_any_order() {
     let skills = "The following skills are available:\n- pack:one: Does\n- bad name\n";
     let listed = "The following deferred tools are now available:\nmcp__blue__a\nmcp__blue__b\nRead\nmcp__red__c\n";
     let notes = "# MCP Server Instructions\n## blue\nUse blue.\n";
-    let agent = |group, name| named(group, "agent", name);
+    let agent = |group, name| named(group, Kind::Agent, name);
     let parts = [
         agent(YourSetup, "helper"),
         agent(FixedFront, "Explore"),
-        named(YourSetup, "skill", "pack:one"),
-        named(YourSetup, "server_listed", "blue"),
-        named(FixedFront, "tool_listed", "Read"),
-        named(YourSetup, "server_listed", "red"),
-        named(YourSetup, "server_instructions", "blue"),
+        named(YourSetup, Kind::Skill, "pack:one"),
+        named(YourSetup, Kind::ServerListed, "blue"),
+        named(FixedFront, Kind::ToolListed, "Read"),
+        named(YourSetup, Kind::ServerListed, "red"),
+        named(YourSetup, Kind::ServerInstructions, "blue"),
     ];
     let cases = [
         (
@@ -318,7 +321,7 @@ fn sections_in_any_order() {
                 let found: Vec<_> = parts_found
                     .iter()
                     .map(|(key, _)| key)
-                    .filter(|key| !matches!(key, Key::Start(_, "system" | "other", _)))
+                    .filter(|key| !matches!(key, Key::Start(_, Kind::System | Kind::Other, _)))
                     .map(show)
                     .collect();
                 let mut expected: Vec<_> = order.iter().map(|&i| parts[i].clone()).collect();
@@ -385,7 +388,7 @@ fn instruction_files_by_place() {
         {"path":"/elsewhere/CLAUDE.md","type":"User","content":"Outside."},
         {"path":"/work/repo/memory/MEMORY.md","type":"AutoMem","content":"Remember."}]});
     let instructions =
-        |name: Option<&str>| Key::Start(YourSetup, "instructions", name.map(Into::into));
+        |name: Option<&str>| Key::Start(YourSetup, Kind::Instructions, name.map(Into::into));
     for (labels, rendered, inside) in [
         (true, true, Some("docs/CLAUDE.md")),
         (false, true, None),

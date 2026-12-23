@@ -60,10 +60,6 @@ fn add<const N: usize>(cells: &mut [u64; N], more: [u64; N]) -> Option<()> {
 
 impl Saved {
     /// Call on the result of Receipt::project, before selecting wire rows.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "awaits the 22-cell unit encoder")
-    )]
     pub(in super::super) fn divide_openings(
         &self,
         mut sums: DaySums,
@@ -71,7 +67,7 @@ impl Saved {
         harvesting: bool,
     ) -> (DaySums, Vec<PartRow>) {
         let mut parts = Parts::new();
-        if sums.types_counted {
+        if sums.counted_by_type() {
             let opening = Item::part("opening");
             for (ms, start) in &self.windows {
                 let Some((_, rows)) = sums.windows.iter_mut().find(|(id, _)| id == ms) else {
