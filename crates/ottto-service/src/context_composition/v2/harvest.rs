@@ -897,6 +897,8 @@ pub(super) fn run_for_device(
             policy: rules.policy,
             details_enabled,
             names_withheld: rules.names_withheld,
+            // Set by `Gate::begin_pass`.
+            labels_since: None,
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));

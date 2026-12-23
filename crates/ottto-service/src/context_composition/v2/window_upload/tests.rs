@@ -1568,6 +1568,7 @@ impl Example {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
+            labels_since: None,
         };
         let mut stats = SourceStats {
             cut,
@@ -2677,6 +2678,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         policy: Default::default(),
         details_enabled: true,
         names_withheld: false,
+        labels_since: None,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
     assert_eq!(stats.files_read, 0);

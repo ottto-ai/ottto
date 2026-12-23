@@ -857,6 +857,7 @@ impl Env {
             policy: crate::snapshots::SnapshotUploadPolicy::default(),
             details_enabled: false,
             names_withheld: false,
+            labels_since: None,
         });
         fs::create_dir_all(&self.root).unwrap();
         run_source(&mut run, source, from_ref(&self.root), target, None)
@@ -2215,9 +2216,8 @@ fn top_files_count_the_sessions_that_read_them() {
         &env.root.join("p/one/subagents/agent-x.jsonl"),
         &session("one", 1),
     );
-    let mut capture = Capture::default();
-    env.run(Source::Claude, now, Some(&mut capture));
-    let row = capture.payloads[0]["top_files"]
+    env.run(Source::Claude, now, None);
+    let row = details::payload(&env.scope(Source::Claude), true, true)["top_files_7d"]
         .as_array()
         .unwrap()
         .iter()
@@ -2225,10 +2225,7 @@ fn top_files_count_the_sessions_that_read_them() {
         .cloned()
         .unwrap();
     assert_eq!(row["events"], 7);
-    assert_eq!(
-        (&row["session_count"], &row["session_count_30d"]),
-        (&json!(2), &json!(2))
-    );
+    assert_eq!(row["session_count"], 2);
     // One session alone: 1, however often it read the file.
     let env_one = Env::new("composition-v2-file-sessions-one");
     let cwd_one = env_one.cwd();
@@ -2236,9 +2233,8 @@ fn top_files_count_the_sessions_that_read_them() {
         .flat_map(|n| claude_read_turn(&cwd_one, day, 10 + n, &format!("{cwd_one}/src/shared.rs")))
         .collect();
     write_records(&env_one.root.join("p/only.jsonl"), &records);
-    let mut capture = Capture::default();
-    env_one.run(Source::Claude, now, Some(&mut capture));
-    let row = &capture.payloads[0]["top_files"][0];
+    env_one.run(Source::Claude, now, None);
+    let row = &details::payload(&env_one.scope(Source::Claude), true, true)["top_files_7d"][0];
     assert_eq!(
         (&row["events"], &row["session_count"]),
         (&json!(5), &json!(1))
@@ -2297,8 +2293,7 @@ fn idle_checkpoints_go_cold_and_a_cold_rewrite_restarts_at_its_end() {
         &other,
         &as_session(claude_read_turn(&cwd, later.date(), 3, &file), "s2"),
     );
-    let mut capture = Capture::default();
-    let stats = env.run(Source::Claude, later, Some(&mut capture));
+    let stats = env.run(Source::Claude, later, None);
     assert_eq!(stats.cold_compacted, 1);
     let scope = env.scope(Source::Claude);
     let cold = |scope: &super::scope::Scope| {
@@ -2314,17 +2309,14 @@ fn idle_checkpoints_go_cold_and_a_cold_rewrite_restarts_at_its_end() {
     assert_eq!(checkpoint.contribution.file_days().count(), 0);
     assert_eq!(checkpoint.contribution.session(), Some("s1"));
     assert_eq!(day_tokens(&scope.agg), day_tokens(&first.agg));
-    let row = capture.payloads[0]["top_files"]
-        .as_array()
-        .unwrap()
+    let hash = checkpoint::name_hash("src/shared.rs");
+    let readers: BTreeSet<_> = scope
+        .file_sessions
         .iter()
-        .find(|row| row["relative_path_or_name"] == "src/shared.rs")
-        .cloned()
-        .unwrap();
-    assert_eq!(
-        (&row["session_count"], &row["session_count_30d"]),
-        (&json!(2), &json!(2))
-    );
+        .filter(|(name, _, _)| *name == hash)
+        .map(|(_, session, _)| *session)
+        .collect();
+    assert_eq!(readers.len(), 2);
     let totals = total_tokens(&scope.agg);
 
     // A cold file rewritten is never read again: it restarts at its end,
@@ -2816,7 +2808,8 @@ fn every_id_in_a_v2_upload_is_in_the_shared_fixture() {
             "{source:?}"
         );
         assert_eq!(stats.lines.unnamed_files, 0, "{source:?}");
-        let payload = &capture.payloads[0];
+        // The same body with labels on, and the 7-day lists.
+        let payload = &details::payload(&env.scope(source), true, true);
         assert_eq!(payload["kinds_version"], 2);
         let rows = |list: &str| payload[list].as_array().unwrap().clone();
         let kind_of = |row: &Value, key: &str| row[key].as_str().unwrap().to_string();
@@ -2836,7 +2829,7 @@ fn every_id_in_a_v2_upload_is_in_the_shared_fixture() {
                 "{row}"
             );
         }
-        let files = rows("top_files");
+        let files = rows("top_files_7d");
         assert!(!files.is_empty(), "{source:?}");
         for row in &files {
             let part = kind_of(row, "part");
@@ -3020,11 +3013,13 @@ fn check_server_rules(payload: &Value) -> Result<(), String> {
             return Err(format!("daily row {row}"));
         }
     }
-    let files = rows("top_files");
-    if files.len() > 100 {
-        return Err("files cap".into());
+    for list in ["top_files", "top_files_7d"] {
+        let withheld = list.replace("files", "files_withheld");
+        if rows(list).len() > 100 || (!rows(list).is_empty() && !payload[withheld].is_null()) {
+            return Err(format!("{list} cap or withheld totals"));
+        }
     }
-    for row in &files {
+    for row in [rows("top_files"), rows("top_files_7d")].iter().flatten() {
         let name = server_text("relative_path_or_name", &row["relative_path_or_name"], 512)?;
         if name.starts_with(['/', '\\', '~'])
             || name.contains(":/")
@@ -3115,7 +3110,7 @@ fn check_server_rules(payload: &Value) -> Result<(), String> {
     }
     for ((window, list), count) in per_period {
         let cap = if list == "parts" { 48 } else { 20 };
-        if count > cap || !["30d", "all"].contains(&window.as_str()) {
+        if count > cap || !["7d", "30d", "all"].contains(&window.as_str()) {
             return Err(format!("{list} in {window}: {count}"));
         }
     }
@@ -3164,6 +3159,7 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
             policy,
             details_enabled: false,
             names_withheld: false,
+            labels_since: Some(0),
         };
         let (request, _) =
             super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
@@ -3305,8 +3301,8 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         agg.day_tools.insert((today, tool.as_str().into()), totals);
         agg.all_tools.insert(tool.as_str().into(), totals);
     }
-    agg.all_tools.insert(
-        "legacy".into(),
+    agg.day_tools.insert(
+        (today, "legacy".into()),
         ToolTotals {
             calls: 1,
             tokens: 5_000,
@@ -3349,6 +3345,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
+        labels_since: Some(0),
     };
     let (request, dropped) =
         super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
@@ -3383,8 +3380,8 @@ fn a_maximal_upload_meets_the_server_field_rules() {
     assert!(!labels.iter().any(|label| label.starts_with(&long_server)));
     // 92 daily rows, the unsplit part (twice), the legacy tool and session.
     assert_eq!(dropped.non_v2, 92 + 2 + 1 + 1);
-    // Servers (otel and long, per period) and tools (four per period).
-    assert_eq!(dropped.unsafe_text, 2 * 2 + 4 * 2);
+    // Servers (otel and long) and four tools; all-time rows name none.
+    assert_eq!(dropped.unsafe_text, 2 + 4);
 }
 
 #[test]
@@ -4607,6 +4604,7 @@ mod codex_compaction;
 mod details;
 mod fixture_readings;
 mod full_reads;
+mod labels_forward;
 mod line_reads;
 mod runs;
 mod upload_policy_tests;

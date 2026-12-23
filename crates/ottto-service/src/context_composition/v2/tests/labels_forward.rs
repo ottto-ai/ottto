@@ -1,0 +1,425 @@
+//! Readable labels apply forward in the changed-days upload: names are sent
+//! only for days after labels were turned on.
+use super::*;
+
+const SOURCE: Source = Source::Claude;
+const FOLDER: &str = "quiet-folder";
+/// What each day's session uses: server, tool and file all carry the word.
+const OFF: &str = "amber";
+const SWITCH: &str = "birch";
+const AFTER: &str = "cedar";
+
+/// The server's side of the setting.
+#[derive(Default)]
+struct Setting {
+    on: bool,
+    /// Since when, as the server says it; `None` when it does not say.
+    on_since: Option<OffsetDateTime>,
+    /// The settings could not be read: the policy is the remembered one.
+    unread: bool,
+    payloads: Vec<Value>,
+}
+
+impl Uploader for Setting {
+    fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
+        if self.unread {
+            return Ok(Default::default());
+        }
+        let since = self.on_since.filter(|_| self.on);
+        Ok(window_upload::FetchedHint::from(
+            serde_json::from_value::<window_upload::Hint>(json!({
+                "destination":"a", "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                "labels_on_since":since.map(|at| at.unix_timestamp_nanos() as i64),
+                "folders":false
+            }))
+            .unwrap(),
+        ))
+    }
+    fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
+        self.payloads.push(request.clone());
+        Ok(UploadReceipt::default())
+    }
+}
+
+/// `FolderResolver` for a folder that has a label.
+struct Labelled;
+
+impl ScopeResolver for Labelled {
+    fn resolve(&mut self, cwd: &Path) -> Option<(String, ScopeInfo)> {
+        let (scope, mut info) = FolderResolver::default().resolve(cwd)?;
+        info.identity.workspace_label = Some(FOLDER.into());
+        Some((scope, info))
+    }
+}
+
+struct Folder {
+    env: Env,
+    setting: Setting,
+}
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        Self {
+            env: Env::new(name),
+            setting: Setting::default(),
+        }
+    }
+
+    fn day(n: i64) -> OffsetDateTime {
+        base_now() + time::Duration::days(n)
+    }
+
+    /// Session `session` calls one add-on tool and reads one file on day `n`.
+    fn work(&self, n: i64, session: &str, word: &str) {
+        let (cwd, date, id) = (self.env.cwd(), Self::day(n).date(), n as u32 * 2 + 1);
+        let mut records = claude_turn(&cwd, date, id);
+        records[1]["message"]["content"][0]["name"] = json!(format!("mcp__{word}__lookup"));
+        // The session's largest result, so it is also the session's top tool.
+        records[2]["message"]["content"][0]["content"] = json!("row ".repeat(1000));
+        let file = format!("{cwd}/{word}.md");
+        records.extend(claude_read_turn(&cwd, date, id + 1, &file));
+        let path = self.env.root.join(format!("p/{session}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(body(&as_session(records, session)).as_bytes())
+            .unwrap();
+    }
+
+    /// One pass on day `n`: the body it uploaded, if any.
+    fn pass(&mut self, n: i64) -> Option<Value> {
+        let (env, now, on) = (&self.env, Self::day(n), self.setting.on);
+        let sent = self.setting.payloads.len();
+        let mut run = Run {
+            clock: &env.clock,
+            roster: None,
+            start_verdicts: crate::snapshots::start_verdict_store::load(
+                &env.state,
+                "synthetic-destination",
+                now.unix_timestamp(),
+            ),
+            state_dir: env.state.clone(),
+            now,
+            deadline: Instant::now() + Duration::from_secs(120),
+            resolver: &mut Labelled,
+            repair_left: 0,
+            repair_budget: REPAIR_BYTES_PER_DAY,
+            large_turn: None,
+            large_set_aside: None,
+        };
+        let target = UploadTarget {
+            uploader: &mut self.setting,
+            machine_id: "machine-test",
+            destination: "device|machine|api",
+            policy: crate::snapshots::SnapshotUploadPolicy {
+                session_titles_enabled: on,
+                workspace_labels_enabled: on,
+                ..Default::default()
+            },
+            details_enabled: true,
+            names_withheld: true,
+            labels_since: None,
+        };
+        run_source(&mut run, SOURCE, from_ref(&env.root), Some(target), None);
+        let body = self.setting.payloads[sent..].last().cloned();
+        if let Some(body) = &body {
+            check_server_rules(body).unwrap();
+        }
+        body
+    }
+
+    /// Change the first confirmation kept beside the setting. A pass takes it
+    /// from the real clock, which is ahead of these days.
+    fn confirm(&self, at: Option<OffsetDateTime>) {
+        let file = install_path(&self.env.state, SOURCE.label());
+        let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+        let gate = install["gate"].as_object_mut().unwrap();
+        assert!(gate.remove("labels_confirmed_at").is_some());
+        if let Some(at) = at {
+            gate.insert(
+                "labels_confirmed_at".into(),
+                json!(at.unix_timestamp_nanos() as i64),
+            );
+        }
+        checkpoint::write_json(&file, &install).unwrap();
+    }
+
+    /// Labels are turned on and confirmed on day `n`; what that pass uploads.
+    fn turn_on(&mut self, n: i64) -> Option<Value> {
+        self.setting.on = true;
+        self.setting.on_since = Some(Self::day(n));
+        let body = self.pass(n);
+        self.confirm(Some(Self::day(n)));
+        body
+    }
+}
+
+struct Bodies {
+    /// Day 0, labels off.
+    off: Value,
+    /// Day 1, labels just turned on; nothing used since.
+    quiet: Value,
+    /// Day 1 again, now also used on the day of the switch.
+    switch: Value,
+    /// Day 2, the first full day after it.
+    after: Value,
+    /// Day 8, seven full days after it.
+    week: Value,
+}
+
+fn bodies(name: &str) -> Bodies {
+    let mut folder = Folder::new(name);
+    folder.work(0, "s1", OFF);
+    let off = folder.pass(0).expect("the counted day uploads");
+    let quiet = folder.turn_on(1).expect("a label change uploads once");
+    folder.work(1, "s2", SWITCH);
+    let switch = folder.pass(1).expect("the day of the switch uploads");
+    // One new session, and one that also ran while labels were off.
+    folder.work(2, "s3", AFTER);
+    folder.work(2, "s1", AFTER);
+    let after = folder.pass(2).expect("the day after uploads");
+    folder.work(8, "s4", AFTER);
+    let week = folder.pass(8).expect("a week later uploads");
+
+    // Local totals keep every name, whatever the setting.
+    let agg = folder.env.scope(SOURCE).agg;
+    for word in [OFF, SWITCH, AFTER] {
+        assert!(agg
+            .all_tools
+            .contains_key(format!("{word}/lookup").as_str()));
+        assert!(agg
+            .all_files
+            .keys()
+            .any(|key| *key.path == *format!("{word}.md")));
+    }
+    for body in [&off, &quiet, &switch] {
+        for word in [OFF, SWITCH, AFTER] {
+            assert!(!body.to_string().contains(word), "{word} in {body}");
+        }
+    }
+    for body in [&after, &week] {
+        for word in [OFF, SWITCH] {
+            assert!(!body.to_string().contains(word), "{word} in {body}");
+        }
+    }
+    folder.env.cleanup();
+    Bodies {
+        off,
+        quiet,
+        switch,
+        after,
+        week,
+    }
+}
+
+fn rows<'a>(body: &'a Value, list: &str) -> &'a Vec<Value> {
+    body[list].as_array().unwrap()
+}
+
+/// Tool names of the 7-day, 30-day and all-time rows.
+#[test]
+fn tool_rows_name_only_days_after_labels_came_on() {
+    let bodies = bodies("labels-forward-tools");
+    for body in [&bodies.off, &bodies.quiet, &bodies.switch] {
+        assert!(rows(body, "tools").is_empty());
+    }
+    let named = |body: &Value| -> BTreeSet<(String, String, u64)> {
+        rows(body, "tools")
+            .iter()
+            .filter(|row| row["label"] != "Read")
+            .map(|row| {
+                let text = |key: &str| row[key].as_str().unwrap().to_owned();
+                (
+                    text("window"),
+                    text("label"),
+                    row["calls"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let label = format!("{AFTER}/lookup");
+    let expected = |week, month| {
+        BTreeSet::from([
+            ("7d".to_owned(), label.clone(), week),
+            ("30d".to_owned(), label.clone(), month),
+        ])
+    };
+    assert_eq!(named(&bodies.after), expected(2, 2));
+    assert_eq!(named(&bodies.week), expected(3, 3));
+    // A built-in tool also counts from the first allowed day only.
+    let read = rows(&bodies.after, "tools")
+        .iter()
+        .find(|row| row["label"] == "Read" && row["window"] == "30d")
+        .unwrap();
+    assert_eq!(
+        (&read["calls"], &read["distinct_sessions"]),
+        (&json!(2), &json!(2))
+    );
+    assert!(rows(&bodies.week, "tools")
+        .iter()
+        .all(|row| row["window"] != "all"));
+}
+
+/// File names of the kept and 7-day lists. The totals of all files
+/// go instead until the whole list may be named.
+#[test]
+fn file_rows_name_only_days_after_labels_came_on() {
+    let bodies = bodies("labels-forward-files");
+    for (body, files) in [
+        (&bodies.off, 1),
+        (&bodies.quiet, 1),
+        (&bodies.switch, 2),
+        (&bodies.after, 3),
+    ] {
+        assert!(body.get("top_files").is_none());
+        assert!(body.get("top_files_7d").is_none());
+        assert_eq!(body["top_files_withheld"]["files"], files);
+        assert_eq!(body["top_files_withheld_7d"]["files"], files);
+    }
+    let week = rows(&bodies.week, "top_files_7d");
+    assert_eq!(week.len(), 1);
+    assert_eq!(week[0]["relative_path_or_name"], format!("{AFTER}.md"));
+    assert_eq!(
+        (&week[0]["events"], &week[0]["session_count"]),
+        (&json!(3), &json!(3))
+    );
+    assert!(bodies.week.get("top_files_withheld_7d").is_none());
+    assert!(bodies.week.get("top_files").is_none());
+    assert_eq!(bodies.week["top_files_withheld"]["files"], 3);
+}
+
+/// Add-on server names of the 30-day and all-time part rows. Their
+/// totals stay, in the row without a name.
+#[test]
+fn part_rows_name_only_days_after_labels_came_on() {
+    let bodies = bodies("labels-forward-parts");
+    let addons = |body: &Value, window: &str| -> (u64, u64) {
+        let tokens = |named: bool| {
+            rows(body, "parts")
+                .iter()
+                .filter(|row| row["part"] == "addon" && row["window"] == window)
+                .filter(|row| row.get("server").is_some() == named)
+                .map(|row| {
+                    assert!(!named || row["server"] == AFTER, "{row}");
+                    row["tokens_entered_est"].as_u64().unwrap()
+                })
+                .sum()
+        };
+        (tokens(false), tokens(true))
+    };
+    let (one, _) = addons(&bodies.off, "30d");
+    assert!(one > 0);
+    for (body, unnamed, named) in [
+        (&bodies.off, 1, 0),
+        (&bodies.quiet, 1, 0),
+        (&bodies.switch, 2, 0),
+        (&bodies.after, 2, 2),
+        (&bodies.week, 2, 3),
+    ] {
+        assert_eq!(addons(body, "30d"), (unnamed * one, named * one));
+        assert_eq!(addons(body, "all"), ((unnamed + named) * one, 0));
+    }
+}
+
+/// The largest tool of a session, in both session lists: only for a
+/// session with no day before the first allowed one.
+#[test]
+fn session_rows_name_only_days_after_labels_came_on() {
+    let bodies = bodies("labels-forward-sessions");
+    let named = |body: &Value, list: &str| -> BTreeMap<String, bool> {
+        rows(body, list)
+            .iter()
+            .map(|row| {
+                let id = row["source_session_id"].as_str().unwrap().to_owned();
+                (id, row.get("top_tool").is_some())
+            })
+            .collect()
+    };
+    let expected = |rows: &[(&str, bool)]| -> BTreeMap<String, bool> {
+        rows.iter()
+            .map(|(id, tool)| ((*id).to_owned(), *tool))
+            .collect()
+    };
+    for list in ["sessions", "sessions_7d"] {
+        assert_eq!(named(&bodies.off, list), expected(&[("s1", false)]));
+        assert_eq!(named(&bodies.quiet, list), expected(&[("s1", false)]));
+        assert_eq!(
+            named(&bodies.switch, list),
+            expected(&[("s1", false), ("s2", false)])
+        );
+        assert_eq!(
+            named(&bodies.after, list),
+            expected(&[("s1", false), ("s2", false), ("s3", true)])
+        );
+    }
+    assert_eq!(
+        named(&bodies.week, "sessions"),
+        expected(&[("s1", false), ("s2", false), ("s3", true), ("s4", true)])
+    );
+}
+
+/// The folder's label goes only once the folder was used on a day
+/// after labels came on.
+#[test]
+fn a_folder_label_waits_for_a_day_after_labels_came_on() {
+    let bodies = bodies("labels-forward-folder");
+    for body in [&bodies.off, &bodies.quiet, &bodies.switch] {
+        assert!(body.get("workspace_label").is_none());
+    }
+    assert_eq!(bodies.after["workspace_label"], FOLDER);
+}
+
+/// Off and on again, with no pass in between: the folder uploads
+/// once more, and the names of the earlier period do not come back.
+#[test]
+fn labels_off_and_on_again_bring_no_earlier_name_back() {
+    let mut folder = Folder::new("labels-forward-again");
+    folder.work(0, "s1", OFF);
+    folder.pass(0).unwrap();
+    folder.turn_on(1).unwrap();
+    folder.work(2, "s2", SWITCH);
+    let first = folder.pass(2).unwrap();
+    assert!(first.to_string().contains(SWITCH));
+    assert_eq!(folder.pass(3), None);
+
+    folder.turn_on(4);
+    let again = folder.pass(4).expect("the names sent before are replaced");
+    for word in [OFF, SWITCH, FOLDER] {
+        assert!(!again.to_string().contains(word), "{word}");
+    }
+    assert_eq!(folder.pass(4), None);
+    folder.work(5, "s3", AFTER);
+    let later = folder.pass(5).unwrap().to_string();
+    assert!(later.contains(AFTER));
+    assert!(!later.contains(OFF) && !later.contains(SWITCH));
+    folder.env.cleanup();
+}
+
+/// Labels on, but since when is not known, or not confirmed on this
+/// Mac: no name.
+#[test]
+fn no_name_without_a_confirmed_labels_time() {
+    let mut folder = Folder::new("labels-forward-unknown");
+    folder.setting.on = true;
+    folder.work(0, "s1", OFF);
+    let unknown = folder.pass(0).unwrap();
+    folder.turn_on(1);
+    folder.work(2, "s2", AFTER);
+    assert!(folder.pass(2).unwrap().to_string().contains(AFTER));
+    // State from before confirmations were kept, and settings that cannot be
+    // read: this Mac's first look counts, not the days before it.
+    folder.confirm(None);
+    folder.setting.unread = true;
+    folder.work(3, "s3", AFTER);
+    let unconfirmed = folder.pass(3).unwrap();
+    for body in [&unknown, &unconfirmed] {
+        assert!(rows(body, "tools").is_empty());
+        for word in [OFF, AFTER, FOLDER] {
+            assert!(!body.to_string().contains(word), "{word}");
+        }
+    }
+    folder.env.cleanup();
+}

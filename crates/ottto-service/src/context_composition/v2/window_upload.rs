@@ -759,6 +759,16 @@ impl Gate {
                 .is_some_and(|at| self.current.at >= *at)
     }
 
+    /// The time `counter_labels` starts naming lines from, in unix seconds.
+    fn labels_since(&self) -> Option<i64> {
+        if !self.active() || self.clock_unreadable {
+            return None;
+        }
+        let since = self.current.labels_on_since?;
+        let boundary = since.max(self.labels_confirmed_at?.into());
+        i64::try_from(boundary.div_euclid(1_000_000_000)).ok()
+    }
+
     fn recent(&self) -> bool {
         let age = OffsetDateTime::now_utc()
             .unix_timestamp()
@@ -845,6 +855,7 @@ impl Gate {
         gate.restore_check(index);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
+            target.labels_since = gate.labels_since();
         }
         Some(gate)
     }

@@ -8,7 +8,7 @@ fn reference_rows(
     window: Window,
     recent_only: bool,
     dropped: &mut Dropped,
-) -> Vec<FileRow> {
+) -> Vec<FileWindowRow> {
     let agg = &scope.agg;
     // Names were resolved when their lines were read; this only keeps the
     // server's rules. A top file is a file read (a `files_read` part).
@@ -53,7 +53,7 @@ fn reference_rows(
     }
     dropped.non_v2 += non_v2;
     dropped.unsafe_text += unsafe_names;
-    let mut rows: Vec<FileRow> = by_name
+    let mut rows: Vec<FileWindowRow> = by_name
         .into_iter()
         .filter_map(|(name, slots)| {
             // The file's part is the one it entered the most tokens under.
@@ -79,17 +79,14 @@ fn reference_rows(
             if all.events == 0 && recent.events == 0 {
                 return None;
             }
-            Some(FileRow {
+            Some(FileWindowRow {
                 relative_path_or_name: name,
                 category: kind.as_str().to_string(),
                 events: all.events.max(recent.events),
                 tokens_entered_est: all.tokens.max(recent.tokens),
                 last_accessed_at: all.last.or(recent.last).and_then(iso),
                 part: Some(part.as_str().to_string()),
-                events_30d: recent.events,
-                tokens_entered_est_30d: recent.tokens,
                 session_count: 0,
-                session_count_30d: 0,
             })
         })
         .collect();
@@ -182,15 +179,19 @@ fn bounded_file_ranking_matches_full_sort() {
             events: expected.iter().map(|row| row.events).sum(),
             tokens: expected.iter().map(|row| row.tokens_entered_est).sum(),
         };
+        assert_eq!(files_withheld(&scope, window, recent_only), withheld);
+        // Only the 7-day list goes by name.
+        if !recent_only {
+            continue;
+        }
         expected.truncate(UPLOAD_TOP_FILES);
         count_file_sessions(&scope, window, &mut expected);
         let mut drops = Dropped::default();
-        let rows = build_files(&scope, window, recent_only, &mut drops);
+        let rows = build_files(&scope, window, &mut drops);
         assert_eq!(
             serde_json::to_vec(&rows).unwrap(),
             serde_json::to_vec(&expected).unwrap()
         );
-        assert_eq!(files_withheld(&scope, window, recent_only), withheld);
         assert_eq!(drops, expected_drops);
     }
 }

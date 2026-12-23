@@ -1693,7 +1693,7 @@ fn upload_other_scopes(
             .filter(|ack| ack.destination == target.destination);
         let due = ack.as_ref().map_or(true, |ack| {
             ack.generation < generation
-                || ack.upload_shape_changed(target)
+                || ack.upload_shape_changed(target, run.now.unix_timestamp())
                 || run.now.unix_timestamp() - ack.posted_at >= super::UPLOAD_STALENESS_SECS
         });
         if !due {

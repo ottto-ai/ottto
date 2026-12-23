@@ -19,7 +19,7 @@
 use super::super::measure::date_ymd;
 use super::super::{BUCKET_TIMEZONE, CHARS_PER_TOKEN, COUNTER_SOURCE};
 use super::aggregate::{
-    date_of, merge_file_totals, AggregateRef, Bucket, Day, FileTotals, Slot, Window,
+    date_of, day_of, merge_file_totals, AggregateRef, Bucket, Day, FileTotals, Slot, Window,
 };
 use super::checkpoint::{name_hash, read_json, write_json};
 use super::file::Source;
@@ -77,12 +77,19 @@ pub(super) struct UploadTarget<'a> {
     pub(super) details_enabled: bool,
     /// The server accepts withheld totals.
     pub(super) names_withheld: bool,
+    /// When readable labels were last turned on and confirmed here, in unix
+    /// seconds (`Gate::labels_since`); `None` until both are known.
+    pub(super) labels_since: Option<i64>,
 }
 
 impl UploadTarget<'_> {
-    /// Whether this upload replaces its file rows with withheld totals.
-    fn sends_files_withheld(&self) -> bool {
-        self.names_withheld && !self.policy.names()
+    /// The first day whose names may be sent: names are sent only for days
+    /// after labels were turned on. That day itself cannot be split, so it
+    /// goes without names. `None` sends no name at all.
+    fn names_from(&self) -> Option<Day> {
+        let since = self.labels_since.filter(|_| self.policy.names())?;
+        let at = OffsetDateTime::from_unix_timestamp(since).ok()?;
+        Some(day_of(at.date()) + 1)
     }
 }
 
@@ -160,12 +167,18 @@ impl UploadAck {
         })
     }
 
-    /// Whether the same totals would now upload differently.
-    pub(super) fn upload_shape_changed(&self, target: &UploadTarget) -> bool {
+    /// Whether the same totals would now upload differently. Labels turned
+    /// off and on since this upload count too: its names are replaced now,
+    /// not at the weekly refresh.
+    pub(super) fn upload_shape_changed(&self, target: &UploadTarget, now: i64) -> bool {
         self.details_enabled != target.details_enabled
             || self
                 .names_enabled
-                .is_some_and(|names| names != target.policy.names())
+                .is_some_and(|names| names != target.names_from().is_some())
+            || (self.names_enabled == Some(true)
+                && target
+                    .labels_since
+                    .is_some_and(|since| self.posted_at < since && since <= now))
     }
 }
 
@@ -315,15 +328,15 @@ fn upload_known(
         .any(|generation| *generation > acked_generation);
     let shape_changed = ack
         .as_ref()
-        .is_some_and(|ack| ack.upload_shape_changed(target));
+        .is_some_and(|ack| ack.upload_shape_changed(target, now_secs));
     if !stale && !changed && !shape_changed {
         return UploadResult::only(UploadOutcome::Unchanged);
     }
     let state_sha = state_sha(
         scope,
-        target.policy.names(),
+        target.names_from(),
         target.details_enabled,
-        target.sends_files_withheld(),
+        target.names_withheld,
     );
     if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         if roster.is_some_and(|r| !r.current()) {
@@ -365,7 +378,7 @@ fn upload_known(
     let ack = UploadAck {
         windows: prior.take().unwrap_or_default().windows,
         details_enabled: target.details_enabled,
-        names_enabled: Some(target.policy.names()),
+        names_enabled: Some(target.names_from().is_some()),
         generation: scope.generation,
         state_sha,
         posted_at: now_secs,
@@ -393,10 +406,10 @@ fn save_kept(mut ack: UploadAck, path: &Path, disk: &mut OnDisk) -> AckWrite {
 
 /// Hash of everything an upload is built from (not the commit generations),
 /// written straight into the hash. The same value as `sha256_hex` over the
-/// stored totals, the scope info and the labels setting.
+/// stored totals, the scope info and the first day sent by name.
 fn state_sha(
     scope: &Scope,
-    labels_enabled: bool,
+    names_from: Option<Day>,
     details_enabled: bool,
     files_withheld: bool,
 ) -> String {
@@ -420,11 +433,7 @@ fn state_sha(
     hashing.0.update([0]);
     let _ = serde_json::to_writer(&mut hashing, &scope.info);
     hashing.0.update([0]);
-    let labels = if labels_enabled {
-        "labels"
-    } else {
-        "no-labels"
-    };
+    let labels = names_from.map_or_else(|| "no-labels".into(), |from| format!("labels {from}"));
     hashing.0.update(labels.as_bytes());
     hashing.0.update([0]);
     if details_enabled {
@@ -451,24 +460,6 @@ pub(super) struct DailyRow {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
-pub(super) struct FileRow {
-    pub(super) relative_path_or_name: String,
-    pub(super) category: String,
-    pub(super) events: u64,
-    pub(super) tokens_entered_est: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) last_accessed_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) part: Option<String>,
-    pub(super) events_30d: u64,
-    pub(super) tokens_entered_est_30d: u64,
-    /// Sessions that read the file in the window and in the 30-day period;
-    /// a subagent's transcript counts as its parent session.
-    pub(super) session_count: u64,
-    pub(super) session_count_30d: u64,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
 pub(super) struct SessionRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) top_tool: Option<SessionTool>,
@@ -492,6 +483,7 @@ pub(super) struct SessionTool {
 }
 
 /// A file's actual totals in the seven UTC calendar days ending at scan day.
+/// A subagent's transcript counts as its parent session.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(super) struct FileWindowRow {
     pub(super) relative_path_or_name: String,
@@ -565,9 +557,8 @@ pub(super) struct RequestV2 {
     pub(super) collector_version: String,
     pub(super) counter_source: String,
     pub(super) daily_aggregates: Vec<DailyRow>,
-    /// Omitted, not empty, while names are hidden: `[]` means measured empty.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) top_files: Option<Vec<FileRow>>,
+    /// Every kept file's totals. Its file rows (`top_files`) are never sent:
+    /// they also carry all-time values, which cannot be split at a day.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) top_files_withheld: Option<TopFilesWithheld>,
     pub(super) sessions: Vec<SessionRow>,
@@ -576,6 +567,7 @@ pub(super) struct RequestV2 {
     pub(super) tools: Vec<ToolRow>,
     pub(super) session_count_window: u64,
     pub(super) session_count_30d: u64,
+    /// Omitted, not empty, while names are hidden: `[]` means measured empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) top_files_7d: Option<Vec<FileWindowRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -713,11 +705,16 @@ pub(super) fn build_request(
         })
         .collect();
     let window_start = changed_days.first().copied().unwrap_or(window.today);
-    let names = target.policy.names();
-    let workspace_labels = target.policy.workspace();
+    let names_from = target.names_from();
+    // A folder's label goes with its first counted day after labels came on.
+    let folder_labels = names_from.is_some_and(|from| {
+        agg.days
+            .iter()
+            .any(|((day, _), bucket)| *day >= from && *day <= window.today && bucket.events > 0)
+    });
     let identity = &scope.info.identity;
     let mut checked = |label: Option<&String>, safe: fn(&str) -> Option<String>| {
-        let label = label.filter(|_| workspace_labels)?;
+        let label = label.filter(|_| folder_labels)?;
         let safe = safe(label);
         dropped.unsafe_text += u64::from(safe.is_none());
         safe
@@ -731,45 +728,38 @@ pub(super) fn build_request(
         (None, Some(label)) => (Some(label), Some("directory_name".to_string())),
         (None, None) => (None, None),
     };
-    let (sessions, session_count_window, session_count_30d) =
-        build_sessions(scope, window, target.details_enabled && names, &mut dropped);
+    let (sessions, session_count_window, session_count_30d) = build_sessions(
+        scope,
+        window,
+        names_from.filter(|_| target.details_enabled),
+        &mut dropped,
+    );
     let short_window = Window {
         floor: window.floor.max(window.today - 6),
         period_floor: window.floor.max(window.today - 6),
         today: window.today,
     };
-    let (top_files_7d, top_files_withheld_7d, sessions_7d, session_count_7d) =
-        if target.details_enabled {
-            let files = names.then(|| {
-                build_files(scope, short_window, true, &mut dropped)
-                    .into_iter()
-                    .map(|row| FileWindowRow {
-                        relative_path_or_name: row.relative_path_or_name,
-                        category: row.category,
-                        part: row.part,
-                        events: row.events_30d,
-                        tokens_entered_est: row.tokens_entered_est_30d,
-                        session_count: row.session_count_30d,
-                        last_accessed_at: row.last_accessed_at,
-                    })
-                    .collect()
-            });
-            let withheld = target
-                .sends_files_withheld()
-                .then(|| files_withheld(scope, short_window, true));
-            let (sessions, count, _) = build_sessions(scope, short_window, names, &mut dropped);
-            (files, withheld, Some(sessions), Some(count))
-        } else {
-            (None, None, None, None)
-        };
-    let mut tools = if names {
-        build_tools(scope, window, "30d", true, &mut dropped)
+    let (top_files_7d, top_files_withheld_7d, sessions_7d, session_count_7d) = if target
+        .details_enabled
+    {
+        // The server takes file names or withheld totals, not both: names
+        // wait until all seven days may be named.
+        let named = names_from.is_some_and(|from| from <= short_window.period_floor);
+        let files = named.then(|| build_files(scope, short_window, &mut dropped));
+        let withheld =
+            (!named && target.names_withheld).then(|| files_withheld(scope, short_window, true));
+        let (sessions, count, _) = build_sessions(scope, short_window, names_from, &mut dropped);
+        (files, withheld, Some(sessions), Some(count))
     } else {
-        Vec::new()
+        (None, None, None, None)
     };
-    if target.details_enabled && names {
-        // Reuse bounded daily totals; no transcript or state-file reads.
-        tools.extend(build_tools(scope, short_window, "7d", false, &mut dropped));
+    let mut tools = Vec::new();
+    if let Some(from) = names_from {
+        tools = build_tools(scope, window, from, "30d", &mut dropped);
+        if target.details_enabled {
+            // Reuse bounded daily totals; no transcript or state-file reads.
+            tools.extend(build_tools(scope, short_window, from, "7d", &mut dropped));
+        }
     }
     let request = RequestV2 {
         agent_source: source.label().to_string(),
@@ -794,13 +784,12 @@ pub(super) fn build_request(
         collector_version: COLLECTOR_VERSION.to_string(),
         counter_source: COUNTER_SOURCE.to_string(),
         daily_aggregates,
-        top_files: names.then(|| build_files(scope, window, false, &mut dropped)),
         top_files_withheld: target
-            .sends_files_withheld()
+            .names_withheld
             .then(|| files_withheld(scope, window, false)),
         sessions,
         kinds_version: 2,
-        parts: build_parts(scope, window, names, &mut dropped),
+        parts: build_parts(scope, window, names_from, &mut dropped),
         tools,
         top_files_7d,
         top_files_withheld_7d,
@@ -815,16 +804,27 @@ pub(super) fn build_request(
     (request, dropped)
 }
 
-fn build_parts(scope: &Scope, window: Window, labels: bool, dropped: &mut Dropped) -> Vec<PartRow> {
+fn build_parts(
+    scope: &Scope,
+    window: Window,
+    names_from: Option<Day>,
+    dropped: &mut Dropped,
+) -> Vec<PartRow> {
     let agg = &scope.agg;
     let mut period: BTreeMap<Slot, Bucket> = BTreeMap::new();
     for ((day, slot), bucket) in &agg.day_parts {
         if *day >= window.period_floor && *day <= window.today {
-            add_bucket(period.entry(slot.clone()).or_default(), bucket);
+            let mut slot = slot.clone();
+            // An earlier day's add-ons count in the row without a name.
+            if names_from.is_none_or(|from| *day < from) {
+                slot.server = None;
+            }
+            add_bucket(period.entry(slot).or_default(), bucket);
         }
     }
-    let mut rows = part_rows(&period, "30d", labels, dropped);
-    rows.extend(part_rows(&agg.all_parts, "all", labels, dropped));
+    let mut rows = part_rows(&period, "30d", names_from.is_some(), dropped);
+    // All-time totals hold no days, so their add-ons are never named.
+    rows.extend(part_rows(&agg.all_parts, "all", false, dropped));
     rows
 }
 
@@ -910,14 +910,15 @@ fn part_rows(
 fn build_tools(
     scope: &Scope,
     window: Window,
+    names_from: Day,
     period_label: &'static str,
-    include_all: bool,
     dropped: &mut Dropped,
 ) -> Vec<ToolRow> {
     let agg = &scope.agg;
+    let floor = window.period_floor.max(names_from);
     let mut period: BTreeMap<&str, (u64, u64, Option<Kind>)> = BTreeMap::new();
     for ((day, tool), totals) in &agg.day_tools {
-        if *day >= window.period_floor && *day <= window.today {
+        if *day >= floor && *day <= window.today {
             let entry = period.entry(tool).or_default();
             entry.0 += totals.calls;
             entry.1 += totals.tokens;
@@ -926,39 +927,19 @@ fn build_tools(
     }
     let mut period_sessions: BTreeMap<&str, u64> = BTreeMap::new();
     for ((tool, _), last) in &agg.tool_sessions {
-        if *last >= window.period_floor {
+        if *last >= floor {
             *period_sessions.entry(tool).or_default() += 1;
         }
     }
-    let mut rows: Vec<ToolRow> = Vec::new();
-    let mut period_rows = Vec::new();
+    let mut rows = Vec::new();
     for (tool, (calls, tokens, kind)) in period {
         let Some(kind) = kind else { continue };
         let sessions = period_sessions.get(tool).copied().unwrap_or(0);
         if let Some(row) = tool_row(tool, kind, period_label, calls, sessions, tokens, dropped) {
-            period_rows.push(row);
+            rows.push(row);
         }
     }
-    rows.extend(top_tools(period_rows));
-    let mut all_rows = Vec::new();
-    for (tool, totals) in agg.all_tools.iter().filter(|_| include_all) {
-        let Some(kind) = totals.kind else { continue };
-        if totals.calls == 0 && totals.tokens == 0 {
-            continue;
-        }
-        let row = tool_row(
-            tool,
-            kind,
-            "all",
-            totals.calls,
-            totals.sessions,
-            totals.tokens,
-            dropped,
-        );
-        all_rows.extend(row);
-    }
-    rows.extend(top_tools(all_rows));
-    rows
+    top_tools(rows)
 }
 
 fn top_tools(mut rows: Vec<ToolRow>) -> Vec<ToolRow> {
@@ -1048,34 +1029,24 @@ impl FileRank {
     }
 }
 
-fn build_files(
-    scope: &Scope,
-    window: Window,
-    recent_only: bool,
-    dropped: &mut Dropped,
-) -> Vec<FileRow> {
+fn build_files(scope: &Scope, window: Window, dropped: &mut Dropped) -> Vec<FileWindowRow> {
     let mut top = BTreeMap::new();
-    for (name, rank) in all_file_rows(scope, window, recent_only, dropped) {
-        let tokens = rank.all.tokens.max(rank.recent.tokens);
-        top.insert((std::cmp::Reverse(tokens), name), rank);
+    for (name, rank) in all_file_rows(scope, window, true, dropped) {
+        top.insert((std::cmp::Reverse(rank.recent.tokens), name), rank);
         if top.len() > UPLOAD_TOP_FILES {
             top.pop_last();
         }
     }
     let mut rows = Vec::with_capacity(top.len());
-    for ((std::cmp::Reverse(tokens), name), rank) in top {
-        let (all, recent) = (rank.all, rank.recent);
-        rows.push(FileRow {
+    for ((_, name), rank) in top {
+        rows.push(FileWindowRow {
             relative_path_or_name: name,
             category: Kind::FilesRead.as_str().to_string(),
-            events: all.events.max(recent.events),
-            tokens_entered_est: tokens,
-            last_accessed_at: all.last.or(recent.last).and_then(iso),
+            events: rank.recent.events,
+            tokens_entered_est: rank.recent.tokens,
+            last_accessed_at: rank.recent.last.and_then(iso),
             part: rank.part().map(|part| part.as_str().to_string()),
-            events_30d: recent.events,
-            tokens_entered_est_30d: recent.tokens,
             session_count: 0,
-            session_count_30d: 0,
         });
     }
     count_file_sessions(scope, window, &mut rows);
@@ -1145,8 +1116,8 @@ fn all_file_rows(
 }
 
 /// Fill top-file counts from the incremental membership multiset.
-fn count_file_sessions(scope: &Scope, window: Window, rows: &mut [FileRow]) {
-    let mut sessions: BTreeMap<&str, (BTreeSet<u64>, BTreeSet<u64>)> = rows
+fn count_file_sessions(scope: &Scope, window: Window, rows: &mut [FileWindowRow]) {
+    let mut sessions: BTreeMap<&str, BTreeSet<u64>> = rows
         .iter()
         .map(|row| (row.relative_path_or_name.as_str(), Default::default()))
         .collect();
@@ -1164,11 +1135,8 @@ fn count_file_sessions(scope: &Scope, window: Window, rows: &mut [FileRow]) {
         let Some(path) = by_hash.get(hash) else {
             continue;
         };
-        if let Some((all, recent)) = sessions.get_mut(path) {
-            all.insert(*session);
-            if *day >= window.period_floor {
-                recent.insert(*session);
-            }
+        if let Some(sessions) = sessions.get_mut(path) {
+            sessions.insert(*session);
         }
     }
     // In-memory test scopes can be assembled without a persisted manifest.
@@ -1177,23 +1145,18 @@ fn count_file_sessions(scope: &Scope, window: Window, rows: &mut [FileRow]) {
             if !window.contains(day) {
                 continue;
             }
-            if let Some((all, recent)) = by_hash.get(&hash).and_then(|name| sessions.get_mut(name))
-            {
-                all.insert(session);
-                if day >= window.period_floor {
-                    recent.insert(session);
-                }
+            if let Some(sessions) = by_hash.get(&hash).and_then(|name| sessions.get_mut(name)) {
+                sessions.insert(session);
             }
         }
     }
-    let counts: BTreeMap<String, (u64, u64)> = sessions
+    let counts: BTreeMap<String, u64> = sessions
         .into_iter()
-        .map(|(name, (all, recent))| (name.to_string(), (all.len() as u64, recent.len() as u64)))
+        .map(|(name, sessions)| (name.to_string(), sessions.len() as u64))
         .collect();
     for row in rows {
-        if let Some((all, recent)) = counts.get(&row.relative_path_or_name) {
-            row.session_count = *all;
-            row.session_count_30d = *recent;
+        if let Some(count) = counts.get(&row.relative_path_or_name) {
+            row.session_count = *count;
         }
     }
 }
@@ -1212,7 +1175,7 @@ pub(super) fn plain_session_id(id: &str) -> bool {
 fn build_sessions(
     scope: &Scope,
     window: Window,
-    tool_labels: bool,
+    names_from: Option<Day>,
     dropped: &mut Dropped,
 ) -> (Vec<SessionRow>, u64, u64) {
     struct Row<'a> {
@@ -1285,11 +1248,8 @@ fn build_sessions(
             continue;
         }
         out.push(SessionRow {
-            top_tool: if tool_labels {
-                session_top_tool(scope, row.id, window, dropped)
-            } else {
-                None
-            },
+            top_tool: names_from
+                .and_then(|from| session_top_tool(scope, row.id, window, from, dropped)),
             session_id_hash: format!("sha256:{}", sha256_hex(&[row.id])),
             source_session_id: row.id.to_string(),
             top_kind_tokens_entered_est: row.top_tokens,
@@ -1312,18 +1272,23 @@ impl TopKind for Option<(Kind, u64)> {
     }
 }
 
-/// Largest tool by entered tokens, never call frequency. Incomplete histories
-/// and unsafe winners are omitted rather than replaced by a guessed runner-up.
+/// Largest tool by entered tokens, never call frequency. Incomplete histories,
+/// sessions with a tool day before `names_from` and unsafe winners are omitted
+/// rather than replaced by a guessed runner-up.
 fn session_top_tool(
     scope: &Scope,
     id: &str,
     window: Window,
+    names_from: Day,
     dropped: &mut Dropped,
 ) -> Option<SessionTool> {
     let tools = scope.agg.sessions.get(id)?.tools.as_ref()?;
     let mut totals: BTreeMap<&str, (Kind, u64)> = BTreeMap::new();
     for ((day, tool), (kind, tokens)) in tools {
         if window.contains(*day) {
+            if *day < names_from {
+                return None;
+            }
             let entry = totals.entry(tool).or_insert((*kind, 0));
             entry.0 = *kind;
             entry.1 += tokens;

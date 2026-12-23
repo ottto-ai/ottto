@@ -59,7 +59,7 @@ fn names_off_omits_file_rows_and_keeps_the_same_body_otherwise() {
     let scope = scope_with_file();
     let on = super::details::payload(&scope, true, true);
     assert!(on.to_string().contains(FILE));
-    assert!(on["top_files"].is_array());
+    assert!(on.get("top_files").is_none());
     assert!(on["top_files_7d"].is_array());
 
     let off = super::details::payload(&scope, true, false);
@@ -85,8 +85,9 @@ fn a_label_flip_alone_uploads_once_and_an_old_ack_stays_quiet() {
             machine_id: "machine-test",
             destination: "test-destination",
             policy: labels(on),
-            details_enabled: false,
+            details_enabled: true,
             names_withheld: false,
+            labels_since: Some(0),
         };
         upload_scope(&dir, Source::Claude, &scope, &mut target, now, window).outcome
     };
@@ -96,8 +97,8 @@ fn a_label_flip_alone_uploads_once_and_an_old_ack_stays_quiet() {
     assert_eq!(upload(&mut capture, false), UploadOutcome::Unchanged);
     assert_eq!(upload(&mut capture, true), UploadOutcome::Uploaded);
     assert_eq!(capture.payloads.len(), 3);
-    assert!(capture.payloads[0]["top_files"].is_array());
-    assert!(capture.payloads[1].get("top_files").is_none());
+    assert!(capture.payloads[0]["top_files_7d"].is_array());
+    assert!(capture.payloads[1].get("top_files_7d").is_none());
 
     // An ack saved before this field existed matches any setting.
     let path = ack_path(&dir, Source::Claude, &scope.scope_id);
@@ -119,6 +120,7 @@ fn withheld_payload(scope: &Scope, names_withheld: bool, on: bool) -> Value {
         policy: labels(on),
         details_enabled: true,
         names_withheld,
+        labels_since: Some(0),
     };
     let (request, _) = build_request(scope, Source::Claude, &target, now, window, 0);
     serde_json::to_value(&request).unwrap()
@@ -173,8 +175,12 @@ fn top_files_withheld_sums_every_file_before_the_top_cut() {
     assert!(off.get("top_files").is_none());
     for key in ["top_files_withheld", "top_files_withheld_7d"] {
         assert!(withheld_payload(&scope, false, false).get(key).is_none());
-        assert!(withheld_payload(&scope, true, true).get(key).is_none());
     }
+    // With names on, the 7-day list goes by name. The kept list never does.
+    let on = withheld_payload(&scope, true, true);
+    assert!(on.get("top_files_withheld_7d").is_none());
+    assert!(on["top_files_7d"].is_array());
+    assert_eq!(on["top_files_withheld"], off["top_files_withheld"]);
 }
 
 #[test]
@@ -192,6 +198,7 @@ fn a_changed_roster_defers_a_saved_scope_without_an_ack() {
         policy: labels(true),
         details_enabled: false,
         names_withheld: false,
+        labels_since: Some(0),
     };
     confirmed::tests::change_roster(&dir, SnapshotSource::ClaudeCode);
     let result = super::super::upload::upload_checked(
