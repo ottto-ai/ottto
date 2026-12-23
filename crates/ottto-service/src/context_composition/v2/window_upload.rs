@@ -1516,6 +1516,9 @@ impl Receipt {
             self.invalid_build = Some(build.to_owned());
             return false;
         }
+        if results.contains(&Answer::NotApplied) {
+            return false;
+        }
         self.answered = true;
         self.invalid_build = None;
         self.frozen.clear();
@@ -1553,6 +1556,8 @@ enum Answer {
     Accepted,
     Final,
     Invalid,
+    // The server kept its earlier count of this file: the unit goes again.
+    NotApplied,
 }
 
 fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
@@ -1565,6 +1570,7 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
             "stored" | "replaced" | "duplicate" => Some(Answer::Accepted),
             "expired" | "stale" => Some(Answer::Final),
             "invalid" => Some(Answer::Invalid),
+            "not_applied" => Some(Answer::NotApplied),
             _ => None,
         })
         .collect()
