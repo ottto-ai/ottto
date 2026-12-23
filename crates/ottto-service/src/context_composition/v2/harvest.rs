@@ -794,10 +794,9 @@ pub(super) fn run_for_device(
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
     let start_destination =
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
-    let mut backfill = crate::backfill::load_backfill_state(support_dir);
-    // A link to nothing opens as "no file", but something was saved here.
-    let saved = crate::backfill::backfill_state_path(support_dir);
-    backfill.prior_history_unverified |= saved.symlink_metadata().is_ok() && !saved.exists();
+    // A link to nothing opens as "no file", but something was saved here: the
+    // reader's one open decides that, and the start is then unclear.
+    let backfill = crate::backfill::load_backfill_state_for_send(support_dir);
     let history = worktrees.history.then_some(&backfill);
     let account = ottto_core::FileAccountStore::default().load().ok();
     let user = account.and_then(|account| account.user).map(|user| user.id);
