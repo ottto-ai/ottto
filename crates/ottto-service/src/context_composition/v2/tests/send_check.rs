@@ -6,6 +6,7 @@ use std::{cell::Cell, rc::Rc};
 /// Tools used before and after the change; each shows up only as a name.
 const BEFORE: &str = "amber";
 const AFTER: &str = "cedar";
+const AGAIN: &str = "maple";
 
 /// One upload: the account whose credential it carries, the account signed in
 /// when it goes out, and its body.
@@ -84,19 +85,12 @@ fn transcript(env: &Env, source: Source, name: &str) -> PathBuf {
     }
 }
 
-/// One pass on day `n`. `start` is the day another account handed the Mac
-/// over without its history; `None` when it did not, or the history came too.
-fn run_pass(
-    env: &Env,
-    source: Source,
-    n: i64,
-    start: Option<i64>,
-    destination: &str,
-    uploader: &mut Pass,
-) {
+/// One pass on day `n`, with the saved start date read as a real pass reads it.
+fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut Pass) {
     let now = day(n);
+    let saved = crate::backfill::load_backfill_state(&env.state);
     let mut run = Run {
-        start: start.and_then(|n| start_at(Some(&rfc(n)), now, destination)),
+        start: harvest::Start::saved(&saved, now, destination),
         clock: &env.clock,
         roster: None,
         start_verdicts: crate::snapshots::start_verdict_store::load(
@@ -125,7 +119,12 @@ fn run_pass(
         details_enabled: true,
         names_withheld: true,
     };
-    run_source(&mut run, source, from_ref(&env.root), Some(target), None);
+    let snapshots = match source {
+        Source::Claude => crate::snapshots::SnapshotSource::ClaudeCode,
+        Source::Codex => crate::snapshots::SnapshotSource::Codex,
+    };
+    let cutoff = harvest::history_cutoff(&saved, "synthetic", snapshots);
+    run_source(&mut run, source, from_ref(&env.root), Some(target), cutoff);
 }
 
 fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
@@ -137,22 +136,20 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
     }
 }
 
+/// The answer to the account question, as signing in saves it: a start on day
+/// `n` ("start fresh"), or none ("bring its past usage here").
+fn save_start(env: &Env, n: Option<i64>) {
+    let state = crate::backfill::BackfillState {
+        backfill_cutoff_at: n.map(rfc),
+        ..Default::default()
+    };
+    crate::backfill::save_backfill_state(&env.state, &state).unwrap();
+}
+
 fn rfc(n: i64) -> String {
     (day(n) + time::Duration::hours(12))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap()
-}
-
-fn start_at<'a>(
-    saved: Option<&str>,
-    now: OffsetDateTime,
-    destination: &'a str,
-) -> Option<harvest::Start<'a>> {
-    let state = crate::backfill::BackfillState {
-        backfill_cutoff_at: saved.map(str::to_owned),
-        ..Default::default()
-    };
-    harvest::Start::saved(&state, now, destination)
 }
 
 /// Whether a body has totals of day `n`, and whether it names `word`.
@@ -180,14 +177,7 @@ fn change_during_a_pass(source: Source) {
     write_records(&second, &work(source, &other, 0, BEFORE));
     write_records(&first, &work(source, &env.cwd(), 0, BEFORE));
     let signed_in = Rc::new(Cell::new("a"));
-    run_pass(
-        &env,
-        source,
-        0,
-        None,
-        "device-a",
-        &mut pass_for("a", &signed_in),
-    );
+    run_pass(&env, source, 0, "device-a", &mut pass_for("a", &signed_in));
     append_records(&second, &work(source, &other, 1, BEFORE));
     append_records(&first, &work(source, &env.cwd(), 1, BEFORE));
     // The newest folder is read first.
@@ -200,12 +190,13 @@ fn change_during_a_pass(source: Source) {
 
     let mut pass = pass_for("a", &signed_in);
     let (state, account) = (env.state.clone(), signed_in.clone());
+    let (grown, late_folder) = (second.clone(), other.clone());
     harvest::tests::set_after_first_scope(Box::new(move || {
         window_upload::tests::change_account(&state);
         account.set("b");
-        append_records(&second, &work(source, &other, 2, AFTER));
+        append_records(&second, &work(source, &late_folder, 2, AFTER));
     }));
-    run_pass(&env, source, 2, None, "device-a", &mut pass);
+    run_pass(&env, source, 2, "device-a", &mut pass);
 
     assert_eq!(pass.sent[0].signed_in, "a");
     assert_eq!(has(&pass.sent[0].body, 1, BEFORE), (true, true));
@@ -221,6 +212,21 @@ fn change_during_a_pass(source: Source) {
         late.is_empty(),
         "(credential, signed in, totals after the change, names after it): {late:?}"
     );
+
+    // The next account's own pass takes the rest over from its first day.
+    save_start(&env, Some(2));
+    append_records(&grown, &work(source, &other, 3, AFTER));
+    let mut pass = pass_for("b", &signed_in);
+    run_pass(&env, source, 3, "device-b", &mut pass);
+    assert_eq!(pass.sent.len(), 1);
+    assert_eq!(has(&pass.sent[0].body, 3, AFTER), (true, true));
+    for n in [0, 1, 2] {
+        assert_eq!(
+            has(&pass.sent[0].body, n, BEFORE),
+            (false, false),
+            "day {n}"
+        );
+    }
     env.cleanup();
 }
 
@@ -233,8 +239,8 @@ struct Handover {
 }
 
 impl Handover {
-    /// Days 0 and 1 counted for "a", which hands over at noon of day 1.
-    fn new(name: &str, source: Source) -> Self {
+    /// Days 0 and 1 counted for "a", then "b" signs in at noon of day 1.
+    fn new(name: &str, source: Source, start: Option<i64>) -> Self {
         let env = Env::new(&format!("send-check-{name}-{}", source.label()));
         let path = transcript(&env, source, "first");
         let signed_in = Rc::new(Cell::new("a"));
@@ -246,22 +252,27 @@ impl Handover {
         };
         write_records(&handover.path, &handover.work(0, BEFORE));
         append_records(&handover.path, &handover.work(1, BEFORE));
-        let sent = handover.pass(1, None, "a", "device-a");
+        let sent = handover.pass(1, "a", "device-a");
         assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
         // Written before the change, not read by "a".
         append_records(&handover.path, &handover.work(1, BEFORE));
-        window_upload::tests::change_account(&handover.env.state);
-        handover.signed_in.set("b");
+        handover.sign_in("b", start);
         handover
+    }
+
+    fn sign_in(&self, account: &'static str, start: Option<i64>) {
+        window_upload::tests::change_account(&self.env.state);
+        save_start(&self.env, start);
+        self.signed_in.set(account);
     }
 
     fn work(&self, n: i64, word: &str) -> Vec<Value> {
         work(self.source, &self.env.cwd(), n, word)
     }
 
-    fn pass(&self, n: i64, start: Option<i64>, account: &'static str, device: &str) -> Vec<Sent> {
+    fn pass(&self, n: i64, account: &'static str, device: &str) -> Vec<Sent> {
         let mut pass = pass_for(account, &self.signed_in);
-        run_pass(&self.env, self.source, n, start, device, &mut pass);
+        run_pass(&self.env, self.source, n, device, &mut pass);
         pass.sent
     }
 }
@@ -269,13 +280,12 @@ impl Handover {
 /// The first account keeps its days: nothing of them, in any row, goes to the
 /// next one, which then counts on from its own first whole day.
 fn starts_from_its_own_days(source: Source) {
-    let handover = Handover::new("fresh", source);
-    let start = Some(1);
-    assert!(handover.pass(1, start, "b", "device-b").is_empty());
-    assert!(handover.pass(2, start, "b", "device-b").is_empty());
+    let handover = Handover::new("fresh", source, Some(1));
+    assert!(handover.pass(1, "b", "device-b").is_empty());
+    assert!(handover.pass(2, "b", "device-b").is_empty());
 
     append_records(&handover.path, &handover.work(2, AFTER));
-    let sent = handover.pass(2, start, "b", "device-b");
+    let sent = handover.pass(2, "b", "device-b");
     assert_eq!(sent.len(), 1);
     let body = &sent[0].body;
     assert_eq!(has(body, 2, AFTER), (true, true));
@@ -289,7 +299,7 @@ fn starts_from_its_own_days(source: Source) {
         &work(source, &handover.env.cwd(), 2, AFTER),
     );
     let mut pass = pass_for("b", &handover.signed_in);
-    run_pass(&own, source, 2, None, "device-b", &mut pass);
+    run_pass(&own, source, 2, "device-b", &mut pass);
     let tokens = |body: &Value| -> u64 {
         let rows = body["parts"].as_array().unwrap().iter();
         rows.filter(|row| row["window"] == "all")
@@ -306,7 +316,7 @@ fn starts_from_its_own_days(source: Source) {
 
     // The same account on a new registration keeps its totals.
     append_records(&handover.path, &handover.work(3, AFTER));
-    let sent = handover.pass(3, start, "b", "device-b2");
+    let sent = handover.pass(3, "b", "device-b2");
     assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
     assert_eq!(has(&sent[0].body, 3, AFTER), (true, true));
     assert!(tokens(&sent[0].body) > tokens(body));
@@ -314,7 +324,7 @@ fn starts_from_its_own_days(source: Source) {
     // A file rewritten later never takes back a share it no longer has.
     let days = handover.env.scope(source).agg.days;
     write_records(&handover.path, &handover.work(3, AFTER));
-    handover.pass(3, start, "b", "device-b2");
+    handover.pass(3, "b", "device-b2");
     let after = handover.env.scope(source).agg.days;
     for (key, bucket) in &days {
         assert_eq!(after[key].tokens, bucket.tokens, "{key:?}");
@@ -324,10 +334,43 @@ fn starts_from_its_own_days(source: Source) {
     }
 }
 
+/// The first account signs in again: neither the other account's days nor a
+/// second copy of its own earlier ones go to it.
+fn starts_again_when_switched_back(source: Source) {
+    let handover = Handover::new("back", source, Some(1));
+    let (env, idle) = (&handover.env, handover.env.workspace.with_file_name("idle"));
+    append_records(&handover.path, &handover.work(2, AFTER));
+    assert_eq!(handover.pass(2, "b", "device-b").len(), 1);
+
+    fs::create_dir_all(&idle).unwrap();
+    let idle = idle.to_string_lossy().into_owned();
+    let quiet = transcript(env, source, "quiet");
+    write_records(&quiet, &work(source, &idle, 2, AFTER));
+    assert_eq!(handover.pass(2, "b", "device-b").len(), 1);
+
+    handover.sign_in("a", Some(3));
+    assert!(handover.pass(3, "a", "device-a2").is_empty());
+    append_records(&handover.path, &handover.work(4, AGAIN));
+    let sent = handover.pass(4, "a", "device-a2");
+    // The folder used again goes; the one not used since does not.
+    assert_eq!(sent.len(), 1);
+    let body = &sent[0].body;
+    assert_eq!(has(body, 4, AGAIN), (true, true));
+    for (n, word) in [(0, BEFORE), (1, BEFORE), (2, AFTER)] {
+        assert_eq!(has(body, n, word), (false, false), "day {n}");
+    }
+    append_records(&quiet, &work(source, &idle, 5, AGAIN));
+    let sent = handover.pass(5, "a", "device-a2");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(has(&sent[0].body, 5, AGAIN), (true, true));
+    assert_eq!(has(&sent[0].body, 2, AFTER), (false, false));
+    handover.env.cleanup();
+}
+
 /// The next account takes the history over: every day goes, as before.
 fn brings_the_history(source: Source) {
-    let handover = Handover::new("bring", source);
-    let sent = handover.pass(1, None, "b", "device-b");
+    let handover = Handover::new("bring", source, None);
+    let sent = handover.pass(1, "b", "device-b");
     assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
     assert_eq!(has(&sent[0].body, 1, BEFORE), (true, true));
     handover.env.cleanup();
@@ -336,7 +379,13 @@ fn brings_the_history(source: Source) {
 #[test]
 fn a_start_date_is_the_first_whole_day_and_an_unclear_one_is_now() {
     let now = day(5);
-    let days = |saved: Option<&str>| start_at(saved, now, "d").map(|s| (s.day, s.known));
+    let days = |saved: Option<&str>| {
+        let state = crate::backfill::BackfillState {
+            backfill_cutoff_at: saved.map(str::to_owned),
+            ..Default::default()
+        };
+        harvest::Start::saved(&state, now, "d").map(|start| (start.day, start.known))
+    };
     let first = |n: i64| day_of(day(n).date());
     assert_eq!(days(None), None);
     assert_eq!(days(Some(&rfc(1))), Some((first(2), true)));
@@ -377,4 +426,14 @@ fn claude_brings_the_history_when_asked() {
 #[test]
 fn codex_brings_the_history_when_asked() {
     brings_the_history(Source::Codex);
+}
+
+#[test]
+fn claude_starts_again_when_switched_back() {
+    starts_again_when_switched_back(Source::Claude);
+}
+
+#[test]
+fn codex_starts_again_when_switched_back() {
+    starts_again_when_switched_back(Source::Codex);
 }
