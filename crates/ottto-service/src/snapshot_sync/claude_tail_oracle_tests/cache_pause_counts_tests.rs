@@ -744,3 +744,40 @@ fn incomplete_cache_evidence_omits_only_busts() {
         }
     });
 }
+
+/// [money] Advisor tokens are billed on a row of their own that no size cell
+/// holds, so the list is omitted, never sent partial. The same reply without
+/// the advisor keeps it.
+#[test]
+fn an_advisor_part_omits_the_size_list() {
+    const ADVISOR: &str = "claude-opus-4-8";
+    with_e2(|| {
+        for advised in [true, false] {
+            let mut c = corpus(&format!("size-advisor-{advised}"));
+            let mut reply: serde_json::Value =
+                serde_json::from_str(&usage_line(ROOT, "a", AT, HAIKU_5_5, [10, 0, 0, 0, 2]))
+                    .unwrap();
+            let mut iterations =
+                vec![json!({"type":"message","input_tokens":10,"output_tokens":2})];
+            if advised {
+                iterations.push(json!({"type":"advisor_message","model":ADVISOR,
+                    "input_tokens":30,"output_tokens":4}));
+            }
+            reply["message"]["usage"]["iterations"] = json!(iterations);
+            c.root(ROOT, &format!("{reply}\n"));
+            let full = page(&c, ScanIndex::default(), 100, false);
+            let advisor_rows: Vec<_> = billed(&full, ROOT)
+                .into_iter()
+                .filter(|((_, model, _), _)| model == ADVISOR)
+                .map(|(_, sums)| sums)
+                .collect();
+            if advised {
+                assert_eq!(advisor_rows, [[0, 30, 0, 0, 0, 4]]);
+                assert!(body(&full, ROOT).unwrap().context_size_counts.is_none());
+            } else {
+                assert!(advisor_rows.is_empty());
+                assert_eq!(sizes(&full, ROOT)["cells"][0]["prefix_tokens"], 10);
+            }
+        }
+    });
+}
