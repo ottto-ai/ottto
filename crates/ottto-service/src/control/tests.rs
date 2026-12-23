@@ -8854,22 +8854,19 @@ fn memory_inventory_waits_out_an_identity_change() {
     };
     FileDeviceStore::default().save(&device).unwrap();
     let support = ottto_core::default_support_dir();
-    assert!(crate::context_footprint::memory_inventory_may_run(
-        &device, &support
-    ));
+    let account = crate::context_footprint::PassAccount::begin(&device, &support);
+    let may_run =
+        || crate::context_footprint::memory_inventory_may_run(&account, &device, &support);
+    assert!(may_run());
     let reservation = reserve_identity_mutation().unwrap();
-    assert!(!crate::context_footprint::memory_inventory_may_run(
-        &device, &support
-    ));
+    assert!(!may_run());
     drop(reservation);
-    assert!(crate::context_footprint::memory_inventory_may_run(
-        &device, &support
-    ));
+    assert!(may_run());
     // A logout that reserves while the device file and source markers are
     // read: the reservation is checked after them.
     let mut reserved = None;
     let admitted = crate::context_footprint::memory_inventory_admitted_after(|| {
-        let admitted_so_far = crate::context_footprint::memory_inventory_may_run(&device, &support);
+        let admitted_so_far = may_run();
         reserved = Some(reserve_identity_mutation().unwrap());
         admitted_so_far
     });

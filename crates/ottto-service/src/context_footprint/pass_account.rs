@@ -1,0 +1,99 @@
+//! Whose usage one pass over the recently used folders may send.
+//!
+//! The folder list and the Codex session starts are kept in memory per Mac,
+//! not per account. When another account starts on this Mac without its
+//! earlier history, the pass leaves out what was used before that account's
+//! first whole day, and it sends nothing once the signed-in account or the
+//! device is no longer the one it began with. Nothing kept on the Mac changes.
+
+use ottto_core::LocalDeviceBinding;
+use std::path::Path;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
+
+/// A UTC day as its Julian day number.
+pub(crate) type UtcDay = i32;
+
+/// The UTC day of an RFC 3339 time, as transcript lines carry it.
+pub(crate) fn utc_day(stamp: &str) -> Option<UtcDay> {
+    let at = OffsetDateTime::parse(stamp, &Rfc3339).ok()?;
+    Some(at.to_offset(UtcOffset::UTC).date().to_julian_day())
+}
+
+/// The UTC day of a time in unix seconds.
+pub(crate) fn utc_day_of_unix(seconds: i64) -> Option<UtcDay> {
+    let at = OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+    Some(at.date().to_julian_day())
+}
+
+/// The device and the signed-in account one pass began with, and the first
+/// day that account takes.
+pub(crate) struct PassAccount {
+    device: LocalDeviceBinding,
+    /// The signed-in organization and user ids.
+    signed_in: (Option<String>, Option<String>),
+    /// The first whole UTC day after this account started here without its
+    /// earlier history. `None`: it takes every day. A start that was saved
+    /// but cannot be read, or was saved for another user, is a day that no
+    /// use reaches.
+    first_day: Option<UtcDay>,
+}
+
+impl PassAccount {
+    /// Reads the account file and the saved start once, for `device`.
+    pub(crate) fn begin(device: &LocalDeviceBinding, support_dir: &Path) -> Self {
+        let signed_in = signed_in();
+        let saved = crate::backfill::load_backfill_state(support_dir);
+        let first_day = crate::context_composition::saved_start(
+            &saved,
+            signed_in.1.as_deref(),
+            OffsetDateTime::now_utc(),
+        )
+        .map(|(_, first)| first);
+        Self {
+            device: device.clone(),
+            signed_in,
+            first_day,
+        }
+    }
+
+    /// Whether a use on `day` is this account's. A use with no known day is
+    /// only when the account takes every day.
+    pub(crate) fn takes(&self, day: Option<UtcDay>) -> bool {
+        match self.first_day {
+            None => true,
+            Some(first) => day.is_some_and(|day| day >= first),
+        }
+    }
+
+    /// Read right before each send: the device file and the account file
+    /// still say what the pass began with, and no identity change (logout,
+    /// registration, claim) is in progress.
+    pub(crate) fn still_signed_in(&self) -> bool {
+        self.still_signed_in_and(|| true)
+    }
+
+    /// As [`Self::still_signed_in`], with the caller's own `reads` made before
+    /// the identity reservation is read.
+    pub(crate) fn still_signed_in_and(&self, reads: impl FnOnce() -> bool) -> bool {
+        super::memory_inventory_admitted_after(|| {
+            ottto_core::FileDeviceStore::default()
+                .load()
+                .ok()
+                .flatten()
+                .as_ref()
+                == Some(&self.device)
+                && signed_in() == self.signed_in
+                && reads()
+        })
+    }
+}
+
+fn signed_in() -> (Option<String>, Option<String>) {
+    let Ok(account) = ottto_core::FileAccountStore::default().load() else {
+        return (None, None);
+    };
+    (
+        account.organization.map(|organization| organization.id),
+        account.user.map(|user| user.id),
+    )
+}

@@ -838,6 +838,39 @@ fn deliver(
     observer.end(&view, &end);
     (want, offset)
 }
+/// For the account-switch cases: one fresh session per `(folder, start time)`
+/// through the feed, then the folders one pass of `account` would upload.
+pub(crate) fn folders_taken(
+    starts: &[(PathBuf, Option<String>)],
+    account: &PassAccount,
+) -> BTreeSet<PathBuf> {
+    let sessions = ScratchDir::new("codex-account-switch-sessions");
+    let support = ScratchDir::new("codex-account-switch-support");
+    let roots = [sessions.to_path_buf()];
+    let feed = Arc::new(CodexPreludeFeed::default());
+    for (n, (folder, at)) in starts.iter().enumerate() {
+        let mut payload = json!({"id": format!("s{n}"), "cwd": folder, "context_window": 1000});
+        if let Some(at) = at {
+            payload["timestamp"] = json!(at);
+        }
+        write_rollout(
+            &feed,
+            &roots,
+            &sessions,
+            &format!("rollout-{n}.jsonl"),
+            &[
+                json!({"type": "session_meta", "payload": payload}),
+                usage(10),
+            ],
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let takes = |day| account.takes(day);
+    select_registered(&feed, &roots, &support, "dest", deadline, &[], &takes)
+        .into_iter()
+        .map(|candidate| candidate.1)
+        .collect()
+}
 /// One fresh owned session start through the feed, as snapshot sync delivers it.
 pub(crate) fn deliver_fresh_start(feed: &Arc<CodexPreludeFeed>, dir: &Path) {
     let roots = [dir.join("sessions")];

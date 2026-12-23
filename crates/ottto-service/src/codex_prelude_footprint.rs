@@ -33,8 +33,9 @@
 use crate::context_file_counts::{load_or_create_salt, measure_bytes, FileCounts, MAX_FILE_BYTES};
 use crate::context_footprint::{
     request_content_hash_for_request, resolve_repository_identity, safe_text, sha256_hex,
-    workspace_label, CodexSkillBudgetSource, CodexSkillListInput, ContextFootprintCategoryInput,
-    ContextFootprintIngestRequest, ContextFootprintItemInput, RepositoryIdentity,
+    utc_day_of_unix, workspace_label, CodexSkillBudgetSource, CodexSkillListInput,
+    ContextFootprintCategoryInput, ContextFootprintIngestRequest, ContextFootprintItemInput,
+    PassAccount, RepositoryIdentity, UtcDay,
 };
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
@@ -1393,6 +1394,9 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let client = SnapshotApiClient::new(api_base_url.clone());
     let relay_token = client.issue_relay_token(&device, &device_secret, SnapshotSource::Codex)?;
     let identity = destination_identity(&device, &machine_id, &api_base_url);
+    // Read once: the session starts this account takes, and who must still
+    // be signed in when each upload goes out.
+    let account = PassAccount::begin(&device, support_dir);
     let marker = support_dir.join(STATE_DIR).join("org_disabled");
     // This marker historically stored the disabled destination as a JSON string.
     let marker_identity = serde_json::to_string(&identity)?;
@@ -1426,7 +1430,15 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     let deadline = Instant::now() + CYCLE_BUDGET;
     roster.append(&mut roots);
     folders.extend(roster.folders());
-    let candidates = select_registered(feed, &roots, support_dir, &identity, deadline, &folders);
+    let candidates = select_registered(
+        feed,
+        &roots,
+        support_dir,
+        &identity,
+        deadline,
+        &folders,
+        &|day| account.takes(day),
+    );
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
     for (prelude, workspace, codex_home, skill_tokens, shared_root) in candidates {
         if Instant::now() >= deadline {
@@ -1453,7 +1465,7 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
             continue;
         };
         match upload_checked(
-            Some(&roster),
+            &|| roster.current() && account.still_signed_in(),
             &client,
             &relay_token,
             support_dir,
@@ -1491,8 +1503,10 @@ fn select_candidates(
     identity: &str,
     deadline: Instant,
 ) -> Vec<Candidate> {
-    select_registered(feed, roots, support_dir, identity, deadline, &[])
+    select_registered(feed, roots, support_dir, identity, deadline, &[], &|_| true)
 }
+/// `takes` answers whether the account takes a session that started on a
+/// UTC day, or one whose start time is not known.
 fn select_registered(
     feed: &CodexPreludeFeed,
     roots: &[PathBuf],
@@ -1500,10 +1514,13 @@ fn select_registered(
     identity: &str,
     deadline: Instant,
     folders: &[crate::snapshot_roots::folders::Folder],
+    takes: &dyn Fn(Option<UtcDay>) -> bool,
 ) -> Vec<Candidate> {
     let (mut starts, mut scopes) = feed.snapshot(SystemTime::now());
     starts.retain(|(_, p, home, _, _, _, _)| {
-        p.is_owned_fresh_start() && roots.iter().any(|r| r.parent() == Some(home.as_path()))
+        p.is_owned_fresh_start()
+            && roots.iter().any(|r| r.parent() == Some(home.as_path()))
+            && takes(p.started_at.and_then(utc_day_of_unix))
     });
     let rank = |s: &feed::Start| {
         s.1.started_at
@@ -1568,7 +1585,7 @@ pub(crate) fn upload_if_changed(
     started_at: Option<i64>,
 ) -> Result<bool> {
     upload_checked(
-        None,
+        &|| true,
         client,
         relay_token,
         support_dir,
@@ -1582,8 +1599,11 @@ pub(crate) fn upload_if_changed(
     clippy::too_many_arguments,
     reason = "Keep the upload inputs together with the pass that guards both cache and network writes"
 )]
+/// `current` is read right before the send: whether the folder roster, the
+/// device and the signed-in account are still the ones the pass began with.
+/// False sends nothing and leaves no receipt.
 pub(crate) fn upload_checked(
-    roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    current: &dyn Fn() -> bool,
     client: &SnapshotApiClient,
     relay_token: &str,
     support_dir: &Path,
@@ -1627,7 +1647,7 @@ pub(crate) fn upload_checked(
     }
     let payload = serde_json::to_value(request)
         .map_err(|error| anyhow!("encode codex session start footprint: {error}"))?;
-    if roster.is_some_and(|r| !r.current()) {
+    if !current() {
         return Ok(false);
     }
     client.upload_context_footprint(relay_token, &payload)?;

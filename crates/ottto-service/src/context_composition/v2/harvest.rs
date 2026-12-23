@@ -1393,7 +1393,7 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 /// day itself cannot be split. A start that was saved but cannot be read, or
 /// was not saved for `user` (the signed-in one), is `Day::MAX`, which no day
 /// reaches.
-pub(super) fn saved_start(
+pub(crate) fn saved_start(
     state: &crate::backfill::BackfillState,
     user: Option<&str>,
     now: OffsetDateTime,
