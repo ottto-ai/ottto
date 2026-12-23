@@ -1126,10 +1126,12 @@ fn cloud_query_plans_use_the_primary_key_and_expiry_index() {
             .join(" | ");
         eprintln!("cloud_ack_plan {name}: {plan}");
         assert!(!plan.contains("SCAN cloud_"), "{name} scans: {plan}");
-        assert!(plan.contains("USING PRIMARY KEY"), "{name}: {plan}");
-        if name == "prune" {
-            assert!(plan.contains("cloud_task_acks_expiry"), "{plan}");
-        }
+        let index = if name == "expired" {
+            "USING COVERING INDEX cloud_task_acks_expiry (expires_at_unix<?)"
+        } else {
+            "USING PRIMARY KEY"
+        };
+        assert!(plan.contains(index), "{name}: {plan}");
     }
 }
 

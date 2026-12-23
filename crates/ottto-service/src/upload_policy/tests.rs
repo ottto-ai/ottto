@@ -437,6 +437,53 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
     fs::remove_dir_all(support).unwrap();
 }
 
+/// [format] Only the live JSON boolean enables the member. This qualifies
+/// origin even when the receiver wants no attribution facts.
+#[test]
+fn inherited_entrypoint_requires_live_support() {
+    for (value, allowed) in [
+        (None, false),
+        (Some(Value::Null), false),
+        (Some(json!("true")), false),
+        (Some(json!(false)), false),
+        (Some(json!(true)), true),
+    ] {
+        let mut raw = raw_hint(false);
+        if let Some(value) = value {
+            raw["entrypoint_inherited_supported"] = value;
+        }
+        let hint = decode_activity_hint(raw).unwrap();
+        assert_eq!(hint.entrypoint_inherited_supported, allowed);
+        assert!(json!(hint).get("entrypoint_inherited_supported").is_none());
+        let source = SnapshotSource::ClaudeCode;
+        let mut item = SnapshotItem {
+            origin: Some(crate::snapshots::SnapshotOrigin {
+                entrypoint: Some("claude-desktop".into()),
+                entrypoint_inherited: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        item.snapshot_fingerprint = snapshot_fingerprint(source, &item);
+        apply_upload_policy_with_capabilities(
+            source,
+            std::slice::from_mut(&mut item),
+            SnapshotUploadPolicy::from_hint(&hint),
+            false,
+            false,
+            hint.entrypoint_inherited_supported,
+        );
+        assert_eq!(
+            json!(item)["origin"].get("entrypoint_inherited"),
+            allowed.then_some(&Value::Bool(true))
+        );
+        assert_eq!(
+            item.snapshot_fingerprint,
+            snapshot_fingerprint(source, &item)
+        );
+    }
+}
+
 #[test]
 fn codex_sleep_and_async_user_tools_are_built_in_window_tools() {
     // Codex's own tools: shown with readable labels off, never folded into "other".
