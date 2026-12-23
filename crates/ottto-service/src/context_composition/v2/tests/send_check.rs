@@ -133,6 +133,7 @@ fn run_pass(
         details_enabled: true,
         names_withheld: true,
         start,
+        history_brought: saved.claim_backfill_policy_full,
     };
     let snapshots = match source {
         Source::Claude => crate::snapshots::SnapshotSource::ClaudeCode,
@@ -699,3 +700,5 @@ fn claude_starts_again_when_switched_back() {
 fn codex_starts_again_when_switched_back() {
     starts_again_when_switched_back(Source::Codex);
 }
+
+mod start_lost;

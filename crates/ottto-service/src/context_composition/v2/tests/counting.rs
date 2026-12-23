@@ -80,6 +80,7 @@ fn upload_history(
         details_enabled: false,
         names_withheld: false,
         start: None,
+        history_brought: false,
     };
     run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
 }

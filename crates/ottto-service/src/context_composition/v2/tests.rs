@@ -858,6 +858,7 @@ impl Env {
             details_enabled: false,
             names_withheld: false,
             start: None,
+            history_brought: false,
         });
         fs::create_dir_all(&self.root).unwrap();
         run_source(&mut run, source, from_ref(&self.root), target, None)
@@ -3166,6 +3167,7 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
             details_enabled: false,
             names_withheld: false,
             start: None,
+            history_brought: false,
         };
         let (request, _) =
             super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
@@ -3352,6 +3354,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         details_enabled: false,
         names_withheld: false,
         start: None,
+        history_brought: false,
     };
     let (request, dropped) =
         super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);

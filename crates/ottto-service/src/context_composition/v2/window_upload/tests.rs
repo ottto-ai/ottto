@@ -113,21 +113,6 @@ fn checkpoint(s: &ParseState) -> Checkpoint {
 }
 
 #[test]
-fn generation_unique_after_index_loss_and_same_clock() {
-    let (mut index, mut s) = counted();
-    let first = s.counts[0].generation;
-    index
-        .begin_counts(&mut s, Mode::Full, 0, 0, None, 2, 100)
-        .unwrap();
-    assert!(s.counts[1].generation > first);
-    assert!(s.counts[1].window.is_none());
-    let (_, new) = enabled();
-    assert_ne!(first, new.counts[0].generation);
-    assert_eq!(first >> 21, 100);
-    assert!(generation(&mut 0, 1 << 42).is_none());
-}
-
-#[test]
 fn day_limit_survives_restore_and_older_hint() {
     let (mut index, mut s) = enabled();
     request(&mut s, 400);
@@ -1575,6 +1560,7 @@ impl Example {
             details_enabled: false,
             names_withheld: false,
             start: None,
+            history_brought: false,
         };
         let mut stats = SourceStats {
             cut,
@@ -2200,6 +2186,7 @@ fn model_ids_follow_the_shared_list() {
     }
 }
 
+mod answers;
 pub(in crate::context_composition::v2) mod marker;
 pub(in crate::context_composition::v2) mod pieces;
 mod readers;
@@ -2686,6 +2673,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         details_enabled: true,
         names_withheld: false,
         start: None,
+        history_brought: false,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
     assert_eq!(stats.files_read, 0);

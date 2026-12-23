@@ -82,6 +82,8 @@ pub(super) struct UploadTarget<'a> {
     /// The first day that may go, when an earlier account's history stays
     /// behind. Totals on this Mac keep every day.
     pub(super) start: Option<Day>,
+    /// The last sign-in was told to bring this Mac's earlier history along.
+    pub(super) history_brought: bool,
 }
 
 impl UploadTarget<'_> {
@@ -92,6 +94,18 @@ impl UploadTarget<'_> {
             Some(first) => format!("{}|from {first}", self.destination),
             None => self.destination.to_string(),
         }
+    }
+
+    /// A start was saved for this destination, as a folder's receipt shows,
+    /// and is no longer: the saved sign-in state was lost and rebuilt. Which
+    /// days are this account's own is then not known, so the folder waits for
+    /// a new sign-in. A sign-in that brings the history along has no start.
+    pub(super) fn start_lost(&self, receipt: Option<&UploadAck>) -> bool {
+        let from_a_start = |ack: &UploadAck| {
+            let rest = ack.destination.strip_prefix(self.destination);
+            rest.is_some_and(|rest| rest.starts_with("|from "))
+        };
+        self.start.is_none() && !self.history_brought && receipt.is_some_and(from_a_start)
     }
 
     /// Whether this upload replaces its file rows with withheld totals.
@@ -201,6 +215,8 @@ pub(super) struct UploadResult {
     pub(super) dropped_unsafe: u64,
     /// Set when the upload was accepted.
     pub(super) receipt: Option<UploadReceipt>,
+    /// Nothing went because the folder's start was lost.
+    pub(super) start_lost: bool,
 }
 
 impl UploadResult {
@@ -211,6 +227,7 @@ impl UploadResult {
             dropped_non_v2: 0,
             dropped_unsafe: 0,
             receipt: None,
+            start_lost: false,
         }
     }
 }
@@ -318,6 +335,13 @@ fn upload_known(
     prior: &mut Option<UploadAck>,
     disk: &mut OnDisk,
 ) -> UploadResult {
+    if target.start_lost(prior.as_ref()) {
+        // The receipt stays as it is: it is what remembers the start.
+        return UploadResult {
+            start_lost: true,
+            ..UploadResult::only(UploadOutcome::Unchanged)
+        };
+    }
     let window = target.start.map_or(window, |first| window.starting(first));
     if window.floor > window.today {
         return UploadResult::only(UploadOutcome::Unchanged);
@@ -385,6 +409,7 @@ fn upload_known(
         dropped_non_v2: dropped.non_v2,
         dropped_unsafe: dropped.unsafe_text,
         receipt: None,
+        start_lost: false,
     };
     let Ok(payload) = serde_json::to_value(&request) else {
         return failed;
