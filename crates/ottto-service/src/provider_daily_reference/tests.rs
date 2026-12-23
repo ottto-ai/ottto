@@ -198,10 +198,16 @@ fn relay_transport_reacquires_after_authorization_rejection() {
                 let mut body_bytes = vec![0; length];
                 reader.read_exact(&mut body_bytes).unwrap();
                 if headers.starts_with("POST /api/v1/provider-daily-reference/batches ") {
-                    uploads.push((
-                        headers,
-                        serde_json::from_slice::<Value>(&body_bytes).unwrap(),
-                    ));
+                    let batch: Value = if headers
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("Content-Encoding: gzip"))
+                    {
+                        serde_json::from_reader(flate2::read::GzDecoder::new(&body_bytes[..]))
+                            .unwrap()
+                    } else {
+                        serde_json::from_slice(&body_bytes).unwrap()
+                    };
+                    uploads.push((headers, batch));
                 } else {
                     assert!(headers.starts_with(&format!(
                         "POST /api/v1/telemetry/devices/{INSTALLATION_ID}/relay-token "

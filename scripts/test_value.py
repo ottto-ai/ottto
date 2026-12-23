@@ -60,7 +60,6 @@ READS_FILES = re.compile(
     r"include_str!|include_bytes!|\bfs::read\w*|\bread_dir\b|File::open|OpenOptions|Connection::open\w*|fixtures/"
     r"|\bCommand::new\b|\.exists\(\)|\.metadata\(\)|\bfs::metadata\b|symlink_metadata"
 )
-CFG_ATTR = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
 ONE_FAILED = re.compile(r"^test result: FAILED\. 0 passed; 1 failed;", re.MULTILINE)
 BROAD_MODULES = frozenset({"snapshots", "snapshot_sync"})
 OUTSIDE_FILES = r"/\.cargo/|/rustc/"
@@ -104,31 +103,6 @@ def lib_test_binary(build_json: Path) -> str:
     return found[0]
 
 
-def test_only(attrs) -> bool:
-    """True when a `#[cfg(...)]` among `attrs` keeps the item out of production:
-    `cfg(test)` or `cfg(all(..., test, ...))`. `any(...)` and `not(test)` do not."""
-    for attr in attrs:
-        found = CFG_ATTR.match(attr.strip())
-        if not found:
-            continue
-        condition = re.sub(r"\s+", "", found.group(1))
-        if condition == "test":
-            return True
-        if condition.startswith("all(") and condition.endswith(")"):
-            depth, part, parts = 0, "", []
-            for char in condition[4:-1]:
-                depth += char == "("
-                depth -= char == ")"
-                if char == "," and depth == 0:
-                    parts.append(part)
-                    part = ""
-                else:
-                    part += char
-            if "test" in [*parts, part]:
-                return True
-    return False
-
-
 def test_only_spans(lexed) -> list[tuple[int, int]]:
     """Line spans of every construct under a test-only `#[cfg(...)]`, at any depth:
     items, impl members and statements inside function bodies. The construct ends
@@ -143,7 +117,7 @@ def test_only_spans(lexed) -> list[tuple[int, int]]:
         open_at = lexed.next_code(index + 1)
         close_at = lexed.match[open_at]
         attr = lexed.text[tokens[index].start:tokens[close_at].end]
-        if not test_only([attr]):
+        if not rst.test_only([attr]):
             index = close_at + 1
             continue
         cursor = lexed.next_code(close_at + 1)
@@ -218,7 +192,7 @@ def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int,
 
     def walk(path, lexed, items, module) -> None:
         for item in items:
-            if test_only(item.attrs):
+            if rst.test_only(item.attrs):
                 test_ranges.setdefault(path, []).append((lexed.line(item.start), lexed.line(item.end)))
             if item.kind in ("mod", "impl") and item.members is not None:
                 walk(path, lexed, item.members, module + ((item.name,) if item.kind == "mod" else ()))
@@ -237,7 +211,7 @@ def source_tests(root: Path) -> tuple[dict[str, dict], dict[str, list[tuple[int,
 
     for path, contexts in sorted(tree.contexts.items()):
         lexed = source.lexed(path)
-        if contexts and all(test_only(context.chain) for context in contexts):
+        if contexts and all(rst.test_only(context.chain) for context in contexts):
             test_ranges.setdefault(path, []).append((1, lexed.line(len(lexed.text))))
         test_ranges.setdefault(path, []).extend(test_only_spans(lexed) + cfg_test_blocks(lexed))
         for context in contexts:

@@ -23,6 +23,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 mod activity_hint;
 pub(crate) use activity_hint::decode_activity_hint;
+mod compressed_post;
 mod relay_inventory_uploads;
 mod session_days;
 
@@ -1827,14 +1828,11 @@ impl SnapshotApiClient {
         // Every collector-status receipt leaves through here. A `checkin`
         // declaration that its own payload falsifies never reaches the wire.
         request.validate_declared_report_kind()?;
-        relay_sent(
+        compressed_post::send_json(
             relay_token,
-            self.agent
-                .post(&self.api_url("/api/v1/agent-session-snapshots/status"))
-                .set("Accept", "application/json")
-                .set("Authorization", &format!("Bearer {relay_token}"))
-                .send_json(request),
-        )
+            self.relay_token_post("/api/v1/agent-session-snapshots/status", relay_token),
+            request,
+        )?
         // Typed diagnostics (not a plain string) so a transport-layer
         // failure on a status receipt feeds the outage streak.
         .map_err(|error| small_upload_error(error, "snapshot status report", "snapshot_status"))?
@@ -1886,14 +1884,11 @@ impl SnapshotApiClient {
         relay_token: &str,
         request: &AgentStatusSnapshotUploadRequest,
     ) -> Result<AgentStatusSnapshotUploadResponse> {
-        match relay_sent(
+        match compressed_post::send_json(
             relay_token,
-            self.agent
-                .post(&self.api_url("/api/v1/agent-status/snapshots"))
-                .set("Accept", "application/json")
-                .set("Authorization", &format!("Bearer {relay_token}"))
-                .send_json(request),
-        ) {
+            self.relay_token_post("/api/v1/agent-status/snapshots", relay_token),
+            request,
+        )? {
             Ok(response) => {
                 let response: AgentStatusSnapshotUploadResponse = response
                     .into_json()
@@ -1962,20 +1957,20 @@ impl SnapshotApiClient {
     /// 401/403 surfaces as a relay-authorization error so the caller can refresh
     /// credentials; 400/422 means the inventory contract drifted.
     pub fn upload_mcp_inventory(&self, relay_token: &str, request: &Value) -> Result<Value> {
-        let sent = relay_sent(
+        let sent = compressed_post::send_json(
             relay_token,
-            self.relay_token_post("/api/v1/mcp/inventory", relay_token)
-                .send_json(request),
-        );
+            self.relay_token_post("/api/v1/mcp/inventory", relay_token),
+            request,
+        )?;
         relay_token_upload_response(sent, "mcp inventory")
     }
 
     pub fn upload_context_footprint(&self, relay_token: &str, request: &Value) -> Result<Value> {
-        let sent = relay_sent(
+        let sent = compressed_post::send_json(
             relay_token,
-            self.relay_token_post("/api/v1/context-footprint/snapshot", relay_token)
-                .send_json(request),
-        );
+            self.relay_token_post("/api/v1/context-footprint/snapshot", relay_token),
+            request,
+        )?;
         relay_token_upload_response(sent, "context footprint")
     }
 
@@ -2201,14 +2196,11 @@ impl SnapshotApiClient {
         kind: &str,
         request: &impl Serialize,
     ) -> Result<Value> {
-        match relay_sent(
+        match compressed_post::send_json(
             relay_token,
-            self.agent
-                .post(&self.api_url(&format!("/api/v1/apps/health/{kind}")))
-                .set("Accept", "application/json")
-                .set("Authorization", &format!("Bearer {relay_token}"))
-                .send_json(request),
-        ) {
+            self.relay_token_post(&format!("/api/v1/apps/health/{kind}"), relay_token),
+            request,
+        )? {
             Ok(response) => response
                 .into_json()
                 .map_err(|error| anyhow!("parse local health {kind} response failed: {error}")),
@@ -2241,15 +2233,15 @@ impl SnapshotApiClient {
     ) -> Result<Value> {
         let (agent, request_timeout) = cloud_session_deadline_agent(timeout)?;
         let url = self.api_url("/api/v1/provider-daily-reference/batches");
-        match relay_sent(
+        match compressed_post::send_json(
             relay_token,
             agent
                 .post(&url)
                 .timeout(request_timeout)
                 .set("Accept", "application/json")
-                .set("Authorization", &format!("Bearer {relay_token}"))
-                .send_json(request),
-        ) {
+                .set("Authorization", &format!("Bearer {relay_token}")),
+            request,
+        )? {
             Ok(response) => require_cloud_session_success(
                 response,
                 "provider daily reference upload",
@@ -2526,7 +2518,7 @@ mod tests {
         let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let request = read_complete_http_request(&mut stream);
+            let request = crate::snapshot_sync::decoded_http_request(&read_http_bytes(&mut stream));
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             request
         });
@@ -2720,6 +2712,10 @@ mod tests {
     }
 
     fn read_complete_http_request(stream: &mut std::net::TcpStream) -> String {
+        String::from_utf8_lossy(&read_http_bytes(stream)).into_owned()
+    }
+
+    pub(super) fn read_http_bytes(stream: &mut std::net::TcpStream) -> Vec<u8> {
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
         let mut request = Vec::new();
         let mut buffer = [0_u8; 1024];
@@ -2756,7 +2752,7 @@ mod tests {
                 Err(_) => break,
             }
         }
-        String::from_utf8_lossy(&request).to_string()
+        request
     }
 
     #[test]
@@ -3277,7 +3273,7 @@ mod tests {
 
     /// A liveness beat exactly as the collector builds it: no scan outcome of
     /// any kind, only the server-negotiated width and the build identity.
-    fn clean_checkin_request() -> SnapshotStatusRequest {
+    pub(super) fn clean_checkin_request() -> SnapshotStatusRequest {
         SnapshotStatusRequest {
             schema_version: crate::snapshots::SNAPSHOT_STATUS_SCHEMA_VERSION,
             source: "codex".to_string(),
@@ -3677,7 +3673,9 @@ mod tests {
         assert!(!serialized.contains("/Users/"));
     }
 
-    fn terminal_status_request_with_manifest_window(window_days: i64) -> SnapshotStatusRequest {
+    pub(super) fn terminal_status_request_with_manifest_window(
+        window_days: i64,
+    ) -> SnapshotStatusRequest {
         let window_end = time::OffsetDateTime::parse(
             "2026-08-30T12:00:00Z",
             &time::format_description::well_known::Rfc3339,
@@ -3763,7 +3761,8 @@ mod tests {
         std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept status request");
-                let request = read_complete_http_request(&mut stream);
+                let request =
+                    crate::snapshot_sync::decoded_http_request(&read_http_bytes(&mut stream));
                 let body = request
                     .split_once("\r\n\r\n")
                     .map(|(_, body)| body)
