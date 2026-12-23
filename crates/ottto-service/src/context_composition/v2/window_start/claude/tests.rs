@@ -768,36 +768,52 @@ fn a_line_without_a_time_names_nothing() {
     }
 }
 
-/// [behaviour] The client lists a row for most tool names, not for all. A
-/// row goes by the name it carries, never by the name at its position.
+/// [behaviour] The client lists a row for most names, not for all. A row
+/// goes by the name it carries, never by the name at its position, and a
+/// name may hold a colon itself.
 #[test]
 fn a_listed_row_goes_by_the_name_it_carries() {
-    let _pass = start_token_meter::PassMeter::open();
-    let _lend = start_token_meter::Lend::for_composition().unwrap();
-    let system =
-        "Base.\nThe following deferred tools are now available:\nmcp__red__b\nmcp__red__c: Cuts.\n";
-    let ask = "Please look at this. ".repeat(40);
-    let mut file = File::default();
-    file.feed(&[shape("s", system, json!([]))]);
-    file.starts.open(false);
-    // The first name has no row, so every row sits one place early.
-    let listed = json!({"type":"deferred_tools_delta",
-        "addedNames":["mcp__blue__a","mcp__red__b","mcp__red__c"],
-        "addedLines":["mcp__red__b","mcp__red__c: Cuts."]});
-    file.feed(&[
-        attachment(listed, ""),
-        body("b", "user", json!(ask)),
-        request("1", "s", &["b"]),
-    ]);
-    let whole = system.split_inclusive('\n').map(count).sum::<u64>()
-        + count(&ask)
-        + MESSAGE_TOKENS
-        + 2 * BLOCK_TOKENS;
-    let Places(Parts(parts)) = file.reply("1", whole, true).unwrap();
-    let names: Vec<_> = parts.iter().map(|(key, _)| show(key)).collect();
-    let red = |name: &&String| name.starts_with("setup ServerListed") && name.contains("red");
-    assert_eq!(names.iter().filter(red).count(), 1, "{names:?}");
-    assert!(!names.iter().any(|name| name.contains("blue")), "{names:?}");
+    let agents = "Available agent types:\n- pack:helper: Helps\n- Explore: Looks\n";
+    let tools =
+        "The following deferred tools are now available:\nmcp__red__b\nmcp__green__c: Cuts.\n";
+    let system = format!("Base.\n{agents}{tools}");
+    let prompt = "Please look at this. ".repeat(40);
+    start_token_meter::with_test_lend(|| {
+        let mut file = File::default();
+        file.starts.open(false);
+        // In both lists the first name has no row, so every row sits one
+        // place early, and the first agent row starts with the name before
+        // it.
+        file.feed(&[
+            shape("s1", &system, json!([])),
+            json!({"type":"attachment","attachment":{"type":"agent_listing_delta",
+                "addedLines":["- pack:helper: Helps","- Explore: Looks"],
+                "addedTypes":["pack","pack:helper","Explore"],"builtInTypes":["Explore"]}}),
+            json!({"type":"attachment","attachment":{"type":"deferred_tools_delta",
+                "addedLines":["mcp__red__b","mcp__green__c: Cuts."],
+                "addedNames":["mcp__blue__a","mcp__red__b","mcp__green__c"]}}),
+            user(&prompt),
+            body("b1", "user", json!(prompt)),
+            request("r1", "s1", &["b1"]),
+        ]);
+        let lines: u64 = system.split_inclusive('\n').map(count).sum();
+        let whole = lines + count(&prompt) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+        let Places(Parts(parts)) = file.reply("r1", whole, true).unwrap();
+        let found: Vec<_> = parts
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| !matches!(key, Key::Start(_, Kind::System | Kind::Other, _)))
+            .map(show)
+            .collect();
+        let expected = [
+            named(YourSetup, Kind::Agent, "pack:helper"),
+            named(FixedFront, Kind::Agent, "Explore"),
+            named(YourSetup, Kind::ServerListed, "red"),
+            named(YourSetup, Kind::ServerListed, "green"),
+            Key::Item(Part::ByYou),
+        ];
+        assert_eq!(found, expected.iter().map(show).collect::<Vec<_>>());
+    });
 }
 
 /// [privacy] A claude.ai connector is logged by id. Where the request's own

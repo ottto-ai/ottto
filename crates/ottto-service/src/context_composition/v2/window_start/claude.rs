@@ -998,21 +998,19 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         .collect();
         let labels = self.labels;
         let labels = |name: &str| labels && logged.contains(name);
-        let names_field = if att == Att::Agents {
-            "addedTypes"
-        } else {
-            "addedNames"
-        };
-        // The client lists a row for most names, not for all: a pair counts
-        // only when the row carries its name, alone or before a colon.
-        let carries = |&(line, name): &(&str, &str)| {
-            let rest = line.strip_prefix("- ").unwrap_or(line).strip_prefix(name);
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-        };
+        // The client lists a row for most names, not for all, so a row goes
+        // by the name it carries, never by the name at its position: the
+        // whole row, or what stands before the colon of its description. A
+        // name may hold a colon itself, a description starts after `: `.
         let added: BTreeMap<&str, &str> = strs(fields, "addedLines")
             .into_iter()
-            .zip(strs(fields, names_field))
-            .filter(carries)
+            .filter_map(|line| {
+                let row = line.strip_prefix("- ").unwrap_or(line);
+                let name = row.split_once(": ").map_or(row, |(name, _)| name);
+                let carried = logged.get(name);
+                let carried = carried.or_else(|| logged.get(name.strip_suffix(':')?))?;
+                Some((line, *carried))
+            })
             .collect();
         let built_in = strs(fields, "builtInTypes");
         let mut end = 0;
