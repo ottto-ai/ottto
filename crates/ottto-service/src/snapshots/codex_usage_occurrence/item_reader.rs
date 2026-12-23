@@ -8,6 +8,9 @@ pub(crate) struct CodexCharged {
     covered: Option<(T6, T6, String, bool)>,
     turn: Turn,
     closed: Option<String>,
+    // Keep the latest id of the other kind when switching between UUIDv7 and other ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_closed: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,29 +48,43 @@ impl CodexCharged {
     pub(crate) fn heap_bytes(&self) -> usize {
         self.covered.as_ref().map_or(0, |c| c.2.capacity())
             + self.closed.as_ref().map_or(0, String::capacity)
+            + self.other_closed.as_ref().map_or(0, String::capacity)
             + match &self.turn {
                 Turn::Open(id) => id.capacity(),
                 _ => 0,
             }
     }
 
+    fn close_turn(&mut self, id: String) {
+        if self
+            .closed
+            .as_deref()
+            .is_some_and(|last| time_ordered(last) != time_ordered(&id))
+        {
+            self.other_closed = self.closed.take();
+        }
+        self.closed = Some(id);
+    }
+
     pub(crate) fn turn_line(&mut self, kind: &str, id: Option<&str>) {
         if let Turn::Open(open) = std::mem::replace(&mut self.turn, Turn::Closed) {
-            self.closed = Some(open);
+            self.close_turn(open);
         }
         let Some(id) = id.filter(|id| valid(id)) else {
             return;
         };
         // Only UUIDv7 ids sort by time. Other ids can prove an exact reopen.
-        if self.closed.as_deref().is_some_and(|last| {
-            id == last || (time_ordered(id) && time_ordered(last) && id <= last)
-        }) {
+        if [self.closed.as_deref(), self.other_closed.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|last| id == last || (time_ordered(id) && time_ordered(last) && id <= last))
+        {
             return;
         }
         if kind == "task_started" {
             self.turn = Turn::Open(id.to_owned());
         } else {
-            self.closed = Some(id.to_owned());
+            self.close_turn(id.to_owned());
         }
     }
 
@@ -131,6 +148,20 @@ mod tests {
         assert!(!reopened.bills(record(random), "thread"));
         state.turn_line("task_started", Some(ordered));
         assert!(state.bills(record(ordered), "thread"));
+    }
+
+    #[test]
+    fn closing_a_random_turn_keeps_an_ordered_turn_closed() {
+        let ordered = "0199f7a0-0000-7000-8000-000000000002";
+        let random = "ffffffff-ffff-4000-8000-000000000001";
+        let mut state = CodexCharged::new(true);
+        for id in [ordered, random] {
+            state.turn_line("task_started", Some(id));
+            state.turn_line("task_complete", Some(id));
+        }
+        let mut state: CodexCharged = serde_json::from_value(json!(state)).unwrap();
+        state.turn_line("task_started", Some(ordered));
+        assert!(!state.bills(record(ordered), "thread"));
     }
 
     #[test]

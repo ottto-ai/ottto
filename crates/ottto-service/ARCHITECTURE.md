@@ -978,16 +978,23 @@ Claude Code uses the cost reader's reply key and usage fields. Each file
 keeps the last charged key's hash and the newest charged usage time. Another
 key needs a later time at or after file birth. The ordinary copy allowance
 of one minute does not apply. A reply dated before file birth is charged
-by the file it was copied from, and if that file is gone before counting,
-no file charges it, so this rule can put the day's type totals below cost
-but never above it. The pass log counts these declines as
-`replies_before_birth`. The replay age check remains a diagnostic
-and guards the first charge. A record summing several prompts cannot
-supply one order. Codex uses native records and the thread counter
+by the file it was copied from. If that file is gone before counting,
+the day's type totals can fall below cost. If two folders store the same
+session under the same name, replies written after the later file's
+creation can count twice, once in each file. The pass log's
+`replies_before_birth` counts only declined replies dated within 60 seconds
+before file creation because the reader treats older lines as copies.
+The replay age check remains a diagnostic and guards the first charge.
+A record summing several prompts cannot supply one order.
+
+Codex uses native records and the thread counter
 intervals from the cost reader. The file retains the current interval,
-open turn and last closed turn id. Only UUIDv7 turn ids are compared in
-time order. Other ids are checked for an exact reopen. Counting from
-byte zero requires a turn start. A mid-file read can begin inside a turn.
+open turn, highest closed UUIDv7 turn id and last closed id of any other
+kind. A new UUIDv7 id must exceed the saved one. Other ids are checked
+for an exact reopen. A mid-file read can begin inside a turn. Counting
+from byte zero requires a turn start. In that case, Codex state first
+created mid-turn starts closed, so if the turn compacts, the rest of it
+gets no type totals.
 A restatement, partial overlap or out-of-turn record gets no charge.
 Declined requests leave the order alone. If their ordinary measurements
 put growth out of step with the order, missing growth goes to `not_placed`.
@@ -1052,6 +1059,8 @@ The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an
 invalid answer the same build retries only when the layout changes.
+A unit answered `not_applied` stays owed and is sent again on each pass
+while the other units in the body keep their answers.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
