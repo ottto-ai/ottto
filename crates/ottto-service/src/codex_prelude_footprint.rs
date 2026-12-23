@@ -333,9 +333,14 @@ impl CodexPreludeParser {
             "turn_context" if prelude.model.is_none() => {
                 prelude.model = small_text(payload.get("model"));
             }
-            "world_state" if !prelude.world_state_seen => {
+            "world_state" => {
                 if let Some(state) = payload.get("state").filter(|s| s.is_object()) {
+                    // State presence gates measured blocks until usage. Only
+                    // the sections supplied before model output describe startup.
                     prelude.world_state_seen = true;
+                    if prelude.input_closed {
+                        return PreludeStep::More;
+                    }
                     let agents = state.get("agents_md");
                     if let Some(text) = agents.and_then(|a| a.get("text")).and_then(Value::as_str) {
                         let mut end = text.len().min(self.agents_md_cap);
@@ -344,7 +349,8 @@ impl CodexPreludeParser {
                         }
                         prelude.agents_md_capped = end < text.len();
                         prelude.agents_md = Some(LoadedAgentsMd {
-                            directory: small_text(agents.and_then(|a| a.get("directory"))),
+                            directory: small_text(agents.and_then(|a| a.get("directory")))
+                                .or_else(|| prelude.agents_md.take()?.directory),
                             text: text[..end].to_string(),
                         });
                     }
@@ -362,7 +368,8 @@ impl CodexPreludeParser {
                                 }
                                 *capped = end < text.len();
                                 text[..end].to_string()
-                            });
+                            })
+                            .or_else(|| prelude.skills_body.take());
                     }
                 }
             }
