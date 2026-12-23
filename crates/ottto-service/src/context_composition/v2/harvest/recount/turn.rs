@@ -1,7 +1,8 @@
-//! Verify, read and replace each refused file, then send published counts.
+//! Verify, read and replace each chosen file, then send published counts.
 
 use super::super::commit::{begin_read, line_sink, ReadStart};
 use super::super::Mode;
+use super::post::Batch;
 use super::{day_of, first_kept_day, index_path, Entry, Journal, Pass, Report, SourceStats};
 use crate::context_composition::v2::aggregate::{Aggregate, Contribution, Sink, Window};
 use crate::context_composition::v2::checkpoint::{
@@ -10,7 +11,7 @@ use crate::context_composition::v2::checkpoint::{
 };
 use crate::context_composition::v2::file::{new_parse_state_through, read_lines, Names};
 use crate::context_composition::v2::scope::{
-    load_manifest, scope_path, shard_id, Handed, ShardRef,
+    load_manifest, scope_path, shard_id, Handed, ScopeInfo, ShardRef,
 };
 use crate::context_composition::v2::upload::{ack_path, UploadAck, UploadTarget};
 use crate::context_composition::v2::window_upload::recount::valid_days;
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
+pub(super) const MAX_READS: u8 = 3;
 const MAX_REPAIRS: u8 = 3;
 const LAST_START: Duration = Duration::from_secs(5 * 60);
 
@@ -33,7 +35,9 @@ pub(in crate::context_composition::v2) struct Ready {
     pub(in crate::context_composition::v2) scope: String,
     pub(in crate::context_composition::v2) prior: ShardRef,
     pub(in crate::context_composition::v2) revision: u64,
-    path: PathBuf,
+    pub(in crate::context_composition::v2) info: ScopeInfo,
+    pub(in crate::context_composition::v2) path: PathBuf,
+    pub(super) live: Option<u64>,
     session: String,
     identity: (u64, u64),
     prints: (Fingerprint, Fingerprint),
@@ -74,7 +78,13 @@ impl Ready {
 }
 
 impl Pass<'_, '_> {
-    fn check(&self, index: &Index, key: &str, entry: &Entry, posted: Day) -> Result<Ready, Held> {
+    fn check(
+        &self,
+        index: &Index,
+        key: &str,
+        entry: &Entry,
+        repair: Option<Day>,
+    ) -> Result<Ready, Held> {
         let gate = &index.gate;
         let (key, pin) = self.pin(index, key).ok_or(Held::Ended("gone"))?;
         let id = self
@@ -110,8 +120,10 @@ impl Pass<'_, '_> {
         if cp.path != pin.path {
             return Err(Held::Ended("rewritten"));
         }
-        if cp.parse.counts.last().and_then(|r| r.live_in(gate)) != entry.live
-            || entry.live.is_none()
+        let last = cp.parse.counts.last();
+        let live = last.and_then(|r| r.live_in(gate));
+        if (last.is_some() && live.is_none())
+            || (repair.is_some() && (live.is_none() || live != entry.live))
         {
             return Err(Held::Ended("not_allowed"));
         }
@@ -133,12 +145,14 @@ impl Pass<'_, '_> {
         let mut hide = false;
         for record in &mut cp.parse.counts {
             if record.live_in(gate).is_some() {
-                record.inherit_mask(&ack.windows);
+                if record.inherit_mask(&ack.windows) && repair.is_none() {
+                    return Err(Held::Ended("names_held"));
+                }
                 hide |= record.hidden();
             }
         }
         if entry.wait_until.is_some_and(|day| self.today < day)
-            || gate.holds_posted(cp.parse.counts.last(), posted)
+            || gate.holds_posted(cp.parse.counts.last(), repair)
         {
             return Err(Held::Wait);
         }
@@ -147,6 +161,7 @@ impl Pass<'_, '_> {
             scope: id.into(),
             prior: scope.shards.get(&shard).ok_or(Held::Wait)?.clone(),
             revision: scope.generation,
+            info: scope.info,
             path: path.into(),
             session: cp.parse.session().into(),
             identity: (cp.dev, cp.ino),
@@ -155,6 +170,7 @@ impl Pass<'_, '_> {
             created: cp.created,
             first,
             hide,
+            live,
         })
     }
 
@@ -163,7 +179,7 @@ impl Pass<'_, '_> {
         index: &mut Index,
         ready: Ready,
         (file, metadata): (fs::File, fs::Metadata),
-        posted: Day,
+        repair: Option<Day>,
         first: Day,
     ) -> Result<NewCount, Held> {
         let (mut state, mut bytes) =
@@ -196,7 +212,7 @@ impl Pass<'_, '_> {
         if !state.counts.last().is_some_and(|r| r.whole()) {
             return Err(Held::Ended("not_allowed"));
         }
-        let info = &index.scope_info[&ready.scope];
+        let info = &ready.info;
         let mut cache = crate::composition_kinds::GitRootCache::v2();
         let mut lines = Default::default();
         let (base, mut agg, mut contribution) = (
@@ -237,9 +253,11 @@ impl Pass<'_, '_> {
         }
         let after = fs::metadata(&ready.path).map_err(|_| Held::Again)?;
         ready.verify(&file, &after)?;
-        // Keep the ordinary reader's treatment of bad lines during a repair.
+        if repair.is_none() && lines.bad_lines != 0 {
+            return Err(Held::Ended("damaged"));
+        }
         window_upload::finish(&mut state.counts, revision, false);
-        if index.gate.holds_posted(state.counts.last(), posted) {
+        if index.gate.holds_posted(state.counts.last(), repair) {
             return Err(Held::Wait);
         }
         let modified = stamp(&after).0;
@@ -260,9 +278,9 @@ impl Pass<'_, '_> {
 }
 
 impl Journal {
-    fn end_repair(&mut self, key: &str, reason: &str) {
-        let mut entry = self.files.remove(key).expect("listed repair");
-        let reason = if entry.tries >= MAX_REPAIRS {
+    pub(super) fn end(&mut self, key: &str, reason: &str) {
+        let mut entry = self.files.remove(key).expect("listed file");
+        let reason = if entry.behind.is_some() && entry.tries >= MAX_REPAIRS {
             "stuck"
         } else {
             reason
@@ -303,74 +321,108 @@ impl Pass<'_, '_> {
         index: &mut Index,
         target: &mut UploadTarget,
         report: &mut Report,
-    ) -> Result<(), ()> {
-        let before = journal.repaired;
-        let result = self.repair(journal, index, target, report);
-        #[cfg(test)]
-        if CRASHED.take() {
-            return Err(());
-        }
-        // A later file's failure must not delay delivery of published counts.
-        if journal.repaired != before && Instant::now() < self.run.deadline {
-            window_upload::send(
-                self.run,
-                self.source,
-                index,
-                target,
-                &mut Handed::default(),
-                &mut report.stats,
-                Some(journal),
-            );
+    ) -> Result<(), &'static str> {
+        index.last_window_ms = index
+            .last_window_ms
+            .max(journal.highest >> GENERATION_RANDOM_BITS);
+        let _meter = crate::start_token_meter::PassMeter::open();
+        for repair in [true, false] {
+            if (repair && !journal.needs_repair()) || (!repair && self.cut.is_none()) {
+                continue;
+            }
+            let before = journal.done;
+            let result = self.group(journal, index, target, report, repair);
+            let reason = if repair {
+                "repair_stopped"
+            } else {
+                "recount_stopped"
+            };
             #[cfg(test)]
-            stop("sent")?;
-            self.save_index(index, &mut report.stats)?;
+            if CRASHED.take() {
+                return Err(reason);
+            }
+            if !repair && result.is_err() {
+                return Err(reason);
+            }
+            // A later file's failure must not delay delivery of published counts.
+            if journal.done != before && Instant::now() < self.run.deadline {
+                let sent = window_upload::send(
+                    self.run,
+                    self.source,
+                    index,
+                    target,
+                    &mut Handed::default(),
+                    &mut report.stats,
+                    Some(journal),
+                );
+                #[cfg(test)]
+                stop("sent").map_err(|_| reason)?;
+                self.save_index(index, &mut report.stats)
+                    .map_err(|_| reason)?;
+                sent.ok_or(reason)?;
+                if report.stats.windows.contains_key("scope_failed") {
+                    return Err(reason);
+                }
+            }
+            result.map_err(|_| reason)?;
         }
-        result
+        Ok(())
     }
 
-    fn repair(
+    fn group(
         &self,
         journal: &mut Journal,
         index: &mut Index,
         target: &mut UploadTarget,
         report: &mut Report,
+        repair: bool,
     ) -> Result<(), ()> {
-        let keys = journal
+        let mut keys = journal
             .files
             .iter()
-            .filter(|(_, e)| e.behind.is_some())
+            .filter(|(_, e)| {
+                if repair {
+                    e.behind.is_some()
+                } else {
+                    e.behind.is_none() && e.ended.is_none()
+                }
+            })
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
-        index.last_window_ms = index
-            .last_window_ms
-            .max(journal.highest >> GENERATION_RANDOM_BITS);
+        let mut batch = Batch::default();
+        if !repair {
+            keys.sort_by_key(|key| {
+                (
+                    journal.files[key].posted_until.is_none(),
+                    self.pin(index, key).and_then(|(_, pin)| pin.scope.clone()),
+                )
+            });
+        }
         let mut owed = false;
-        let _meter = crate::start_token_meter::PassMeter::open();
         for key in &keys {
             let entry = &journal.files[key];
-            let Some(posted) = entry.posted_day else {
+            let posted = if repair { entry.posted_day } else { None };
+            if repair && posted.is_none() {
+                continue;
+            }
+            let Some(cut) = self.cut.or_else(|| {
+                let days = entry.posted_until?.checked_sub(posted?)?;
+                valid_days(days as u64).then(|| self.today - (days - 1))
+            }) else {
                 continue;
             };
-            let cut = match self.cut {
-                Some(day) => day,
-                None => {
-                    let Some(days) = entry
-                        .posted_until
-                        .and_then(|day| day.checked_sub(posted))
-                        .filter(|&days| valid_days(days as u64))
-                    else {
-                        continue;
-                    };
-                    self.today - (days - 1)
-                }
-            };
-            if entry.behind < Some(cut) {
+            if repair && entry.behind < Some(cut) {
                 journal.files.remove(key);
                 journal.save(&self.path, &mut report.stats)?;
                 continue;
             }
-            if entry.tries >= MAX_REPAIRS {
-                journal.end_repair(key, "stuck");
+            let (limit, end) = if repair {
+                (MAX_REPAIRS, "stuck")
+            } else {
+                (MAX_READS, "gave_up")
+            };
+            if entry.tries >= limit {
+                journal.end(key, end);
                 journal.save(&self.path, &mut report.stats)?;
                 continue;
             }
@@ -378,7 +430,11 @@ impl Pass<'_, '_> {
                 break;
             }
             let first = first_kept_day(target, cut, self.today).ok_or(())?;
-            let result = match self.check(index, key, entry, posted) {
+            let alone = entry.tries > 0;
+            if !repair && (alone || batch.separate(self.pin(index, key))) {
+                batch.flush(self, journal, target, report)?;
+            }
+            let result = match self.check(index, key, &journal.files[key], posted) {
                 Ok(ready) => {
                     if !owed {
                         self.owe(&keys, index, &mut report.stats)?;
@@ -396,7 +452,7 @@ impl Pass<'_, '_> {
                     let opened = match ready.open() {
                         Ok(opened) => opened,
                         Err(Held::Ended(reason)) => {
-                            journal.end_repair(key, reason);
+                            journal.end(key, reason);
                             journal.save(&self.path, &mut report.stats)?;
                             continue;
                         }
@@ -431,24 +487,31 @@ impl Pass<'_, '_> {
                 Err(Held::Wait) => continue,
                 Err(other) => Err(other),
             };
+            journal.active = None;
             match result {
+                Ok(new) if !repair => {
+                    batch.add(self, journal, target, report, (key.clone(), new))?;
+                    if alone {
+                        batch.flush(self, journal, target, report)?;
+                    }
+                    continue;
+                }
                 Ok(new) => {
                     self.sender
                         .swap(self.run, self.source, target, new, &mut report.stats)?;
                     journal.close(key);
                 }
-                Err(Held::Ended(reason)) => journal.end_repair(key, reason),
+                Err(Held::Ended(reason)) => journal.end(key, reason),
                 Err(Held::Wait | Held::Again) => {
-                    if journal.files[key].tries >= MAX_REPAIRS {
-                        journal.end_repair(key, "stuck");
+                    if journal.files[key].tries >= limit {
+                        journal.end(key, end);
                     }
                 }
             }
-            journal.active = None;
             journal.save(&self.path, &mut report.stats)?;
             #[cfg(test)]
             stop("closed")?;
         }
-        Ok(())
+        batch.flush(self, journal, target, report)
     }
 }

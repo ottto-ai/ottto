@@ -1,6 +1,7 @@
 //! Per-source recount journal, independent of the pin index so it survives a rollback.
 
 mod choose;
+mod post;
 mod turn;
 
 pub(in crate::context_composition::v2) use turn::NewCount;
@@ -361,12 +362,9 @@ pub(in crate::context_composition::v2) fn step(
             path,
         };
         journal.choose(&pass, &index, binding, &mut report);
-        if journal.save(&pass.path, &mut report.stats).is_ok() && journal.needs_repair() {
-            if pass
-                .process(&mut journal, &mut index, target, &mut report)
-                .is_err()
-            {
-                report.stats.count("repair_stopped", 1);
+        if journal.save(&pass.path, &mut report.stats).is_ok() {
+            if let Err(reason) = pass.process(&mut journal, &mut index, target, &mut report) {
+                report.stats.count(reason, 1);
             }
             run.clock.finish_source(&mut report.stats);
         }

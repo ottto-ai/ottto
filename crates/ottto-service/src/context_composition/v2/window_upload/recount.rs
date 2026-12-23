@@ -1,16 +1,22 @@
 //! Live server range and saved count checks for a session-day recount.
 
 use super::{
-    first_read, read_json, save_receipts, FirstRead, Gate, Index, Opened, Record, Run, Sender,
-    Source, SourceStats, UploadAck, UploadTarget,
+    ack_path, answers, batch, encode, first_read, heap, read_json, reserve, save_receipts, Answer,
+    FirstRead, Gate, Index, Opened, Receipt, Record, Reply, Run, Sender, Source, SourceStats,
+    UploadAck, UploadTarget, POST_BYTES,
 };
 use crate::context_composition::v2::harvest::recount::NewCount;
 use crate::context_composition::v2::scope::{load_manifest, scope_path, shard_id};
 use crate::context_composition::v2::KEEP_DAYS;
 use crate::context_counter::Day;
 use serde::{Deserialize, Serialize};
+use serde_json::{
+    value::{to_raw_value, RawValue},
+    Value,
+};
 use std::fs::{File, Metadata};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use time::OffsetDateTime;
 
 #[derive(PartialEq, Serialize, Deserialize)]
 pub(in crate::context_composition::v2) struct Binding {
@@ -106,8 +112,17 @@ impl Gate {
     pub(in crate::context_composition::v2) fn holds_posted(
         &self,
         record: Option<&Record>,
-        posted: Day,
+        repair: Option<Day>,
     ) -> bool {
+        let Some(posted) = repair else {
+            return record.is_some_and(|r| {
+                self.pending_day(r).is_some()
+                    || r.units
+                        .keys()
+                        .next_back()
+                        .is_some_and(|&d| d > self.day(&r.destination))
+            });
+        };
         let today = self.day(&self.current.destination);
         if record
             .and_then(|r| self.pending_day(r))
@@ -246,4 +261,187 @@ pub(super) fn next_wire(
         stats.record_ack(save_receipts(ack, file).map_err(|_| ())?);
     }
     Ok(previous.checked_add(1).ok_or(())?.max(generation))
+}
+
+const BODY_PIECES: usize = 500;
+const BODY_HELD: usize = 16 * 1024 * 1024;
+
+pub(in crate::context_composition::v2) struct Body {
+    header: Value,
+    overhead: usize,
+    marker: PathBuf,
+    wire: u64,
+    pieces: Vec<Box<RawValue>>,
+    held: usize,
+    units: usize,
+}
+
+pub(in crate::context_composition::v2) enum Outcome {
+    Applied,
+    Expired,
+    TooBig,
+    Retry,
+    Unknown,
+}
+
+impl Sender<'_> {
+    pub(in crate::context_composition::v2) fn replacement(
+        &self,
+        run: &Run,
+        source: Source,
+        machine: &str,
+        cut: Day,
+        new: &NewCount,
+        stats: &mut SourceStats,
+    ) -> Result<Body, ()> {
+        let mut header = self.body(run, source, machine).ok_or(())?;
+        let date = OffsetDateTime::from_unix_timestamp(i64::from(cut) * 86400).map_err(|_| ())?;
+        header["replaces_from"] = Value::from(date.date().to_string());
+        let id = &new.ready.scope;
+        let marker = scope_path(&run.state_dir, source, id).with_extension("committed");
+        let file = ack_path(&run.state_dir, source, id);
+        let ack = read_json::<UploadAck>(&file)?.unwrap_or_default();
+        let wire = next_wire(&marker, &file, &ack, new.ready.revision, stats)?;
+        Ok(Body {
+            overhead: header.to_string().len(),
+            header,
+            marker,
+            wire,
+            pieces: Vec::new(),
+            held: 0,
+            units: 0,
+        })
+    }
+}
+
+impl Body {
+    // Stage a whole file or leave the previous batch intact.
+    pub(in crate::context_composition::v2) fn push(
+        &mut self,
+        sender: &Sender,
+        new: &mut NewCount,
+        stats: &mut SourceStats,
+    ) -> Option<usize> {
+        let held = self.held.checked_add(heap(&new.state.counts))?;
+        if held > BODY_HELD {
+            return None;
+        }
+        let r = new.state.counts.last_mut()?;
+        r.apply_labels(sender.gate);
+        let cache = sender.gate.cache_enabled();
+        let mut packed = Vec::new();
+        let mut bytes = self.overhead;
+        let mut nulled = 0;
+        for (revision, sums) in r.units.values() {
+            if !(1..=self.wire).contains(revision) || self.wire > i64::MAX as u64 {
+                return None;
+            }
+            let receipt = sender.receipt(
+                r,
+                &new.ready.path,
+                *revision,
+                self.wire,
+                &Receipt::default(),
+                (true, cache),
+            );
+            let (hidden, pieces) = receipt
+                .pieces(r, sums, &new.ready.key, &new.ready.info)
+                .ok()?;
+            nulled += hidden;
+            for piece in pieces {
+                if self.pieces.len() + packed.len() >= BODY_PIECES {
+                    return None;
+                }
+                let raw = to_raw_value(&piece).ok()?;
+                bytes += raw.get().len() + usize::from(!packed.is_empty());
+                if bytes > POST_BYTES {
+                    return None;
+                }
+                packed.push(raw);
+            }
+        }
+        let lengths = self.pieces.iter().chain(&packed).map(|p| p.get().len());
+        if batch(lengths, self.overhead) != self.pieces.len() + packed.len() {
+            return None;
+        }
+        self.held = held;
+        self.units += r.units.len();
+        stats.count("nulled", nulled);
+        let count = packed.len();
+        self.pieces.extend(packed);
+        Some(count)
+    }
+
+    pub(in crate::context_composition::v2) fn post(
+        self,
+        sender: &Sender,
+        (run, source): (&Run, Source),
+        target: &mut UploadTarget,
+        counts: &[usize],
+        stats: &mut SourceStats,
+        mark: impl FnOnce(&mut SourceStats) -> Result<(), ()>,
+    ) -> Result<Option<Vec<Outcome>>, ()> {
+        let mut header = self.header;
+        let n = self.pieces.len();
+        let units = self
+            .pieces
+            .into_iter()
+            .map(|p| serde_json::json!(p))
+            .collect();
+        let bytes = encode(&mut header, units, true).ok_or(())?;
+        drop(header);
+        if bytes.len() > POST_BYTES {
+            return Ok(None);
+        }
+        let reply = sender
+            .admitted(run, source, target, |target| {
+                reserve(&self.marker, self.wire, stats)?;
+                mark(stats)?;
+                Ok::<_, ()>(target.post_windows(&bytes, 1, self.units, n, stats))
+            })
+            .ok_or_else(|| stats.count("fenced", 1))??;
+        #[cfg(test)]
+        super::tests::recount::stop("answer")?;
+        let mut outcomes = Vec::new();
+        match reply {
+            Ok(Reply::Answers(words)) => {
+                if let Some(valid) = answers(&words, n) {
+                    for word in words {
+                        stats.count(&word, 1);
+                    }
+                    let mut rest = valid.as_slice();
+                    for &count in counts {
+                        let (file, tail) = rest.split_at(count);
+                        rest = tail;
+                        outcomes.push(if file.iter().all(|a| *a == Answer::Final) {
+                            Outcome::Expired
+                        } else if file
+                            .iter()
+                            .all(|a| matches!(a, Answer::Accepted | Answer::Final))
+                        {
+                            Outcome::Applied
+                        } else if file.contains(&Answer::Accepted) {
+                            // Contradictory words cannot prove that nothing landed.
+                            Outcome::Unknown
+                        } else {
+                            Outcome::Retry
+                        });
+                    }
+                }
+            }
+            Ok(Reply::Refused(reason)) => {
+                stats.count("refused", 1);
+                for _ in counts {
+                    outcomes.push(match reason {
+                        Refusal::TooLarge if counts.len() == 1 => Outcome::TooBig,
+                        Refusal::Body | Refusal::TooLarge => Outcome::Retry,
+                        Refusal::Login => Outcome::Unknown,
+                    });
+                }
+            }
+            Err(_) => {}
+        }
+        outcomes.resize_with(counts.len(), || Outcome::Unknown);
+        Ok(Some(outcomes))
+    }
 }

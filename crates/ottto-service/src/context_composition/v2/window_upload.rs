@@ -1539,6 +1539,10 @@ pub(super) fn as_saved(ack: &mut UploadAck) {
 pub(super) type MaskStamp = (String, Option<i128>, Option<i64>);
 
 impl Gate {
+    fn cache_enabled(&self) -> bool {
+        self.claude && self.fresh_hint && self.current.skills_cache
+    }
+
     fn by_column(&self) -> bool {
         self.fresh_hint && self.current.token_types
     }
@@ -2155,7 +2159,7 @@ impl Projections {
             }
             // A reply crossing midnight can leave only type totals on its
             // last day. Never send an empty replacement in a narrower layout.
-            let skills_cache = gate.claude && gate.fresh_hint && gate.current.skills_cache;
+            let skills_cache = gate.cache_enabled();
             let sends_cache = skills_cache && sums.cache_counted && !sums.cache.is_empty();
             if !typed && !sums.types.is_empty() && !sums.has_ordinary_counts() && !sends_cache {
                 // A later hint can enable these totals only under matching rules.

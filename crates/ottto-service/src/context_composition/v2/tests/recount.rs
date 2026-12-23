@@ -697,7 +697,10 @@ impl Case {
         let key = index.files.keys().next().unwrap().clone();
         let journal = env.state.join(format!("recount-{}.json", source.label()));
         fs::remove_file(&journal).unwrap();
+        // Select without starting a read. Repair cases supply an earlier lost post.
+        server.seconds = 300;
         server.step(&env, source, None, &mut None).unwrap();
+        server.seconds = 600;
         let selected = fs::read_to_string(&journal).unwrap();
         assert!(!selected.contains(&key));
         assert!(selected.contains(&window_upload::file_key(&key)));
