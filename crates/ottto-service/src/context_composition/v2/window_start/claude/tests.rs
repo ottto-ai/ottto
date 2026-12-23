@@ -519,3 +519,13 @@ fn hooks_at_headers() {
         );
     });
 }
+
+/// [behaviour] An earlier partial match cannot hide the first complete block.
+#[test]
+fn repeated_block_prefix() {
+    let prefix = "a".repeat(31);
+    let block = format!("{prefix}éx");
+    let text = format!("{prefix}éy{block}{block}");
+    assert_eq!(find_block(&text, &block), Some(block.len()));
+    assert_eq!(find_block(&text, ""), None);
+}

@@ -738,14 +738,20 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     /// between them are `other`. With no file found the block is one part.
     fn instructions(&mut self, text: &str, fields: &Value) -> Option<()> {
         let find = |from: usize, needle: &str| {
-            let at = text[from..].find(needle).filter(|_| !needle.is_empty())?;
+            let at = find_block(&text[from..], needle)?;
             Some((from + at, from + at + needle.len()))
         };
         let mut ends = Vec::new();
         let mut from = 0;
         for file in fields["files"].as_array().into_iter().flatten() {
             let content = file["content"].as_str().unwrap_or("");
-            let Some((at, end)) = find(from, content).or_else(|| find(from, content.trim())) else {
+            let Some((at, end)) = find(from, content).or_else(|| {
+                let trimmed = content.trim();
+                if trimmed.len() == content.len() {
+                    return None;
+                }
+                find(from, trimmed)
+            }) else {
                 continue;
             };
             let key = if file["type"] == "AutoMem" {
@@ -843,8 +849,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             .collect();
         let mut cuts: Vec<(usize, usize, &str)> = added
             .iter()
-            .filter(|(block, _)| !block.is_empty())
-            .filter_map(|(block, name)| Some((text.find(block)?, *name, block.len())))
+            .filter_map(|(block, name)| Some((find_block(text, block)?, *name, block.len())))
             .map(|(at, name, len)| (at, at + len, name))
             .collect();
         if cuts.is_empty() || cuts.len() != added.len() {
@@ -922,6 +927,21 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             Some((last, total)) if *last == key => *total += weight,
             _ => self.parts.push(key, weight),
         }
+    }
+}
+
+/// A long block usually starts at the first occurrence of its opening
+/// bytes. Avoid preprocessing the whole needle unless that prefix repeats.
+fn find_block(text: &str, block: &str) -> Option<usize> {
+    if block.is_empty() {
+        return None;
+    }
+    let prefix = &block[..block.floor_char_boundary(32)];
+    let at = text.find(prefix)?;
+    if text[at..].starts_with(block) {
+        Some(at)
+    } else {
+        text.find(block)
     }
 }
 
