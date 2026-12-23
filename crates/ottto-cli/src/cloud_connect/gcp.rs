@@ -308,7 +308,7 @@ pub(super) fn connect(
         observed_aws_account_id: None,
         gcp_target: Some(target.clone()),
     };
-    let mut attempt = call(invocation, deadline, |timeout_ms| {
+    let attempt = call(invocation, deadline, |timeout_ms| {
         Command::CloudConnectEnsure {
             body: body.clone(),
             timeout_ms,
@@ -428,23 +428,37 @@ pub(super) fn connect(
         ];
         target_flags(&mut argv, args.table.as_deref(), &args.metrics_project);
         progress(invocation, "setup_running", json!({"attempt_id":id}));
-        runner.run(&work, &argv, deadline, &mut result.choices)?;
-        let output = work.result()?;
-        check_setup(&output, &expect, result)?;
-        let body = CloudConnectSubmit::Gcp {
-            input_revision: revision,
-            request_id: new_request_id()?,
-            gcp_result: Box::new(output),
-            expect: expect.clone(),
+        // From the first Google write, even a lost submit reply needs a way to
+        // settle this attempt. Only a settled cancel can authorize undo.
+        let apply_and_wait = |result: &mut ResultState| {
+            runner.run(&work, &argv, deadline, &mut result.choices)?;
+            let output = work.result()?;
+            check_setup(&output, &expect, result)?;
+            let body = CloudConnectSubmit::Gcp {
+                input_revision: revision,
+                request_id: new_request_id()?,
+                gcp_result: Box::new(output),
+                expect: expect.clone(),
+            };
+            let submitted = call(invocation, deadline, |timeout_ms| {
+                Command::CloudConnectSubmit {
+                    attempt_id: id.clone(),
+                    body: body.clone(),
+                    timeout_ms,
+                }
+            })?;
+            progress(invocation, "submitted", json!({"attempt_id":id}));
+            drop(work);
+            drop(lock);
+            poll(invocation, deadline, result, submitted, &id, &expect)
         };
-        attempt = call(invocation, deadline, |timeout_ms| {
-            Command::CloudConnectSubmit {
-                attempt_id: id.clone(),
-                body: body.clone(),
-                timeout_ms,
+        return apply_and_wait(result).map_err(|mut error| {
+            if result.cleanup.is_none() {
+                result.cleanup = Some(unverified_cleanup(&id, invocation.output_mode));
             }
-        })?;
-        progress(invocation, "submitted", json!({"attempt_id":id}));
+            error.message = format!("{} Google access may already exist.", error.message).into();
+            error
+        });
     }
     poll(invocation, deadline, result, attempt, &id, &expect)
 }
@@ -486,25 +500,30 @@ pub(super) fn cleanup(value: &Value, reply: Reply, mode: OutputMode) -> Option<V
     if !cloud_uuid(id) {
         return None;
     }
-    let mut argv: Vec<String> = ["ottto", "cloud", "cancel", "--attempt", id]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
     match reply {
         Reply::Settled => {
             let data = settled(value, id)?;
+            let mut argv = cancel_argv(id);
             argv.push("--undo".into());
             super::add_output_flags(&mut argv, mode);
             Some(json!({"verified":true,"view":data.view,"argv":argv}))
         }
         Reply::Read if !terminal(value) => None,
-        _ => {
-            super::add_output_flags(&mut argv, mode);
-            Some(
-                json!({"verified":false,"message":"Confirm this setup ended without saving before removing Google Cloud access.","settle_argv":argv}),
-            )
-        }
+        _ => Some(unverified_cleanup(id, mode)),
     }
+}
+
+fn cancel_argv(id: &str) -> Vec<String> {
+    ["ottto", "cloud", "cancel", "--attempt", id]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn unverified_cleanup(id: &str, mode: OutputMode) -> Value {
+    let mut argv = cancel_argv(id);
+    super::add_output_flags(&mut argv, mode);
+    json!({"verified":false,"message":"Confirm this setup ended without saving before removing Google Cloud access.","settle_argv":argv})
 }
 
 pub(super) fn undo(value: &Value, id: &str, mode: OutputMode) -> Result<(), Failure> {

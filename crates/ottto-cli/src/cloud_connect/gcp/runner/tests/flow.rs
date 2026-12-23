@@ -30,6 +30,20 @@ Stopped: Could not verify ownership.' >&2
     ;;
   *)
     echo apply >> "$HOME/events"
+    case "$(cat "$HOME/case")" in
+      fail5|human5)
+        echo 'Stopped: Grant failed.
+Stopped part way. To undo what was created, run:
+  bash forbidden' >&2
+        exit 5 ;;
+      fail6)
+        echo 'Stopped: View differs. Start a new connection. Check access first.
+Remove by hand after verifying the resources belong to this setup.
+  Delete only the verified view.' >&2
+        exit 6 ;;
+      bad-result) echo '{}' > result.json; exit 0 ;;
+      interrupt) kill -INT "$PPID"; exit 5 ;;
+    esac
     echo '{"project_id":"my-test","project_number":"123","pool_id":"ottto-abcdefgh","provider_id":"ottto-aws-abcdefgh","billing_export_table":"my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC","location":"EU","script_version":"v4","billing_view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_requested":[],"metrics_effective":[]}' > result.json
     ;;
 esac
@@ -78,6 +92,9 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
             }
             "cloud_connect_status" => json!({"source":"vertex","attempt_id":ID,
                 "state":if case=="poll" {"cli_approval"} else {"cli_pending"},"input_revision":1}),
+            "cloud_connect_submit" if case == "refused" => json!({"cloud_error":{
+                "code":"attempt_not_open","message":"The attempt ended.","next_action":"restart"
+            }}),
             "cloud_connect_submit" | "cloud_connect_poll" => json!({"source":"vertex",
                 "attempt_id":ID,"state":"saved","older_access_instructions":WARNING}),
             "cloud_connect_cancel" => json!({"source":"vertex","state":"cancelled","attempt_id":ID,
@@ -130,7 +147,7 @@ fn invoke(case: &str) {
                 TABLE,
             ]);
         }
-        if case == "apply" {
+        if matches!(case, "apply" | "human5") {
             invocation.output_mode = OutputMode::Human;
         }
     }
@@ -151,6 +168,7 @@ fn exercise(case: &str, expected: &[&str]) -> String {
             .unwrap();
     }
     drop(home.file("events").unwrap());
+    fs::write(home.0.join("case"), case).unwrap();
     let path = home.0.join("socket");
     let listener = UnixListener::bind(&path).unwrap();
     let dir = home.0.clone();
@@ -221,19 +239,61 @@ fn vertex_command_flow() {
         ],
     ));
     assert_eq!(old["next_action"], "set_up_on_mac");
-    let human = exercise(
+    assert!(old["cleanup"].is_null());
+    let through_submit = [
+        "cloud_status",
+        "discover",
+        "cloud_connect_ensure",
+        "cloud_status",
+        "cloud_connect_status",
         "apply",
-        &[
-            "cloud_status",
-            "discover",
-            "cloud_connect_ensure",
-            "cloud_status",
-            "cloud_connect_status",
-            "apply",
-            "cloud_connect_submit",
-        ],
-    );
+        "cloud_connect_submit",
+    ];
+    let through_apply = &through_submit[..6];
+    let human = exercise("apply", &through_submit);
     assert!(human.lines().any(|line| line == WARNING), "{human}");
+    assert!(!human.contains("ottto cloud cancel"));
+
+    let warning = "Google access may already exist.";
+    let human = exercise("human5", through_apply);
+    assert!(human.contains(warning));
+    assert!(human.contains(&format!("ottto cloud cancel --attempt {ID}")));
+    assert!(!human.contains("--undo"));
+    for (case, code, action) in [
+        ("fail5", "gcp_setup_failed", "run_again"),
+        ("fail6", "gcp_setup_refused", "restart"),
+        ("bad-result", "gcp_setup_failed", "run_again"),
+        ("interrupt", "gcp_setup_interrupted", "run_again"),
+        ("refused", "attempt_not_open", "restart"),
+    ] {
+        let events = if case == "refused" {
+            &through_submit[..]
+        } else {
+            through_apply
+        };
+        let failed = payload(&exercise(case, events));
+        assert_eq!(failed["code"], code, "{failed}");
+        assert_eq!(failed["next_action"], action);
+        assert!(failed["message"].as_str().unwrap().contains(warning));
+        assert_eq!(failed["cleanup"]["verified"], false);
+        assert!(failed["cleanup"]["argv"].is_null());
+        assert_eq!(
+            failed["cleanup"]["settle_argv"],
+            json!(["ottto", "cloud", "cancel", "--attempt", ID, "--json"])
+        );
+        let resume = failed["resume"]["argv"].as_array().unwrap();
+        assert_eq!(resume.contains(&json!("--restart")), action == "restart");
+        assert_eq!(
+            resume.contains(&json!(format!("--attempt={ID}"))),
+            action == "run_again"
+        );
+        if case == "fail6" {
+            assert!(failed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Delete only the verified view."));
+        }
+    }
 
     let undo = payload(&exercise("undo", &["cloud_connect_cancel", "undo"]));
     assert_eq!(undo["code"], "gcp_setup_refused");

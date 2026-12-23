@@ -93,10 +93,12 @@ permission and any requested monitoring grants. Ask for separate confirmation
 and wait for it. Never run undo automatically.
 
 The CLI checks the export before making changes. It creates access before
-the Touch ID prompt. Cancelling leaves the Google resources in place.
+the Touch ID prompt. If setup stops after changes begin, Google access may
+already exist. To abandon the attempt, run the printed cancel command
+(`cleanup.settle_argv` in JSON). Cancelling leaves the Google resources in place.
 Only use the undo command printed by a settled cancel reply. It repeats
 the check before removing anything. A restart may print a separate cancel
-command for the previous attempt. If undo cannot verify ownership, follow
+command for the previous attempt. If setup or undo cannot verify ownership, follow
 the manual removal instructions in `reason` only after verifying the resources.
 If a network error interrupted undo, you can try undo again.
 

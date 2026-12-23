@@ -385,12 +385,6 @@ impl Runner {
             let mut error = failure(status.code(), &lines, choices);
             if status.code() == Some(6) && cmd.get_args().any(|arg| arg == "--undo") {
                 error.next_action = "none".into();
-                if let Some(start) = lines
-                    .iter()
-                    .position(|line| line.starts_with("Remove by hand "))
-                {
-                    error.reason = Some(lines[start..].join("\n").into());
-                }
             }
             return Err(error);
         }
@@ -439,7 +433,12 @@ fn failure(exit: Option<i32>, lines: &[String], choices: &mut Vec<String>) -> Fa
         Some(5) => ("gcp_setup_failed", "run_again"),
         Some(6) => (
             "gcp_setup_refused",
-            if reason.contains("standard Google Cloud billing export") {
+            if lines
+                .iter()
+                .any(|line| line.contains("Start a new connection."))
+            {
+                "restart"
+            } else if reason.contains("standard Google Cloud billing export") {
                 "use_web"
             } else {
                 "run_again"
@@ -455,7 +454,12 @@ fn failure(exit: Option<i32>, lines: &[String], choices: &mut Vec<String>) -> Fa
         .map(String::as_str)
         .filter(|line| line.starts_with("Could not remove the Monitoring binding for "))
         .collect();
-    if !unresolved.is_empty() {
+    if let Some(start) = lines
+        .iter()
+        .position(|line| line.starts_with("Remove by hand "))
+    {
+        error.reason = Some(lines[start..].join("\n").into());
+    } else if !unresolved.is_empty() {
         error.reason = Some(unresolved.join("\n").into());
     }
     error
