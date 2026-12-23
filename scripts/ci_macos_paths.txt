@@ -65,6 +65,8 @@ crates/ottto-service/src/command_env*
 crates/ottto-service/src/claude_desktop*
 crates/ottto-service/src/agent_status/claude/desktop*
 crates/ottto-service/src/mcp_inventory/managed_policy*
+crates/ottto-service/src/agent_configs/detection*
+crates/ottto-service/src/snapshots/sources/claude/desktop_titles*
 
 # Sockets, network changes, processes and power.
 crates/ottto-service/src/unix_socket*

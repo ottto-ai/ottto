@@ -11,16 +11,15 @@ needed first when the diff from --base to --head
   depends on heap layout, or is a test in scripts/ci_macos_runtime_tests.txt, or
 - changes a declaration in a file whose type sizes are asserted only on macOS.
 
-Prints every reason, then `needed=true` or `needed=false` (also appended to
-$GITHUB_OUTPUT when set). Any error exits 1 without an answer. The workflow
-skips the Mac only on a successful, explicit `needed=false`.
+Prints every reason, then `needed=true` or `needed=false` as the last line. Any
+error exits 1 without an answer. The workflow skips the Mac only on a
+successful, explicit `needed=false`.
 """
 
 from __future__ import annotations
 
 import argparse
 from fnmatch import fnmatchcase
-import os
 from pathlib import Path
 import re
 import sys
@@ -35,6 +34,7 @@ NATIVE = re.compile(
     r"target_os|target_vendor|launchctl|launchd|LaunchAgent|LaunchDaemon|\bxpc|"
     r"keychain|/usr/bin/security\b|codesign|fsevent|\bnotify::|IOKit|proc_pid|\bmach_|\bobjc|"
     r"getxattr|setxattr|F_FULLFSYNC|NSWorkspace|/opt/homebrew|/usr/libexec|/System/|Library/|"
+    r"\"Library\"|Application Support|"
     r"\"/?Applications\b|\.app/",
     re.IGNORECASE,
 )
@@ -169,11 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"macOS: {why}")
     if len(found) > 40:
         print(f"... and {len(found) - 40} more")
-    answer = f"needed={'true' if found else 'false'}"
-    print(answer)
-    if output := os.environ.get("GITHUB_OUTPUT"):
-        with open(output, "a", encoding="utf-8") as stream:
-            stream.write(answer + "\n")
+    print(f"needed={'true' if found else 'false'}")
     return 0
 
 

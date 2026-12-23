@@ -3,13 +3,11 @@
 import contextlib
 import io
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
-from unittest import mock
 
 import ci_mac_needed as needed
 import mac_batch
@@ -91,6 +89,9 @@ class DecisionTests(unittest.TestCase):
         self.write(SHARED, BASE.replace("    1\n", '    run("launchctl")\n'))
         self.assertIn("launchctl", " ".join(self.reasons()))
         self.git("checkout", "-q", self.base)
+        self.write(SHARED, BASE.replace("    1\n", '    home.join("Library").join("Logs")\n'))
+        self.assertIn("Library", " ".join(self.reasons()))
+        self.git("checkout", "-q", self.base)
         self.write(SHARED, BASE.replace("use std::fs;\n", 'use std::fs;\n#[cfg(target_os = "macos")]\nuse std::io;\n'))
         self.assertTrue(self.reasons())
 
@@ -157,21 +158,19 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(self.reasons(before), [])
 
     def test_errors_give_no_answer(self):
-        output = self.root / "output"
         for base, head in ((self.base, self.base), (self.base, "0" * 40), ("main", self.base)):
-            with self.subTest(base=base, head=head), mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
-                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            with self.subTest(base=base, head=head), contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(
                     needed.main(["--base", base, "--head", head, "--repo-dir", str(self.root)]), 1)
-        self.assertFalse(output.exists())
+            self.assertEqual(out.getvalue(), "")
 
-    def test_answer_reaches_the_workflow(self):
+    def test_the_answer_is_the_last_line(self):
         self.write("docs/guide.md", "two\n")
         head = self.commit()
-        output = self.root / "output"
-        with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output)), contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(needed.main(["--base", self.base, "--head", head, "--repo-dir", str(self.root)]), 0)
-        self.assertEqual(output.read_text(), "needed=false\n")
+        self.assertEqual(out.getvalue(), "needed=false\n")
 
 
 class PathListTests(unittest.TestCase):
@@ -240,6 +239,9 @@ class WorkflowTests(unittest.TestCase):
         jobs = self.main["jobs"]
         decision = self.ci["jobs"]["mac-needed"]
         self.assertIs(decision["continue-on-error"], True)
+        # The answer is the step's last command, so a failed step leaves none.
+        self.assertTrue(decision["steps"][-1]["run"].rstrip().endswith('>> "$GITHUB_OUTPUT"'))
+        self.assertEqual(decision["steps"][-1]["run"].count("GITHUB_OUTPUT"), 1)
         for number in (2, 3, 4):
             job, before = jobs[f"mac-{number}"], f"mac-{number - 1}"
             self.assertEqual(job["needs"], ["plan", before])

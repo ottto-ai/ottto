@@ -108,7 +108,10 @@ jobs:
           set -euo pipefail
           [ "$QUEUE_HEAD" = "$GITHUB_SHA" ]
           git merge-base --is-ancestor "$QUEUE_BASE" "$QUEUE_HEAD"
-          python3 scripts/ci_mac_needed.py --base "$QUEUE_BASE" --head "$QUEUE_HEAD" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci_mac_needed.py --base "$QUEUE_BASE" --head "$QUEUE_HEAD" > "$RUNNER_TEMP/decision"
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/decision"
+          # Last, so that no failed step can leave an answer behind.
+          tail -n 1 "$RUNNER_TEMP/decision" | grep -xE 'needed=(true|false)' >> "$GITHUB_OUTPUT"
 
   rust-macos:
     name: Rust contracts (macOS)
