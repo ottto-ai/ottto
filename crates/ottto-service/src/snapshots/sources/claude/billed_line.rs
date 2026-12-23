@@ -60,4 +60,49 @@ mod tests {
         assert_ne!(a.reply, read("b", json!([one])).unwrap().reply);
         assert!(read("a", json!([one, one])).is_none());
     }
+
+    // An advisor's call ran on another model and has a cost row of its own.
+    // The reply's own call is the request its items belong to.
+    #[test]
+    fn an_advisor_part_leaves_the_replys_own_call_as_the_charge() {
+        let own = json!({"type":"message","input_tokens":3,"cache_read_input_tokens":5,
+            "cache_creation":{"ephemeral_1h_input_tokens":7,"ephemeral_5m_input_tokens":2},
+            "output_tokens":9});
+        let advisor = json!({"type":"advisor_message","model":"claude-opus-4-8",
+            "input_tokens":11,"cache_read_input_tokens":13,"output_tokens":17});
+        // The top level states the reply's own calls and never the advisor's.
+        let usage = |calls: u64| {
+            let mut entries: Vec<Value> = (0..calls).map(|_| own.clone()).collect();
+            entries.push(advisor.clone());
+            json!({"input_tokens":3 * calls,"cache_read_input_tokens":5 * calls,
+                "cache_creation":{"ephemeral_1h_input_tokens":7 * calls,
+                    "ephemeral_5m_input_tokens":2 * calls},
+                "output_tokens":9 * calls,"iterations":entries})
+        };
+        let cost = |of: &Value| {
+            let record = json!({"message":{"id":"m","usage":of},"requestId":"a"});
+            let cost = claude_code_delta_usage(&record).unwrap();
+            let types = [
+                cost.cache_read_tokens,
+                cost.cache_creation_1h_tokens,
+                cost.cache_creation_5m_tokens,
+                cost.input_tokens,
+            ];
+            (types, cost.output_tokens)
+        };
+        let one = usage(1);
+        let line = claude_charged_line(Some("m"), Some("a"), one.clone()).unwrap();
+        assert_eq!((line.types, line.output), ([5, 7, 2, 3], 9));
+        assert_eq!((line.types, line.output), cost(&one));
+        let rows = super::super::line::claude_code_advisor_usage(&one);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "claude-opus-4-8");
+        let row = &rows[0].usage;
+        assert_eq!((row.input_tokens, row.cache_read_tokens), (11, 13));
+        // Several calls of the reply's own model in one record: cost keeps
+        // their sum, and no single prompt has that size.
+        let two = usage(2);
+        assert_eq!(cost(&two), ([10, 14, 4, 6], 18));
+        assert!(claude_charged_line(Some("m"), Some("a"), two).is_none());
+    }
 }
