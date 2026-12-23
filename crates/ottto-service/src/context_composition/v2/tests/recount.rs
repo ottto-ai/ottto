@@ -866,7 +866,7 @@ fn three_failed_repairs_end_as_stuck() {
     c.behind();
     for attempt in 1..=3 {
         file::CUT_AFTER_LINES.set(Some(1));
-        harvest::recount::CRASH_AT.set(Some("read"));
+        window_upload::tests::recount::CRASH_AT.set(Some("read"));
         assert!(c.step().contains("repair_stopped"));
         assert_eq!(file::CUT_AFTER_LINES.get(), None);
         if attempt == 1 {
@@ -995,9 +995,9 @@ fn a_stop_at_each_repair_write_keeps_the_duty_to_send() {
     ] {
         let mut c = Case::new("recount-stop");
         c.behind();
-        harvest::recount::CRASH_AT.set(Some(point));
+        window_upload::tests::recount::CRASH_AT.set(Some(point));
         assert!(c.step().contains("repair_stopped"));
-        assert_eq!(harvest::recount::CRASH_AT.get(), None);
+        assert_eq!(window_upload::tests::recount::CRASH_AT.get(), None);
         let published = matches!(point, "manifest" | "closed" | "sent");
         let generation = c.generation();
         assert_eq!(generation > c.posted, published);
@@ -1286,5 +1286,50 @@ fn one_unreadable_manifest_does_not_block_another_repair() {
     assert!(c.step().contains("repaired=1"));
     assert_eq!(c.saved()["files"][&other]["tries"], 0);
     assert!(c.generation() > c.posted);
+    c.env.cleanup();
+}
+
+#[test]
+fn a_later_denial_still_sends_the_first_repair() {
+    let mut c = Case::new("recount-later");
+    c.behind();
+    // Give the second pin the same prefix but no units awaiting delivery.
+    let mut scope = c.env.scope(SOURCE);
+    let path = scope_path(&c.env.state, SOURCE, &scope.scope_id);
+    let mut cp = scope.files[&c.key].clone();
+    let mut record = json!(cp.parse.counts[0]);
+    record["units"] = json!({});
+    record["generation"] = json!(c.live - 1);
+    cp.parse.counts = vec![serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap()];
+    let other = "other.jsonl";
+    let mut index = read_index(&c.env.state, SOURCE);
+    index
+        .files
+        .insert(other.into(), index.files[&c.key].clone());
+    checkpoint::write_json(&harvest::index_path(&c.env.state, SOURCE), &index).unwrap();
+    let shard = scope::shard_id(other);
+    if shard != scope::shard_id(&c.key) {
+        scope.files.clear();
+    }
+    scope.files.insert(other.into(), cp);
+    let generation = scope.begin_masks(&path).unwrap();
+    scope
+        .save_shard(&path, shard, generation, |_, _| {})
+        .unwrap();
+    scope
+        .publish_masks(&path, SOURCE, generation, &mut 0)
+        .unwrap();
+    c.change(|j, k| {
+        let mut entry = j["files"][k].clone();
+        entry["live"] = json!(c.live - 1);
+        j["files"][window_upload::file_key(other)] = entry;
+    });
+    c.server.checks.set(0);
+    c.server.deny_at = Some(4);
+    let line = c.step();
+    assert!(line.contains("repair_stopped"));
+    assert!(line.contains("repaired=1"));
+    assert_eq!(c.server.posts.len(), 1);
+    assert!(c.server.generation > c.posted);
     c.env.cleanup();
 }

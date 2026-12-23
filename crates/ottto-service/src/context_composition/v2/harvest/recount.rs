@@ -11,6 +11,8 @@ use super::super::scope::{load_manifest, scope_path, shard_id, Handed, ShardRef}
 use super::super::upload::UploadTarget;
 use super::super::upload::{ack_path, UploadAck};
 use super::super::window_upload::recount::{kept_days, swapped, valid_days};
+#[cfg(test)]
+use super::super::window_upload::tests::recount::{stop, CRASHED};
 use super::super::window_upload::{self, next_generation, FirstRead, Opened, Sender};
 use super::super::window_upload::{absent, Gate, GENERATION_RANDOM_BITS};
 use super::super::STATE_SCHEMA;
@@ -642,21 +644,6 @@ pub(in crate::context_composition::v2) fn step(
 const MAX_REPAIRS: u8 = 3;
 const LAST_START: Duration = Duration::from_secs(5 * 60);
 
-#[cfg(test)]
-thread_local! {
-    pub(in crate::context_composition::v2) static CRASH_AT: std::cell::Cell<Option<&'static str>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(in crate::context_composition::v2) fn stop(point: &str) -> Result<(), ()> {
-    if CRASH_AT.get() == Some(point) {
-        CRASH_AT.set(None);
-        return Err(());
-    }
-    Ok(())
-}
-
 struct Repairs<'a, 'r> {
     pins: BTreeMap<String, String>,
     run: &'a Run<'r>,
@@ -972,6 +959,37 @@ impl Repairs<'_, '_> {
         target: &mut UploadTarget,
         report: &mut Report,
     ) -> Result<(), ()> {
+        let before = journal.repaired;
+        let result = self.repair(journal, index, target, report);
+        #[cfg(test)]
+        if CRASHED.take() {
+            return Err(());
+        }
+        // A later file's failure must not delay delivery of published counts.
+        if journal.repaired != before && Instant::now() < self.run.deadline {
+            window_upload::send(
+                self.run,
+                self.source,
+                index,
+                target,
+                &mut Handed::default(),
+                &mut report.stats,
+                Some(journal),
+            );
+            #[cfg(test)]
+            stop("sent")?;
+            self.save_index(index, &mut report.stats)?;
+        }
+        result
+    }
+
+    fn repair(
+        &self,
+        journal: &mut Journal,
+        index: &mut Index,
+        target: &mut UploadTarget,
+        report: &mut Report,
+    ) -> Result<(), ()> {
         let keys = journal
             .files
             .iter()
@@ -984,8 +1002,7 @@ impl Repairs<'_, '_> {
             .last_window_ms
             .max(journal.highest >> GENERATION_RANDOM_BITS);
         let mut owed = false;
-        let mut swapped = false;
-        let meter = crate::start_token_meter::PassMeter::open();
+        let _meter = crate::start_token_meter::PassMeter::open();
         for key in &keys {
             let entry = &journal.files[key];
             let Some(posted) = entry.posted_day else {
@@ -1080,7 +1097,6 @@ impl Repairs<'_, '_> {
                 Ok(new) => {
                     sender.swap(self.run, self.source, target, new, &mut report.stats)?;
                     journal.close(key);
-                    swapped = true;
                 }
                 Err(Held::Ended(reason)) => journal.end_repair(key, reason, self.today),
                 Err(Held::Wait | Held::Again) => {
@@ -1093,21 +1109,6 @@ impl Repairs<'_, '_> {
             journal.save_selection(&self.path, &mut report.stats)?;
             #[cfg(test)]
             stop("closed")?;
-        }
-        drop(meter);
-        if swapped && Instant::now() < self.run.deadline {
-            window_upload::send(
-                self.run,
-                self.source,
-                index,
-                target,
-                &mut Handed::default(),
-                &mut report.stats,
-                Some(journal),
-            );
-            #[cfg(test)]
-            stop("sent")?;
-            self.save_index(index, &mut report.stats)?;
         }
         Ok(())
     }

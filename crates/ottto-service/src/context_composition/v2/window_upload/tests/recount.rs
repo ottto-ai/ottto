@@ -24,3 +24,18 @@ pub(in crate::context_composition::v2) fn split_day(record: &mut super::Record, 
     *revision += 1;
     *sums = rows;
 }
+
+thread_local! {
+    pub(in crate::context_composition::v2) static CRASHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(in crate::context_composition::v2) static CRASH_AT: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::context_composition::v2) fn stop(point: &str) -> Result<(), ()> {
+    if CRASH_AT.get() == Some(point) {
+        CRASH_AT.set(None);
+        CRASHED.set(point != "sent");
+        return Err(());
+    }
+    Ok(())
+}

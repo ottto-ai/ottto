@@ -193,10 +193,10 @@ impl Sender<'_> {
             .save_shard(&path, shard, generation, stats.shard_write(true))
             .map_err(|_| ())?;
         #[cfg(test)]
-        crate::context_composition::v2::harvest::recount::stop("shard")?;
+        super::tests::recount::stop("shard")?;
         scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
         #[cfg(test)]
-        crate::context_composition::v2::harvest::recount::stop("manifest")?;
+        super::tests::recount::stop("manifest")?;
         Ok(())
     }
 }
