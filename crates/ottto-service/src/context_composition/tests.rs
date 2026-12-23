@@ -1,12 +1,15 @@
 //! Measurement of content blocks, and the transcript fixtures the reader
-//! tests share. Token rule: tokens = ceil(chars/4); images = 1300 nominal
-//! each.
+//! tests share. Images contribute weight separately from text.
 
+use super::image_size::{ImageRule, Images};
 use super::measure::extract_blocks_text_and_images;
 use serde_json::{json, Value};
 
+pub(super) const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAMgAAADICAYAAAA=";
+
 #[test]
 fn content_block_shapes_preserve_text_order_and_image_semantics() {
+    let rule = ImageRule::claude(None);
     let cases = [
         (Value::Null, "", 0),
         (json!("שלום🙂"), "שלום🙂", 0),
@@ -24,11 +27,20 @@ fn content_block_shapes_preserve_text_order_and_image_semantics() {
             2,
         ),
     ];
-    assert_eq!(extract_blocks_text_and_images(None), (String::new(), 0));
+    assert_eq!(
+        extract_blocks_text_and_images(None, rule),
+        (String::new(), Images::default())
+    );
     for (input, text, images) in cases {
         assert_eq!(
-            extract_blocks_text_and_images(Some(&input)),
-            (text.into(), images)
+            extract_blocks_text_and_images(Some(&input), rule),
+            (
+                text.into(),
+                Images {
+                    count: images,
+                    tokens: images * 520
+                }
+            )
         );
     }
 }
@@ -48,12 +60,12 @@ pub(super) fn sess_a() -> Vec<Value> {
             {"type":"tool_use","id":"b1","name":"Bash","input":{"command":"ls"}}]}}),
         json!({"type":"user","sessionId":"sessA","message":{"role":"user","content":[
             {"type":"tool_result","tool_use_id":"b1","content":"file1\nfile2"}]}}),
-        json!({"type":"assistant","sessionId":"sessA","message":{"role":"assistant","content":[
+        json!({"type":"assistant","sessionId":"sessA","message":{"role":"assistant","model":"claude-opus-5-5","content":[
             {"type":"tool_use","id":"br1","name":"mcp__Claude_Browser__computer","input":{}}]}}),
         json!({"type":"user","sessionId":"sessA","message":{"role":"user","content":[
             {"type":"tool_result","tool_use_id":"br1","content":[
                 {"type":"text","text":"shot"},
-                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"xxxx"}}]}]}}),
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}}]}]}}),
         json!({"type":"assistant","sessionId":"sessA","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}),
     ]
 }

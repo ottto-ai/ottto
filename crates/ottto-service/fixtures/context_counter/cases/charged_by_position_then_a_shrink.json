@@ -1,0 +1,226 @@
+{
+ "format": 1,
+ "counting_version": 1,
+ "about": "Three requests charged by position. Request 1 saves its whole prompt (1,010) and writes 50: thinking 10, the rest shared 30 to 10 by the reply's two items. Request 2 reads the old prompt and most of the last reply (1,058), saves the rest of the reply and a tool response (262) and pays 5 as input at the end. Request 3 is smaller than request 2 and nothing says what left: the 1,100 it read keep their items, the other 100 are not placed.",
+ "events": [
+  {
+   "reply": [
+    1797501600000,
+    "model-a"
+   ]
+  },
+  {
+   "reply_item": [
+    [
+     "reply_text",
+     null,
+     null,
+     null
+    ],
+    30
+   ]
+  },
+  {
+   "reply_item": [
+    [
+     "tool_call_text",
+     "Bash",
+     null,
+     null
+    ],
+    10
+   ]
+  },
+  {
+   "charged": [
+    [
+     0,
+     0,
+     1000,
+     10
+    ],
+    50,
+    10
+   ]
+  },
+  {
+   "tool_result": [
+    [
+     [
+      [
+       "other_commands",
+       "Bash",
+       "ls",
+       null
+      ],
+      200
+     ]
+    ],
+    "ok",
+    null,
+    false,
+    0
+   ]
+  },
+  {
+   "reply": [
+    1797501660000,
+    "model-a"
+   ]
+  },
+  {
+   "reply_item": [
+    [
+     "reply_text",
+     null,
+     null,
+     null
+    ],
+    20
+   ]
+  },
+  {
+   "charged": [
+    [
+     1058,
+     0,
+     262,
+     5
+    ],
+    25,
+    0
+   ]
+  },
+  {
+   "reply": [
+    1797501720000,
+    "model-a"
+   ]
+  },
+  {
+   "charged": [
+    [
+     1100,
+     0,
+     0,
+     100
+    ],
+    5,
+    null
+   ]
+  },
+  "close"
+ ],
+ "expect": {
+  "types": [
+   {
+    "day": "2026-12-17",
+    "counted": true,
+    "rows": [
+     [
+      1797501600000,
+      [
+       "not_placed",
+       null,
+       null,
+       null
+      ],
+      "model-a",
+      [
+       0,
+       0,
+       0,
+       100,
+       0
+      ]
+     ],
+     [
+      1797501600000,
+      [
+       "opening",
+       null,
+       null,
+       null
+      ],
+      "model-a",
+      [
+       2020,
+       0,
+       1000,
+       10,
+       0
+      ]
+     ],
+     [
+      1797501600000,
+      [
+       "other_commands",
+       "Bash",
+       "ls",
+       null
+      ],
+      "model-a",
+      [
+       40,
+       0,
+       260,
+       5,
+       0
+      ]
+     ],
+     [
+      1797501600000,
+      [
+       "reply_text",
+       null,
+       null,
+       null
+      ],
+      "model-a",
+      [
+       60,
+       0,
+       0,
+       0,
+       60
+      ]
+     ],
+     [
+      1797501600000,
+      [
+       "thinking",
+       null,
+       null,
+       null
+      ],
+      "model-a",
+      [
+       20,
+       0,
+       0,
+       0,
+       10
+      ]
+     ],
+     [
+      1797501600000,
+      [
+       "tool_call_text",
+       "Bash",
+       null,
+       null
+      ],
+      "model-a",
+      [
+       18,
+       0,
+       2,
+       0,
+       10
+      ]
+     ]
+    ]
+   }
+  ]
+ }
+}

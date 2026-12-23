@@ -8,17 +8,15 @@ use crate::instruction_inventory::{
     ClaudeInstructionMode, InstructionInventory, InstructionInventoryEntry,
     InstructionInventoryFiles, PartialReason,
 };
-use crate::snapshot_client::{decode_activity_hint, SnapshotApiClient};
+use crate::snapshot_client::{config_upload_backend, decode_activity_hint};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::mpsc;
 
 const NAME: &str = "SENTINEL-NAME";
 const WORKSPACE: &str = "SENTINEL-WORKSPACE";
 
 fn item(kind: &str) -> ContextFootprintItemInput {
     ContextFootprintItemInput {
+        origin: None,
         o200k_tokens: None,
         kind: kind.to_string(),
         name: NAME.to_string(),
@@ -80,6 +78,7 @@ fn request(agent_source: &str, counter_source: &str) -> ContextFootprintIngestRe
                 }],
             },
         }),
+        codex_login: None,
         codex_skill_list: None,
         names_withheld: None,
     }
@@ -93,50 +92,17 @@ fn rules(policy: SnapshotUploadPolicy, names_withheld: bool) -> FootprintRules {
     }
 }
 
-/// Answers one footprint POST and hands back its exact body.
-fn capture_one_post() -> (String, mpsc::Receiver<String>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut raw = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        let body = loop {
-            let read = stream.read(&mut chunk).unwrap();
-            if read == 0 {
-                break String::new();
-            }
-            raw.extend_from_slice(&chunk[..read]);
-            let text = String::from_utf8_lossy(&raw);
-            let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                continue;
-            };
-            let length = head
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())?
-                })
-                .unwrap_or(0);
-            if body.len() >= length {
-                break body.to_string();
-            }
-        };
-        let _ = stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-        );
-        sender.send(body).unwrap();
-    });
-    (base, receiver)
+fn uploaded_body(server: std::thread::JoinHandle<String>) -> String {
+    let request = server.join().unwrap();
+    let (_, body) = request.split_once("\r\n\r\n").expect("footprint body");
+    body.to_owned()
 }
 
 fn post_claude(mut footprint: ContextFootprintIngestRequest, rules: FootprintRules) -> String {
     let support = crate::test_scratch::unique_path("ottto-footprint-filter-claude");
-    let (base, body) = capture_one_post();
+    let (client, server) = config_upload_backend("{}");
     assert!(crate::context_footprint::upload_if_changed(
-        &SnapshotApiClient::new(base),
+        &client,
         &|| Ok("relay-token".to_string()),
         &support,
         "destination",
@@ -145,7 +111,7 @@ fn post_claude(mut footprint: ContextFootprintIngestRequest, rules: FootprintRul
     )
     .unwrap());
     let _ = fs::remove_dir_all(&support);
-    body.recv().unwrap()
+    uploaded_body(server)
 }
 
 fn codex_request() -> ContextFootprintIngestRequest {
@@ -158,9 +124,9 @@ fn codex_request() -> ContextFootprintIngestRequest {
 
 fn post_codex(mut footprint: ContextFootprintIngestRequest, rules: FootprintRules) -> String {
     let support = crate::test_scratch::unique_path("ottto-footprint-filter-codex");
-    let (base, body) = capture_one_post();
+    let (client, server) = config_upload_backend("{}");
     assert!(crate::codex_prelude_footprint::upload_if_changed(
-        &SnapshotApiClient::new(base),
+        &client,
         "relay-token",
         &support,
         "destination",
@@ -170,7 +136,7 @@ fn post_codex(mut footprint: ContextFootprintIngestRequest, rules: FootprintRule
     )
     .unwrap());
     let _ = fs::remove_dir_all(&support);
-    body.recv().unwrap()
+    uploaded_body(server)
 }
 
 fn claude_request() -> ContextFootprintIngestRequest {
@@ -469,4 +435,16 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
         assert_eq!(saved_harvest_setting(&path, destination), Some(false));
     }
     fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn codex_sleep_and_async_user_tools_are_built_in_window_tools() {
+    // Codex's own tools: shown with readable labels off, never folded into "other".
+    for name in [
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "sleep",
+    ] {
+        assert_eq!(withheld_window_tool(name), name);
+    }
 }

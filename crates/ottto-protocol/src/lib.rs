@@ -19,6 +19,7 @@ mod session_launch;
 pub use credit_amount::{scale_decimal, scale_minor, CreditAmount};
 pub use session_launch::*;
 
+pub const TRANSCRIPT_FOLDER_CONTROL_PROTOCOL_VERSION: u16 = 16;
 pub const PROTOCOL_VERSION: u16 = 15;
 pub const LOCAL_CONTROL_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
 
@@ -2944,6 +2945,11 @@ impl<'de> Deserialize<'de> for LocalControlRequest {
 
 pub fn expected_local_control_protocol_version(command: &LocalControlCommand) -> u16 {
     match command {
+        LocalControlCommand::TranscriptFoldersList { .. }
+        | LocalControlCommand::TranscriptFolderAdd { .. }
+        | LocalControlCommand::TranscriptFolderRemove { .. } => {
+            TRANSCRIPT_FOLDER_CONTROL_PROTOCOL_VERSION
+        }
         LocalControlCommand::SessionLaunchPrepare { .. }
         | LocalControlCommand::SessionLaunchConsume { .. }
         | LocalControlCommand::SessionLaunchReport { .. }
@@ -4225,6 +4231,21 @@ pub enum LocalControlCommand {
     SessionLaunchCancel {
         schema_version: u16,
         launch_id: String,
+    },
+    TranscriptFoldersList {
+        schema_version: u16,
+        source: SessionLaunchProviderV1,
+        after_id: Option<SecretString>,
+    },
+    TranscriptFolderAdd {
+        schema_version: u16,
+        source: SessionLaunchProviderV1,
+        path: SecretString,
+    },
+    TranscriptFolderRemove {
+        schema_version: u16,
+        source: SessionLaunchProviderV1,
+        id: SecretString,
     },
     SessionLaunchRecentFolders {
         schema_version: u16,

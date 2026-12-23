@@ -13,7 +13,7 @@
 //! - `aggregate`: per-scope totals and the residency of open lines.
 //! - `checkpoint`: per-file checkpoints, file pins and the run record.
 //! - `scope`: the stable repository scope a file belongs to.
-//! - `harvest`: the run, up to three times per UTC day (gate, budgets,
+//! - `harvest`: three scheduled slots per UTC day (gate, budgets,
 //!   discovery, commit per scope).
 //! - `upload`: the changed-days kinds_version 2 payload.
 //!
@@ -31,8 +31,11 @@ mod health;
 mod reader;
 mod recent;
 pub(crate) use recent::recent_scopes;
+mod replay;
 mod scope;
 mod upload;
+mod window_upload;
+pub(crate) use window_upload::{finish_window_switch, window_credential_change};
 
 pub use harvest::run_context_composition_worker;
 pub(super) use harvest::spawn_v2_sync;
@@ -52,9 +55,9 @@ const PARSER_VERSION: &str = "context-composition-reader-v2.1";
 const COLLECTOR_VERSION: &str = "context-composition-0.2.0";
 
 // Run gate.
-/// The loop wakes this often and runs at most once per fixed UTC slot.
+/// The loop waits this long between ordinary wakes.
 const WAKE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// One run per fixed UTC slot of this length (starting 00, 08 and 16 UTC).
+/// Fixed UTC slots start at 00, 08 and 16 UTC.
 /// A day holds exactly three, so no slot crosses midnight.
 const RUN_SLOT_SECS: i64 = 8 * 60 * 60;
 /// The daemon must have been up this long before a run, so a start-up burst

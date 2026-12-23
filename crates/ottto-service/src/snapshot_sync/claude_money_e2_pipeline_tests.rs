@@ -45,9 +45,17 @@ struct Corpus {
     base: PathBuf,
     root: PathBuf,
     support: PathBuf,
+    additional_roots: Vec<PathBuf>,
     births: BTreeMap<PathBuf, i128>,
 }
 impl Corpus {
+    fn roots(&self) -> Vec<PathBuf> {
+        std::iter::once(&self.root)
+            .chain(&self.additional_roots)
+            .cloned()
+            .collect()
+    }
+
     fn new(name: &str) -> Self {
         let base = test_dir(name);
         let root = base.join("projects");
@@ -66,6 +74,7 @@ impl Corpus {
             base,
             root,
             support,
+            additional_roots: Vec::new(),
             births: BTreeMap::new(),
         }
     }
@@ -154,7 +163,7 @@ impl Corpus {
             crate::backfill::load_backfill_state(&self.support).backfill_cutoff_nanos();
         let committed = index.clone();
         let (index, scan, modes) = scanner.scan(
-            std::slice::from_ref(&self.root),
+            &self.roots(),
             &self.support,
             index,
             limit,
@@ -4872,6 +4881,7 @@ fn without_file_fingerprint_or_cache(body: &impl Serialize) -> serde_json::Value
     let mut body = without_file_fingerprint(body);
     body.as_object_mut().unwrap().remove("cache_observations");
     body.as_object_mut().unwrap().remove("cache_pause_counts");
+    body.as_object_mut().unwrap().remove("context_size_counts");
     body
 }
 /// The five token counters of a serialized body.
@@ -5234,6 +5244,14 @@ fn e2_pipeline_audit_shaped_resume_reread_removes_exactly_its_copies() {
                 "cache_read_tokens": 3, "write_5m_tokens": 5, "write_1h_tokens": 2,
                 "reusable_tokens": 0}]}),
             "the unrelated body's pause counts"
+        );
+        assert_eq!(
+            serde_json::to_value(&other.context_size_counts).unwrap(),
+            json!({"schema_version":1, "bust_requests":0, "cells":[{
+                "bucket_start":"2026-08-02T07:00:00Z", "model":"claude-haiku-4-5",
+                "size_band":"lt_100k", "requests":1, "prefix_tokens":20,
+                "cache_read_tokens":3, "write_5m_tokens":5, "write_1h_tokens":2,
+                "output_tokens":10}]})
         );
     });
 }

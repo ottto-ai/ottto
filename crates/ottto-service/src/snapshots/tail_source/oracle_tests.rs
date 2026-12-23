@@ -127,6 +127,49 @@ fn quiet_selected_restart_is_unchanged_and_matches_full() {
     assert_eq!(parser.reader.consumed_bytes(), 0);
 }
 
+/// [money] A retained Fable response and the next response split at 200K
+/// after restart. The stored response contributes without reading its bytes.
+#[test]
+fn fable_context_buckets_survive_restart_and_growth() {
+    use std::io::Write as _;
+
+    let mut route = route();
+    let mut transcript = lines(2);
+    for line in &mut transcript[1..=2] {
+        let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+        event["message"]["model"] = "claude-fable-5-2".into();
+        event["message"]["usage"]["cache_read_input_tokens"] = 199_990.into();
+        *line = event.to_string();
+    }
+    // The first response has 10 uncached tokens, the second has 11.
+    let (path, key) = super::super::tests::committed_lines(&mut route, "a.jsonl", &transcript[..2]);
+    let sealed = len(&path);
+    route.index = ScanIndex::load(&route.path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(file, "{}", transcript[2]).unwrap();
+    let (_, warm, mode, bytes) = stored(&route, &path, &key);
+    assert!(matches!(mode, ReadMode::Tail));
+    assert_eq!(bytes, len(&path) - sealed);
+    money_oracle::assert_equivalent(&full(&route, &path), &warm);
+    let body = warm.snapshots.values().next().unwrap();
+    let rows = body["model_usage"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (bucket, input) in [("short", 10), ("long", 11)] {
+        let row = rows
+            .iter()
+            .find(|row| row["selector_context"]["context_bucket"] == bucket)
+            .unwrap();
+        assert_eq!(row["model"], "claude-fable-5-2");
+        assert_eq!(row["request_count"], 1);
+        assert_eq!(row["input_tokens"], input);
+        assert_eq!(row["cache_read_tokens"], 199_990);
+        assert_eq!(row["output_tokens"], 5);
+    }
+}
+
 /// [money] Crash at the existing stage/commit boundary discards only the
 /// uncommitted successor. Replay starts at the previous seal and counts once.
 #[test]
@@ -338,4 +381,114 @@ fn differing_stored_body_is_sent_as_the_cold_full_body() {
         false,
         false
     ));
+}
+
+/// Appends `lines` to `path` as they are.
+fn append_lines(path: &Path, lines: &[String]) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all((lines.join("\n") + "\n").as_bytes())
+        .unwrap();
+}
+
+/// The second response's line as `lines(3)` wrote it: old ids, old time.
+fn earlier_response() -> String {
+    lines(3)
+        .into_iter()
+        .find(|line| line.contains("\"msg_0001\""))
+        .unwrap()
+}
+
+/// Request count and token totals of a route's one session body.
+fn totals(result: &RouteResult) -> [serde_json::Value; 3] {
+    let body = result.snapshots.values().next().unwrap();
+    ["request_count", "input_tokens", "output_tokens"].map(|field| body[field].clone())
+}
+
+/// [money] Claude Code writes an earlier response back into the same file
+/// with its old ids and time. After a restart the stored response book keeps
+/// its keys, so the replay arriving in a later page counts once, as in the
+/// cold Full.
+#[test]
+fn an_old_id_replay_after_restart_counts_once() {
+    let mut route = route();
+    let (path, key) = committed(&mut route, "a.jsonl", 3);
+    let sealed = len(&path);
+    route.index = ScanIndex::load(&route.path).unwrap();
+    append_lines(&path, &[earlier_response()]);
+    append(&path, 3);
+    let cold = full(&route, &path);
+    let (_, warm, mode, end) = stored(&route, &path, &key);
+    assert!(matches!(mode, ReadMode::Tail));
+    assert_eq!(end, len(&path) - sealed);
+    money_oracle::assert_equivalent(&cold, &warm);
+    let expected = [4u64, (0..4u64).map(|i| 10 + i).sum(), 4 * 5].map(serde_json::Value::from);
+    assert_eq!(totals(&cold), expected);
+    assert_eq!(totals(&warm), expected);
+}
+
+/// [money] The same replay across a crash before the successor commits: the
+/// next start resumes from the previous head and still counts it once.
+#[test]
+fn an_old_id_replay_after_a_staged_successor_crash_counts_once() {
+    let mut route = route();
+    let (path, key) = committed(&mut route, "a.jsonl", 3);
+    let previous = route.head(&key).unwrap().body;
+    let sealed = len(&path);
+    append_lines(&path, &[earlier_response()]);
+    append(&path, 3);
+    let (Load::Reused(taken, base), _) = loaded(&route, &path, &key) else {
+        unreachable!()
+    };
+    let (parser, mode, start) = read(&route, &path, Some(taken));
+    assert!(matches!(mode, ReadMode::Tail) && start == sealed);
+    let (tail, native) = route.finish(&path, parser, base, |_| {});
+    assert!(tail.staged_for_test().is_some(), "the successor is staged");
+    assert!(tail.publish(&native));
+    drop(BaselineRelease::new(&route.path, &route.index));
+    route.index = ScanIndex::load(&route.path).unwrap();
+    assert_eq!(route.head(&key).unwrap().body, previous);
+    let (Load::Reused(taken, base), _) = loaded(&route, &path, &key) else {
+        unreachable!()
+    };
+    let (parser, mode, start) = read(&route, &path, Some(taken));
+    assert!(matches!(mode, ReadMode::Tail) && start == sealed);
+    assert_eq!(parser.reader.consumed_bytes(), len(&path) - sealed);
+    let (_, native) = route.finish(&path, parser, base, |_| {});
+    let warm = emitted(Mode::Restart, &native.as_ref().unwrap().snapshots);
+    let cold = full(&route, &path);
+    money_oracle::assert_equivalent(&cold, &warm);
+    let expected = [4u64, (0..4u64).map(|i| 10 + i).sum(), 4 * 5].map(serde_json::Value::from);
+    assert_eq!(totals(&cold), expected);
+    assert_eq!(totals(&warm), expected);
+}
+
+/// [money] A replay with neither a message id nor a request id has no key
+/// to match, so it is its own response. The Full and the Tail count it the
+/// same way; this pins that until such lines get their own rule.
+#[test]
+fn an_id_less_replay_counts_the_same_in_full_and_tail() {
+    let mut route = route();
+    let (path, key) = committed(&mut route, "a.jsonl", 3);
+    let sealed = len(&path);
+    route.index = ScanIndex::load(&route.path).unwrap();
+    let mut replay: serde_json::Value = serde_json::from_str(&earlier_response()).unwrap();
+    replay.as_object_mut().unwrap().remove("requestId");
+    replay["message"].as_object_mut().unwrap().remove("id");
+    append_lines(&path, &[replay.to_string()]);
+    append(&path, 3);
+    let cold = full(&route, &path);
+    let (_, warm, mode, end) = stored(&route, &path, &key);
+    assert!(matches!(mode, ReadMode::Tail));
+    assert_eq!(end, len(&path) - sealed);
+    money_oracle::assert_equivalent(&cold, &warm);
+    // The id-less copy repeats the second response: 11 input, 5 output.
+    let expected =
+        [5u64, (0..4u64).map(|i| 10 + i).sum::<u64>() + 11, 5 * 5].map(serde_json::Value::from);
+    assert_eq!(
+        totals(&cold),
+        expected,
+        "an id-less line is its own response"
+    );
+    assert_eq!(totals(&warm), expected);
 }

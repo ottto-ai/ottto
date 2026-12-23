@@ -514,7 +514,7 @@ impl SnapshotUploadProgress {
     ) -> bool {
         // Invalid-index quarantine and absent-index adoption return generation 0.
         // Such fallback/default state cannot certify an orphan disposition.
-        if index.generation == 0 || self.pending_cache_heads.is_empty() {
+        if index.generation == 0 || self.pending_cache_heads.is_empty() || index.may_hide_files() {
             return false;
         }
         let indexed = index
@@ -603,7 +603,7 @@ impl SnapshotUploadProgress {
             .files
             .iter()
             .filter_map(|(key, entry)| {
-                if index.decode_holds_file(key) {
+                if index.unavailable(key) || index.decode_holds_file(key) {
                     return None;
                 }
                 let entities = index.file_snapshot_fingerprints.get(key)?;
@@ -640,19 +640,30 @@ impl SnapshotUploadProgress {
         if !enabled || self.pending_cache_heads.is_empty() {
             return 0;
         }
-        for pending in self.pending_cache_heads.values_mut() {
+        // A hash alone cannot authorize changing an unavailable file’s head.
+        let scoped = index.may_hide_files();
+        let clean = |pending: &mut PendingCacheHeadFile| {
             pending
                 .reselected_heads
                 .retain(|session, _| self.accepted_cache_heads.contains_key(session));
+        };
+        if !scoped {
+            self.pending_cache_heads.values_mut().for_each(clean);
         }
         let mut selected = 0;
         for (index_key, entry) in index.files.slots_mut() {
             let Some(pending) = self
                 .pending_cache_heads
-                .get(&cache_head_index_key(index_key))
+                .get_mut(&cache_head_index_key(index_key))
             else {
                 continue;
             };
+            if scoped {
+                if index.admission.excluded(std::path::Path::new(index_key)) {
+                    continue;
+                }
+                clean(pending);
+            }
             if entry.source_file_fingerprint == pending.source_file_fingerprint
                 && entry.last_snapshot_fingerprint.as_ref() == Some(&pending.group_fingerprint)
                 && pending.entities.values().any(|session| {
@@ -671,6 +682,29 @@ impl SnapshotUploadProgress {
             }
         }
         selected
+    }
+
+    /// Counts for the walk gate's pending cache head point: the rows, those
+    /// with no accepted head for any session, and the most whole hours since
+    /// any row's indexed file last changed. The ledger keeps no pending-since
+    /// time, so the hours are a clue to a row's age, not a measure of it.
+    pub(super) fn pending_head_counts(&self, index: &ScanIndex, now: u64) -> serde_json::Value {
+        let rows = &self.pending_cache_heads;
+        let oldest = index
+            .files
+            .iter()
+            .filter(|(key, _)| rows.contains_key(&cache_head_index_key(key)))
+            .map(|(_, entry)| now.saturating_sub(entry.modified_unix_seconds) / 3600)
+            .max();
+        let headed = |row: &&PendingCacheHeadFile| {
+            let mut sessions = row.entities.values();
+            sessions.any(|key| self.accepted_cache_heads.contains_key(key))
+        };
+        serde_json::json!({
+            "pending_cache_heads_total": rows.len(),
+            "pending_cache_heads_headless": rows.len() - rows.values().filter(headed).count(),
+            "pending_cache_heads_oldest_unchanged_hours": oldest.unwrap_or(0),
+        })
     }
 
     pub(super) fn pending_cache_head_file_witnesses(
@@ -726,9 +760,9 @@ impl SnapshotUploadProgress {
                 return true;
             }
             let Some((index_key, entry)) = current_files.get(file) else {
-                return !census_complete;
+                return !census_complete || index.may_hide_files();
             };
-            if index.decode_holds_file(index_key) {
+            if index.unavailable(index_key) || index.decode_holds_file(index_key) {
                 return true;
             }
             // Neither held absence nor a changed aggregate alone certifies

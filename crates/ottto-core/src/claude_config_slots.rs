@@ -365,12 +365,21 @@ impl FileClaudeConfigSlotSettingsStore {
     /// upkeep consent. Share the normal decoder/validation, with a bounded
     /// regular-file read and no retired reconnect sidecar acquisition.
     pub fn registered_config_dirs(&self) -> Result<Vec<PathBuf>, ClaudeConfigSlotSettingsError> {
+        Ok(self.registered_folders()?.map(|(dir, _, _)| dir).collect())
+    }
+
+    /// Keep persisted order so path deduplication retains the first spelling.
+    pub fn registered_folders(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = (PathBuf, String, ClaudeConfigSlotOwnership)> + use<>,
+        ClaudeConfigSlotSettingsError,
+    > {
         let persisted = self.load_persisted_with_limit(Some(1024 * 1024), false)?;
         Ok(persisted
             .registered_slots
             .into_iter()
-            .map(|slot| PathBuf::from(slot.config_dir))
-            .collect())
+            .map(|slot| (PathBuf::from(slot.config_dir), slot.slot_id, slot.ownership)))
     }
 
     /// The registry status with the same bounded regular-file read as

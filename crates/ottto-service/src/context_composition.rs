@@ -9,8 +9,8 @@
 //!
 //! Fixture tests pin the reader's results as frozen values, and the shared
 //! wire fixture (`fixtures/context-composition/kinds-v2.json`) checks
-//! classification. Numbers are estimates (chars/4 and a nominal per-image
-//! cost), not provider tokenizer counts.
+//! classification. We estimate text at four characters per token and size
+//! inline images using the provider's patch formula.
 //!
 //! Privacy: uploads contain aggregates, never message bodies. File names are
 //! repository-relative or bare basenames; session ids are hashed. Workspace
@@ -19,11 +19,12 @@
 mod codex;
 mod discovery;
 mod harvest;
+mod image_size;
 mod measure;
 mod v2;
-pub(crate) use v2::recent_scopes;
 #[cfg(test)]
 pub(crate) use v2::source_labels_for_test;
+pub(crate) use v2::{finish_window_switch, recent_scopes, window_credential_change};
 
 pub use harvest::spawn_context_composition_sync;
 pub use v2::run_context_composition_worker;
@@ -34,9 +35,6 @@ pub use v2::run_context_composition_worker;
 
 /// Tokenizer proxy: ~4 chars per token. ESTIMATE ONLY.
 const CHARS_PER_TOKEN: usize = 4;
-/// Images bill by DIMENSIONS, never by base64 byte length. A single image block
-/// is charged a nominal cost (real range ~1,100-1,600, capped near ~1,600).
-const IMAGE_NOMINAL_TOKENS: u64 = 1300;
 
 const COUNTER_SOURCE: &str = "context_composition_v1";
 /// Aggregate rows bucket by the UTC calendar day. `time` in this crate has no

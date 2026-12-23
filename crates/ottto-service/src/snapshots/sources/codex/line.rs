@@ -262,6 +262,9 @@ fn apply_codex_owned_line(value: &Value, accumulator: &mut SnapshotAccumulator, 
 
 fn apply_codex_owned_row(value: &Value, accumulator: &mut SnapshotAccumulator, raw: Option<&str>) {
     let first_turn_unset = accumulator.first_turn_context_tokens.is_none();
+    if accumulator.origin.originator.as_deref() == Some("codex_sdk_ts") {
+        crate::snapshots::scan::host_dispatch::conductor::user_item(accumulator, value);
+    }
     codex_opening_content(value, accumulator, raw);
     if string_eq_at(value, &["type"], "turn_context") {
         if let Some(payload) = value.get("payload").and_then(Value::as_object) {
@@ -806,7 +809,7 @@ fn codex_tool_surface_capability(value: &Value) -> Option<(&'static str, &'stati
         .and_then(codex_tool_surface_from_meta)
 }
 
-fn codex_tool_surface_from_meta(meta: &Value) -> Option<(&'static str, &'static str)> {
+pub(crate) fn codex_tool_surface_from_meta(meta: &Value) -> Option<(&'static str, &'static str)> {
     let surface = meta.get("codex/toolSurface")?;
     match (
         surface.get("kind").and_then(Value::as_str),

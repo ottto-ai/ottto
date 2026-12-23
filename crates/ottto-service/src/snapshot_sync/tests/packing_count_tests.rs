@@ -768,10 +768,7 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
 
     // A recorded-empty roster (the method beside `[]`) sheds the same way.
     let mut item = body(true, no_roster, cap);
-    item.session_start
-        .as_deref_mut()
-        .unwrap()
-        .start_mcp_servers = Some(Vec::new());
+    item.session_start.as_deref_mut().unwrap().start_mcp_servers = Some(Vec::new());
     assert!(size(&item) > cap, "the empty pair crosses the cap");
     let (sent, rosters) = shed(&item);
     let (sent, positions) = sent.unwrap();
@@ -810,7 +807,10 @@ fn mcp_roster_sheds_before_positions_and_start_tokens_stay() {
     let mut bare = item.clone();
     no_roster_or_positions(&mut bare);
     clear_start_tokens(&mut bare);
-    assert!(size(&bare) <= cap, "only the token reason stays over the cap");
+    assert!(
+        size(&bare) <= cap,
+        "only the token reason stays over the cap"
+    );
     let (sent, _) = shed(&item);
     assert!(sent
         .unwrap_err()
@@ -946,7 +946,7 @@ fn item_cap_shedding_preserves_upload_and_refusal_boundaries() {
                     refusal.is_none(),
                     "{label}: refused batch reached the client"
                 );
-                client.upload_batch_with_item_cap("synthetic", sent, false, cap, count)
+                client.upload_batch_with_item_cap("synthetic", sent, false, cap, count, || None)
             })
         };
         let witnesses = final_request
@@ -1107,10 +1107,11 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
 
     // The preflight refuses only a body over the default item cap. Carry the
     // parsed start on the valid fixture item, padded so the body without its
-    // roster is `cap + over` wire bytes, with no chart positions.
+    // instruction list or roster is `cap + over` bytes, with no chart positions.
     let cap = crate::snapshots::MAX_SNAPSHOT_ITEM_WIRE_BYTES;
     let bare = |item: &SnapshotItem| {
         let mut item = item.clone();
+        item.session_start.as_mut().unwrap().instruction_files = None;
         if item
             .session_start
             .as_deref_mut()
@@ -1140,8 +1141,28 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
             Ok(request.snapshots[0].clone())
         })
     };
-    // Fits only without its roster: the preflight sheds the roster.
+    check_finish_dispatch_limit(&open);
+    // An item that fit before the list still sends every earlier field.
     let open = carrier(0);
+    let mut before = open.clone();
+    assert!(before
+        .session_start
+        .as_mut()
+        .unwrap()
+        .instruction_files
+        .take()
+        .is_some());
+    let sent = preflight_snapshot_request(
+        &counted_request(vec![&open]),
+        size(&before),
+        |request, _| Ok(request.snapshots[0].clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(sent).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+    // At the tighter limit both display fields have to go.
     assert!(size(&open) > cap);
     let trimmed = preflight(&open).unwrap();
     assert_eq!(roster(&trimmed), 0);
@@ -1154,4 +1175,46 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
     }
     let again = parse_prelude(std::io::Cursor::new(body.as_bytes())).unwrap();
     assert_eq!(again.system_prompt_chars(), system);
+}
+
+/// [money] Finish after policy with a supported dispatch and nonzero reserve.
+/// At the old limit the entire old item, including its fingerprint, survives.
+fn check_finish_dispatch_limit(open: &SnapshotItem) {
+    use crate::snapshots::{claude_request_identity::item_bytes, snapshot_fingerprint};
+    let source = SnapshotSource::Codex;
+    let mut item = open.clone();
+    item.host_dispatch = Some(Default::default());
+    crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+        source,
+        std::slice::from_mut(&mut item),
+        SnapshotUploadPolicy {
+            session_attribution_enabled: true,
+            ..Default::default()
+        },
+        false,
+        true,
+    );
+    assert!(item.host_dispatch.is_some());
+    let mut old = item.clone();
+    assert!(old
+        .session_start
+        .as_mut()
+        .unwrap()
+        .instruction_files
+        .take()
+        .is_some());
+    old.snapshot_fingerprint = snapshot_fingerprint(source, &old);
+    item.snapshot_fingerprint = snapshot_fingerprint(source, &item);
+    let reserve = 37;
+    let cap = item_bytes(&old) + reserve;
+    assert!(item_bytes(&item) + reserve > cap);
+    for limit in [cap, cap - 1] {
+        let mut actual = item.clone();
+        crate::snapshot_sync::finish::fit_host_dispatch(source, &mut actual, reserve, limit);
+        if limit < cap {
+            old.host_dispatch = None;
+            old.snapshot_fingerprint = snapshot_fingerprint(source, &old);
+        }
+        assert_eq!(json!(actual), json!(old));
+    }
 }

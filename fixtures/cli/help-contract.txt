@@ -242,12 +242,12 @@ Options:
       --json                 Print one final JSON object and no human summary text
       --socket <SOCKET>      Override the ottto-service Unix socket path
       --source <SOURCE>      Cloud billing source [possible values: bedrock, vertex]
-      --metrics              Also read Bedrock usage numbers from CloudWatch
+      --billing-only         Read Bedrock cost only, without CloudWatch usage numbers
       --token <TOKEN>        Override the local-control token for CLI and agent requests
       --no-autostart         Do not kickstart the standard per-user ottto-service
       --reconnect            Replace the connected account
-      --restart              Drop this Mac's open setup and start a new one
       --watch                Emit NDJSON progress events and a final event; requires --json
+      --restart              Drop this Mac's open setup and start a new one
       --profile <PROFILE>    AWS CLI profile to use
       --table <P.D.T>        Vertex billing export table
       --metrics-project <P>  Vertex monitoring project (repeatable)
@@ -255,7 +255,9 @@ Options:
       --verbose              Show AWS CLI error text on this terminal
   -h, --help                 Print help
 
-Uses your AWS CLI or gcloud sign-in. Approve saving with Touch ID in the Ottto app. Bedrock also supports a browser passkey.
+Uses your AWS CLI or gcloud sign-in. Approve saving with Touch ID in the Ottto app. Bedrock also supports a browser passkey. Run the same command again to resume.
+
+The default Bedrock role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only.
 ### ottto cloud status --help
 Show connectors and any setup in progress
 

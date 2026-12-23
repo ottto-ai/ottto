@@ -1040,7 +1040,7 @@ fn census_holder(
     if !record.proves_scan() || !record.holds_hash(hash) {
         return None;
     }
-    let holder = holder_order(&index.claude_money_birth_store, root, key)?;
+    let holder = holder_order(index, root, key)?;
     Some((
         holder,
         holder_proof(index, live, holder.1, hash, HolderUse::New(local)),
@@ -1069,7 +1069,7 @@ pub(in crate::snapshots) fn copied_file_holders<'a>(
         else {
             continue;
         };
-        let Some(order) = holder_order(&index.claude_money_birth_store, member.root, key) else {
+        let Some(order) = holder_order(index, member.root, key) else {
             continue;
         };
         let Some(record) = index.claude_request_census.get(key) else {
@@ -1401,7 +1401,11 @@ pub(super) fn scan_evidence(
         .files
         .get(key)
         .filter(|entry| record.proves_current(entry.source_file_fingerprint.as_str()));
-    let metadata = std::fs::metadata(key).ok().filter(|m| m.is_file());
+    let metadata = index
+        .admission
+        .probe(Path::new(key), |path| std::fs::metadata(path).ok())
+        .flatten()
+        .filter(|m| m.is_file());
     if let Some(metadata) = &metadata {
         let now = metadata
             .modified()
@@ -1442,16 +1446,18 @@ fn queued(index: &ScanIndex, key: &str) -> bool {
 
 /// A holder's place in the total copy order: (effective birth, location).
 /// A holder without a stored birth is probed once.
-fn holder_order(
-    store: &crate::snapshots::claude_money_birth_store::BirthStore,
-    root: &str,
-    key: &str,
-) -> Option<(i128, LocationKey)> {
-    let birth = store.effective_cutoff(root, key).or_else(|| {
-        probe_opened_birth(key)
-            .filter(|opened| opened.birth != 0)
-            .map(|opened| i128::from(opened.birth))
-    })?;
+fn holder_order(index: &ScanIndex, root: &str, key: &str) -> Option<(i128, LocationKey)> {
+    let birth = index
+        .claude_money_birth_store
+        .effective_cutoff(root, key)
+        .or_else(|| {
+            if index.unavailable(key) {
+                return None;
+            }
+            probe_opened_birth(key)
+                .filter(|opened| opened.birth != 0)
+                .map(|opened| i128::from(opened.birth))
+        })?;
     Some((birth, location_key(key)))
 }
 
@@ -1620,8 +1626,7 @@ pub(super) fn parent_proves(
                     .claude_request_census
                     .get(parent)
                     .is_some_and(|record| record.proves_scan())))
-        && holder_order(&index.claude_money_birth_store, member.root, parent)
-            .is_some_and(|holder| holder < order)
+        && holder_order(index, member.root, parent).is_some_and(|holder| holder < order)
 }
 
 /// 2026-11-04T00:00:00Z (UTC ms). A copy whose own turns start at or after
@@ -1905,7 +1910,7 @@ fn decide_holders(
                 } else {
                     Evidence::None
                 };
-                let holder = holder_order(store, root, key);
+                let holder = holder_order(index, root, key);
                 for &hash in hits {
                     let proven = holder_proof(
                         index,
@@ -2216,6 +2221,9 @@ pub(super) fn restore_uncovered(item: &mut SnapshotItem, uncovered: &[String]) {
 /// No path, account or birth-time preference grants redundancy.
 fn redundant_twin(key: &str, other: &str, folded: &SnapshotItem, index: &ScanIndex) -> bool {
     use std::io::{BufRead, BufReader, Read};
+    if index.unavailable(key) || index.unavailable(other) {
+        return false;
+    }
     let proof = || -> Option<bool> {
         let metadata = std::fs::metadata(key).ok()?;
         if let Some(record) = index.claude_request_census.get(key).filter(|record| {
@@ -2329,7 +2337,8 @@ fn content_twin_holds(
                     .and_then(|groups| groups.get(*session))
                     .is_some_and(|keys| {
                         keys.iter().any(|(key, _)| {
-                            Path::new(key).is_file() && !here.contains(&location_key(key))
+                            (!index.unavailable(key) && Path::new(key).is_file())
+                                && !here.contains(&location_key(key))
                         })
                     })
             {
@@ -2351,6 +2360,7 @@ fn content_twin_holds(
                         .iter()
                         .all(|hash| hashes.contains(hash)))
                     && !page_locations.contains(&location_key(key))
+                    && !index.unavailable(key)
                     && Path::new(key).is_file()
             })
         })
@@ -2387,7 +2397,10 @@ pub(super) fn absent_twins(
     for (session, here) in suspects {
         let absent = path_twins(&groups, session).is_some_and(|keys| {
             keys.iter().any(|(key, size)| {
-                if size.is_none() || here.contains(&location_key(key)) || !Path::new(key).is_file()
+                if index.unavailable(key)
+                    || size.is_none()
+                    || here.contains(&location_key(key))
+                    || !Path::new(key).is_file()
                 {
                     return false;
                 }

@@ -156,7 +156,7 @@ struct CloudArgs {
 enum CloudCommand {
     #[command(
         about = "Connect Amazon Bedrock or Google Vertex AI billing from this Mac",
-        after_help = "Uses your AWS CLI or gcloud sign-in. Approve saving with Touch ID in the Ottto app. Bedrock also supports a browser passkey."
+        after_help = "Uses your AWS CLI or gcloud sign-in. Approve saving with Touch ID in the Ottto app. Bedrock also supports a browser passkey. Run the same command again to resume.\n\nThe default Bedrock role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only."
     )]
     Connect(CloudConnectArgs),
     #[command(about = "Show connectors and any setup in progress")]
@@ -169,7 +169,14 @@ enum CloudCommand {
 struct CloudConnectFlags {
     #[arg(long, value_enum, help = "Cloud billing source")]
     source: CloudSourceArg,
-    #[arg(long, help = "Also read Bedrock usage numbers from CloudWatch")]
+    #[arg(
+        long,
+        help = "Read Bedrock cost only, without CloudWatch usage numbers"
+    )]
+    billing_only: bool,
+    /// Usage numbers are the default; resume commands name this flag so a rerun sends
+    /// the same request.
+    #[arg(long, hide = true, conflicts_with = "billing_only")]
     metrics: bool,
     #[arg(long, help = "Replace the connected account")]
     reconnect: bool,
@@ -227,7 +234,7 @@ impl clap::FromArgMatches for CloudConnectArgs {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let mut args = CloudConnectFlags::from_arg_matches(matches)?;
         let conflict = match args.source {
-            CloudSourceArg::Vertex => args.metrics || args.profile.is_some(),
+            CloudSourceArg::Vertex => args.metrics || args.billing_only || args.profile.is_some(),
             CloudSourceArg::Bedrock => {
                 args.table.is_some()
                     || !args.metrics_project.is_empty()
@@ -237,7 +244,7 @@ impl clap::FromArgMatches for CloudConnectArgs {
         if conflict {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
-                "Use --profile and --metrics with bedrock and --table and --metrics-project with vertex.",
+                "Use --profile, --billing-only and --metrics with bedrock and --table and --metrics-project with vertex.",
             ));
         }
         args.metrics_project.sort();
@@ -258,6 +265,18 @@ impl clap::FromArgMatches for CloudConnectArgs {
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
         *self = Self::from_arg_matches(matches)?;
         Ok(())
+    }
+}
+
+impl CloudConnectArgs {
+    /// CloudWatch usage numbers, like the browser connect, unless `--billing-only`.
+    fn reads_metrics(&self) -> bool {
+        if self.metrics || self.billing_only {
+            return self.metrics;
+        }
+        // A resume command names one of the two flags. One that names neither came from a
+        // CLI before usage numbers were the default, and meant cost only.
+        self.request_id.is_none()
     }
 }
 

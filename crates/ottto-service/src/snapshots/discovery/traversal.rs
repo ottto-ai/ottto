@@ -166,8 +166,22 @@ pub(in crate::snapshots) fn ensure_bounded_traversal(
     backfill_window_days: u64,
 ) -> TraversalProgress {
     adopt_legacy_traversal_fingerprint(source, roots, index, backfill_window_days);
+    // Keep unavailable names in the walk identity without handing them to
+    // the root resolver. Recovery or loss of a tree starts a fresh queue.
+    let configured;
+    let identity = if index.admission.incomplete() {
+        configured = roots
+            .iter()
+            .cloned()
+            .chain([PathBuf::new()])
+            .chain(index.admission.unavailable.iter().cloned())
+            .collect::<Vec<_>>();
+        configured.as_slice()
+    } else {
+        roots
+    };
     let context_fingerprint =
-        scan_traversal_context_fingerprint(source, roots, backfill_window_days);
+        scan_traversal_context_fingerprint(source, identity, backfill_window_days);
     let context_observation = (source == SnapshotSource::ClaudeCode).then(|| {
         claude_contract::compare_context(claude_contract::TraversalContext {
             retained: index
@@ -228,6 +242,13 @@ pub(in crate::snapshots) fn ensure_bounded_traversal(
     index.bounded_sweep_had_unsettled_upload = index.bounded_sweep_unsettled_causes != 0;
 
     let mut census = ScanCensus::default();
+    if index.admission.incomplete() {
+        disappearance_diagnostics::increment(
+            &mut census.disappeared_file_count,
+            source,
+            disappearance_diagnostics::Cause::RootResolutionUnresolved,
+        );
+    }
     let resolved_roots = roots
         .iter()
         .map(|root| {
@@ -276,6 +297,7 @@ pub(in crate::snapshots) fn ensure_bounded_traversal(
         .iter()
         .filter(|known| {
             prior_traversal_context_matches
+                && !index.admission.excluded(Path::new(known))
                 && !roots.iter().any(|root| local_index_key(root) == **known)
         })
         .map(PathBuf::from)
@@ -593,16 +615,25 @@ pub(in crate::snapshots) fn changed_watcher_hints(
     index: &ScanIndex,
     hinted_paths: &[PathBuf],
 ) -> Vec<PathBuf> {
+    checked_hints(index, hinted_paths, |path| fs::symlink_metadata(path))
+}
+
+fn checked_hints(
+    index: &ScanIndex,
+    hinted_paths: &[PathBuf],
+    stat: impl Fn(&Path) -> std::io::Result<fs::Metadata>,
+) -> Vec<PathBuf> {
     let census_unix_seconds = index
         .traversal
         .as_ref()
         .and_then(|walk| rfc3339_unix_seconds(&walk.census_window_end));
     hinted_paths
         .iter()
+        .filter(|path| !index.admission.excluded(path))
         .filter(|path| {
             index.reason_reoffer_leased(&local_index_key(path))
                 || index.quarantine_retry_leased(&local_index_key(path))
-                || !fs::symlink_metadata(path).is_ok_and(|metadata| {
+                || !stat(path).is_ok_and(|metadata| {
                     metadata.is_file()
                         && (index.hint_settled(path, &metadata)
                             || first_read_aged(
@@ -657,8 +688,7 @@ pub(in crate::snapshots) fn enqueue_watcher_hints(
     let ordered = hinted_paths.iter();
     for path in ordered {
         if !transcript_path_admitted(source, path)
-            || (source == SnapshotSource::ClaudeCode
-                && claude_transcript_excluded_from_snapshots(path))
+            || sources::with_codec!(source, S => S::excludes_transcript(path))
         {
             continue;
         }
@@ -926,8 +956,13 @@ pub(in crate::snapshots) fn requeue_unindexed_observed(
                 && !index.terminal_jsonl_dispositions.contains_key(*key)
                 && !index.claude_account_deferred_holds.contains_key(*key)
                 && !index.decode_holds_file(key)
-                && fs::symlink_metadata(key)
-                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+                && index.admission.probe(Path::new(key), |path| {
+                    #[cfg(test)]
+                    scan_index::admission::probes::check_probe(path);
+                    fs::symlink_metadata(path).is_ok_and(|metadata| {
+                        metadata.is_file() && !metadata.file_type().is_symlink()
+                    })
+                }) == Some(true)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1126,4 +1161,37 @@ impl ScanIndex {
                 withheld_content_stamp: None,
             }) == CandidateDecision::Skip
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unavailable_hint_never_reaches_stat_or_the_open_queue() {
+    use crate::snapshot_roots::confirmed;
+    let dir = crate::test_scratch::ScratchDir::canonical("unavailable-queued-hint");
+    let source = SnapshotSource::Codex;
+    confirmed::tests::change_roster(&dir, source);
+    let scope = confirmed::Scope::capture(&dir, &dir, source).unwrap();
+    let mut index = ScanIndex::default();
+    index.admit_folders(source, &scope, &mut vec![dir.join("live/sessions")]);
+    let hints = [dir.join("removed/sessions/a.jsonl")];
+    assert!(checked_hints(&index, &hints, |_| panic!("stat while unavailable")).is_empty());
+    let other = [dir.join("process/sessions/b.jsonl")];
+    assert_eq!(
+        checked_hints(&index, &other, |path| fs::symlink_metadata(path)),
+        other
+    );
+    let mut registry = confirmed::Registry::load(&dir).unwrap();
+    let id = registry.rows[0].id.clone();
+    registry.remove(source, &id).unwrap();
+    registry.save(&dir).unwrap();
+    let mut index = ScanIndex::default();
+    index.admit_folders(
+        source,
+        &confirmed::Scope::capture(&dir, &dir, source).unwrap(),
+        &mut vec![dir.join("live/sessions")],
+    );
+    assert_eq!(
+        checked_hints(&index, &hints, |path| fs::symlink_metadata(path)),
+        hints
+    );
 }

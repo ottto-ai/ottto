@@ -455,6 +455,18 @@ pub(crate) fn claim_one_shot_sync_slot_for_test() -> bool {
     lane::claim_one_shot_sync_slot()
 }
 
+pub(crate) fn change_transcript_folders<T, E>(
+    change: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let _turn = SNAPSHOT_SYNC_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let result = change()?;
+    continuation::discard_retained();
+    Ok(result)
+}
+
 #[cfg(test)]
 pub(crate) fn status_test_scan_lock() -> std::sync::MutexGuard<'static, ()> {
     SNAPSHOT_SYNC_LOCK
@@ -557,6 +569,9 @@ pub(crate) fn scan_index_path_for_test(source: SnapshotSource) -> PathBuf {
 pub(crate) fn source_kind_for_test(source: SnapshotSource) -> SourceKind {
     source_kind(source)
 }
+
+#[cfg(test)]
+pub(crate) use tests::decoded_http_request;
 
 #[cfg(test)]
 mod tests;

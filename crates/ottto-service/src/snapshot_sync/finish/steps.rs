@@ -78,6 +78,51 @@ pub(super) struct ProgressRetirement<'a> {
     pub(super) identity_503_this_pass: Option<BTreeSet<String>>,
 }
 
+/// Preserve a dispatch that fit before instruction files were added. Only
+/// the old fallback changes the fingerprint. Both checks reserve the same bytes.
+pub(in crate::snapshot_sync) fn fit_host_dispatch(
+    source: SnapshotSource,
+    item: &mut crate::snapshots::SnapshotItem,
+    reserve: usize,
+    cap: usize,
+) {
+    let fits = |item: &crate::snapshots::SnapshotItem| {
+        crate::snapshots::claude_request_identity::item_bytes(item).saturating_add(reserve) <= cap
+    };
+    if fits(item) {
+        return;
+    }
+    if item
+        .session_start
+        .as_mut()
+        .and_then(|s| s.instruction_files.take())
+        .is_some()
+        && fits(item)
+    {
+        return;
+    }
+    item.host_dispatch = None;
+    item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
+}
+
+// Count current activity even if the verdict is unchanged or nothing uploads.
+// Neither an older history page nor a future clock is evidence of new work.
+fn composition_activity(
+    snapshots: &[crate::snapshots::SnapshotItem],
+    ceiling: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    snapshots
+        .iter()
+        .filter_map(|item| {
+            let (at, within) = crate::active_sessions::parse_session_activity(
+                item.source_last_activity_at.as_deref()?,
+                ceiling,
+            )?;
+            within.then_some(at)
+        })
+        .max()
+}
+
 /// The first phase of a finish: turns local evidence into the bodies this pass may
 /// upload. In order: the source's usage-authority fold (Claude only, see
 /// `finish/claude.rs`), the history-upgrade emission veto, session account binding,
@@ -102,6 +147,12 @@ pub(super) fn fold_local_evidence(
         activity_hint,
         ..
     } = *env;
+    // The other source may have supplied a matching call since the file closed.
+    if activity_hint.session_attribution_enabled && activity_hint.host_dispatch_supported {
+        daemon
+            .transcript_cache
+            .refresh_conductor(source, &mut scan_result.snapshots);
+    }
     let scan_agent_status = reconciliation_agent_status(scan_agent_status_collection);
     // State advances only after the exact paged replay census and its upload
     // both finish. Incomplete pages persist their cursor in the destination
@@ -217,6 +268,13 @@ pub(super) fn fold_local_evidence(
         );
     }
 
+    daemon.composition_activity(
+        source,
+        env.upload_destination_namespace,
+        support_dir,
+        || composition_activity(&scan_result.snapshots, OffsetDateTime::now_utc()),
+    );
+
     // A scan completed even if the optional cache write failed or upload later fails.
     record_collection_complete(source, &reconciled_at);
 
@@ -248,12 +306,7 @@ pub(super) fn fold_local_evidence(
         } else {
             0
         };
-        if crate::snapshots::claude_request_identity::item_bytes(item).saturating_add(reserve)
-            > env.identity_item_cap
-        {
-            item.host_dispatch = None;
-            item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
-        }
+        fit_host_dispatch(source, item, reserve, env.identity_item_cap);
     }
 
     // Account-switch backfill cutoff (server-issued at claim completion): a
@@ -410,6 +463,7 @@ pub(super) fn settle_pass_and_markers(
         ) {
             // Every participant reads the next tier now; the final at background QoS.
             Ok(Some((wake, first_import))) => {
+                env.daemon.wake_composition_history();
                 for participant in wake {
                     continuation::request_resident_scan_on_power(participant, first_import, power);
                 }
@@ -432,6 +486,10 @@ pub(super) fn settle_pass_and_markers(
             upload_destination_namespace,
             scan_started_at,
         )?;
+        // The last tier has no advance. Later replays are not imports.
+        if first_read_bootstrap {
+            env.daemon.wake_composition_history();
+        }
     }
     Ok(())
 }
@@ -688,4 +746,26 @@ fn record_backfill_completion(
         return Err(anyhow!("local snapshot backfill state save failed"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use crate::snapshots::SnapshotItem;
+
+    #[test]
+    fn composition_takes_the_latest_activity_at_or_before_the_ceiling() {
+        let now = OffsetDateTime::now_utc();
+        let item = |at: OffsetDateTime| SnapshotItem {
+            source_last_activity_at: Some(at.format(&Rfc3339).unwrap()),
+            ..Default::default()
+        };
+        let future = item(now + time::Duration::seconds(1));
+        assert_eq!(
+            composition_activity(std::slice::from_ref(&future), now),
+            None
+        );
+        let rows = [item(now), item(now - time::Duration::days(2)), future];
+        assert_eq!(composition_activity(&rows, now), Some(now));
+    }
 }
