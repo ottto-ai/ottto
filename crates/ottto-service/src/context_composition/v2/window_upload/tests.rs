@@ -1556,6 +1556,7 @@ impl Example {
 
     fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
         let run = Run {
+            start: None,
             roster: None,
             clock: &Default::default(),
             state_dir: self.dir.to_path_buf(),
@@ -2665,6 +2666,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     write_json(&path, &e.index).unwrap();
     e.relay.status = 200;
     let mut run = Run {
+        start: None,
         roster: None,
         clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
@@ -2724,6 +2726,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
     logout(&e.dir);
     let run = Run {
+        start: None,
         roster: None,
         clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),

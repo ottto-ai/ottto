@@ -23,7 +23,9 @@ use super::aggregate::{
 };
 use super::checkpoint::{name_hash, read_json, write_json};
 use super::file::Source;
+use super::harvest::Run;
 use super::scope::{scope_file_stem, Scope};
+use super::window_upload::Gate;
 use super::{
     COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_STALENESS_SECS, UPLOAD_TOP_FILES,
     UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
@@ -237,7 +239,9 @@ pub(super) fn upload_scope(
     now: OffsetDateTime,
     window: Window,
 ) -> UploadResult {
-    upload_checked(state_dir, source, scope, target, now, window, None, None)
+    upload_checked(
+        state_dir, source, scope, target, now, window, None, None, None,
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "one upload's inputs")]
@@ -249,6 +253,7 @@ pub(super) fn upload_checked(
     now: OffsetDateTime,
     window: Window,
     roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    pass: Option<(&Run, &Gate)>,
     mut handed: Option<&mut super::scope::Handed>,
 ) -> UploadResult {
     let path = ack_path(state_dir, source, &scope.scope_id);
@@ -264,7 +269,7 @@ pub(super) fn upload_checked(
     };
     let mut disk = OnDisk::Prior;
     let result = upload_known(
-        scope, source, target, now, window, roster, &path, &mut prior, &mut disk,
+        scope, source, target, now, window, roster, pass, &path, &mut prior, &mut disk,
     );
     // The receipts as this upload leaves the file, for the same pass's send.
     let kept = match disk {
@@ -296,6 +301,7 @@ fn upload_known(
     now: OffsetDateTime,
     window: Window,
     roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    pass: Option<(&Run, &Gate)>,
     path: &Path,
     prior: &mut Option<UploadAck>,
     disk: &mut OnDisk,
@@ -354,7 +360,14 @@ fn upload_known(
     if roster.is_some_and(|r| !r.current()) {
         return failed;
     }
-    let Ok(receipt) = target.uploader.upload(&payload) else {
+    // The account can change between two folders of one pass.
+    let sent = match pass {
+        Some((run, gate)) => gate.admitted(run, source, target, |target| {
+            target.uploader.upload(&payload).ok()
+        }),
+        None => Some(target.uploader.upload(&payload).ok()),
+    };
+    let Some(receipt) = sent.flatten() else {
         return failed;
     };
     let uploaded = UploadResult {
@@ -808,7 +821,8 @@ pub(super) fn build_request(
         session_count_7d,
         session_count_window,
         session_count_30d,
-        retention_floor: ymd(window.floor),
+        // What the server may drop: age only, never a later first day.
+        retention_floor: ymd(Window::ending(window.today).floor),
         history_reset_at: scope.history_reset_at.map(ymd),
         upload_mode: "changed_days",
     };

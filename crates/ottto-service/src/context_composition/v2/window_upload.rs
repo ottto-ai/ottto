@@ -855,6 +855,21 @@ impl Gate {
             && self.current.destination == pass.current.destination
     }
 
+    /// Post one changed-days upload, only while the account this pass began
+    /// under is still the signed-in one.
+    pub(super) fn admitted<T>(
+        &self,
+        run: &Run,
+        source: Source,
+        target: &mut UploadTarget,
+        post: impl FnOnce(&mut UploadTarget) -> T,
+    ) -> Option<T> {
+        let permitted = |saved: &InstallRecord, target: &UploadTarget| {
+            saved.gate.same_pass(self) && target.uploader.binding_current(&self.current.destination)
+        };
+        admit(run, source, target, permitted, post)
+    }
+
     fn locked(run: &Run, source: Source) -> Option<(InstallRecord, File)> {
         let guard = lock(&run.state_dir).ok()?;
         let saved = read_json(&install_path(&run.state_dir, source.label())).ok()??;
@@ -1986,6 +2001,33 @@ struct Sender<'a> {
     folders: Option<crate::snapshot_roots::folders::Page>,
 }
 
+/// Post while an account change waits: only if `permitted` still holds, read
+/// again under the lock such a change takes first.
+fn admit<T>(
+    run: &Run,
+    source: Source,
+    target: &mut UploadTarget,
+    permitted: impl FnOnce(&InstallRecord, &UploadTarget) -> bool,
+    post: impl FnOnce(&mut UploadTarget) -> T,
+) -> Option<T> {
+    let (saved, guard) = Gate::locked(run, source)?;
+    let path = admission_path(&run.state_dir).ok()?;
+    let (handle, false) = admission(&path).ok()? else {
+        return None;
+    };
+    let file = handle.file.try_lock().ok()?;
+    uninterrupted(|| file.lock_shared()).ok()?;
+    let _lease = UploadLease(file);
+    if !admission_current(&path, &handle).ok()? || !permitted(&saved, target) {
+        return None;
+    }
+    if run.roster.as_ref().is_some_and(|r| !r.current()) {
+        return None;
+    }
+    drop(guard);
+    Some(post(target))
+}
+
 impl Sender<'_> {
     // Visit all selected shards before retiring receipts or reserving a
     // revision. A damaged shard must never look like a removal.
@@ -2209,22 +2251,7 @@ impl Sender<'_> {
         target: &mut UploadTarget,
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
-        let (saved, guard) = Gate::locked(run, source)?;
-        let path = admission_path(&run.state_dir).ok()?;
-        let (handle, false) = admission(&path).ok()? else {
-            return None;
-        };
-        let file = handle.file.try_lock().ok()?;
-        uninterrupted(|| file.lock_shared()).ok()?;
-        let _lease = UploadLease(file);
-        if !admission_current(&path, &handle).ok()? || !self.permitted(&saved, target) {
-            return None;
-        }
-        if run.roster.as_ref().is_some_and(|r| !r.current()) {
-            return None;
-        }
-        drop(guard);
-        Some(post(target))
+        admit(run, source, target, |s, t| self.permitted(s, t), post)
     }
 
     fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {

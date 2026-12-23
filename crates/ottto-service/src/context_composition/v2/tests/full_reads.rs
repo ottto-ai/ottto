@@ -315,6 +315,7 @@ fn larger_file_is_read_whole_after_a_smaller_grant_in_the_same_run() {
         clock: &'a window_upload::PassClock,
     ) -> Run<'a> {
         Run {
+            start: None,
             clock,
             roster: None,
             start_verdicts: Default::default(),

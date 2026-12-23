@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use time::OffsetDateTime;
 
 struct Work {
     key: String,
@@ -274,7 +275,10 @@ pub(super) fn run_source_inner(
     let cpu_started = thread_cpu_micros();
     let mut stats = SourceStats::default();
     let today = day_of(run.now.date());
-    let window = Window::ending(today);
+    let mut window = Window::ending(today);
+    if let Some(start) = run.start {
+        window = start.window(window);
+    }
     let now_secs = run.now.unix_timestamp();
     let path = index_path(&run.state_dir, source);
     let install_file = install_path(&run.state_dir, source.label());
@@ -847,7 +851,7 @@ pub(super) fn run_source_inner(
         ) else {
             continue;
         };
-        if let Some(target) = target.as_mut() {
+        if let Some(target) = target.as_mut().filter(|_| has_own_days(run, &scope)) {
             crate::start_token_meter::assert_no_meter("composition upload");
             let result = upload_checked(
                 &run.state_dir,
@@ -857,6 +861,7 @@ pub(super) fn run_source_inner(
                 run.now,
                 window,
                 run.roster.as_ref(),
+                Some((&*run, &index.gate)),
                 Some(&mut handed),
             );
             count_upload(source, result, &mut stats);
@@ -972,8 +977,23 @@ fn process_scope(
             }
         }
     };
-    let generation = scope.generation.max(highest_generation(&path)) + 1;
+    // Counted for another account: this one's totals begin empty. The files
+    // stay where they were read to, and drop their shares of the old totals.
+    let restart = run
+        .start
+        .filter(|start| start.earlier(run, source, &scope))
+        .map(|start| start.day);
     let mut groups: BTreeMap<u16, Vec<Work>> = BTreeMap::new();
+    let mut window = window;
+    if let Some(day) = restart {
+        window = window.starting(day);
+        scope.agg = Aggregate::default();
+        scope.history_reset_at = Some(day - 1);
+        groups.extend(scope.shards.keys().map(|id| (*id, Vec::new())));
+        stats.count("scopes_restarted", 1);
+    }
+    let window = window;
+    let generation = scope.generation.max(highest_generation(&path)) + 1;
     for item in items.drain(..) {
         groups.entry(shard_id(&item.key)).or_default().push(item);
     }
@@ -997,7 +1017,8 @@ fn process_scope(
     let mut ack = None;
     let mut groups = groups.into_iter();
     for (id, mut items) in groups.by_ref() {
-        if stats.cut || Instant::now() >= run.deadline {
+        // A restart is whole or not at all: every file drops its share.
+        if restart.is_none() && (stats.cut || Instant::now() >= run.deadline) {
             stats.cut = true;
             break;
         }
@@ -1008,6 +1029,9 @@ fn process_scope(
             return None;
         }
         for cp in scope.files.values_mut() {
+            if restart.is_some() {
+                cp.compact(generation);
+            }
             index.gate.erase_parse(&mut cp.parse);
             for record in &mut cp.parse.counts {
                 let (saved, _) =
@@ -1641,6 +1665,11 @@ fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) {
     let _ = fs::remove_file(super::upload::ack_path(state_dir, source, scope_id));
 }
 
+/// Under a start date, a folder is sent once it has a day of its own.
+fn has_own_days(run: &Run, scope: &Scope) -> bool {
+    run.start.is_none() || !scope.agg.days.is_empty()
+}
+
 fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
     stats.record_ack(result.ack);
     match result.outcome {
@@ -1678,6 +1707,16 @@ fn upload_other_scopes(
     window: Window,
     stats: &mut SourceStats,
 ) {
+    // Folders not used since a start date have nothing for this account.
+    let used: Option<BTreeSet<String>> = run.start.map(|start| {
+        let day = |at: Stamp| {
+            OffsetDateTime::from_unix_timestamp(at.0).map_or(Day::MIN, |at| day_of(at.date()))
+        };
+        let pins = index.files.values();
+        pins.filter(|pin| day(pin.mtime) >= start.day)
+            .filter_map(|pin| pin.scope.clone())
+            .collect()
+    });
     for (scope_id, generation) in index.scope_generations.clone() {
         let scope_id = &scope_id;
         if done.contains(scope_id)
@@ -1696,7 +1735,7 @@ fn upload_other_scopes(
                 || ack.upload_shape_changed(target)
                 || run.now.unix_timestamp() - ack.posted_at >= super::UPLOAD_STALENESS_SECS
         });
-        if !due {
+        if !due || (ack.is_none() && used.as_ref().is_some_and(|used| !used.contains(scope_id))) {
             continue;
         }
         let path = scope_path(&run.state_dir, source, scope_id);
@@ -1711,7 +1750,17 @@ fn upload_other_scopes(
                 continue;
             }
         };
+        // Totals from before a start date wait for the read that clears them.
+        if run
+            .start
+            .is_some_and(|start| start.earlier(run, source, &scope))
+        {
+            continue;
+        }
         scope.agg.prune(window);
+        if !has_own_days(run, &scope) {
+            continue;
+        }
         crate::start_token_meter::assert_no_meter("composition upload");
         let result = upload_checked(
             &run.state_dir,
@@ -1721,6 +1770,7 @@ fn upload_other_scopes(
             run.now,
             window,
             run.roster.as_ref(),
+            Some((run, &index.gate)),
             None,
         );
         count_upload(source, result, stats);

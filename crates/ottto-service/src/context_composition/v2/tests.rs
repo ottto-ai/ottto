@@ -834,6 +834,7 @@ impl Env {
         resolver: &mut dyn ScopeResolver,
     ) -> SourceStats {
         let mut run = Run {
+            start: None,
             clock: &self.clock,
             roster: None,
             start_verdicts: crate::snapshots::start_verdict_store::load(
@@ -1164,6 +1165,7 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
         );
         let mut resolver = FolderResolver::default();
         let mut run = Run {
+            start: None,
             clock: &Default::default(),
             roster: None,
             state_dir: env.state.clone(),
@@ -1938,6 +1940,7 @@ fn scope_key_is_stable_across_worktrees() {
     let now = base_now();
     let run = |now: OffsetDateTime, resolver: &mut dyn ScopeResolver| {
         let mut run = Run {
+            start: None,
             clock: &Default::default(),
             roster: None,
             start_verdicts: Default::default(),
@@ -2408,6 +2411,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
     let run = |now: OffsetDateTime| {
         let mut resolver = super::scope::GitScopeResolver;
         let mut run = Run {
+            start: None,
             clock: &Default::default(),
             roster: None,
             start_verdicts: Default::default(),
@@ -4518,6 +4522,7 @@ impl Env {
         cutoff: checkpoint::Stamp,
     ) -> SourceStats {
         let mut run = Run {
+            start: None,
             clock: &self.clock,
             roster: None,
             start_verdicts: crate::snapshots::start_verdict_store::load(

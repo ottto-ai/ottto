@@ -45,14 +45,14 @@ use super::super::discovery::transcript_copy_key;
 use super::super::harvest::{
     agent_source_label, destination_identity, local_harvest_disabled, org_disabled_marker_path,
 };
-use super::aggregate::{self, day_of, Day};
+use super::aggregate::{self, day_of, Day, Window};
 use super::checkpoint::{
     birth_secs, born_secs, file_identity, prefix_matches, read_json, stamp, write_json, Index, Pin,
     RunRecord, Stamp,
 };
 use super::file::{new_parse_state_before, LineStats, Source};
 use super::health::{HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
-use super::scope::{linked_worktrees, resolved_missing, GitScopeResolver, ScopeResolver};
+use super::scope::{linked_worktrees, resolved_missing, GitScopeResolver, Scope, ScopeResolver};
 use super::upload::{self, UploadTarget, Uploader};
 use super::window_upload::{self, Gate};
 use super::{
@@ -794,11 +794,12 @@ pub(super) fn run_for_device(
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
     let start_destination =
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
-    let history = worktrees
-        .history
-        .then(|| crate::backfill::load_backfill_state(support_dir));
+    let backfill = crate::backfill::load_backfill_state(support_dir);
+    let history = worktrees.history.then_some(&backfill);
+    let start = Start::saved(&backfill, now, &destination);
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
+        start,
         clock,
         roster: None,
         start_verdicts: crate::snapshots::start_verdict_store::load(
@@ -901,8 +902,8 @@ pub(super) fn run_for_device(
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let cutoff = history
-            .as_ref()
-            .and_then(|state| history_cutoff(state, &namespace, snapshot_source));
+            .and_then(|state| history_cutoff(state, &namespace, snapshot_source))
+            .map(|since| start.map_or(since, |start| since.max(start.at)));
         let mut stats = run_source(&mut run, source, &roots, target, cutoff);
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);
@@ -1369,7 +1370,77 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // One run.
 // -------------------------------------------------------------------------
 
+/// Where this account starts on a Mac that another account used before and
+/// whose history it does not take over.
+#[derive(Clone, Copy)]
+pub(super) struct Start<'a> {
+    pub(super) at: Stamp,
+    /// The first whole day after `at`; the day itself cannot be split.
+    pub(super) day: Day,
+    /// The saved date is known. A lost one only holds back the folders this
+    /// account has never uploaded.
+    pub(super) known: bool,
+    pub(super) destination: &'a str,
+}
+
+impl<'a> Start<'a> {
+    pub(super) fn saved(
+        state: &crate::backfill::BackfillState,
+        now: OffsetDateTime,
+        destination: &'a str,
+    ) -> Option<Self> {
+        let saved = state.backfill_cutoff_at.as_deref();
+        if saved.is_none() && !state.prior_history_unverified {
+            return None;
+        }
+        let known = saved.and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
+        let at = known.unwrap_or(now).to_offset(time::UtcOffset::UTC);
+        Some(Self {
+            at: (at.unix_timestamp(), at.nanosecond()),
+            day: day_of(at.date()) + 1,
+            known: known.is_some(),
+            destination,
+        })
+    }
+
+    pub(super) fn window(&self, window: Window) -> Window {
+        if self.known {
+            window.starting(self.day)
+        } else {
+            window
+        }
+    }
+
+    /// Whether a folder's totals can hold anything from before this start.
+    /// What this account already uploaded stays as it is.
+    pub(super) fn earlier(&self, run: &Run, source: Source, scope: &Scope) -> bool {
+        let agg = &scope.agg;
+        if agg.days.is_empty()
+            && agg.all_parts.is_empty()
+            && agg.all_tools.is_empty()
+            && agg.all_files.is_empty()
+        {
+            return false;
+        }
+        // The all-time rows have no days: the kept days speak for them only
+        // while they reach back to the start.
+        let begun = scope.history_reset_at.is_some_and(|at| at >= self.day - 1)
+            || (self.day > Window::ending(day_of(run.now.date())).floor
+                && agg
+                    .days
+                    .keys()
+                    .next()
+                    .is_some_and(|(day, _)| *day >= self.day));
+        !begun
+            && window_upload::receipts(run, source, &scope.scope_id)
+                .0
+                .destination
+                != self.destination
+    }
+}
+
 pub(super) struct Run<'a> {
+    pub(super) start: Option<Start<'a>>,
     pub(super) clock: &'a window_upload::PassClock,
     pub(super) roster: Option<crate::snapshot_roots::confirmed::Scope>,
     pub(super) state_dir: PathBuf,
@@ -1964,6 +2035,7 @@ pub(super) mod tests {
         static CUT_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FAIL_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static CRASH_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
+        static AFTER_FIRST_SCOPE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static GROW: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
     }
 
@@ -1972,7 +2044,15 @@ pub(super) mod tests {
         CRASH_AFTER.with(|cell| cell.set(commits));
     }
 
+    /// Run `change` once, between the first scope's upload and the next scope.
+    pub(in super::super) fn set_after_first_scope(change: Box<dyn FnOnce()>) {
+        AFTER_FIRST_SCOPE.with(|cell| *cell.borrow_mut() = Some(change));
+    }
+
     pub(super) fn crash_now(committed: u64) -> bool {
+        if let Some(change) = AFTER_FIRST_SCOPE.with(|cell| cell.borrow_mut().take()) {
+            change();
+        }
         CRASH_AFTER.with(|cell| cell.get().is_some_and(|after| committed >= after))
     }
 
