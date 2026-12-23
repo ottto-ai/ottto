@@ -1947,6 +1947,12 @@ impl SourceStats {
                 self.lines.replies_before_birth,
             );
         }
+        if self.lines.reply_lines_older_than_file > 0 {
+            counts.insert(
+                "reply_lines_older_than_file".into(),
+                self.lines.reply_lines_older_than_file,
+            );
+        }
         if self.lines.history_lines_skipped > 0 {
             counts.insert(
                 "history_lines_skipped".into(),
