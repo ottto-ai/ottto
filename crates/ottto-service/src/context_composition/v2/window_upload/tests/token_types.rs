@@ -404,6 +404,88 @@ fn closed_day(r: &mut Record) {
 }
 
 #[test]
+fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
+    let (support, highest_before_restart) = {
+        let mut e = Example::new(|r| {
+            closed_day(r);
+            r.units.insert(10, (7, rows(11000, 56)));
+        });
+        e.relay.fail_after = Some(1);
+        let (stats, _) = e.execute(false, Some(true));
+        assert_eq!(e.relay.bodies.len(), 1);
+        let body = &e.relay.bodies[0];
+        assert_eq!(body["counting_version"], 1);
+        let pieces = body["units"].as_array().unwrap();
+        assert!(!pieces.is_empty());
+        assert_eq!(pieces[0]["day"], "1970-01-11");
+        assert_eq!(pieces[0]["generation"], 41);
+        assert!(pieces[0]["pieces"].as_u64().unwrap() > pieces.len() as u64);
+        assert_eq!(stats.windows["stored"], pieces.len());
+        assert!(stats.windows["pieces"] > pieces.len());
+        assert!(e.ack().windows.is_empty());
+        let highest = pieces
+            .iter()
+            .map(|piece| piece["revision"].as_u64().unwrap())
+            .max()
+            .unwrap();
+
+        // The worker saves the index after send, even on timeout.
+        write_json(&index_path(&e.dir, SOURCE), &e.index).unwrap();
+        let lock_path = admission_path(&e.dir).unwrap();
+        admission_cache().unwrap().remove(&lock_path);
+        (e._support, highest)
+    };
+
+    let dir = state_dir(&support);
+    let mut e = Example {
+        _support: support,
+        index: read_json(&index_path(&dir, SOURCE)).unwrap().unwrap(),
+        dir,
+        handed: Handed::default(),
+        now: instant(12 * DAY * 1_000_000),
+        relay: Relay {
+            live: Some(Hint {
+                token_types: true,
+                ..hint("a", 12)
+            }),
+            replies: Default::default(),
+            bodies: Vec::new(),
+            last_body: Vec::new(),
+            compositions: Vec::new(),
+            status: 200,
+            fail_after: None,
+            interrupt_first: false,
+            finished: None,
+        },
+    };
+    e.pass(true);
+    let mut pieces: Vec<&Value> = Vec::new();
+    for body in &e.relay.bodies {
+        assert_eq!(body["counting_version"], TYPE_RULES);
+        pieces.extend(body["units"].as_array().unwrap());
+    }
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces[0]["pieces"], pieces.len());
+    let revision = pieces[0]["revision"].as_u64().unwrap();
+    assert!(revision > highest_before_restart);
+    for (i, piece) in pieces.iter().enumerate() {
+        assert_eq!(piece["day"], "1970-01-11");
+        assert_eq!(piece["generation"], 41);
+        assert_eq!(piece["piece"], i);
+        assert_eq!(piece["revision"], revision);
+    }
+    let ack = e.ack();
+    let receipt = &ack.windows["a/41/10"];
+    assert!(receipt.answered && receipt.by_column);
+    assert_eq!(receipt.wire_revision, Some(revision));
+    assert!(!e.index.owed_windows.contains(SCOPE));
+
+    let posts = e.relay.bodies.len();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), posts);
+}
+
+#[test]
 fn older_same_day_hint_cannot_enable_token_types() {
     let mut legacy = Example::new(closed_day);
     legacy.run(false);
