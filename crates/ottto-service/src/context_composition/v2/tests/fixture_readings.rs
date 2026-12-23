@@ -231,3 +231,14 @@ fn fixture_readings_match_frozen_values() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn codex_fixtures_read_the_same_in_any_split() {
+    let dir = scratch("composition-v2-codex-goldens");
+    for (name, records) in codex_parity_fixtures() {
+        let path = dir.join(format!("{name}.jsonl"));
+        write_records(&path, &records);
+        assert_split_parity(Reading::default, Source::Codex, &[&path]);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -441,17 +441,6 @@ fn claude_fixtures_read_the_same_in_any_split() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn codex_fixtures_read_the_same_in_any_split() {
-    let dir = scratch("composition-v2-codex-goldens");
-    for (name, records) in fixture_readings::codex_parity_fixtures() {
-        let path = dir.join(format!("{name}.jsonl"));
-        write_records(&path, &records);
-        assert_split_parity(Reading::default, Source::Codex, &[&path]);
-    }
-    fs::remove_dir_all(dir).unwrap();
-}
-
 /// [behaviour] A message another agent sent this Codex thread is input: its
 /// plain text counts as a prompt written by an agent (request 1's while that
 /// request is open), it never starts a request, and an encrypted block adds
