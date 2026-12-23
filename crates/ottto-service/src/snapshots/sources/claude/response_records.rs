@@ -56,6 +56,19 @@ impl ClaudeResponseBook {
         keys
     }
 
+    /// Whether the response under `response_key` holds an advisor part.
+    /// Scans the index: called only for a rare record shape.
+    pub(in crate::snapshots) fn has_advisor_part(&self, response_key: &str) -> bool {
+        self.index
+            .iter()
+            .any(|(key, _)| claude_advisor_key_response(key) == Some(response_key))
+    }
+
+    pub(in crate::snapshots) fn get(&self, key: &str) -> Option<&ClaudeResponseObservation> {
+        let slot = *self.index.get(key)?;
+        self.responses.get(slot as usize)
+    }
+
     pub(in crate::snapshots) fn get_mut(
         &mut self,
         key: &str,
@@ -79,11 +92,84 @@ impl ClaudeResponseBook {
         true
     }
 
+    /// The responses, the advisor parts retained beside them (each carrying
+    /// its response's sequence) and the interned selectors.
     pub(in crate::snapshots) fn into_parts(
         self,
-    ) -> (Vec<ClaudeResponseObservation>, ClaudeSelectorTable) {
-        (self.responses.into_vec(), self.selectors)
+    ) -> (
+        Vec<ClaudeResponseObservation>,
+        Vec<ClaudeResponseObservation>,
+        ClaudeSelectorTable,
+    ) {
+        let mut advisor_slots = self
+            .index
+            .iter()
+            .filter(|(key, _)| claude_advisor_key_response(key).is_some())
+            .map(|(_, slot)| *slot as usize)
+            .collect::<Vec<_>>();
+        let responses = self.responses.into_vec();
+        if advisor_slots.is_empty() {
+            return (responses, Vec::new(), self.selectors);
+        }
+        advisor_slots.sort_unstable();
+        let mut parts = Vec::with_capacity(advisor_slots.len());
+        let mut own = Vec::with_capacity(responses.len() - advisor_slots.len());
+        for (slot, response) in responses.into_iter().enumerate() {
+            if advisor_slots.binary_search(&slot).is_ok() {
+                parts.push(response);
+            } else {
+                own.push(response);
+            }
+        }
+        (own, parts, self.selectors)
     }
+
+    /// Per slot (first-seen order), whether it holds an advisor part; empty
+    /// when no slot does.
+    pub(in crate::snapshots) fn advisor_slots(&self) -> Vec<bool> {
+        if !self
+            .index
+            .iter()
+            .any(|(key, _)| claude_advisor_key_response(key).is_some())
+        {
+            return Vec::new();
+        }
+        let mut advisor = vec![false; self.responses.len()];
+        for (key, slot) in self.index.iter() {
+            if claude_advisor_key_response(key).is_some() {
+                if let Some(at) = advisor.get_mut(*slot as usize) {
+                    *at = true;
+                }
+            }
+        }
+        advisor
+    }
+}
+
+/// Book key of one advisor model's part of the response under `response_key`.
+/// Response keys start with `p`, `m`, `r` or `u`; `a` names an advisor part.
+pub(in crate::snapshots) fn claude_advisor_key(model: &str, response_key: &str) -> String {
+    format!("a\u{1f}{model}\u{1f}{response_key}")
+}
+
+/// The response key an advisor part's book key names; None for a response.
+pub(in crate::snapshots) fn claude_advisor_key_response(key: &str) -> Option<&str> {
+    key.strip_prefix("a\u{1f}")?
+        .split_once('\u{1f}')
+        .map(|(_, response)| response)
+}
+
+/// An advisor part's selector: the response's, without the executor-only
+/// `speed_mode` and `service_tier` (a priority commitment does not extend to
+/// the advisor; the advisor tool has no speed) and without a context bucket,
+/// which the part derives from its own prompt.
+pub(in crate::snapshots) fn claude_advisor_selector(selector: &SelectorCapture) -> SelectorCapture {
+    let mut advisor = selector.clone();
+    for field in ["speed_mode", "service_tier", "context_bucket"] {
+        advisor.context.remove(field);
+        advisor.sources.remove(field);
+    }
+    advisor
 }
 
 #[derive(Debug, Clone, Default)]
@@ -647,6 +733,67 @@ pub(crate) struct ClaudeTranscriptUsageOccurrence {
     pub(in crate::snapshots) effective_input_context: u64,
     /// Page-local `e2` outcome; neither persisted nor sent.
     pub(in crate::snapshots) telemetry_attached: bool,
+    /// The advisor models' usage inside this request, priced under each
+    /// advisor model (`usage` is the executor's own). Empty without the
+    /// advisor tool. Page-local, rebuilt each pass; neither persisted nor sent.
+    pub(in crate::snapshots) advisor: Vec<ClaudeAdvisorPart>,
+}
+
+impl ClaudeTranscriptUsageOccurrence {
+    /// The request's whole usage: its own and every advisor part's.
+    pub(in crate::snapshots) fn usage_with_advisor(&self) -> UsageTotals {
+        let mut usage = self.usage.clone();
+        for part in &self.advisor {
+            let added = usage.add(&part.usage);
+            debug_assert!(added);
+        }
+        usage
+    }
+
+    /// Whether this copy of a request holds at least `other`'s usage, model
+    /// by model: its own usage, and for each of `other`'s advisor parts a
+    /// part of the same model and selector. A copy that covers another can
+    /// replace it without losing a model's row.
+    pub(in crate::snapshots) fn covers(&self, other: &Self) -> bool {
+        self.usage.is_monotonic_after(&other.usage)
+            && self.same_executor_pricing(other)
+            && other.advisor.iter().all(|part| {
+                self.advisor.iter().any(|mine| {
+                    mine.model == part.model
+                        && mine.selector == part.selector
+                        && mine.usage.is_monotonic_after(&part.usage)
+                })
+            })
+    }
+
+    /// With an advisor part on either copy, both executors must price alike
+    /// (model, selector, effort) before one copy can stand for the other.
+    /// Copies without advisor parts compare as before.
+    fn same_executor_pricing(&self, other: &Self) -> bool {
+        (self.advisor.is_empty() && other.advisor.is_empty())
+            || (self.model == other.model
+                && self.reasoning_effort == other.reasoning_effort
+                && *self.selector == *other.selector)
+    }
+
+    /// Whether two copies of a request carry the same usage, model by model.
+    pub(in crate::snapshots) fn same_usage(&self, other: &Self) -> bool {
+        self.usage == other.usage
+            && self.same_executor_pricing(other)
+            && self.advisor.len() == other.advisor.len()
+            && other.advisor.iter().all(|part| self.advisor.contains(part))
+    }
+}
+
+/// One advisor model's resolved usage inside one request.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClaudeAdvisorPart {
+    pub(in crate::snapshots) model: String,
+    /// `request_count` 0: the request is counted once, on its own usage.
+    pub(in crate::snapshots) usage: UsageTotals,
+    /// The response's selector without executor-only fields, plus the
+    /// part's own context bucket.
+    pub(in crate::snapshots) selector: SelectorCapture,
 }
 
 /// Why a retained Claude response has no resolution.
@@ -724,6 +871,25 @@ impl ClaudeResponseObservation {
             cache_slot,
         );
         self.records.push(record);
+    }
+
+    /// Whether the retained records count advisor tokens inside the
+    /// response's own usage (an older parser, or an unsplit record): some
+    /// record cannot precede `usage` (the new record's own) yet every record
+    /// precedes `whole` (its own plus its advisor parts). The new record then
+    /// keeps that basis, so one response never mixes the two.
+    pub(in crate::snapshots) fn holds_whole_basis(
+        &self,
+        usage: &UsageTotals,
+        whole: &UsageTotals,
+    ) -> bool {
+        let prior = || {
+            self.records
+                .iter()
+                .map(|record| record.usage.clone().decode())
+        };
+        prior().any(|prior| !claude_usage_is_progressive_after(usage, &prior))
+            && prior().all(|prior| claude_usage_is_progressive_after(whole, &prior))
     }
 
     #[cfg(test)]
@@ -968,7 +1134,8 @@ crate::durable_tail_codec::durable_struct!(ClaudeResponseObservation {
     N desktop_request: RetiredDesktopRequest,
     N rule_epoch: u8,
 });
-crate::heap_layout_bound::fields!(ClaudeTranscriptUsageOccurrence; sequence, usage, model, selector, reasoning_effort, timestamp, event_clock_complete, effective_input_context, telemetry_attached);
+crate::heap_layout_bound::fields!(ClaudeTranscriptUsageOccurrence; sequence, usage, model, selector, reasoning_effort, timestamp, event_clock_complete, effective_input_context, telemetry_attached, advisor);
+crate::heap_layout_bound::fields!(ClaudeAdvisorPart; model, usage, selector);
 
 #[cfg(test)]
 mod output_tests {

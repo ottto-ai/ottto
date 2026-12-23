@@ -94,7 +94,13 @@ fn transcript(env: &Env, source: Source, name: &str) -> PathBuf {
 }
 
 /// One pass on day `n`, with the saved start date read as a real pass reads it.
-fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut Pass) {
+fn run_pass(
+    env: &Env,
+    source: Source,
+    n: i64,
+    destination: &str,
+    uploader: &mut Pass,
+) -> SourceStats {
     let now = day(n);
     let saved = crate::backfill::load_backfill_state(&env.state);
     let start = harvest::saved_start(&saved, Some(uploader.credential));
@@ -135,7 +141,7 @@ fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut
         Source::Codex => crate::snapshots::SnapshotSource::Codex,
     };
     let cutoff = harvest::history_cutoff(&saved, "synthetic", snapshots);
-    run_source(&mut run, source, from_ref(&env.root), Some(target), cutoff);
+    run_source(&mut run, source, from_ref(&env.root), Some(target), cutoff)
 }
 
 fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
@@ -449,8 +455,14 @@ fn an_unclear_start_sends_nothing_old(source: Source) {
 fn a_corrected_start_sends_the_days_left_out(source: Source) {
     let handover = Handover::new("corrected", source, Some(3));
     append_records(&handover.path, &handover.work(2, AFTER));
-    for _ in 0..2 {
-        assert!(handover.pass(4, "b", "device-b").is_empty());
+    for repeat in [false, true] {
+        let mut pass = pass_for("b", &handover.signed_in);
+        let stats = run_pass(&handover.env, source, 4, "device-b", &mut pass);
+        assert!(pass.sent.is_empty());
+        if repeat {
+            // Settled by the pass before: the folder is not loaded again.
+            assert_eq!(stats.upload_unchanged, 0);
+        }
         // The pass without a day to send is settled under its own start.
         let scope = handover.env.scope(source);
         let file = upload::ack_path(&handover.env.state, source, &scope.scope_id);
