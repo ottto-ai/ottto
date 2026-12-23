@@ -107,6 +107,12 @@ impl Default for SnapshotUploadPolicy {
     }
 }
 
+/// Whether MCP inventory harvesting is switched off on this Mac: a server the
+/// app only lists is then not named in any upload.
+pub(crate) fn server_names_off_here() -> bool {
+    crate::mcp_inventory::local_harvest_disabled(&ottto_core::default_support_dir())
+}
+
 impl SnapshotUploadPolicy {
     /// Nothing optional leaves the Mac: no fetched or remembered policy exists.
     pub(crate) const MOST_PRIVATE: Self = Self {

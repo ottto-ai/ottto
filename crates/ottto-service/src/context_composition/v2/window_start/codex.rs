@@ -3,7 +3,7 @@
 use super::super::codex::{agent_message, content_labels, AgentMessage};
 use super::super::decode::{BlockView, CodexPayload, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
-use super::{checked_name, Group, Key, Kind, Parts, Places};
+use super::{checked_name, identifier, Group, Key, Kind, Parts, Places};
 use crate::codex_prelude_footprint::{
     base_instructions, declares_fork, response_item_kind, ResponseItem, BASE_INSTRUCTIONS_KIND,
     HOST_SKILLS_KIND, PROJECT_DOC_SEPARATOR,
@@ -347,7 +347,9 @@ impl Pending {
                     let raw = body.trim();
                     let raw = raw.split_once(": ").map_or(raw, |(name, _)| name);
                     let raw = raw.split_once(" [").map_or(raw, |(name, _)| name);
-                    let checked = if labels {
+                    // A record names its file; other text is not a name.
+                    let listed = body.contains(" (file: ") && identifier(raw);
+                    let checked = if labels && listed {
                         names::skill_name(raw, true)
                     } else {
                         None
@@ -360,6 +362,7 @@ impl Pending {
                 }
                 Some(body) if active && !skills => {
                     let raw = body.split_once(':').map_or(body, |(name, _)| name).trim();
+                    let labels = labels && identifier(raw);
                     match raw.strip_prefix("mcp__") {
                         Some(server) => {
                             Key::Start(YourSetup, Kind::ServerListed, checked_name(server, labels))

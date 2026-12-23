@@ -2,7 +2,7 @@
 use super::super::{decode::Raw, window_upload::model_id_ok};
 use super::claude::{At, Reply, Starts};
 use super::codex::{usage_digest, Input, Pending};
-use super::Places;
+use super::{NameRules, Places};
 use crate::context_counter::{Day, DaySums, Model, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,10 +75,10 @@ impl Saved {
 
     pub(in super::super) fn hide_names(&mut self) {
         if let Some(p) = &mut self.pending {
-            p.1.parts.hide_names(false, false);
+            p.1.parts.hide_names(NameRules::default());
         }
         for start in self.windows.values_mut() {
-            start.places.hide_names(false, false);
+            start.places.hide_names(NameRules::default());
         }
     }
 
@@ -131,6 +131,10 @@ impl Saved {
     }
 
     fn divided(&mut self, window: &Window, origin: Origin, places: Option<Places>) {
+        // Two windows of one time cannot be told apart later: neither divides.
+        if self.windows.remove(&window.start_ms()).is_some() {
+            return;
+        }
         let Some(places) = places else { return };
         let model = window.model().filter(|id| model_id_ok(id)).map(Into::into);
         self.windows.insert(
@@ -166,6 +170,7 @@ impl Saved {
         window: &Window,
         mut reply: Reply,
         read: impl FnMut(At) -> Option<String>,
+        path: impl FnMut(&str) -> Option<Box<str>>,
     ) {
         let Some(starts) = &mut self.claude else {
             return;
@@ -180,7 +185,7 @@ impl Saved {
             return;
         };
         reply.measured_input = input;
-        let places = starts.reply(&reply, read);
+        let places = starts.reply(&reply, read, path);
         self.divided(window, origin, places);
     }
 
@@ -210,5 +215,15 @@ impl Saved {
             }
             open.is_some_and(|w| w.start_ms() == *ms)
         });
+    }
+}
+
+#[cfg(test)]
+impl Saved {
+    /// One name longer than a piece can hold.
+    pub(in super::super) fn lengthen_names(&mut self, bytes: usize) {
+        for start in self.windows.values_mut() {
+            start.places.lengthen_name(bytes);
+        }
     }
 }

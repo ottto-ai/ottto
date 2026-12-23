@@ -30,10 +30,12 @@ impl File {
             let at = At {
                 offset: self.bytes.len() as u64,
                 len: text.len() as u64,
+                digest: 0,
             };
             self.bytes.extend_from_slice(text.as_bytes());
             self.bytes.push(b'\n');
-            self.starts.line(at, &text, &ctx(), true);
+            let dated = line["type"] != "api-request-blob";
+            self.starts.line(at, &text, &ctx(), dated.then_some(true));
         }
     }
 
@@ -46,10 +48,12 @@ impl File {
             labels,
         };
         let bytes = &self.bytes;
-        self.starts.reply(&reply, |at| {
+        let read = |at: At| {
             let line = bytes.get(at.offset as usize..(at.offset + at.len) as usize)?;
             String::from_utf8(line.to_vec()).ok()
-        })
+        };
+        let path = |raw: &str| raw.strip_prefix("/work/repo/").map(Into::into);
+        self.starts.reply(&reply, read, path)
     }
 }
 
@@ -415,11 +419,73 @@ fn instruction_files_by_place() {
             let places = file.reply("r1", whole, labels).unwrap();
             let found: Vec<_> = sizes(&places)
                 .into_iter()
-                .filter(|(key, _)| key.contains(" instructions ") || key.contains(" memory "))
+                .filter(|(key, _)| key.contains(" Instructions ") || key.contains(" Memory "))
                 .collect();
             let expected = [instructions(inside), instructions(None), MEMORY];
             let expected: Vec<_> = expected.iter().map(show).zip(contents.map(count)).collect();
             assert_eq!(found, expected);
         });
     }
+}
+
+/// [behaviour] Text that only looks like a listed name stays unnamed, a text
+/// two records wrote differently is not divided, and neither is a start whose
+/// logged line changed since it was indexed.
+#[test]
+fn unproven_evidence_names_and_divides_nothing() {
+    let listing = "The following skills are available\n- real: Does it.\n- secret: Do not say.\n\
+        # MCP Server Instructions\n## Launch postponed until Friday\nWait.\n";
+    let ask = "Check status";
+    let lines = |extra: Vec<Value>| {
+        let mut lines = vec![
+            attachment(json!({"type":"skill_listing","names":["real"]}), "Skills."),
+            user(ask),
+        ];
+        lines.extend(extra);
+        lines.extend([
+            shape("s", listing, json!([])),
+            body("b", "user", json!([text(ask)])),
+            request("r", "s", &["b"]),
+        ]);
+        lines
+    };
+    start_token_meter::with_test_lend(|| {
+        let whole = |file: &mut File| {
+            // The parts are weighed as the text is cut: any size near them fits.
+            let size: u64 = listing.split_inclusive('\n').map(count).sum();
+            file.reply(
+                "r",
+                size + count(ask) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS,
+                true,
+            )
+        };
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&lines(vec![]));
+        let Places(Parts(found)) = whole(&mut file).unwrap();
+        let named: Vec<_> = (found.iter())
+            .filter_map(|(key, _)| match key {
+                Key::Start(_, kind, Some(name)) => Some((*kind, &**name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [(Kind::Skill, "real")]);
+        assert!((found.iter())
+            .any(|(key, _)| matches!(key, Key::Start(_, Kind::ServerInstructions, None))));
+
+        let mut file = File::default();
+        file.starts.open(false);
+        let hook = json!({"type":"hook_additional_context"});
+        file.feed(&lines(vec![attachment(hook, ask)]));
+        assert!(whole(&mut file).is_none());
+
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&lines(vec![]));
+        let at = (file.bytes.windows(6))
+            .position(|w| w == b"secret")
+            .unwrap();
+        file.bytes[at..at + 6].copy_from_slice(b"public");
+        assert!(whole(&mut file).is_none());
+    });
 }

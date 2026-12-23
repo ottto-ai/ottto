@@ -1,6 +1,6 @@
 //! Project checked opening replacements and their joined part rows for one unit.
 use super::saved::{Origin, Start};
-use super::{Group, Key, Kind, Saved, Tally};
+use super::{Group, Key, Kind, NameRules, Saved, Tally};
 use crate::context_counter::{Cells, DaySums, Key as Item, Model, TypeCells, EXACT, READS, TOKENS};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -63,8 +63,7 @@ impl Saved {
     pub(in super::super) fn divide_openings(
         &self,
         mut sums: DaySums,
-        labels: bool,
-        harvesting: bool,
+        names: NameRules,
     ) -> (DaySums, Vec<PartRow>) {
         let mut parts = Parts::new();
         if sums.counted_by_type() {
@@ -101,8 +100,7 @@ impl Saved {
                     }
                 }
                 // Commit only after every model of the window has balanced.
-                let Some((changes, joined)) =
-                    start.divide(*ms, sums.day, models, &parts, labels, harvesting)
+                let Some((changes, joined)) = start.divide(*ms, sums.day, models, &parts, names)
                 else {
                     continue;
                 };
@@ -146,14 +144,13 @@ impl Start {
         day: i32,
         models: BTreeMap<Model, Opening>,
         prior: &Parts,
-        labels: bool,
-        harvesting: bool,
+        names: NameRules,
     ) -> Option<(DaySums, Parts)> {
         if self.day? == day && !models.contains_key(&self.model) {
             return None;
         }
         let mut places = self.places.clone();
-        places.hide_names(labels, harvesting);
+        places.hide_names(names);
         let length = places.length()?;
         let mut changes = DaySums::default();
         let mut joined = Parts::new();

@@ -21,15 +21,14 @@ use super::super::aggregate::stable_hash;
 use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
 use super::saved::Origin;
-use super::{checked_name, Group, Key, Kind, Parts, Places};
-use crate::composition_kinds::shell::normalize_path;
+use super::{checked_name, identifier, Group, Key, Kind, Parts, Places};
 use crate::composition_kinds::{
     self as kinds, names, split_mcp_name, ClaudeAttachment, LineCtx, Part, Request1, Verdict,
 };
 use crate::context_composition::image_size::ImageRule;
 use crate::start_token_meter::count_claude;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use Group::{ConversationKept, FixedFront, Summary, YourSetup};
 
@@ -97,6 +96,9 @@ enum Section {
 pub(in super::super) struct At {
     pub(in super::super) offset: u64,
     pub(in super::super) len: u64,
+    /// Of the indexed line: a line changed since is not read as the same one.
+    #[serde(default)]
+    pub(in super::super) digest: u64,
 }
 
 /// A text the start may carry, known by the hash of its trimmed text.
@@ -107,6 +109,24 @@ enum Seen {
     Summary,
     /// An attachment's rendering. One with fields the cut needs is read again.
     Rendered(#[serde(with = "super::item")] Part, Option<(Att, At)>),
+    /// Two records of different parts wrote this text.
+    Unsure,
+}
+
+impl Seen {
+    fn or(self, later: Self) -> Self {
+        let same = match (self, later) {
+            (Seen::Summary, Seen::Summary) => true,
+            (Seen::Typed(a), Seen::Typed(b)) => a == b,
+            (Seen::Rendered(a, _), Seen::Rendered(b, _)) => a == b,
+            _ => false,
+        };
+        if same {
+            later
+        } else {
+            Seen::Unsure
+        }
+    }
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -115,7 +135,8 @@ struct Waiting {
     /// A line that names something was read without consent for names.
     unnamed: bool,
     requests: BTreeMap<u64, At>,
-    bodies: BTreeMap<u64, At>,
+    /// With each body, whether its line may name a tool.
+    bodies: BTreeMap<u64, (At, bool)>,
     texts: BTreeMap<u64, Seen>,
     /// The latest attachment of each kind with fields, for system text.
     latest: [Option<At>; ATTACHMENTS.len()],
@@ -128,6 +149,8 @@ struct Waiting {
 pub(in super::super) struct Starts {
     /// With each shape, whether its line may name its tools.
     shapes: BTreeMap<u64, (At, bool)>,
+    /// Whether the last line with a time allowed names. A body has no time.
+    named: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting: Option<Waiting>,
 }
@@ -268,8 +291,20 @@ impl Starts {
     }
 
     /// Each owned line once, in file order, with its place and whether its
-    /// time allows names.
-    pub(in super::super) fn line(&mut self, at: At, text: &str, ctx: &LineCtx, labels: bool) {
+    /// time allows names (`None` for a line without a time).
+    pub(in super::super) fn line(
+        &mut self,
+        at: At,
+        text: &str,
+        ctx: &LineCtx,
+        labels: Option<bool>,
+    ) {
+        let at = At {
+            digest: key(text.trim()),
+            ..at
+        };
+        self.named = labels.unwrap_or(self.named);
+        let labels = self.named;
         let owned: Option<String>;
         let Some(line) = decode_view!(text, owned, LogLine) else {
             return;
@@ -290,11 +325,10 @@ impl Starts {
         let Some(waiting) = &mut self.waiting else {
             return;
         };
-        // A body has no time of its own; the request that sends it does.
         waiting.unnamed |= !labels && matches!(kind, "api-request" | "attachment");
         match (kind, field) {
             ("api-request-blob", Some(hash)) => {
-                waiting.bodies.insert(hash, at);
+                waiting.bodies.insert(hash, (at, labels));
             }
             ("api-request", Some(id)) => {
                 waiting.requests.insert(id, at);
@@ -305,7 +339,8 @@ impl Starts {
         }
     }
 
-    /// `read` gives a line again by its place. `None` leaves the start
+    /// `read` gives a line again by its place, `path` an instruction file's
+    /// path inside the repository. `None` leaves the start
     /// undivided: a request that continues an earlier one, a request, shape
     /// or body not in the file, a block with no measured weight, or parts
     /// that miss the measured start by 10% or more.
@@ -313,12 +348,14 @@ impl Starts {
         &mut self,
         reply: &Reply,
         read: impl FnMut(At) -> Option<String>,
+        path: impl FnMut(&str) -> Option<Box<str>>,
     ) -> Option<Places> {
         let waiting = self.waiting.take()?;
         let mut walk = Walk {
             waiting: &waiting,
             reply,
             read,
+            path,
             parts: Parts::default(),
             labels: false,
         };
@@ -328,6 +365,11 @@ impl Starts {
 }
 
 impl Waiting {
+    fn seen(&mut self, text: &str, seen: Seen) {
+        let known = self.texts.entry(key(text.trim())).or_insert(seen);
+        *known = known.or(seen);
+    }
+
     fn user(&mut self, text: &str, line: &LogLine, ctx: &LineCtx) {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             return;
@@ -341,7 +383,7 @@ impl Waiting {
             }
         };
         for text in texts(&value["message"]["content"]) {
-            self.texts.insert(key(text.trim()), seen);
+            self.seen(text, seen);
         }
     }
 
@@ -369,7 +411,7 @@ impl Waiting {
         for message in rendered.as_array().into_iter().flatten() {
             let content = message.get("content").unwrap_or(message);
             for text in texts(content) {
-                self.texts.insert(key(text.trim()), seen);
+                self.seen(text, seen);
             }
         }
     }
@@ -381,19 +423,24 @@ impl Waiting {
 }
 
 /// One start's parts, built in prompt order: tools, system blocks, messages.
-struct Walk<'w, R> {
+struct Walk<'w, R, P> {
     waiting: &'w Waiting,
     reply: &'w Reply<'w>,
     read: R,
+    path: P,
     parts: Parts,
     /// Every line that names something here was read with consent.
     labels: bool,
 }
 
-impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
+impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_, R, P> {
+    fn line(&mut self, at: At) -> Option<String> {
+        (self.read)(at).filter(|text| key(text.trim()) == at.digest)
+    }
+
     fn request(&mut self, shapes: &BTreeMap<u64, (At, bool)>) -> Option<()> {
         let id = self.reply.request;
-        let text = (self.read)(*self.waiting.requests.get(&key(id))?)?;
+        let text = self.line(*self.waiting.requests.get(&key(id))?)?;
         let owned: Option<String>;
         let line = decode_view!(&text, owned, LogLine)?;
         if line.kind.str()? != "api-request" || line.id.str()? != id {
@@ -406,7 +453,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
         let shape_hash = line.shape_hash.str()?;
         let &(at, named) = shapes.get(&key(&shape_hash))?;
         self.labels = self.reply.labels && named && !self.waiting.unnamed;
-        let text = (self.read)(at)?;
+        let text = self.line(at)?;
         let owned: Option<String>;
         let shape = decode_view!(&text, owned, LogLine)?;
         if shape.kind.str()? != "api-request-shape" || shape.shape_hash.str()? != shape_hash {
@@ -415,13 +462,17 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
         self.shape(shape.shape)?;
         for hash in line.tail.elements()? {
             let hash = hash.str()?;
-            let text = (self.read)(*self.waiting.bodies.get(&key(&hash))?)?;
+            let &(at, named) = self.waiting.bodies.get(&key(&hash))?;
+            let text = self.line(at)?;
             let owned: Option<String>;
             let body = decode_view!(&text, owned, LogLine)?;
             if body.kind.str()? != "api-request-blob" || body.hash.str()? != hash {
                 return None;
             }
+            let labels = self.labels;
+            self.labels &= named;
             self.message(body.message)?;
+            self.labels = labels;
         }
         Some(())
     }
@@ -578,6 +629,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
     fn user_text(&mut self, text: &str) -> Option<()> {
         let compacted = self.waiting.compacted;
         match self.waiting.texts.get(&key(text.trim())).copied() {
+            Some(Seen::Unsure) => None,
             Some(Seen::Summary) => self.weigh(SUMMARY, text),
             Some(Seen::Typed(part) | Seen::Rendered(part, None)) => {
                 self.weigh(self.part_key(part), text)
@@ -660,7 +712,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
     fn fields(&mut self, att: Att, at: Option<At>, text: &str) -> Option<()> {
         let fields = match at {
             Some(at) => {
-                let line = (self.read)(at)?;
+                let line = self.line(at)?;
                 let owned: Option<String>;
                 let line = decode_view!(&line, owned, LogLine)?;
                 if line.kind.str()? != "attachment" {
@@ -710,20 +762,27 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
         self.segments(text, ends)
     }
 
-    /// As Session start names it: a plain path inside the session's
-    /// folder, else no name.
-    fn path_name(&self, path: &Value) -> Option<Box<str>> {
-        if !self.labels {
-            return None;
-        }
-        let (_, plain) = normalize_path(path.as_str()?, self.reply.ctx.cwd, true)?;
-        plain.map(Into::into)
+    fn path_name(&mut self, path: &Value) -> Option<Box<str>> {
+        let path = path.as_str().filter(|_| self.labels)?;
+        (self.path)(path)
     }
 
     /// One part per listed line; a run of one MCP server's lines is one
-    /// part. Lines that name nothing are `other`.
+    /// part. Lines that name nothing are `other`. A name is kept only when
+    /// the client logged it as one: text alone does not prove a name.
     fn list(&mut self, att: Att, text: &str, fields: &Value) -> Option<()> {
+        let logged: BTreeSet<&str> = [
+            "names",
+            "addedNames",
+            "readdedNames",
+            "surfacedNames",
+            "addedTypes",
+        ]
+        .iter()
+        .flat_map(|field| strs(fields, field))
+        .collect();
         let labels = self.labels;
+        let labels = |name: &str| labels && logged.contains(name);
         let names_field = if att == Att::Agents {
             "addedTypes"
         } else {
@@ -744,12 +803,16 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
                 Att::Listed => named
                     .or_else(|| identifier(row).then_some(row))
                     .map(|name| match split_mcp_name(name) {
-                        Some((server, _)) => {
-                            Key::Start(YourSetup, Kind::ServerListed, checked_name(server, labels))
-                        }
-                        None => {
-                            Key::Start(FixedFront, Kind::ToolListed, checked_name(name, labels))
-                        }
+                        Some((server, _)) => Key::Start(
+                            YourSetup,
+                            Kind::ServerListed,
+                            checked_name(server, labels(name)),
+                        ),
+                        None => Key::Start(
+                            FixedFront,
+                            Kind::ToolListed,
+                            checked_name(name, labels(name)),
+                        ),
                     }),
                 Att::Agents => named.or_else(|| bullet(row)).map(|name| {
                     let group = if built_in.contains(&name) {
@@ -757,10 +820,10 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
                     } else {
                         YourSetup
                     };
-                    Key::Start(group, Kind::Agent, checked_name(name, labels))
+                    Key::Start(group, Kind::Agent, checked_name(name, labels(name)))
                 }),
                 _ => bullet(row).map(|raw| {
-                    let checked = labels.then(|| names::skill_name(raw, true)).flatten();
+                    let checked = labels(raw).then(|| names::skill_name(raw, true)).flatten();
                     let name = checked.as_deref().and_then(|s| s.strip_prefix("Skill/"));
                     Key::Start(YourSetup, Kind::Skill, name.map(Into::into))
                 }),
@@ -811,7 +874,8 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
             if at < from {
                 continue;
             }
-            let name = checked_name(name, self.labels);
+            let logged = added.iter().any(|(_, known)| *known == name);
+            let name = checked_name(name, self.labels && logged);
             ends.extend([
                 (OTHER, at),
                 (Key::Start(YourSetup, Kind::ServerInstructions, name), end),
@@ -872,14 +936,6 @@ fn bullet(row: &str) -> Option<&str> {
     let after = &rest[word.len()..];
     let name = word.strip_suffix(':')?;
     (!name.is_empty() && (after.is_empty() || after.starts_with(' '))).then_some(name)
-}
-
-/// A bare tool name on its own line.
-fn identifier(row: &str) -> bool {
-    !row.is_empty()
-        && row
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
 }
 
 #[cfg(test)]

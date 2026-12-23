@@ -82,10 +82,15 @@ fn server_names_need_harvesting_too() {
             (Kind::Skill, tool),
             (Kind::ServerListed, server),
             (Kind::ServerInstructions, server),
+            (Kind::Instructions, false),
         ] {
             let mut parts = Parts::default();
             parts.push(Key::Start(Group::YourSetup, kind, Some("name".into())), 1);
-            parts.hide_names(labels, harvesting);
+            parts.hide_names(NameRules {
+                labels,
+                servers: harvesting,
+                paths: false,
+            });
             assert!(matches!(&parts.0[0].0, Key::Start(_, _, name) if name.is_some() == kept));
         }
     }
@@ -95,7 +100,10 @@ fn server_names_need_harvesting_too() {
 #[test]
 fn hidden_rows_count_starts_once() {
     let mut places = parts(&[4, 6]).fit(10, true).unwrap();
-    places.hide_names(false, true);
+    places.hide_names(NameRules {
+        servers: true,
+        ..Default::default()
+    });
     let tally = [Tally {
         length: 10,
         read_end: 5,

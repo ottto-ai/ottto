@@ -70,10 +70,34 @@ fn checked_name(raw: &str, labels: bool) -> Option<Box<str>> {
     labels.then(|| names::tool_name(raw)).flatten()
 }
 
-/// Every name needs readable labels. A server named on its own, not through
-/// one of its loaded tools, also needs MCP inventory harvesting.
-fn name_allowed(kind: &Kind, labels: bool, harvesting: bool) -> bool {
-    labels && (harvesting || !matches!(kind, Kind::ServerListed | Kind::ServerInstructions))
+/// One word a list can hold as a name, not a phrase.
+fn identifier(word: &str) -> bool {
+    !word.is_empty()
+        && (word.chars()).all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+}
+
+/// Which names a unit's parts may carry.
+#[derive(Clone, Copy, Default)]
+pub(super) struct NameRules {
+    /// Readable labels: every name needs them.
+    pub(super) labels: bool,
+    /// MCP inventory harvesting: also needed for a server named on its own,
+    /// not through one of its loaded tools.
+    pub(super) servers: bool,
+    /// The folder names setting, sent as on: also needed for the path of an
+    /// instruction file.
+    pub(super) paths: bool,
+}
+
+impl NameRules {
+    fn allow(self, kind: Kind) -> bool {
+        self.labels
+            && match kind {
+                Kind::ServerListed | Kind::ServerInstructions => self.servers,
+                Kind::Instructions => self.paths,
+                _ => true,
+            }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -96,10 +120,10 @@ impl Parts {
                 .sum::<usize>()
     }
 
-    fn hide_names(&mut self, labels: bool, harvesting: bool) {
+    fn hide_names(&mut self, names: NameRules) {
         for (key, _) in &mut self.0 {
             if let Key::Start(_, kind, name) = key
-                && !name_allowed(kind, labels, harvesting)
+                && !names.allow(*kind)
             {
                 *name = None;
             }
@@ -153,8 +177,17 @@ impl Places {
         Some(places.last()?.1)
     }
 
-    pub(super) fn hide_names(&mut self, labels: bool, harvesting: bool) {
-        self.0.hide_names(labels, harvesting);
+    #[cfg(test)]
+    fn lengthen_name(&mut self, bytes: usize) {
+        let mut names = (self.0 .0.iter_mut()).filter_map(|(key, _)| match key {
+            Key::Start(_, _, Some(name)) => Some(name),
+            _ => None,
+        });
+        *names.next().unwrap() = "n".repeat(bytes).into();
+    }
+
+    pub(super) fn hide_names(&mut self, names: NameRules) {
+        self.0.hide_names(names);
     }
 
     /// One day and model. Only the slice containing the first request owns

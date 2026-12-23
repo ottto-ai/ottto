@@ -49,8 +49,13 @@ fn sequence() -> Vec<String> {
 }
 
 fn project(record: &Record, sums: &DaySums, harvesting: bool) -> (DaySums, Vec<Value>) {
+    let names = NameRules {
+        labels: true,
+        servers: harvesting,
+        paths: true,
+    };
     let (projected, _) = Receipt::default().project(sums);
-    let (items, parts) = record.starts.divide_openings(projected, true, harvesting);
+    let (items, parts) = record.starts.divide_openings(projected, names);
     (items, parts.into_iter().map(|r| json!(r)).collect())
 }
 
@@ -349,4 +354,26 @@ fn latest_restart_sizes_win() {
     assert_eq!(sizes.len(), 2);
     assert_eq!(p[6], sizes[1]);
     assert_eq!(p[10], sizes.iter().sum::<u64>());
+}
+
+/// [behaviour] A list of parts too long for the first piece is left out with
+/// its split, and the day's counts still go.
+#[test]
+fn parts_too_long_for_a_piece_leave_the_opening() {
+    let record = page_record(Source::Codex, &sequence(), 0, |_, _, _| {});
+    let sums = &record.units[&10].1;
+    let receipt = |start_parts| Receipt {
+        token_types: true,
+        start_parts,
+        ..Default::default()
+    };
+    let first = |record: &Record, start_parts| {
+        let (_, mut pieces) = (receipt(start_parts).pieces(record, sums, "key", &info())).unwrap();
+        json!(pieces.next().unwrap())
+    };
+    assert!(first(&record, true)["start_parts"].is_array());
+    assert!(first(&record, false).get("start_parts").is_none());
+    let mut long = record.clone();
+    long.starts.lengthen_names(PIECE_BYTES);
+    assert_eq!(first(&long, true), first(&record, false));
 }

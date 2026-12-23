@@ -19,7 +19,7 @@ use super::decode::{
     OutputDetailsView, PermissionView, Raw, Rendering, UsageView, Visible,
 };
 use super::file::{result_key, LineSink, Source};
-use super::window_start::claude::Reply;
+use super::window_start::claude::{At, Reply};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
@@ -379,7 +379,7 @@ fn start_line(
     state: &mut ParseState,
     (kind, text): (&str, &str),
     author: Author,
-    labels: bool,
+    labels: Option<bool>,
     (compacted, copied): (bool, bool),
 ) {
     let Some(at) = out.place.as_ref().map(|place| place.at) else {
@@ -423,7 +423,13 @@ fn start_reply(
         labels,
     };
     if let Some(place) = &mut out.place {
-        starts.replied(window, reply, |at| place.read(at));
+        // A request's lines are earlier in the file, each read at most once.
+        let mut left = place.at.offset;
+        let read = |at: At| {
+            left = left.checked_sub(at.len)?;
+            place.read(at)
+        };
+        starts.replied(window, reply, read, |raw| out.names.instruction_path(raw));
     }
 }
 
@@ -545,7 +551,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         state,
         (line_type, text),
         author,
-        labels,
+        ts.map(|_| labels),
         (compacted, copied),
     );
 

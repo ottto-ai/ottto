@@ -9,7 +9,7 @@ use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
-use super::window_start::Saved;
+use super::window_start::{NameRules, Saved};
 use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window};
 use crate::snapshot_client::{
@@ -45,9 +45,12 @@ pub(super) struct Hint {
     token_types: bool,
     #[serde(skip)]
     start_parts: bool,
-    // Only a live response can let a server be named on its own.
+    // Only a live response can let a server be named on its own, or an
+    // instruction file by its path.
     #[serde(skip)]
     harvesting: bool,
+    #[serde(skip)]
+    instruction_paths: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -118,8 +121,9 @@ impl FetchedHint {
             skills_cache: h.session_days_skills_cache_ok,
             token_types: h.session_days_token_types_ok,
             start_parts: h.session_days_start_parts_ok,
+            instruction_paths: h.workspace_labels_explicit == Some(true),
             harvesting: h.mcp_inventory_harvest_enabled
-                && !crate::mcp_inventory::local_harvest_disabled(&ottto_core::default_support_dir()),
+                && !crate::upload_policy::server_names_off_here(),
         });
         Ok(fetched)
     }
@@ -1414,6 +1418,8 @@ pub(super) struct Receipt {
     start_parts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     harvesting: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    instruction_paths: bool,
     #[serde(skip)]
     claude: bool,
     // Detect a legacy cache without retaining its pieces.
@@ -1604,11 +1610,30 @@ impl Receipt {
         key: &str,
         info: &ScopeInfo,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
+        let divided = self.token_types && self.start_parts;
+        // Parts too long for the first piece must not hold back the counts.
+        if divided && let Ok(pieces) = self.pieces_of(r, s, key, info, true) {
+            return Ok(pieces);
+        }
+        self.pieces_of(r, s, key, info, false)
+    }
+
+    fn pieces_of(
+        &self,
+        r: &Record,
+        s: &DaySums,
+        key: &str,
+        info: &ScopeInfo,
+        divided: bool,
+    ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
         let (mut s, hidden) = self.project(s);
-        let start_parts = (self.token_types && self.start_parts).then(|| {
-            let (divided, parts) =
-                r.starts
-                    .divide_openings(std::mem::take(&mut s), !self.withheld, self.harvesting);
+        let start_parts = divided.then(|| {
+            let names = NameRules {
+                labels: !self.withheld,
+                servers: self.harvesting,
+                paths: self.instruction_paths,
+            };
+            let (divided, parts) = r.starts.divide_openings(std::mem::take(&mut s), names);
             s = divided;
             parts
         });
@@ -1658,7 +1683,7 @@ impl Receipt {
         if !s.tools.is_empty() {
             piece["tools"] = json!(s.tools);
         }
-        if let Some(parts) = start_parts {
+        if let Some(parts) = start_parts.filter(|_| !rows.is_empty()) {
             piece["start_parts"] = json!(parts);
         }
         if self.claude && self.skills_cache && s.cache_counted {
@@ -1933,6 +1958,7 @@ impl Projections {
                 token_types: gate.fresh_hint && gate.current.token_types && sums.counted_by_type(),
                 start_parts: gate.fresh_hint && gate.current.start_parts,
                 harvesting: gate.fresh_hint && gate.current.harvesting,
+                instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
@@ -2250,6 +2276,10 @@ impl Sender<'_> {
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
         let (saved, guard) = Gate::locked(run, source)?;
+        // The switch on this Mac can close after the rows were made.
+        if self.gate.current.harvesting && crate::upload_policy::server_names_off_here() {
+            return None;
+        }
         let path = admission_path(&run.state_dir).ok()?;
         let (handle, false) = admission(&path).ok()? else {
             return None;

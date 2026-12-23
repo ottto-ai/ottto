@@ -93,6 +93,23 @@ impl Names<'_> {
             Names::Raw => Some(raw.to_string()),
         }
     }
+
+    /// The path of an instruction file inside the scope's repository, in the
+    /// form the server takes; anything else has no name.
+    pub(super) fn instruction_path(&mut self, raw: &str) -> Option<Box<str>> {
+        let path = match self {
+            Names::Resolve {
+                cache,
+                repository_hash,
+                ..
+            } => cache.path_in_repository(raw, (*repository_hash)?)?,
+            #[cfg(test)]
+            Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
+        };
+        let parts = |path: &str| path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+        (kinds::shell::is_plain_path(&path) && !path.contains(':') && parts(&path))
+            .then(|| path.into())
+    }
 }
 
 /// What line handlers write to: the scope's totals and the counters.
@@ -565,6 +582,7 @@ pub(super) fn read_lines(
                         place.at = At {
                             offset: from,
                             len: line.len() as u64,
+                            digest: 0,
                         };
                     }
                     claude::handle_line(out, state, line);
