@@ -1206,3 +1206,38 @@ fn a_changed_prefix_cannot_replace_the_saved_count() {
     assert_eq!(c.generation(), c.live);
     c.env.cleanup();
 }
+
+#[test]
+fn a_late_result_and_compaction_keep_the_same_daily_rows_after_repair() {
+    let run = |repair| {
+        let mut c = Case::new("recount-late");
+        let day = midnight(c.first).date();
+        let mut lines = turn(&c.env.cwd(), c.first, 2);
+        let result = lines.pop().unwrap();
+        append_records(&c.path, &lines);
+        assert!(c.normal().bytes_new > 0);
+        assert!(!json!(c.checkpoint().parse)["open_calls"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        if repair {
+            assert!(c.step().contains("repaired=1"));
+        }
+        let later = [
+            result,
+            json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","timestamp":ts(day,3)}),
+        ];
+        append_records(&c.path, &later);
+        assert!(c.normal().bytes_new > 0);
+        let mut tail = vec![
+            json!({"type":"user","isCompactSummary":true,"parentUuid":"boundary","timestamp":ts(day,4)}),
+        ];
+        tail.extend(turn(&c.env.cwd(), c.first, 5));
+        append_records(&c.path, &tail);
+        assert!(c.normal().bytes_new > 0);
+        let scope = c.env.scope(SOURCE);
+        c.env.cleanup();
+        (scope.agg.days, scope.agg.day_parts, scope.agg.day_tools)
+    };
+    assert_eq!(run(true), run(false));
+}
