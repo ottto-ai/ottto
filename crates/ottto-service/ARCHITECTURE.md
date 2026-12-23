@@ -916,6 +916,11 @@ Deleted custody selects fresh, under existing first-read/cutoff gates, with no A
 
 ### Session-day counts
 
+After 15 minutes of uptime the context reader checks hourly for a run in
+the current 8-hour UTC slot. Unless a first-install follow-up is pending,
+a different or missing build on the last run in that slot allows one more
+run with the day's remaining full-read budget.
+
 Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
 A later verification failure leaves those writes counted. For each ordinary
@@ -968,11 +973,12 @@ entry per distinct cut, with the start's length, where each cache type ended
 inside it and a request count), which is what dividing a start into parts
 needs.
 The rules above carry a number (`TYPE_RULES`), raised whenever a change
-moves a token between keys or types. A day keeps the lowest number its
-requests were counted under, and zero for a build without these rules; a
-window keeps the number its order was built under. A day or window under
-another number is not counted by type: a window another build measured
-first keeps no order and adds no totals until it is compacted. Known
+moves a token between keys or types. A day keeps the number its requests
+were counted under, and zero when they differ or a build without these
+rules counted one; a window keeps the number its order was built under. A
+day or window under another number is not counted by type: a window another
+build measured first, older or newer, keeps no order or number and adds no
+totals until it is compacted, and every day it credits is marked zero. Known
 limits: two items that enter on one request can share a cache boundary in
 either order, and output a pass credited to what a reply wrote is not moved
 to thinking if the thinking count arrives in a later pass.
@@ -993,7 +999,8 @@ in the order above. After masking and merging, rows join on window start,
 key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
 
-Only a day due to send 22 columns waits for its open reply to settle.
+Only a day due to send 22 columns waits for its open reply to settle, and
+for two days at most: then it is sent short of the output no item took.
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an

@@ -169,8 +169,8 @@ pub(crate) struct DaySums {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) types: Windows<TypeCells>,
     /// The `TYPE_RULES` every request credited here was counted by type
-    /// under: the lowest of them. Absent in older checkpoints, where none
-    /// was.
+    /// under, or zero when they differ or one was not counted by type.
+    /// Absent in older checkpoints, where none was.
     #[serde(default)]
     pub(crate) type_rules: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -346,7 +346,10 @@ impl DaySums {
         sizes_add: bool,
     ) {
         self.cache_counted &= more.cache_counted;
-        self.type_rules = self.type_rules.min(more.type_rules);
+        // Days counted under two rule numbers are counted under neither.
+        if self.type_rules != more.type_rules {
+            self.type_rules = 0;
+        }
         for (window, rows) in &more.types {
             for (k, model, cells) in rows {
                 let mine = keyed(&mut self.types, *window, &key(k), model);
@@ -786,6 +789,19 @@ impl Window {
         self.last_input.is_none() || self.type_rules == TYPE_RULES
     }
 
+    /// Such a window is not this build's to count by type: every day it
+    /// credited says so, and it keeps no order or rule number that a
+    /// later build could take for its own.
+    fn disown_types(&mut self) {
+        if !self.typed() {
+            self.order = Order::default();
+            self.type_rules = 0;
+            for day in &mut self.out {
+                day.type_rules = 0;
+            }
+        }
+    }
+
     pub(crate) fn measured(&mut self, usage: Usage) {
         if self.requests == 0 {
             return;
@@ -828,11 +844,7 @@ impl Window {
                 }
             }
         }
-        if !self.typed() {
-            self.order = Order::default();
-            let today = day_sums(&mut self.out, self.day);
-            today.type_rules = today.type_rules.min(self.type_rules);
-        }
+        self.disown_types();
         self.not_placed(input);
         if let Some(types) = usage.types.filter(|_| self.typed() && !self.repeated) {
             let rows = &mut self.rows;
@@ -1210,6 +1222,7 @@ impl Window {
         self.credit_items(false);
         self.credit_lengths(u64::MAX, &[PREVIOUS_REPLY, INCOMING, WAITING, REPLY]);
         self.credit_reads();
+        self.disown_types();
     }
 
     /// The window was compacted; the next one starts empty. `input` is the
@@ -1264,6 +1277,8 @@ impl Window {
         if self.requests > 0 {
             self.credit_reads();
         }
+        // Also a day whose request was not measured before the pass ended.
+        self.disown_types();
         take(&mut self.out)
     }
 
