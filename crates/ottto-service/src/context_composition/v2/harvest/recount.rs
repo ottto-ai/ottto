@@ -10,7 +10,7 @@ use super::super::file::{new_parse_state_through, read_lines, Names};
 use super::super::scope::{load_manifest, scope_path, shard_id, Handed, ShardRef};
 use super::super::upload::UploadTarget;
 use super::super::upload::{ack_path, UploadAck};
-use super::super::window_upload::recount::{swapped, valid_days};
+use super::super::window_upload::recount::{swapped, valid_days, Binding};
 #[cfg(test)]
 use super::super::window_upload::tests::recount::{stop, CRASHED};
 use super::super::window_upload::{self, next_generation, FirstRead, Opened, Sender};
@@ -28,14 +28,6 @@ use std::{fs, io};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const SCHEMA: u32 = 1;
-
-#[derive(PartialEq, Serialize, Deserialize)]
-struct Binding {
-    era: u64,
-    epoch: u64,
-    destination: String,
-    machine_id: String,
-}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Entry {
@@ -85,50 +77,13 @@ fn load(path: &Path) -> io::Result<Saved> {
     Ok(match serde_json::from_slice::<Journal>(&bytes) {
         Ok(j) if j.schema != SCHEMA => Saved::Newer(0),
         Ok(j) if j.rule > TYPE_RULES => Saved::Newer(j.highest),
-        Ok(mut j) => {
-            j.hash_legacy_keys();
-            Saved::Known(Box::new(j))
-        }
+        Ok(j) => Saved::Known(Box::new(j)),
         // A different shape can still be a valid journal from a later build.
         Err(_) if serde_json::from_slice::<&serde_json::value::RawValue>(&bytes).is_ok() => {
             Saved::Newer(0)
         }
         Err(_) => Saved::Damaged,
     })
-}
-
-impl Journal {
-    // Earlier local journals used pin names directly. Normalize them before
-    // any writer, including the normal sender, can save another observation.
-    fn hash_legacy_keys(&mut self) {
-        fn legacy(key: &str) -> bool {
-            key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit())
-        }
-        fn id(key: String) -> String {
-            if legacy(&key) {
-                window_upload::file_key(&key)
-            } else {
-                key
-            }
-        }
-        if self.files.keys().any(|k| legacy(k)) {
-            self.files = std::mem::take(&mut self.files)
-                .into_iter()
-                .map(|(k, e)| (id(k), e))
-                .collect();
-        }
-        if self.unread.iter().any(|k| legacy(k)) {
-            self.unread = std::mem::take(&mut self.unread)
-                .into_iter()
-                .map(id)
-                .collect();
-        }
-        self.active = self.active.take().map(id);
-    }
-
-    fn save(&self, path: &Path) -> io::Result<u64> {
-        write_json(path, self)
-    }
 }
 
 fn journal_path(dir: &Path, source: Source) -> PathBuf {
@@ -157,15 +112,14 @@ pub(super) fn begin(
         };
         return Ok((0, watch));
     }
-    Journal {
+    let journal = Journal {
         schema: SCHEMA,
         rule: TYPE_RULES,
         highest,
         lost: u8::from(lost),
         ..Default::default()
-    }
-    .save(&path)
-    .map(|bytes| (bytes, None))
+    };
+    write_json(&path, &journal).map(|bytes| (bytes, None))
 }
 
 const SELECTION_DAYS: Day = 14;
@@ -186,7 +140,6 @@ pub(in crate::context_composition::v2) fn first_kept_day(
 struct Report {
     stats: SourceStats,
     not_chosen: BTreeMap<&'static str, usize>,
-    tries: usize,
     reads: usize,
     posts: usize,
     start_unclear: bool,
@@ -255,15 +208,11 @@ impl Journal {
         key: &str,
         stats: &mut SourceStats,
     ) -> Option<()> {
-        let (era, epoch, destination) = gate.recount_identity()?;
-        if !self.bound.as_ref().is_some_and(|b| {
-            b.era == era
-                && b.epoch == epoch
-                && b.destination == destination
-                && b.machine_id == machine
-        }) {
+        let binding = gate.binding(machine)?;
+        if self.bound.as_ref() != Some(&binding) {
             return Some(());
         }
+        let destination = binding.destination.as_str();
         let (prefix, day) = key.rsplit_once('/')?;
         let (dest, generation) = prefix.rsplit_once('/')?;
         let generation = generation.parse::<u64>().ok()?;
@@ -284,8 +233,7 @@ impl Journal {
             entry.wait_until = None;
         }
         entry.behind = Some(day);
-        self.save_selection(&journal_path(&run.state_dir, source), stats)
-            .ok()
+        self.save(&journal_path(&run.state_dir, source), stats).ok()
     }
 
     fn has_history(&self) -> bool {
@@ -428,10 +376,8 @@ impl Journal {
         }
     }
 
-    fn save_selection(&self, path: &Path, stats: &mut SourceStats) -> Result<(), ()> {
-        stats.state_bytes += self
-            .save(path)
-            .map_err(|_| stats.count("journal_error", 1))?;
+    fn save(&self, path: &Path, stats: &mut SourceStats) -> Result<(), ()> {
+        stats.state_bytes += write_json(path, self).map_err(|_| stats.count("journal_error", 1))?;
         Ok(())
     }
 
@@ -446,7 +392,7 @@ impl Journal {
         format!(
             "context_composition_v2_recount at={at} source={} rule={} todo={} done={} repaired={} watched={watched} behind={behind} reads={} posts={} journal_lost={} not_chosen={:?} left={:?} tries={} start_unclear={} counts={:?}",
             source.label(), self.rule, self.todo(), self.done, self.repaired, report.reads, report.posts,
-            self.lost, report.not_chosen, self.left, report.tries, u8::from(report.start_unclear), report.stats.windows
+            self.lost, report.not_chosen, self.left, report.reads, u8::from(report.start_unclear), report.stats.windows
         )
     }
 }
@@ -536,13 +482,7 @@ pub(in crate::context_composition::v2) fn step(
     }
     report.start_unclear = first_kept_day(target, cut.unwrap_or(today), today).is_none();
     if !report.start_unclear {
-        let (era, epoch, destination) = index.gate.recount_identity()?;
-        let binding = Binding {
-            era,
-            epoch,
-            destination: destination.into(),
-            machine_id: target.machine_id.into(),
-        };
+        let binding = index.gate.binding(target.machine_id)?;
         // Only the upload hash belongs on disk. Resolve it against the existing
         // pins for this pass without walking transcript folders again.
         let mut pins = BTreeMap::new();
@@ -565,7 +505,7 @@ pub(in crate::context_composition::v2) fn step(
             cut,
         };
         journal.choose(&pass, binding, &mut report);
-        if journal.save_selection(&path, &mut report.stats).is_ok()
+        if journal.save(&path, &mut report.stats).is_ok()
             && journal.files.values().any(|e| e.behind.is_some())
         {
             let repairs = Repairs {
@@ -759,14 +699,9 @@ impl Repairs<'_, '_> {
         posted: Day,
         first: Day,
     ) -> Result<NewCount, Held> {
-        let (mut state, mut bytes) = new_parse_state_through(
-            self.source,
-            &ready.path,
-            self.run.deadline,
-            || file.try_clone(),
-            ready.end,
-        )
-        .map_err(|_| Held::Again)?;
+        let (mut state, mut bytes) =
+            new_parse_state_through(self.source, &ready.path, self.run.deadline, ready.end)
+                .map_err(|_| Held::Again)?;
         if state.session.as_ref() != ready.session.as_str() {
             return Err(Held::Ended("rewritten"));
         }
@@ -972,12 +907,12 @@ impl Repairs<'_, '_> {
             };
             if entry.behind < Some(cut) {
                 journal.files.remove(key);
-                journal.save_selection(&self.path, &mut report.stats)?;
+                journal.save(&self.path, &mut report.stats)?;
                 continue;
             }
             if entry.tries >= MAX_REPAIRS {
                 journal.end_repair(key, "stuck", self.today);
-                journal.save_selection(&self.path, &mut report.stats)?;
+                journal.save(&self.path, &mut report.stats)?;
                 continue;
             }
             if self.run.deadline.saturating_duration_since(Instant::now()) <= LAST_START {
@@ -986,7 +921,7 @@ impl Repairs<'_, '_> {
             let first = first_kept_day(target, cut, self.today).ok_or(())?;
             let Some(pin) = self.pins.get(key) else {
                 journal.end_repair(key, "gone", self.today);
-                journal.save_selection(&self.path, &mut report.stats)?;
+                journal.save(&self.path, &mut report.stats)?;
                 continue;
             };
             let result = match self.check(index, &sender, pin, entry, posted) {
@@ -1007,7 +942,7 @@ impl Repairs<'_, '_> {
                         Ok(opened) => opened,
                         Err(Held::Ended(reason)) => {
                             journal.end_repair(key, reason, self.today);
-                            journal.save_selection(&self.path, &mut report.stats)?;
+                            journal.save(&self.path, &mut report.stats)?;
                             continue;
                         }
                         Err(_) => continue,
@@ -1023,12 +958,11 @@ impl Repairs<'_, '_> {
                     entry.r#gen = Some(generation);
                     journal.highest = generation;
                     journal.active = Some(key.clone());
-                    journal.save_selection(&self.path, &mut report.stats)?;
+                    journal.save(&self.path, &mut report.stats)?;
                     drop(guard);
-                    report.tries += 1;
+                    report.reads += 1;
                     #[cfg(test)]
                     stop("active")?;
-                    report.reads += 1;
                     let result = self.read_whole(index, pin, ready, opened, posted, first);
                     if matches!(result, Err(Held::Wait)) {
                         journal.files.get_mut(key).ok_or(())?.wait_until =
@@ -1055,7 +989,7 @@ impl Repairs<'_, '_> {
                 }
             }
             journal.active = None;
-            journal.save_selection(&self.path, &mut report.stats)?;
+            journal.save(&self.path, &mut report.stats)?;
             #[cfg(test)]
             stop("closed")?;
         }

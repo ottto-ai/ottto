@@ -4,7 +4,16 @@ use super::{Gate, Source};
 use crate::context_composition::v2::scope::{load_manifest, scope_path, shard_id};
 use crate::context_composition::v2::KEEP_DAYS;
 use crate::context_counter::Day;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+#[derive(PartialEq, Serialize, Deserialize)]
+pub(in crate::context_composition::v2) struct Binding {
+    era: u64,
+    epoch: u64,
+    pub(in crate::context_composition::v2) destination: String,
+    pub(in crate::context_composition::v2) machine_id: String,
+}
 
 pub(in crate::context_composition::v2) fn valid_days(days: u64) -> bool {
     (1..=KEEP_DAYS as u64).contains(&days)
@@ -31,8 +40,13 @@ impl Gate {
         (width == days).then_some((cut + span, Some(cut)))
     }
 
-    pub(in crate::context_composition::v2) fn recount_identity(&self) -> Option<(u64, u64, &str)> {
-        Some((self.era?, self.epoch, &self.current.destination))
+    pub(in crate::context_composition::v2) fn binding(&self, machine: &str) -> Option<Binding> {
+        Some(Binding {
+            era: self.era?,
+            epoch: self.epoch,
+            destination: self.current.destination.clone(),
+            machine_id: machine.into(),
+        })
     }
 }
 

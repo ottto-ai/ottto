@@ -433,24 +433,18 @@ impl Index {
         }
     }
 
-    /// Report whether the publication added any upload debt.
-    pub(super) fn owe(&mut self, scope: &str, shards: BTreeSet<u16>) -> bool {
+    pub(super) fn owe(&mut self, scope: &str, shards: BTreeSet<u16>) {
         if shards.is_empty() {
-            return false;
+            return;
         }
         if self.owed_windows.insert(scope.to_owned()) {
             self.owed_shards.insert(scope.to_owned(), shards);
-            return true;
-        }
-        if let Some(owed) = self.owed_shards.get_mut(scope)
+        } else if let Some(owed) = self.owed_shards.get_mut(scope)
             && !owed.is_empty()
         {
             // Missing or empty coverage still requires a complete scan.
-            let before = owed.len();
             owed.extend(shards);
-            return owed.len() != before;
         }
-        false
     }
 }
 
