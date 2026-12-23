@@ -724,9 +724,9 @@ pub(crate) struct GitRootCache {
     /// Lookups not made because a map was full.
     skipped: u64,
     repository_hash: fn(&Path) -> Option<String>,
-    /// The lookups for instruction files, apart: they must never use up the
-    /// folders the ordinary file names need.
-    instructions: Option<Box<GitRootCache>>,
+    /// Instruction files already checked, by the path as logged: the hash of
+    /// the repository and the path in it, when that path is plain.
+    plain_paths: std::collections::HashMap<String, Option<(String, String)>>,
 }
 
 impl Default for GitRootCache {
@@ -737,7 +737,7 @@ impl Default for GitRootCache {
             hashes: Default::default(),
             skipped: 0,
             repository_hash,
-            instructions: None,
+            plain_paths: Default::default(),
         }
     }
 }
@@ -870,32 +870,52 @@ impl GitRootCache {
 }
 
 impl GitRootCache {
-    /// An instruction file's absolute path relative to the root of any
-    /// checkout of this repository, or `None` when the file is not proven to
-    /// be in one: a link that leads out of the checkout, or into another one
-    /// nested in it, is not.
+    /// An instruction file's path in the checkout of this repository that
+    /// holds it, or `None` unless the path is provably plain (`plain_path`).
+    /// Each path is checked once per scan. Nothing is kept for the next one.
     pub(crate) fn path_in_repository(&mut self, raw: &str, hash: &str) -> Option<String> {
-        if !self.lookup || !raw.starts_with('/') {
+        if !self.lookup {
             return None;
         }
-        let own = self.instructions.get_or_insert_with(|| {
-            Box::new(Self {
-                lookup: true,
-                repository_hash: self.repository_hash,
-                ..Self::default()
-            })
-        });
-        let path = shell::normalize_lexically(raw);
-        let relative = own.in_repository(&path, hash)?;
-        let root = Path::new(path.strip_suffix(relative.as_str())?);
-        // The path as written decides which file it is: `..` after a link
-        // leads elsewhere than the shortened path says.
-        let file = Path::new(raw).canonicalize().ok()?;
-        let same = raw == path || Path::new(&path).canonicalize().ok()? == file;
-        // The nearest checkout: one nested inside this one is not this one.
-        let nearest = own.root_of(file.parent()?.to_str()?)?;
-        (same && root.canonicalize().ok()? == Path::new(&nearest)).then_some(relative)
+        if !self.plain_paths.contains_key(raw) {
+            if self.plain_paths.len() >= MAX_CACHED_FOLDERS {
+                return None;
+            }
+            let plain = plain_path(raw).and_then(|(root, relative)| {
+                Some(((self.repository_hash)(root)?, relative.to_string()))
+            });
+            self.plain_paths.insert(raw.to_string(), plain);
+        }
+        let (repository, relative) = self.plain_paths.get(raw)?.as_ref()?;
+        (repository == hash).then(|| relative.clone())
     }
+}
+
+/// The checkout root and the path below it, for a path that is plain: a real
+/// file at the end, real folders from the root down to it, no link at any
+/// step, no `..`, and no other checkout on the way. This proves the good case
+/// and lists no bad ones: whatever is not proven, also by an error, is `None`.
+fn plain_path(raw: &str) -> Option<(&Path, &str)> {
+    let normal = |part: &str| !matches!(part, "" | "." | "..");
+    if !raw.strip_prefix('/')?.split('/').all(normal) {
+        return None;
+    }
+    let file = Path::new(raw);
+    if !file.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    // The first folder with a `.git` is the root, so none lies below it.
+    for folder in file.ancestors().skip(1) {
+        if !folder.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        match folder.join(".git").symlink_metadata() {
+            Ok(_) => return Some((folder, file.strip_prefix(folder).ok()?.to_str()?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Make a transcript-referenced path safe for the aggregate payload: strip the
