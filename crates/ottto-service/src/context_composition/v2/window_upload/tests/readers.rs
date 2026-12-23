@@ -2394,3 +2394,132 @@ fn pending_loads_stay_on_the_request_day_across_compaction_and_saves() {
         }
     }
 }
+
+/// [format] Capture a typed Codex session-day at the transport boundary.
+#[test]
+fn codex_posts_one_day_with_exact_token_columns() {
+    // token_count repeats the measurement. The window reader charges the
+    // token_usage_record, so feed both with the same numbers for each reply.
+    let measurement = |second, ordinal: u64, input, cached, output, thinking| {
+        let payload = usage_payload(input, cached, output, thinking);
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        [
+            format!(
+                r#"{{"timestamp":"{}","ordinal":{ordinal},"type":"token_usage_record","payload":{payload}}}"#,
+                at(second)
+            ),
+            event(
+                second,
+                json!({"type":"token_count","info":{"last_token_usage":parsed["usage"]}}),
+            ),
+        ]
+    };
+    let [first, first_count] = measurement(5, 5, 1000, 600, 40, 10);
+    let [second, second_count] = measurement(8, 9, 1100, 900, 30, 0);
+    let [third, third_count] = measurement(11, 13, 1200, 1050, 20, 0);
+    let lines = [
+        json!({"timestamp":at(0),"type":"session_meta","payload":{"id":"codex-columns"}})
+            .to_string(),
+        json!({"timestamp":at(1),"type":"turn_context","payload":{"model":"gpt-6-astra"}})
+            .to_string(),
+        item(
+            2,
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"Check the example."}]}),
+        ),
+        item(3, json!({"type":"reasoning","summary":[]})),
+        item(
+            4,
+            json!({"type":"function_call","name":"exec_command","call_id":"one","arguments":r#"{"cmd":"git status"}"#}),
+        ),
+        first,
+        first_count,
+        item(
+            6,
+            json!({"type":"function_call_output","call_id":"one","output":"clean"}),
+        ),
+        item(
+            7,
+            json!({"type":"function_call","name":"exec_command","call_id":"two","arguments":r#"{"cmd":"ls"}"#}),
+        ),
+        second,
+        second_count,
+        item(
+            9,
+            json!({"type":"function_call_output","call_id":"two","output":"sample"}),
+        ),
+        says(10, "Done."),
+        third,
+        third_count,
+    ];
+
+    let now = OffsetDateTime::parse(&at(0), &Rfc3339).unwrap() + time::Duration::days(1);
+    let mut index = Index::new(0);
+    index.gate.era = Some(1);
+    index.gate.observe(
+        Hint {
+            token_types: true,
+            ..hint("a", now.unix_timestamp() / 86400)
+        },
+        1,
+    );
+    let head = codex::head_identity(&[lines[0].as_str()], Path::new(KEY));
+    let mut state = ParseState {
+        session: head.session.into(),
+        copied: head.copied,
+        ..Default::default()
+    };
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(2)), 1, 100)
+        .unwrap();
+    with_sink(|out| {
+        for line in lines {
+            codex::handle_line(out, &mut state, line.as_bytes());
+        }
+        assert_eq!(out.stats.bad_lines, 0);
+    });
+    finish(&mut state.counts, 7, true);
+    let record = &mut state.counts[0];
+    record.generation = 3_703_478_580_823_859_201;
+    record.through = 30;
+    assert_eq!(record.units.len(), 1);
+    let (_, sums) = record.units.values().next().unwrap();
+    assert!(sums.counted_by_type());
+    assert_eq!(sums.windows.len(), 1);
+    let mut totals = [0u64; 5];
+    for (_, rows) in &sums.types {
+        for (_, _, cells) in rows {
+            for (total, tokens) in totals.iter_mut().zip(cells) {
+                *total += *tokens;
+            }
+        }
+    }
+    assert_eq!(totals, [2550, 0, 0, 750, 90]);
+
+    let mut example = Example::from_state(Source::Codex, index, state);
+    example.now = now;
+    example.pass(false);
+    assert_eq!(example.relay.bodies.len(), 1);
+    let post = &example.relay.bodies[0];
+    assert_eq!(post["agent_source"], "codex");
+    assert!(post["names"].is_array());
+    assert_eq!(post["units"].as_array().unwrap().len(), 1);
+    let unit = &post["units"][0];
+    assert_eq!(unit["session_id"], "codex-columns");
+    assert_eq!(unit["names_withheld"], false);
+    assert_eq!(unit["requests"], 3);
+    assert_eq!(unit["rows"].as_array().unwrap().len(), 23);
+    assert!(unit.get("start_parts").is_none());
+    assert!(unit.get("cache_changes").is_none());
+    let decoded = columns::tests::decode(post);
+    let rows = decoded["units"][0]["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row[0] == "opening"));
+    let posted: [u64; 5] =
+        std::array::from_fn(|i| rows.iter().map(|row| row[17 + i].as_u64().unwrap()).sum());
+    assert_eq!(posted, totals);
+
+    let body = example.relay.last_body;
+    panic!(
+        "CODEX_BODY_BEGIN{}CODEX_BODY_END",
+        String::from_utf8(body).unwrap()
+    )
+}

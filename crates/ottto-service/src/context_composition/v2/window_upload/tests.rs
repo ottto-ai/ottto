@@ -1475,6 +1475,7 @@ impl Uploader for Relay {
 }
 
 struct Example {
+    source: Source,
     _support: ScratchDir,
     dir: PathBuf,
     index: Index,
@@ -1494,11 +1495,15 @@ fn info() -> ScopeInfo {
 
 impl Example {
     fn new(edit: impl FnOnce(&mut Record)) -> Self {
-        let (mut index, mut state) = counted();
+        let (index, mut state) = counted();
         edit(&mut state.counts[0]);
+        Self::from_state(SOURCE, index, state)
+    }
+
+    fn from_state(source: Source, mut index: Index, state: ParseState) -> Self {
         let support = ScratchDir::new("window-sender");
         let dir = state_dir(&support);
-        let path = scope_path(&dir, SOURCE, SCOPE);
+        let path = scope_path(&dir, source, SCOPE);
         let mut scope = Scope::new(SCOPE, info());
         scope.generation = 1;
         let mut cp = checkpoint(&state);
@@ -1507,7 +1512,7 @@ impl Example {
         scope
             .save_shard(&path, shard_id(KEY), 1, |_, _| {})
             .unwrap();
-        save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+        save_scope(&path, source, &scope, &mut 0).unwrap();
         write_json(&path.with_extension("committed"), &1u64).unwrap();
         index.scope_generations.insert(SCOPE.into(), 1);
         index.owed_windows.insert(SCOPE.into());
@@ -1526,8 +1531,9 @@ impl Example {
             gate: index.gate.clone(),
             ..Default::default()
         };
-        write_json(&install_path(&dir, SOURCE.label()), &record).unwrap();
+        write_json(&install_path(&dir, source.label()), &record).unwrap();
         Self {
+            source,
             _support: support,
             dir,
             index,
@@ -1547,6 +1553,7 @@ impl Example {
     }
 
     fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
+        let source = self.source;
         let run = Run {
             roster: None,
             clock: &Default::default(),
@@ -1575,23 +1582,23 @@ impl Example {
         if let Some(advertised) = advertised {
             target.details_enabled = advertised;
             self.index.gate =
-                Gate::begin_pass(&run, SOURCE, Some(&mut target), &mut self.index, &mut stats)
+                Gate::begin_pass(&run, source, Some(&mut target), &mut self.index, &mut stats)
                     .unwrap();
-            let path = scope_path(&self.dir, SOURCE, SCOPE);
-            let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+            let path = scope_path(&self.dir, source, SCOPE);
+            let scope = super::super::scope::load_scope(&path, source, SCOPE)
                 .unwrap()
                 .unwrap();
             let window = aggregate::Window::ending(aggregate::day_of(run.now.date()));
-            let result = upload_scope(&self.dir, SOURCE, &scope, &mut target, run.now, window);
+            let result = upload_scope(&self.dir, source, &scope, &mut target, run.now, window);
             stats.record_ack(result.ack);
         }
         let (index, handed) = (&mut self.index, &mut self.handed);
-        send(&run, SOURCE, index, &mut target, handed, &mut stats);
+        send(&run, source, index, &mut target, handed, &mut stats);
         (stats, target.details_enabled)
     }
 
     fn ack(&self) -> UploadAck {
-        read_json(&ack_path(&self.dir, SOURCE, SCOPE))
+        read_json(&ack_path(&self.dir, self.source, SCOPE))
             .unwrap()
             .unwrap_or_default()
     }
