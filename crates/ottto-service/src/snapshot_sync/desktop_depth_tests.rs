@@ -323,3 +323,99 @@ fn unchanged_warm_desktop_pass_reads_zero_bodies() {
         );
     });
 }
+
+/// [money] A restored inherited launcher and a separately parsed direct
+/// Desktop session keep both logins, the side call, gap and exact ACK ledger.
+#[test]
+fn inherited_entrypoint_money_oracle() {
+    use crate::snapshots::{scan_index_persistence::Source, StateV2ColdSession};
+    with_e2(|| {
+        let mut direct = None;
+        for inherited in [false, true] {
+            let (corpus, _) = desktop_corpus();
+            let path = corpus.root.join(format!("{COPY}.jsonl"));
+            let mut header =
+                json!({"type":"system","sessionId":COPY,"entrypoint":"claude-desktop"});
+            if inherited {
+                header["entrypointInherited"] = true.into();
+            }
+            let rows = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{header}\n{rows}")).unwrap();
+            let (store, index) = StateV2ColdSession::publish(
+                Source::Claude,
+                &ScanIndex::default(),
+                &corpus.base.canonicalize().unwrap().join("state"),
+            );
+            let scanner = E2ScanFixture::capturing_identity();
+            let mut seed = corpus.raw(&scanner, index, 100, true, &[]);
+            seed.enrich_with_budget(&corpus, None, Default::default(), true);
+            let prior = super::claude_tail_oracle_tests::commit(&store, seed);
+            append(&path, &line(COPY, "later", "2026-08-02T07:04:00Z", 6));
+            let raw = corpus.raw(
+                &E2ScanFixture::capturing_identity(),
+                prior,
+                100,
+                true,
+                std::slice::from_ref(&path),
+            );
+            assert_eq!(raw.modes.0, 0);
+            assert!(raw.modes.1 > 0);
+            let run = |mut page: Page, support: bool, facts: bool, mode| {
+                page.upload_policy.session_attribution_enabled = facts;
+                page.enrich_with_budget(&corpus, None, Default::default(), support);
+                page.finish();
+                emitted(&page, COPY, mode)
+            };
+            let fresh = E2ScanFixture::capturing_identity();
+            let cold = corpus.raw(&fresh, ScanIndex::default(), 100, false, &[]);
+            assert!(fresh
+                .acquisitions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|read| read.path == path
+                    && matches!(read.mode, crate::transcript_acquisition::ReadMode::Full(_))));
+            let full = run(cold, true, true, Mode::ColdFull);
+            let restored = run(twin(&raw), true, true, Mode::Restart);
+            money_oracle::assert_equivalent(&full, &restored);
+            let item = &restored.snapshots[COPY];
+            assert_eq!(item["origin"]["entrypoint"], "claude-desktop");
+            assert_eq!(
+                item["origin"].get("entrypoint_inherited"),
+                inherited.then_some(&serde_json::Value::Bool(true))
+            );
+            let ledger = &restored.accepted_identity_buckets.as_ref().unwrap()[COPY];
+            for key in ["starts", "shares"] {
+                assert!(!ledger[key].as_array().unwrap().is_empty(), "missing {key}");
+            }
+            assert_eq!(
+                super::claude_tail_oracle_tests::accounts(&restored).len(),
+                2
+            );
+            let mut legacy = twin(&raw);
+            for item in &mut legacy.scan.snapshots {
+                item.origin.as_mut().unwrap().entrypoint_inherited = None;
+                item.snapshot_fingerprint =
+                    crate::snapshots::snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
+            }
+            let before = run(legacy, false, false, Mode::Restart);
+            let pruned = run(twin(&raw), false, false, Mode::Restart);
+            let active = run(raw, true, false, Mode::Restart);
+            money_oracle::assert_placement_equivalent(&before, &active);
+            money_oracle::assert_equivalent(&before, &pruned);
+            assert_eq!(before.batches, pruned.batches);
+            if let Some(control) = &direct {
+                money_oracle::assert_placement_equivalent(control, &restored);
+                let hashes = |route: &RouteResult| {
+                    route.snapshots[COPY]["semantic_envelope"]["component_hashes"]
+                        ["usage_accounting"]
+                        .clone()
+                };
+                assert_eq!(hashes(control), hashes(&restored));
+            } else {
+                assert_eq!(before.batches, active.batches);
+                direct = Some(restored);
+            }
+        }
+    });
+}

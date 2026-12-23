@@ -10,6 +10,7 @@ use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
+use super::window_start::Saved;
 use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window, TYPE_RULES};
 use crate::snapshot_client::{
@@ -862,6 +863,24 @@ impl Gate {
             && self.current.destination == pass.current.destination
     }
 
+    /// Post one changed-days upload, only while the account this pass began
+    /// under is still the signed-in one.
+    pub(super) fn admitted<T>(
+        &self,
+        run: &Run,
+        source: Source,
+        target: &mut UploadTarget,
+        post: impl FnOnce(&mut UploadTarget) -> T,
+    ) -> Option<T> {
+        let permitted = |saved: Option<&InstallRecord>, target: &UploadTarget| {
+            // No install record: the counter is closed, and the pass must have
+            // begun that way. Then only the device is checked, as before.
+            saved.map_or(self.era.is_none(), |saved| saved.gate.same_pass(self))
+                && target.uploader.binding_current(&self.current.destination)
+        };
+        admit(run, source, target, permitted, post)
+    }
+
     fn locked(run: &Run, source: Source) -> Option<(InstallRecord, File)> {
         let guard = lock(&run.state_dir).ok()?;
         let saved = read_json(&install_path(&run.state_dir, source.label())).ok()??;
@@ -972,6 +991,13 @@ impl Gate {
     }
 }
 
+/// Starts only divide what is counted elsewhere. Those a later build saved in
+/// words this one does not know are left whole; the counts stay.
+fn known_starts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Saved, D::Error> {
+    let saved = Box::<RawValue>::deserialize(d)?;
+    Ok(serde_json::from_str(saved.get()).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     destination: String,
@@ -1000,6 +1026,12 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) turn_model_missing: bool,
     pub(super) window: Option<Box<Window>>,
+    #[serde(
+        default,
+        deserialize_with = "known_starts",
+        skip_serializing_if = "Saved::is_empty"
+    )]
+    pub(super) starts: Saved,
     // Only older checkpoints kept excess loads outside the open window.
     #[serde(default)]
     extra_other_loads: u64,
@@ -1020,6 +1052,7 @@ pub(super) fn heap(records: &[Record]) -> usize {
             bytes += charged.heap_bytes();
         }
         bytes += r.next_model.as_deref().map_or(0, str::len);
+        bytes += r.starts.heap_bytes();
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
     }
@@ -1051,7 +1084,10 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
     let Some(r) = records.last_mut() else {
         return false;
     };
-    let Some(w) = &mut r.window else { return false };
+    let close = matches!(end, End::Close);
+    let Some(w) = &mut r.window else {
+        return close && r.starts.discard_pending();
+    };
     match end {
         End::Pass => w.idle(),
         End::Settle => w.settle_idle(),
@@ -1059,7 +1095,6 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
     }
     // A pass counts the bytes read with a window, even without new sums.
     // An idle visit only changes the checkpoint when it drains new credit.
-    let close = matches!(end, End::Close);
     let mut changed = !matches!(end, End::Settle);
     for mut sums in w.drain() {
         sums.day = sums.day.max(r.floor);
@@ -1084,6 +1119,7 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
         r.limit = None;
         r.window = None;
     }
+    r.starts.retain(r.window.as_deref(), &r.units);
     changed
 }
 
@@ -1133,6 +1169,7 @@ impl Record {
             for (_, sums) in self.units.values_mut() {
                 *sums = projected_sums(sums, gate.claude, true, true);
             }
+            self.starts.hide_names();
             self.withheld = true;
         }
         self.labels_on_since = stamp;
@@ -1247,6 +1284,7 @@ impl Index {
                 codex_charged: None,
                 turn_model_missing: false,
                 window: from_zero.then(Box::default),
+                starts: Saved::default(),
                 extra_other_loads: 0,
                 units: BTreeMap::new(),
                 floor: 0,
@@ -1308,6 +1346,14 @@ impl LineSink<'_> {
         self.counting_record(&mut state.counts, copied)?
             .window
             .as_deref_mut()
+    }
+    pub(super) fn start_counter<'a>(
+        &self,
+        records: &'a mut [Record],
+        copied: bool,
+    ) -> Option<(&'a mut Saved, Option<&'a mut Window>)> {
+        let r = self.counting_record(records, copied)?;
+        Some((&mut r.starts, r.window.as_deref_mut()))
     }
     /// Weighs the text a read still holds, before its state is saved.
     pub(super) fn settle_text(&mut self, state: &mut ParseState) {
@@ -1504,6 +1550,7 @@ impl Gate {
                 }
                 true
             });
+            r.starts.retain(r.window.as_deref(), &r.units);
         }
     }
 }
@@ -1645,7 +1692,34 @@ impl Receipt {
         key: &str,
         info: &ScopeInfo,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
+        // Only Codex measures starts. Even an empty result reports that
+        // measurement, unless the table is too long for the first piece.
+        if self.by_column
+            && s.counted_by_type()
+            && !self.claude
+            && let Ok(pieces) = self.pieces_of(r, s, key, info, Some(&r.starts))
+        {
+            return Ok(pieces);
+        }
+        self.pieces_of(r, s, key, info, None)
+    }
+
+    fn pieces_of(
+        &self,
+        r: &Record,
+        s: &DaySums,
+        key: &str,
+        info: &ScopeInfo,
+        starts: Option<&Saved>,
+    ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
         let (s, hidden) = self.project(s);
+        let (s, start_parts) = match starts {
+            Some(starts) => {
+                let (divided, parts) = starts.divide_openings(s, !self.withheld);
+                (divided, Some(parts))
+            }
+            None => (s, None),
+        };
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
@@ -1696,6 +1770,9 @@ impl Receipt {
             } else {
                 json!(s.tools)
             };
+        }
+        if let Some(parts) = start_parts.filter(|_| !rows.is_empty()) {
+            piece["start_parts"] = columns::table(&parts)?;
         }
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = if self.by_column {
@@ -2100,6 +2177,39 @@ struct Sender<'a> {
     folders: Option<crate::snapshot_roots::folders::Page>,
 }
 
+/// Post while an account change waits: only if `permitted` still holds, read
+/// again under the lock such a change takes first.
+fn admit<T>(
+    run: &Run,
+    source: Source,
+    target: &mut UploadTarget,
+    permitted: impl FnOnce(Option<&InstallRecord>, &UploadTarget) -> bool,
+    post: impl FnOnce(&mut UploadTarget) -> T,
+) -> Option<T> {
+    let guard = lock(&run.state_dir).ok()?;
+    // An unreadable record permits nothing. A missing one is for `permitted`.
+    let install = install_path(&run.state_dir, source.label());
+    let saved = read_json::<InstallRecord>(&install).ok()?;
+    if saved.is_none() && !absent(&install) {
+        return None;
+    }
+    let path = admission_path(&run.state_dir).ok()?;
+    let (handle, false) = admission(&path).ok()? else {
+        return None;
+    };
+    let file = handle.file.try_lock().ok()?;
+    uninterrupted(|| file.lock_shared()).ok()?;
+    let _lease = UploadLease(file);
+    if !admission_current(&path, &handle).ok()? || !permitted(saved.as_ref(), target) {
+        return None;
+    }
+    if run.roster.as_ref().is_some_and(|r| !r.current()) {
+        return None;
+    }
+    drop(guard);
+    Some(post(target))
+}
+
 impl Sender<'_> {
     // Visit all selected shards before retiring receipts or reserving a
     // revision. A damaged shard must never look like a removal.
@@ -2323,22 +2433,10 @@ impl Sender<'_> {
         target: &mut UploadTarget,
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
-        let (saved, guard) = Gate::locked(run, source)?;
-        let path = admission_path(&run.state_dir).ok()?;
-        let (handle, false) = admission(&path).ok()? else {
-            return None;
+        let permitted = |saved: Option<&InstallRecord>, target: &UploadTarget| {
+            saved.is_some_and(|saved| self.permitted(saved, target))
         };
-        let file = handle.file.try_lock().ok()?;
-        uninterrupted(|| file.lock_shared()).ok()?;
-        let _lease = UploadLease(file);
-        if !admission_current(&path, &handle).ok()? || !self.permitted(&saved, target) {
-            return None;
-        }
-        if run.roster.as_ref().is_some_and(|r| !r.current()) {
-            return None;
-        }
-        drop(guard);
-        Some(post(target))
+        admit(run, source, target, permitted, post)
     }
 
     fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {

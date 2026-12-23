@@ -871,8 +871,10 @@ enum Fact {
     /// Codex: the session-start prelude parser, with its loaded texts.
     CodexPrelude = 5,
     McpServers = 6,
+    /// Presence is the evidence. An old head has no such page.
+    EntrypointInherited = 7,
 }
-const FACTS: [Fact; 7] = [
+const FACTS: [Fact; 8] = [
     Fact::Title,
     Fact::FirstPrompt,
     Fact::Workspace,
@@ -880,7 +882,18 @@ const FACTS: [Fact; 7] = [
     Fact::AgentLabel,
     Fact::CodexPrelude,
     Fact::McpServers,
+    Fact::EntrypointInherited,
 ];
+
+impl SnapshotSource {
+    fn session_facts(self) -> &'static [Fact] {
+        match self {
+            Self::ClaudeCode => &FACTS,
+            Self::Codex | Self::Pi => &FACTS[..Fact::EntrypointInherited as usize],
+        }
+    }
+}
+
 const FACT_VERSION: u64 = 1;
 const WORKSPACE_BINDING_VERSION: u64 = 2;
 const OPENING_MCP_SCHEMAS_VERSION: u64 = 2;
@@ -911,6 +924,7 @@ impl Fact {
             Self::AgentLabel => acc.codex_agent_label.is_some(),
             Self::CodexPrelude => acc.session_start.has_codex_prelude(),
             Self::McpServers => acc.session_start.has_mcp_roster(),
+            Self::EntrypointInherited => acc.origin.entrypoint_inherited == Some(true),
         }
     }
 
@@ -933,6 +947,7 @@ impl Fact {
             e.varint(version)?;
         }
         match self {
+            Self::EntrypointInherited => Ok(()),
             Self::Title => acc.title.put(e),
             Self::FirstPrompt => {
                 acc.first_prompt_material.put(e)?;
@@ -969,10 +984,14 @@ impl Fact {
         }
     }
 
-    fn tag(page: u64, d: &mut Dec<'_>) -> Result<(Self, u64), ReconstructCause> {
+    fn tag(
+        source: SnapshotSource,
+        page: u64,
+        d: &mut Dec<'_>,
+    ) -> Result<(Self, u64), ReconstructCause> {
         let fact = usize::try_from(page)
             .ok()
-            .and_then(|at| FACTS.get(at).copied())
+            .and_then(|at| source.session_facts().get(at).copied())
             .ok_or(ReconstructCause::INCOMPATIBLE)?;
         if d.varint()? != page {
             return Err(ReconstructCause::Corrupt);
@@ -1007,8 +1026,14 @@ impl Fact {
         into: &mut SnapshotAccumulator,
     ) -> Result<(), ReconstructCause> {
         let mut d = Dec::new(bytes);
-        let (fact, version) = Self::tag(page, &mut d)?;
+        let (fact, version) = Self::tag(into.source, page, &mut d)?;
         match fact {
+            Self::EntrypointInherited => {
+                if into.origin.entrypoint.is_none() {
+                    return Err(ReconstructCause::Corrupt);
+                }
+                into.origin.entrypoint_inherited = Some(true);
+            }
             Self::Title => into.title = <Option<String> as Durable>::take(&mut d)?,
             Self::FirstPrompt => {
                 into.first_prompt_material = <Option<String> as Durable>::take(&mut d)?;
@@ -1051,13 +1076,19 @@ impl Fact {
 
 /// How many session facts `acc` holds.
 fn fact_count(acc: &SnapshotAccumulator) -> usize {
-    FACTS.iter().filter(|fact| fact.present(acc)).count()
+    acc.source
+        .session_facts()
+        .iter()
+        .filter(|fact| fact.present(acc))
+        .count()
 }
 
 /// The session-fact pages of `acc`, each at its kind's position.
 fn fact_pages(acc: &SnapshotAccumulator) -> Result<Vec<(u64, Vec<u8>)>, Refuse> {
-    FACTS
-        .into_iter()
+    acc.source
+        .session_facts()
+        .iter()
+        .copied()
         .filter(|fact| fact.present(acc))
         .map(|fact| {
             if fact == Fact::CodexPrelude {
