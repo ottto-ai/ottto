@@ -1404,13 +1404,22 @@ pub fn codex_subagent_facts(
     facts
 }
 
+// A parent environment is not evidence of this session's launcher.
+// Keep the original entrypoint for request identity and account placement.
+fn launcher_entrypoint(origin: &SnapshotOrigin) -> Option<&str> {
+    origin
+        .entrypoint
+        .as_deref()
+        .filter(|_| origin.entrypoint_inherited != Some(true))
+}
+
 pub(crate) fn provider_surface(
     source: SnapshotSource,
     origin: Option<&SnapshotOrigin>,
 ) -> Option<&'static str> {
     match source {
         SnapshotSource::Codex => origin.and_then(codex_provider_surface),
-        SnapshotSource::ClaudeCode => match origin.and_then(|value| value.entrypoint.as_deref()) {
+        SnapshotSource::ClaudeCode => match origin.and_then(launcher_entrypoint) {
             Some("claude-desktop") => Some("claude_desktop"),
             Some("cli") => Some("claude_cli"),
             Some("sdk-cli") => Some("claude_sdk"),
@@ -1493,7 +1502,7 @@ pub(crate) fn execution_mode(
         SnapshotSource::ClaudeCode => {
             if origin.session_kind.as_deref() == Some("bg") {
                 Some("background")
-            } else if origin.entrypoint.as_deref() == Some("sdk-cli") {
+            } else if launcher_entrypoint(origin) == Some("sdk-cli") {
                 Some("headless")
             } else {
                 None

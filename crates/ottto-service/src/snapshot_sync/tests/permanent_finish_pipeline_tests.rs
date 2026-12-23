@@ -793,6 +793,87 @@ pub(crate) mod prior_index_lifetime_tests {
 // Same real prepare/finish pipeline; owns a test-thread re-offer clock.
 pub(crate) mod reason_reoffer_pipeline_tests {
     include!("reason_reoffer_pipeline_tests.rs");
+
+    /// [behaviour] A request-level validation refusal earns no ACK. The next
+    /// due prepare fetches the older receiver's hint and re-hashes the body.
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests)]
+    #[serial(client_report)]
+    fn inherited_entrypoint_rollback_retries_without_the_member() {
+        use super::prior_index_lifetime_tests::Guard as RetryClock;
+        if !supported("inherited_entrypoint_rollback") {
+            return;
+        }
+        let now = current_unix_seconds();
+        let mut pipeline = ReofferPipeline::new("entrypoint-rollback", Answer::MixedReceivers, now);
+        let path = pipeline.transcript();
+        let rows = std::fs::read_to_string(&path).unwrap();
+        let header = serde_json::json!({"type":"system","sessionId":IDENTITY_PIPELINE_ROOT,
+        "entrypoint":"claude-desktop","entrypointInherited":true});
+        std::fs::write(path, format!("{header}\n{rows}")).unwrap();
+        FINALIZED_PROBE_ITEMS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        let first = pipeline.cycle(now);
+        let mut legacy = FINALIZED_PROBE_ITEMS.with(|slot| slot.borrow_mut().take().unwrap());
+        let sent = pipeline.server.offered();
+        assert_eq!(sent.len(), 1);
+        let refused = &sent[0];
+        assert_eq!(refused["origin"]["entrypoint_inherited"], true);
+        let old = fingerprint_of(refused);
+        assert!(!first.index.accepted_snapshot_fingerprint_recorded(&old));
+        assert_eq!(
+            pipeline.server.last_terminal()["last_error_code"],
+            "backend_validation_error"
+        );
+
+        pipeline.server.answer(Answer::Accept);
+        let _clock = RetryClock::new(false, None, Some(now + DAY));
+        let next = pipeline.cycle(now + DAY);
+        assert!(next.result.is_ok(), "{:?}", next.result);
+        let offers = pipeline.server.offered();
+        assert_eq!(offers.len(), 2);
+        let accepted = &offers[1];
+        assert!(accepted["origin"].get("entrypoint_inherited").is_none());
+        assert_eq!(accepted["origin"]["entrypoint"], "claude-desktop");
+        assert_ne!(
+            accepted["semantic_envelope"]["component_hashes"]["attribution"],
+            refused["semantic_envelope"]["component_hashes"]["attribution"]
+        );
+        assert_eq!(
+            accepted["semantic_envelope"]["content_hash"],
+            refused["semantic_envelope"]["content_hash"]
+        );
+        assert_ne!(old, fingerprint_of(accepted));
+
+        // Rebuild the pre-extension projection from the first scan. Compare
+        // the entire canonical snapshot, including every derived hash.
+        let source = SnapshotSource::ClaudeCode;
+        assert_eq!(legacy.len(), 1);
+        let item = &mut legacy[0];
+        assert_eq!(item.snapshot_fingerprint, old);
+        item.origin.as_mut().unwrap().entrypoint_inherited = None;
+        item.snapshot_fingerprint = crate::snapshots::snapshot_fingerprint(source, item);
+        // The observer runs before finish applies the cache contract.
+        assert!(!next.cache_enabled);
+        prepare_snapshot_cache_for_upload(item, &first.progress, next.cache_enabled);
+        let mut expected = serde_json::to_value(&*item).unwrap();
+        expected["semantic_envelope"] =
+            serde_json::json!(crate::snapshots::snapshot_semantic_envelope(
+                source,
+                item,
+                crate::upload_policy::SnapshotUploadPolicy::default()
+            ));
+        // Each cycle stamps the real clock here. No hash covers it.
+        expected["collected_at"] = accepted["collected_at"].clone();
+        assert_eq!(
+            crate::canonical_json::canonicalize(accepted).unwrap(),
+            crate::canonical_json::canonicalize(&expected).unwrap()
+        );
+        assert!(next
+            .index
+            .accepted_snapshot_fingerprint_recorded(&fingerprint_of(accepted)));
+        assert!(!next.index.accepted_snapshot_fingerprint_recorded(&old));
+    }
 }
 
 // Same real prepare/finish pipeline across a same-account re-login.

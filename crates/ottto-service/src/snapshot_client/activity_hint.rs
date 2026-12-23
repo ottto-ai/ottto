@@ -22,6 +22,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     hint.codex_cloud_tasks_enabled = flag("codex_cloud_tasks_enabled").unwrap_or(false);
     hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
     hint.host_dispatch_supported = flag("host_dispatch_supported") == Some(true);
+    hint.entrypoint_inherited_supported = flag("entrypoint_inherited_supported") == Some(true);
     hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
     hint.agent_memory_inventory_auto_compact =
         flag("agent_memory_inventory_auto_compact").unwrap_or(false);
