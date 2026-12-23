@@ -145,40 +145,64 @@ struct Report {
     start_unclear: bool,
 }
 
-struct Selection<'a> {
-    dir: &'a Path,
-    roster: Option<&'a crate::snapshot_roots::confirmed::Scope>,
+struct Pass<'a, 'r> {
+    pins: BTreeMap<String, String>,
+    run: &'a Run<'r>,
     source: Source,
     roots: &'a [PathBuf],
-    index: &'a Index,
-    pins: &'a BTreeMap<String, String>,
     today: Day,
     cut: Option<Day>,
+    history: Option<Stamp>,
+    path: PathBuf,
 }
 
-impl Selection<'_> {
-    fn skip(&self, pin: &Pin, selected: Day) -> io::Result<Option<&'static str>> {
-        if pin.done {
-            return Ok(Some("archived"));
-        }
-        if pin.quarantined {
-            return Ok(Some("quarantined"));
-        }
-        if pin.waiting {
-            return Ok(Some("waiting"));
-        }
-        if pin.restart_at_end {
-            return Ok(Some("restart_at_end"));
-        }
-        if pin
-            .scope
-            .as_ref()
-            .is_none_or(|id| !self.index.scope_info.contains_key(id))
-            || self
-                .roster
-                .is_some_and(|r| !r.admits_pin(self.roots, Path::new(&pin.path)))
+impl Pass<'_, '_> {
+    fn pin<'a>(&'a self, index: &'a Index, id: &str) -> Option<(&'a str, &'a Pin)> {
+        let key = self.pins.get(id)?;
+        Some((key, index.files.get(key)?))
+    }
+
+    fn admitted_scope<'a>(
+        &self,
+        index: &Index,
+        pin: &'a Pin,
+        sender: Option<&Sender>,
+    ) -> Result<&'a str, &'static str> {
+        let flag = if pin.done {
+            Some("archived")
+        } else if pin.quarantined {
+            Some("quarantined")
+        } else if pin.waiting && (sender.is_none() || !pin.restart_at_end) {
+            Some("waiting")
+        } else if pin.restart_at_end {
+            Some("restart_at_end")
+        } else {
+            None
+        };
+        // Selection reports pin flags first. A repair checks folder access first.
+        if sender.is_none()
+            && let Some(reason) = flag
         {
-            return Ok(Some("no_folder"));
+            return Err(reason);
+        }
+        let id = pin.scope.as_deref().ok_or("no_folder")?;
+        let path = Path::new(&pin.path);
+        if !index.scope_info.contains_key(id)
+            || sender.is_some_and(|s| !s.resolves(path))
+            || self
+                .run
+                .roster
+                .as_ref()
+                .is_some_and(|r| !r.admits_pin(self.roots, path))
+        {
+            return Err("no_folder");
+        }
+        flag.map_or(Ok(id), Err)
+    }
+
+    fn skip(&self, index: &Index, pin: &Pin, selected: Day) -> io::Result<Option<&'static str>> {
+        if let Err(reason) = self.admitted_scope(index, pin, None) {
+            return Ok(Some(reason));
         }
         let modified = fs::metadata(&pin.path)?.modified()?;
         let since = i64::from(selected) - i64::from(SELECTION_DAYS - 1);
@@ -248,17 +272,14 @@ impl Journal {
         self.unread.len() + self.files.values().filter(|e| e.ended.is_none()).count()
     }
 
-    fn close_swapped(&mut self, pass: &Selection) {
+    fn close_swapped(&mut self, pass: &Pass, index: &Index) {
         let mut closed = Vec::new();
         for (id, entry) in &self.files {
             if let Some(generation) = entry.r#gen
-                && let Some(key) = pass.pins.get(id)
-                && let Some(scope) = pass
-                    .index
-                    .files
-                    .get(key)
-                    .and_then(|pin| pin.scope.as_deref())
-                && swapped(pass.dir, pass.source, scope, key, generation).unwrap_or(false)
+                && let Some((key, pin)) = pass.pin(index, id)
+                && let Some(scope) = pin.scope.as_deref()
+                && swapped(&pass.run.state_dir, pass.source, scope, key, generation)
+                    .unwrap_or(false)
             {
                 closed.push(id.clone());
             }
@@ -286,8 +307,8 @@ impl Journal {
         }
     }
 
-    fn choose(&mut self, pass: &Selection, binding: Binding, report: &mut Report) {
-        self.close_swapped(pass);
+    fn choose(&mut self, pass: &Pass, index: &Index, binding: Binding, report: &mut Report) {
+        self.close_swapped(pass, index);
         self.active = None;
         if let Some(old) = &self.bound
             && *old != binding
@@ -347,8 +368,11 @@ impl Journal {
             }
             return;
         }
-        let mut consider = |key: &str, pin: Option<&Pin>| {
-            let reason = match pin.map(|pin| pass.skip(pin, selected)) {
+        let consider = |key: &String| {
+            let reason = match pass
+                .pin(index, key)
+                .map(|(_, pin)| pass.skip(index, pin, selected))
+            {
                 Some(Ok(None)) => {
                     self.files.entry(key.to_owned()).or_default().ended = None;
                     return;
@@ -363,16 +387,9 @@ impl Journal {
             *report.not_chosen.entry(reason).or_default() += 1;
         };
         if choosing {
-            for (key, pin) in &pass.index.files {
-                consider(&window_upload::file_key(key), Some(pin));
-            }
+            pass.pins.keys().for_each(consider);
         } else {
-            for key in &unread {
-                consider(
-                    key,
-                    pass.pins.get(key).and_then(|k| pass.index.files.get(k)),
-                );
-            }
+            unread.iter().for_each(consider);
         }
     }
 
@@ -485,40 +502,25 @@ pub(in crate::context_composition::v2) fn step(
         let binding = index.gate.binding(target.machine_id)?;
         // Only the upload hash belongs on disk. Resolve it against the existing
         // pins for this pass without walking transcript folders again.
-        let mut pins = BTreeMap::new();
-        if !journal.files.is_empty() || !journal.unread.is_empty() {
-            for key in index.files.keys() {
-                let id = window_upload::file_key(key);
-                if journal.files.contains_key(&id) || journal.unread.contains(&id) {
-                    pins.insert(id, key.clone());
-                }
-            }
-        }
-        let pass = Selection {
-            pins: &pins,
-            dir: &run.state_dir,
-            roster: run.roster.as_ref(),
+        let pass = Pass {
+            pins: index
+                .files
+                .keys()
+                .map(|key| (window_upload::file_key(key), key.clone()))
+                .collect(),
+            run,
             source,
             roots,
-            index: &index,
             today,
             cut,
+            history,
+            path,
         };
-        journal.choose(&pass, binding, &mut report);
-        if journal.save(&path, &mut report.stats).is_ok()
+        journal.choose(&pass, &index, binding, &mut report);
+        if journal.save(&pass.path, &mut report.stats).is_ok()
             && journal.files.values().any(|e| e.behind.is_some())
         {
-            let repairs = Repairs {
-                pins,
-                run,
-                source,
-                roots,
-                today,
-                cut,
-                history,
-                path,
-            };
-            if repairs
+            if pass
                 .process(&mut journal, &mut index, target, &mut report)
                 .is_err()
             {
@@ -533,21 +535,11 @@ pub(in crate::context_composition::v2) fn step(
 const MAX_REPAIRS: u8 = 3;
 const LAST_START: Duration = Duration::from_secs(5 * 60);
 
-struct Repairs<'a, 'r> {
-    pins: BTreeMap<String, String>,
-    run: &'a Run<'r>,
-    source: Source,
-    roots: &'a [PathBuf],
-    today: Day,
-    cut: Option<Day>,
-    history: Option<Stamp>,
-    path: PathBuf,
-}
-
-struct Ready {
-    scope: String,
-    prior: ShardRef,
-    revision: u64,
+pub(in crate::context_composition::v2) struct Ready {
+    pub(in crate::context_composition::v2) key: String,
+    pub(in crate::context_composition::v2) scope: String,
+    pub(in crate::context_composition::v2) prior: ShardRef,
+    pub(in crate::context_composition::v2) revision: u64,
     path: PathBuf,
     session: String,
     identity: (u64, u64),
@@ -559,10 +551,7 @@ struct Ready {
 }
 
 pub(in crate::context_composition::v2) struct NewCount {
-    pub(in crate::context_composition::v2) scope: String,
-    pub(in crate::context_composition::v2) key: String,
-    pub(in crate::context_composition::v2) prior: ShardRef,
-    pub(in crate::context_composition::v2) revision: u64,
+    pub(in crate::context_composition::v2) ready: Ready,
     pub(in crate::context_composition::v2) state: ParseState,
 }
 
@@ -591,7 +580,7 @@ impl Ready {
     }
 }
 
-impl Repairs<'_, '_> {
+impl Pass<'_, '_> {
     fn check(
         &self,
         index: &Index,
@@ -601,24 +590,16 @@ impl Repairs<'_, '_> {
         posted: Day,
     ) -> Result<Ready, Held> {
         let gate = &index.gate;
-        let pin = index.files.get(key).ok_or(Held::Ended("gone"))?;
+        let (key, pin) = self.pin(index, key).ok_or(Held::Ended("gone"))?;
+        let id = self
+            .admitted_scope(index, pin, Some(sender))
+            .map_err(|reason| match reason {
+                "waiting" => Held::Wait,
+                "no_folder" => Held::Ended(reason),
+                _ => Held::Ended("not_allowed"),
+            })?;
         let path = Path::new(&pin.path);
-        let id = pin.scope.as_deref().ok_or(Held::Ended("no_folder"))?;
-        if !index.scope_info.contains_key(id)
-            || !sender.resolves(path)
-            || self
-                .run
-                .roster
-                .as_ref()
-                .is_some_and(|r| !r.admits_pin(self.roots, path))
-        {
-            return Err(Held::Ended("no_folder"));
-        }
-        if pin.done || pin.quarantined || pin.restart_at_end {
-            return Err(Held::Ended("not_allowed"));
-        }
-        if pin.waiting
-            || index.quarantined_scopes.contains_key(id)
+        if index.quarantined_scopes.contains_key(id)
             || index.initializing_windows.contains(id)
             || gate.masking_due(index, id)
         {
@@ -676,6 +657,7 @@ impl Repairs<'_, '_> {
             return Err(Held::Wait);
         }
         Ok(Ready {
+            key: key.into(),
             scope: id.into(),
             prior: scope.shards.get(&shard).ok_or(Held::Wait)?.clone(),
             revision: scope.generation,
@@ -693,7 +675,6 @@ impl Repairs<'_, '_> {
     fn read_whole(
         &self,
         index: &mut Index,
-        key: &str,
         ready: Ready,
         (file, metadata): (fs::File, fs::Metadata),
         posted: Day,
@@ -788,18 +769,12 @@ impl Repairs<'_, '_> {
         if !record.has_units() {
             return Err(Held::Ended("nothing_in_range"));
         }
-        Ok(NewCount {
-            key: key.into(),
-            scope: ready.scope,
-            prior: ready.prior,
-            revision,
-            state,
-        })
+        Ok(NewCount { ready, state })
     }
 }
 
 impl Journal {
-    fn end_repair(&mut self, key: &str, reason: &str, today: Day) {
+    fn end_repair(&mut self, key: &str, reason: &str) {
         let mut entry = self.files.remove(key).expect("listed repair");
         let reason = if entry.tries >= MAX_REPAIRS {
             "stuck"
@@ -809,16 +784,13 @@ impl Journal {
         self.unmark(entry.ended.replace(reason.into()));
         *self.left.entry(reason.into()).or_default() += 1;
         // A temporary refusal must not retire an already acknowledged stale day.
-        if reason == "stuck" {
-            entry.behind = None;
-        }
-        if entry.behind.is_some() || entry.watched(today) {
+        if reason != "stuck" {
             self.files.insert(key.into(), entry);
         }
     }
 }
 
-impl Repairs<'_, '_> {
+impl Pass<'_, '_> {
     fn save_index(&self, index: &Index, stats: &mut SourceStats) -> Result<(), ()> {
         stats.state_bytes += write_json(&index_path(&self.run.state_dir, self.source), index)
             .map_err(|_| stats.count("index_error", 1))?;
@@ -911,7 +883,7 @@ impl Repairs<'_, '_> {
                 continue;
             }
             if entry.tries >= MAX_REPAIRS {
-                journal.end_repair(key, "stuck", self.today);
+                journal.end_repair(key, "stuck");
                 journal.save(&self.path, &mut report.stats)?;
                 continue;
             }
@@ -919,12 +891,7 @@ impl Repairs<'_, '_> {
                 break;
             }
             let first = first_kept_day(target, cut, self.today).ok_or(())?;
-            let Some(pin) = self.pins.get(key) else {
-                journal.end_repair(key, "gone", self.today);
-                journal.save(&self.path, &mut report.stats)?;
-                continue;
-            };
-            let result = match self.check(index, &sender, pin, entry, posted) {
+            let result = match self.check(index, &sender, key, entry, posted) {
                 Ok(ready) => {
                     if !owed {
                         self.owe(&keys, index, &mut report.stats)?;
@@ -941,7 +908,7 @@ impl Repairs<'_, '_> {
                     let opened = match ready.open() {
                         Ok(opened) => opened,
                         Err(Held::Ended(reason)) => {
-                            journal.end_repair(key, reason, self.today);
+                            journal.end_repair(key, reason);
                             journal.save(&self.path, &mut report.stats)?;
                             continue;
                         }
@@ -963,7 +930,7 @@ impl Repairs<'_, '_> {
                     report.reads += 1;
                     #[cfg(test)]
                     stop("active")?;
-                    let result = self.read_whole(index, pin, ready, opened, posted, first);
+                    let result = self.read_whole(index, ready, opened, posted, first);
                     if matches!(result, Err(Held::Wait)) {
                         journal.files.get_mut(key).ok_or(())?.wait_until =
                             Some(self.today.saturating_add(2));
@@ -981,10 +948,10 @@ impl Repairs<'_, '_> {
                     sender.swap(self.run, self.source, target, new, &mut report.stats)?;
                     journal.close(key);
                 }
-                Err(Held::Ended(reason)) => journal.end_repair(key, reason, self.today),
+                Err(Held::Ended(reason)) => journal.end_repair(key, reason),
                 Err(Held::Wait | Held::Again) => {
                     if journal.files[key].tries >= MAX_REPAIRS {
-                        journal.end_repair(key, "stuck", self.today);
+                        journal.end_repair(key, "stuck");
                     }
                 }
             }

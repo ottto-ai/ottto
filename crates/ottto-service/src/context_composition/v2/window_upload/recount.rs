@@ -186,15 +186,17 @@ impl Sender<'_> {
         let _guard = self
             .allowed(run, source, target)
             .ok_or_else(|| stats.count("fenced", 1))?;
-        let path = scope_path(&run.state_dir, source, &new.scope);
-        let mut scope = load_manifest(&path, source, &new.scope, false)?.ok_or(())?;
-        let shard = shard_id(&new.key);
+        let path = scope_path(&run.state_dir, source, &new.ready.scope);
+        let mut scope = load_manifest(&path, source, &new.ready.scope, false)?.ok_or(())?;
+        let shard = shard_id(&new.ready.key);
         // The immutable shard hash covers the old generation, offset and parse state.
-        if scope.generation != new.revision || scope.shards.get(&shard) != Some(&new.prior) {
+        if scope.generation != new.ready.revision
+            || scope.shards.get(&shard) != Some(&new.ready.prior)
+        {
             return Err(());
         }
         scope.load_shard(&path, shard)?;
-        let cp = scope.files.get_mut(&new.key).ok_or(())?;
+        let cp = scope.files.get_mut(&new.ready.key).ok_or(())?;
         let record = new.state.counts.last_mut().ok_or(())?;
         if !record.whole() || record.through != cp.offset || !self.gate.owns(record) {
             return Err(());
