@@ -65,7 +65,7 @@ const MAX_WORKSPACES_PER_CYCLE: usize = 12;
 const MAX_SKILL_ITEMS: usize = 512;
 const MAX_STALENESS_SECS: i64 = 7 * 24 * 60 * 60;
 const DEFAULT_PROJECT_DOC_MAX_BYTES: u64 = 32 * 1024;
-const PROJECT_DOC_SEPARATOR: &str = "\n\n--- project-doc ---\n\n";
+pub(crate) const PROJECT_DOC_SEPARATOR: &str = "\n\n--- project-doc ---\n\n";
 const PROJECT_DOC_JOIN: &str = "\n\n";
 /// Per directory Codex loads the first existing name, override first.
 const AGENTS_FILENAMES: [&str; 2] = ["AGENTS.override.md", "AGENTS.md"];
@@ -470,8 +470,15 @@ pub(crate) enum ResponseItem {
 }
 
 pub(crate) fn classify_response_item(payload: &Value) -> ResponseItem {
-    match payload.get("type").and_then(Value::as_str) {
-        Some("message") => match payload.get("role").and_then(Value::as_str) {
+    response_item_kind(
+        payload.get("type").and_then(Value::as_str),
+        payload.get("role").and_then(Value::as_str),
+    )
+}
+
+pub(crate) fn response_item_kind(kind: Option<&str>, role: Option<&str>) -> ResponseItem {
+    match kind {
+        Some("message") => match role {
             Some("developer" | "user") => ResponseItem::InputMessage,
             Some("assistant") => ResponseItem::AssistantMessage,
             _ => ResponseItem::UnknownRoleMessage,
