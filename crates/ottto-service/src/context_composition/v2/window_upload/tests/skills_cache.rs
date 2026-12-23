@@ -279,26 +279,100 @@ fn late_only_reason_changed_reason_and_provider_clock_order() {
     }
 }
 
-#[test]
-fn midnight_credits_request_start_even_for_late_diagnostics() {
+fn midnight_lines() -> [Value; 2] {
     let mut a = change("a", "system_changed", 20);
     let mut b = a.clone();
     a["timestamp"] = json!("1970-01-11T23:59:59Z");
     a["message"]["diagnostics"] = Value::Null;
     b["timestamp"] = json!("1970-01-12T00:00:00Z");
-    parity(
-        &[a.clone(), b.clone()],
-        json!([["system_changed", 1, 20, 0]]),
-    );
+    [a, b]
+}
+
+fn midnight_counts([a, b]: &[Value; 2]) -> ParseState {
     let (mut index, mut s) = enabled();
     with_sink(|out| {
-        feed(out, &mut s, &a);
+        feed(out, &mut s, a);
         resume(&mut index, &mut s, 1);
-        feed(out, &mut s, &b);
+        feed(out, &mut s, b);
     });
     finish(&mut s.counts, 2, true);
-    assert_eq!(s.counts[0].units[&10].1.cache[0].2, 20);
-    assert!(!s.counts[0].units.contains_key(&11));
+    s
+}
+
+#[test]
+fn midnight_credits_request_start_even_for_late_diagnostics() {
+    let lines = midnight_lines();
+    parity(&lines, json!([["system_changed", 1, 20, 0]]));
+    let s = midnight_counts(&lines);
+    let units = &s.counts[0].units;
+    assert_eq!(units.len(), 2);
+    let first = &units[&10].1;
+    assert_eq!(first.cache, [(CacheChange::System, 1, 20, 0)]);
+    assert_eq!(first.head[0], 1);
+    assert!(first.types.is_empty() && first.starts.is_empty());
+
+    // Only the charge follows the final usage line across midnight.
+    let last = &units[&11].1;
+    assert!(last.cache.is_empty() && last.windows.is_empty() && last.tools.is_empty());
+    assert_eq!(last.head, [0; 9]);
+    assert!(last.counted_by_type());
+    let start = 11 * DAY - 1000;
+    let model = Some(Box::<str>::from("claude-haiku-4-5"));
+    assert_eq!(
+        last.types,
+        [(
+            start,
+            vec![(Key::part("opening"), model.clone(), [0, 0, 0, 10, 0])]
+        )]
+    );
+    assert_eq!(last.starts, [(start, model, [10, 0, 0, 0], 1)]);
+}
+
+#[test]
+fn midnight_charge_alone_only_sends_in_a_typed_layout() {
+    let send = |s: &ParseState, columns| {
+        let mut e = Example::new(|_| {});
+        rewrite_scope(&mut e, SCOPE, s);
+        let hint = e.relay.live.as_mut().unwrap();
+        hint.labels_on_since = None;
+        hint.token_types = columns;
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), 1);
+        e
+    };
+    for columns in [false, true] {
+        let mut s = midnight_counts(&midnight_lines());
+        if columns {
+            // A day counted under different rules gets only 17 columns.
+            for (_, day) in s.counts[0].units.values_mut() {
+                day.type_rules = 0;
+            }
+        }
+        let mut e = send(&s, columns);
+        let body = columns::tests::decode(&e.relay.bodies[0]);
+        let units = body["units"].as_array().unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0]["day"], "1970-01-11");
+        assert_eq!(
+            units[0]["rows"][0].as_array().unwrap().len(),
+            if columns { 17 } else { 16 }
+        );
+        s.counts[0].units.remove(&11);
+        assert_eq!(e.relay.last_body, send(&s, columns).relay.last_body);
+        assert_eq!(e.index.owed_windows.contains(SCOPE), !columns);
+        if !columns {
+            // The saved charge is still sendable when a later hint accepts it.
+            e.relay.live.as_mut().unwrap().token_types = true;
+            e.run(false);
+            assert_eq!(e.relay.bodies.len(), 2);
+            let retry = columns::tests::decode(&e.relay.bodies[1]);
+            let units = retry["units"].as_array().unwrap();
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0]["day"], "1970-01-12");
+            assert_eq!(units[0]["rows"][0][20], 10);
+            assert!(!e.index.owed_windows.contains(SCOPE));
+        }
+    }
 }
 
 #[test]
