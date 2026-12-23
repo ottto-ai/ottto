@@ -87,85 +87,113 @@ fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
     let named = |name: &str| format!("This connector is named \"{name}\"");
     let own = ", whatever its own instructions below say.\nUse it well.";
     let block = |id: &str, rest: &str| format!("## {id}\n{rest}");
-    let server = |block: &str, own: Option<&str>| connector_server(id, block, own);
+    // The line's other field holds the block without its heading.
+    let server = |rest: &str| connector_server(id, &block(id, rest), rest);
     let slack = format!("{}.", named("Slack"));
-    assert_eq!(
-        server(&block(id, &slack), None).as_deref(),
-        Some("claude_ai_Slack")
-    );
-    assert_eq!(
-        server(&block(id, &slack), Some(slack.as_str())).as_deref(),
-        Some("claude_ai_Slack")
-    );
+    assert_eq!(server(&slack).as_deref(), Some("claude_ai_Slack"));
     let calendar = format!("{}{own}", named("Google Calendar"));
     assert_eq!(
-        server(&block(id, &calendar), Some(calendar.as_str())).as_deref(),
+        server(&calendar).as_deref(),
         Some("claude_ai_Google_Calendar")
     );
     // Spelled as a terminal session spells it: one `_` for each run of other
     // characters and none at the end, so `__` still only separates the tool.
+    let longest = "n".repeat(54);
+    let longest_spelled = format!("claude_ai_{longest}");
     for (name, spelled) in [
         ("A.b c-d_e", "claude_ai_A_b_c-d_e"),
         ("Docs  (new) ", "claude_ai_Docs_new"),
         ("_a__b_", "claude_ai_a_b"),
+        (longest.as_str(), longest_spelled.as_str()),
     ] {
         let odd = format!("{}.", named(name));
-        assert_eq!(server(&block(id, &odd), None).as_deref(), Some(spelled));
+        assert_eq!(server(&odd).as_deref(), Some(spelled));
     }
-    for (why, block, own) in [
-        ("another id's heading", block(other, &slack), None),
-        ("no heading", slack.clone(), None),
-        (
-            "the sentence is not first",
-            block(id, &format!("Read this.\n{slack}")),
-            None,
-        ),
-        ("a blank line first", block(id, &format!("\n{slack}")), None),
+    // An upper-case id is the same id as the file wrote it.
+    let upper = id.to_uppercase();
+    assert_eq!(
+        connector_server(&upper, &block(&upper, &slack), &slack).as_deref(),
+        Some("claude_ai_Slack")
+    );
+    for (why, rest) in [
+        ("the sentence is not first", format!("Read this.\n{slack}")),
+        ("a blank line first", format!("\n{slack}")),
         (
             "the sentence does not end as the app ends it",
-            block(id, &format!("{} and more.", named("Slack"))),
-            None,
+            format!("{} and more.", named("Slack")),
         ),
+        (
+            "the long form runs on in its line",
+            format!("{}{}", named("Slack"), own.replace('\n', " ")),
+        ),
+        (
+            "the long form ends the block",
+            format!("{}{}", named("Slack"), own.split('\n').next().unwrap()),
+        ),
+        ("a quote in the name", format!("{}.", named("Sla\"ck"))),
+        ("a slash", format!("{}.", named("a/b"))),
+        ("too long", format!("{}.", named(&"n".repeat(65)))),
+        (
+            "too long with its prefix",
+            format!("{}.", named(&"n".repeat(55))),
+        ),
+        ("an id as the name", format!("{}.", named(other))),
+        ("a name over two lines", format!("{}.", named("Sla\nck"))),
+        ("an empty name", format!("{}.", named(""))),
+        ("a name of marks only", format!("{}.", named("(._.)"))),
+    ] {
+        assert_eq!(server(&rest), None, "{why}");
+    }
+    // The heading and the line's other field must both be this id's own.
+    for (why, block, own) in [
+        ("another id's heading", block(other, &slack), slack.clone()),
+        ("no heading", slack.clone(), slack.clone()),
         (
             "the line's other field names it differently",
             block(id, &slack),
-            Some(format!("{}.", named("Mail"))),
+            format!("{}.", named("Mail")),
         ),
         (
-            "the line's other field has no sentence",
+            "the line's other field only starts alike",
             block(id, &slack),
-            Some("Use it well.".to_string()),
-        ),
-        ("a slash", block(id, &format!("{}.", named("a/b"))), None),
-        (
-            "too long",
-            block(id, &format!("{}.", named(&"n".repeat(65)))),
-            None,
+            format!("{slack} And more."),
         ),
         (
-            "too long with its prefix",
-            block(id, &format!("{}.", named(&"n".repeat(60)))),
-            None,
-        ),
-        (
-            "an id as the name",
-            block(id, &format!("{}.", named(other))),
-            None,
-        ),
-        (
-            "a name over two lines",
-            block(id, &format!("{}.", named("Sla\nck"))),
-            None,
-        ),
-        ("an empty name", block(id, &format!("{}.", named(""))), None),
-        (
-            "a name of marks only",
-            block(id, &format!("{}.", named("(._.)"))),
-            None,
+            "the line's other field is empty",
+            block(id, &slack),
+            String::new(),
         ),
     ] {
-        assert_eq!(server(&block, own.as_deref()), None, "{why}");
+        assert_eq!(connector_server(id, &block, &own), None, "{why}");
     }
     // Not an id: a server with a name of its own needs no sentence.
-    assert_eq!(connector_server("demo", &block("demo", &slack), None), None);
+    assert_eq!(
+        connector_server("demo", &block("demo", &slack), &slack),
+        None
+    );
+}
+
+/// [behaviour] Only a client that writes the naming sentence can name a
+/// connector: before it the same words are the connector's own instructions.
+#[test]
+fn only_a_client_that_writes_the_sentence_names_a_connector() {
+    for version in ["2.1.341", "2.1.342", "2.2.0", "3.0.0", "2.10.1"] {
+        assert!(names_connectors(version), "{version}");
+    }
+    for version in [
+        "2.1.340",
+        "2.1.99",
+        "2.0.999",
+        "1.9.999",
+        "",
+        "2.1",
+        "2.1.341.1",
+        "2.1.x",
+        "2.1.341-beta",
+        "v2.1.341",
+        " 2.1.341",
+        "2.1.-1",
+    ] {
+        assert!(!names_connectors(version), "{version}");
+    }
 }

@@ -17,9 +17,10 @@
 //! section, and would weigh the bodies of requests no reply accepts. The cost
 //! is one more read of one request's lines per start.
 //!
-//! A claude.ai connector is logged by id. Its parts take a name only from an
-//! instruction update of the same start, read again like the rest; the id is
-//! never kept as a name (`Walk::server`).
+//! A claude.ai connector is logged by id. Its parts hold the id until the
+//! walk ends and take a name only when the request's own text opens the
+//! connector's block as the app wrote it; the id never leaves the walk
+//! (`Walk::name_connectors`).
 
 use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::loaded_name;
@@ -217,6 +218,8 @@ struct LogLine<'a> {
     rendered: Raw<'a>,
     #[serde(rename = "isCompactSummary", borrow)]
     is_compact_summary: Raw<'a>,
+    #[serde(borrow)]
+    version: Raw<'a>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -409,9 +412,10 @@ impl Starts {
             path,
             parts: Parts::default(),
             labels: false,
-            servers: None,
+            updates: Vec::new(),
         };
         walk.request(&self.shapes)?;
+        walk.name_connectors();
         walk.parts.fit(reply.measured_input, true)
     }
 }
@@ -477,8 +481,9 @@ struct Walk<'w, R, P> {
     parts: Parts,
     /// Every line that names something here was read with consent.
     labels: bool,
-    /// The connector names this start's own lines gave, once one is asked for.
-    servers: Option<BTreeMap<Box<str>, Option<Box<str>>>>,
+    /// The fields of the instruction updates this request's text was cut by,
+    /// from lines that may name a connector.
+    updates: Vec<String>,
 }
 
 impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_, R, P> {
@@ -526,9 +531,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     }
 
     /// Remember a successful cut before fitting, independently of its
-    /// neighbours. Resolve repository paths, tool labels and connector ids
-    /// from this read's bytes before joining at either edge: a remembered cut
-    /// holds an id as the file wrote it, never the name another start gave.
+    /// neighbours. Resolve repository paths and tool labels from this read's
+    /// bytes before joining at either edge. A claude.ai connector's id stays
+    /// as the file wrote it, also in a remembered cut, until the walk ends
+    /// (`name_connectors`): its name is this start's alone.
     fn cached(
         &mut self,
         tag: u8,
@@ -551,11 +557,11 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             if let Key::Start(_, kind, name) = &mut key {
                 match kind {
                     Kind::Instructions => *name = name.as_deref().and_then(&mut self.path),
-                    Kind::ToolFull => *name = name.as_deref().map(|raw| self.loaded(raw)),
-                    Kind::ServerListed | Kind::ServerInstructions => {
-                        if let Some(id) = name.as_deref().filter(|raw| crate::hex::is_uuid(raw)) {
-                            *name = self.server(id);
-                        }
+                    Kind::ToolFull => {
+                        *name = name.as_deref().map(|raw| match by_id(raw) {
+                            Some(_) => raw.into(),
+                            None => loaded_name(raw, true),
+                        });
                     }
                     _ => {}
                 }
@@ -605,8 +611,11 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         Some(())
     }
 
-    /// The definition as logged, named like the rows of its calls. A typed
-    /// built-in without a name goes by its type.
+    /// The definition as logged, named like the rows of its calls; a
+    /// claude.ai connector's tool by the connector's name in this start when
+    /// it has one (`name_connectors`). A typed built-in without a name goes
+    /// by its type. What one more definition adds to the request around its
+    /// own text is the tool's too.
     fn tool(&mut self, text: &str, view: &ToolView) -> Option<()> {
         let name = view.name.str().or_else(|| view.kind.str())?;
         let group = if split_mcp_name(&name).is_some() {
@@ -617,88 +626,84 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         let label = self.labels.then(|| name.into_owned().into_boxed_str());
         let key = Key::Start(group, Kind::ToolFull, label);
         self.weigh(key.clone(), text)?;
-        // What one more definition adds to the request around its own text.
         self.push(key, TOOL_TOKENS);
         Some(())
     }
 
-    /// A loaded definition's name. A claude.ai connector's tool goes by the
-    /// name this start's log gave the connector, else as the rows of its
+    /// Give each claude.ai connector its name, or none, and drop its id.
+    /// Every part passes here before it leaves the walk.
+    ///
+    /// A connector is named only when this request's own text opens its
+    /// block as the app wrote it (an instructions part was cut for its id)
+    /// and the updates that text was cut by give the id one name. Its listed
+    /// tools and its loaded tools then go by that name too. Anything else
+    /// leaves the rows without a name and a loaded tool as the rows of its
     /// calls have it.
-    fn loaded(&mut self, raw: &str) -> Box<str> {
-        if let Some((id, tool)) = split_mcp_name(raw).filter(|(id, _)| crate::hex::is_uuid(id))
-            && let Some(server) = self.server(id)
-        {
-            return loaded_name(&format!("mcp__{server}__{tool}"), true);
+    fn name_connectors(&mut self) {
+        let held = |key: &Key| match key {
+            Key::Start(_, Kind::ServerListed | Kind::ServerInstructions, Some(name)) => {
+                crate::hex::is_uuid(name)
+            }
+            Key::Start(_, Kind::ToolFull, Some(name)) => by_id(name).is_some(),
+            _ => false,
+        };
+        if !self.parts.0.iter().any(|(key, _)| held(key)) {
+            return;
         }
-        loaded_name(raw, true)
+        let opened: BTreeSet<&str> = (self.parts.0.iter())
+            .filter_map(|(key, _)| match key {
+                Key::Start(_, Kind::ServerInstructions, Some(id)) if crate::hex::is_uuid(id) => {
+                    Some(&**id)
+                }
+                _ => None,
+            })
+            .collect();
+        let servers = self.logged_servers(&opened);
+        let named = |id: &str| servers.get(id).cloned().flatten();
+        let parts = std::mem::take(&mut self.parts);
+        for (key, weight) in parts.0 {
+            let key = match key {
+                Key::Start(
+                    group,
+                    kind @ (Kind::ServerListed | Kind::ServerInstructions),
+                    Some(id),
+                ) if crate::hex::is_uuid(&id) => Key::Start(group, kind, named(&id)),
+                Key::Start(group, Kind::ToolFull, Some(raw)) if by_id(&raw).is_some() => {
+                    let name = match by_id(&raw).map(|(id, tool)| (named(id), tool)) {
+                        Some((Some(server), tool)) => {
+                            loaded_name(&format!("mcp__{server}__{tool}"), true)
+                        }
+                        _ => loaded_name(&raw, true),
+                    };
+                    Key::Start(group, Kind::ToolFull, Some(name))
+                }
+                key => key,
+            };
+            self.push(key, weight);
+        }
     }
 
-    /// The name the Claude app logged for a claude.ai connector in this
-    /// start, as a terminal session names that server. Only this start's own
-    /// instruction updates count, read again by place: nothing about an id is
-    /// kept, and a name from an earlier start or another file is not used.
-    fn server(&mut self, id: &str) -> Option<Box<str>> {
-        if !self.labels {
-            return None;
-        }
-        if self.servers.is_none() {
-            self.servers = Some(self.logged_servers());
-        }
-        self.servers.as_ref()?.get(id).cloned().flatten()
-    }
-
-    /// An id two updates name differently has no name.
-    fn logged_servers(&mut self) -> BTreeMap<Box<str>, Option<Box<str>>> {
-        let rendered = self.waiting.texts.values().filter_map(|seen| match seen {
-            Seen::Rendered(_, Some((Att::Notes, at))) => Some(*at),
-            _ => None,
-        });
-        let mut places: Vec<At> = rendered.chain(self.waiting.latest(Att::Notes)).collect();
-        places.sort_unstable_by_key(|at| (at.offset, at.len));
-        places.dedup();
+    /// The one name each opened connector has in this request's updates. An
+    /// entry that fails the naming rule, or two that differ, leave none.
+    fn logged_servers(&self, opened: &BTreeSet<&str>) -> BTreeMap<Box<str>, Option<Box<str>>> {
         let mut servers = BTreeMap::new();
-        for at in places {
-            let Some(line) = self.line(at) else {
+        for raw in &self.updates {
+            let Ok(fields) = serde_json::from_str::<Value>(raw) else {
                 continue;
             };
-            let owned: Option<String>;
-            let Some(view) = decode_view!(&line, owned, LogLine) else {
-                continue;
-            };
-            if view.kind.str().as_deref() != Some("attachment") {
-                continue;
-            }
-            let Some(fields) = view.attachment.value() else {
-                continue;
-            };
-            if fields["type"] != "mcp_instructions_delta" {
-                continue;
-            }
-            let own = fields["addedServerInstructions"].as_array();
             let ids = fields["addedNames"].as_array().into_iter().flatten();
             for (index, id) in ids.enumerate() {
-                let (Some(id), Some(block)) = (id.as_str(), fields["addedBlocks"][index].as_str())
-                else {
+                let Some(id) = id.as_str().filter(|id| opened.contains(id)) else {
                     continue;
                 };
-                // A line with that field must agree in the same entry.
-                let own = match own.map(|own| own.get(index).and_then(Value::as_str)) {
-                    Some(None) => continue,
-                    Some(own) => own,
-                    None => None,
-                };
-                let Some(name) = names::connector_server(id, block, own) else {
-                    continue;
-                };
-                servers
-                    .entry(Box::from(id))
-                    .and_modify(|known: &mut Option<Box<str>>| {
-                        if known.as_deref() != Some(&*name) {
-                            *known = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(name.clone()));
+                let entry = |field: &str| fields[field][index].as_str().unwrap_or("");
+                let name =
+                    names::connector_server(id, entry("addedBlocks"), entry(SERVER_INSTRUCTIONS));
+                let known: &mut Option<Box<str>> =
+                    servers.entry(Box::from(id)).or_insert_with(|| name.clone());
+                if *known != name {
+                    *known = None;
+                }
             }
         }
         servers
@@ -896,7 +901,18 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 if view.kind.str()? != "attachment" {
                     return None;
                 }
-                view.attachment.text()?
+                let raw = view.attachment.text()?;
+                // Only a client that writes the naming sentence, and only
+                // where names are allowed, can name a connector.
+                let version = view.version.str();
+                if att == Att::Notes
+                    && self.labels
+                    && version.is_some_and(|version| names::names_connectors(&version))
+                    && !self.updates.iter().any(|seen| seen == raw)
+                {
+                    self.updates.push(raw.to_owned());
+                }
+                raw
             }
             None => "null",
         };
@@ -1031,11 +1047,17 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     }
 
     /// Each server's logged instructions where they occur. When any is not
-    /// found, `## ` headings of known servers cut the section instead.
+    /// found, `## ` headings of known servers cut the section instead. A
+    /// block belongs to the name at its own position in the line. A
+    /// claude.ai connector's part holds its id only where the text opens as
+    /// its block does, heading and first line; elsewhere it has no name.
     fn notes(&mut self, text: &str, fields: &Value) -> Option<()> {
-        let added: Vec<_> = strs(fields, "addedBlocks")
-            .into_iter()
-            .zip(strs(fields, "addedNames"))
+        let logged = fields["addedNames"].as_array().into_iter().flatten();
+        let added: Vec<(&str, &str)> = logged
+            .enumerate()
+            .filter_map(|(index, name)| {
+                Some((fields["addedBlocks"][index].as_str()?, name.as_str()?))
+            })
             .collect();
         let mut cuts: Vec<(usize, usize, &str)> = added
             .iter()
@@ -1070,8 +1092,16 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             if at < from {
                 continue;
             }
-            let logged = added.iter().any(|(_, known)| *known == name);
-            let name = server_name(name, self.labels && logged);
+            let block = added.iter().find(|(_, known)| *known == name);
+            let labels = self.labels && block.is_some();
+            let name = if crate::hex::is_uuid(name) {
+                let opens = block
+                    .zip(text.get(at..end))
+                    .is_some_and(|((block, _), span)| opens_as(span, block));
+                (labels && opens).then(|| name.into())
+            } else {
+                checked_name(name, labels)
+            };
             ends.extend([
                 (OTHER, at),
                 (Key::Start(YourSetup, Kind::ServerInstructions, name), end),
@@ -1183,14 +1213,33 @@ fn quoted_run(text: &str, content: &str) -> Option<(usize, usize)> {
     best.map(|(at, end, _)| (at, end))
 }
 
+/// The field that repeats each block of an instruction update without its
+/// heading.
+const SERVER_INSTRUCTIONS: &str = "addedServerInstructions";
+
 /// A listed server's name. A claude.ai connector's id stays as the file
-/// wrote it until the cut is used (`Walk::cached`), where this start's own
-/// log names it or it gets no name. No id leaves a cut as a name.
+/// wrote it until the walk ends (`Walk::name_connectors`), where this
+/// start's own text names it or it gets no name. No id leaves the walk.
 fn server_name(raw: &str, labels: bool) -> Option<Box<str>> {
     if labels && crate::hex::is_uuid(raw) {
         return Some(raw.into());
     }
     checked_name(raw, labels)
+}
+
+/// The id and tool of a claude.ai connector's tool as the file names it.
+fn by_id(raw_tool: &str) -> Option<(&str, &str)> {
+    split_mcp_name(raw_tool).filter(|(id, _)| crate::hex::is_uuid(id))
+}
+
+/// Whether `span` opens as `block` does: its heading and the line after it,
+/// where the app names the connector.
+fn opens_as(span: &str, block: &str) -> bool {
+    let mut lines = block.split_inclusive('\n');
+    match (lines.next(), lines.next()) {
+        (Some(heading), Some(named)) => span.starts_with(&block[..heading.len() + named.len()]),
+        _ => false,
+    }
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {

@@ -1145,13 +1145,17 @@ saved. A checkout that appears while a scan runs is seen by the next one.
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session
 gives it (`claude_ai_<Name>`, one `_` for each run of other characters) only
-when an instruction update logged in the same start names that id: the
-update's block opens with the id's heading and then the app's own sentence
-with the name (`names::connector_server`). The start's updates are read
-again by place at the first reply. An update from an earlier start or
-another file is not used, two updates that disagree name nothing, and the id
-is neither saved nor sent. The tools a start only lists by id and a
-remembered cut hold the id as the file wrote it until then.
+when the request's own text opens the connector's block as the app wrote it
+and the instruction update that text is cut by names the id: the entry at
+the id's position opens with the id's heading and then the app's own
+sentence with the name, and the line's other copy of the block agrees
+(`names::connector_server`). A client older than that sentence names nothing
+(`names::names_connectors`), because there the same words would be the
+connector's own. Only the update lines the request's text is cut by count,
+and they are read once, with the rest of the start. An update from an
+earlier start or another file is not used, two that disagree name nothing,
+and the id is neither saved nor sent: the parts hold it only until the walk
+ends, where every one takes its name or none (`Walk::name_connectors`).
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

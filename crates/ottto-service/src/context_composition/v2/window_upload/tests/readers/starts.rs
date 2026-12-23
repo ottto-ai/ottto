@@ -202,14 +202,19 @@ fn claude_starts_without_a_request_or_consent() {
 }
 
 /// [behaviour] A loaded tool of a claude.ai connector goes up under the name
-/// the app logged in the same start, never its id, and the same when the file
-/// is saved after any line. Without that update it keeps today's name.
+/// the app wrote for it where the request shows the connector's block, never
+/// its id, and the same when the file is saved after any line. Without the
+/// update that block was logged by, or from a client older than the naming
+/// sentence, it keeps today's name.
 #[test]
 fn a_claude_connector_tool_takes_its_logged_name() {
     use crate::start_token_meter::{count_claude, with_test_lend};
     const ID: &str = "11111111-2222-4333-8444-555555555555";
     let added = json!({"name":format!("mcp__{ID}__go"),"description":"Goes."});
-    let size = with_test_lend(|| count_claude(&added.to_string()).unwrap()) + 22 + 1;
+    let block = format!("## {ID}\nThis connector is named \"Slack\".");
+    let count = |text: &str| with_test_lend(|| count_claude(text).unwrap());
+    // One more definition and one more text, each in a block of its own.
+    let size = count(&added.to_string()) + 22 + 1 + count(&block) + 1;
     let mut lines = claude_sequence();
     let mut edit = |line: usize, change: &dyn Fn(&mut Value)| {
         let mut value = serde_json::from_str(&lines[line]).unwrap();
@@ -219,6 +224,7 @@ fn a_claude_connector_tool_takes_its_logged_name() {
     edit(2, &|body| {
         let blocks = body["message"]["content"].as_array_mut().unwrap();
         blocks.push(json!({"type":"tool_addition","tool":added}));
+        blocks.push(json!({"type":"text","text":block}));
     });
     edit(4, &|reply| {
         let input = &mut reply["message"]["usage"]["input_tokens"];
@@ -235,10 +241,17 @@ fn a_claude_connector_tool_takes_its_logged_name() {
     };
     let unnamed = tools(&lines, 0);
     assert!(unnamed.contains(&"other connector/go".to_string()));
-    let block = format!("## {ID}\nThis connector is named \"Slack\".");
-    let update = json!({"type":"attachment","timestamp":"1970-01-11T23:59:02Z",
-        "attachment":{"type":"mcp_instructions_delta","addedNames":[ID],"addedBlocks":[block]}});
-    lines.insert(2, update.to_string());
+    let update = |version: &str| {
+        let own = block.split_once('\n').unwrap().1;
+        json!({"type":"attachment","timestamp":"1970-01-11T23:59:02Z","version":version,
+            "attachment":{"type":"mcp_instructions_delta","addedNames":[ID],
+                "addedBlocks":[block],"addedServerInstructions":[own]},
+            "rendered":[{"content":block}]})
+        .to_string()
+    };
+    lines.insert(2, update("2.1.340"));
+    assert_eq!(tools(&lines, 0), unnamed);
+    lines[2] = update("2.1.341");
     let named = tools(&lines, 0);
     assert_eq!(named.len(), unnamed.len());
     assert!(named.contains(&"claude_ai_Slack/go".to_string()));
