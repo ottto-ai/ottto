@@ -6,6 +6,7 @@
 
 use serde::ser::{SerializeTuple, Serializer};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::mem::{size_of, take};
 
@@ -122,7 +123,7 @@ const OUTPUT: usize = 4;
 /// The rules tokens are counted by type under. Raise it whenever a change
 /// moves a token between rows or types: a day or a window counted under
 /// other rules, or by a build that had none (zero), is never sent by type.
-pub(crate) const TYPE_RULES: u8 = 1;
+pub(crate) const TYPE_RULES: u8 = 2;
 
 /// Numbers per window (its start), key and model.
 pub(crate) type Windows<T> = Vec<(i64, Vec<(Key, Model, T)>)>;
@@ -241,11 +242,13 @@ fn add_cells(mine: &mut Cells, more: &Cells) {
 }
 
 impl DaySums {
+    pub(crate) fn has_ordinary_counts(&self) -> bool {
+        self.head != [0; 9] || !self.windows.is_empty() || !self.tools.is_empty()
+    }
+
     pub(crate) fn cache_only(&self) -> bool {
         !self.cache.is_empty()
-            && self.head == [0; 9]
-            && self.windows.is_empty()
-            && self.tools.is_empty()
+            && !self.has_ordinary_counts()
             && self.types.is_empty()
             && self.starts.is_empty()
     }
@@ -448,10 +451,31 @@ impl DaySums {
 pub(crate) struct Usage {
     /// The whole prompt: every input token type added.
     pub(crate) input: Option<u64>,
-    /// How the provider charged that prompt. The four numbers add up to `input`.
-    pub(crate) types: Option<InputTypes>,
     pub(crate) output: Option<u64>,
     pub(crate) thinking: Option<u64>,
+}
+
+/// A single charged request. Usage can grow until the reply finishes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Charge {
+    pub(crate) types: InputTypes,
+    pub(crate) output: u64,
+    pub(crate) thinking: u64,
+    pub(crate) at: Option<i64>,
+    pub(crate) done: bool,
+}
+
+impl Charge {
+    fn input(&self) -> u64 {
+        self.types.into_iter().fold(0, u64::saturating_add)
+    }
+
+    /// No counter is lower than in `other`.
+    fn covers(&self, other: &Self) -> bool {
+        self.output >= other.output
+            && self.thinking >= other.thinking
+            && self.types.into_iter().zip(other.types).all(|(a, b)| a >= b)
+    }
 }
 
 /// What the transcript itself says about how a call ended. Nothing is
@@ -670,24 +694,22 @@ pub(crate) struct Window {
     /// What the prompt holds, in prompt order.
     #[serde(skip_serializing_if = "Order::is_empty")]
     order: Order,
-    /// The `TYPE_RULES` this window's order was built under, set by its
-    /// first measured request. Absent in older checkpoints.
+    /// Set at the first request. A charge can build an order before the
+    /// first ordinary prompt size is known. Absent in older checkpoints.
     #[serde(skip_serializing_if = "no_rules")]
     type_rules: u8,
-    /// Thinking and other output of the open reply already credited.
-    #[serde(skip_serializing_if = "no_output")]
-    output_credited: [u64; 2],
-    /// The open reply may repeat an earlier one: it is not charged again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    charge: Option<Charge>,
+    /// Only a charged measurement with a matching baseline extends the order.
+    #[serde(skip)]
+    in_step: bool,
+    /// The open request may repeat an earlier one: its size opens no start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    repeated: bool,
+    may_repeat: bool,
 }
 
 fn no_rules(rules: &u8) -> bool {
     *rules == 0
-}
-
-fn no_output(credited: &[u64; 2]) -> bool {
-    *credited == [0; 2]
 }
 
 fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -747,15 +769,15 @@ impl Window {
     /// A request to the model starts. `model` of `None` keeps the previous
     /// request's model; a line with no time uses the latest time seen.
     pub(crate) fn reply_starts(&mut self, ts_ms: Option<i64>, model: Option<&str>) {
-        self.credit_output(true);
-        self.output_credited = [0; 2];
-        self.repeated = false;
+        self.land();
+        self.may_repeat = false;
         let output = self.output.take();
         let thinking = self.thinking.take();
         self.note_time(ts_ms);
         let at = ts_ms.or(self.latest).unwrap_or(0);
         if self.requests == 0 {
             self.start = at.max(1);
+            self.type_rules = TYPE_RULES;
         } else if self.measured {
             self.previous_output = output;
             self.previous_thinking = thinking;
@@ -812,13 +834,10 @@ impl Window {
         self.day_limit = Some(self.day_limit.map_or(last, |known| known.max(last)));
     }
 
-    /// The current request may repeat an earlier one (the shared replay
-    /// check flagged it). It stays counted; its day says so. Its tokens by
-    /// type are left out: charged twice, they would exceed what was paid.
-    /// Call before the request is measured.
+    /// The age diagnostic is independent of request admission.
     pub(crate) fn suspect_request(&mut self) {
         self.head(SUSPECT, 1);
-        self.repeated = true;
+        self.may_repeat = true;
     }
 
     /// Before the first reply the next item also needs a request boundary.
@@ -826,23 +845,19 @@ impl Window {
         self.requests == 0 || self.measured
     }
 
-    /// Nothing of the open reply can still credit its day: it is measured
-    /// and none of its output waits for an item.
     pub(crate) fn current_reply_settled(&self) -> bool {
-        self.current_reply_measured() && self.output_owed() == 0
+        self.current_reply_measured() && self.charge.is_none()
     }
 
-    /// The open reply's day, while output it reported has no item to land
-    /// on yet. Sent by type now, that day would be short of it.
     pub(crate) fn unsettled_reply_day(&self) -> Option<Day> {
-        (self.output_owed() > 0).then_some(self.day)
+        self.charge
+            .as_ref()
+            .map(|c| c.at.map_or(self.day, |at| self.request_day(at)))
     }
 
-    /// The window's order follows its whole prompt under today's rules. A
-    /// window another build measured first has no such order: its tokens
-    /// are not counted by type until it is compacted.
+    /// Only a new window or one started under these rules can count by type.
     fn typed(&self) -> bool {
-        self.last_input.is_none() || self.type_rules == TYPE_RULES
+        self.requests == 0 || self.type_rules == TYPE_RULES
     }
 
     pub(crate) fn start_ms(&self) -> i64 {
@@ -855,7 +870,7 @@ impl Window {
 
     pub(crate) fn opening_input(&self) -> Option<u64> {
         self.last_input
-            .filter(|_| self.requests == 1 && self.measured && !self.repeated)
+            .filter(|_| self.requests == 1 && self.measured && !self.may_repeat)
     }
 
     /// Such a window is not this build's to count by type: every day it
@@ -865,6 +880,7 @@ impl Window {
         if !self.typed() {
             self.order = Order::default();
             self.type_rules = 0;
+            self.charge = None;
             for day in &mut self.out {
                 day.type_rules = 0;
             }
@@ -872,73 +888,99 @@ impl Window {
     }
 
     pub(crate) fn measured(&mut self, usage: Usage) {
+        self.measured_with_charge(usage, None);
+    }
+
+    pub(crate) fn measured_with_charge(&mut self, usage: Usage, bill: Option<Charge>) {
         if self.requests == 0 {
             return;
         }
+        if bill.is_some() {
+            self.land();
+        }
         self.output = self.output.max(usage.output);
         self.thinking = self.thinking.max(usage.thinking);
-        // The four types are the prompt; a size alone is all an app may report.
-        let whole = |types: InputTypes| {
-            types
-                .iter()
-                .fold(0, |sum: u64, more| sum.saturating_add(*more))
-        };
-        let input = usage.types.map(whole).or(usage.input);
-        let Some(input) = input.filter(|_| !self.measured) else {
-            return;
-        };
-        self.measured = true;
-        // A key's length on this step is never above what the step grew;
-        // when input went down, no key gains length.
-        let cap = match self.last_input {
-            None => input,
-            Some(last) => input.saturating_sub(last),
-        };
-        match self.last_input.replace(input) {
-            None => {
-                self.type_rules = TYPE_RULES;
-                self.head(START_INPUT, input);
-                self.place_part("opening", input);
-            }
-            Some(last) => {
-                self.not_placed(last);
-                if input < last {
-                    self.head(REMOVED, last - input);
-                    // Nothing says which item left. A cache read proves the
-                    // front it covers unchanged; the rest keeps no position.
-                    let read = usage.types.map_or(0, |types| types[0]);
-                    self.order.keep_front(read.min(input));
-                } else {
-                    self.growth(input - last);
+        if let Some(input) = usage.input.filter(|_| !self.measured) {
+            self.measured = true;
+            self.in_step = bill.is_some()
+                && self.typed()
+                && self.order.total() == self.last_input.unwrap_or_default();
+            let cap = input.saturating_sub(self.last_input.unwrap_or_default());
+            match self.last_input.replace(input) {
+                None => {
+                    self.head(START_INPUT, input);
+                    self.place_part("opening", input);
                 }
+                Some(last) if input < last => self.head(REMOVED, last - input),
+                Some(last) => self.growth(input - last),
             }
+            self.in_step = false;
+            self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING], false);
+            let now = self.requests;
+            let bytes = &mut self.held_bytes;
+            self.held.retain(|held| {
+                let waits = held.requests == now;
+                if !waits {
+                    *bytes -= held.text.bytes();
+                }
+                waits
+            });
         }
         self.disown_types();
-        self.not_placed(input);
-        if let Some(types) = usage.types.filter(|_| self.typed() && !self.repeated) {
-            let rows = &mut self.rows;
-            self.order.walk(types, |row, kind, tokens| {
-                if let Some(row) = rows.get_mut(row) {
-                    bump(&mut row.t[kind], tokens);
-                }
-            });
-            self.start_cuts(types);
+        if let Some(charge) = bill.filter(|_| self.typed()) {
+            self.keep_charge(charge);
         }
-        self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING]);
-        let now = self.requests;
-        let bytes = &mut self.held_bytes;
-        self.held.retain(|held| {
-            let waits = held.requests == now;
-            if !waits {
-                *bytes -= held.text.bytes();
-            }
-            waits
-        });
+    }
+
+    /// A later usage line can refine a waiting charge. The cost reader
+    /// puts a reply's lines in the order of their own times before it
+    /// compares them, so a line written again at the charge's time or
+    /// before it may be lower and changes nothing. A counter that falls at
+    /// a later time, or two lines that disagree, cancel this charge.
+    pub(crate) fn recharged(&mut self, charge: Charge) {
+        self.disown_types();
+        let Some(old) = self.charge.take() else {
+            return;
+        };
+        let time = match (old.at, charge.at) {
+            (Some(old), Some(new)) => new.cmp(&old),
+            // Without both times only the written order is left.
+            _ => Ordering::Greater,
+        };
+        if time != Ordering::Less && charge.covers(&old) {
+            self.keep_charge(charge);
+        } else if time != Ordering::Greater && old.covers(&charge) {
+            self.charge = Some(old);
+        }
+    }
+
+    fn keep_charge(&mut self, mut charge: Charge) {
+        // A cold checkpoint settles without another read to set day_limit.
+        // Keep the original day cap across that restore.
+        if let Some(limit) = self.day_limit {
+            let end = (i64::from(limit) + 1) * DAY_MS - 1;
+            charge.at = charge.at.map(|at| at.min(end));
+        }
+        self.prompt_is(charge.input(), charge.types[0]);
+        self.charge = Some(charge);
+    }
+
+    fn prompt_is(&mut self, total: u64, read: u64) {
+        let opening = self.order.is_empty();
+        if self.order.total() > total {
+            // Only the cached prefix proves which items survived a shrink.
+            self.order.keep_front(read);
+        }
+        let short = self.order.short_of(total);
+        if short > 0 {
+            let index = self.index(Key::part(if opening { "opening" } else { "not_placed" }));
+            self.order.push(index, short);
+        }
     }
 
     /// Notes where this request's types cut the window's start, while the
     /// start is still at the front of the prompt.
-    fn start_cuts(&mut self, types: InputTypes) {
+    fn start_cuts(&mut self, day: Day, types: InputTypes) {
         let Some((row, length)) = self.order.front() else {
             return;
         };
@@ -955,70 +997,60 @@ impl Window {
             end = end.saturating_add(tokens);
             *cut = end.min(length);
         }
-        day_sums(&mut self.out, self.day).start_cut(self.start, &self.model, cuts, 1);
+        day_sums(&mut self.out, day).start_cut(self.start, &self.model, cuts, 1);
     }
 
-    /// Tokens of a prompt of `total` that no item holds get their own key,
-    /// at the prompt's end, so every token of a request lands on a row.
-    fn not_placed(&mut self, total: u64) {
-        let short = self.order.short_of(total);
-        if short > 0 && self.typed() {
-            let index = self.index(Key::part("not_placed"));
-            self.order.push(index, short);
+    /// The next request has not changed the order yet. Walk it once, at
+    /// the last usage line's numbers, leaving ordinary cells on their day.
+    fn land(&mut self) {
+        let Some(day) = self.unsettled_reply_day() else {
+            return;
+        };
+        let charge = self.charge.take().unwrap();
+        if !self.typed() {
+            return;
         }
-    }
-
-    /// Output of the open reply that no key has yet.
-    fn output_owed(&self) -> u64 {
-        if self.repeated || !self.typed() {
-            return 0;
+        if day != self.day {
+            self.credit_types(self.day);
         }
-        let [thinking, rest] = self.output_credited;
-        let credited = thinking.saturating_add(rest);
-        self.output.unwrap_or_default().saturating_sub(credited)
-    }
-
-    /// Credits the open reply's output to the reply's own request: thinking
-    /// takes the provider's count, what the reply wrote shares the rest by
-    /// size. Runs when the reply is `over` and at the end of a pass. A pass
-    /// can end inside a reply: what it wrote so far shares the output known
-    /// so far, and output with no item yet waits for one.
-    fn credit_output(&mut self, over: bool) {
-        let mut rest = self.output_owed();
+        let rows = &mut self.rows;
+        self.order.walk(charge.types, |row, kind, tokens| {
+            if let Some(row) = rows.get_mut(row) {
+                bump(&mut row.t[kind], tokens);
+            }
+        });
+        self.start_cuts(day, charge.types);
+        if day != self.day {
+            self.credit_types(day);
+        }
+        let thinking = charge.thinking.min(charge.output);
+        self.output_to(day, None, "thinking", thinking);
+        let rest = charge.output - thinking;
         if rest == 0 {
             return;
         }
-        let thinking = self.thinking.min(self.output).unwrap_or_default();
-        let more_thinking = thinking.saturating_sub(self.output_credited[0]).min(rest);
-        rest -= more_thinking;
-        self.output_credited[0] += more_thinking;
-        self.output_to(None, "thinking", more_thinking);
         let weight = |row: &Row| row.weight(REPLY).unwrap_or_default();
         let weights: Vec<u64> = self.rows.iter().map(weight).collect();
         let unweighted = weights.iter().all(|&weight| weight == 0);
-        if unweighted && self.first[REPLY].is_none() && !over {
-            return;
-        }
-        self.output_credited[1] += rest;
         if unweighted {
             // As the next request's growth does: a reply with no item is text.
-            self.output_to(self.first[REPLY], "reply_text", rest);
+            self.output_to(day, self.first[REPLY], "reply_text", rest);
             return;
         }
         for (index, tokens) in split_tokens(rest, &weights).into_iter().enumerate() {
-            self.output_to(Some(index), "", tokens);
+            self.output_to(day, Some(index), "", tokens);
         }
     }
 
     /// Output for the key of row `index`, or for `part` when it has no row
     /// (a row is only added where tokens are placed).
-    fn output_to(&mut self, index: Option<usize>, part: &str, tokens: u64) {
+    fn output_to(&mut self, day: Day, index: Option<usize>, part: &str, tokens: u64) {
         if tokens == 0 {
             return;
         }
         let part = Key::part(part);
         let key = index.map_or(&part, |index| &self.rows[index].k);
-        let today = day_sums(&mut self.out, self.day);
+        let today = day_sums(&mut self.out, day);
         bump(
             &mut today.type_cells(self.start, key, &self.model)[OUTPUT],
             tokens,
@@ -1027,17 +1059,25 @@ impl Window {
 
     /// Lengths land on the request that measured them, capped at `cap`; at
     /// the window's end, on its last request, uncapped.
-    fn credit_lengths(&mut self, cap: u64, slots: &[usize]) {
-        let today = day_sums(&mut self.out, self.day);
+    fn credit_lengths(&mut self, cap: u64, slots: &[usize], keep_marks: bool) {
         for &slot in slots {
             self.items[slot] = 0;
             self.whole[slot] = false;
-            self.first[slot] = None;
+            if !keep_marks {
+                self.first[slot] = None;
+            }
         }
         for row in &mut self.rows {
-            let length = slots.iter().filter_map(|&slot| row.take_length(slot));
+            let length = slots.iter().filter_map(|&slot| {
+                let length = row.take_length(slot)?;
+                if keep_marks {
+                    row.split[slot] = Some(0);
+                }
+                Some(length)
+            });
             let length = length.fold(0, u64::saturating_add).min(cap);
             if length > 0 {
+                let today = day_sums(&mut self.out, self.day);
                 bump(
                     &mut today.cells(self.start, &row.k, &self.model)[LENGTH],
                     length,
@@ -1050,7 +1090,7 @@ impl Window {
         if tokens == 0 {
             return;
         }
-        if self.typed() {
+        if self.in_step {
             self.order.push(index, tokens);
         }
         let row = &mut self.rows[index];
@@ -1083,26 +1123,31 @@ impl Window {
     }
 
     /// Shares `total` over the rows by the weights in `slots`. When every
-    /// weight is zero the first key that entered this step takes it all.
+    /// weight is zero the first key takes it all, except after idle settlement.
     /// Exact when one key entered (length 0 included), or the step's one
     /// item was a cell read off whole.
     fn split(&mut self, total: u64, slots: &[usize], reply: bool) {
         if total == 0 {
             return;
         }
-        let entered = |row: &&Row| slots.iter().any(|&slot| row.split[slot].is_some());
-        let one_row = self.rows.iter().filter(entered).count() == 1;
+        let entered = |row: &Row| slots.iter().any(|&slot| row.split[slot].is_some());
+        let one_row = self.rows.iter().filter(|row| entered(row)).count() == 1;
         if !one_row {
             self.weigh_held(slots);
         }
+        let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
         let weight = |row: &Row| {
+            // Settlement already credited the lengths. If only marks
+            // remain, each distinct key gets an equal share.
+            if items == 0 {
+                return u64::from(entered(row));
+            }
             slots
                 .iter()
                 .filter_map(|&slot| row.weight(slot))
                 .fold(0, u64::saturating_add)
         };
         let weights: Vec<u64> = self.rows.iter().map(weight).collect();
-        let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
         let whole = items == 1 && slots.iter().any(|&slot| self.whole[slot]);
         let exact = one_row || whole;
         if weights.iter().all(|&weight| weight == 0) {
@@ -1285,11 +1330,11 @@ impl Window {
     /// What entered since the last request is credited to this one (or, at
     /// the window's end, to the last one, which never carried it).
     fn credit_items(&mut self, carried: bool) {
-        let today = day_sums(&mut self.out, self.day);
         for row in &mut self.rows {
             if row.held == [0; 6] {
                 continue;
             }
+            let today = day_sums(&mut self.out, self.day);
             let cells = today.cells(self.start, &row.k, &self.model);
             if row.held[CALLS] > 0 && row.n[CALLED] == 0 {
                 row.n[CALLED] = 1;
@@ -1302,6 +1347,7 @@ impl Window {
             }
         }
         if take(&mut self.tools_changed) {
+            let today = day_sums(&mut self.out, self.day);
             // Replace the day's previous sizes only for names in this window.
             for (name, ..) in &self.tools {
                 today.tool(name).1 = 0;
@@ -1318,17 +1364,25 @@ impl Window {
         }
     }
 
-    /// Every request after the one that placed tokens read them again.
-    /// Input tokens walked onto a key since the last call are credited too.
-    fn credit_reads(&mut self) {
+    fn credit_types(&mut self, day: Day) {
+        let typed = self.typed();
         for row in &mut self.rows {
-            if row.t != [0; 4] {
-                let today = day_sums(&mut self.out, self.day);
+            if !typed {
+                row.t = [0; 4];
+            } else if row.t != [0; 4] {
+                let today = day_sums(&mut self.out, day);
                 let cells = today.type_cells(self.start, &row.k, &self.model);
                 for (cell, tokens) in cells.iter_mut().zip(take(&mut row.t)) {
                     bump(cell, tokens);
                 }
             }
+        }
+    }
+
+    /// Every request after the one that placed tokens read them again.
+    fn credit_reads(&mut self) {
+        self.credit_types(self.day);
+        for row in &mut self.rows {
             let reads = self
                 .requests
                 .saturating_mul(row.n[PLACED])
@@ -1342,8 +1396,18 @@ impl Window {
         }
     }
 
-    /// The window ends here without a compaction (its file went idle).
+    /// Credit an idle window as at close, retaining every split key for
+    /// growth on resume. Its length has already been credited.
+    pub(crate) fn settle_idle(&mut self) {
+        self.finish(true);
+    }
+
+    /// The window ends here without another measurement.
     pub(crate) fn close(&mut self) {
+        self.finish(false);
+    }
+
+    fn finish(&mut self, keep_marks: bool) {
         if self.requests == 0 {
             return;
         }
@@ -1351,9 +1415,13 @@ impl Window {
             self.head(UNMEASURED, 1);
         }
         self.measured = true;
-        self.credit_output(true);
+        self.land();
         self.credit_items(false);
-        self.credit_lengths(u64::MAX, &[PREVIOUS_REPLY, INCOMING, WAITING, REPLY]);
+        self.credit_lengths(
+            u64::MAX,
+            &[PREVIOUS_REPLY, INCOMING, WAITING, REPLY],
+            keep_marks,
+        );
         self.credit_reads();
         self.disown_types();
     }
@@ -1390,7 +1458,13 @@ impl Window {
     /// growth is measured from them. Counts never change.
     pub(crate) fn idle(&mut self) {
         if self.requests > 0 {
-            self.credit_output(false);
+            if self
+                .charge
+                .as_ref()
+                .is_some_and(|c| c.done && (c.thinking >= c.output || self.first[REPLY].is_some()))
+            {
+                self.land();
+            }
             self.credit_reads();
         }
         for row in &mut self.rows {

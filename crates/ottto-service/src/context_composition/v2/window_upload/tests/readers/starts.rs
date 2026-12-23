@@ -1,6 +1,15 @@
 //! The same Codex windows on either side of a file checkpoint.
 use super::*;
 
+fn native(turn: &str, id: &str, usage: [u64; 4], totals: [u64; 4]) -> Value {
+    let tokens = |[input, read, written, output]: [u64; 4]| {
+        json!({"input_tokens":input,"cached_input_tokens":read,"cache_write_input_tokens":written,
+            "output_tokens":output,"reasoning_output_tokens":0,"total_tokens":input + output})
+    };
+    json!({"thread_id":"session","turn_id":turn,"response_id":id,
+        "usage":tokens(usage),"thread_token_usage":tokens(totals)})
+}
+
 fn sequence() -> Vec<String> {
     let message = |role: &str, label: &str, text: &str| {
         json!({
@@ -17,8 +26,7 @@ fn sequence() -> Vec<String> {
         "Deferred\n- mcp__blue: A\n- mcp__green: B\n",
     );
     let prompt = message("user", "user.text", "Ask");
-    let receipt = json!({"response_id":"match","usage":{"input_tokens":90,"cached_input_tokens":20,
-        "cache_write_input_tokens":15,"output_tokens":33}});
+    let receipt = native("1", "match", [90, 20, 15, 33], [90, 20, 15, 33]);
     let boundary = json!({"compaction_response_id":"match","latest_token_usage_record":receipt,
         "replacement_history":[tools,base,listed,prompt,{"type":"context_compaction"}]});
     let line = |second, kind: &str, payload: &Value| {
@@ -26,8 +34,11 @@ fn sequence() -> Vec<String> {
             r#"{{"timestamp":"1970-01-11T23:59:{second:02}Z","ordinal":{second},"type":"{kind}","payload":{payload}}}"#
         )
     };
+    let started = |turn| json!({"type":"task_started","turn_id":turn});
+    let last = native("2", "last", [7, 7, 0, 10], [220, 27, 15, 43]);
     vec![
-        line(1, "session_meta", &json!({"base_instructions":"Base"})),
+        line(0, "session_meta", &json!({"base_instructions":"Base"})),
+        line(1, "event_msg", &started("1")),
         line(2, "turn_context", &json!({"model":"model"})),
         line(3, "response_item", &tools),
         line(4, "response_item", &base),
@@ -39,12 +50,16 @@ fn sequence() -> Vec<String> {
         line(8, "response_item", &json!({"type":"unknown"})),
         line(9, "token_usage_record", &receipt),
         line(10, "compacted", &boundary),
+        // The turn and its first request must both be owned at the copy boundary.
+        line(11, "event_msg", &started("2")),
         line(
             11,
             "token_usage_record",
-            &json!({"usage":{"input_tokens":123,"output_tokens":0}}),
+            &native("2", "second", [123, 0, 0, 0], [213, 20, 15, 33]),
         ),
-        usage_type_last(12, 12, 7, 7).replace(&at(12), "1970-01-12T00:00:01Z"),
+        format!(
+            r#"{{"payload":{last},"timestamp":"1970-01-12T00:00:01Z","ordinal":12,"type":"token_usage_record"}}"#
+        ),
     ]
 }
 
@@ -289,7 +304,7 @@ fn starts_resume_across_pages_and_midnight() {
         carried.iter().map(|p| p[7].as_u64().unwrap()).sum::<u64>(),
         7
     );
-    let cleared = page_record(Source::Codex, &lines, 11, |index, state, resumed| {
+    let cleared = page_record(Source::Codex, &lines, 13, |index, state, resumed| {
         if resumed {
             let mut ack = UploadAck::default();
             ack.windows.insert(
@@ -308,7 +323,7 @@ fn starts_resume_across_pages_and_midnight() {
         project(&cleared, &cleared.units[&11].1, false),
         (later, carried)
     );
-    for split in [5, 9, 10] {
+    for split in [6, 10, 11] {
         let resumed = read(split);
         for day in [10, 11] {
             assert_eq!(
@@ -324,7 +339,7 @@ fn starts_resume_across_pages_and_midnight() {
 #[test]
 fn revoked_labels_and_floor_apply_to_both_tables() {
     let lines = sequence();
-    for split in [5, 10] {
+    for split in [6, 11] {
         let record = page_record(Source::Codex, &lines, split, |index, state, resumed| {
             state.counts[0].floor = 11;
             if resumed {
@@ -354,12 +369,13 @@ fn copied_history_and_inconsistent_charges_keep_openings() {
         state.copied = CopiedMode::BeforeOrdinal(11);
     });
     let sums = &copied.units[&10].1;
+    assert_eq!(sums.starts[0].2, [123, 0, 0, 0]);
     assert_eq!(project(&copied, sums, true), (sums.clone(), vec![]));
     assert_eq!(row(sums, "opening").2[1], 123);
 
-    let mut broken = lines[..9].to_vec();
-    broken.insert(6, "{".into());
-    let interrupted = page_record(Source::Codex, &broken, 7, |_, _, _| {});
+    let mut broken = lines[..10].to_vec();
+    broken.insert(7, "{".into());
+    let interrupted = page_record(Source::Codex, &broken, 8, |_, _, _| {});
     let sums = &interrupted.units[&10].1;
     assert_eq!(project(&interrupted, sums, true), (sums.clone(), vec![]));
 
@@ -377,18 +393,22 @@ fn copied_history_and_inconsistent_charges_keep_openings() {
 #[test]
 fn latest_restart_sizes_win() {
     let mut lines = sequence();
-    let mut boundary: Value = serde_json::from_str(&lines[9]).unwrap();
-    let receipt = json!({"response_id":"second","usage":{"input_tokens":123,"output_tokens":40}});
+    let mut boundary: Value = serde_json::from_str(&lines[10]).unwrap();
+    let receipt = native("2", "second", [123, 0, 0, 40], [213, 20, 15, 73]);
     boundary["payload"]["latest_token_usage_record"] = receipt.clone();
     boundary["payload"]["compaction_response_id"] = json!("second");
     boundary["timestamp"] = json!("1970-01-11T23:59:12Z");
-    lines.truncate(10);
+    lines.truncate(12);
     lines.push(
         json!({"timestamp":"1970-01-11T23:59:11Z","type":"token_usage_record","payload":receipt})
             .to_string(),
     );
     lines.push(boundary.to_string());
-    lines.push(json!({"timestamp":"1970-01-11T23:59:13Z","type":"token_usage_record","payload":{"usage":{"input_tokens":130}}}).to_string());
+    let last = native("2", "last", [130, 0, 0, 0], [343, 20, 15, 73]);
+    lines.push(
+        json!({"timestamp":"1970-01-11T23:59:13Z","type":"token_usage_record","payload":last})
+            .to_string(),
+    );
     let record = page_record(Source::Codex, &lines, 0, |_, _, _| {});
     let (items, parts) = project(&record, &record.units[&10].1, true);
     let summary: Vec<_> = parts.iter().filter(|p| p[3] == "summary").collect();
