@@ -56,7 +56,6 @@ fn upload_history(
     uploader: &mut Flip,
 ) -> SourceStats {
     let mut run = Run {
-        start: None,
         clock: &env.clock,
         roster,
         start_verdicts: crate::snapshots::start_verdict_store::load(
@@ -80,6 +79,7 @@ fn upload_history(
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
+        start: None,
     };
     run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
 }

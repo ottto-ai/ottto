@@ -834,7 +834,6 @@ impl Env {
         resolver: &mut dyn ScopeResolver,
     ) -> SourceStats {
         let mut run = Run {
-            start: None,
             clock: &self.clock,
             roster: None,
             start_verdicts: crate::snapshots::start_verdict_store::load(
@@ -858,6 +857,7 @@ impl Env {
             policy: crate::snapshots::SnapshotUploadPolicy::default(),
             details_enabled: false,
             names_withheld: false,
+            start: None,
         });
         fs::create_dir_all(&self.root).unwrap();
         run_source(&mut run, source, from_ref(&self.root), target, None)
@@ -1165,7 +1165,6 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
         );
         let mut resolver = FolderResolver::default();
         let mut run = Run {
-            start: None,
             clock: &Default::default(),
             roster: None,
             state_dir: env.state.clone(),
@@ -1940,7 +1939,6 @@ fn scope_key_is_stable_across_worktrees() {
     let now = base_now();
     let run = |now: OffsetDateTime, resolver: &mut dyn ScopeResolver| {
         let mut run = Run {
-            start: None,
             clock: &Default::default(),
             roster: None,
             start_verdicts: Default::default(),
@@ -2411,7 +2409,6 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
     let run = |now: OffsetDateTime| {
         let mut resolver = super::scope::GitScopeResolver;
         let mut run = Run {
-            start: None,
             clock: &Default::default(),
             roster: None,
             start_verdicts: Default::default(),
@@ -3168,6 +3165,7 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
             policy,
             details_enabled: false,
             names_withheld: false,
+            start: None,
         };
         let (request, _) =
             super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
@@ -3353,6 +3351,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
+        start: None,
     };
     let (request, dropped) =
         super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
@@ -4522,7 +4521,6 @@ impl Env {
         cutoff: checkpoint::Stamp,
     ) -> SourceStats {
         let mut run = Run {
-            start: None,
             clock: &self.clock,
             roster: None,
             start_verdicts: crate::snapshots::start_verdict_store::load(

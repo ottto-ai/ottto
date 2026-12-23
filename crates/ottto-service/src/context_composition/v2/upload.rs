@@ -79,6 +79,9 @@ pub(super) struct UploadTarget<'a> {
     pub(super) details_enabled: bool,
     /// The server accepts withheld totals.
     pub(super) names_withheld: bool,
+    /// The first day that may go, when an earlier account's history stays
+    /// behind. Totals on this Mac keep every day.
+    pub(super) start: Option<Day>,
 }
 
 impl UploadTarget<'_> {
@@ -306,6 +309,10 @@ fn upload_known(
     prior: &mut Option<UploadAck>,
     disk: &mut OnDisk,
 ) -> UploadResult {
+    let window = target.start.map_or(window, |first| window.starting(first));
+    if window.floor > window.today {
+        return UploadResult::only(UploadOutcome::Unchanged);
+    }
     let ack = prior
         .as_ref()
         .filter(|ack| ack.destination == target.destination);
@@ -330,6 +337,7 @@ fn upload_known(
         target.policy.names(),
         target.details_enabled,
         target.sends_files_withheld(),
+        target.start,
     );
     if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         if roster.is_some_and(|r| !r.current()) {
@@ -343,6 +351,23 @@ fn upload_known(
         };
         return UploadResult {
             ack: save_kept(advanced, path, disk),
+            ..UploadResult::only(UploadOutcome::Unchanged)
+        };
+    }
+    let mut settled = UploadAck {
+        windows: BTreeMap::new(),
+        details_enabled: target.details_enabled,
+        names_enabled: Some(target.policy.names()),
+        generation: scope.generation,
+        state_sha,
+        posted_at: now_secs,
+        destination: target.destination.to_string(),
+    };
+    if target.start.is_some() && !scope.agg.days.keys().any(|(day, _)| window.contains(*day)) {
+        // Not used since the start: settled until it is.
+        settled.windows = prior.take().unwrap_or_default().windows;
+        return UploadResult {
+            ack: save_kept(settled, path, disk),
             ..UploadResult::only(UploadOutcome::Unchanged)
         };
     }
@@ -375,19 +400,11 @@ fn upload_known(
         receipt: Some(receipt),
         ..failed
     };
-    let ack = UploadAck {
-        windows: prior.take().unwrap_or_default().windows,
-        details_enabled: target.details_enabled,
-        names_enabled: Some(target.policy.names()),
-        generation: scope.generation,
-        state_sha,
-        posted_at: now_secs,
-        destination: target.destination.to_string(),
-    };
+    settled.windows = prior.take().unwrap_or_default().windows;
     // If this write fails the upload still landed; the next run sends the
     // same days again, which replaces them with the same values.
     UploadResult {
-        ack: save_kept(ack, path, disk),
+        ack: save_kept(settled, path, disk),
         ..uploaded
     }
 }
@@ -406,12 +423,13 @@ fn save_kept(mut ack: UploadAck, path: &Path, disk: &mut OnDisk) -> AckWrite {
 
 /// Hash of everything an upload is built from (not the commit generations),
 /// written straight into the hash. The same value as `sha256_hex` over the
-/// stored totals, the scope info and the labels setting.
+/// stored totals, the scope info, the labels setting and a start date.
 fn state_sha(
     scope: &Scope,
     labels_enabled: bool,
     details_enabled: bool,
     files_withheld: bool,
+    start: Option<Day>,
 ) -> String {
     use sha2::{Digest, Sha256};
     struct Hashing(Sha256);
@@ -445,6 +463,9 @@ fn state_sha(
     }
     if files_withheld {
         hashing.0.update(b"\0top_files_withheld");
+    }
+    if let Some(first) = start {
+        hashing.0.update(format!("\0start {first}").as_bytes());
     }
     format!("{:x}", hashing.0.finalize())
 }
@@ -744,6 +765,17 @@ pub(super) fn build_request(
         (None, Some(label)) => (Some(label), Some("directory_name".to_string())),
         (None, None) => (None, None),
     };
+    // The all-time totals hold no days, so they cannot be limited to a start:
+    // the 30-day ones go in their place.
+    let recent_only = target.start.is_some();
+    let own_start = |mut rows: Vec<SessionRow>| {
+        if let Some(first) = target.start.map(ymd) {
+            for row in &mut rows {
+                row.started_at = row.started_at.take().filter(|at| *at >= first);
+            }
+        }
+        rows
+    };
     let (sessions, session_count_window, session_count_30d) =
         build_sessions(scope, window, target.details_enabled && names, &mut dropped);
     let short_window = Window {
@@ -771,12 +803,12 @@ pub(super) fn build_request(
                 .sends_files_withheld()
                 .then(|| files_withheld(scope, short_window, true));
             let (sessions, count, _) = build_sessions(scope, short_window, names, &mut dropped);
-            (files, withheld, Some(sessions), Some(count))
+            (files, withheld, Some(own_start(sessions)), Some(count))
         } else {
             (None, None, None, None)
         };
     let mut tools = if names {
-        build_tools(scope, window, "30d", true, &mut dropped)
+        build_tools(scope, window, "30d", !recent_only, &mut dropped)
     } else {
         Vec::new()
     };
@@ -807,13 +839,13 @@ pub(super) fn build_request(
         collector_version: COLLECTOR_VERSION.to_string(),
         counter_source: COUNTER_SOURCE.to_string(),
         daily_aggregates,
-        top_files: names.then(|| build_files(scope, window, false, &mut dropped)),
+        top_files: names.then(|| build_files(scope, window, recent_only, &mut dropped)),
         top_files_withheld: target
             .sends_files_withheld()
-            .then(|| files_withheld(scope, window, false)),
-        sessions,
+            .then(|| files_withheld(scope, window, recent_only)),
+        sessions: own_start(sessions),
         kinds_version: 2,
-        parts: build_parts(scope, window, names, &mut dropped),
+        parts: build_parts(scope, window, names, recent_only, &mut dropped),
         tools,
         top_files_7d,
         top_files_withheld_7d,
@@ -823,13 +855,23 @@ pub(super) fn build_request(
         session_count_30d,
         // What the server may drop: age only, never a later first day.
         retention_floor: ymd(Window::ending(window.today).floor),
-        history_reset_at: scope.history_reset_at.map(ymd),
+        history_reset_at: if recent_only {
+            Some(ymd(window.period_floor))
+        } else {
+            scope.history_reset_at.map(ymd)
+        },
         upload_mode: "changed_days",
     };
     (request, dropped)
 }
 
-fn build_parts(scope: &Scope, window: Window, labels: bool, dropped: &mut Dropped) -> Vec<PartRow> {
+fn build_parts(
+    scope: &Scope,
+    window: Window,
+    labels: bool,
+    recent_only: bool,
+    dropped: &mut Dropped,
+) -> Vec<PartRow> {
     let agg = &scope.agg;
     let mut period: BTreeMap<Slot, Bucket> = BTreeMap::new();
     for ((day, slot), bucket) in &agg.day_parts {
@@ -838,7 +880,8 @@ fn build_parts(scope: &Scope, window: Window, labels: bool, dropped: &mut Droppe
         }
     }
     let mut rows = part_rows(&period, "30d", labels, dropped);
-    rows.extend(part_rows(&agg.all_parts, "all", labels, dropped));
+    let all = if recent_only { &period } else { &agg.all_parts };
+    rows.extend(part_rows(all, "all", labels, dropped));
     rows
 }
 

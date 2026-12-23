@@ -90,7 +90,6 @@ fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut
     let now = day(n);
     let saved = crate::backfill::load_backfill_state(&env.state);
     let mut run = Run {
-        start: harvest::Start::saved(&saved, now, destination),
         clock: &env.clock,
         roster: None,
         start_verdicts: crate::snapshots::start_verdict_store::load(
@@ -118,6 +117,7 @@ fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut
         },
         details_enabled: true,
         names_withheld: true,
+        start: harvest::saved_start(&saved, now).map(|(_, first)| first),
     };
     let snapshots = match source {
         Source::Claude => crate::snapshots::SnapshotSource::ClaudeCode,
@@ -134,6 +134,11 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         sent: Vec::new(),
         session_days: 0,
     }
+}
+
+/// Every total this Mac keeps for the folder.
+fn kept(env: &Env, source: Source) -> aggregate::Aggregate {
+    env.scope(source).agg
 }
 
 /// The answer to the account question, as signing in saves it: a start on day
@@ -278,10 +283,19 @@ impl Handover {
     }
 }
 
-/// The first account keeps its days: nothing of them, in any row, goes to the
-/// next one, which then counts on from its own first whole day.
+/// The all-time tokens of a body's parts.
+fn all_time(body: &Value) -> u64 {
+    let rows = body["parts"].as_array().unwrap().iter();
+    rows.filter(|row| row["window"] == "all")
+        .map(|row| row["tokens_entered_est"].as_u64().unwrap())
+        .sum()
+}
+
+/// Nothing of the first account's days, in any row, goes to the next one,
+/// which counts on from its own first whole day. This Mac keeps every total.
 fn starts_from_its_own_days(source: Source) {
     let handover = Handover::new("fresh", source, Some(1));
+    let before = kept(&handover.env, source);
     assert!(handover.pass(1, "b", "device-b").is_empty());
     assert!(handover.pass(2, "b", "device-b").is_empty());
 
@@ -292,6 +306,13 @@ fn starts_from_its_own_days(source: Source) {
     assert_eq!(has(body, 2, AFTER), (true, true));
     assert_eq!(has(body, 0, BEFORE), (false, false));
     assert_eq!(has(body, 1, BEFORE), (false, false));
+    // The session is older than this account's start.
+    let sessions = body["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].get("started_at"), None);
+    for (key, bucket) in &before.all_parts {
+        assert!(kept(&handover.env, source).all_parts[key].tokens >= bucket.tokens);
+    }
 
     // The all-time rows hold the new day alone, as in a folder of its own.
     let own = Env::new(&format!("send-check-own-{}", source.label()));
@@ -299,44 +320,37 @@ fn starts_from_its_own_days(source: Source) {
         &transcript(&own, source, "first"),
         &work(source, &handover.env.cwd(), 2, AFTER),
     );
+    save_start(&own, None);
     let mut pass = pass_for("b", &handover.signed_in);
     run_pass(&own, source, 2, "device-b", &mut pass);
-    let tokens = |body: &Value| -> u64 {
-        let rows = body["parts"].as_array().unwrap().iter();
-        rows.filter(|row| row["window"] == "all")
-            .map(|row| row["tokens_entered_est"].as_u64().unwrap())
-            .sum()
-    };
-    assert_ne!(tokens(body), 0);
-    assert_eq!(tokens(body), tokens(&pass.sent[0].body));
+    assert_ne!(all_time(body), 0);
+    assert_eq!(all_time(body), all_time(&pass.sent[0].body));
     // What the server may drop still depends on age only.
     assert_eq!(
         body["retention_floor"],
         pass.sent[0].body["retention_floor"]
     );
 
-    // The same account on a new registration keeps its totals.
+    // The same account on a new registration loses nothing of its own, also
+    // when its start is older than every kept day.
     append_records(&handover.path, &handover.work(3, AFTER));
     let sent = handover.pass(3, "b", "device-b2");
     assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
     assert_eq!(has(&sent[0].body, 3, AFTER), (true, true));
-    assert!(tokens(&sent[0].body) > tokens(body));
-
-    // A file rewritten later never takes back a share it no longer has.
-    let days = handover.env.scope(source).agg.days;
-    write_records(&handover.path, &handover.work(3, AFTER));
-    handover.pass(3, "b", "device-b2");
-    let after = handover.env.scope(source).agg.days;
-    for (key, bucket) in &days {
-        assert_eq!(after[key].tokens, bucket.tokens, "{key:?}");
-    }
+    assert!(all_time(&sent[0].body) > all_time(body));
+    append_records(&handover.path, &handover.work(99, AGAIN));
+    handover.pass(99, "b", "device-b2");
+    append_records(&handover.path, &handover.work(100, AGAIN));
+    let sent = handover.pass(100, "b", "device-b3");
+    assert_eq!(has(&sent[0].body, 99, AGAIN), (true, true));
+    assert_eq!(has(&sent[0].body, 100, BEFORE), (true, false));
     for env in [handover.env, own] {
         env.cleanup();
     }
 }
 
-/// The first account signs in again: neither the other account's days nor a
-/// second copy of its own earlier ones go to it.
+/// The first account signs in again: only its new days go to it. When it takes
+/// the history over instead, every day is still there, with its totals.
 fn starts_again_when_switched_back(source: Source) {
     let handover = Handover::new("back", source, Some(1));
     let (env, idle) = (&handover.env, handover.env.workspace.with_file_name("idle"));
@@ -346,7 +360,11 @@ fn starts_again_when_switched_back(source: Source) {
     fs::create_dir_all(&idle).unwrap();
     let idle = idle.to_string_lossy().into_owned();
     let quiet = transcript(env, source, "quiet");
-    write_records(&quiet, &work(source, &idle, 2, AFTER));
+    let mut other = work(source, &idle, 2, AFTER);
+    if source == Source::Codex {
+        other[0]["payload"]["id"] = json!("c2");
+    }
+    write_records(&quiet, &other);
     assert_eq!(handover.pass(2, "b", "device-b").len(), 1);
 
     handover.sign_in("a", Some(3));
@@ -360,11 +378,36 @@ fn starts_again_when_switched_back(source: Source) {
     for (n, word) in [(0, BEFORE), (1, BEFORE), (2, AFTER)] {
         assert_eq!(has(body, n, word), (false, false), "day {n}");
     }
-    append_records(&quiet, &work(source, &idle, 5, AGAIN));
-    let sent = handover.pass(5, "a", "device-a2");
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 5, AGAIN), (true, true));
-    assert_eq!(has(&sent[0].body, 2, AFTER), (false, false));
+
+    handover.sign_in("a", None);
+    let sent = handover.pass(4, "a", "device-a3");
+    assert_eq!(sent.len(), 2);
+    let full = sent.iter().find(|sent| has(&sent.body, 4, AGAIN).0);
+    let full = &full.unwrap().body;
+    for (n, word) in [(0, BEFORE), (1, BEFORE), (2, AFTER)] {
+        assert_eq!(has(full, n, word), (true, true), "day {n}");
+    }
+    assert!(all_time(full) > all_time(body));
+    handover.env.cleanup();
+}
+
+/// A saved start that cannot be read lets nothing go, also not a transcript
+/// this Mac had not read yet, and drops nothing here.
+fn an_unclear_start_sends_nothing_old(source: Source) {
+    let handover = Handover::new("unclear", source, None);
+    let state = crate::backfill::BackfillState {
+        prior_history_unverified: true,
+        ..Default::default()
+    };
+    crate::backfill::save_backfill_state(&handover.env.state, &state).unwrap();
+    for n in [1, 2] {
+        let sent = handover.pass(n, "b", "device-b");
+        assert!(sent.is_empty(), "day {n}: {}", sent[0].body);
+    }
+    save_start(&handover.env, None);
+    let sent = handover.pass(2, "b", "device-b");
+    assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
+    assert_eq!(has(&sent[0].body, 1, BEFORE), (true, true));
     handover.env.cleanup();
 }
 
@@ -378,25 +421,29 @@ fn brings_the_history(source: Source) {
 }
 
 #[test]
-fn a_start_date_is_the_first_whole_day_and_an_unclear_one_is_now() {
-    let now = day(5);
-    let days = |saved: Option<&str>| {
+fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
+    let first = |saved: Option<&str>, lost: bool| {
         let state = crate::backfill::BackfillState {
             backfill_cutoff_at: saved.map(str::to_owned),
+            prior_history_unverified: lost,
             ..Default::default()
         };
-        harvest::Start::saved(&state, now, "d").map(|start| (start.day, start.known))
+        harvest::saved_start(&state, day(5)).map(|(_, first)| first)
     };
-    let first = |n: i64| day_of(day(n).date());
-    assert_eq!(days(None), None);
-    assert_eq!(days(Some(&rfc(1))), Some((first(2), true)));
-    assert_eq!(days(Some("soon")), Some((first(6), false)));
-    let lost = crate::backfill::BackfillState {
-        prior_history_unverified: true,
-        ..Default::default()
-    };
-    let start = harvest::Start::saved(&lost, now, "d").unwrap();
-    assert_eq!((start.day, start.known), (first(6), false));
+    assert_eq!(first(None, false), None);
+    assert_eq!(first(Some(&rfc(1)), false), Some(day_of(day(2).date())));
+    assert_eq!(first(Some("soon"), false), Some(Day::MAX));
+    assert_eq!(first(None, true), Some(Day::MAX));
+}
+
+#[test]
+fn claude_sends_nothing_old_when_the_start_is_unclear() {
+    an_unclear_start_sends_nothing_old(Source::Claude);
+}
+
+#[test]
+fn codex_sends_nothing_old_when_the_start_is_unclear() {
+    an_unclear_start_sends_nothing_old(Source::Codex);
 }
 
 #[test]

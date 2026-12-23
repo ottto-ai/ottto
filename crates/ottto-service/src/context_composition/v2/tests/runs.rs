@@ -914,7 +914,6 @@ fn last_index_saved_after_deadline_cannot_arm_a_followup_even_without_a_cut() {
     let now = base_now();
     let mut pass = reserve(&env, now, "a").unwrap();
     let mut run = Run {
-        start: None,
         clock: &env.clock,
         roster: None,
         state_dir: env.state.clone(),
