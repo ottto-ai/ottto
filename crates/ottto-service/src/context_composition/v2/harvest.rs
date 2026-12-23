@@ -1964,6 +1964,7 @@ pub(super) mod tests {
         static CUT_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FAIL_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static CRASH_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
+        static AFTER_FIRST_SCOPE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static GROW: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
     }
 
@@ -1972,7 +1973,15 @@ pub(super) mod tests {
         CRASH_AFTER.with(|cell| cell.set(commits));
     }
 
+    /// Run `change` once, between the first scope's upload and the next scope.
+    pub(in super::super) fn set_after_first_scope(change: Box<dyn FnOnce()>) {
+        AFTER_FIRST_SCOPE.with(|cell| *cell.borrow_mut() = Some(change));
+    }
+
     pub(super) fn crash_now(committed: u64) -> bool {
+        if let Some(change) = AFTER_FIRST_SCOPE.with(|cell| cell.borrow_mut().take()) {
+            change();
+        }
         CRASH_AFTER.with(|cell| cell.get().is_some_and(|after| committed >= after))
     }
 
