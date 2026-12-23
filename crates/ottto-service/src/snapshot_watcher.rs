@@ -4,7 +4,7 @@ use anyhow::Result;
 use notify::event::{EventKind, ModifyKind};
 use notify::RecursiveMode;
 use notify_debouncer_full::{
-    new_debouncer_opt, DebounceEventResult, DebouncedEvent, Debouncer, NoCache,
+    new_debouncer_opt, Config, DebounceEventResult, DebouncedEvent, Debouncer, NoCache,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -430,8 +430,9 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
     // authority. NoCache avoids the recommended macOS cache's synchronous,
     // symlink-following filesystem walk during watch/refresh.
     let mut debouncer = new_debouncer_opt(
-        SNAPSHOT_WATCH_DEBOUNCE,
-        None,
+        Config::default()
+            .with_timeout(SNAPSHOT_WATCH_DEBOUNCE)
+            .with_notify_config(notify::Config::default()),
         move |result: DebounceEventResult| {
             #[cfg(test)]
             SCOPED_PENDING.with(|pending| pending.set(queue));
@@ -440,7 +441,6 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
             }
         },
         NoCache::new(),
-        notify::Config::default(),
     )?;
 
     // Missing projects directories use their config parent. Recompute these

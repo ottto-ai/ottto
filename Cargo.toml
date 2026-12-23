@@ -54,8 +54,8 @@ libc = "0.2"
 # receive custom credential headers verbatim. Both caps are needed: the
 # release_* features take precedence in release builds.
 log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
-notify = "8"
-notify-debouncer-full = "0.6"
+notify = "9"
+notify-debouncer-full = "0.8"
 plist = "1"
 prost = "0.14"
 security-framework = "3.7"
