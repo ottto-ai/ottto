@@ -186,6 +186,9 @@ fn read(case: &Case, cuts: bool) -> Record {
     with_sink(|out| {
         let mut bytes = Vec::new();
         for line in &case.lines {
+            let birth = money::birth() + if case.name == "birth" { 30 } else { 0 };
+            state.own_from = Some(birth * 1000);
+            out.copied_before = Some(birth - 60);
             let line = line.to_string();
             match case.source {
                 Source::Claude => claude::handle_line(out, &mut state, line.as_bytes()),
@@ -249,4 +252,203 @@ fn ordinary_unit_bytes() {
             .collect::<Vec<_>>(),
         expected
     );
+}
+
+type Totals = BTreeMap<(String, String), [u64; 5]>;
+
+fn add(totals: &mut Totals, date: &str, model: &str, cells: [u64; 5]) {
+    if cells != [0; 5] {
+        let entry = totals
+            .entry((date[..10].to_owned(), model.to_owned()))
+            .or_default();
+        for (sum, n) in entry.iter_mut().zip(cells) {
+            *sum += n;
+        }
+    }
+}
+
+fn item_totals(record: &Record) -> Totals {
+    let mut totals = Totals::new();
+    for (&day, (_, sums)) in &record.units {
+        let date = OffsetDateTime::from_unix_timestamp(i64::from(day) * 86400)
+            .unwrap()
+            .date()
+            .to_string();
+        for (_, rows) in &sums.types {
+            for (_, model, counts) in rows {
+                add(&mut totals, &date, model.as_deref().unwrap(), *counts);
+            }
+        }
+    }
+    totals
+}
+
+fn claude_cost(items: &[crate::snapshots::SnapshotItem]) -> Totals {
+    let mut totals = Totals::new();
+    for item in items {
+        let entity = &item.claude_money.as_ref().unwrap().entity;
+        assert!(!entity.held);
+        for (((bucket, model, _), _, _), grain) in &entity.grains {
+            let t = &grain.tokens;
+            add(
+                &mut totals,
+                bucket,
+                model,
+                [t.cache_read, t.cache_1h, t.cache_5m, t.input, t.output],
+            );
+        }
+    }
+    totals
+}
+
+fn codex_cost(lines: &[Value]) -> Totals {
+    let mut totals = Totals::new();
+    if let Some(item) = crate::snapshots::codex_billed_item(lines) {
+        for bucket in item.usage_buckets {
+            for row in bucket.model_usage {
+                let read = row.cache_read_tokens;
+                let write = row.cache_creation_5m_tokens;
+                add(
+                    &mut totals,
+                    &bucket.bucket_start,
+                    &row.model,
+                    [
+                        read,
+                        0,
+                        write,
+                        row.input_tokens - read - write,
+                        row.output_tokens,
+                    ],
+                );
+            }
+        }
+    }
+    totals
+}
+
+#[test]
+fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
+    for case in cases() {
+        let record = read(&case, false);
+        let actual = item_totals(&record);
+        assert_eq!(
+            actual,
+            item_totals(&read(&case, true)),
+            "{} after restore",
+            case.name
+        );
+        let mut cost = match case.source {
+            Source::Claude if case.name == "birth" => {
+                assert_eq!(record.units.values().next().unwrap().1.head[0], 3);
+                assert_eq!(
+                    actual.values().copied().collect::<Vec<_>>(),
+                    [[110, 0, 1, 0, 1]]
+                );
+                continue;
+            }
+            Source::Claude => claude_cost(&money::billed_items(&case.lines, None)),
+            Source::Codex if case.name == "inside" => {
+                assert_eq!(
+                    actual.values().copied().collect::<Vec<_>>(),
+                    [[225408, 0, 0, 1267, 1143]]
+                );
+                continue;
+            }
+            Source::Codex => codex_cost(&case.lines),
+        };
+        let day = &record.units.values().next().unwrap().1;
+        let rows = || day.types.iter().flat_map(|(_, rows)| rows);
+        let part = |name: &str| rows().find(|(key, _, _)| key.0.as_ref() == name).unwrap().2;
+        match case.name {
+            "order" => {
+                assert_eq!(part("opening"), [200, 0, 100, 0, 0]);
+                assert!(rows()
+                    .any(|(key, _, t)| key.0.as_ref() != "not_placed" && *t == [20, 0, 20, 0, 0]));
+            }
+            "pair" => {
+                assert_eq!(day.head[0], 1);
+                assert_eq!(part("not_placed"), [0, 0, 10, 0, 0]);
+            }
+            "user clock" => assert_eq!(day.head[8], 1),
+            "older" => {
+                assert_eq!(cost.len(), 1);
+                let full = cost.values_mut().next().unwrap();
+                assert_eq!(*full, [100, 0, 110, 0, 8]);
+                *full = [0, 0, 100, 0, 5];
+            }
+            "late" => {
+                assert_eq!(part("thinking")[4], 60);
+                assert_eq!(part("reply_text")[4], 40);
+            }
+            "midnight" => {
+                assert_eq!(day.head[0], 1);
+                assert!(day.types.is_empty());
+                assert_eq!(actual.keys().next().unwrap().0, "2026-08-03");
+            }
+            "restated" => assert_eq!(
+                cost.values().copied().collect::<Vec<_>>(),
+                [[225408, 0, 0, 279575, 10925]]
+            ),
+            "overlap" => {
+                assert_eq!(cost.len(), 1);
+                let full = cost.values_mut().next().unwrap();
+                assert_eq!(*full, [0, 0, 0, 400000, 0]);
+                *full = [0, 0, 0, 200000, 0];
+            }
+            "thread" | "missing" | "outside" | "closed" | "decrease" => assert!(actual.is_empty()),
+            "synthetic" => assert_eq!(
+                actual.values().copied().collect::<Vec<_>>(),
+                [[0, 0, 100, 0, 5]]
+            ),
+            "repeat" => assert_eq!(
+                actual.values().copied().collect::<Vec<_>>(),
+                [[100, 0, 110, 0, 8]]
+            ),
+            "long replay" => assert_eq!(
+                actual.values().copied().collect::<Vec<_>>(),
+                [[210, 0, 110, 0, 9]]
+            ),
+            _ => {}
+        }
+        assert_eq!(actual, cost, "{}", case.name);
+    }
+}
+
+#[test]
+fn copied_replies_are_billed_once_on_the_owning_file() {
+    let birth = cases().into_iter().find(|c| c.name == "birth").unwrap();
+    for (index, child, expected) in [(0, false, [0, 0, 100, 0, 5]), (1, true, [100, 0, 10, 0, 3])] {
+        let parent = Case {
+            name: "parent",
+            source: Source::Claude,
+            lines: vec![birth.lines[index].clone()],
+        };
+        let mut second = Case {
+            name: "birth",
+            source: Source::Claude,
+            lines: vec![birth.lines[index].clone(), birth.lines[2].clone()],
+        };
+        if child {
+            for line in &mut second.lines {
+                line["isSidechain"] = json!(true);
+                line["agentId"] = json!("abc");
+            }
+        }
+        let items = money::billed_items(&parent.lines, Some((&second.lines, child)));
+        assert_eq!(items.len(), 2);
+        let owner = claude_cost(&items[..1]);
+        let other = claude_cost(&items[1..]);
+        assert_eq!(owner.values().copied().collect::<Vec<_>>(), [expected]);
+        assert_eq!(
+            other.values().copied().collect::<Vec<_>>(),
+            [[110, 0, 1, 0, 1]]
+        );
+        for cuts in [false, true] {
+            let first = read(&parent, cuts);
+            let next = read(&second, cuts);
+            assert_eq!(item_totals(&first), owner);
+            assert_eq!(item_totals(&next), other);
+            assert_eq!(next.units.values().next().unwrap().1.head[0], 2);
+        }
+    }
 }

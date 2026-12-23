@@ -173,6 +173,8 @@ pub(crate) use compaction_events::{
 use compaction_events::{ClaudeCompactionTrigger, CodexCompactionSizes, CountedRequests};
 #[cfg(test)]
 mod codex_counting_v2_tests;
+#[cfg(test)]
+pub(crate) use codex_counting_v2_tests::codex_billed_item;
 use sources::codex::dictionary_slots as codex_dictionary_slots;
 mod codex_file_join;
 pub(crate) use codex_file_join::CODEX_JOIN_VALIDATION_FAILURES;

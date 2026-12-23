@@ -235,11 +235,19 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
             earlier.day = 9;
             r.units.insert(9, (1, earlier));
             let w = r.window.as_mut().unwrap();
-            w.measured(crate::context_counter::Usage {
-                types: Some([0, 0, 0, 10]),
-                output: Some(40),
-                ..Default::default()
-            });
+            w.measured_with_charge(
+                crate::context_counter::Usage {
+                    input: Some(10),
+                    output: Some(40),
+                    ..Default::default()
+                },
+                Some(crate::context_counter::Charge {
+                    types: [0, 0, 0, 10],
+                    output: 40,
+                    done: true,
+                    ..Default::default()
+                }),
+            );
             finish(std::slice::from_mut(r), 2, false);
             if !counted {
                 r.units.get_mut(&10).unwrap().1.type_rules = 0;

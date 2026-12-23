@@ -1077,3 +1077,29 @@ fn hidden_models_are_cleared_in_cells_and_types_alike() {
     assert_eq!(typed(&mut day, "reply_text")[OUTPUT], 4);
     assert_eq!(day.hide_models(|model| model == "secret"), 0);
 }
+
+#[test]
+fn previous_rules_wait_for_a_new_window_and_a_new_day() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(0));
+    w.idle();
+    let mut day = w.drain().remove(0);
+    day.type_rules = 1;
+    let mut saved = json!(w);
+    saved["type_rules"] = json!(1);
+    saved["output_credited"] = json!([0, 0]);
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    w.reply_starts(Some(2), None);
+    charged(&mut w, [100, 0, 10, 0], Some(1));
+    w.compacted(None, Some(3));
+    let delta = w.drain().remove(0);
+    assert!(delta.types.is_empty() && !delta.counted_by_type());
+    day.merge(&delta);
+    assert!(!day.counted_by_type());
+    w.reply_starts(Some(DAY_MS + 1), None);
+    charged(&mut w, [0, 0, 10, 0], Some(0));
+    w.close();
+    let next = w.drain().remove(0);
+    assert!(next.counted_by_type() && !next.types.is_empty());
+}

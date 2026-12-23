@@ -178,6 +178,10 @@ pub(super) fn dedup_object(text: &str) -> Option<String> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ClaudeLine<'a> {
+    #[serde(rename = "requestId", borrow)]
+    pub(super) request_id: Raw<'a>,
+    #[serde(rename = "request_id", borrow)]
+    pub(super) alternate_request_id: Raw<'a>,
     #[serde(rename = "type", borrow)]
     pub(super) kind: Raw<'a>,
     #[serde(borrow)]
@@ -217,6 +221,8 @@ pub(super) struct ClaudeLine<'a> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct MessageView<'a> {
+    #[serde(borrow)]
+    pub(super) stop_reason: Raw<'a>,
     #[serde(borrow)]
     pub(super) id: Raw<'a>,
     #[serde(borrow)]
@@ -268,6 +274,8 @@ pub(super) struct CodexLine<'a> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct CodexPayload<'a> {
+    #[serde(borrow)]
+    pub(super) turn_id: Raw<'a>,
     #[serde(rename = "type", borrow)]
     pub(super) kind: Raw<'a>,
     #[serde(borrow)]

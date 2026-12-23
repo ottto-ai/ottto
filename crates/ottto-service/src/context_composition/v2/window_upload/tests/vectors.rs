@@ -270,7 +270,7 @@ fn other_rules_keep_only_ordinary_rows_and_always_include_images() {
     for row in expected.as_array_mut().unwrap() {
         row.as_array_mut().unwrap().resize(17, json!(0));
     }
-    for rules in [0, TYPE_RULES + 1] {
+    for rules in [0, 1, TYPE_RULES + 1] {
         sums.type_rules = rules;
         let example = send_days("whole", [sums.clone()], true, false);
         let body = &example.relay.bodies[0];
@@ -296,17 +296,33 @@ fn token_types_match_shared_body_including_uncarried_output_and_unplaced_input()
 
     let mut window = Window::default();
     window.reply_starts(Some(START + DAY), Some("model-a"));
-    window.measured(Usage {
-        types: Some([10, 20, 30, 40]),
-        ..Default::default()
-    });
+    window.measured_with_charge(
+        crate::context_counter::Usage {
+            input: Some(100),
+            ..Default::default()
+        },
+        Some(crate::context_counter::Charge {
+            types: [10, 20, 30, 40],
+            output: 0,
+            done: true,
+            ..Default::default()
+        }),
+    );
     // No item explains the ten added tokens. Nothing carries the final reply.
     window.reply_starts(Some(START + DAY + 1000), Some("model-a"));
-    window.measured(Usage {
-        types: Some([100, 0, 0, 10]),
-        output: Some(17),
-        ..Default::default()
-    });
+    window.measured_with_charge(
+        crate::context_counter::Usage {
+            input: Some(110),
+            output: Some(17),
+            ..Default::default()
+        },
+        Some(crate::context_counter::Charge {
+            types: [100, 0, 0, 10],
+            output: 17,
+            done: true,
+            ..Default::default()
+        }),
+    );
     window.tool_result([(read_key("other"), 0)], CallStatus::Ok, None, false, 1);
     window.close();
     let counted = window.drain().pop().unwrap();

@@ -33,7 +33,9 @@ fn usage_view(text: &str) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
 
 #[test]
 fn cache_writes_follow_the_cost_reader_and_a_split_alone_is_no_prompt_size() {
-    let types = |text: &str| usage(raw(text)).and_then(|u| u.types);
+    let types = |text: &str| {
+        crate::snapshots::claude_billed_line(None, None, raw(text).value()?).map(|line| line.types)
+    };
     // Cache read, write (1 hour), write (5 minutes), input. A flat total
     // alone is the 5 minute kind; a stated split wins.
     assert_eq!(

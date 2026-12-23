@@ -992,10 +992,14 @@ pub(super) struct Record {
     withheld: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_model: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) claude_billed: Option<super::claude::ClaudeBilled>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) codex_billed: Option<crate::snapshots::CodexBilled>,
     // A missing turn model disables sizing but preserves pending request attribution.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) turn_model_missing: bool,
-    window: Option<Box<Window>>,
+    pub(super) window: Option<Box<Window>>,
     // Only older checkpoints kept excess loads outside the open window.
     #[serde(default)]
     extra_other_loads: u64,
@@ -1012,6 +1016,9 @@ pub(super) struct Record {
 pub(super) fn heap(records: &[Record]) -> usize {
     let mut bytes = std::mem::size_of_val(records);
     for r in records {
+        if let Some(billed) = &r.codex_billed {
+            bytes += billed.heap_bytes();
+        }
         bytes += r.next_model.as_deref().map_or(0, str::len);
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
         bytes += r.units.values().map(|(_, s)| s.heap_bytes()).sum::<usize>();
@@ -1210,6 +1217,8 @@ impl Index {
                 agent: s.agent_author,
                 withheld: gate.current.labels_on_since.is_none(),
                 next_model: None,
+                claude_billed: None,
+                codex_billed: None,
                 turn_model_missing: false,
                 window: from_zero.then(Box::default),
                 extra_other_loads: 0,
@@ -1257,14 +1266,22 @@ impl LineSink<'_> {
                 line.unix_timestamp_nanos() >= boundary && line <= OffsetDateTime::now_utc()
             })
     }
+    pub(super) fn counting_record<'a>(
+        &self,
+        records: &'a mut [Record],
+        copied: bool,
+    ) -> Option<&'a mut Record> {
+        records.last_mut().filter(|r| !copied && r.limit.is_some())
+    }
+
     pub(super) fn counter<'a>(
         &mut self,
         state: &'a mut ParseState,
         copied: bool,
     ) -> Option<&'a mut Window> {
-        let r = state.counts.last_mut()?;
-        (!copied && r.limit.is_some()).then_some(())?;
-        r.window.as_deref_mut()
+        self.counting_record(&mut state.counts, copied)?
+            .window
+            .as_deref_mut()
     }
     pub(super) fn compacted(
         &mut self,

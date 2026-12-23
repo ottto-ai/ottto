@@ -75,6 +75,32 @@ pub(crate) fn prefix(lines: &[Value], proved: bool) -> Decision {
 }
 
 pub(crate) fn twins(a: &[Value], b: &[Value], child: bool) -> Vec<Decision> {
+    paired_items(a, b, child, 1, decisions)
+}
+
+/// Use the same page decision for item parity, retaining the actual grains.
+pub(crate) fn billed_items(a: &[Value], b: Option<(&[Value], bool)>) -> Vec<SnapshotItem> {
+    let index = ScanIndex::default();
+    if let Some((second, child)) = b {
+        return paired_items(a, second, child, 30, |mut items, index| {
+            decide_page_copies(&mut items, index);
+            items
+        });
+    }
+    let path = root_file("billing");
+    let mut items = read_items(&path, Some(t0()), &index, a);
+    decide_page_copies(&mut items, &index);
+    cleanup(&[&path]);
+    items
+}
+
+fn paired_items<T>(
+    a: &[Value],
+    b: &[Value],
+    child: bool,
+    seconds: i128,
+    decide: impl FnOnce(Vec<SnapshotItem>, &ScanIndex) -> T,
+) -> T {
     let first = root_file("cache-first");
     let second = if child {
         let path = first
@@ -90,8 +116,13 @@ pub(crate) fn twins(a: &[Value], b: &[Value], child: bool) -> Vec<Decision> {
     };
     let index = ScanIndex::default();
     let mut items = read_items(&first, Some(t0()), &index, a);
-    items.extend(read_items(&second, Some(t0() + 1_000_000_000), &index, b));
-    let result = decisions(items, &index);
+    items.extend(read_items(
+        &second,
+        Some(t0() + seconds * 1_000_000_000),
+        &index,
+        b,
+    ));
+    let result = decide(items, &index);
     if child {
         cleanup(&[&first]);
     } else {

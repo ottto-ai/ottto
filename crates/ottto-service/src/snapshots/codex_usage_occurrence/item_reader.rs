@@ -23,6 +23,10 @@ fn valid(id: &str) -> bool {
 }
 
 impl CodexBilled {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.covered.is_none() && matches!(self.turn, Turn::Unknown)
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         self.covered.as_ref().map_or(0, |c| c.2.capacity())
             + self.closed.as_ref().map_or(0, String::capacity)
@@ -33,9 +37,6 @@ impl CodexBilled {
     }
 
     pub(crate) fn turn_line(&mut self, kind: &str, id: Option<&str>) {
-        if !matches!(kind, "task_started" | "task_complete" | "turn_aborted") {
-            return;
-        }
         if let Turn::Open(open) = std::mem::replace(&mut self.turn, Turn::Closed) {
             self.closed = self.closed.take().max(Some(open));
         }
@@ -81,12 +82,12 @@ impl CodexBilled {
             return false;
         };
         // Counting may begin inside a turn. Only the first native can bind it.
-        if matches!(self.turn, Turn::Unknown) {
-            self.turn = Turn::Open(id.clone());
+        match &self.turn {
+            Turn::Unknown => self.turn = Turn::Open(id),
+            Turn::Open(open) if *open == id => {}
+            _ => return false,
         }
-        matches!(&self.turn, Turn::Open(open) if *open == id)
-            && counted == native.usage
-            && counted[..5].iter().any(|&n| n != 0)
+        counted == native.usage && counted[..5].iter().any(|&n| n != 0)
     }
 }
 

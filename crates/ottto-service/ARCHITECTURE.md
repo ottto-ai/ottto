@@ -956,9 +956,27 @@ Each key also gets its tokens by how the provider charged them: cache read,
 cache write (1 hour), cache write (5 minutes), input and output. An open
 window keeps the order of what its prompt holds (`context_counter/order.rs`):
 a list of key and tokens, appended where tokens are placed and deleted with
-the window. Each request with a usage record is walked from the front of
+the window. Each admitted request is walked from the front of
 that order, in the order a provider charges a prompt, so for one request the
-keys of a type add up to the record's number. Nothing is kept per request.
+keys of a type add up to the record's number. One charge waits on the
+window until the next request, a compaction or settlement. At the end of a
+pass a finished reply with an item or only thinking can settle immediately.
+Usage lines of a pending reply can raise its numbers. A decrease cancels
+the charge. The last usage line supplies its day. Ordinary counts still
+use the original request day and include requests declined for type totals.
+
+Claude Code uses the cost reader's reply key and usage fields. Each file
+keeps the last billed key's hash and the newest billed usage time. Another
+key needs a later time at or after file birth. The ordinary copy allowance
+of one minute does not apply. The replay age check remains a diagnostic
+and guards the first charge. A record summing several prompts cannot
+supply one order. Codex uses native records and the thread counter
+intervals from the cost reader. The file retains the current interval,
+open turn and highest closed turn id. Counting can begin inside a turn.
+A restatement, partial overlap or out-of-turn record gets no charge.
+Declined requests leave the order alone. If their ordinary measurements
+put growth out of step with the order, missing growth goes to `not_placed`.
+A compaction size alone adds no unexplained request tokens.
 When a prompt gets smaller and nothing says what left, the part the request
 read from the cache keeps its keys and the rest goes to the key `not_placed`,
 as does growth no item explains. Output is credited once to its own request:
@@ -972,10 +990,10 @@ moves a token between keys or types. A day keeps the lowest number its
 requests were counted under, and zero for a build without these rules; a
 window keeps the number its order was built under. A day or window under
 another number is not counted by type: a window another build measured
-first keeps no order and adds no totals until it is compacted. Known
-limits: two items that enter on one request can share a cache boundary in
-either order, and output a pass credited to what a reply wrote is not moved
-to thinking if the thinking count arrives in a later pass.
+first keeps no order and adds no totals until it is compacted. Rules 2
+use the request checks above. Two items entering on the same request can
+share a cache boundary in either order. Claude Code's string stop reason
+marks a finished reply. A later replay cannot revise a settled charge.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from

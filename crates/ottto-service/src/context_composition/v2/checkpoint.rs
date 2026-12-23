@@ -699,6 +699,8 @@ fn diagnostic_bytes(
 /// The parse state at a checkpoint's offset.
 #[derive(Debug, Default, Clone)]
 pub(super) struct ParseState {
+    /// Earliest owned usage in Unix milliseconds, refreshed at each open.
+    pub(super) own_from: Option<i64>,
     #[cfg(test)]
     pub(super) cache_credit: Option<Option<String>>,
     pub(super) cache_counted: BTreeSet<String>,
@@ -1101,6 +1103,7 @@ impl StoredParse {
         let request1_closed =
             self.request1_closed || self.last_assistant.is_some() || self.call_seq > 0;
         Some(ParseState {
+            own_from: None,
             #[cfg(test)]
             cache_credit: None,
             counts: self.counts,

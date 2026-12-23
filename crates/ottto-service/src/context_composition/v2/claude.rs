@@ -8,6 +8,7 @@
 //! and deferred-tools records are never counted, and copied history is found
 //! by its `forkedFrom` marker, else by its timestamp, not its record id.
 
+mod billed;
 use super::super::image_size::{ImageRule, Images};
 use super::super::measure::{basename_stem, image_tokens, python_json_dumps, serialize_attachment};
 use super::aggregate::{Day, Slot};
@@ -22,9 +23,11 @@ use super::file::{result_key, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
-use crate::context_counter::{CacheChange, CallStatus, InputTypes, Key, Usage};
+use crate::context_counter::{CacheChange, CallStatus, Charge, InputTypes, Key, Usage};
 use crate::snapshots::claude_request_money::{claude_cache_creation, CacheCreation};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
+use billed::BilledLine;
+pub(super) use billed::ClaudeBilled;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
@@ -151,7 +154,6 @@ fn charged(
                 .iter()
                 .fold(0, |sum: u64, more| sum.saturating_add(*more))
         }),
-        types,
         output,
         thinking,
     }
@@ -451,17 +453,56 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             state.skill_links.clear();
         }
         suspect = out.replay.line(ts_secs.filter(|_| !copied), new_request);
+        let own_from = state.own_from;
+        let bill = if !synthetic
+            && let Some(r) = out.counting_record(&mut state.counts, copied)
+            && let Some(m) = &message
+            && let Some(value) = m.usage.value()
+            && let Some(line) = crate::snapshots::claude_billed_line(
+                m.id.str().as_deref(),
+                view.request_id
+                    .str()
+                    .or_else(|| view.alternate_request_id.str())
+                    .as_deref(),
+                value,
+            ) {
+            let mut billed = r.claude_billed.take().unwrap_or_default();
+            let admission = billed.line(line.reply.as_deref(), ts_ms, own_from, suspect);
+            if billed.has_reply() {
+                r.claude_billed = Some(billed);
+            }
+            Some((
+                admission,
+                Charge {
+                    types: line.types,
+                    output: line.output,
+                    thinking: line.thinking,
+                    at: ts_ms,
+                    done: m.stop_reason.str().is_some(),
+                },
+            ))
+        } else {
+            None
+        };
         if reply && let Some(w) = out.counter(state, copied) {
             if counted {
                 let model = message.as_ref().and_then(|m| m.model.str());
                 w.reply_starts(ts_ms, model.as_deref());
             }
-            // Before its numbers: a repeated request is not charged again.
             if suspect {
                 w.suspect_request();
             }
             if let Some(usage) = message.as_ref().and_then(|m| usage(m.usage)) {
-                w.measured(usage);
+                match bill {
+                    Some((BilledLine::First, charge)) => {
+                        w.measured_with_charge(usage, Some(charge))
+                    }
+                    Some((BilledLine::Later, charge)) => {
+                        w.measured(usage);
+                        w.recharged(charge);
+                    }
+                    _ => w.measured(usage),
+                }
             }
         }
     } else {
