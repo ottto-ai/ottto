@@ -549,29 +549,35 @@ pub fn apply_claim_backfill_policy_for_destination(
     destination_namespace: Option<&str>,
 ) -> Result<()> {
     let from = policy == Some("from");
-    let usable = cutoff_at.filter(|at| parse_rfc3339(at).is_some());
-    let now = time::OffsetDateTime::now_utc();
-    let now_text = now
-        .format(&time::format_description::well_known::Rfc3339)
-        .context("format the sign-in time")?;
+    let usable = cutoff_at.filter(|at| from && parse_rfc3339(at).is_some());
+    let sign_in = if from && usable.is_none() {
+        let now = time::OffsetDateTime::now_utc();
+        let text = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .context("format the sign-in time")?;
+        Some((now, text))
+    } else {
+        None
+    };
+    let unusable = sign_in.is_some();
     let mut kept = false;
     update_backfill_state(state_dir, |state| {
         state.claim_backfill_policy_full = policy == Some("full");
-        let new_cutoff = match usable {
-            _ if !from => None,
-            Some(cutoff) => Some(cutoff.to_string()),
-            None => {
-                let same_claim = destination_namespace.is_some()
-                    && state.backfill_cutoff_user_id.as_deref() == Some(user_id)
-                    && state.backfill_cutoff_destination_namespace.as_deref()
-                        == destination_namespace;
-                let saved = state.backfill_cutoff_at.clone().filter(|saved| {
-                    parse_rfc3339(saved).is_some_and(|saved| same_claim || saved > now)
-                });
-                kept = saved.is_some();
-                saved.or(Some(now_text))
+        let mut new_cutoff = usable.map(str::to_string);
+        if let Some((now, text)) = sign_in {
+            let same_claim = destination_namespace.is_some()
+                && state.backfill_cutoff_user_id.as_deref() == Some(user_id)
+                && state.backfill_cutoff_destination_namespace.as_deref() == destination_namespace;
+            let saved = state.backfill_cutoff_at.clone().filter(|saved| {
+                parse_rfc3339(saved).is_some_and(|saved| same_claim || saved > now)
+            });
+            kept = saved.is_some();
+            if !same_claim {
+                // Bound below to this claim, also when the saved time is kept.
+                state.backfill_cutoff_destination_namespace = None;
             }
-        };
+            new_cutoff = saved.or(Some(text));
+        }
         if let Some(cutoff) = new_cutoff {
             // A new cutoff belongs to this claim's destination. Re-applying
             // that completion converges; a later same-user full claim cannot
@@ -593,7 +599,7 @@ pub fn apply_claim_backfill_policy_for_destination(
             state.backfill_cutoff_destination_namespace = None;
         }
     })?;
-    if from && usable.is_none() {
+    if unusable {
         eprintln!(
             "ottto-service: claim_start_unusable count=1 missing={} kept_saved_start={}",
             u8::from(cutoff_at.is_none()),
@@ -1530,9 +1536,11 @@ mod tests {
             // The saved claim is applied again after a restart. Moving the
             // start would drop what was used in between.
             assert_eq!(claim(unusable, "user_b", Some("dest-b")), first);
-            // Another claim is a new start.
+            // Another claim is a new start, not the one saved for someone else.
+            claim(Some("2026-07-06T10:00:00Z"), "user_a", Some("dest-a"));
+            let before = time::OffsetDateTime::now_utc();
             let next = claim(unusable, "user_c", Some("dest-c"));
-            assert!(start(&next) >= start(&first));
+            assert!(start(&next) >= before);
             assert_eq!(next.backfill_cutoff_user_id.as_deref(), Some("user_c"));
             // A Mac clock behind the saved start does not move it back.
             claim(Some("2998-01-01T00:00:00Z"), "user_a", Some("dest-a"));
@@ -1540,6 +1548,11 @@ mod tests {
             let kept = held.backfill_cutoff_at.as_deref();
             assert_eq!(kept, Some("2998-01-01T00:00:00Z"));
             assert_eq!(held.backfill_cutoff_user_id.as_deref(), Some("user_b"));
+            // A kept start still belongs to the claim that kept it.
+            let moved = claim(unusable, "user_b", Some("dest-new"));
+            assert_eq!(moved.backfill_cutoff_at.as_deref(), kept);
+            let destination = moved.backfill_cutoff_destination_namespace.as_deref();
+            assert_eq!(destination, Some("dest-new"));
             fs::remove_dir_all(&dir).ok();
         }
     }
