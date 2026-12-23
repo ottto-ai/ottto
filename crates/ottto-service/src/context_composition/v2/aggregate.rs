@@ -433,6 +433,15 @@ impl Window {
         }
     }
 
+    /// The part of this window from `first` on.
+    pub(super) fn starting(self, first: Day) -> Self {
+        Self {
+            floor: self.floor.max(first),
+            period_floor: self.period_floor.max(first),
+            today: self.today,
+        }
+    }
+
     pub(super) fn contains(&self, day: Day) -> bool {
         day >= self.floor && day <= self.today
     }
