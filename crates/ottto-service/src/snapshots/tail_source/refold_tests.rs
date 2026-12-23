@@ -574,3 +574,131 @@ fn a_touched_copy_with_a_pending_removal_sends_the_native_body() {
     );
     assert_eq!(continued, [false, true]);
 }
+
+/// [regress] Only the owned row that supplies the first entrypoint can
+/// qualify it. Neither a copied prefix nor later growth can change the latch.
+#[test]
+fn inherited_entrypoint_survives_tail_and_refold() {
+    use crate::session_attribution::{execution_mode, provider_surface};
+    use serde_json::json;
+    let source = SnapshotSource::ClaudeCode;
+    let mut route = route();
+    for (name, entrypoint, flag, inherited, surface, mode) in [
+        (
+            "desktop",
+            "claude-desktop",
+            None,
+            None,
+            Some("claude_desktop"),
+            None,
+        ),
+        (
+            "nested",
+            "claude-desktop",
+            Some(json!(true)),
+            Some(true),
+            None,
+            None,
+        ),
+        ("sdk", "sdk-cli", Some(json!(true)), Some(true), None, None),
+        (
+            "sdk-direct",
+            "sdk-cli",
+            Some(json!(false)),
+            None,
+            Some("claude_sdk"),
+            Some("headless"),
+        ),
+        ("t3", "t3-code", None, None, None, None),
+        ("fork", "cli", None, None, Some("claude_cli"), None),
+        (
+            "late",
+            "claude-desktop",
+            None,
+            None,
+            Some("claude_desktop"),
+            None,
+        ),
+        (
+            "invalid",
+            "cli",
+            Some(json!("true")),
+            None,
+            Some("claude_cli"),
+            None,
+        ),
+    ] {
+        let mut rows = lines(2);
+        let mut first: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+        first["entrypoint"] = json!(entrypoint);
+        if let Some(flag) = flag {
+            first["entrypointInherited"] = flag;
+        }
+        rows[0] = first.to_string();
+        if name == "fork" {
+            rows.insert(0, json!({"type":"user","entrypoint":"claude-desktop",
+                "entrypointInherited":true,"forkedFrom":{"sessionId":"parent","messageUuid":"copy"}}).to_string());
+        }
+        let (path, key) =
+            super::tests::committed_lines(&mut route, &format!("{name}.jsonl"), &rows);
+        let full = fresh(&route, &path);
+        let origin = full[0].origin.as_ref().unwrap();
+        assert_eq!(origin.entrypoint.as_deref(), Some(entrypoint), "{name}");
+        assert_eq!(origin.entrypoint_inherited, inherited, "{name}");
+        assert_eq!(provider_surface(source, Some(origin)), surface, "{name}");
+        assert_eq!(execution_mode(source, origin), mode, "{name}");
+        let (refold, bytes) = stored_finish(&route, &path, &key);
+        assert_eq!(bytes, 0);
+        assert_eq!(wire(&refold), wire(&full), "{name}");
+        if inherited.is_none() {
+            let expected =
+                format!(r#"{{"entrypoint":"{entrypoint}","used_workflow_orchestration":false}}"#);
+            assert_eq!(serde_json::to_string(origin).unwrap(), expected);
+            let mut supported = full.clone();
+            crate::upload_policy::apply_upload_policy_with_capabilities(
+                source,
+                &mut supported,
+                SnapshotUploadPolicy::default(),
+                false,
+                false,
+                true,
+            );
+            let mut legacy = full.clone();
+            crate::upload_policy::apply_upload_policy(
+                source,
+                &mut legacy,
+                SnapshotUploadPolicy::default(),
+            );
+            assert_eq!(wire(&supported), wire(&legacy));
+            assert_eq!(
+                supported[0].snapshot_fingerprint,
+                legacy[0].snapshot_fingerprint
+            );
+        }
+        // A pre-upgrade head with an entrypoint has the same bytes as an
+        // unflagged head. A flagged continuation must leave it unobserved.
+        if name == "late" {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"user","entrypoint":"sdk-cli","entrypointInherited":true})
+            )
+            .unwrap();
+        }
+        append(&path, 2);
+        let (Load::Reused(taken, Some(base)), _) = loaded(&route, &path, &key) else {
+            panic!("expected a reusable {name} head");
+        };
+        let (parser, mode, _) = read(&route, &path, Some(taken));
+        assert!(matches!(mode, ReadMode::Tail));
+        let (_, result) = route.finish(&path, parser, Some(base), |_| {});
+        let tail = result.unwrap().snapshots;
+        assert_eq!(tail[0].origin.as_ref(), Some(origin), "{name}");
+        assert_eq!(wire(&tail), wire(&fresh(&route, &path)), "{name}");
+    }
+}

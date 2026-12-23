@@ -736,7 +736,7 @@ pub(super) fn shape_layout(s: &mut crate::durable_tail_codec::Shape) {
     u64::shape(s);
     String::shape_h(s); // Changed files.
     s.push(&format!("fact-version={}", super::FACT_VERSION));
-    for fact in super::FACTS {
+    for &fact in SnapshotSource::Codex.session_facts() {
         s.push(&format!("fact-kind={}", fact as u64));
     }
     crate::codex_prelude_footprint::CodexPreludeParser::shape_fact(s);

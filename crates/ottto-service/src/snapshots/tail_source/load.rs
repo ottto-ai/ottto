@@ -419,6 +419,7 @@ pub(super) fn count_newer_build(source: SnapshotSource, label: &'static str) {
 }
 
 pub(super) fn check_fact_tags(
+    source: SnapshotSource,
     index: &ScanIndex,
     key: &str,
     head: &TailHead,
@@ -431,7 +432,7 @@ pub(super) fn check_fact_tags(
         head,
         |c| c == Collection::SessionFacts,
         |_, page, bytes| {
-            match super::Fact::tag(page, &mut super::Dec::new(&bytes)) {
+            match super::Fact::tag(source, page, &mut super::Dec::new(&bytes)) {
                 Ok(_) => keep(page, bytes),
                 Err(ReconstructCause::Incompatible(_)) => return Err(Hold::Future.into()),
                 Err(_) => corrupt = true,
@@ -474,7 +475,9 @@ fn stored<S: TailSource>(
     let toggled = id.check(&head.body).map_err(Miss::Reconstruct)?;
     // Check only tags before the certificate and reuse the page bytes on a hit.
     let mut facts = Vec::new();
-    let fact_tags = check_fact_tags(index, key, &head, |page, bytes| facts.push((page, bytes)));
+    let fact_tags = check_fact_tags(S::SOURCE, index, key, &head, |page, bytes| {
+        facts.push((page, bytes))
+    });
     if fact_tags
         .as_ref()
         .err()
