@@ -865,17 +865,6 @@ impl GitRootCache {
     }
 }
 
-impl GitRootCache {
-    /// An absolute path relative to the root of any checkout of this
-    /// repository, or `None` when the file is not proven to be in one.
-    pub(crate) fn path_in_repository(&mut self, raw: &str, hash: &str) -> Option<String> {
-        if !self.lookup || !raw.starts_with('/') {
-            return None;
-        }
-        self.in_repository(&shell::normalize_lexically(raw), hash)
-    }
-}
-
 /// Make a transcript-referenced path safe for the aggregate payload: strip the
 /// workspace prefix to a repo-relative path (with a `GitRootCache::v2`, also
 /// the root of another checkout of the workspace's repository), else reduce to

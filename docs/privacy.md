@@ -503,17 +503,14 @@ even with readable labels on. With labels off, untagged results and call
 text use the shared Codex tool's untagged provider ID from the list.
 Call text arrives before any result tag.
 
-For each context window, daily counts also divide its start into parts. A
-part can be the app's own instructions, a tool definition, the tools an MCP
-server lists, an MCP server's instructions, a skill's listing line, an
-agent's listing line, an instruction file, memory, hook output, the summary
-after a compaction, or conversation kept after it. For each part the upload
-has its size in tokens, how many windows started with it, the time of the
-latest one and the tokens charged for it by type. With readable labels on, a
-part can include the checked name of the tool, MCP server, skill or agent,
-and the path of an instruction file inside its repository. An instruction
-file outside the repository is counted without a name. With readable labels
-off, parts have no names. The text of a part never leaves the Mac.
+When daily counts include tokens by type, Ottto can break down the start
+of a Codex context window into parts. These include instructions, tools,
+MCP server and skill listings, memory, hook output, a compaction summary
+and conversation kept after compaction. For each part, the upload includes
+token charges by type, how many windows started with it, its size at the
+latest such start and the time of that start. With readable labels on, a
+part can include the checked name of a tool, MCP server or skill. With
+labels off, parts have no names. The text of each part stays on the Mac.
 
 Other non-built-in tool names become `other` unless the line is dated
 at or after both the
@@ -562,8 +559,7 @@ images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
 For Claude Code, the Mac estimates the size of visible text locally,
 without a network request, to divide a measured increase between parts. The measured total stays the same.
-These uploads exclude command arguments, transcript text and file names,
-except the instruction file paths described above.
+These uploads exclude file names, command arguments and transcript text.
 
 After the server confirms daily counts for an agent and account, the next
 composition pass omits the separate seven-day detail lists. When counting

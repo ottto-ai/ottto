@@ -9,7 +9,6 @@ use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
 use super::replay::ReplayWatch;
 use super::upload::safe_file_name;
-use super::window_start::claude::At;
 use super::{claude, codex};
 use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Request1,
@@ -93,23 +92,6 @@ impl Names<'_> {
             Names::Raw => Some(raw.to_string()),
         }
     }
-
-    /// The path of an instruction file inside the scope's repository, in the
-    /// form the server takes; anything else has no name.
-    pub(super) fn instruction_path(&mut self, raw: &str) -> Option<Box<str>> {
-        let path = match self {
-            Names::Resolve {
-                cache,
-                repository_hash,
-                ..
-            } => cache.path_in_repository(raw, (*repository_hash)?)?,
-            #[cfg(test)]
-            Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
-        };
-        let parts = |path: &str| path.split('/').all(|part| !matches!(part, "" | "." | ".."));
-        (kinds::shell::is_plain_path(&path) && !path.contains(':') && parts(&path))
-            .then(|| path.into())
-    }
 }
 
 /// What line handlers write to: the scope's totals and the counters.
@@ -126,26 +108,6 @@ pub(super) struct LineSink<'a> {
     pub(super) replay: ReplayWatch,
     /// Defer the overlap read until a complete new Claude line exists.
     pub(super) replay_seed: Option<(&'a File, &'a mut u64)>,
-    /// The file and the current line's place in it (Claude only).
-    pub(super) place: Option<Place>,
-}
-
-/// Lets a window start read its earlier lines again, without moving the
-/// reader. A line is held only while it is weighed.
-pub(super) struct Place {
-    pub(super) file: File,
-    pub(super) at: At,
-    pub(super) bytes: u64,
-}
-
-impl Place {
-    pub(super) fn read(&mut self, at: At) -> Option<String> {
-        use std::os::unix::fs::FileExt;
-        let mut line = vec![0; usize::try_from(at.len).ok()?];
-        self.file.read_exact_at(&mut line, at.offset).ok()?;
-        self.bytes += at.len;
-        String::from_utf8(line).ok()
-    }
 }
 
 /// A standalone tool list or all the lists installed by a compaction.
@@ -529,14 +491,6 @@ pub(super) fn read_lines(
     out: &mut LineSink,
     deadline: Instant,
 ) -> Result<ReadEnd, ReadError> {
-    let again = (source == Source::Claude && !state.counts.is_empty())
-        .then(|| file.try_clone().ok())
-        .flatten();
-    out.place = again.map(|file| Place {
-        file,
-        at: At::default(),
-        bytes: 0,
-    });
     let mut reader = LineReader::open(file, offset, end).map_err(|_| ReadError { bytes: 0 })?;
     // A compaction can activate the window partway through this page.
     let _meter = if state.counts.is_empty() {
@@ -559,7 +513,6 @@ pub(super) fn read_lines(
             break;
         }
         count += 1;
-        let from = reader.position();
         let event = match reader.next_event() {
             Ok(event) => event,
             Err(_) => {
@@ -578,13 +531,6 @@ pub(super) fn read_lines(
                         out.replay = watch;
                         *bytes += read;
                     }
-                    if let Some(place) = &mut out.place {
-                        place.at = At {
-                            offset: from,
-                            len: line.len() as u64,
-                            digest: 0,
-                        };
-                    }
                     claude::handle_line(out, state, line);
                 }
                 Source::Codex => codex::handle_line(out, state, line),
@@ -594,10 +540,9 @@ pub(super) fn read_lines(
     }
     // Text is never saved, and the counter is lent only until here.
     out.settle_text(state);
-    let again = out.place.take().map_or(0, |place| place.bytes);
     Ok(ReadEnd {
         offset: reader.position(),
-        bytes: reader.position() - offset + again,
+        bytes: reader.position() - offset,
         cut: cut && reader.position() < end,
         buffer_bytes,
     })

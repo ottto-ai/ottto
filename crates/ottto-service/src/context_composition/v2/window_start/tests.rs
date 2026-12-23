@@ -67,32 +67,31 @@ fn fit_requires_positive_close_evidence() {
     }
 }
 
-/// [format] Every name needs readable labels, and nothing else but the path
-/// of an instruction file does: a listed server is named like a loaded one.
+/// [format] With labels off every named kind loses its name.
 #[test]
 fn names_need_readable_labels() {
-    for (labels, paths) in [(true, true), (true, false), (false, true), (false, false)] {
-        for kind in [
-            Kind::ToolFull,
-            Kind::Skill,
-            Kind::ServerListed,
-            Kind::ServerInstructions,
-            Kind::Instructions,
-        ] {
-            let mut parts = Parts::default();
-            parts.push(Key::Start(Group::YourSetup, kind, Some("name".into())), 1);
-            parts.hide_names(NameRules { labels, paths });
-            let kept = labels && (paths || kind != Kind::Instructions);
-            assert!(matches!(&parts.0[0].0, Key::Start(_, _, name) if name.is_some() == kept));
-        }
+    let mut parts = Parts::default();
+    for kind in [
+        Kind::ToolFull,
+        Kind::ToolListed,
+        Kind::Skill,
+        Kind::ServerListed,
+        Kind::ServerInstructions,
+    ] {
+        parts.push(Key::Start(Group::YourSetup, kind, Some("name".into())), 1);
     }
+    parts.hide_names();
+    assert!(parts
+        .0
+        .iter()
+        .all(|(key, _)| matches!(key, Key::Start(_, _, None))));
 }
 
 /// [behaviour] Hiding two names merges their sizes and charges once per start.
 #[test]
 fn hidden_rows_count_starts_once() {
     let mut places = parts(&[4, 6]).fit(10, true).unwrap();
-    places.hide_names(NameRules::default());
+    places.hide_names();
     let tally = [Tally {
         length: 10,
         read_end: 5,
