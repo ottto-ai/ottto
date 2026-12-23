@@ -1,10 +1,14 @@
 //! Live server range and saved count checks for a session-day recount.
 
-use super::{Gate, Source};
+use super::{
+    first_read, FirstRead, Gate, Index, Record, Run, Sender, Source, SourceStats, UploadTarget,
+};
+use crate::context_composition::v2::harvest::recount::NewCount;
 use crate::context_composition::v2::scope::{load_manifest, scope_path, shard_id};
 use crate::context_composition::v2::KEEP_DAYS;
 use crate::context_counter::Day;
 use serde::{Deserialize, Serialize};
+use std::fs::{File, Metadata};
 use std::path::Path;
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -69,10 +73,6 @@ pub(in crate::context_composition::v2) fn swapped(
         .and_then(|cp| cp.parse.counts.last())
         .is_some_and(|record| record.start == 0 && record.generation >= generation))
 }
-
-use super::{first_read, FirstRead, Index, Record, Run, Sender, SourceStats, UploadTarget};
-use crate::context_composition::v2::harvest::recount::NewCount;
-use std::fs::{File, Metadata};
 
 impl Gate {
     pub(in crate::context_composition::v2) fn first(
