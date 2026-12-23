@@ -47,7 +47,11 @@ pub(super) fn details_enabled(contract: Option<&str>) -> bool {
 }
 
 pub(super) trait Uploader {
-    fn post_windows(&mut self, _body: &[u8]) -> Result<super::window_upload::Reply> {
+    fn post_windows(
+        &mut self,
+        _body: &[u8],
+        _attempts: u32,
+    ) -> Result<super::window_upload::Reply> {
         anyhow::bail!("session days unavailable")
     }
     fn binding_current(&self, _destination: &str) -> bool {
@@ -85,6 +89,20 @@ pub(super) struct UploadTarget<'a> {
 }
 
 impl UploadTarget<'_> {
+    pub(super) fn post_windows(
+        &mut self,
+        bytes: &[u8],
+        attempts: u32,
+        units: usize,
+        pieces: usize,
+        stats: &mut super::harvest::SourceStats,
+    ) -> Result<super::window_upload::Reply> {
+        stats.count("units", units);
+        stats.count("pieces", pieces);
+        stats.count("bytes", bytes.len());
+        self.uploader.post_windows(bytes, attempts)
+    }
+
     /// Whom a receipt is for: this destination, from its start on. Days left
     /// out under another start are not received.
     pub(super) fn receipt_key(&self) -> String {

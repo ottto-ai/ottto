@@ -43,7 +43,11 @@ impl Uploader for Pass {
     fn binding_current(&self, _destination: &str) -> bool {
         self.signed_in.get() == self.credential
     }
-    fn post_windows(&mut self, _body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+    fn post_windows(
+        &mut self,
+        _body: &[u8],
+        _attempts: u32,
+    ) -> anyhow::Result<window_upload::Reply> {
         self.session_days += 1;
         anyhow::bail!("not answered")
     }

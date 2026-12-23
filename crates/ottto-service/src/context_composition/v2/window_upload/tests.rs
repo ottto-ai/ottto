@@ -1421,7 +1421,7 @@ impl Uploader for Relay {
         Ok(UploadReceipt::default())
     }
 
-    fn post_windows(&mut self, body: &[u8]) -> Result<Reply> {
+    fn post_windows(&mut self, body: &[u8], attempts: u32) -> Result<Reply> {
         if self.fail_after == Some(self.bodies.len()) {
             anyhow::bail!("synthetic timeout");
         }
@@ -1472,7 +1472,7 @@ impl Uploader for Relay {
             token_types::check_large_body(body);
         }
         self.last_body = body.to_vec();
-        let result = post(&client, "synthetic-relay", body);
+        let result = post(&client, "synthetic-relay", body, attempts);
         self.bodies.push(server.join().unwrap());
         if let Some(done) = self.finished.take() {
             done.send(()).unwrap();

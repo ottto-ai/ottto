@@ -34,8 +34,8 @@ pub(super) struct ClientUploader<'a> {
 }
 
 impl Uploader for ClientUploader<'_> {
-    fn post_windows(&mut self, body: &[u8]) -> Result<window_upload::Reply> {
-        window_upload::post(self.client, &self.relay_token, body)
+    fn post_windows(&mut self, body: &[u8], attempts: u32) -> Result<window_upload::Reply> {
+        window_upload::post(self.client, &self.relay_token, body, attempts)
     }
     fn binding_current(&self, destination: &str) -> bool {
         window_upload::binding_current(self.device, destination)

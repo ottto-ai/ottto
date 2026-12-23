@@ -1151,9 +1151,9 @@ impl Record {
     // Older senders sometimes withheld only in the receipt. Invalidate the
     // confirmation so apply_labels masks the whole window before reuse, even
     // when the receipt's day has already been cleared from the record.
-    pub(super) fn inherit_mask(&mut self, receipts: &BTreeMap<String, Receipt>) {
+    pub(super) fn inherit_mask(&mut self, receipts: &BTreeMap<String, Receipt>) -> bool {
         if self.withheld || receipts.is_empty() {
-            return;
+            return false;
         }
         let prefix = format!("{}/{}/", self.destination, self.generation);
         if receipts
@@ -1162,7 +1162,9 @@ impl Record {
             .any(|(_, receipt)| receipt.withheld)
         {
             self.labels_confirmed_at = None;
+            return true;
         }
+        false
     }
 
     fn apply_labels(&mut self, gate: &Gate) -> bool {
@@ -1681,21 +1683,23 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
         .collect()
 }
 
+pub(super) use recount::Refusal;
+
 pub(super) enum Reply {
-    Refused,
+    Refused(Refusal),
     Answers(Vec<String>),
 }
 
-pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Result<Reply> {
+pub(super) fn post(api: &SnapshotApiClient, token: &str, body: &[u8], limit: u32) -> Result<Reply> {
     let encoded = gzip(body).ok_or_else(|| anyhow!("window compression failed"))?;
     let mut attempts = 0;
     let sent = loop {
         attempts += 1;
-        let request = client.session_day_post(token);
+        let request = api.session_day_post(token);
         #[cfg(test)]
         tests::before_transport(attempts);
         let sent = relay_sent(token, request.send_bytes(&encoded));
-        if attempts == POST_ATTEMPTS || !matches!(sent, Err(ureq::Error::Transport(_))) {
+        if attempts >= limit || !matches!(sent, Err(ureq::Error::Transport(_))) {
             break sent;
         }
     };
@@ -1705,17 +1709,21 @@ pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Resu
             "unexpected session-day response"
         );
     }
-    if matches!(sent, Err(ureq::Error::Status(400 | 403 | 413, _))) {
-        return Ok(Reply::Refused);
+    if let Err(ureq::Error::Status(status @ (400 | 403 | 413), _)) = &sent {
+        return Ok(Reply::Refused(match status {
+            400 => Refusal::Body,
+            413 => Refusal::TooLarge,
+            _ => Refusal::Login,
+        }));
     }
     let reply = match relay_token_upload_response(sent, "session days") {
         Err(error) if error.is::<crate::snapshot_client::UploadRefused>() => {
-            return Ok(Reply::Refused)
+            return Ok(Reply::Refused(Refusal::Login))
         }
         other => other?,
     };
     match reply["accepted"].as_bool() {
-        Some(false) => Ok(Reply::Refused),
+        Some(false) => Ok(Reply::Refused(Refusal::Login)),
         Some(true) => Ok(Reply::Answers(Vec::deserialize(&reply["results"])?)),
         None => Err(anyhow!("missing session-day acceptance")),
     }
@@ -2375,18 +2383,10 @@ impl Sender<'_> {
         // of both the ack and the discovery index. Reserve before publishing
         // new pieces so loss of either cannot reuse a wire revision.
         let marker = path.with_extension("committed");
-        let previous = ack
-            .windows
-            .values()
-            .map(|a| a.wire_revision.unwrap_or(a.revision))
-            .fold(read_json::<u64>(&marker)?.ok_or(())?, u64::max);
-        // Retire cached pieces durably before any higher revision can be sent.
-        if ack.windows.values().any(|a| a.legacy.is_some()) {
-            stats.record_ack(save_receipts(&ack, &file).map_err(|_| ())?);
-        }
+        let sequence = recount::next_wire(&marker, &file, &ack, scope.generation, stats)?;
         let mut staged = Projections {
             prior: std::mem::take(&mut ack.windows),
-            sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
+            sequence,
             bad_days: BTreeSet::new(),
             owner_conflict: false,
             held_days: BTreeMap::new(),
@@ -2717,10 +2717,8 @@ pub(super) fn send(
             #[cfg(test)]
             tests::body_prepared(run);
             let Some(reply) = sender.admitted(run, source, target, |target| {
-                stats.count("units", keys.iter().filter(|(_, i, _)| *i == 0).count());
-                stats.count("pieces", keys.len());
-                stats.count("bytes", bytes.len());
-                target.uploader.post_windows(&bytes)
+                let units = keys.iter().filter(|(_, i, _)| *i == 0).count();
+                target.post_windows(&bytes, POST_ATTEMPTS, units, keys.len(), stats)
             }) else {
                 stats.count("fenced", 1);
                 return None;
@@ -2737,7 +2735,7 @@ pub(super) fn send(
             };
             let before = saved.gate.confirmed;
             match reply {
-                Reply::Refused => {
+                Reply::Refused(_) => {
                     stats.count("refused", 1);
                     saved.gate.confirmed = false;
                     stop = true;

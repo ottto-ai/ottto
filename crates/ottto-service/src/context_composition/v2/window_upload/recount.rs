@@ -1,8 +1,8 @@
 //! Live server range and saved count checks for a session-day recount.
 
 use super::{
-    first_read, FirstRead, Gate, Index, Opened, Record, Run, Sender, Source, SourceStats,
-    UploadTarget,
+    first_read, read_json, save_receipts, FirstRead, Gate, Index, Opened, Record, Run, Sender,
+    Source, SourceStats, UploadAck, UploadTarget,
 };
 use crate::context_composition::v2::harvest::recount::NewCount;
 use crate::context_composition::v2::scope::{load_manifest, scope_path, shard_id};
@@ -221,4 +221,29 @@ impl Sender<'_> {
         super::tests::recount::stop("manifest")?;
         Ok(())
     }
+}
+
+pub(in crate::context_composition::v2) enum Refusal {
+    Body,
+    TooLarge,
+    Login,
+}
+
+pub(super) fn next_wire(
+    marker: &Path,
+    file: &Path,
+    ack: &UploadAck,
+    generation: u64,
+    stats: &mut SourceStats,
+) -> Result<u64, ()> {
+    let previous = ack
+        .windows
+        .values()
+        .map(|a| a.wire_revision.unwrap_or(a.revision))
+        .fold(read_json::<u64>(marker)?.ok_or(())?, u64::max);
+    // Retire cached pieces durably before any higher revision can be sent.
+    if ack.windows.values().any(|a| a.legacy.is_some()) {
+        stats.record_ack(save_receipts(ack, file).map_err(|_| ())?);
+    }
+    Ok(previous.checked_add(1).ok_or(())?.max(generation))
 }

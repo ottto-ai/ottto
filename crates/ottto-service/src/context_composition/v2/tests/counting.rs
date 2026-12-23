@@ -36,7 +36,11 @@ impl Uploader for Flip {
         self.payloads.push(request.clone());
         Ok(UploadReceipt::default())
     }
-    fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+    fn post_windows(
+        &mut self,
+        body: &[u8],
+        _attempts: u32,
+    ) -> anyhow::Result<window_upload::Reply> {
         assert!(!crate::start_token_meter::lent_for_test());
         self.session_days.push(body.to_vec());
         if self.accept {

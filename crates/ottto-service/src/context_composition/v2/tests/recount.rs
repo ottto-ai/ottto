@@ -188,7 +188,11 @@ impl Uploader for Server {
         self.deny_at != Some(self.checks.get())
     }
 
-    fn post_windows(&mut self, bytes: &[u8]) -> anyhow::Result<window_upload::Reply> {
+    fn post_windows(
+        &mut self,
+        bytes: &[u8],
+        _attempts: u32,
+    ) -> anyhow::Result<window_upload::Reply> {
         let body = window_upload::tests::recount::decode(&serde_json::from_slice(bytes)?);
         assert!(body.get("replaces_from").is_none());
         let mut replies = Vec::new();

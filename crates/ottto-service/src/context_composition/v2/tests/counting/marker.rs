@@ -40,7 +40,7 @@ impl Uploader for Receiver {
     fn upload(&mut self, _: &Value) -> anyhow::Result<UploadReceipt> {
         Ok(UploadReceipt::default())
     }
-    fn post_windows(&mut self, bytes: &[u8]) -> anyhow::Result<Reply> {
+    fn post_windows(&mut self, bytes: &[u8], _attempts: u32) -> anyhow::Result<Reply> {
         let body: Value = serde_json::from_slice(bytes)?;
         let units = body["units"].as_array().unwrap();
         self.posts.push(units.clone());
