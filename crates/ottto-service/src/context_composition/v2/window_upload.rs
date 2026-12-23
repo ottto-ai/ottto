@@ -2012,14 +2012,40 @@ struct Deferred {
     lengths: Vec<usize>,
 }
 
+// Receipt key, piece number and a common tag for each file's first count.
+type QueuedPiece = (String, usize, Option<usize>);
+
 #[derive(Default)]
 struct Delivery {
     frozen_bytes: usize,
     deferred: BTreeMap<String, Deferred>,
     ack: UploadAck,
-    queue: Vec<(String, usize)>,
+    queue: Vec<QueuedPiece>,
     owed: BTreeSet<u16>,
     dirty: bool,
+}
+
+impl Delivery {
+    fn batch(&self, queue: &[QueuedPiece], overhead: usize) -> usize {
+        let length = |(key, i, _): &QueuedPiece| match self.deferred.get(key) {
+            Some(day) => day.lengths[*i],
+            None => self.ack.windows[key].frozen[*i].get().len(),
+        };
+        let count = batch(queue.iter().map(length), overhead);
+        // Move a split first count only if it fits in an empty body.
+        if let Some((_, _, Some(tag))) = queue.get(count)
+            && queue[count - 1].2 == Some(*tag)
+            && let Some(prev) = queue[..count].iter().rposition(|p| p.2 != Some(*tag))
+        {
+            let file = &queue[prev + 1..];
+            let lengths = file.iter().take_while(|p| p.2 == Some(*tag)).map(length);
+            let fits = batch(lengths, overhead);
+            if file.get(fits).is_none_or(|p| p.2 != Some(*tag)) {
+                return prev + 1;
+            }
+        }
+        count
+    }
 }
 
 struct Projections {
@@ -2051,9 +2077,12 @@ impl Projections {
             .and_then(Window::unsettled_reply_day)
             .map(|day| day.max(record.floor))
             .filter(|&day| gate.day(&record.destination).saturating_sub(day) <= 2);
+        let begin = self.delivery.queue.len();
+        let mut first_count = record.start == 0 && record.floor == 0;
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
+            first_count &= prior.is_none_or(|a| !a.answered);
             let valid = (1..=i64::MAX as u64).contains(&revision);
             // A previously skipped key may still have another copy elsewhere.
             self.owner_conflict |= prior.is_some_and(|a| {
@@ -2155,7 +2184,12 @@ impl Projections {
             *receipt = next;
             self.delivery
                 .queue
-                .extend((0..count).map(|i| (id.clone(), i)));
+                .extend((0..count).map(|i| (id.clone(), i, None)));
+        }
+        if first_count {
+            for (_, _, tag) in &mut self.delivery.queue[begin..] {
+                *tag = Some(begin);
+            }
         }
     }
 }
@@ -2418,7 +2452,7 @@ impl Sender<'_> {
         if !staged.bad_days.is_empty() {
             delivery
                 .queue
-                .retain(|(key, _)| !staged.bad_days.contains(key));
+                .retain(|(key, ..)| !staged.bad_days.contains(key));
         }
         if !delivery.queue.is_empty() {
             if run.roster.as_ref().is_some_and(|r| !r.current()) {
@@ -2432,7 +2466,7 @@ impl Sender<'_> {
             let sequence = delivery
                 .queue
                 .iter()
-                .fold(staged.sequence, |seq, (key, _)| {
+                .fold(staged.sequence, |seq, (key, ..)| {
                     seq.max(delivery.ack.windows[key].revision)
                 });
             stats.state_bytes += write_json(&marker, &sequence).map_err(|_| ())?;
@@ -2555,16 +2589,10 @@ pub(super) fn send(
         let mut results = Vec::new();
         let mut stop = false;
         'posts: while !queue.is_empty() {
-            let lengths = queue
-                .iter()
-                .map(|(key, i)| match delivery.deferred.get(key) {
-                    Some(day) => day.lengths[*i],
-                    None => delivery.ack.windows[key].frozen[*i].get().len(),
-                });
-            let (keys, rest) = queue.split_at(batch(lengths, overhead));
+            let (keys, rest) = queue.split_at(delivery.batch(queue, overhead));
             queue = rest;
             let mut units = Vec::with_capacity(keys.len());
-            for (key, i) in keys {
+            for (key, i, _) in keys {
                 let receipt = &delivery.ack.windows[key];
                 if let Some(day) = delivery.deferred.get(key) {
                     let Some(raw) = replay.piece(receipt, day, *i) else {
@@ -2582,7 +2610,7 @@ pub(super) fn send(
             // one layout. Text becomes positions only when every unit says so.
             if keys
                 .iter()
-                .all(|(key, _)| delivery.ack.windows[key].by_column)
+                .all(|(key, ..)| delivery.ack.windows[key].by_column)
             {
                 body["names"] = Value::from(columns::name_positions(&mut units));
             }
@@ -2591,7 +2619,7 @@ pub(super) fn send(
             #[cfg(test)]
             tests::body_prepared(run);
             let Some(reply) = sender.admitted(run, source, target, |target| {
-                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
+                stats.count("units", keys.iter().filter(|(_, i, _)| *i == 0).count());
                 stats.count("pieces", keys.len());
                 stats.count("bytes", bytes.len());
                 target.uploader.post_windows(&bytes)
@@ -2621,7 +2649,8 @@ pub(super) fn send(
                         results.clear();
                         continue;
                     };
-                    for ((k, piece), (word, answer)) in keys.iter().zip(words.iter().zip(valid)) {
+                    for ((k, piece, _), (word, answer)) in keys.iter().zip(words.iter().zip(valid))
+                    {
                         stats.count(word, 1);
                         let a = delivery.ack.windows.get_mut(k)?;
                         if *piece == 0 {
@@ -2655,7 +2684,7 @@ pub(super) fn send(
                 break;
             }
         }
-        for (key, piece) in &delivery.queue {
+        for (key, piece, _) in &delivery.queue {
             let receipt = &delivery.ack.windows[key];
             if *piece == 0 && !receipt.answered {
                 delivery.owed.insert(receipt.shard?);

@@ -61,6 +61,33 @@ fn save_receipt(e: &Example, day: i64, receipt: Receipt) {
 }
 
 #[test]
+fn first_count_of_a_file_is_not_split_over_bodies() {
+    let (mut e, other) = two_shards(10);
+    e.index.owed_shards.clear();
+    let here = shard_id(KEY);
+    // Two of these days fit together, but three do not.
+    edit_shard(&e, here.min(other), |r| {
+        r.units.insert(10, (1, rows(1800, 56)));
+    });
+    edit_shard(&e, here.max(other), |r| {
+        for day in [10, 11] {
+            let mut sums = rows(1800, 56);
+            sums.day = day;
+            r.units.insert(day, (1, sums));
+        }
+    });
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 2);
+    let first = e.relay.bodies[0]["units"].as_array().unwrap();
+    let second = e.relay.bodies[1]["units"].as_array().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 2);
+    assert_ne!(first[0]["file_key"], second[0]["file_key"]);
+    assert_eq!(second[0]["file_key"], second[1]["file_key"]);
+    assert_ne!(second[0]["day"], second[1]["day"]);
+}
+
+#[test]
 fn owed_only_skips_settled_shard_and_totals() {
     let (mut e, id) = two_shards(10);
     let mut prior = receipt(id);
