@@ -1043,6 +1043,19 @@ A reply crossing midnight can leave only type totals on its last day.
 Layouts that omit those totals skip the empty unit. A later hint can
 release it if the day was counted under this build's rules.
 
+A nonempty day with 22 columns can also carry `wake_ups` on piece zero.
+Each row groups requests by reason and checked model. It counts requests
+whose last accepted usage time is more than one hour after the previous
+charged request in this file and sums their four input counts. The same
+charge supplies the item totals and these counts when it lands. The first
+request sets the clock. A compaction keeps it and any arrivals waiting
+for the next request. Old saves without the clock, a dropped window or an
+uncertain interval leave the affected day's field absent. A measured day
+without a long pause sends `[0]`.
+Claude Code uses explicit human and peer markers and command completion
+notices. Several distinct arrivals count once under `several`. With no
+proven arrival the reason is `unknown`, including every Codex request.
+
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
 window and prompt order stay available until more than fourteen idle

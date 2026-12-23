@@ -1,6 +1,7 @@
 //! One layout per pass, with row width selected independently for each day.
 mod billing;
 use super::*;
+use crate::context_counter::WakeReason;
 use columns::tests::{decode, inline_names};
 
 // A body can grow when most names occur only once. Check the original
@@ -33,6 +34,19 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
             [0, 0, 0, 0, 7],
         ));
         sums.types.push((1000, types));
+        sums.wake_ups = Some(vec![
+            (WakeReason::Unknown, None, [1, 0, 0, 0, 1]),
+            (
+                WakeReason::User,
+                Some("unsafe-0.txt".into()),
+                [1, 1, 2, 3, 4],
+            ),
+            (
+                WakeReason::User,
+                Some("unsafe-1.txt".into()),
+                [2, 2, 1, 1, 1],
+            ),
+        ]);
         record.window = None;
         record.units.insert(10, (7, sums));
     });
@@ -48,6 +62,13 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
         assert!(!text.contains(raw));
     }
     let decoded = decode(body);
+    assert_eq!(
+        decoded["units"][0]["wake_ups"],
+        json!([
+            ["user", null, 3, 3, 3, 4, 5],
+            ["unknown", null, 1, 0, 0, 0, 1]
+        ])
+    );
     let rows = decoded["units"][0]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows {
@@ -168,6 +189,10 @@ fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
     }
     assert!(posted.len() > 1);
     assert_eq!(posted[0]["pieces"], posted.len());
+    assert_eq!(posted[0]["wake_ups"], json!([0]));
+    assert!(posted[1..]
+        .iter()
+        .all(|unit| unit.get("wake_ups").is_none()));
     assert_eq!(count, 4200);
 
     let receipt = e.ack().windows.into_values().next().unwrap();
@@ -418,4 +443,85 @@ fn invalid_day_retry(rules: u8, column_width: usize) {
         assert!(next > revision);
         revision = next;
     }
+}
+
+#[test]
+fn wake_table_requires_complete_typed_rows() {
+    let (_, state) = enabled();
+    let pieces = |day: &DaySums| {
+        let mut receipt = Receipt {
+            revision: 1,
+            by_column: true,
+            ..Default::default()
+        };
+        receipt.freeze(&state.counts[0], day, KEY, &info()).unwrap();
+        serde_json::from_str::<Value>(receipt.frozen[0].get()).unwrap()
+    };
+    let mut day = rows(1, 1);
+    assert_eq!(pieces(&day)["wake_ups"], json!([0]));
+    assert!(pieces(&rows(0, 1)).get("wake_ups").is_none());
+    let mut old = json!(day);
+    old.as_object_mut().unwrap().remove("wake_ups");
+    let old: DaySums = serde_json::from_value(old).unwrap();
+    assert!(pieces(&old).get("wake_ups").is_none());
+    day.merge(&old);
+    assert!(pieces(&day).get("wake_ups").is_none());
+    let mut narrow = rows(1, 1);
+    narrow.type_rules = 0;
+    assert!(pieces(&narrow).get("wake_ups").is_none());
+}
+
+#[test]
+fn wake_overflow_keeps_the_whole_day_owed() {
+    let mut e = Example::new(|record| {
+        let mut day = rows(1, 1);
+        day.wake_ups = Some(vec![(WakeReason::Unknown, None, [1, u64::MAX, 0, 0, 0])]);
+        record.window = None;
+        record.units.insert(10, (7, day));
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    assert_eq!(e.run(false).windows["oversize"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn a_wake_alone_cannot_create_a_unit() {
+    use crate::context_counter::{Charge, Usage};
+    let (_, mut state) = enabled();
+    let w = state.counts[0].window.as_deref_mut().unwrap();
+    for at in [10 * DAY, 11 * DAY] {
+        w.reply_starts(Some(10 * DAY), None);
+        w.measured_with_charge(
+            Usage {
+                input: Some(0),
+                ..Default::default()
+            },
+            Some(Charge {
+                at: Some(at),
+                done: true,
+                ..Default::default()
+            }),
+        );
+    }
+    finish(&mut state.counts, 2, false);
+    assert!(!state.counts[0].units.contains_key(&11));
+    let w = state.counts[0].window.as_deref_mut().unwrap();
+    w.reply_starts(Some(11 * DAY + 1), None);
+    w.measured_with_charge(
+        Usage {
+            input: Some(1),
+            ..Default::default()
+        },
+        Some(Charge {
+            at: Some(11 * DAY + 1),
+            types: [0, 0, 0, 1],
+            ..Default::default()
+        }),
+    );
+    finish(&mut state.counts, 3, true);
+    assert_eq!(
+        json!(state.counts[0].units[&11].1.wake_ups),
+        json!([["unknown", null, [1, 0, 0, 0, 0]]])
+    );
 }

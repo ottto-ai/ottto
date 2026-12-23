@@ -1469,3 +1469,129 @@ fn held_text_follows_its_step_is_bounded_and_falls_back_to_length() {
     w.settle();
     assert_eq!(w.held_bytes, 0);
 }
+
+fn timed_request(w: &mut Window, at: i64, types: InputTypes) {
+    w.reply_starts(Some(at), Some("model"));
+    let charge = Charge {
+        types,
+        at: Some(at),
+        ..Default::default()
+    };
+    w.measured_with_charge(
+        Usage {
+            input: Some(charge.input()),
+            ..Default::default()
+        },
+        Some(charge),
+    );
+}
+
+#[test]
+fn wake_boundary_and_first_request() {
+    let mut w = Window::file_start();
+    w.arrived(WakeReason::User);
+    timed_request(&mut w, DAY_MS, [0, 0, 0, 10]);
+    timed_request(&mut w, DAY_MS + 3_600_000, [10, 0, 0, 0]);
+    w.settle_idle();
+    assert_eq!(w.drain()[0].wake_ups, Some(vec![]));
+    w.note_time(Some(DAY_MS + 7_200_000));
+    timed_request(&mut w, DAY_MS + 7_200_001, [10, 0, 0, 0]);
+    w.close();
+    assert_eq!(
+        json!(w.drain()[0].wake_ups),
+        json!([["unknown", "model", [1, 10, 0, 0, 0]]])
+    );
+}
+
+#[test]
+fn wake_survives_compaction_and_restore() {
+    for size in [None, Some(15)] {
+        let mut w = Window::file_start();
+        timed_request(&mut w, 1, [0, 0, 0, 10]);
+        w.arrived(WakeReason::User);
+        w.compacted(size, Some(3_600_000));
+        w.drain();
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        w.arrived(WakeReason::OtherSession);
+        timed_request(&mut w, 3_600_002, [4, 3, 2, 1]);
+        w.arrived(WakeReason::User);
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        w.settle_idle();
+        timed_request(&mut w, 7_200_003, [1, 2, 3, 4]);
+        w.close();
+        assert_eq!(
+            json!(w.drain()[0].wake_ups),
+            json!([
+                ["user", "model", [1, 1, 2, 3, 4]],
+                ["several", "model", [1, 4, 3, 2, 1]]
+            ])
+        );
+    }
+}
+
+#[test]
+fn wake_uses_final_usage_time_and_day_even_when_the_clock_is_capped() {
+    let mut w = Window::file_start();
+    timed_request(&mut w, DAY_MS - 3_600_000, [1; 4]);
+    timed_request(&mut w, DAY_MS - 1, [1; 4]);
+    w.recharged(Charge {
+        at: Some(DAY_MS + 1),
+        types: [2, 3, 4, 5],
+        ..Default::default()
+    });
+    w.limit_day(1);
+    timed_request(&mut w, 3 * DAY_MS, [10, 0, 0, 4]);
+    timed_request(&mut w, 4 * DAY_MS, [10, 0, 0, 4]);
+    w.close();
+    let days = w.drain();
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0].wake_ups, Some(vec![]));
+    assert_eq!(days[1].day, 1);
+    assert_eq!(
+        json!(days[1].wake_ups),
+        json!([["unknown", "model", [3, 22, 3, 4, 13]]])
+    );
+}
+
+#[test]
+fn old_clock_or_ambiguous_reply_withholds_the_day_then_recovers() {
+    for missing in ["old", "refused", "cancelled", "undated"] {
+        let mut w = Window::file_start();
+        timed_request(&mut w, 1, [1; 4]);
+        w.settle_idle();
+        w.drain();
+        if missing == "old" {
+            let mut saved = json!(w);
+            saved.as_object_mut().unwrap().remove("wake");
+            w = serde_json::from_value(saved).unwrap();
+        } else if missing == "refused" {
+            w.reply_starts(Some(4_000_000), None);
+            w.measured(Usage::default());
+        } else {
+            timed_request(&mut w, 4_000_000, [1; 4]);
+            w.recharged(Charge {
+                at: (missing == "cancelled").then_some(4_000_001),
+                types: if missing == "cancelled" {
+                    [0; 4]
+                } else {
+                    [2; 4]
+                },
+                ..Default::default()
+            });
+        }
+        timed_request(&mut w, 6_000_000, [2; 4]);
+        w.settle_idle();
+        let mut day = w.drain().remove(0);
+        assert!(day.wake_ups.is_none(), "{missing}");
+        timed_request(&mut w, 11_000_000, [3; 4]);
+        timed_request(&mut w, DAY_MS, [4; 4]);
+        w.close();
+        let more = w.drain();
+        day.merge(&more[0]);
+        assert!(day.wake_ups.is_none());
+        assert_eq!(
+            json!(more[1].wake_ups),
+            json!([["unknown", "model", [1, 4, 4, 4, 4]]])
+        );
+    }
+}

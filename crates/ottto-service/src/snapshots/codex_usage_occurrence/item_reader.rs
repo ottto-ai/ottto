@@ -88,11 +88,17 @@ impl CodexCharged {
         }
     }
 
-    pub(crate) fn bills(&mut self, payload: Value, session: &str) -> bool {
+    #[cfg(test)]
+    fn bills(&mut self, payload: Value, session: &str) -> bool {
+        self.admission(payload, session).0
+    }
+
+    /// Whether this request is charged and whether the sequence is continuous.
+    pub(crate) fn admission(&mut self, payload: Value, session: &str) -> (bool, bool) {
         let mut line = Value::Null;
         line["payload"] = payload;
         let Some(native) = native_record(&line, Some(session)) else {
-            return false;
+            return (false, false);
         };
         // Coverage advances even for a record outside the bound turn.
         let mut reducer = OccurrenceReducer {
@@ -111,16 +117,23 @@ impl CodexCharged {
         self.covered = reducer
             .epoch
             .map(|e| (e.base, e.hwm, e.first_id, e.contiguous));
+        let repeated = reducer.counters.native_restated != 0;
         let Some(id) = native.turn_id.filter(|id| valid(id)) else {
-            return false;
+            return (false, repeated);
         };
         // Counting may begin inside a turn. Only the first native can bind it.
         match &self.turn {
             Turn::Unknown => self.turn = Turn::Open(id),
             Turn::Open(open) if *open == id => {}
-            _ => return false,
+            _ => return (false, repeated),
         }
-        counted == native.usage && counted[..5].iter().any(|&n| n != 0)
+        let charged = counted == native.usage && counted[..5].iter().any(|&n| n != 0);
+        let continuous = repeated
+            || (charged
+                && reducer.counters.native_chain_gap == 0
+                && reducer.counters.native_chain_overlap == 0
+                && reducer.counters.native_epoch_reset == 0);
+        (charged, continuous)
     }
 }
 

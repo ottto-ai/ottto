@@ -192,7 +192,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         return;
     }
     let Ok(text) = std::str::from_utf8(line) else {
-        out.stats.bad_lines += 1;
+        out.bad_line(state);
         return;
     };
     let text = text.trim();
@@ -201,18 +201,18 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
     if !text.starts_with('{') {
         if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-            out.stats.bad_lines += 1;
+            out.bad_line(state);
         }
         return;
     }
     let owned: Option<String>;
     let Some(view) = decode_view!(text, owned, CodexLine) else {
-        out.stats.bad_lines += 1;
+        out.bad_line(state);
         return;
     };
     out.stats.lines += 1;
     let ts = line_timestamp(view.timestamp, view.ts);
-    if out.before_import(ts) {
+    if out.before_import(state, ts) {
         return;
     }
     let ts_secs = ts.map(|ts| ts.unix_timestamp());
@@ -252,6 +252,12 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         return;
     }
     let Some(payload) = payload else {
+        let copied = is_copied(state.copied, view.ordinal);
+        if line_type.as_deref() == Some("token_usage_record")
+            && let Some(w) = out.counter(state, copied)
+        {
+            w.lost_interval();
+        }
         return;
     };
     if state.copied == CopiedMode::UntilTrigger
@@ -639,15 +645,21 @@ fn is_copied(mode: CopiedMode, ordinal: Raw) -> bool {
 /// Read the measurement even when the daily reader skips the line by prefix.
 fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     let Ok(text) = std::str::from_utf8(line) else {
+        if let Some(w) = out.counter(state, false) {
+            w.lost_interval();
+        }
         return;
     };
     let owned: Option<String>;
     let Some(view) = decode_view!(text, owned, CodexLine) else {
+        if let Some(w) = out.counter(state, false) {
+            w.lost_interval();
+        }
         return;
     };
     let copied = is_copied(state.copied, view.ordinal);
     let ts = line_timestamp(view.timestamp, view.ts);
-    if out.before_import(ts) {
+    if out.before_import(state, ts) {
         return;
     }
     let ts_ms = ts.and_then(line_timestamp_ms);
@@ -661,8 +673,11 @@ fn measure(out: &LineSink, state: &mut ParseState, copied: bool, ts_ms: Option<i
     if let Some(w) = r.window.as_deref_mut() {
         w.note_time(ts_ms);
     }
-    let Some(value) = payload.value() else { return };
+    let value = payload.value().unwrap_or(Value::Null);
     let Some(usage) = value.get("usage").and_then(Value::as_object) else {
+        if let Some(w) = r.window.as_deref_mut() {
+            w.lost_interval();
+        }
         return;
     };
     let number = |key: &str| usage.get(key).and_then(Value::as_u64);
@@ -672,7 +687,7 @@ fn measure(out: &LineSink, state: &mut ParseState, copied: bool, ts_ms: Option<i
     let read = number("cached_input_tokens").unwrap_or(0);
     let written = number("cache_write_input_tokens").unwrap_or(0);
     let coverage = r.codex_charges();
-    let charged = coverage.bills(value, &state.session);
+    let (charged, continuous) = coverage.admission(value, &state.session);
     if coverage.is_empty() {
         r.codex_charged = None;
     }
@@ -694,7 +709,13 @@ fn measure(out: &LineSink, state: &mut ParseState, copied: bool, ts_ms: Option<i
                 done: true,
             }
         });
-        reply(w, ts_ms, r.next_model.as_deref()).measured_with_charge(
+        let w = reply(w, ts_ms, r.next_model.as_deref());
+        if !continuous {
+            w.lost_interval();
+        } else if !charged {
+            w.repeated();
+        }
+        w.measured_with_charge(
             Usage {
                 input,
                 output,

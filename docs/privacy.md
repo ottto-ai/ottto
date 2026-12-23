@@ -478,6 +478,13 @@ registered folder when the server requests it. Delivery metadata includes
 capture time, contract and software versions, generation, starting byte offset,
 revision, piece numbers and whether names were withheld.
 
+For Claude Code and Codex, `wake_ups` gives daily counts of requests more
+than an hour apart in the same file and their input tokens by type. It groups
+them by checked model ID and what arrived before the request. The labels are
+`other_session`, `user`, `background_command`, `scheduled` (reserved), `several`
+and `unknown`. Codex uses only `unknown`. These totals include no request
+times, command text or message, task or session IDs.
+
 For Claude Code, daily counts can include cache change types, reply counts
 and reported missed input tokens, with each reply counted once per file by
 the same reply key that usage counting uses. If the first qualifying reason
