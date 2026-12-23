@@ -260,3 +260,35 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
         }
     }
 }
+
+fn closed_day(r: &mut Record) {
+    r.window = None;
+    r.generation = 41;
+    r.units.insert(10, (7, rows(1, 1)));
+}
+
+#[test]
+fn older_same_day_hint_cannot_enable_token_types() {
+    let mut legacy = Example::new(closed_day);
+    legacy.run(false);
+    let mut e = Example::new(closed_day);
+    let t = e.index.gate.current.at;
+    let mut h = hint("a", 12);
+    h.at = t + 2;
+    e.index.gate = refresh_at(&e.dir, SOURCE, t, h);
+    let path = install_path(&e.dir, SOURCE.label());
+    let saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
+    assert_eq!(saved.gate.current.at, t);
+    assert_eq!(e.index.gate.latest["a"], t + 2);
+    let live = e.relay.live.as_mut().unwrap();
+    live.at = t + 1;
+    live.token_types = true;
+    // Leave the day owed for a later hint.
+    e.relay.replies.push_back(json!({"accepted":false}));
+    e.run(false);
+    assert_eq!(e.relay.last_body, legacy.relay.last_body);
+    e.relay.live.as_mut().unwrap().at = t + 3;
+    e.run(false);
+    let row = &e.relay.bodies[1]["units"][0]["rows"][0];
+    assert_eq!(row.as_array().unwrap().len(), 22);
+}

@@ -2274,6 +2274,11 @@ pub(super) fn send(
         stats.count("fenced", 1);
         return None;
     }
+    // A same-day hint can be newer in the pass than in the install record.
+    gate.current.token_types &= pass
+        .latest
+        .get(&gate.current.destination)
+        .is_none_or(|&at| gate.current.at >= at);
     let build =
         ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
     let folders = if gate.current.folders {
