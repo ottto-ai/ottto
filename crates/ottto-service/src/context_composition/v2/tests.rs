@@ -857,6 +857,7 @@ impl Env {
             policy: crate::snapshots::SnapshotUploadPolicy::default(),
             details_enabled: false,
             names_withheld: false,
+            start: None,
         });
         fs::create_dir_all(&self.root).unwrap();
         run_source(&mut run, source, from_ref(&self.root), target, None)
@@ -3164,6 +3165,7 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
             policy,
             details_enabled: false,
             names_withheld: false,
+            start: None,
         };
         let (request, _) =
             super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
@@ -3349,6 +3351,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
+        start: None,
     };
     let (request, dropped) =
         super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
@@ -4609,6 +4612,7 @@ mod fixture_readings;
 mod full_reads;
 mod line_reads;
 mod runs;
+mod send_check;
 mod upload_policy_tests;
 
 mod counting;
