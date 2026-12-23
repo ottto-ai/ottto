@@ -669,6 +669,12 @@ fn a_call_from_before_a_start_date_names_no_later_result() {
     let body = folder.pass(2).expect("the result counts");
     assert_ne!(rows(&body, "daily_aggregates").len(), 0);
     assert!(!body.to_string().contains(OFF), "{body}");
+    // The pass line counts it.
+    assert!(
+        folder.last.contains("\"results_unnamed\": 1"),
+        "{}",
+        folder.last
+    );
     folder.env.cleanup();
 }
 

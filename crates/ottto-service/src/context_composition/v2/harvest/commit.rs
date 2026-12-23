@@ -882,6 +882,11 @@ pub(super) fn run_source_inner(
         stats.full_read_backlog_bytes += present.get(key).map_or(pin.size, |file| file.size);
     }
 
+    // For the pass line: results kept without their names.
+    let unnamed = stats.lines.unnamed_results as usize;
+    if unnamed > 0 {
+        stats.count("results_unnamed", unnamed);
+    }
     if let Some(target) = target.as_mut() {
         if target.names_unknown() {
             stats.count("uploads_wait_labels_time", 1);

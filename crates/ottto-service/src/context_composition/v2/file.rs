@@ -51,6 +51,9 @@ pub(super) struct LineStats {
     /// File names left out of the totals: not display-safe (the tokens
     /// still count, under no file).
     pub(super) unnamed_files: u64,
+    /// Tool results counted without their names: read in a later pass than
+    /// their call, or on another day, while names have to belong to a day.
+    pub(super) unnamed_results: u64,
     /// Codex `web_search_end` events inside an open call: the call's output
     /// holds the search, so it counts once, there.
     pub(super) web_search_in_call: u64,
@@ -360,6 +363,7 @@ impl LineSink<'_> {
             return;
         }
         if !named {
+            self.stats.unnamed_results += 1;
             self.sink.unnamed_tool(day, &state.session);
             return;
         }
