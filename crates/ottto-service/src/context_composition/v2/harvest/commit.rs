@@ -1524,6 +1524,7 @@ fn read_file(
     let mut out = LineSink {
         history_cutoff: item.found.history.map(|(_, since)| since),
         replay: Default::default(),
+        place: None,
         replay_seed: (index.gate.counting() && !state.counts.is_empty())
             .then_some((&file, &mut stats.bytes_head)),
         sink: super::aggregate::Sink {

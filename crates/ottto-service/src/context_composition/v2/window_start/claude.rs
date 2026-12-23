@@ -20,6 +20,7 @@
 use super::super::aggregate::stable_hash;
 use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
+use super::saved::Origin;
 use super::{checked_name, Group, Key, Kind, Parts, Places};
 use crate::composition_kinds::shell::normalize_path;
 use crate::composition_kinds::{
@@ -28,7 +29,7 @@ use crate::composition_kinds::{
 use crate::context_composition::image_size::ImageRule;
 use crate::start_token_meter::count_claude;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use Group::{ConversationKept, FixedFront, Summary, YourSetup};
 
@@ -65,7 +66,7 @@ const INSTRUCTIONS_PREFIX: &str = "<system-reminder>\nCodebase and user instruct
 const CONTINUED_PREFIX: &str = "This session is being continued";
 
 /// Attachments whose fields cut their text, in `Waiting::latest` order.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Att {
     Instructions,
     Nested,
@@ -92,36 +93,42 @@ enum Section {
 }
 
 /// Where a line is in its file, to read it again at the reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in super::super) struct At {
     pub(in super::super) offset: u64,
     pub(in super::super) len: u64,
 }
 
 /// A text the start may carry, known by the hash of its trimmed text.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum Seen {
     /// A user record's own text, with the classifier's part.
-    Typed(Part),
+    Typed(#[serde(with = "super::item")] Part),
     Summary,
     /// An attachment's rendering. One with fields the cut needs is read again.
-    Rendered(Part, Option<(Att, At)>),
+    Rendered(#[serde(with = "super::item")] Part, Option<(Att, At)>),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Waiting {
     compacted: bool,
-    requests: HashMap<u64, At>,
-    bodies: HashMap<u64, At>,
-    texts: HashMap<u64, Seen>,
+    /// A line that names something was read without consent for names.
+    unnamed: bool,
+    requests: BTreeMap<u64, At>,
+    bodies: BTreeMap<u64, At>,
+    texts: BTreeMap<u64, Seen>,
     /// The latest attachment of each kind with fields, for system text.
     latest: [Option<At>; ATTACHMENTS.len()],
 }
 
-/// One file's index. The reader passes only the lines it owns.
-#[derive(Default)]
+/// One file's index: hashes and places, never a text or a name. The reader
+/// passes only the lines it owns.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(in super::super) struct Starts {
-    shapes: HashMap<u64, At>,
+    /// With each shape, whether its line may name its tools.
+    shapes: BTreeMap<u64, (At, bool)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     waiting: Option<Waiting>,
 }
 
@@ -239,11 +246,30 @@ impl Starts {
         });
     }
 
-    /// Each owned line once, in file order, with its place.
-    pub(in super::super) fn line(&mut self, at: At, text: &str, ctx: &LineCtx) {
-        if self.waiting.is_none() && !text.contains("\"api-request-shape\"") {
-            return;
-        }
+    pub(super) fn waiting(&self) -> Option<Origin> {
+        self.waiting
+            .as_ref()
+            .map(|waiting| match waiting.compacted {
+                true => Origin::AfterCompaction,
+                false => Origin::SessionStart,
+            })
+    }
+
+    pub(super) fn discard_waiting(&mut self) -> bool {
+        self.waiting.take().is_some()
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let waiting = self.waiting.as_ref().map_or(0, |waiting| {
+            (waiting.requests.len() + waiting.bodies.len()) * size_of::<(u64, At)>()
+                + waiting.texts.len() * size_of::<(u64, Seen)>()
+        });
+        self.shapes.len() * size_of::<(u64, (At, bool))>() + waiting
+    }
+
+    /// Each owned line once, in file order, with its place and whether its
+    /// time allows names.
+    pub(in super::super) fn line(&mut self, at: At, text: &str, ctx: &LineCtx, labels: bool) {
         let owned: Option<String>;
         let Some(line) = decode_view!(text, owned, LogLine) else {
             return;
@@ -258,12 +284,14 @@ impl Starts {
         };
         let field = field.str().map(|value| key(&value));
         if let Some(hash) = field.filter(|_| kind == "api-request-shape") {
-            self.shapes.insert(hash, at);
+            self.shapes.insert(hash, (at, labels));
             return;
         }
         let Some(waiting) = &mut self.waiting else {
             return;
         };
+        // A body has no time of its own; the request that sends it does.
+        waiting.unnamed |= !labels && matches!(kind, "api-request" | "attachment");
         match (kind, field) {
             ("api-request-blob", Some(hash)) => {
                 waiting.bodies.insert(hash, at);
@@ -292,6 +320,7 @@ impl Starts {
             reply,
             read,
             parts: Parts::default(),
+            labels: false,
         };
         walk.request(&self.shapes)?;
         walk.parts.fit(reply.measured_input, true)
@@ -357,10 +386,12 @@ struct Walk<'w, R> {
     reply: &'w Reply<'w>,
     read: R,
     parts: Parts,
+    /// Every line that names something here was read with consent.
+    labels: bool,
 }
 
 impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
-    fn request(&mut self, shapes: &HashMap<u64, At>) -> Option<()> {
+    fn request(&mut self, shapes: &BTreeMap<u64, (At, bool)>) -> Option<()> {
         let id = self.reply.request;
         let text = (self.read)(*self.waiting.requests.get(&key(id))?)?;
         let owned: Option<String>;
@@ -373,7 +404,9 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
             return None;
         }
         let shape_hash = line.shape_hash.str()?;
-        let text = (self.read)(*shapes.get(&key(&shape_hash))?)?;
+        let &(at, named) = shapes.get(&key(&shape_hash))?;
+        self.labels = self.reply.labels && named && !self.waiting.unnamed;
+        let text = (self.read)(at)?;
         let owned: Option<String>;
         let shape = decode_view!(&text, owned, LogLine)?;
         if shape.kind.str()? != "api-request-shape" || shape.shape_hash.str()? != shape_hash {
@@ -437,7 +470,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
         } else {
             FixedFront
         };
-        let label = self.reply.labels.then(|| loaded_name(&name, true));
+        let label = self.labels.then(|| loaded_name(&name, true));
         self.weigh(Key::Start(group, Kind::ToolFull, label), text)?;
         self.push(SYSTEM, TOOL_TOKENS);
         Some(())
@@ -680,7 +713,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
     /// As Session start names it: a plain path inside the session's
     /// folder, else no name.
     fn path_name(&self, path: &Value) -> Option<Box<str>> {
-        if !self.reply.labels {
+        if !self.labels {
             return None;
         }
         let (_, plain) = normalize_path(path.as_str()?, self.reply.ctx.cwd, true)?;
@@ -690,13 +723,13 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
     /// One part per listed line; a run of one MCP server's lines is one
     /// part. Lines that name nothing are `other`.
     fn list(&mut self, att: Att, text: &str, fields: &Value) -> Option<()> {
-        let labels = self.reply.labels;
+        let labels = self.labels;
         let names_field = if att == Att::Agents {
             "addedTypes"
         } else {
             "addedNames"
         };
-        let added: HashMap<&str, &str> = strs(fields, "addedLines")
+        let added: BTreeMap<&str, &str> = strs(fields, "addedLines")
             .into_iter()
             .zip(strs(fields, names_field))
             .collect();
@@ -778,7 +811,7 @@ impl<R: FnMut(At) -> Option<String>> Walk<'_, R> {
             if at < from {
                 continue;
             }
-            let name = checked_name(name, self.reply.labels);
+            let name = checked_name(name, self.labels);
             ends.extend([
                 (OTHER, at),
                 (Key::Start(YourSetup, Kind::ServerInstructions, name), end),

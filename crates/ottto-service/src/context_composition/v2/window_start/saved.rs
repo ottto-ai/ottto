@@ -1,5 +1,6 @@
 //! File-owned evidence until the first measurement and places shared across days.
 use super::super::{decode::Raw, window_upload::model_id_ok};
+use super::claude::{At, Reply, Starts};
 use super::codex::{usage_digest, Input, Pending};
 use super::Places;
 use crate::context_counter::{Day, DaySums, Model, Window};
@@ -30,6 +31,9 @@ pub(in super::super) struct Saved {
     // Match a compaction even when its receipt was on the previous page.
     #[serde(skip_serializing_if = "Option::is_none")]
     previous: Option<[u8; 32]>,
+    // Claude Code logs what a start is made of; Codex starts use `pending`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude: Option<Box<Starts>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) windows: BTreeMap<i64, Start>,
 }
@@ -44,13 +48,20 @@ impl std::fmt::Debug for Saved {
 
 impl Saved {
     pub(in super::super) fn is_empty(&self) -> bool {
-        self.pending.is_none() && self.previous.is_none() && self.windows.is_empty()
+        self.pending.is_none()
+            && self.previous.is_none()
+            && self.claude.is_none()
+            && self.windows.is_empty()
     }
 
     pub(in super::super) fn heap_bytes(&self) -> usize {
         self.pending
             .as_deref()
             .map_or(0, |p| std::mem::size_of_val(p) + p.1.parts.heap_bytes())
+            + self
+                .claude
+                .as_deref()
+                .map_or(0, |c| std::mem::size_of_val(c) + c.heap_bytes())
             + self
                 .windows
                 .values()
@@ -89,7 +100,8 @@ impl Saved {
     }
 
     pub(in super::super) fn discard_pending(&mut self) -> bool {
-        let changed = self.previous.is_some() || self.pending.is_some();
+        let waited = self.claude.as_mut().is_some_and(|c| c.discard_waiting());
+        let changed = waited || self.previous.is_some() || self.pending.is_some();
         self.previous = None;
         self.pending = None;
         changed
@@ -115,18 +127,61 @@ impl Saved {
             return;
         };
         let (origin, pending) = *pending;
-        if let Some(places) = pending.finish(input) {
-            let model = window.model().filter(|id| model_id_ok(id)).map(Into::into);
-            self.windows.insert(
-                window.start_ms(),
-                Start {
-                    origin,
-                    places,
-                    day: None,
-                    model,
-                },
-            );
+        self.divided(window, origin, pending.finish(input));
+    }
+
+    fn divided(&mut self, window: &Window, origin: Origin, places: Option<Places>) {
+        let Some(places) = places else { return };
+        let model = window.model().filter(|id| model_id_ok(id)).map(Into::into);
+        self.windows.insert(
+            window.start_ms(),
+            Start {
+                origin,
+                places,
+                day: None,
+                model,
+            },
+        );
+    }
+
+    /// Whether a Claude Code line of this type can matter now.
+    pub(in super::super) fn reads_line(&self, kind: &str) -> bool {
+        let waiting = || self.claude.as_ref().is_some_and(|c| c.waiting().is_some());
+        match kind {
+            "api-request-shape" => true,
+            "api-request" | "api-request-blob" | "attachment" | "user" => waiting(),
+            _ => false,
         }
+    }
+
+    /// The Claude Code index, made at the file's first use of it.
+    pub(in super::super) fn claude(&mut self) -> &mut Starts {
+        self.claude.get_or_insert_default()
+    }
+
+    /// A Claude Code reply. The first measured one divides its window; a
+    /// window already past its first request stays undivided.
+    pub(in super::super) fn replied(
+        &mut self,
+        window: &Window,
+        mut reply: Reply,
+        read: impl FnMut(At) -> Option<String>,
+    ) {
+        let Some(starts) = &mut self.claude else {
+            return;
+        };
+        let Some(origin) = starts.waiting() else {
+            return;
+        };
+        let Some(input) = window.opening_input() else {
+            if window.past_first_request() {
+                starts.discard_waiting();
+            }
+            return;
+        };
+        reply.measured_input = input;
+        let places = starts.reply(&reply, read);
+        self.divided(window, origin, places);
     }
 
     // The first drain fixes the day after the floor. Never move it when a

@@ -33,7 +33,7 @@ impl File {
             };
             self.bytes.extend_from_slice(text.as_bytes());
             self.bytes.push(b'\n');
-            self.starts.line(at, &text, &ctx());
+            self.starts.line(at, &text, &ctx(), true);
         }
     }
 
