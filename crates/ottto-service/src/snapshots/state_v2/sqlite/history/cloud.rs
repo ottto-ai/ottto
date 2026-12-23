@@ -33,7 +33,10 @@ pub(crate) const ACK_TTL_SECONDS: i64 = 30 * 24 * 60 * 60;
 const PRUNE_PAGE: i64 = 200;
 const READ: &str = "SELECT semantic_digest, head_etag FROM cloud_task_acks WHERE scope_key=?1 AND entity_key=?2 AND expires_at_unix>?3";
 const UPSERT: &str = "INSERT INTO cloud_task_acks(scope_key,entity_key,semantic_digest,head_etag,acked_at_unix,expires_at_unix) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(scope_key,entity_key) DO UPDATE SET semantic_digest=excluded.semantic_digest, head_etag=excluded.head_etag, acked_at_unix=excluded.acked_at_unix, expires_at_unix=excluded.expires_at_unix";
-const PRUNE: &str = "DELETE FROM cloud_task_acks WHERE (scope_key,entity_key) IN (SELECT scope_key,entity_key FROM cloud_task_acks INDEXED BY cloud_task_acks_expiry WHERE expires_at_unix<=?1 LIMIT ?2)";
+// Two plain lookups: one `DELETE ... IN (SELECT ...)` leaves the outer access
+// path to the planner, and SQLite 3.55 scans the whole table for it.
+const EXPIRED: &str = "SELECT scope_key,entity_key FROM cloud_task_acks INDEXED BY cloud_task_acks_expiry WHERE expires_at_unix<=?1 LIMIT ?2";
+const FORGET: &str = "DELETE FROM cloud_task_acks WHERE scope_key=?1 AND entity_key=?2";
 const READ_STATE: &str =
     "SELECT crawl_completed_date FROM cloud_collector_state WHERE scope_key=?1";
 const WRITE_STATE: &str = "INSERT INTO cloud_collector_state(scope_key,crawl_completed_date) VALUES(?1,?2) ON CONFLICT(scope_key) DO UPDATE SET crawl_completed_date=excluded.crawl_completed_date";
@@ -114,8 +117,18 @@ impl Store {
             tx.prepare_cached(WRITE_STATE)?
                 .execute(params![&scope[..], date])?;
         }
-        tx.prepare_cached(PRUNE)?
-            .execute(params![now_unix, PRUNE_PAGE])?;
+        let expired = tx
+            .prepare_cached(EXPIRED)?
+            .query_map(params![now_unix, PRUNE_PAGE], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !expired.is_empty() {
+            let mut forget = tx.prepare_cached(FORGET)?;
+            for (scope_key, entity_key) in &expired {
+                forget.execute(params![scope_key, entity_key])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -135,5 +148,9 @@ impl Store {
 }
 
 #[cfg(test)]
-pub(crate) const QUERIES_FOR_TEST: [(&str, &str); 3] =
-    [("read", READ), ("prune", PRUNE), ("read_state", READ_STATE)];
+pub(crate) const QUERIES_FOR_TEST: [(&str, &str); 4] = [
+    ("read", READ),
+    ("expired", EXPIRED),
+    ("forget", FORGET),
+    ("read_state", READ_STATE),
+];

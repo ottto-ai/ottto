@@ -23,6 +23,10 @@ fn webpki_client_config() -> Arc<rustls::ClientConfig> {
     })
 }
 /// The policy above over `roots`. Only tests pass synthetic roots.
+#[expect(
+    deprecated,
+    reason = "rustls deprecates ring for lacking post-quantum key exchange, not for a flaw; replacing it is a separate change"
+)]
 fn client_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
     Arc::new(
         rustls::ClientConfig::builder_with_provider(
@@ -672,6 +676,7 @@ mod tests {
     }
     /// Serve `connections` loopback TLS connections with one tiny response
     /// each; report whether each connection completed a request.
+    #[expect(deprecated, reason = "same ring provider as the client above")]
     fn serve_on(
         address: &str,
         certificate: rustls::pki_types::CertificateDer<'static>,
