@@ -1120,9 +1120,7 @@ pub(super) fn begin_run_for_binding(
 fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
-    if source == Source::Codex {
-        crate::local_resource_diagnostics::start_tokens::report_composition_meter(&at);
-    }
+    crate::local_resource_diagnostics::start_tokens::report_composition_meter(&at, source.label());
     eprintln!("{}", stats.session_days(source));
     eprintln!(
         "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
@@ -1728,8 +1726,8 @@ pub(super) fn run_source(
     );
     let started = Instant::now();
     let cpu_started = thread_cpu_micros();
-    // One meter for the whole Codex pass, dropped before its report.
-    let meter = (source == Source::Codex).then(crate::start_token_meter::PassMeter::open);
+    // One counter for the whole pass, dropped before its report.
+    let meter = crate::start_token_meter::PassMeter::open();
     let mut stats = run_source_inner(run, source, roots, target, cutoff);
     drop(meter);
     finish(&mut stats, started, cpu_started);

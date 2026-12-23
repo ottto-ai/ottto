@@ -109,7 +109,11 @@ file-system hint / periodic listing → select file → read new bytes from save
   each meter has its own fixed MeterBound allowance outside the cache, at most 48 MiB
   during build and 40 MiB while held. The main process has at most two meters
   (sync lane and continuation worker). The locked composition worker has at most one,
-  built lazily for owned Codex text with window counting enabled. Each synchronous
+  built lazily for owned Codex text with window counting enabled. Claude text uses the
+  same slot for its word memory (1 MiB): whichever counter is built is dropped before the
+  other is made. In the composition worker only, one pass counter may stay built, but not
+  lent, through that pass's saves and uploads; it is dropped when the pass ends, also on an
+  error or unwind, and is never stored. Each synchronous
   file read drops its lend before save, upload, wait or return, including on a
   deadline cut, error or unwind. The o200k rank table is generated
   at build time, its token bytes stored transformed (XORed with a key of their offset), and linked as
@@ -122,7 +126,10 @@ file-system hint / periodic listing → select file → read new bytes from save
   a parked frame is this line, not PARKED_BUDGET or `heap_bound`. A count's merge scratch
   (about 28 bytes per piece byte, reserved up front) is freed after each piece, but after a
   long piece the allocator keeps and reuses it: at most about 20 MiB per meter under the 1 MiB
-  bound, with at most three meters across both processes. A piece
+  bound, with at most three meters across both processes. A count takes text up to 2 MiB,
+  so many short pieces cannot run long; a longer text keeps its length estimate. Only a
+  Codex start's own count has no whole-text bound, so a long opening keeps its exact total
+  and spans. A piece
   is merged only up to 1 MiB (about 28 MiB of scratch); a longer piece fails the count closed
   (`meter_unavailable`) before anything is reserved for it; scratch the allocator refuses
   fails it the same way (never an abort). A build or pattern failure
@@ -948,6 +955,32 @@ the existing proportions apply. Images keep their original estimates.
 Unsupported or uncountable text keeps its length with no allowance. This
 changes attribution only. Lengths, measured totals and the evidence for
 whole cells stay the same.
+
+For Claude Code, visible text shares measured growth by an estimated count
+from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
+newest, and every model uses it, also one whose name is new or unknown: only
+the split of a measured total depends on it. Each text block is counted
+alone. A tool result adds five tokens once, a prompt or a rendered addition
+four. The counter runs offline and its estimate only sets a split weight, in
+the same length unit images use. Text and method are never saved or sent. An
+open step saves that weight, as before, and uploads carry the shares made
+from it.
+Rebuilt attachment fields, documents, tool references, ToolSearch results
+and items with a text block over 2 MiB keep their previous weights. Replies still split by
+length, and session starts do not use it. New vocabularies come only from
+public ctok releases.
+
+An item enters with its length weight and its text is held in memory, at
+most 256 KiB per window with its entries, and as much for the item being
+read. `Window::split` counts held text when the step it divides landed on
+several rows. A step on one row gives that row everything, and a window's
+opening is never divided, so neither needs a count and no share changes.
+Text over the bound, and what a read still holds when it returns, is counted
+at once: held text is never saved. The rule for what is a row lives only in
+`split`. While counting, the lent slot holds the counts of up to 32K words
+and texts between words (1 MiB), for one pass. Longer words, and any that
+find no free place, are counted each time. A 2 MiB block that needs Unicode
+normalization can take up to 30 MiB of scratch until its count ends.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through

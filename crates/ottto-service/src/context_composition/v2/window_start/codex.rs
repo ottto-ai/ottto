@@ -66,7 +66,7 @@ impl Pending {
         if let Some(text) = base_instructions(meta) {
             start.expected_base = Some(codex_system_digest(text));
             if codex_metadata_tested(meta) {
-                start.fallback = start_token_meter::count(text);
+                start.fallback = start_token_meter::count_start(text);
             }
         }
         Some(start)
@@ -256,7 +256,7 @@ impl Pending {
                 _ if installed => Key::Start(ConversationKept, "kept_messages", None),
                 _ => Key::Item(Part::ByAgent),
             };
-            self.parts.push(key, start_token_meter::count(&text)?);
+            self.parts.push(key, start_token_meter::count_start(&text)?);
         }
         visible.then_some(())
     }
@@ -307,7 +307,7 @@ impl Pending {
             _ if label.starts_with("generic.developer") || label.starts_with("tools.") => OTHER,
             _ => SYSTEM,
         };
-        self.parts.push(key, start_token_meter::count(text)?);
+        self.parts.push(key, start_token_meter::count_start(text)?);
         Some(())
     }
 

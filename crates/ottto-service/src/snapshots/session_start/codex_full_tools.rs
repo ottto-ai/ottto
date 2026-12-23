@@ -94,7 +94,7 @@ impl OpeningTools {
             namespace.render(&mut text, policy(is_mcp, mcp_count))?;
             let framing = namespace_fee(is_mcp, seen_mcp == 0);
             seen_mcp += usize::from(is_mcp);
-            let count = crate::start_token_meter::count(&text)?.checked_add(framing)?;
+            let count = super::start_token_meter::count_start(&text)?.checked_add(framing)?;
             total = total.checked_add(count)?;
             counts.push(count);
         }

@@ -2258,7 +2258,7 @@ fn open_codex_tokens(meta: &Value, fork: bool) -> codex_tokens::Provisional {
     open.counting = open.reason.is_none() && !fork;
     if let Some(text) = base_instructions(meta) {
         let tokens = if open.counting {
-            let tokens = crate::start_token_meter::count(text);
+            let tokens = start_token_meter::count_start(text);
             if tokens.is_none() {
                 open.meter_failed = true;
                 open.counting = false;
@@ -2331,7 +2331,7 @@ fn count_codex_block(
         }
         open.logged_copies = open.logged_copies.saturating_add(1);
         let tokens = if open.counting {
-            crate::start_token_meter::count(text)
+            start_token_meter::count_start(text)
         } else {
             None
         };
@@ -2358,7 +2358,7 @@ fn count_codex_block(
         .collect();
     rows.sort_unstable_by_key(|(span, _)| span.start);
     let spans: Vec<_> = rows.iter().map(|(span, _)| span.clone()).collect();
-    match crate::start_token_meter::count_within(text, &spans)
+    match start_token_meter::count_start_within(text, &spans)
         .and_then(|(tokens, within)| Some((open.parts[part].checked_add(tokens)?, within)))
     {
         Some((total, within)) => {

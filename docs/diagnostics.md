@@ -314,13 +314,15 @@ pass:
   boundary (`alive_at_boundary`, report-only: the continuation worker may hold
   its own), pieces over the 1 MiB merge bound (`piece_over_bound`), merge
   scratch the allocator refused (`alloc_failed`; the count fails closed, never
-  an abort), the longest pre-tokenizer piece a count saw in bytes
+  an abort), texts over the 2 MiB whole-text bound (`text_over_bound`; a Codex
+  start's own count has none), the longest pre-tokenizer piece a count saw in bytes
   (`longest_piece_bytes`, a refused piece included), and the process's
   `alive_high_water`.
 
 The separate composition worker reports one `context_composition_meter` line
-per Codex pass in the service error log. Sum `builds` by the UTC date of
-`at` for daily builds. The line includes total native build time in
+per Codex or Claude Code pass (`source`) in the service error log. For Claude
+Code a build is the 1 MiB word memory of its counter, made on the pass's first
+count. Sum `builds` by the UTC date of `at` for daily builds. The line includes total native build time in
 `build_ms`, `drops`, `build_failed`, `alive_high_water`, `lent_at_boundary`
 and `alive_at_boundary`. The peak should be at most one, with both boundary
 counts zero. The main process reports its own peak separately.
@@ -328,7 +330,8 @@ counts zero. The main process reports its own peak separately.
 The same line reports total milliseconds holding built meters (`held_ms`).
 It counts overflows (`count_failed`), caught counting panics (`panicked`),
 calls without a lend (`out_of_scope`), pieces exceeding the merge limit
-(`piece_over_bound`) and refused scratch allocations (`alloc_failed`).
+(`piece_over_bound`), refused scratch allocations (`alloc_failed`) and texts
+over the 2 MiB whole-text bound (`text_over_bound`).
 A single failed build can leave multiple items using length for the rest of a read.
 
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
