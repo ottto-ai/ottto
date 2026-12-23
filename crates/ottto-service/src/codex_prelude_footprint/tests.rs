@@ -1725,6 +1725,10 @@ fn login_fields_on_the_prelude_wire() {
         })
     };
     let contract = json!("codex_footprint_login.v1");
+    assert!(serde_json::to_value(&base)
+        .unwrap()
+        .get("root_agents_md_bytes")
+        .is_none());
     for (version, labels, enabled) in [
         (Value::Null, true, false),
         (json!(true), true, false),
@@ -1767,6 +1771,7 @@ fn login_fields_on_the_prelude_wire() {
         expected["fallback_reads_claude_md"] = json!(true);
         expected["root_claude_md_bytes"] =
             json!({"CLAUDE.md":4,".claude/CLAUDE.md":6,"CLAUDE.local.md":0});
+        expected["root_agents_md_bytes"] = json!({"AGENTS.md":0,"AGENTS.override.md":0});
         if labels {
             expected["home_label"] = json!(format!("~/{slot}/home"));
             expected["account_identifier_hash"] = json!("b".repeat(64));
@@ -1830,6 +1835,7 @@ fn login_facts_require_an_unambiguous_home_and_matching_project() {
     )
     .unwrap();
     fs::write(project.join("CLAUDE.md"), "abc").unwrap();
+    fs::write(project.join("AGENTS.override.md"), "override").unwrap();
     fs::write(other.join("CLAUDE.md"), "unrelated").unwrap();
     let folders = codex_folders(
         &home,
@@ -1877,18 +1883,35 @@ fn login_facts_require_an_unambiguous_home_and_matching_project() {
             })
             .unwrap()
         };
-        let mut request = build(Some(login::Capture {
-            folders: &folders,
-            labels: false,
-            shared_root,
-        }));
+        let capture = || {
+            build(Some(login::Capture {
+                folders: &folders,
+                labels: false,
+                shared_root,
+            }))
+        };
+        let mut request = capture();
         let facts = request.codex_login.take();
         assert_eq!(facts.is_some(), expected);
         if expected {
+            let mut wire = serde_json::to_value(facts).unwrap();
+            assert_eq!(wire["root_claude_md_bytes"]["CLAUDE.md"], 3);
             assert_eq!(
-                serde_json::to_value(facts).unwrap()["root_claude_md_bytes"]["CLAUDE.md"],
-                3
+                wire["root_agents_md_bytes"],
+                json!({"AGENTS.md":0,"AGENTS.override.md":8})
             );
+            let agents = project.join("AGENTS.md");
+            for linked in [false, true] {
+                if linked {
+                    symlink("CLAUDE.md", &agents).unwrap();
+                    wire.as_object_mut().unwrap().remove("root_agents_md_bytes");
+                } else {
+                    fs::write(&agents, "rules").unwrap();
+                    wire["root_agents_md_bytes"]["AGENTS.md"] = json!(5);
+                }
+                assert_eq!(serde_json::to_value(capture().codex_login).unwrap(), wire);
+                fs::remove_file(&agents).unwrap();
+            }
         }
         assert_eq!(request, build(None));
     }

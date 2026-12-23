@@ -22,6 +22,8 @@ pub(crate) struct LoginFacts {
     fallback_reads_claude_md: bool,
     root_claude_md_bytes: BTreeMap<&'static str, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    root_agents_md_bytes: Option<BTreeMap<&'static str, u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     home_label: Option<String>,
     #[serde(flatten)]
     pair: Option<Pair>,
@@ -73,6 +75,11 @@ impl Capture<'_> {
             config_root_id: folder.id.clone(),
             fallback_reads_claude_md: fallback,
             root_claude_md_bytes: sizes,
+            // Unknown sizes suppress only this pair, leaving the login facts intact.
+            root_agents_md_bytes: super::AGENTS_FILENAMES
+                .into_iter()
+                .map(|name| size(&root.join(name)).map(|bytes| (name, bytes)))
+                .collect(),
             home_label: (labels || (self.labels && folder.kind == Kind::Confirmed))
                 .then(|| {
                     checked_home_label(codex_home, home, |word| word == folder.id)
