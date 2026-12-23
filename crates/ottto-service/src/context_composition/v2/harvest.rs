@@ -931,9 +931,11 @@ pub(super) fn run_for_device(
             names_withheld,
             start,
         });
+        let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
         let Some(reservation) = reservation else {
             if let Some(mut target) = target
-                && let Some(line) = recount::step(run, source, &roots, &mut target, &mut cut)
+                && let Some(line) =
+                    recount::step(run, source, &roots, &mut target, &mut cut, cutoff)
             {
                 eprintln!("{line}");
             }
@@ -941,7 +943,6 @@ pub(super) fn run_for_device(
         };
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
-        let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
         let mut stats = run_source(run, source, &roots, target, cutoff);
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);

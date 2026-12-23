@@ -1176,6 +1176,13 @@ impl Record {
         {
             return false;
         }
+        self.withhold(gate);
+        self.labels_on_since = stamp;
+        self.labels_confirmed_at = gate.labels_confirmed_at;
+        true
+    }
+
+    fn withhold(&mut self, gate: &Gate) {
         if !self.withheld {
             if let Some(window) = &mut self.window {
                 mask_window(window, gate.claude);
@@ -1186,9 +1193,6 @@ impl Record {
             self.starts.hide_names();
             self.withheld = true;
         }
-        self.labels_on_since = stamp;
-        self.labels_confirmed_at = gate.labels_confirmed_at;
-        true
     }
 
     pub(super) fn changed(&self, generation: u64) -> bool {
@@ -1203,6 +1207,7 @@ impl Record {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum FirstRead {
     Born(i64),
     Imported,
@@ -2241,7 +2246,7 @@ impl Replay {
     }
 }
 
-struct Sender<'a> {
+pub(super) struct Sender<'a> {
     gate: &'a Gate,
     build: &'a str,
     folders: Option<crate::snapshot_roots::folders::Page>,
@@ -2567,7 +2572,7 @@ impl Sender<'_> {
     }
 }
 
-struct Opened {
+pub(super) struct Opened {
     build: String,
     gate: Gate,
     source: Source,
@@ -2613,17 +2618,21 @@ impl Opened {
             .latest
             .get(&gate.current.destination)
             .is_none_or(|&at| gate.current.at >= at);
+        Some(Self::from_gate(source, gate))
+    }
+
+    pub(super) fn from_gate(source: Source, gate: Gate) -> Self {
         let build =
             ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
-        Some(Self {
+        Self {
             build,
             gate,
             source,
-        })
+        }
     }
 
     /// Capture folder assignments once for the pass.
-    fn sender(&self) -> Option<Sender<'_>> {
+    pub(super) fn sender(&self) -> Option<Sender<'_>> {
         let folders = if self.gate.current.folders {
             let (product, _) = super::harvest::source_order(0)
                 .into_iter()

@@ -1,16 +1,27 @@
 //! Per-source recount journal, independent of the pin index so it survives a rollback.
 
-use super::super::checkpoint::{read_json, write_json, Index, Pin};
+use super::super::aggregate::{Aggregate, Sink, Window};
+use super::super::checkpoint::{
+    file_identity, fingerprints, read_json, stamp, write_json, Fingerprint, Index, ParseState, Pin,
+    Stamp, COLD_AFTER_SECS,
+};
 use super::super::file::Source;
+use super::super::file::{new_parse_state_through, read_lines, Names};
+use super::super::scope::{load_manifest, scope_path, shard_id, Handed, ShardRef};
 use super::super::upload::UploadTarget;
+use super::super::upload::{ack_path, UploadAck};
 use super::super::window_upload::recount::{kept_days, swapped, valid_days};
+use super::super::window_upload::{self, next_generation, FirstRead, Opened, Sender};
 use super::super::window_upload::{absent, Gate, GENERATION_RANDOM_BITS};
 use super::super::STATE_SCHEMA;
+use super::commit::{begin_read, line_sink, ReadStart};
+use super::Mode;
 use super::{day_of, index_path, Run, SourceStats};
 use crate::context_counter::{Day, TYPE_RULES};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use std::{fs, io};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -155,7 +166,7 @@ struct Selection<'a> {
     roots: &'a [PathBuf],
     index: &'a Index,
     today: Day,
-    cut: Day,
+    cut: Option<Day>,
 }
 
 impl Selection<'_> {
@@ -277,19 +288,27 @@ impl Journal {
             }
         }
         for key in closed {
-            let entry = self.files.remove(&key).expect("listed file");
-            self.done += 1;
-            self.repaired += u64::from(entry.behind.is_some());
-            if let Some(reason) = entry.ended
-                && let Some(count) = self.left.get_mut(&reason)
-            {
-                *count -= 1;
-                if *count == 0 {
-                    self.left.remove(&reason);
-                }
-            }
+            self.close(&key);
         }
         Ok(())
+    }
+
+    fn close(&mut self, key: &str) {
+        let entry = self.files.remove(key).expect("listed file");
+        self.done += 1;
+        self.repaired += u64::from(entry.behind.is_some());
+        self.unmark(entry.ended);
+    }
+
+    fn unmark(&mut self, reason: Option<String>) {
+        if let Some(reason) = reason
+            && let Some(count) = self.left.get_mut(&reason)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.left.remove(&reason);
+            }
+        }
     }
 
     fn choose(
@@ -318,6 +337,9 @@ impl Journal {
             changed = true;
         }
         self.bound = Some(binding);
+        if pass.cut.is_none() {
+            return Ok(changed || self.files.len() != previous);
+        }
         let choosing = self.rule < TYPE_RULES;
         if choosing {
             self.rule = TYPE_RULES;
@@ -340,8 +362,6 @@ impl Journal {
         }
         let selected = self.selected.ok_or(())?;
         let expired = pass.today.saturating_sub(selected) >= MAX_WAIT_DAYS;
-        self.files
-            .retain(|_, e| e.behind.is_none_or(|day| day >= pass.cut));
         for entry in self.files.values_mut() {
             if expired && entry.ended.is_none() && entry.behind.is_none() {
                 entry.ended = Some("waited".into());
@@ -460,6 +480,7 @@ pub(in crate::context_composition::v2) fn step(
     roots: &[PathBuf],
     target: &mut UploadTarget,
     cut: &mut Option<(u64, Day)>,
+    history: Option<Stamp>,
 ) -> Option<String> {
     let mut report = Report::default();
     let mut index = read_json::<Index>(&index_path(&run.state_dir, source))
@@ -473,8 +494,13 @@ pub(in crate::context_composition::v2) fn step(
     let mut index = index?;
     index.gate = gate?;
     let path = journal_path(&run.state_dir, source);
-    let Some(range) = kept_days(&index.gate) else {
-        // A recount already under way keeps its last totals visible with the switch off.
+    let (today, cut, off) = if let Some(range) = kept_days(&index.gate) {
+        let (days, cut) = *cut.get_or_insert(range);
+        if days != range.0 {
+            return None;
+        }
+        (cut + (days as Day - 1), Some(cut), None)
+    } else {
         let Saved::Known(j) = load(&path).ok()? else {
             return None;
         };
@@ -485,21 +511,23 @@ pub(in crate::context_composition::v2) fn step(
             .bound
             .as_ref()
             .map_or(0, |b| index.gate.day(&b.destination));
-        return Some(j.line(run.now, source, day, report));
+        let Some(today) = index
+            .gate
+            .repair_day()
+            .filter(|_| j.files.values().any(|e| e.behind.is_some()))
+        else {
+            return Some(j.line(run.now, source, day, report));
+        };
+        (today, None, Some(j))
     };
-    let (days, cut) = *cut.get_or_insert(range);
-    if days != range.0 {
-        return None;
-    }
-    let today = cut + (days as Day - 1);
-    let first = first_kept_day(target, cut, today);
+    let first = first_kept_day(target, cut.unwrap_or(today), today);
     report.start_unclear = first.is_none();
     let mut blank = Journal {
         schema: SCHEMA,
         rule: TYPE_RULES,
         ..Default::default()
     };
-    let mut journal = match load(&path) {
+    let mut journal = match off.map_or_else(|| load(&path), |j| Ok(Saved::Known(j))) {
         Ok(Saved::Known(j)) if j.clean_install() => return None,
         Ok(Saved::Known(j)) => j,
         Ok(Saved::Missing) if first.is_none() => {
@@ -542,15 +570,481 @@ pub(in crate::context_composition::v2) fn step(
             today,
             cut,
         };
-        let meter = crate::start_token_meter::PassMeter::open();
-        match journal.choose(&pass, binding, &mut report) {
-            Ok(true) => {
-                let _ = journal.save_selection(&path, &mut report.stats);
+        let selected = match journal.choose(&pass, binding, &mut report) {
+            Ok(true) => journal.save_selection(&path, &mut report.stats).is_ok(),
+            Ok(false) => true,
+            Err(()) => {
+                report.stats.count("checkpoint_error", 1);
+                false
             }
-            Ok(false) => {}
-            Err(()) => report.stats.count("checkpoint_error", 1),
+        };
+        if selected && journal.files.values().any(|e| e.behind.is_some()) {
+            let repairs = Repairs {
+                run,
+                source,
+                roots,
+                today,
+                cut,
+                history,
+                path,
+            };
+            if repairs
+                .process(&mut journal, &mut index, target, &mut report)
+                .is_err()
+            {
+                report.stats.count("repair_stopped", 1);
+            }
+            run.clock.finish_source(&mut report.stats);
         }
-        drop(meter);
     }
     Some(journal.line(run.now, source, today, report))
+}
+
+const MAX_REPAIRS: u8 = 3;
+const LAST_START: Duration = Duration::from_secs(5 * 60);
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::context_composition::v2) static CRASH_AT: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::context_composition::v2) fn stop(point: &str) -> Result<(), ()> {
+    if CRASH_AT.get() == Some(point) {
+        CRASH_AT.set(None);
+        return Err(());
+    }
+    Ok(())
+}
+
+struct Repairs<'a, 'r> {
+    run: &'a Run<'r>,
+    source: Source,
+    roots: &'a [PathBuf],
+    today: Day,
+    cut: Option<Day>,
+    history: Option<Stamp>,
+    path: PathBuf,
+}
+
+struct Ready {
+    scope: String,
+    prior: ShardRef,
+    revision: u64,
+    path: PathBuf,
+    session: String,
+    identity: (u64, u64),
+    prints: (Fingerprint, Fingerprint),
+    end: u64,
+    created: i64,
+    first: FirstRead,
+    hide: bool,
+}
+
+pub(in crate::context_composition::v2) struct NewCount {
+    pub(in crate::context_composition::v2) scope: String,
+    pub(in crate::context_composition::v2) key: String,
+    pub(in crate::context_composition::v2) prior: ShardRef,
+    pub(in crate::context_composition::v2) revision: u64,
+    pub(in crate::context_composition::v2) state: ParseState,
+}
+
+enum Held {
+    Ended(&'static str),
+    Wait,
+    Again,
+}
+
+impl Ready {
+    fn verify(&self, file: &fs::File, metadata: &fs::Metadata) -> Result<(), Held> {
+        if file_identity(metadata) != self.identity
+            || metadata.len() < self.end
+            || fingerprints(file, self.end).map_err(|_| Held::Again)? != self.prints
+        {
+            return Err(Held::Ended("rewritten"));
+        }
+        Ok(())
+    }
+}
+
+impl Repairs<'_, '_> {
+    fn check(
+        &self,
+        index: &Index,
+        sender: &Sender<'_>,
+        key: &str,
+        entry: &Entry,
+        posted: Day,
+    ) -> Result<Ready, Held> {
+        let gate = &index.gate;
+        let pin = index.files.get(key).ok_or(Held::Ended("gone"))?;
+        let path = Path::new(&pin.path);
+        let id = pin.scope.as_deref().ok_or(Held::Ended("no_folder"))?;
+        if !index.scope_info.contains_key(id)
+            || !sender.resolves(path)
+            || self
+                .run
+                .roster
+                .as_ref()
+                .is_some_and(|r| !r.admits_pin(self.roots, path))
+        {
+            return Err(Held::Ended("no_folder"));
+        }
+        if pin.done || pin.quarantined || pin.restart_at_end {
+            return Err(Held::Ended("not_allowed"));
+        }
+        if pin.waiting
+            || index.quarantined_scopes.contains_key(id)
+            || index.initializing_windows.contains(id)
+            || gate.masking_due(index, id)
+        {
+            return Err(Held::Wait);
+        }
+        let metadata = fs::metadata(path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => Held::Ended("gone"),
+            _ => Held::Wait,
+        })?;
+        let first = gate.first(&metadata).ok_or(Held::Ended("not_allowed"))?;
+        let dir = &self.run.state_dir;
+        let manifest = scope_path(dir, self.source, id);
+        let mut scope = load_manifest(&manifest, self.source, id, false)
+            .map_err(|_| Held::Wait)?
+            .ok_or(Held::Wait)?;
+        let shard = shard_id(key);
+        if index.scope_generations.get(id) != Some(&scope.generation) {
+            return Err(Held::Wait);
+        }
+        scope.load_shard(&manifest, shard).map_err(|_| Held::Wait)?;
+        let cp = scope.files.get_mut(key).ok_or(Held::Wait)?;
+        if cp.path != pin.path
+            || file_identity(&metadata) != (cp.dev, cp.ino)
+            || metadata.len() < cp.offset
+        {
+            return Err(Held::Ended("rewritten"));
+        }
+        if cp.parse.counts.last().and_then(|r| r.live_in(gate)) != entry.live
+            || entry.live.is_none()
+        {
+            return Err(Held::Ended("not_allowed"));
+        }
+        if self
+            .run
+            .start_verdicts
+            .lookup(
+                self.source.label(),
+                cp.parse.session(),
+                self.run.now.unix_timestamp(),
+            )
+            .is_none()
+        {
+            return Err(Held::Wait);
+        }
+        let ack = read_json::<UploadAck>(&ack_path(dir, self.source, id))
+            .map_err(|_| Held::Wait)?
+            .unwrap_or_default();
+        let mut hide = false;
+        for record in &mut cp.parse.counts {
+            if record.live_in(gate).is_some() {
+                record.inherit_mask(&ack.windows);
+                hide |= record.hidden();
+            }
+        }
+        if entry.wait_until.is_some_and(|day| self.today < day)
+            || gate.holds_posted(cp.parse.counts.last(), posted)
+        {
+            return Err(Held::Wait);
+        }
+        Ok(Ready {
+            scope: id.into(),
+            prior: scope.shards.get(&shard).ok_or(Held::Wait)?.clone(),
+            revision: scope.generation,
+            path: path.into(),
+            session: cp.parse.session().into(),
+            identity: (cp.dev, cp.ino),
+            prints: (cp.head, cp.tail),
+            end: cp.offset,
+            created: cp.created,
+            first,
+            hide,
+        })
+    }
+
+    fn read_whole(
+        &self,
+        index: &mut Index,
+        key: &str,
+        ready: Ready,
+        posted: Day,
+        first: Day,
+    ) -> Result<NewCount, Held> {
+        let file = fs::File::open(&ready.path).map_err(|_| Held::Again)?;
+        let metadata = file.metadata().map_err(|_| Held::Again)?;
+        ready.verify(&file, &metadata)?;
+        let (mut state, mut bytes) = new_parse_state_through(
+            self.source,
+            &ready.path,
+            self.run.deadline,
+            || file.try_clone(),
+            ready.end,
+        )
+        .map_err(|_| Held::Again)?;
+        if state.session.as_ref() != ready.session.as_str() {
+            return Err(Held::Ended("rewritten"));
+        }
+        let history = match ready.first {
+            FirstRead::Imported => self.history,
+            FirstRead::Born(_) => None,
+        };
+        let revision = ready.revision;
+        begin_read(
+            self.run,
+            self.source,
+            &metadata,
+            &mut state,
+            ReadStart {
+                mode: Mode::Forward,
+                offset: 0,
+                end: ready.end,
+                first: Some(ready.first),
+                created: ready.created,
+                revision,
+            },
+            index,
+        )
+        .map_err(|_| Held::Again)?;
+        if !state.counts.last().is_some_and(|r| r.whole()) {
+            return Err(Held::Ended("not_allowed"));
+        }
+        let info = &index.scope_info[&ready.scope];
+        let mut cache = crate::composition_kinds::GitRootCache::v2();
+        let mut lines = Default::default();
+        let (base, mut agg, mut contribution) = (
+            Aggregate::default(),
+            Aggregate::default(),
+            super::super::aggregate::Contribution::default(),
+        );
+        let mut out = line_sink(
+            history,
+            Some((&file, &mut bytes)),
+            Sink {
+                base: &base,
+                agg: &mut agg,
+                contribution: &mut contribution,
+                window: Window::ending(day_of(self.run.now.date())),
+                generation: revision,
+            },
+            ready.created,
+            &mut lines,
+            Names::Resolve {
+                cache: &mut cache,
+                workspace: Path::new(&info.workspace_path),
+                repository_hash: info.identity.repository_hash.as_deref(),
+            },
+        );
+        let end = read_lines(
+            file.try_clone().map_err(|_| Held::Again)?,
+            0,
+            ready.end,
+            self.source,
+            &mut state,
+            &mut out,
+            self.run.deadline,
+        )
+        .map_err(|_| Held::Again)?;
+        if end.cut || end.offset != ready.end {
+            return Err(Held::Again);
+        }
+        let after = fs::metadata(&ready.path).map_err(|_| Held::Again)?;
+        ready.verify(&file, &after)?;
+        // Keep the ordinary reader's treatment of bad lines during a repair.
+        window_upload::finish(&mut state.counts, revision, false);
+        if index.gate.holds_posted(state.counts.last(), posted) {
+            return Err(Held::Wait);
+        }
+        let modified = stamp(&after).0;
+        if after.len() == ready.end
+            && modified > 0
+            && modified < self.run.now.unix_timestamp() - COLD_AFTER_SECS
+        {
+            window_upload::settle(&mut state.counts, revision);
+        }
+        let record = state.counts.last_mut().ok_or(Held::Again)?;
+        record.through = ready.end;
+        record.trim(first, &index.gate, ready.hide);
+        if !record.has_units() {
+            return Err(Held::Ended("nothing_in_range"));
+        }
+        Ok(NewCount {
+            key: key.into(),
+            scope: ready.scope,
+            prior: ready.prior,
+            revision,
+            state,
+        })
+    }
+}
+
+impl Journal {
+    fn end_repair(&mut self, key: &str, reason: &str, today: Day) {
+        let mut entry = self.files.remove(key).expect("listed repair");
+        self.unmark(entry.ended.replace(reason.into()));
+        *self.left.entry(reason.into()).or_default() += 1;
+        entry.behind = None;
+        if entry.watched(today) {
+            self.files.insert(key.into(), entry);
+        }
+    }
+}
+
+impl Repairs<'_, '_> {
+    fn save_index(&self, index: &Index, stats: &mut SourceStats) -> Result<(), ()> {
+        stats.state_bytes += write_json(&index_path(&self.run.state_dir, self.source), index)
+            .map_err(|_| stats.count("index_error", 1))?;
+        Ok(())
+    }
+
+    // Repeat this before each group of swaps. An intervening send can retire
+    // any marks whose old counts were already answered.
+    fn owe(&self, keys: &[String], index: &mut Index, stats: &mut SourceStats) -> Result<(), ()> {
+        for key in keys {
+            if let Some(scope) = index.files.get(key).and_then(|pin| pin.scope.clone()) {
+                index.owe(&scope, BTreeSet::from([shard_id(key)]));
+            }
+        }
+        self.save_index(index, stats)
+    }
+
+    fn process(
+        &self,
+        journal: &mut Journal,
+        index: &mut Index,
+        target: &mut UploadTarget,
+        report: &mut Report,
+    ) -> Result<(), ()> {
+        let keys = journal
+            .files
+            .iter()
+            .filter(|(_, e)| e.behind.is_some())
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        let opened = Opened::from_gate(self.source, index.gate.clone());
+        let sender = opened.sender().ok_or(())?;
+        index.last_window_ms = index
+            .last_window_ms
+            .max(journal.highest >> GENERATION_RANDOM_BITS);
+        let mut owed = false;
+        let mut swapped = false;
+        let meter = crate::start_token_meter::PassMeter::open();
+        for key in &keys {
+            let entry = &journal.files[key];
+            let Some(posted) = entry.posted_day else {
+                continue;
+            };
+            let cut = match self.cut {
+                Some(day) => day,
+                None => {
+                    let Some(days) = entry
+                        .posted_until
+                        .and_then(|day| day.checked_sub(posted))
+                        .filter(|&days| valid_days(days as u64))
+                    else {
+                        continue;
+                    };
+                    self.today - (days - 1)
+                }
+            };
+            if entry.behind < Some(cut) {
+                journal.files.remove(key);
+                journal.save_selection(&self.path, &mut report.stats)?;
+                continue;
+            }
+            if entry.tries >= MAX_REPAIRS {
+                journal.end_repair(key, "stuck", self.today);
+                journal.save_selection(&self.path, &mut report.stats)?;
+                continue;
+            }
+            if self.run.deadline.saturating_duration_since(Instant::now()) <= LAST_START {
+                break;
+            }
+            let first = first_kept_day(target, cut, self.today).ok_or(())?;
+            let result = match self.check(index, &sender, key, entry, posted) {
+                Ok(ready) => {
+                    if !owed {
+                        self.owe(&keys, index, &mut report.stats)?;
+                        owed = true;
+                        #[cfg(test)]
+                        stop("index")?;
+                    }
+                    if self.run.deadline.saturating_duration_since(Instant::now()) <= LAST_START {
+                        break;
+                    }
+                    let guard = sender
+                        .allowed(self.run, self.source, target)
+                        .ok_or_else(|| report.stats.count("fenced", 1))?;
+                    let mut clock = index.last_window_ms;
+                    let generation = next_generation(
+                        &mut clock,
+                        (self.run.now.unix_timestamp_nanos() / 1_000_000) as u64,
+                    )
+                    .ok_or(())?;
+                    let entry = journal.files.get_mut(key).ok_or(())?;
+                    entry.tries += 1;
+                    entry.r#gen = Some(generation);
+                    journal.highest = generation;
+                    journal.active = Some(key.clone());
+                    journal.save_selection(&self.path, &mut report.stats)?;
+                    drop(guard);
+                    report.tries += 1;
+                    #[cfg(test)]
+                    stop("active")?;
+                    report.reads += 1;
+                    let result = self.read_whole(index, key, ready, posted, first);
+                    if matches!(result, Err(Held::Wait)) {
+                        journal.files.get_mut(key).ok_or(())?.wait_until =
+                            Some(self.today.saturating_add(2));
+                    }
+                    index.last_window_ms = index.last_window_ms.max(clock);
+                    #[cfg(test)]
+                    stop("read")?;
+                    result
+                }
+                Err(Held::Wait) => continue,
+                Err(other) => Err(other),
+            };
+            match result {
+                Ok(new) => {
+                    sender.swap(self.run, self.source, target, new, &mut report.stats)?;
+                    journal.close(key);
+                    swapped = true;
+                }
+                Err(Held::Ended(reason)) => journal.end_repair(key, reason, self.today),
+                Err(Held::Wait | Held::Again) => {
+                    if journal.files[key].tries >= MAX_REPAIRS {
+                        journal.end_repair(key, "stuck", self.today);
+                    }
+                }
+            }
+            journal.active = None;
+            journal.save_selection(&self.path, &mut report.stats)?;
+            #[cfg(test)]
+            stop("closed")?;
+        }
+        drop(meter);
+        if swapped && Instant::now() < self.run.deadline {
+            window_upload::send(
+                self.run,
+                self.source,
+                index,
+                target,
+                &mut Handed::default(),
+                &mut report.stats,
+                Some(journal),
+            );
+            #[cfg(test)]
+            stop("sent")?;
+            self.save_index(index, &mut report.stats)?;
+        }
+        Ok(())
+    }
 }

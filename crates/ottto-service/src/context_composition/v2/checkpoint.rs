@@ -913,6 +913,22 @@ pub(super) struct StoredParse {
 }
 
 impl StoredParse {
+    pub(super) fn session(&self) -> &str {
+        &self.session
+    }
+
+    // Keep the daily totals' unfinished rows and statistics with their old contribution.
+    pub(super) fn recounted(&mut self, new: &mut ParseState) {
+        let counts = std::mem::take(&mut new.counts);
+        let mut saved = Self::from_state(new);
+        saved.counts = counts;
+        saved.open = std::mem::take(&mut self.open);
+        saved.min_ts = self.min_ts;
+        saved.copied_lines = self.copied_lines;
+        saved.own_lines = self.own_lines;
+        *self = saved;
+    }
+
     pub(super) fn carry_counts(self, state: &mut ParseState) {
         state.counts = self.counts;
         state.cache_counted = self.cache_counted;

@@ -190,7 +190,7 @@ impl Server {
             ),
             state_dir: env.state.clone(),
             now,
-            deadline: Instant::now() + Duration::from_secs(120),
+            deadline: Instant::now() + Duration::from_secs(600),
             resolver: &mut FolderResolver::default(),
             repair_left: 0,
             repair_budget: REPAIR_BYTES_PER_DAY,
@@ -203,6 +203,7 @@ impl Server {
             from_ref(&env.root),
             &mut self.target(start),
             cut,
+            None,
         )
     }
 }

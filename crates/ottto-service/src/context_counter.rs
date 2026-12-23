@@ -995,7 +995,7 @@ impl Window {
     }
 
     /// Only a new window or one started under these rules can count by type.
-    fn typed(&self) -> bool {
+    pub(crate) fn typed(&self) -> bool {
         self.requests == 0 || self.type_rules == TYPE_RULES
     }
 

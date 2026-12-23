@@ -572,7 +572,7 @@ const HEAD_LINE_GUARD: usize = 4 * 1024 * 1024;
 /// `HEAD_BYTES`), each handed to `each` until it returns false, and the bytes
 /// read.
 fn head_scan(
-    path: &Path,
+    open: impl FnOnce() -> std::io::Result<File>,
     deadline: Option<Instant>,
     byte_limit: u64,
     mut each: impl FnMut(&str) -> bool,
@@ -583,7 +583,7 @@ fn head_scan(
             "run wall cap reached",
         ));
     }
-    let file = File::open(path)?;
+    let file = open()?;
     let len = file.metadata()?.len();
     let mut reader = LineReader::with_buffer(file, 0, len.min(HEAD_BYTES).min(byte_limit), 8192)?;
     let mut lines = 0usize;
@@ -619,17 +619,17 @@ fn head_scan(
 /// The first complete lines of a transcript (bounded), for its identity,
 /// and the bytes read.
 pub(super) fn head_lines(source: Source, path: &Path) -> std::io::Result<(Vec<String>, u64)> {
-    head_lines_before(source, path, None, HEAD_BYTES)
+    head_lines_before(source, || File::open(path), None, HEAD_BYTES)
 }
 
 fn head_lines_before(
     source: Source,
-    path: &Path,
+    open: impl FnOnce() -> std::io::Result<File>,
     deadline: Option<Instant>,
     byte_limit: u64,
 ) -> std::io::Result<(Vec<String>, u64)> {
     let mut lines = Vec::new();
-    let bytes = head_scan(path, deadline, byte_limit, |text| {
+    let bytes = head_scan(open, deadline, byte_limit, |text| {
         lines.push(text.to_string());
         // Stop once the first-sight identity is complete. Large outputs
         // following a metadata row are never needed for identity.
@@ -652,30 +652,35 @@ fn head_lines_before(
 /// `head_lines`), in order and without repeats, and the bytes read.
 pub(super) fn head_cwds(path: &Path, deadline: Instant) -> std::io::Result<(Vec<String>, u64)> {
     let mut cwds: Vec<String> = Vec::new();
-    let bytes = head_scan(path, Some(deadline), HEAD_BYTES, |text| {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-            return true;
-        };
-        let cwd = value
-            .get("cwd")
-            .or_else(|| value.get("payload").and_then(|payload| payload.get("cwd")))
-            .or_else(|| {
-                value
-                    .get("turn_context")
-                    .and_then(|context| context.get("payload"))
-                    .and_then(|payload| payload.get("cwd"))
-            })
-            .and_then(serde_json::Value::as_str);
-        if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) {
-            if !cwds.iter().any(|seen| seen == cwd) {
-                cwds.push(cwd.to_string());
+    let bytes = head_scan(
+        || File::open(path),
+        Some(deadline),
+        HEAD_BYTES,
+        |text| {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                return true;
+            };
+            let cwd = value
+                .get("cwd")
+                .or_else(|| value.get("payload").and_then(|payload| payload.get("cwd")))
+                .or_else(|| {
+                    value
+                        .get("turn_context")
+                        .and_then(|context| context.get("payload"))
+                        .and_then(|payload| payload.get("cwd"))
+                })
+                .and_then(serde_json::Value::as_str);
+            if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) {
+                if !cwds.iter().any(|seen| seen == cwd) {
+                    cwds.push(cwd.to_string());
+                }
+                if Path::new(cwd).is_dir() {
+                    return false;
+                }
             }
-            if Path::new(cwd).is_dir() {
-                return false;
-            }
-        }
-        true
-    })?;
+            true
+        },
+    )?;
     Ok((cwds, bytes))
 }
 
@@ -692,7 +697,18 @@ pub(super) fn new_parse_state_before(
     path: &Path,
     deadline: Instant,
 ) -> std::io::Result<(ParseState, u64)> {
-    let (lines, bytes) = head_lines_before(source, path, Some(deadline), HEAD_BYTES)?;
+    new_parse_state_through(source, path, deadline, || File::open(path), HEAD_BYTES)
+}
+
+// A recount must probe the same open file and stop even prefetch at the checkpoint.
+pub(super) fn new_parse_state_through(
+    source: Source,
+    path: &Path,
+    deadline: Instant,
+    open: impl FnOnce() -> std::io::Result<File>,
+    end: u64,
+) -> std::io::Result<(ParseState, u64)> {
+    let (lines, bytes) = head_lines_before(source, open, Some(deadline), end)?;
     Ok((parse_head(source, path, 0, &lines), bytes))
 }
 
