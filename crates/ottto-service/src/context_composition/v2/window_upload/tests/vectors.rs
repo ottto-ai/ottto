@@ -234,12 +234,12 @@ fn saved_types_leave_original_post_bytes_unchanged_without_both_conditions() {
         "/fixtures/context_counter/bodies/whole.json"
     ));
     let mut old = json!(sums);
-    old.as_object_mut().unwrap().remove("types_counted");
+    old.as_object_mut().unwrap().remove("type_rules");
     let mut mixed: DaySums = serde_json::from_value(old).unwrap();
     mixed.merge(&measured);
-    assert!(!mixed.types_counted);
+    assert!(!mixed.counted_by_type());
     sums.merge(&measured);
-    assert!(sums.types_counted);
+    assert!(sums.counted_by_type());
     for (day, flag) in [(sums, false), (mixed, true)] {
         let mut example = send_day("whole", day, flag);
         assert_eq!(example.relay.last_body.as_slice(), expected);

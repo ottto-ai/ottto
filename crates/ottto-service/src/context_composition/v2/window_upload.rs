@@ -1885,7 +1885,7 @@ impl Projections {
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
-                token_types: gate.fresh_hint && gate.current.token_types && sums.types_counted,
+                token_types: gate.fresh_hint && gate.current.token_types && sums.counted_by_type(),
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),

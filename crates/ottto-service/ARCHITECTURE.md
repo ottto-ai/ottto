@@ -122,7 +122,10 @@ file-system hint / periodic listing → select file → read new bytes from save
   a parked frame is this line, not PARKED_BUDGET or `heap_bound`. A count's merge scratch
   (about 28 bytes per piece byte, reserved up front) is freed after each piece, but after a
   long piece the allocator keeps and reuses it: at most about 20 MiB per meter under the 1 MiB
-  bound, with at most three meters across both processes. A piece
+  bound, with at most three meters across both processes. A count takes text up to 2 MiB,
+  so many short pieces cannot run long; a longer text keeps its length estimate. Only a
+  Codex start's own count has no whole-text bound, so a long opening keeps its exact total
+  and spans. A piece
   is merged only up to 1 MiB (about 28 MiB of scratch); a longer piece fails the count closed
   (`meter_unavailable`) before anything is reserved for it; scratch the allocator refuses
   fails it the same way (never an abort). A build or pattern failure
@@ -960,16 +963,22 @@ When a prompt gets smaller and nothing says what left, the part the request
 read from the cache keeps its keys and the rest goes to the key `not_placed`,
 as does growth no item explains. Output is credited once to its own request:
 thinking takes the provider's count and the reply's items share the rest.
-A day also keeps how its requests cut each window's start (`starts`: the
-start's length and where each cache type ended inside it, with a request
-count), which is what dividing a start into parts needs.
-A day counted partly by a build without this keeps `types_counted` false.
-A window saved without an order restores one from what each key placed when
-that adds up to its prompt, and otherwise holds its old prompt as
-`not_placed`.
+A day also keeps how its requests cut each window's start (`starts`: one
+entry per distinct cut, with the start's length, where each cache type ended
+inside it and a request count), which is what dividing a start into parts
+needs.
+The rules above carry a number (`TYPE_RULES`), raised whenever a change
+moves a token between keys or types. A day keeps the lowest number its
+requests were counted under, and zero for a build without these rules; a
+window keeps the number its order was built under. A day or window under
+another number is not counted by type: a window another build measured
+first keeps no order and adds no totals until it is compacted. Known
+limits: two items that enter on one request can share a cache boundary in
+either order, and output a pass credited to what a reply wrote is not moved
+to thinking if the thinking count arrives in a later pass.
 
 For Claude Code and Codex, a fresh activity hint with
-`session_days_token_types_ok: true` and a fully counted day select 22 cells
+`session_days_token_types_ok: true` and a day counted under today's rules select 22 cells
 for every row of the unit. The receipt keeps that choice for all pieces of
 the wire revision, including deferred pieces rebuilt from the shard.
 Changing the hint alone does not reopen an answered revision.
@@ -1288,7 +1297,7 @@ or sit beside it, and not all of them say what the code does:
 |---|---|
 | `snapshots/` | The local read path: discovery, file readers, reduction to usage, the scan index, the state database and the wire model. No network. |
 | `snapshot_sync/` | The upload cycle per source. Usage flows one way, to the server; the cycle also handles the server's answers and check-in. |
-| `snapshot_client.rs` | The main HTTP client for the Ottto server: snapshot uploads and most other relay calls. A few calls are made elsewhere (`control/backend_http.rs`). |
+| `snapshot_client.rs` | The main HTTP client for the Ottto server: snapshot uploads and most other relay calls. A few calls are made elsewhere (`control/backend_http.rs`). `snapshot_client/ack.rs` validates snapshot acknowledgements. `snapshot_client/wire.rs` defines collector and agent status payloads. |
 | `snapshot_retry.rs` | Response size limits. It holds no retry logic; that is in `snapshot_sync/retry.rs` and `net_resilience.rs`. |
 | `retry_tls.rs` | The TLS connector behind the daemon's HTTP agents. |
 | `snapshot_audit.rs` | The `snapshot-audit` command: a privacy-safe local report. |
