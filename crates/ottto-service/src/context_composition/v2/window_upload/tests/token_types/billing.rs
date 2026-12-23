@@ -247,8 +247,81 @@ fn ordinary_unit_bytes() {
         assert!(!bytes.is_empty(), "{}", case.name);
         hashes.push((case.name, crate::hex::sha256_lower(&bytes)));
     }
-    // Capture these hashes on the unchanged counter before changing the rules.
-    let expected: &[(&str, &str)] = &[];
+    // The same cases on the counter before the rules changed, from its test run.
+    let expected: &[(&str, &str)] = &[
+        (
+            "order",
+            "303e8b968f121d5e08a0b163bdc9efa487e06cc50c25e369eab2b3e0e07d4ac3",
+        ),
+        (
+            "repeat",
+            "49bad8a745f16129d376cfd5b61413e7c7f98d2720e4ea33ed104e52b2cf0826",
+        ),
+        (
+            "pair",
+            "637710c9a43c5b54379119e73f349ca5dae85cf5f82a3595af97f4358601434d",
+        ),
+        (
+            "user clock",
+            "0d9ca35b6fd4c5ef43976a96caa5521c8abd1e22992cd44aa14b829c58d86767",
+        ),
+        (
+            "older",
+            "2612dc6c30804f0cf858386cce55ae13b7d9ce17532995e6238ff51125a3af82",
+        ),
+        (
+            "late",
+            "f76a317040eb17d1b8d5a29b997db048ebab60b96f4865d375ada394b028cd47",
+        ),
+        (
+            "decrease",
+            "f76a317040eb17d1b8d5a29b997db048ebab60b96f4865d375ada394b028cd47",
+        ),
+        (
+            "synthetic",
+            "85567e5b12d17fa05c55bd26bbe0a246e7c60f71d968d8ac3bab27a38bcceb3f",
+        ),
+        (
+            "midnight",
+            "7d69d3d932581878db94bf05c5e246c5f42372c9ffe7d178fb3c695e4f00e122",
+        ),
+        (
+            "birth",
+            "b873b1f0ed31f69c53b709db204f5bf89e509ba247220e2c0d65f9a36165ded1",
+        ),
+        (
+            "long replay",
+            "695b529a9561412a309fe68e245c4a4ea6d90d660601406b090275e8d7280c9d",
+        ),
+        (
+            "restated",
+            "e1ee9cf4798762c03d4ef4ff753858d042617a3fc7350712483a7160a715ed06",
+        ),
+        (
+            "thread",
+            "77e2698997509236e7e0756f485d4f0c4535d4212ffbef3ccc5adf1a059ee576",
+        ),
+        (
+            "missing",
+            "77e2698997509236e7e0756f485d4f0c4535d4212ffbef3ccc5adf1a059ee576",
+        ),
+        (
+            "outside",
+            "77e2698997509236e7e0756f485d4f0c4535d4212ffbef3ccc5adf1a059ee576",
+        ),
+        (
+            "closed",
+            "77e2698997509236e7e0756f485d4f0c4535d4212ffbef3ccc5adf1a059ee576",
+        ),
+        (
+            "overlap",
+            "a134237bda9d544ff06832435c9d89e873169a50d737f94f4c4dd3e0d5fafb72",
+        ),
+        (
+            "inside",
+            "77e2698997509236e7e0756f485d4f0c4535d4212ffbef3ccc5adf1a059ee576",
+        ),
+    ];
     assert_eq!(
         hashes
             .iter()
