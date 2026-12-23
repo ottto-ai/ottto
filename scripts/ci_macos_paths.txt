@@ -11,6 +11,7 @@ crates/*Cargo.toml
 crates/*Cargo.lock
 .cargo/*
 rust-toolchain*
+.gitattributes
 *clippy.toml
 *build.rs
 *.c
@@ -59,6 +60,12 @@ crates/ottto-service/src/codex_sign_in*
 crates/ottto-service/src/agent_status/claude/login*
 crates/ottto-core/src/token_store*
 
+# Where programs, apps and their settings are found on a Mac.
+crates/ottto-service/src/command_env*
+crates/ottto-service/src/claude_desktop*
+crates/ottto-service/src/agent_status/claude/desktop*
+crates/ottto-service/src/mcp_inventory/managed_policy*
+
 # Sockets, network changes, processes and power.
 crates/ottto-service/src/unix_socket*
 crates/ottto-service/src/otlp_relay/legacy*
@@ -75,6 +82,10 @@ crates/ottto-service/src/local_resource_diagnostics*
 crates/ottto-service/src/snapshot_sync/resource_schedule*
 crates/ottto-core/src/local_client*
 
-# APFS birth times, extended attributes and heap layout.
+# APFS birth times, extended attributes and heap layout. The last three define
+# a type whose size is asserted only on macOS and the types it stores by value.
 crates/ottto-service/src/transcript_acquisition*
 crates/ottto-service/src/heap_layout_bound*
+crates/ottto-service/src/snapshots/scan_index/entry*
+crates/ottto-service/src/snapshots/upload_context_receipt.rs
+crates/ottto-service/src/snapshots/codex_file_join.rs

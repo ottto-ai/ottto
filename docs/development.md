@@ -147,10 +147,15 @@ runs. When it is skipped, `Rust contracts` passes on the Ubuntu result, and
 `Mac tests on main` starts for every push to `main` and skips a commit the
 queue already tested on a Mac. When GitHub has no hosted Mac, it tries again up
 to three times; a test failure is not retried that way. A push that brings
-several commits tests the last one, which contains the others. A failure opens an
-issue labelled `mac-main-red`, and the next green run that contains the failing
-commit closes it. For any other commit on `main`, run
-`gh workflow run mac-main.yml --ref main -f sha=<commit>`.
+several commits tests the last one, which contains the others. Read the
+last job, `Mac tests on main`, not the run's own result: a try that got no Mac
+leaves the run red even when the next try passed. When that job is red, it says
+whether tests failed or no try got a Mac. Start such a run again with
+`gh run rerun <id>` (all jobs, not only the failed ones). To test a commit from the middle of a
+merged group, push a temporary branch that points at it, dispatch on that branch
+(`gh workflow run mac-main.yml --ref <branch>`) and delete the branch when the
+run has ended. A run always tests its own commit, and refuses one that is not on
+`main`. Pushing or keeping such a branch starts nothing.
 
 Ubuntu runs the runtime suite, doctests, connector tests, and
 both format checks. The macOS job runs Clippy for both workspaces, macOS

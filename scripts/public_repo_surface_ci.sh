@@ -289,7 +289,7 @@ run_step P "test runtime test split" env PYTHONDONTWRITEBYTECODE=1 python3 scrip
 run_step P "check macOS test selection" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci_rust_coverage.py check-macos-selection
 run_step P "test macOS queue decision and main workflow" \
   env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_ci_mac_needed.py
-run_step P "test main macOS result report" bash scripts/test_mac_main_report.sh
+run_step P "test main macOS run state" bash scripts/test_mac_main_state.sh
 run_step P "test flaky test report" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_flaky_tests.py
 run_step P "test previous-release carry checks" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_previous_release_carry.py
 run_step P "test PR merge guard" bash scripts/test_pr_merge_when_mac_green.sh

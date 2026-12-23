@@ -99,17 +99,19 @@ write_jobs() {
   }' > "$fixtures/jobs.json"
 }
 
-# write_mac_run <tested sha> [head_branch] [head_repository] [conclusion of the verdict job]
+# write_mac_run <head_sha> [event] [head_repository] [conclusion of the verdict job] [of the second try]
+# The first try got no Mac, so the run is red although the second try passed.
 write_mac_run() {
-  # A dispatched run: head_sha is main's tip, the title names the tested commit.
-  jq -n --arg title "Mac tests on $1" --arg head "$main_sha" --arg branch "${2:-main}" --arg repo "${3:-ottto-ai/ottto}" '{
+  jq -n --arg head "$1" --arg event "${2:-push}" --arg repo "${3:-ottto-ai/ottto}" '{
     workflow_runs: [
-      {id: 77, event: "workflow_dispatch", status: "completed", conclusion: "success", display_title: $title,
-       head_sha: $head, head_branch: $branch, head_repository: {full_name: $repo}}
+      {id: 77, event: $event, status: "completed", conclusion: "failure",
+       head_sha: $head, head_branch: "any", head_repository: {full_name: $repo}}
     ]
   }' > "$fixtures/mac_runs.json"
-  jq -n --arg verdict "${4:-success}" \
-    '{jobs: [{name: "Mac tests on main", status: "completed", conclusion: $verdict}]}' > "$fixtures/mac_jobs.json"
+  jq -n --arg verdict "${4:-success}" --arg try "${5:-success}" '{jobs: [
+    {name: "Mac tests (try 1)", status: "completed", conclusion: "cancelled"},
+    {name: "Mac tests (try 2)", status: "completed", conclusion: $try},
+    {name: "Mac tests on main", status: "completed", conclusion: $verdict}]}' > "$fixtures/mac_jobs.json"
 }
 
 good_fixtures() {
@@ -251,14 +253,19 @@ good_fixtures
 write_jobs success skipped
 expect_reject no-mac-run "no successful macOS test run for $release_sha" refs/tags/v0.1.2
 [[ "$(bash "$CHECK" ci-run "$release_sha")" == 41 ]] || { echo "ci-run needs no Mac job" >&2; exit 1; }
-write_mac_run "$release_sha"
-[[ "$(bash "$CHECK" mac-run "$release_sha")" == 77 ]] || { echo "mac-run missed the run after the merge" >&2; exit 1; }
+for event in push workflow_dispatch; do
+  write_mac_run "$release_sha" "$event"
+  [[ "$(bash "$CHECK" mac-run "$release_sha")" == 77 ]] || { echo "mac-run missed the $event run" >&2; exit 1; }
+  grep -F "workflows/mac-main.yml/runs" "$GH_MOCK_LOG" | grep -Fq "head_sha=$release_sha" ||
+    { echo "mac-run must ask for the runs of the exact commit" >&2; exit 1; }
+done
 if ! run_check refs/tags/v0.1.2 || ! grep -Fq "macOS run 77" "$TMP_DIR/out"; then
   echo "The release source check refused a green Mac run after the merge" >&2
   cat "$TMP_DIR/out" >&2
   exit 1
 fi
-for bad in "$main_sha" "$release_sha topic" "$release_sha main someone/ottto" "$release_sha main ottto-ai/ottto failure"; do
+for bad in "$main_sha" "$release_sha pull_request" "$release_sha push someone/ottto" "$release_sha push ottto-ai/ottto failure" \
+  "$release_sha push ottto-ai/ottto success skipped"; do
   # shellcheck disable=SC2086 # the words are the arguments
   write_mac_run $bad
   expect_reject "mac-run: $bad" "no successful macOS test run for $release_sha" refs/tags/v0.1.2

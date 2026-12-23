@@ -7,8 +7,9 @@ needed first when the diff from --base to --head
 
 - touches a path in scripts/ci_macos_paths.txt, or
 - changes, on either side of the diff, a Rust function or item that is compiled
-  only for macOS, branches on the target OS, names an Apple facility, depends on
-  heap layout, or is a test in scripts/ci_macos_runtime_tests.txt.
+  only for macOS, branches on the target OS, names an Apple facility or folder,
+  depends on heap layout, or is a test in scripts/ci_macos_runtime_tests.txt, or
+- changes a declaration in a file whose type sizes are asserted only on macOS.
 
 Prints every reason, then `needed=true` or `needed=false` (also appended to
 $GITHUB_OUTPUT when set). Any error exits 1 without an answer. The workflow
@@ -33,9 +34,12 @@ SHA = re.compile(r"[0-9a-f]{40}")
 NATIVE = re.compile(
     r"target_os|target_vendor|launchctl|launchd|LaunchAgent|LaunchDaemon|\bxpc|"
     r"keychain|/usr/bin/security\b|codesign|fsevent|\bnotify::|IOKit|proc_pid|\bmach_|\bobjc|"
-    r"getxattr|setxattr|F_FULLFSYNC|NSWorkspace",
+    r"getxattr|setxattr|F_FULLFSYNC|NSWorkspace|/opt/homebrew|/usr/libexec|/System/|Library/|"
+    r"\"/?Applications\b|\.app/",
     re.IGNORECASE,
 )
+# A size assertion compiled only for macOS: any declaration in the file can break it.
+MAC_SIZE = re.compile(r"target_os[^\n]*\n(?:[^\n]*\n){0,3}?[^\n]*size_of")
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -73,9 +77,10 @@ def changed_lines(diff: str) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
                 left[1] -= 1
             continue
         if line.startswith("--- "):
-            paths = [line[6:] if line.startswith("--- a/") else None, None]
+            # git ends a name that contains a space with a tab.
+            paths = [line[6:].rstrip("\t") if line.startswith("--- a/") else None, None]
         elif line.startswith("+++ "):
-            paths[1] = line[6:] if line.startswith("+++ b/") else None
+            paths[1] = line[6:].rstrip("\t") if line.startswith("+++ b/") else None
         elif match := HUNK.match(line):
             counts = [int(match[index]) if match[index] is not None else 1 for index in (2, 4)]
             for side, path, start, count in ((old, paths[0], int(match[1]), counts[0]),
@@ -86,17 +91,22 @@ def changed_lines(diff: str) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
     return old, new
 
 
-def rust_reasons(text: str, lines: set[int], selected: set[str]) -> list[str]:
+def rust_reasons(text: str, lines: set[int], selected: set[str], modules: set[str]) -> list[str]:
     items = mac_batch.rust_items(text)
     source = text.split("\n")
+    sized = MAC_SIZE.search(text)
     found = []
     for line in sorted(lines):
         chain = mac_batch.enclosing(items, line)
+        found += [f"mod {item.name} is in the macOS test selection"
+                  for item in chain if item.kind == "mod" and item.name in modules]
         function = next((item for item in chain if item.kind == "fn"), None)
         if function is None:
             # A declaration, import, field or attribute: read its neighbours too.
             near = "\n".join(source[max(0, line - 4):line + 3])
             where = f"line {line}"
+            if sized:
+                found.append(f"{where} is a declaration in a file with macOS-only size assertions")
         else:
             near = f"{function.attrs}\n{function.body}"
             where = f"fn {function.name}"
@@ -118,17 +128,25 @@ def reasons(runner: mac_batch.Runner, base: str, head: str, patterns=None) -> li
     found = [f"{name} (listed: {rule})" for name in names if (rule := listed(name, patterns))]
     diff = runner.git("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff",
                       "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--", "*.rs").stdout
-    selected = {rule.rsplit("::", 1)[1] for rule in coverage.read_selectors(coverage.MANIFEST)
-                if not rule.endswith("::*")}
+    # `path::test` selects a test by name, `path::module::*` a whole test module.
+    rules = [rule.split("::") for rule in coverage.read_selectors(coverage.MANIFEST)]
+    selected = {rule[-1] for rule in rules if rule[-1] != "*"}
+    # A plain `tests` module is named by its parent.
+    modules = {rule[-3] if rule[-2] == "tests" else rule[-2] for rule in rules if rule[-1] == "*"}
     rust = {name for name in names if name.endswith(".rs")}
-    for commit, lines in zip((base, head), changed_lines(diff)):
+    sides = changed_lines(diff)
+    # Binary by content or attribute, a mode change, an empty file: nothing to read.
+    found += [f"{name}: changed without readable lines" for name in sorted(rust - set(sides[0]) - set(sides[1]))]
+    for commit, lines in zip((base, head), sides):
         if unknown := set(lines) - rust:
             raise DecisionError(f"unreadable diff for {sorted(unknown)[0]}")
         for name in sorted(lines):
             text = mac_batch.file_at(runner, commit, name)
             if text is None:
                 raise DecisionError(f"cannot read {name} at {commit[:10]}")
-            found += [f"{name}: {why}" for why in rust_reasons(text, lines[name], selected)]
+            if modules & set(Path(name).with_suffix("").parts):
+                found.append(f"{name}: a test module in the macOS test selection")
+            found += [f"{name}: {why}" for why in rust_reasons(text, lines[name], selected, modules)]
         change = mac_batch.Change(set(lines), lines, commit, base)
         found += [f"{item.path}:{item.line}: {item.what}" for item in mac_batch.detect_change(runner, change).findings]
     return list(dict.fromkeys(found))

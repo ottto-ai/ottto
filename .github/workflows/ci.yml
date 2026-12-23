@@ -82,6 +82,9 @@ jobs:
     # needed=false skips the Mac; an error here runs it.
     name: macOS code changed
     if: github.event_name == 'merge_group'
+    # Without an answer the Mac runs, so a failure here must not leave a merged
+    # commit with a red run: a release needs its queue run green.
+    continue-on-error: true
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     outputs:

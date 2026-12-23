@@ -64,10 +64,9 @@
   `scripts/ci_macos_paths.txt`, or a changed function or item that is macOS-only,
   branches on the OS or names an Apple facility. Add new native files to that
   list; when in doubt, add the path.
-- A red `Mac tests on main` run opens an issue labelled `mac-main-red`. `main`
-  already has the change: fix it or revert it before other work. A run that got
-  no hosted Mac opens no issue; start it again with
-  `gh workflow run mac-main.yml --ref main -f sha=<commit>`. A release tag needs
+- A red `Mac tests on main` job means `main` already has the failing change: fix
+  it or revert it before other work. When the job says that GitHub had no hosted
+  Mac, nothing failed; start it again with `gh run rerun <id>`. A release tag needs
   a green macOS run on its exact commit
   (`scripts/macos_release_source_check.sh mac-run <commit>`).
 - CI runs on ready pull requests. Draft pushes start no jobs; marking the PR

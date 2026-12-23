@@ -28,10 +28,11 @@ ci-run   Prints the id of the newest successful "Public CI" merge_group run
          successful. Fails when there is none.
 
 mac-run  Prints the id of a run whose macOS tests passed on exactly <sha>: its
-         merge_group run when that ran the macOS job, else a "Mac tests on
-         main" run (mac-main.yml) for <sha>. Fails when there is none; then
-         read that workflow's run for <sha>, or start one:
-         gh workflow run mac-main.yml --ref main -f sha=<sha>
+         merge_group run when that ran the macOS job (every commit merged
+         before mac-main.yml existed), else a "Mac tests on main" run
+         (mac-main.yml) of <sha>. Fails when there is none; then run that
+         workflow's run of <sha> again, or start one on a temporary branch that
+         points at <sha>.
 
 The repository is OTTTO_RELEASE_REPOSITORY (default ottto-ai/ottto). gh uses
 GH_TOKEN (the job token, in the release workflow). The fetch of main reads no
@@ -98,7 +99,7 @@ run_has_jobs() {
 }
 
 mac_run() {
-  local sha="$1" runs run_id
+  local sha="$1" runs run_id try
   # The queue run may still be finishing when main moves, so its jobs decide.
   runs="$(
     gh api -X GET "repos/$REPOSITORY/actions/workflows/ci.yml/runs" \
@@ -120,31 +121,33 @@ mac_run() {
       return
     fi
   done
-  # A dispatched run's head_sha is main's tip, so the tested commit is in the
-  # title. Only a workflow file on main can have written it (head_branch).
+  # A run tests its own head_sha with that commit's own workflow file, so the
+  # branch it was dispatched on does not matter. The run itself refuses a commit
+  # that is not on main. Its jobs decide, not its conclusion: a try that got no
+  # Mac leaves the run red even when the next try passed.
   runs="$(
     gh api -X GET "repos/$REPOSITORY/actions/workflows/$MAC_MAIN_WORKFLOW/runs" \
-      -f branch=main -f status=success -f per_page=100 |
-      jq -r --arg title "Mac tests on $sha" --arg repo "$REPOSITORY" '
+      -f head_sha="$sha" -f per_page=100 |
+      jq -r --arg sha "$sha" --arg repo "$REPOSITORY" '
         [.workflow_runs[]?
           | select(
               (.event == "push" or .event == "workflow_dispatch")
-              and .status == "completed"
-              and .conclusion == "success"
-              and .display_title == $title
-              and .head_branch == "main"
+              and .head_sha == $sha
               and .head_repository.full_name == $repo
               and (.id | type) == "number"
             ) | .id]
         | sort | reverse | .[]'
   )" || fail "could not list $MAC_MAIN_WORKFLOW runs"
   for run_id in $runs; do
-    if run_has_jobs "$run_id" "Mac tests on main"; then
-      printf '%s\n' "$run_id"
-      return
-    fi
+    # A try too: a run that only found an earlier Mac run tested nothing itself.
+    for try in 1 2 3 4; do
+      if run_has_jobs "$run_id" "Mac tests on main" "Mac tests (try $try)"; then
+        printf '%s\n' "$run_id"
+        return
+      fi
+    done
   done
-  fail "no successful macOS test run for $sha (read its $MAC_MAIN_WORKFLOW run, or start one: gh workflow run $MAC_MAIN_WORKFLOW --ref main -f sha=$sha)"
+  fail "no successful macOS test run for $sha (read its $MAC_MAIN_WORKFLOW run, or start one on a branch that points at it)"
 }
 
 release() {
