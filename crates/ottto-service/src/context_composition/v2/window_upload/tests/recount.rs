@@ -43,3 +43,18 @@ pub(in crate::context_composition::v2) fn stop(point: &str) -> Result<(), ()> {
     }
     Ok(())
 }
+
+pub(in crate::context_composition::v2) fn rejected(
+    body: &[u8],
+    status: u16,
+    attempts: u32,
+) -> anyhow::Result<super::Reply> {
+    use super::Uploader;
+    let mut example = super::Example::new(|_| {});
+    example.relay.status = status;
+    example
+        .relay
+        .replies
+        .push_back(serde_json::json!({"accepted":false}));
+    example.relay.post_windows(body, attempts)
+}

@@ -108,3 +108,17 @@ fn a_broken_registry_or_missing_tree_keeps_the_repair_for_the_next_pass() {
     assert!(step(&mut c).contains("repaired=1"));
     c.env.cleanup();
 }
+
+#[test]
+fn an_extra_confirmed_folder_recounts_without_a_day_label() {
+    let (mut c, _, _) = registered("recount-extra-post");
+    c.reset_selection();
+    capture(&mut c);
+    assert!(step(&mut c).contains("done=1 repaired=0 watched=0 behind=0 reads=1 posts=1"));
+    assert_eq!(c.server.marked.len(), 1);
+    assert_eq!(c.server.posts.len(), 1);
+    for unit in [&c.server.marked[0]["units"][0], &c.server.posts[0]] {
+        assert!(unit.get("config_root_id").is_none());
+    }
+    c.env.cleanup();
+}

@@ -4,6 +4,9 @@ use crate::context_counter::TYPE_RULES;
 use crate::snapshot_roots::confirmed;
 
 mod folders;
+mod post;
+mod receiver;
+mod restart;
 
 const SOURCE: Source = Source::Claude;
 
@@ -148,8 +151,7 @@ fn old_index_rewrite_then_index_loss_preserve_the_recount_clock() {
 // Midnight on January 14, 2026, in the server's units.
 const TODAY: i32 = 20_467;
 
-// These cases serve one file. Scripted split answers only test the signal.
-// A first serve replaces all prior days. Later serves replace only their day.
+// Keep the first file directly available to the repair fixtures.
 #[derive(Default)]
 struct Server {
     day: i32,
@@ -161,6 +163,10 @@ struct Server {
     generation: u64,
     served: BTreeMap<String, Value>,
     posts: Vec<Value>,
+    marked: Vec<Value>,
+    first_key: Option<String>,
+    others: BTreeMap<String, (u64, BTreeMap<String, Value>)>,
+    next: Option<receiver::Turn>,
     deny_at: Option<usize>,
     checks: std::cell::Cell<usize>,
     seconds: u64,
@@ -191,39 +197,9 @@ impl Uploader for Server {
     fn post_windows(
         &mut self,
         bytes: &[u8],
-        _attempts: u32,
+        attempts: u32,
     ) -> anyhow::Result<window_upload::Reply> {
-        let body = window_upload::tests::recount::decode(&serde_json::from_slice(bytes)?);
-        assert!(body.get("replaces_from").is_none());
-        let mut replies = Vec::new();
-        for unit in body["units"].as_array().unwrap() {
-            if let Some(word) = self.pieces.pop_front() {
-                replies.push(word.into());
-                continue;
-            }
-            assert_eq!(unit["pieces"], 1);
-            assert_eq!(unit["start_offset"], 0);
-            self.posts.push(unit.clone());
-            let generation = unit["generation"].as_u64().unwrap();
-            let day = unit["day"].as_str().unwrap();
-            let revision = unit["revision"].as_u64().unwrap();
-            if generation > self.generation {
-                self.served.clear();
-                self.generation = generation;
-            }
-            if generation < self.generation
-                || self
-                    .served
-                    .get(day)
-                    .is_some_and(|u| u["revision"].as_u64().unwrap() > revision)
-            {
-                replies.push("stale".into());
-            } else {
-                self.served.insert(day.into(), unit.clone());
-                replies.push("stored".into());
-            }
-        }
-        Ok(window_upload::Reply::Answers(replies))
+        self.receive(bytes, attempts)
     }
 }
 
