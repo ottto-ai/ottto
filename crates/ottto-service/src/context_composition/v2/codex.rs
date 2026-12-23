@@ -655,10 +655,21 @@ fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
 fn usage(payload: Raw) -> Option<Usage> {
     let value = payload.value()?;
     let usage = value.get("usage")?.as_object()?;
+    let number = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let input = number("input_tokens");
+    // Codex reports the whole prompt as input, cached and written tokens
+    // included. The cache read is never cut down to fit it.
+    let types = input.map(|input| {
+        let read = number("cached_input_tokens").unwrap_or(0);
+        let written = number("cache_write_input_tokens").unwrap_or(0);
+        let fresh = input.saturating_sub(read).saturating_sub(written);
+        [read, 0, written, fresh]
+    });
     Some(Usage {
-        input: usage.get("input_tokens").and_then(Value::as_u64),
-        output: usage.get("output_tokens").and_then(Value::as_u64),
-        thinking: usage.get("reasoning_output_tokens").and_then(Value::as_u64),
+        input,
+        types,
+        output: number("output_tokens"),
+        thinking: number("reasoning_output_tokens"),
     })
 }
 

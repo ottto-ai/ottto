@@ -1,0 +1,198 @@
+//! The session-day row shape is selected once per wire revision.
+use super::*;
+
+#[test]
+fn masked_tools_and_unsafe_models_merge_before_the_join() {
+    let mut e = Example::new(|record| {
+        let mut sums = rows(2, 1);
+        let mut types = Vec::new();
+        for (i, (key, model, _)) in sums.windows[0].1.iter_mut().enumerate() {
+            *model = Some(format!("unsafe-{i}.txt").into());
+            types.push((key.clone(), model.clone(), [1 + i as u64, 2, 3, 4, 5]));
+        }
+        // A type-only row must pass through both name checks as well.
+        types.push((
+            Key(
+                "tool_call_text".into(),
+                Some("secret_tool".into()),
+                None,
+                None,
+            ),
+            Some("unsafe-only.txt".into()),
+            [0, 0, 0, 0, 7],
+        ));
+        sums.types.push((1000, types));
+        record.units.insert(10, (7, sums));
+    });
+    e.relay.live = Some(Hint {
+        labels_on_since: None,
+        token_types: true,
+        ..hint("a", 12)
+    });
+    e.run(false);
+    let body = &e.relay.bodies[0];
+    let text = body.to_string();
+    for raw in ["tool_0", "tool_1", "secret_tool", "unsafe"] {
+        assert!(!text.contains(raw));
+    }
+    let rows = body["units"][0]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row[1], "other");
+        assert!(row[4].is_null());
+    }
+    assert_eq!(rows[0][0], "addon");
+    assert_eq!(rows[0][5], 2);
+    assert_eq!(
+        json!(&rows[0].as_array().unwrap()[17..]),
+        json!([3, 4, 6, 8, 10])
+    );
+    assert_eq!(rows[1][0], "tool_call_text");
+    assert_eq!(rows[1][21], 7);
+}
+
+#[test]
+fn codex_uses_a_fresh_token_hint_independently_of_skills() {
+    let (mut index, mut state) = counted();
+    state.counts[0].units.insert(10, (7, rows(1, 1)));
+    let decoded = crate::snapshot_client::decode_activity_hint(json!({
+        "source":"codex", "server_time":"1970-01-13T00:00:00Z",
+        "record_count_15m":0, "record_count_24h":0,
+        "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+        "recommended_scan_after":"1970-01-13T00:05:00Z",
+        "context_composition_session_days_contract":"context_composition_session_days:v2",
+        "session_days_token_types_ok":true
+    }))
+    .unwrap();
+    let fetched = FetchedHint::from_response(decoded, || Ok(Some("a".into()))).unwrap();
+    index.gate.observe(fetched.settings.unwrap(), 2);
+    assert!(!index.gate.claude);
+    for fresh in [true, false] {
+        index.gate.fresh_hint = fresh;
+        let sender = Sender {
+            gate: &index.gate,
+            build: "test",
+            folders: None,
+        };
+        let mut staged = Projections {
+            prior: BTreeMap::new(),
+            sequence: 7,
+            bad_days: BTreeSet::new(),
+            owner_conflict: false,
+            held_days: BTreeMap::new(),
+            delivery: Delivery::default(),
+        };
+        staged.stage(
+            &sender,
+            (0, &state.counts[0]),
+            Path::new(KEY),
+            KEY,
+            &info(),
+            &mut SourceStats::default(),
+        );
+        let receipt = staged.delivery.ack.windows.values().next().unwrap();
+        let piece: Value = serde_json::from_str(receipt.frozen[0].get()).unwrap();
+        assert_eq!(
+            piece["rows"][0].as_array().unwrap().len(),
+            if fresh { 22 } else { 16 }
+        );
+        assert_eq!(receipt.token_types, fresh);
+    }
+}
+
+#[test]
+fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
+    let mut sums = rows(3500, 56);
+    for (window, items) in &sums.windows {
+        let types = items
+            .iter()
+            .map(|(key, model, _)| (key.clone(), model.clone(), [i64::MAX as u64; 5]))
+            .collect();
+        sums.types.push((*window, types));
+    }
+    let mut e = Example::new(|record| {
+        record.units.insert(10, (7, sums));
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    e.run(false);
+    let posted: Vec<_> = e
+        .relay
+        .bodies
+        .iter()
+        .flat_map(|body| body["units"].as_array().unwrap())
+        .collect();
+    assert!(posted.len() > 1);
+    assert_eq!(posted[0]["pieces"], posted.len());
+    let mut count = 0;
+    for piece in &posted {
+        assert!(piece.to_string().len() <= PIECE_BYTES);
+        let rows = piece["rows"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row.as_array().unwrap().len() == 22));
+        count += rows.len();
+    }
+    assert_eq!(count, 3500);
+
+    let mut receipt = e.ack().windows.into_values().next().unwrap();
+    assert!(receipt.answered && receipt.token_types);
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
+        .unwrap()
+        .unwrap();
+    scope.load_shard(&path, shard_id(KEY)).unwrap();
+    let record = &scope.files[KEY].parse.counts[0];
+    receipt
+        .freeze(record, &record.units[&10].1, KEY, &scope.info)
+        .unwrap();
+    assert_eq!(receipt.frozen.len(), posted.len());
+    for (piece, rebuilt) in posted.iter().zip(&receipt.frozen) {
+        assert_eq!(piece.to_string(), rebuilt.get());
+    }
+}
+
+#[test]
+fn unrepresentable_total_does_not_send_a_partial_unit() {
+    let mut e = Example::new(|record| {
+        let mut sums = rows(1, 1);
+        sums.types.push((
+            1000,
+            vec![(Key::part("reply_text"), None, [0, 0, 0, 0, u64::MAX])],
+        ));
+        record.units.insert(10, (7, sums));
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    assert_eq!(e.run(false).windows["oversize"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn same_key_keeps_its_window_and_model_and_omits_all_zero_rows() {
+    let mut sums = rows(1, 1);
+    let key = sums.windows[0].1[0].0.clone();
+    sums.types = vec![
+        (2000, vec![(key.clone(), None, [0, 0, 0, 0, 8])]),
+        (
+            1000,
+            vec![
+                (key.clone(), Some("model-b".into()), [0, 0, 0, 0, 7]),
+                (key, None, [0, 0, 0, 0, 6]),
+                (Key::part("opening"), None, [0; 5]),
+            ],
+        ),
+    ];
+    let rows = json!(sums.wire_rows_with_types());
+    let actual: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!([row[14], row[4], row[5], row[21]]))
+        .collect();
+    assert_eq!(
+        json!(actual),
+        json!([
+            [1000, null, 1, 6],
+            [1000, "model-b", 0, 7],
+            [2000, null, 0, 8]
+        ])
+    );
+}

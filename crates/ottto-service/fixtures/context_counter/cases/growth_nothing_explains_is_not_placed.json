@@ -1,0 +1,88 @@
+{
+ "format": 1,
+ "counting_version": 1,
+ "about": "The prompt grows by 30 and nothing entered. The 30 are charged like any other tokens and land on their own key.",
+ "events": [
+  {
+   "reply": [
+    1797501600000,
+    "model-a"
+   ]
+  },
+  {
+   "charged": [
+    [
+     0,
+     0,
+     100,
+     0
+    ],
+    null,
+    null
+   ]
+  },
+  {
+   "reply": [
+    1797501601000,
+    "model-a"
+   ]
+  },
+  {
+   "charged": [
+    [
+     100,
+     0,
+     30,
+     0
+    ],
+    null,
+    null
+   ]
+  },
+  "close"
+ ],
+ "expect": {
+  "types": [
+   {
+    "day": "2026-12-17",
+    "counted": true,
+    "rows": [
+     [
+      1797501600000,
+      [
+       "not_placed",
+       null,
+       null,
+       null
+      ],
+      "model-a",
+      [
+       0,
+       0,
+       30,
+       0,
+       0
+      ]
+     ],
+     [
+      1797501600000,
+      [
+       "opening",
+       null,
+       null,
+       null
+      ],
+      "model-a",
+      [
+       100,
+       0,
+       100,
+       0,
+       0
+      ]
+     ]
+    ]
+   }
+  ]
+ }
+}

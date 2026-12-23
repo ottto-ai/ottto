@@ -153,7 +153,7 @@ fn future_line_then_dated_requests_across_restore() {
         .unwrap();
     request(&mut s, 12);
     request(&mut s, 500);
-    with_sink(|out| out.suspect_request(&mut s, false));
+    with_sink(|out| out.counter(&mut s, false).unwrap().suspect_request());
     let s = save(&mut s, 2, 60);
     let units = &s.counts[0].units;
     assert_eq!(units.len(), 1);
@@ -2198,6 +2198,7 @@ pub(in crate::context_composition::v2) mod pieces;
 mod readers;
 mod registration;
 mod shards;
+mod token_types;
 mod vectors;
 mod write_bytes;
 
