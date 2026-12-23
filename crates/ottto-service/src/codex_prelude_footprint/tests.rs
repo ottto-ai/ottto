@@ -882,6 +882,28 @@ fn deliver(
     observer.end(&view, &end);
     (want, offset)
 }
+/// For the account-switch cases: one fresh session per list of meta rows
+/// through the feed, then the folders one pass of `account` selects and how
+/// many session starts it left out for their day.
+pub(crate) fn folders_taken(
+    sessions: &[Vec<Value>],
+    account: &PassAccount,
+) -> (BTreeSet<PathBuf>, usize) {
+    let dir = ScratchDir::new("codex-account-switch-sessions");
+    let support = ScratchDir::new("codex-account-switch-support");
+    let roots = [dir.to_path_buf()];
+    let feed = Arc::new(CodexPreludeFeed::default());
+    for (n, metas) in sessions.iter().enumerate() {
+        let mut rows = metas.clone();
+        rows.push(usage(10));
+        write_rollout(&feed, &roots, &dir, &format!("rollout-{n}.jsonl"), &rows);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (chosen, left) =
+        select_for_account(&feed, &roots, &support, "dest", deadline, &[], account);
+    let folders = chosen.into_iter().map(|candidate| candidate.1).collect();
+    (folders, left)
+}
 /// One fresh owned session start through the feed, as snapshot sync delivers it.
 pub(crate) fn deliver_fresh_start(feed: &Arc<CodexPreludeFeed>, dir: &Path) {
     let roots = [dir.join("sessions")];
