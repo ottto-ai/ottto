@@ -822,17 +822,17 @@ pub(super) fn build_request(
     let window_start = changed_days.first().copied().unwrap_or(window.today);
     let names_from = target.names_from();
     // Without a day of its own, a folder's label goes with the first tool named
-    // since: a daily row alone may hold lines whose time is not known.
-    let workspace_labels = target.policy.workspace()
-        && target.names_first.is_some_and(|from| {
-            // Days ahead of today (a clock that ran fast) prove nothing.
-            let first = from.max(target.start.unwrap_or(ALL_DAYS));
-            let days = first..=window.today;
-            let mut tools = agg.sessions.values().filter_map(|s| s.tools.as_ref());
-            first == ALL_DAYS
-                || tools.any(|tools| tools.keys().any(|(day, _)| days.contains(day)))
-                || (agg.day_tools.keys()).any(|(day, tool)| days.contains(day) && !tool.is_empty())
-        });
+    // since: a daily row alone may hold lines whose time is not known. It is a
+    // name like the others: both label settings have to be on.
+    let workspace_labels = names_from.is_some_and(|from| {
+        // Days ahead of today (a clock that ran fast) prove nothing.
+        let first = from.max(target.start.unwrap_or(ALL_DAYS));
+        let days = first..=window.today;
+        let mut tools = agg.sessions.values().filter_map(|s| s.tools.as_ref());
+        first == ALL_DAYS
+            || tools.any(|tools| tools.keys().any(|(day, _)| days.contains(day)))
+            || (agg.day_tools.keys()).any(|(day, tool)| days.contains(day) && !tool.is_empty())
+    });
     let identity = &scope.info.identity;
     let mut checked = |label: Option<&String>, safe: fn(&str) -> Option<String>| {
         let label = label.filter(|_| workspace_labels)?;

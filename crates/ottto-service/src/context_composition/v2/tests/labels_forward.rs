@@ -15,6 +15,8 @@ const AFTER: &str = "cedar";
 /// The server's side of the setting, and who is signed in here.
 struct Setting {
     on: bool,
+    /// Session titles alone are off, which the server never sends.
+    titles_off: bool,
     /// The first day names may go, as this pass's answer says.
     first: Option<Day>,
     device: &'static str,
@@ -65,6 +67,7 @@ impl Folder {
             env,
             setting: Setting {
                 on: false,
+                titles_off: false,
                 first: None,
                 device: "device-a",
                 start: None,
@@ -104,6 +107,7 @@ impl Folder {
     /// One pass on day `n`: the body it uploaded, if any.
     fn pass(&mut self, n: i64) -> Option<Value> {
         let (env, now, on) = (&self.env, Self::day(n), self.setting.on);
+        let titles = on && !self.setting.titles_off;
         let (destination, names_first) = (self.setting.device, self.setting.first);
         let start = self.setting.start;
         let sent = self.setting.payloads.len();
@@ -129,7 +133,7 @@ impl Folder {
             machine_id: "machine-test",
             destination,
             policy: crate::snapshots::SnapshotUploadPolicy {
-                session_titles_enabled: on,
+                session_titles_enabled: titles,
                 workspace_labels_enabled: on,
                 ..Default::default()
             },
@@ -502,6 +506,25 @@ fn a_receipt_without_its_first_day_is_checked_once_more() {
     let again = folder.pass(1).expect("its names are replaced");
     assert!(!again.to_string().contains(AFTER));
     assert_eq!(saved()["names_from"], json!(Folder::after(1).unwrap()));
+    folder.env.cleanup();
+}
+
+/// The two label settings are one switch, and the server sends them equal.
+/// Should they ever arrive apart, no name goes, the folder's own included.
+#[test]
+fn a_folder_is_named_only_with_both_label_settings_on() {
+    let mut folder = Folder::new("labels-forward-apart");
+    (folder.setting.on, folder.setting.first) = (true, Some(ALL_DAYS));
+    folder.setting.titles_off = true;
+    folder.work(0, "s1", AFTER);
+    let body = folder.pass(0).expect("the counts go");
+    for word in [AFTER, FOLDER] {
+        assert!(!body.to_string().contains(word), "{word}");
+    }
+    folder.setting.titles_off = false;
+    let named = folder.pass(0).expect("both on: the names go");
+    assert_eq!(named["workspace_label"], FOLDER);
+    assert!(named.to_string().contains(AFTER));
     folder.env.cleanup();
 }
 
@@ -1110,6 +1133,7 @@ fn a_clock_ahead_of_the_server_names_nothing_while_labels_are_off() {
 fn the_seven_day_list_mode_needs_details() {
     let mut setting = Setting {
         on: true,
+        titles_off: false,
         first: Folder::after(0),
         device: "device-a",
         start: None,
