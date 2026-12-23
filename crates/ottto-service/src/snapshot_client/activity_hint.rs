@@ -1,7 +1,9 @@
 //! Live activity capabilities and tolerant decoding of optional hint fields.
 use super::*;
 
-/// The live response's field for the first UTC day whose names may go.
+/// The live response's two fields for the first UTC day whose names may go:
+/// what applies, and the day when one does.
+const NAMES_STATE: &str = "names_first_day_state";
 const NAMES_FIRST_DAY: &str = "names_first_day";
 
 /// The first UTC day whose names may go for this account on this Mac, as the
@@ -9,10 +11,13 @@ const NAMES_FIRST_DAY: &str = "names_first_day";
 /// and after this account last connected this Mac following another account.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum NamesFrom {
-    /// Not sent (an older server), not readable here, or the server has no
-    /// date to give.
+    /// Not sent (an older server), not readable here, a state this build
+    /// does not know, or the server has no date to give. Labels switched off
+    /// read as this too: the label settings themselves say so.
     #[default]
     Unknown,
+    /// Labels were never switched and no other account used this Mac before.
+    EveryDay,
     /// Julian day.
     Day(i32),
 }
@@ -20,11 +25,16 @@ pub(crate) enum NamesFrom {
 crate::heap_layout_bound::no_heap!(true; NamesFrom);
 
 impl NamesFrom {
-    fn read(value: Option<&Value>) -> Self {
-        value
-            .and_then(Value::as_str)
-            .and_then(plain_date)
-            .map_or(Self::Unknown, |day| Self::Day(day.to_julian_day()))
+    /// A day counts only with the state that carries one, and no day with
+    /// the state that carries none.
+    fn read(state: Option<&Value>, day: Option<&Value>) -> Self {
+        match (state.and_then(Value::as_str), day) {
+            (Some("every_day"), None | Some(Value::Null)) => Self::EveryDay,
+            (Some("from_day"), Some(Value::String(day))) => {
+                plain_date(day).map_or(Self::Unknown, |day| Self::Day(day.to_julian_day()))
+            }
+            _ => Self::Unknown,
+        }
     }
 }
 
@@ -94,9 +104,13 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         &hint.server_time,
         &time::format_description::well_known::Rfc3339,
     )
-    .map(|at| at.to_offset(time::UtcOffset::UTC).to_julian_day());
-    hint.names_first_day = match (NamesFrom::read(value.get(NAMES_FIRST_DAY)), answered) {
-        (NamesFrom::Day(day), Ok(today)) if day <= today.saturating_add(1) => NamesFrom::Day(day),
+    .ok()
+    .and_then(|at| at.checked_to_offset(time::UtcOffset::UTC))
+    .map(|at| at.to_julian_day());
+    let names = NamesFrom::read(value.get(NAMES_STATE), value.get(NAMES_FIRST_DAY));
+    hint.names_first_day = match (names, answered) {
+        (NamesFrom::Day(day), Some(today)) if day <= today.saturating_add(1) => names,
+        (NamesFrom::EveryDay, Some(_)) => names,
         _ => NamesFrom::Unknown,
     };
     hint.config_root_enabled = value
@@ -225,6 +239,7 @@ mod tests {
             "recommended_scan_after":"2026-01-01T00:05:00Z",
         });
         let read = |value: &Value| decode_activity_hint(value.clone()).unwrap().names_first_day;
+        // An older server sends neither field.
         assert_eq!(read(&value), NamesFrom::Unknown);
         let day = |y, m, d| {
             let month = time::Month::try_from(m).unwrap();
@@ -234,28 +249,62 @@ mod tests {
                     .to_julian_day(),
             )
         };
-        for (sent, expected) in [
-            (Value::Null, NamesFrom::Unknown),
-            (json!("2025-03-09"), day(2025, 3, 9)),
-            (json!("1970-01-01"), day(1970, 1, 1)),
+        for (state, sent, expected) in [
+            (json!("from_day"), json!("2025-03-09"), day(2025, 3, 9)),
+            (json!("from_day"), json!("1970-01-01"), day(1970, 1, 1)),
             // The day after the answer's own day is the latest there can be.
-            (json!("2026-01-02"), day(2026, 1, 2)),
-            (json!("2026-01-03"), NamesFrom::Unknown),
-            (json!("9999-12-31"), NamesFrom::Unknown),
-            (json!("2025-03-09T00:00:00Z"), NamesFrom::Unknown),
-            (json!("2025-02-30"), NamesFrom::Unknown),
-            (json!("soon"), NamesFrom::Unknown),
-            (json!(""), NamesFrom::Unknown),
-            (json!(42), NamesFrom::Unknown),
-            (json!(true), NamesFrom::Unknown),
+            (json!("from_day"), json!("2026-01-02"), day(2026, 1, 2)),
+            (json!("from_day"), json!("2026-01-03"), NamesFrom::Unknown),
+            (json!("from_day"), json!("9999-12-31"), NamesFrom::Unknown),
+            (
+                json!("from_day"),
+                json!("2025-03-09T00:00:00Z"),
+                NamesFrom::Unknown,
+            ),
+            (json!("from_day"), json!("2025-02-30"), NamesFrom::Unknown),
+            (json!("from_day"), json!("soon"), NamesFrom::Unknown),
+            (json!("from_day"), json!(""), NamesFrom::Unknown),
+            (json!("from_day"), json!(42), NamesFrom::Unknown),
+            (json!("from_day"), json!(true), NamesFrom::Unknown),
+            (json!("from_day"), Value::Null, NamesFrom::Unknown),
+            (json!("every_day"), Value::Null, NamesFrom::EveryDay),
+            // A day belongs to one state only.
+            (json!("every_day"), json!("2025-03-09"), NamesFrom::Unknown),
+            (json!("labels_off"), Value::Null, NamesFrom::Unknown),
+            (json!("labels_off"), json!("2025-03-09"), NamesFrom::Unknown),
+            (json!("unknown"), Value::Null, NamesFrom::Unknown),
+            (json!("unknown"), json!("2025-03-09"), NamesFrom::Unknown),
+            // A state this build does not know, or one of another type.
+            (json!("from_week"), json!("2025-03-09"), NamesFrom::Unknown),
+            (json!("EVERY_DAY"), Value::Null, NamesFrom::Unknown),
+            (json!(true), json!("2025-03-09"), NamesFrom::Unknown),
+            (json!(1), Value::Null, NamesFrom::Unknown),
+            (Value::Null, json!("2025-03-09"), NamesFrom::Unknown),
         ] {
+            value[NAMES_STATE] = state;
             value[NAMES_FIRST_DAY] = sent;
             assert_eq!(read(&value), expected, "{value}");
         }
+        // A day without its state says nothing, and the state alone names
+        // every day only when that is the state.
+        let mut bare = value.clone();
+        bare.as_object_mut().unwrap().remove(NAMES_STATE);
+        bare[NAMES_FIRST_DAY] = json!("2025-03-09");
+        assert_eq!(read(&bare), NamesFrom::Unknown);
+        bare.as_object_mut().unwrap().remove(NAMES_FIRST_DAY);
+        bare[NAMES_STATE] = json!("from_day");
+        assert_eq!(read(&bare), NamesFrom::Unknown);
+        bare[NAMES_STATE] = json!("every_day");
+        assert_eq!(read(&bare), NamesFrom::EveryDay);
         // Without a readable time of its own the answer says nothing.
+        value[NAMES_STATE] = json!("from_day");
         value[NAMES_FIRST_DAY] = json!("2025-03-09");
-        value["server_time"] = json!("soon");
-        assert_eq!(read(&value), NamesFrom::Unknown);
+        for time in ["soon", "9999-12-31T23:59:59-01:00"] {
+            value["server_time"] = json!(time);
+            assert_eq!(read(&value), NamesFrom::Unknown, "{time}");
+            bare["server_time"] = json!(time);
+            assert_eq!(read(&bare), NamesFrom::Unknown, "{time}");
+        }
         // The answer's day is its UTC day, however its time is written.
         value[NAMES_FIRST_DAY] = json!("2026-01-03");
         value["server_time"] = json!("2026-01-02T01:00:00+02:00");
@@ -266,5 +315,6 @@ mod tests {
         value["server_time"] = json!("2026-01-01T00:00:00Z");
         let stored = serde_json::to_value(decode_activity_hint(value).unwrap()).unwrap();
         assert!(stored.get(NAMES_FIRST_DAY).is_none());
+        assert!(stored.get(NAMES_STATE).is_none());
     }
 }

@@ -731,6 +731,9 @@ struct Capture {
 }
 
 impl Uploader for Capture {
+    fn names_account(&self) -> Option<String> {
+        Some("a".into())
+    }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         if self.fail {
             anyhow::bail!("offline");

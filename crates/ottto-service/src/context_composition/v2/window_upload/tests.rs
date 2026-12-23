@@ -16,6 +16,7 @@ impl From<Hint> for FetchedHint {
         Self {
             server_time: Some(hint.at),
             settings: Some(hint),
+            names_first: None,
         }
     }
 }
@@ -1399,6 +1400,9 @@ struct Relay {
 }
 
 impl Uploader for Relay {
+    fn names_account(&self) -> Option<String> {
+        Some("a".into())
+    }
     fn window_hint(&mut self) -> Result<FetchedHint> {
         Ok(self.live.clone().map(FetchedHint::from).unwrap_or_default())
     }

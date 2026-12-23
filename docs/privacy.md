@@ -382,13 +382,20 @@ it. Days are told by the Mac's clock. If that clock runs ahead, work done in
 the last minutes of a UTC day, before labels were switched on in those same
 minutes, can be dated on the next day and named when it is first read, or read
 again, after midnight. If the server's answer gives no first day while
-readable labels are on, the daily context upload waits, totals included, for
+readable labels are on (an older server, an answer the Mac cannot read, or a
+server that cannot tell), the daily context upload waits, totals included, for
 an answer that does. A result read in such a pass after its call goes without
 names, also when the server sets no limit. The Mac saves the latest first day
-it was given for each of its connections and does not go back to an earlier
-one; if that saved day is lost, it takes the next answer as given. After a
-later first day, a folder not used since keeps the names uploaded before
-until that day begins.
+it was given for each account, in the state of its session counter under the
+account key that state already holds, and does not go back to an earlier
+one. A Mac that has no such state yet, or lost it, takes each answer as given.
+Each folder's upload receipt holds the first day its last upload was built
+with; when the day in force is another one, or the receipt does not say, the
+folder uploads again in the next pass, so every folder with readable labels on
+uploads once more after the update that brings this. One case stays as an
+earlier version left it: that version stored a tool's name under the day its
+result arrived, so a call made while labels were off, whose result came on a
+later, allowed day, can still go with its name until that day is 30 days old.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks

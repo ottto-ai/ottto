@@ -32,6 +32,9 @@ struct Pass {
 }
 
 impl Uploader for Pass {
+    fn names_account(&self) -> Option<String> {
+        Some(self.signed_in.get().into())
+    }
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({

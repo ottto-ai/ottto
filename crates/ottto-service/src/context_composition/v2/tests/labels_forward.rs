@@ -27,7 +27,11 @@ struct Setting {
 
 impl Uploader for Setting {
     fn window_hint(&mut self) -> anyhow::Result<FetchedHint> {
-        Ok(self.answered.map(FetchedHint::at).unwrap_or_default())
+        let answer = self.answered.map(FetchedHint::at).unwrap_or_default();
+        Ok(answer.naming(self.first))
+    }
+    fn names_account(&self) -> Option<String> {
+        Some(self.device.into())
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         self.payloads.push(request.clone());
@@ -414,12 +418,13 @@ fn labels_off_and_on_again_bring_no_earlier_name_back() {
     assert!(first.to_string().contains(SWITCH));
     assert_eq!(folder.pass(3), None);
 
-    // The day of the change cannot be told from the upload of that day.
-    assert_eq!(folder.turn_on(4), None);
-    let again = folder.pass(5).expect("the names sent before are replaced");
+    // The receipt says which first day the upload was built with.
+    let again = folder.turn_on(4);
+    let again = again.expect("the names sent before are replaced in this pass");
     for word in [OFF, SWITCH, FOLDER] {
         assert!(!again.to_string().contains(word), "{word}");
     }
+    assert_eq!(folder.pass(4), None);
     assert_eq!(folder.pass(5), None);
     folder.work(5, "s3", AFTER);
     let later = folder.pass(5).unwrap().to_string();
@@ -445,9 +450,44 @@ fn work_on_the_day_of_a_change_uploads_without_earlier_names() {
     folder.env.cleanup();
 }
 
+/// A receipt written before the first day was kept in it, or by a build from
+/// before that: which days it named cannot be told, so the folder uploads
+/// once more.
+#[test]
+fn a_receipt_without_its_first_day_uploads_once_more() {
+    /// The receipt's fields as released before this one.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Released {
+        details_enabled: bool,
+        names_enabled: Option<bool>,
+        generation: u64,
+        state_sha: String,
+        posted_at: i64,
+        destination: String,
+    }
+    let mut folder = Folder::new("labels-forward-receipt");
+    folder.turn_on(0);
+    folder.work(1, "s1", AFTER);
+    folder.pass(1).unwrap();
+    assert_eq!(folder.pass(1), None);
+    let scope = folder.env.scope(SOURCE);
+    let path = upload::ack_path(&folder.env.state, SOURCE, &scope.scope_id);
+    let mut receipt = checkpoint::read_json::<Value>(&path).unwrap().unwrap();
+    assert_eq!(receipt["names_from"], json!(Folder::after(0).unwrap()));
+    // What a build from before the field reads, and what it saves again.
+    let released: Released = serde_json::from_value(receipt.clone()).unwrap();
+    receipt.as_object_mut().unwrap().remove("names_from");
+    assert_eq!(serde_json::to_value(&released).unwrap(), receipt);
+    checkpoint::write_json(&path, &receipt).unwrap();
+    let again = folder.pass(1).expect("the folder uploads once more");
+    assert!(again.to_string().contains(AFTER));
+    assert_eq!(folder.pass(1), None);
+    folder.env.cleanup();
+}
+
 /// An answer can arrive out of order. A first day already seen for this
-/// connection is not moved back by a later answer; another connection has
-/// its own.
+/// account is not moved back by a later answer; another account has its
+/// own.
 #[test]
 fn an_earlier_first_day_in_a_later_answer_names_nothing_more() {
     let mut folder = Folder::new("labels-forward-back");

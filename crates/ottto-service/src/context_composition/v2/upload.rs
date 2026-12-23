@@ -57,6 +57,11 @@ pub(super) trait Uploader {
     fn window_hint(&mut self) -> Result<super::window_upload::FetchedHint> {
         Ok(Default::default())
     }
+    /// The signed-in account, as the counter's saved state names it. Without
+    /// one no name goes: the day saved for it cannot be looked up.
+    fn names_account(&self) -> Option<String> {
+        None
+    }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt>;
 }
 
@@ -127,24 +132,13 @@ impl UploadTarget<'_> {
     pub(super) fn names_unknown(&self) -> bool {
         self.policy.names() && self.names_first.is_none()
     }
-
-    /// When an upload made before `today` stops being current because the
-    /// first day with names is later than the day it went: at the start of
-    /// that first day, in unix seconds. Not on the day of the change itself,
-    /// which the upload of that day cannot be told from.
-    fn names_moved_at(&self, today: Day) -> Option<i64> {
-        let from = self.names_first.filter(|from| *from != ALL_DAYS)?;
-        let start = date_of(from)?.midnight().assume_utc().unix_timestamp();
-        (from <= today).then_some(start)
-    }
 }
 
-/// The server's first day with names as a day here. The first day of 1970,
-/// or an earlier one, sets no limit.
+/// The server's first day with names as a day here.
 pub(super) fn first_named_day(answered: NamesFrom) -> Option<Day> {
     match answered {
         NamesFrom::Unknown => None,
-        NamesFrom::Day(day) if day <= OffsetDateTime::UNIX_EPOCH.to_julian_day() => Some(ALL_DAYS),
+        NamesFrom::EveryDay => Some(ALL_DAYS),
         NamesFrom::Day(day) => Some(day),
     }
 }
@@ -160,6 +154,10 @@ pub(super) struct UploadAck {
     /// Needed: an unchanged scope returns before `state_sha`, so a flip would wait for staleness.
     #[serde(default)]
     pub(super) names_enabled: Option<bool>,
+    /// The first day with names this upload was built with. None when it went
+    /// without names, and on a receipt from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) names_from: Option<Day>,
     pub(super) generation: u64,
     pub(super) state_sha: String,
     pub(super) posted_at: i64,
@@ -223,8 +221,14 @@ impl UploadAck {
         })
     }
 
-    /// Whether the same totals would now upload differently. A first day with
-    /// names later than this upload counts too: its names are replaced then,
+    /// Whether names would now go from another first day than in this upload.
+    /// A receipt that does not say counts as another day, never as the same.
+    fn names_day_moved(&self, target: &UploadTarget) -> bool {
+        target.policy.names() && self.names_from != target.names_from()
+    }
+
+    /// Whether the same totals would now upload differently. Another first
+    /// day with names counts too: the names are replaced in the next pass,
     /// not at the weekly refresh.
     pub(super) fn upload_shape_changed(&self, target: &UploadTarget, now: i64) -> bool {
         let day = |at: i64| {
@@ -235,16 +239,11 @@ impl UploadAck {
             || self
                 .names_enabled
                 .is_some_and(|names| names != target.policy.names())
-            || day(now).is_some_and(|today| {
-                let moved = target.names_moved_at(today);
-                (self.names_enabled == Some(true)
-                    && moved.is_some_and(|moved| self.posted_at < moved))
-                    // A file list goes by name from the day its last unnamed
-                    // day leaves it. A quiet folder would miss that day
-                    // otherwise.
-                    || day(self.posted_at).is_some_and(|then| {
-                        target.lists_named(then) != target.lists_named(today)
-                    })
+            || self.names_day_moved(target)
+            // A file list goes by name from the day its last unnamed day
+            // leaves it. A quiet folder would miss that day otherwise.
+            || day(now).zip(day(self.posted_at)).is_some_and(|(today, then)| {
+                target.lists_named(then) != target.lists_named(today)
             })
     }
 }
@@ -421,10 +420,7 @@ fn upload_known(
         // move the acknowledgment forward instead of uploading.
         let advanced = UploadAck {
             generation: scope.generation,
-            // A later first day with names that changes nothing: settled.
-            posted_at: target
-                .names_moved_at(window.today)
-                .map_or(ack.posted_at, |moved| ack.posted_at.max(moved)),
+            names_from: target.names_from(),
             ..ack.clone()
         };
         return UploadResult {
@@ -436,6 +432,7 @@ fn upload_known(
         windows: BTreeMap::new(),
         details_enabled: target.details_enabled,
         names_enabled: Some(target.policy.names()),
+        names_from: target.names_from(),
         generation: scope.generation,
         state_sha,
         posted_at: now_secs,
