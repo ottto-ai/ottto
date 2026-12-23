@@ -462,7 +462,8 @@ fn quoted_memory_notes() {
     let inside = json!({"path":"/work/repo/docs/CLAUDE.md","type":"Project","content":"Inside."});
     let rules = || Some(Key::Start(YourSetup, Kind::Instructions, None));
     // The files as logged, then the text that was sent as spans in order.
-    let cases: [(Value, Vec<(Option<Key>, String)>); 3] = [
+    type Spans = Vec<(Option<Key>, String)>;
+    let cases: [(Value, Spans); 3] = [
         (
             json!([inside, memory]),
             vec![
