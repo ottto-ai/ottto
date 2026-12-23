@@ -975,7 +975,11 @@ the order of their own times, as the cost reader compares them: a lower line
 written again at the charge's time or before it changes nothing. A decrease
 at a later time, a higher line dated before the charge, or two lines of one
 time that disagree cancel the charge. Without both times the written order
-decides. The line with the latest time supplies the day. Ordinary counts still
+decides. Only the charge's latest numbers and time are kept, so a line is
+compared with those alone and not with every earlier line, as the cost reader
+compares it. A cancelled charge stays cancelled, and a line read after the
+charge has landed changes nothing. The line with the latest time supplies
+the day. Ordinary counts still
 use the original request day and include requests declined for type totals.
 
 Claude Code uses the cost reader's reply key and usage fields. Each file
