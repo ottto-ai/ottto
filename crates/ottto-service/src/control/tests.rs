@@ -16405,59 +16405,6 @@ pub(crate) fn owner_return_credential_for_test(
 }
 
 #[test]
-#[serial]
-/// [behaviour] Only another account taking this Mac over is saved, once.
-fn a_takeover_is_saved_when_another_account_signs_in() {
-    if !crate::test_isolation::run_here() {
-        return;
-    }
-    let _env = relogin_env("takeover");
-    let mut taken = Vec::new();
-    for (n, user) in ["a", "a", "b", "b", "b", "a"].into_iter().enumerate() {
-        if n == 4 {
-            relogin_local_logout();
-        }
-        let device = relogin_device(&format!("takeover-{n}"), &["codex"]);
-        owner_return_credential_for_test(&device, &format!("takeover-secret-{n}"), user);
-        let state = crate::backfill::load_backfill_state(&default_support_dir());
-        assert_eq!(state.taken_over_at().is_some(), state.taken_over.is_some());
-        taken.push(state.taken_over);
-    }
-    let by = |n: usize| taken[n].as_ref().map(|(by, _)| by.as_str());
-    assert_eq!((by(0), by(1)), (None, None), "a first account, twice");
-    assert_eq!((by(2), by(5)), (Some("b|org"), Some("a|org")));
-    // Signed in already, b keeps its time. After a sign-out others may have
-    // counted here, so the time moves.
-    assert_eq!(&taken[3], &taken[2]);
-    assert_eq!(by(4), Some("b|org"));
-    assert_ne!(&taken[4], &taken[2]);
-    let at = |n: usize| {
-        let taken_over = taken[n].clone();
-        let state = crate::backfill::BackfillState {
-            taken_over,
-            ..Default::default()
-        };
-        state.taken_over_at()
-    };
-    assert!(at(4) >= at(2), "never back: {:?} {:?}", at(4), at(2));
-
-    // A sign-in of b that saved its time and then failed, while a stayed
-    // signed in and went on working: b's next sign-in moves the time.
-    let (dir, early) = (default_support_dir(), "2001-01-01T00:00:00Z");
-    let mut seeded = crate::backfill::load_backfill_state(&dir);
-    seeded.taken_over = Some(("b|org".into(), early.into()));
-    crate::backfill::save_backfill_state(&dir, &seeded).unwrap();
-    let before = time::OffsetDateTime::now_utc().unix_timestamp();
-    let device = relogin_device("takeover-6", &["codex"]);
-    owner_return_credential_for_test(&device, "takeover-secret-6", "b");
-    let state = crate::backfill::load_backfill_state(&dir);
-    assert_eq!(state.taken_over.as_ref().unwrap().0, "b|org");
-    let at = state.taken_over_at().unwrap();
-    let after = time::OffsetDateTime::now_utc().unix_timestamp();
-    assert!((before..=after).contains(&at), "{at}");
-}
-
-#[test]
 /// [regress] Logout after either active write cannot publish a mixed
 /// namespace or alter already-recorded forward history before pending clear.
 fn owner_return_logout_preserves_history_at_promotion_failure_cuts() {
@@ -16969,9 +16916,6 @@ fn owner_return_rotation_matches_main_without_return_proof() {
     promote_relogin(&pending, &candidate, &token);
     assert_eq!(active_namespace(), canonical);
     assert_eq!(fs::read(store.path()).unwrap(), b"unreadable history");
-    // That history may hold another account: this one counts as taking over.
-    let state = crate::backfill::load_backfill_state(&default_support_dir());
-    assert!(state.taken_over.is_some());
 }
 
 #[test]

@@ -148,11 +148,11 @@ pub(super) struct Gate {
     erased_through: BTreeMap<String, u64>,
     erased_all_through: u64,
     checked_at: i64,
+    /// The first day names may go, per destination, as last answered.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    names_first: BTreeMap<String, super::aggregate::Day>,
     #[serde(skip)]
     fresh_hint: bool,
-    /// This pass's answer is older than one already seen for the account.
-    #[serde(skip)]
-    stale_hint: bool,
     #[serde(skip)]
     claude: bool,
     // Local to this read or send. A failed clock sample is not a consent change.
@@ -814,7 +814,6 @@ impl Gate {
             let latest = self.latest.entry(h.destination.clone()).or_default();
             if h.at < *latest {
                 self.confirmed = false;
-                self.stale_hint = true;
             }
             *latest = (*latest).max(h.at);
         }
@@ -874,25 +873,45 @@ impl Gate {
         gate.answered(answered_at);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
-            if gate.stale_hint {
-                // An older answer may be from before labels went off: the
-                // folders wait for a pass with a current one.
-                target.labels_switched = Default::default();
-            }
+            target.names_first = gate
+                .first_named_day(target.destination, target.names_first)
+                .0;
             gate.names_all_days =
                 target.start.is_none() && target.names_from() == Some(super::upload::ALL_DAYS);
         }
         Some(gate)
     }
 
-    /// What the time of this pass's answer says: the server's day, and whether
-    /// the answer is older than one already seen here, also when it names no
-    /// account.
+    /// The server's day, from the time of this pass's answer.
     fn answered(&mut self, at: Option<i64>) {
         self.names_through = at
             .and_then(|at| OffsetDateTime::from_unix_timestamp_nanos(at.into()).ok())
             .map(|at| super::aggregate::day_of(at.date()));
-        self.stale_hint |= at.is_some_and(|at| self.latest.values().any(|seen| at < *seen));
+    }
+
+    /// The first day names may go in this pass, and whether the saved one
+    /// moved. The server decides the day; an answer can arrive out of order,
+    /// so a day already seen for this destination is never moved back. Without
+    /// an answer in this pass there is none.
+    fn first_named_day(
+        &mut self,
+        destination: &str,
+        answered: Option<super::aggregate::Day>,
+    ) -> (Option<super::aggregate::Day>, bool) {
+        let Some(answered) = answered else {
+            return (None, false);
+        };
+        match self.names_first.get_mut(destination) {
+            Some(saved) if *saved >= answered => (Some(*saved), false),
+            Some(saved) => {
+                *saved = answered;
+                (Some(answered), true)
+            }
+            None => {
+                self.names_first.insert(destination.to_owned(), answered);
+                (Some(answered), true)
+            }
+        }
     }
 
     fn same_pass(&self, pass: &Self) -> bool {
@@ -960,6 +979,11 @@ impl Gate {
         // An out-of-range sample still has to apply settings such as opt-out.
         let now = now.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
         dirty |= gate.update(hint, sample, now);
+        if let Some(target) = target {
+            dirty |= gate
+                .first_named_day(target.destination, target.names_first)
+                .1;
+        }
         if dirty {
             stats.record_install(write_json(&path, &saved).ok()?);
         }

@@ -1,9 +1,9 @@
-//! Names in the changed-days upload: every name while nobody ever switched
-//! readable labels, else only those of days after they were switched on.
+//! Names in the changed-days upload: only those of the days the server allows
+//! for this account on this Mac, from the first day it gives.
 use super::*;
 use crate::composition_kinds::Part;
+use crate::context_composition::v2::upload::ALL_DAYS;
 use crate::context_composition::v2::window_upload::FetchedHint;
-use crate::snapshot_client::LabelsSwitch;
 
 const SOURCE: Source = Source::Claude;
 const FOLDER: &str = "quiet-folder";
@@ -15,10 +15,9 @@ const AFTER: &str = "cedar";
 /// The server's side of the setting, and who is signed in here.
 struct Setting {
     on: bool,
-    switched: LabelsSwitch,
+    /// The first day names may go, as this pass's answer says.
+    first: Option<Day>,
     device: &'static str,
-    /// When it took this Mac over from another account.
-    taken_over: Option<i64>,
     /// The first day that may go, when the history before it stays behind.
     start: Option<Day>,
     /// The server's time in this pass's answer, when it differs from the Mac's.
@@ -62,9 +61,8 @@ impl Folder {
             env,
             setting: Setting {
                 on: false,
-                switched: LabelsSwitch::Unknown,
+                first: None,
                 device: "device-a",
-                taken_over: None,
                 start: None,
                 answered: None,
                 payloads: Vec::new(),
@@ -102,8 +100,8 @@ impl Folder {
     /// One pass on day `n`: the body it uploaded, if any.
     fn pass(&mut self, n: i64) -> Option<Value> {
         let (env, now, on) = (&self.env, Self::day(n), self.setting.on);
-        let (destination, labels_switched) = (self.setting.device, self.setting.switched);
-        let (account_since, start) = (self.setting.taken_over, self.setting.start);
+        let (destination, names_first) = (self.setting.device, self.setting.first);
+        let start = self.setting.start;
         let sent = self.setting.payloads.len();
         let mut run = Run {
             clock: &env.clock,
@@ -133,8 +131,7 @@ impl Folder {
             },
             details_enabled: true,
             names_withheld: true,
-            labels_switched,
-            account_since,
+            names_first,
             start,
         };
         let stats = run_source(&mut run, SOURCE, from_ref(&env.root), Some(target), None);
@@ -154,10 +151,15 @@ impl Folder {
         body
     }
 
+    /// The server's answer after a change on day `n`: the next day.
+    fn after(n: i64) -> Option<Day> {
+        Some(day_of(Self::day(n).date()) + 1)
+    }
+
     /// Labels are switched on on day `n`; what that day's pass uploads.
     fn turn_on(&mut self, n: i64) -> Option<Value> {
         self.setting.on = true;
-        self.setting.switched = LabelsSwitch::At(Self::day(n).unix_timestamp());
+        self.setting.first = Self::after(n);
         self.pass(n)
     }
 }
@@ -398,8 +400,9 @@ fn a_folder_label_waits_for_a_day_after_labels_came_on() {
     assert_eq!(bodies.after["workspace_label"], FOLDER);
 }
 
-/// Off and on again, with no pass in between: the folder uploads
-/// once more, and the names of the earlier period do not come back.
+/// Off and on again, with no pass in between: on the first day names may go
+/// again the folder uploads once more, and the names of the earlier period do
+/// not come back.
 #[test]
 fn labels_off_and_on_again_bring_no_earlier_name_back() {
     let mut folder = Folder::new("labels-forward-again");
@@ -411,17 +414,71 @@ fn labels_off_and_on_again_bring_no_earlier_name_back() {
     assert!(first.to_string().contains(SWITCH));
     assert_eq!(folder.pass(3), None);
 
-    let again = folder
-        .turn_on(4)
-        .expect("the names sent before are replaced");
+    // The day of the change cannot be told from the upload of that day.
+    assert_eq!(folder.turn_on(4), None);
+    let again = folder.pass(5).expect("the names sent before are replaced");
     for word in [OFF, SWITCH, FOLDER] {
         assert!(!again.to_string().contains(word), "{word}");
     }
-    assert_eq!(folder.pass(4), None);
+    assert_eq!(folder.pass(5), None);
     folder.work(5, "s3", AFTER);
     let later = folder.pass(5).unwrap().to_string();
     assert!(later.contains(AFTER));
     assert!(!later.contains(OFF) && !later.contains(SWITCH));
+    folder.env.cleanup();
+}
+
+/// A folder used on the day of the change uploads that day, and already
+/// without the names of the earlier period.
+#[test]
+fn work_on_the_day_of_a_change_uploads_without_earlier_names() {
+    let mut folder = Folder::new("labels-forward-again-used");
+    folder.turn_on(0);
+    folder.work(1, "s1", SWITCH);
+    assert!(folder.pass(1).unwrap().to_string().contains(SWITCH));
+    folder.setting.first = Folder::after(3);
+    folder.work(3, "s2", AFTER);
+    let body = folder.pass(3).expect("new work uploads").to_string();
+    for word in [SWITCH, AFTER, FOLDER] {
+        assert!(!body.contains(word), "{word}");
+    }
+    folder.env.cleanup();
+}
+
+/// An answer can arrive out of order. A first day already seen for this
+/// connection is not moved back by a later answer; another connection has
+/// its own.
+#[test]
+fn an_earlier_first_day_in_a_later_answer_names_nothing_more() {
+    let mut folder = Folder::new("labels-forward-back");
+    folder.turn_on(3);
+    folder.work(2, "s1", SWITCH);
+    folder.work(4, "s2", AFTER);
+    let body = folder.pass(4).unwrap().to_string();
+    assert!(body.contains(AFTER) && !body.contains(SWITCH), "{body}");
+    for earlier in [Folder::after(0), Some(ALL_DAYS)] {
+        folder.setting.first = earlier;
+        folder.work(4, "s3", AFTER);
+        let body = folder.pass(4).expect("new work uploads");
+        // The all-time rows stay without names too.
+        assert!(rows(&body, "tools")
+            .iter()
+            .all(|row| row["window"] != "all"));
+        let body = body.to_string();
+        assert!(body.contains(AFTER) && !body.contains(SWITCH), "{body}");
+    }
+    // The saved day does not stand in for an answer without one.
+    folder.setting.first = None;
+    folder.work(4, "s4", AFTER);
+    assert_eq!(folder.pass(4), None);
+    // Another connection of this Mac starts from its own answer.
+    folder.setting.device = "device-b";
+    folder.setting.first = Folder::after(0);
+    let other = folder
+        .pass(4)
+        .expect("a new connection uploads")
+        .to_string();
+    assert!(other.contains(SWITCH) && other.contains(AFTER), "{other}");
     folder.env.cleanup();
 }
 
@@ -553,12 +610,12 @@ fn a_session_that_began_before_labels_names_no_tool() {
     folder.env.cleanup();
 }
 
-/// Nobody ever switched labels: every name goes, also in the all-time rows and
+/// The server sets no limit: every name goes, also in the all-time rows and
 /// with a result that came in a later pass.
 #[test]
-fn labels_never_switched_name_everything() {
+fn no_limit_from_the_server_names_everything() {
     let mut folder = Folder::new("labels-forward-never");
-    (folder.setting.on, folder.setting.switched) = (true, LabelsSwitch::Never);
+    (folder.setting.on, folder.setting.first) = (true, Some(ALL_DAYS));
     folder.work(0, "s1", OFF);
     let first = folder.pass(0).unwrap();
     let named = |body: &Value, list: &str, window: &str, word: &str| {
@@ -593,13 +650,13 @@ fn labels_never_switched_name_everything() {
     folder.env.cleanup();
 }
 
-/// Labels on, but the settings do not say since when, or could not be read: an
+/// Labels on, but the answer gives no first day, or could not be read: an
 /// upload would replace the server's names with nothing, so it waits.
 #[test]
-fn an_unknown_switch_time_waits_for_a_pass_that_knows() {
+fn an_answer_without_a_first_day_waits_for_a_pass_that_has_one() {
     let mut folder = Folder::new("labels-forward-unknown");
     folder.work(0, "s1", OFF);
-    // Labels off: the switch time is not needed.
+    // Labels off: the day is not needed.
     let off = folder.pass(0).expect("labels off still uploads");
     assert!(!off.to_string().contains(OFF));
 
@@ -610,7 +667,12 @@ fn an_unknown_switch_time_waits_for_a_pass_that_knows() {
     assert_eq!(folder.pass(1), None);
     assert_eq!(folder.pass(9), None);
 
-    folder.setting.switched = LabelsSwitch::Never;
+    assert!(
+        folder.last.contains("uploads_wait_labels_time"),
+        "{}",
+        folder.last
+    );
+    folder.setting.first = Some(ALL_DAYS);
     let known = folder.pass(9).expect("nothing counted was lost");
     for word in [OFF, AFTER, FOLDER] {
         assert!(known.to_string().contains(word), "{word}");
@@ -627,13 +689,13 @@ fn an_unknown_switch_time_waits_for_a_pass_that_knows() {
     folder.env.cleanup();
 }
 
-/// Another account counted here and its history came along. Labels may have
-/// been off for it, so its days go with their totals and without names. This
-/// account's own days are named, though it never switched labels.
+/// Another account counted here and its history came along. The server gives
+/// the next account the day after it connected, so the earlier days go with
+/// their totals and without names. This account's own days are named.
 #[test]
 fn days_of_an_earlier_account_go_without_names() {
     let mut folder = Folder::new("labels-forward-account");
-    (folder.setting.on, folder.setting.switched) = (true, LabelsSwitch::Never);
+    (folder.setting.on, folder.setting.first) = (true, Some(ALL_DAYS));
     folder.work(0, "s1", OFF);
     // A first account keeps its names, also on a new registration.
     assert!(folder.pass(0).unwrap().to_string().contains(OFF));
@@ -641,7 +703,7 @@ fn days_of_an_earlier_account_go_without_names() {
     assert!(folder.pass(0).unwrap().to_string().contains(OFF));
 
     folder.setting.device = "device-b";
-    folder.setting.taken_over = Some(Folder::day(0).unix_timestamp());
+    folder.setting.first = Folder::after(0);
     let brought = folder.pass(0).expect("the history comes along");
     assert_ne!(rows(&brought, "daily_aggregates").len(), 0);
     assert_ne!(brought["top_files_withheld"]["files"], 0);
@@ -661,7 +723,7 @@ fn days_of_an_earlier_account_go_without_names() {
 #[test]
 fn a_call_from_before_a_start_date_names_no_later_result() {
     let mut folder = Folder::new("labels-forward-start");
-    (folder.setting.on, folder.setting.switched) = (true, LabelsSwitch::Never);
+    (folder.setting.on, folder.setting.first) = (true, Some(ALL_DAYS));
     let (cwd, path) = (folder.env.cwd(), folder.env.root.join("p/s1.jsonl"));
     let mut turn = claude_turn(&cwd, Folder::day(0).date(), 41);
     turn[1]["message"]["content"][0]["name"] = json!(format!("mcp__{OFF}__lookup"));
@@ -815,7 +877,7 @@ fn a_codex_inner_call_without_the_cells_day_names_nothing() {
 fn a_quiet_folder_gets_its_file_lists_on_the_day_they_may_go() {
     let mut folder = Folder::new("labels-forward-quiet-lists");
     folder.setting.on = true;
-    folder.setting.switched = LabelsSwitch::At(Folder::day(0).unix_timestamp());
+    folder.setting.first = Folder::after(0);
     folder.work(1, "s1", AFTER);
     let first = folder.pass(1).expect("the counted day uploads");
     assert!(first.get("top_files_7d").is_none() && first.get("top_files").is_none());
@@ -844,7 +906,7 @@ fn a_quiet_folder_gets_its_file_lists_on_the_day_they_may_go() {
 fn the_all_time_copy_under_a_start_date_names_no_add_on() {
     let mut folder = Folder::new("labels-forward-start-copy");
     folder.setting.on = true;
-    folder.setting.switched = LabelsSwitch::At(Folder::day(0).unix_timestamp());
+    folder.setting.first = Folder::after(0);
     folder.setting.start = Some(day_of(Folder::day(1).date()));
     folder.work(1, "s1", AFTER);
     let body = folder.pass(1).expect("the first own day uploads");
@@ -877,7 +939,7 @@ fn a_tool_dated_ahead_of_today_does_not_name_the_folder() {
 fn file_lists_under_a_start_date_hold_no_earlier_day() {
     let mut folder = Folder::new("labels-forward-start-lists");
     folder.setting.on = true;
-    folder.setting.switched = LabelsSwitch::At(Folder::day(0).unix_timestamp());
+    folder.setting.first = Folder::after(0);
     // The new account signed in at noon of day 1.
     let noon = Folder::day(1).date().midnight().assume_utc() + time::Duration::hours(12);
     let saved = crate::backfill::BackfillState {
@@ -938,7 +1000,7 @@ fn a_clock_ahead_of_the_server_names_nothing_while_labels_are_off() {
     assert!(folder.last.contains("results_unnamed"), "{}", folder.last);
     // Switched on at the end of the server's day 0: day 1 is a whole day after.
     folder.setting.on = true;
-    folder.setting.switched = LabelsSwitch::At(Folder::day(0).unix_timestamp());
+    folder.setting.first = Folder::after(0);
     folder.setting.answered = Some(Folder::day(1).unix_timestamp());
     folder.work(1, "s2", AFTER);
     let body = folder.pass(1).expect("the switch and the new work upload");
@@ -959,14 +1021,13 @@ fn a_clock_ahead_of_the_server_names_nothing_while_labels_are_off() {
 fn the_seven_day_list_mode_needs_details() {
     let mut setting = Setting {
         on: true,
-        switched: LabelsSwitch::At(Folder::day(0).unix_timestamp()),
+        first: Folder::after(0),
         device: "device-a",
-        taken_over: None,
         start: None,
         answered: None,
         payloads: Vec::new(),
     };
-    let switched = setting.switched;
+    let names_first = setting.first;
     let mut target = UploadTarget {
         uploader: &mut setting,
         machine_id: "machine-test",
@@ -977,8 +1038,7 @@ fn the_seven_day_list_mode_needs_details() {
         },
         details_enabled: true,
         names_withheld: true,
-        labels_switched: switched,
-        account_since: None,
+        names_first,
         start: None,
     };
     let today = |n: i64| day_of(Folder::day(n).date());
@@ -987,8 +1047,8 @@ fn the_seven_day_list_mode_needs_details() {
     target.details_enabled = false;
     assert_eq!(target.lists_named(today(7)), (false, false));
     assert_eq!(target.lists_named(today(30)), (false, true));
-    // An unverified sign-in state, or a takeover time that cannot be read.
-    target.account_since = Some(i64::MAX);
+    // An answer without a first day.
+    target.names_first = None;
     assert_eq!(target.names_from(), None);
     assert_eq!(target.lists_named(today(30)), (false, false));
 }

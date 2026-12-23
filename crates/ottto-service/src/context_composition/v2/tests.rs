@@ -848,8 +848,7 @@ impl Env {
             policy: crate::snapshots::SnapshotUploadPolicy::default(),
             details_enabled: false,
             names_withheld: false,
-            labels_switched: crate::snapshot_client::LabelsSwitch::Never,
-            account_since: None,
+            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
             start: None,
         });
         fs::create_dir_all(&self.root).unwrap();
@@ -3158,8 +3157,7 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
             policy,
             details_enabled: false,
             names_withheld: false,
-            labels_switched: crate::snapshot_client::LabelsSwitch::Never,
-            account_since: None,
+            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
             start: None,
         };
         let (request, _) =
@@ -3346,8 +3344,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
-        labels_switched: crate::snapshot_client::LabelsSwitch::Never,
-        account_since: None,
+        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
         start: None,
     };
     let (request, dropped) =

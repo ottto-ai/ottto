@@ -138,11 +138,6 @@ pub struct BackfillState {
     /// unknown policy holds it (cross-org `full` move).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim_backfill_policy_full: bool,
-    /// The account that took this Mac over from another one, and when. Written
-    /// only then: a first account, or the same one signing in again, has none
-    /// or keeps it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) taken_over: Option<(String, String)>,
     /// Set only by a well-formed protected-list read, including an empty list.
     /// Never automatically cleared by a claim, index rebuild or census.
     #[serde(default, skip_serializing_if = "ClaudeHistoryListIntent::is_absent")]
@@ -197,14 +192,7 @@ pub fn load_backfill_state(state_dir: &Path) -> BackfillState {
     };
     match File::open(&path) {
         Ok(file) => serde_json::from_reader(BufReader::new(file)).unwrap_or_else(|_| unverified()),
-        // A link to nothing opens as "no file", but something was saved here.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if path.symlink_metadata().is_ok() {
-                unverified()
-            } else {
-                BackfillState::default()
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BackfillState::default(),
         Err(_) => unverified(),
     }
 }
@@ -558,31 +546,7 @@ pub fn apply_claim_backfill_policy_for_destination(
     user_id: &str,
     destination_namespace: Option<&str>,
 ) -> Result<()> {
-    apply_claim(
-        state_dir,
-        policy,
-        cutoff_at,
-        user_id,
-        destination_namespace,
-        None,
-    )
-}
-
-/// The claim's policy and, when another account counted here before, its
-/// takeover `(account, time, fresh)`, in one save: a sign-in that cannot write
-/// the state leaves neither.
-pub(crate) fn apply_claim(
-    state_dir: &Path,
-    policy: Option<&str>,
-    cutoff_at: Option<&str>,
-    user_id: &str,
-    destination_namespace: Option<&str>,
-    takeover: Option<(&str, &str, bool)>,
-) -> Result<()> {
     update_backfill_state(state_dir, |state| {
-        if let Some((account, at, fresh)) = takeover {
-            set_takeover(state, account, at, fresh);
-        }
         state.claim_backfill_policy_full = policy == Some("full");
         let parsed_cutoff = cutoff_at.and_then(parse_rfc3339);
         let new_cutoff = match (policy, parsed_cutoff) {
@@ -618,61 +582,13 @@ pub(crate) fn apply_claim(
     })
 }
 
-/// `account` takes this Mac over from another account at `at`. The account
-/// that already did keeps its time, unless this is a `fresh` sign-in: it is
-/// not the one signed in right now, so others may have counted here since.
-fn set_takeover(state: &mut BackfillState, account: &str, at: &str, fresh: bool) {
-    let taken = state.taken_over.as_ref();
-    if fresh || taken.is_none_or(|(by, _)| by != account) {
-        // Never earlier than a time already saved: the clock may have been
-        // set back since.
-        let later = taken
-            .map(|(_, saved)| saved.as_str())
-            .filter(|saved| parse_rfc3339(saved) > parse_rfc3339(at));
-        state.taken_over = Some((account.to_owned(), later.unwrap_or(at).to_owned()));
-    }
-}
-
-impl BackfillState {
-    /// Unix seconds. A saved time that cannot be read is the last one there
-    /// is: no day counts as this account's own.
-    pub(crate) fn taken_over_at(&self) -> Option<i64> {
-        let (_, at) = self.taken_over.as_ref()?;
-        Some(parse_rfc3339(at).map_or(i64::MAX, time::OffsetDateTime::unix_timestamp))
-    }
-
-    /// The time names may go after. While the saved sign-in state is
-    /// unverified, who counted here is not known: no day's names go.
-    pub(crate) fn names_since(&self) -> Option<i64> {
-        if self.prior_history_unverified {
-            Some(i64::MAX)
-        } else {
-            self.taken_over_at()
-        }
-    }
-}
-
 /// StateMissing N2: a Claude census completed under the history gate clears
 /// the unverified marker. The gate's cutoff then keeps the rebuilt history
 /// gated, so the marker no longer has to suppress Claude's bootstrap and
 /// replay. Reloads first, as the completion writer does, so a concurrent
 /// claim is not clobbered.
 pub fn clear_prior_history_unverified(state_dir: &Path) -> Result<()> {
-    let now = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
     update_backfill_state(state_dir, |state| {
-        if state.prior_history_unverified {
-            // The saved state was lost and rebuilt. Which accounts counted
-            // here before is no longer known, so names go from the day after
-            // the rebuild (a time that cannot be read is the last one).
-            // A sign-in since then keeps its account, not its earlier time.
-            eprintln!("ottto-service: sign_in_state_rebuilt=1");
-            // Nor a later one, when the clock was set back since.
-            let (by, saved) = state.taken_over.take().unzip();
-            let later = saved.filter(|saved| parse_rfc3339(saved) > parse_rfc3339(&now));
-            state.taken_over = Some((by.unwrap_or_default(), later.unwrap_or(now)));
-        }
         state.prior_history_unverified = false;
     })
 }
@@ -908,93 +824,6 @@ pub fn mark_backfill_complete_for_destination(
 mod tests {
     use super::*;
     use std::fs;
-
-    /// A state that was lost and rebuilt takes the rebuild as a takeover by
-    /// nobody known; a healthy one takes none. A sign-in saves its takeover
-    /// and its policy together or not at all, and may be tried again.
-    #[test]
-    fn a_rebuilt_state_and_a_blocked_sign_in_leave_no_earlier_names() {
-        let dir = temp_dir("backfill-rebuilt-takeover");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(backfill_state_path(&dir), b"{ not json").unwrap();
-        assert!(load_backfill_state(&dir).prior_history_unverified);
-        let now = || time::OffsetDateTime::now_utc().unix_timestamp();
-        let before = now();
-        clear_prior_history_unverified(&dir).unwrap();
-        let state = load_backfill_state(&dir);
-        assert!(!state.prior_history_unverified);
-        let at = state.taken_over_at().expect("the rebuild counts");
-        assert!((before..=now()).contains(&at), "{at}");
-
-        let healthy = temp_dir("backfill-rebuilt-takeover-healthy");
-        apply_claim_backfill_policy(&healthy, Some("full"), None, "u").unwrap();
-        clear_prior_history_unverified(&healthy).unwrap();
-        assert_eq!(load_backfill_state(&healthy).taken_over, None);
-
-        let blocked = temp_dir("backfill-blocked-takeover");
-        let temp = backfill_state_path(&blocked).with_extension("json.tmp");
-        fs::create_dir_all(&temp).unwrap();
-        let takeover = Some(("b|org", "2026-01-01T00:00:00Z", true));
-        let claim = || apply_claim(&blocked, Some("full"), None, "u", None, takeover);
-        assert!(claim().is_err());
-        assert_eq!(load_backfill_state(&blocked), BackfillState::default());
-        fs::remove_dir_all(&temp).unwrap();
-        claim().unwrap();
-        let saved = load_backfill_state(&blocked);
-        assert_eq!(saved.taken_over_at(), Some(1_767_225_600));
-        assert!(saved.claim_backfill_policy_full);
-        // One save holds both.
-        let saves = state_directory_syncs();
-        let again = Some(("c|org", "2026-01-03T00:00:00Z", true));
-        let from = Some("2026-01-03T00:00:00Z");
-        apply_claim(&blocked, Some("from"), from, "u", None, again).unwrap();
-        assert_eq!(state_directory_syncs(), saves + 1);
-        let both = load_backfill_state(&blocked);
-        assert_eq!(both.taken_over_at(), Some(1_767_398_400));
-        assert_eq!(both.backfill_cutoff_at.as_deref(), from);
-        // A clock set back since then does not move the time back.
-        let back = Some(("b|org", "2026-01-02T00:00:00Z", true));
-        apply_claim(&blocked, Some("full"), None, "u", None, back).unwrap();
-        let saved = load_backfill_state(&blocked);
-        let by = saved.taken_over.as_ref().map(|(by, _)| by.as_str());
-        assert_eq!(by, Some("b|org"));
-        assert_eq!(saved.taken_over_at(), Some(1_767_398_400));
-
-        // A sign-in while the rebuilt state is still unverified keeps its
-        // account; its time moves to the moment the state counts again.
-        let claimed = temp_dir("backfill-rebuilt-takeover-claimed");
-        fs::create_dir_all(&claimed).unwrap();
-        fs::write(backfill_state_path(&claimed), b"{ not json").unwrap();
-        apply_claim(&claimed, Some("full"), None, "u", None, takeover).unwrap();
-        let marked = load_backfill_state(&claimed);
-        assert!(marked.prior_history_unverified);
-        // Until then no day's names go.
-        assert_eq!(marked.names_since(), Some(i64::MAX));
-        let before = now();
-        clear_prior_history_unverified(&claimed).unwrap();
-        let state = load_backfill_state(&claimed);
-        let by = state.taken_over.as_ref().map(|(by, _)| by.as_str());
-        assert_eq!(by, Some("b|org"));
-        assert!(state.taken_over_at() >= Some(before), "{state:?}");
-        assert_eq!(state.names_since(), state.taken_over_at());
-        // A sign-in dated later than the check, as after the clock was set
-        // back, keeps its time.
-        fs::write(backfill_state_path(&claimed), b"{ not json").unwrap();
-        let ahead = Some(("b|org", "2999-01-01T00:00:00Z", true));
-        apply_claim(&claimed, Some("full"), None, "u", None, ahead).unwrap();
-        clear_prior_history_unverified(&claimed).unwrap();
-        let state = load_backfill_state(&claimed);
-        assert_eq!(state.taken_over_at(), Some(32_472_144_000));
-
-        // A link to a state that is gone is a damaged state, not a first install.
-        let linked = temp_dir("backfill-rebuilt-takeover-linked");
-        fs::create_dir_all(&linked).unwrap();
-        std::os::unix::fs::symlink(linked.join("gone.json"), backfill_state_path(&linked)).unwrap();
-        assert!(load_backfill_state(&linked).prior_history_unverified);
-        for dir in [dir, healthy, blocked, claimed, linked] {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
 
     #[test]
     fn destination_completion_survives_returns_and_replay_is_owed_per_destination() {
@@ -2214,7 +2043,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(BackfillState; completed_destination_replays, first_census_ends, first_read_tiers, completed_parser_versions, completed_replay_revisions, completed_destination_namespaces, last_completed_at, last_report, backfill_cutoff_at, backfill_cutoff_user_id, backfill_cutoff_destination_namespace, prior_history_unverified, claim_backfill_policy_full, taken_over, claude_history_list_intent);
+crate::heap_layout_bound::fields!(BackfillState; completed_destination_replays, first_census_ends, first_read_tiers, completed_parser_versions, completed_replay_revisions, completed_destination_namespaces, last_completed_at, last_report, backfill_cutoff_at, backfill_cutoff_user_id, backfill_cutoff_destination_namespace, prior_history_unverified, claim_backfill_policy_full, claude_history_list_intent);
 
 crate::heap_layout_bound::fields!(FirstReadTier; days, done, stopped, finished);
 

@@ -365,34 +365,30 @@ what it uploaded before, and the daemon reads no transcript again to fill it
 in. Turning a setting off takes effect on the server for data already uploaded,
 and on every later upload.
 
-While nobody ever switched readable labels, daily context composition uploads
-name tools, MCP servers, files and folders for every day. After a switch they
-name them only for whole UTC days after labels were switched on. A folder's
-label then goes only once a tool was used there on such a day, and a session's
-largest tool only when all its uploaded days qualify. The seven-day and 30-day
-file lists go by name once all their days qualify. Totals of other days, and
-all-time totals, go without names. The daemon then keeps a result's names only
-if it read the tool call in the same pass and both happened on the same UTC
-day, and only for a day the server had already begun when the daemon read it.
-Days are told by the Mac's clock. If that clock runs ahead, work done in the
-last minutes of a UTC day, before labels were switched on in those same
+Daily context composition uploads name tools, MCP servers, files and folders
+only for the UTC days the server allows for this account on this Mac. Its
+settings answer gives the first such day: the day after readable labels were
+last switched on, and after this account last connected this Mac following
+another account. The server decides this from its own record of the Mac's
+connections; the Mac keeps no record of earlier accounts for it. When the
+server sets no limit, names go for every day. Otherwise a folder's label goes
+only once a tool was used there on an allowed day, and a session's largest
+tool only when all its uploaded days are allowed. The seven-day and 30-day
+file lists go by name once all their days are allowed. Totals of other days,
+and all-time totals, go without names. The daemon then keeps a result's names
+only if it read the tool call in the same pass and both happened on the same
+UTC day, and only for a day the server had already begun when the daemon read
+it. Days are told by the Mac's clock. If that clock runs ahead, work done in
+the last minutes of a UTC day, before labels were switched on in those same
 minutes, can be dated on the next day and named when it is first read, or read
-again, after midnight. If the server does not say when labels were
-switched, or its answer is older than one this Mac already had, the upload
-waits. A result read in such a pass after its call goes without names, also
-when labels were never switched.
-When an account takes over this Mac and its history from another account, the
-days up to the change go with their totals and without names. The Mac
-saves which account took over last, and when; signing in again after a
-sign-out moves that time forward, never back. If that saved sign-in state is
-damaged, the daemon rebuilds it; no names go until it is checked, and then
-only from the day after. If the file is gone completely, or an earlier
-version of the app that does not know this record saved the file in between,
-the daemon cannot tell this from a first install: names from before an
-account change can then go to the current account while readable labels are
-on. The same holds for account changes made before the version that
-introduced this record, and when the Mac's clock was set back by a day or
-more at the sign-in that changed the account.
+again, after midnight. If the server's answer gives no first day while
+readable labels are on, the daily context upload waits, totals included, for
+an answer that does. A result read in such a pass after its call goes without
+names, also when the server sets no limit. The Mac saves the latest first day
+it was given for each of its connections and does not go back to an earlier
+one; if that saved day is lost, it takes the next answer as given. After a
+later first day, a folder not used since keeps the names uploaded before
+until that day begins.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks

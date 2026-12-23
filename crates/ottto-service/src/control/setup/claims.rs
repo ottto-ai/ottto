@@ -677,8 +677,6 @@ pub(in crate::control) fn complete_pending_auth_claim(
             ),
             ClaimRelayDeviceCredential::None | ClaimRelayDeviceCredential::Prepared(_) => None,
         },
-        &account,
-        false,
     )?;
     KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
         .save(&completed.setup_run_token)
@@ -722,55 +720,19 @@ pub(in crate::control) fn complete_pending_auth_claim(
 /// backfill state (`snapshot_backfill_state.json`). An unwritable state file is
 /// a poisoned-state error for `"from"` decisions — proceeding without the
 /// cutoff would double-count the previous owner's history at org level.
-/// Also saves when `account` takes this Mac over from another one: a confirmed
-/// switch, or a different owner in the account file or the owner history. One
-/// of those that cannot be read may hold another owner, so it counts as one.
 fn persist_claim_backfill_policy(
     policy: Option<&str>,
     cutoff_at: Option<&str>,
     user_id: &str,
     namespace: Option<String>,
-    account: &LocalAccountBinding,
-    switched: bool,
 ) -> Result<(), LocalApiError> {
     let support_dir = default_support_dir();
-    let id = |account: &LocalAccountBinding| {
-        let user = account.user.as_ref()?.id.clone();
-        let organization = account.organization.as_ref().map(|org| org.id.clone());
-        Some((user, organization.unwrap_or_default()))
-    };
-    let mut takeover = None;
-    if let Some(own) = id(account) {
-        let active = FileAccountStore::default().load().ok();
-        let known = FileOwnerSnapshotNamespaceStore::default().load().ok();
-        let unread = active.is_none() || known.is_none();
-        let known = known.into_iter().flatten().map(|row| row.key.owner);
-        let mut earlier = known.map(|owner| (owner.user_id, owner.organization_id));
-        let signed_in = active.as_ref().and_then(id);
-        let another = switched
-            || unread
-            || signed_in.as_ref().is_some_and(|now| *now != own)
-            || earlier.any(|other| other != own);
-        if another {
-            let at = time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .or_state_poisoned()?;
-            // Only the account signed in right now keeps a time saved before:
-            // after a sign-out, or a try that did not finish, others may have
-            // counted here since.
-            let fresh = switched || signed_in.as_ref() != Some(&own);
-            takeover = Some((format!("{}|{}", own.0, own.1), at, fresh));
-        }
-    }
-    crate::backfill::apply_claim(
+    crate::backfill::apply_claim_backfill_policy_for_destination(
         &support_dir,
         policy,
         cutoff_at,
         user_id,
         namespace.as_deref(),
-        takeover
-            .as_ref()
-            .map(|(account, at, fresh)| (account.as_str(), at.as_str(), *fresh)),
     )
     .map_err(|error| {
         eprintln!("ottto-service: persisting claim backfill policy failed: {error}");
@@ -985,8 +947,6 @@ fn install_staged_account_switch(
             .map(|(device, secret)| {
                 crate::snapshot_sync::snapshot_destination_namespace(device, secret, None)
             }),
-        &staged.new_account,
-        true,
     )?;
     KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
         .save(&staged.setup_run_token)
@@ -1775,8 +1735,6 @@ fn write_and_verify_pending_claim_commit(
             candidate_secret,
             pending_snapshot_alias(pending).as_ref(),
         )),
-        &claim.account,
-        false,
     )?;
     write_and_verify_active_device_credential(
         pending,

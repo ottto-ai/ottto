@@ -1,34 +1,46 @@
 //! Live activity capabilities and tolerant decoding of optional hint fields.
 use super::*;
 
-/// Since when readable labels are on, from `labels_switched_on_at` of the live
-/// response. Only an explicit null means nobody ever switched them.
+/// The live response's field for the first UTC day whose names may go.
+const NAMES_FIRST_DAY: &str = "names_first_day";
+
+/// The first UTC day whose names may go for this account on this Mac, as the
+/// server decides it: the day after readable labels were last switched on,
+/// and after this account last connected this Mac following another account.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum LabelsSwitch {
-    /// Not sent, not readable here, or not readable for the server (which then
-    /// sends the last day of year 9999).
+pub(crate) enum NamesFrom {
+    /// Not sent (an older server), not readable here, or the server has no
+    /// date to give.
     #[default]
     Unknown,
-    Never,
-    /// Unix seconds.
-    At(i64),
+    /// Julian day.
+    Day(i32),
 }
 
-crate::heap_layout_bound::no_heap!(true; LabelsSwitch);
+crate::heap_layout_bound::no_heap!(true; NamesFrom);
 
-impl LabelsSwitch {
+impl NamesFrom {
     fn read(value: Option<&Value>) -> Self {
-        match value {
-            Some(Value::Null) => Self::Never,
-            Some(Value::String(at)) => {
-                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
-                    .ok()
-                    .filter(|at| at.year() < 9999)
-                    .map_or(Self::Unknown, |at| Self::At(at.unix_timestamp()))
-            }
-            _ => Self::Unknown,
-        }
+        value
+            .and_then(Value::as_str)
+            .and_then(plain_date)
+            .map_or(Self::Unknown, |day| Self::Day(day.to_julian_day()))
     }
+}
+
+/// `YYYY-MM-DD` and nothing else.
+fn plain_date(text: &str) -> Option<time::Date> {
+    let bytes = text.as_bytes();
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let (year, month, day) = (&text[..4], &text[5..7], &text[8..]);
+    if !(digits(year) && digits(month) && digits(day)) {
+        return None;
+    }
+    let month = time::Month::try_from(month.parse::<u8>().ok()?).ok()?;
+    time::Date::from_calendar_date(year.parse().ok()?, month, day.parse().ok()?).ok()
 }
 
 /// Decodes a hint and tracks whether the server sent `workspace_labels_enabled`.
@@ -76,15 +88,17 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .and_then(Value::as_u64)
         .unwrap_or(0);
     hint.window_labels_on_since = text("window_labels_on_since");
-    hint.labels_switched_on_at = LabelsSwitch::read(value.get("labels_switched_on_at"));
-    // An answer whose own time cannot be read cannot be told from an older one.
-    let timed = time::OffsetDateTime::parse(
+    // The day after a change is never later than the day after the answer's
+    // own. An answer whose time cannot be read, or a later day, says nothing.
+    let answered = time::OffsetDateTime::parse(
         &hint.server_time,
         &time::format_description::well_known::Rfc3339,
-    );
-    if timed.is_err() {
-        hint.labels_switched_on_at = LabelsSwitch::Unknown;
-    }
+    )
+    .map(|at| at.to_offset(time::UtcOffset::UTC).to_julian_day());
+    hint.names_first_day = match (NamesFrom::read(value.get(NAMES_FIRST_DAY)), answered) {
+        (NamesFrom::Day(day), Ok(today)) if day <= today.saturating_add(1) => NamesFrom::Day(day),
+        _ => NamesFrom::Unknown,
+    };
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -201,38 +215,56 @@ mod tests {
         }
     }
 
-    /// [behaviour] Only an explicit null says "never switched".
+    /// [behaviour] The first day with names is read only from a plain date.
     #[test]
-    fn a_labels_switch_is_never_guessed() {
+    fn the_first_day_with_names_is_never_guessed() {
         let mut value = json!({
             "source":"codex", "server_time":"2026-01-01T00:00:00Z",
             "record_count_15m":0, "record_count_24h":0,
             "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
             "recommended_scan_after":"2026-01-01T00:05:00Z",
         });
-        let read = |value: &Value| {
-            decode_activity_hint(value.clone())
-                .unwrap()
-                .labels_switched_on_at
+        let read = |value: &Value| decode_activity_hint(value.clone()).unwrap().names_first_day;
+        assert_eq!(read(&value), NamesFrom::Unknown);
+        let day = |y, m, d| {
+            let month = time::Month::try_from(m).unwrap();
+            NamesFrom::Day(
+                time::Date::from_calendar_date(y, month, d)
+                    .unwrap()
+                    .to_julian_day(),
+            )
         };
-        assert_eq!(read(&value), LabelsSwitch::Unknown);
         for (sent, expected) in [
-            (Value::Null, LabelsSwitch::Never),
-            (json!("1970-01-02T00:00:00.5Z"), LabelsSwitch::At(86_400)),
-            (json!("1970-01-02T02:00:00+02:00"), LabelsSwitch::At(86_400)),
-            (json!("9999-12-31T00:00:00Z"), LabelsSwitch::Unknown),
-            (json!("soon"), LabelsSwitch::Unknown),
-            (json!(42), LabelsSwitch::Unknown),
+            (Value::Null, NamesFrom::Unknown),
+            (json!("2025-03-09"), day(2025, 3, 9)),
+            (json!("1970-01-01"), day(1970, 1, 1)),
+            // The day after the answer's own day is the latest there can be.
+            (json!("2026-01-02"), day(2026, 1, 2)),
+            (json!("2026-01-03"), NamesFrom::Unknown),
+            (json!("9999-12-31"), NamesFrom::Unknown),
+            (json!("2025-03-09T00:00:00Z"), NamesFrom::Unknown),
+            (json!("2025-02-30"), NamesFrom::Unknown),
+            (json!("soon"), NamesFrom::Unknown),
+            (json!(""), NamesFrom::Unknown),
+            (json!(42), NamesFrom::Unknown),
+            (json!(true), NamesFrom::Unknown),
         ] {
-            value["labels_switched_on_at"] = sent;
+            value[NAMES_FIRST_DAY] = sent;
             assert_eq!(read(&value), expected, "{value}");
         }
         // Without a readable time of its own the answer says nothing.
-        value["labels_switched_on_at"] = Value::Null;
+        value[NAMES_FIRST_DAY] = json!("2025-03-09");
         value["server_time"] = json!("soon");
-        assert_eq!(read(&value), LabelsSwitch::Unknown);
-        // A stored hint keeps no switch time: every pass reads its own.
+        assert_eq!(read(&value), NamesFrom::Unknown);
+        // The answer's day is its UTC day, however its time is written.
+        value[NAMES_FIRST_DAY] = json!("2026-01-03");
+        value["server_time"] = json!("2026-01-02T01:00:00+02:00");
+        assert_eq!(read(&value), NamesFrom::Unknown);
+        value["server_time"] = json!("2026-01-01T23:00:00-02:00");
+        assert_eq!(read(&value), day(2026, 1, 3));
+        // A stored hint keeps no day: every pass reads its own.
+        value["server_time"] = json!("2026-01-01T00:00:00Z");
         let stored = serde_json::to_value(decode_activity_hint(value).unwrap()).unwrap();
-        assert!(stored.get("labels_switched_on_at").is_none());
+        assert!(stored.get(NAMES_FIRST_DAY).is_none());
     }
 }

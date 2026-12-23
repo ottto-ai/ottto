@@ -32,7 +32,7 @@ use super::{
 };
 use crate::composition_kinds::{Kind, Part};
 use crate::context_footprint::sha256_hex;
-use crate::snapshot_client::LabelsSwitch;
+use crate::snapshot_client::NamesFrom;
 use crate::snapshots::SnapshotUploadPolicy;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -80,11 +80,11 @@ pub(super) struct UploadTarget<'a> {
     pub(super) details_enabled: bool,
     /// The server accepts withheld totals.
     pub(super) names_withheld: bool,
-    /// Since when readable labels are on, as this pass's settings say.
-    pub(super) labels_switched: LabelsSwitch,
-    /// When this account took this Mac over from another one, in unix seconds:
-    /// labels may have been off for that one.
-    pub(super) account_since: Option<i64>,
+    /// The first day whose names may go, as the server says in this pass for
+    /// this account on this Mac: the first full day after a change, since the
+    /// day of a change cannot be split. `ALL_DAYS` when it sets no limit.
+    /// `None`: not known in this pass.
+    pub(super) names_first: Option<Day>,
     /// The first day that may go, when an earlier account's history stays
     /// behind. Totals on this Mac keep every day.
     pub(super) start: Option<Day>,
@@ -103,25 +103,9 @@ impl UploadTarget<'_> {
         }
     }
 
-    /// The first day whose names may go: `ALL_DAYS`, or the first full day
-    /// after labels were switched on, and after this account came here. The day
-    /// of a change cannot be split. `None` sends no name.
-    fn labels_from(&self) -> Option<Day> {
-        let next_day = |at: i64| {
-            let at = OffsetDateTime::from_unix_timestamp(at).ok()?;
-            Some(day_of(at.date()) + 1)
-        };
-        let switched = match self.labels_switched {
-            LabelsSwitch::Unknown => return None,
-            LabelsSwitch::Never => ALL_DAYS,
-            LabelsSwitch::At(at) => next_day(at)?,
-        };
-        let account = self.account_since.map_or(Some(ALL_DAYS), next_day)?;
-        Some(switched.max(account))
-    }
-
+    /// The first day whose names go, when labels are on. `None` sends no name.
     pub(super) fn names_from(&self) -> Option<Day> {
-        self.labels_from().filter(|_| self.policy.names())
+        self.names_first.filter(|_| self.policy.names())
     }
 
     /// Whether the 7-day and the 30-day file list go by name on `today`: each
@@ -137,11 +121,31 @@ impl UploadTarget<'_> {
         )
     }
 
-    /// Labels are on, but since when is not known in this pass. The server
-    /// replaces its rows with what is sent, so nothing goes: rows without
-    /// names would erase good ones.
+    /// Labels are on, but from which day is not known in this pass. The
+    /// server replaces its rows with what is sent, so nothing goes: rows
+    /// without names would erase good ones.
     pub(super) fn names_unknown(&self) -> bool {
-        self.policy.names() && self.labels_switched == LabelsSwitch::Unknown
+        self.policy.names() && self.names_first.is_none()
+    }
+
+    /// When an upload made before `today` stops being current because the
+    /// first day with names is later than the day it went: at the start of
+    /// that first day, in unix seconds. Not on the day of the change itself,
+    /// which the upload of that day cannot be told from.
+    fn names_moved_at(&self, today: Day) -> Option<i64> {
+        let from = self.names_first.filter(|from| *from != ALL_DAYS)?;
+        let start = date_of(from)?.midnight().assume_utc().unix_timestamp();
+        (from <= today).then_some(start)
+    }
+}
+
+/// The server's first day with names as a day here. The first day of 1970,
+/// or an earlier one, sets no limit.
+pub(super) fn first_named_day(answered: NamesFrom) -> Option<Day> {
+    match answered {
+        NamesFrom::Unknown => None,
+        NamesFrom::Day(day) if day <= OffsetDateTime::UNIX_EPOCH.to_julian_day() => Some(ALL_DAYS),
+        NamesFrom::Day(day) => Some(day),
     }
 }
 
@@ -219,24 +223,29 @@ impl UploadAck {
         })
     }
 
-    /// Whether the same totals would now upload differently. Labels switched
-    /// off and on since this upload count too: its names are replaced now, not
-    /// at the weekly refresh.
+    /// Whether the same totals would now upload differently. A first day with
+    /// names later than this upload counts too: its names are replaced then,
+    /// not at the weekly refresh.
     pub(super) fn upload_shape_changed(&self, target: &UploadTarget, now: i64) -> bool {
+        let day = |at: i64| {
+            let at = OffsetDateTime::from_unix_timestamp(at).ok()?;
+            Some(day_of(at.date()))
+        };
         self.details_enabled != target.details_enabled
             || self
                 .names_enabled
                 .is_some_and(|names| names != target.policy.names())
-            || matches!(target.labels_switched, LabelsSwitch::At(at)
-                if self.names_enabled == Some(true) && self.posted_at < at && at <= now)
-            || {
-                // A file list goes by name from the day its last unnamed day
-                // leaves it. A quiet folder would miss that day otherwise.
-                let day =
-                    |at: i64| OffsetDateTime::from_unix_timestamp(at).map(|at| day_of(at.date()));
-                matches!((day(self.posted_at), day(now)), (Ok(then), Ok(today))
-                    if target.lists_named(then) != target.lists_named(today))
-            }
+            || day(now).is_some_and(|today| {
+                let moved = target.names_moved_at(today);
+                (self.names_enabled == Some(true)
+                    && moved.is_some_and(|moved| self.posted_at < moved))
+                    // A file list goes by name from the day its last unnamed
+                    // day leaves it. A quiet folder would miss that day
+                    // otherwise.
+                    || day(self.posted_at).is_some_and(|then| {
+                        target.lists_named(then) != target.lists_named(today)
+                    })
+            })
     }
 }
 
@@ -412,11 +421,10 @@ fn upload_known(
         // move the acknowledgment forward instead of uploading.
         let advanced = UploadAck {
             generation: scope.generation,
-            // Labels switched on again the same day change nothing: settled.
-            posted_at: match target.labels_switched {
-                LabelsSwitch::At(at) if at <= now_secs => ack.posted_at.max(at),
-                _ => ack.posted_at,
-            },
+            // A later first day with names that changes nothing: settled.
+            posted_at: target
+                .names_moved_at(window.today)
+                .map_or(ack.posted_at, |moved| ack.posted_at.max(moved)),
             ..ack.clone()
         };
         return UploadResult {
@@ -819,7 +827,7 @@ pub(super) fn build_request(
     // Without a day of its own, a folder's label goes with the first tool named
     // since: a daily row alone may hold lines whose time is not known.
     let workspace_labels = target.policy.workspace()
-        && target.labels_from().is_some_and(|from| {
+        && target.names_first.is_some_and(|from| {
             // Days ahead of today (a clock that ran fast) prove nothing.
             let first = from.max(target.start.unwrap_or(ALL_DAYS));
             let days = first..=window.today;

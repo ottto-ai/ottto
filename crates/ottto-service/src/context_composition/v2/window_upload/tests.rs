@@ -1561,8 +1561,7 @@ impl Example {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
-            labels_switched: crate::snapshot_client::LabelsSwitch::Never,
-            account_since: None,
+            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
             start: None,
         };
         let mut stats = SourceStats {
@@ -2675,8 +2674,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         policy: Default::default(),
         details_enabled: true,
         names_withheld: false,
-        labels_switched: crate::snapshot_client::LabelsSwitch::Never,
-        account_since: None,
+        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
         start: None,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);

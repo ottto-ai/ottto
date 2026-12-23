@@ -135,8 +135,7 @@ fn run_pass(
         },
         details_enabled: true,
         names_withheld: true,
-        labels_switched: crate::snapshot_client::LabelsSwitch::Never,
-        account_since: None,
+        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
         start,
     };
     let snapshots = match source {
@@ -620,14 +619,6 @@ fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
     let mut left = state(None, None, false);
     left.backfill_cutoff_destination_namespace = Some("destination".into());
     assert_eq!(harvest::saved_start(&left, Some("b")), Some(Day::MAX));
-    // A takeover time moves only the day names go from, never the totals:
-    // signing in again must not leave out days this account already had.
-    let mut late = state(Some(&saved), Some("b"), false);
-    late.taken_over = Some(("b|org".into(), rfc(5)));
-    assert_eq!(
-        harvest::saved_start(&late, Some("b")),
-        Some(day_of(day(2).date()))
-    );
     // The account file cannot be read in this pass.
     let own = state(Some(&saved), Some("b"), false);
     assert_eq!(harvest::saved_start(&own, None), Some(Day::MAX));
