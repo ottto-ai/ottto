@@ -764,6 +764,38 @@ fn a_line_without_a_time_names_nothing() {
     }
 }
 
+/// [behaviour] The client lists a row for most tool names, not for all. A
+/// row goes by the name it carries, never by the name at its position.
+#[test]
+fn a_listed_row_goes_by_the_name_it_carries() {
+    let _pass = start_token_meter::PassMeter::open();
+    let _lend = start_token_meter::Lend::for_composition().unwrap();
+    let system =
+        "Base.\nThe following deferred tools are now available:\nmcp__red__b\nmcp__red__c: Cuts.\n";
+    let ask = "Please look at this. ".repeat(40);
+    let mut file = File::default();
+    file.feed(&[shape("s", system, json!([]))]);
+    file.starts.open(false);
+    // The first name has no row, so every row sits one place early.
+    let listed = json!({"type":"deferred_tools_delta",
+        "addedNames":["mcp__blue__a","mcp__red__b","mcp__red__c"],
+        "addedLines":["mcp__red__b","mcp__red__c: Cuts."]});
+    file.feed(&[
+        attachment(listed, ""),
+        body("b", "user", json!(ask)),
+        request("1", "s", &["b"]),
+    ]);
+    let whole = system.split_inclusive('\n').map(count).sum::<u64>()
+        + count(&ask)
+        + MESSAGE_TOKENS
+        + 2 * BLOCK_TOKENS;
+    let Places(Parts(parts)) = file.reply("1", whole, true).unwrap();
+    let names: Vec<_> = parts.iter().map(|(key, _)| show(key)).collect();
+    let red = |name: &&String| name.starts_with("setup ServerListed") && name.contains("red");
+    assert_eq!(names.iter().filter(red).count(), 1, "{names:?}");
+    assert!(!names.iter().any(|name| name.contains("blue")), "{names:?}");
+}
+
 /// [behaviour] The ordinary view of a reply does not know `requestRef`: a
 /// line it reads today is still read when that field is odd.
 #[test]
