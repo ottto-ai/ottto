@@ -3,7 +3,6 @@
 use super::{Binding, Index, Journal, Pass, Report};
 use crate::context_composition::v2::checkpoint::Pin;
 use crate::context_composition::v2::window_upload::recount::swapped;
-use crate::context_composition::v2::window_upload::Sender;
 use crate::context_counter::{Day, TYPE_RULES};
 use std::path::Path;
 use std::{fs, io};
@@ -17,17 +16,40 @@ impl Pass<'_, '_> {
         Some((key, index.files.get(key)?))
     }
 
+    pub(super) fn metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        fs::metadata(path).map_err(|error| {
+            // A missing tree cannot prove that its file is gone.
+            if error.kind() == io::ErrorKind::NotFound
+                && self
+                    .roots
+                    .iter()
+                    .any(|root| path.starts_with(root) && fs::read_dir(root).is_err())
+            {
+                io::Error::other(error)
+            } else {
+                error
+            }
+        })
+    }
+
+    pub(super) fn admitted(&self, pin: &Pin) -> bool {
+        self.run
+            .roster
+            .as_ref()
+            .is_none_or(|r| r.admits_pin(self.roots, Path::new(&pin.path)))
+    }
+
     pub(super) fn admitted_scope<'a>(
         &self,
         index: &Index,
         pin: &'a Pin,
-        sender: Option<&Sender>,
+        repair: bool,
     ) -> Result<&'a str, &'static str> {
         let flag = if pin.done {
             Some("archived")
         } else if pin.quarantined {
             Some("quarantined")
-        } else if pin.waiting && (sender.is_none() || !pin.restart_at_end) {
+        } else if pin.waiting && (!repair || !pin.restart_at_end) {
             Some("waiting")
         } else if pin.restart_at_end {
             Some("restart_at_end")
@@ -35,31 +57,21 @@ impl Pass<'_, '_> {
             None
         };
         // Selection reports pin flags first. A repair checks folder access first.
-        if sender.is_none()
-            && let Some(reason) = flag
-        {
+        if !repair && let Some(reason) = flag {
             return Err(reason);
         }
         let id = pin.scope.as_deref().ok_or("no_folder")?;
-        let path = Path::new(&pin.path);
-        if !index.scope_info.contains_key(id)
-            || sender.is_some_and(|s| !s.resolves(path))
-            || self
-                .run
-                .roster
-                .as_ref()
-                .is_some_and(|r| !r.admits_pin(self.roots, path))
-        {
+        if !index.scope_info.contains_key(id) || !self.admitted(pin) {
             return Err("no_folder");
         }
         flag.map_or(Ok(id), Err)
     }
 
     fn skip(&self, index: &Index, pin: &Pin, selected: Day) -> io::Result<Option<&'static str>> {
-        if let Err(reason) = self.admitted_scope(index, pin, None) {
+        if let Err(reason) = self.admitted_scope(index, pin, false) {
             return Ok(Some(reason));
         }
-        let modified = fs::metadata(&pin.path)?.modified()?;
+        let modified = self.metadata(Path::new(&pin.path))?.modified()?;
         let since = i64::from(selected) - i64::from(SELECTION_DAYS - 1);
         let recent = modified
             .duration_since(std::time::UNIX_EPOCH)

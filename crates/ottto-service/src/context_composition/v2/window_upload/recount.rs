@@ -1,7 +1,8 @@
 //! Live server range and saved count checks for a session-day recount.
 
 use super::{
-    first_read, FirstRead, Gate, Index, Record, Run, Sender, Source, SourceStats, UploadTarget,
+    first_read, FirstRead, Gate, Index, Opened, Record, Run, Sender, Source, SourceStats,
+    UploadTarget,
 };
 use crate::context_composition::v2::harvest::recount::NewCount;
 use crate::context_composition::v2::scope::{load_manifest, scope_path, shard_id};
@@ -154,16 +155,17 @@ impl Record {
     }
 }
 
-impl Sender<'_> {
-    pub(in crate::context_composition::v2) fn resolves(&self, path: &Path) -> bool {
-        !self.gate.current.folders
-            || self
-                .folders
-                .as_ref()
-                .and_then(|p| p.transcript_id(path))
-                .is_some()
+impl Opened {
+    pub(in crate::context_composition::v2) fn recount_sender(&self) -> Option<Sender<'_>> {
+        let sender = self.sender()?;
+        if self.gate.current.folders && sender.folders.as_ref()?.registry_incomplete {
+            return None;
+        }
+        Some(sender)
     }
+}
 
+impl Sender<'_> {
     pub(in crate::context_composition::v2) fn allowed(
         &self,
         run: &Run,

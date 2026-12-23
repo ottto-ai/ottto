@@ -347,9 +347,8 @@ impl Scope {
         self.stale.set(true);
         false
     }
-    #[cfg(test)]
     pub(crate) fn incomplete(&self) -> bool {
-        self.entries.iter().any(|e| e.invalid)
+        self.stale.get() || self.entries.iter().any(|e| e.invalid)
     }
     pub(crate) fn registrations(&self) -> impl ExactSizeIterator<Item = (&Row, bool)> {
         self.entries.iter().map(|e| (&e.row, !e.trees.is_empty()))

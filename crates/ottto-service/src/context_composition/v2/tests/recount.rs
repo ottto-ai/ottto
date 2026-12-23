@@ -1,6 +1,9 @@
 //! Recount state across installs, index loss and changes of build.
 use super::*;
 use crate::context_counter::TYPE_RULES;
+use crate::snapshot_roots::confirmed;
+
+mod folders;
 
 const SOURCE: Source = Source::Claude;
 
@@ -152,6 +155,8 @@ struct Server {
     day: i32,
     typed: bool,
     skills_cache: bool,
+    roster: Option<confirmed::Scope>,
+    folders: bool,
     days: u64,
     generation: u64,
     served: BTreeMap<String, Value>,
@@ -170,6 +175,7 @@ impl Uploader for Server {
             self.typed,
             self.days,
             self.skills_cache,
+            self.folders,
         ))
     }
 
@@ -248,9 +254,15 @@ impl Server {
         cut: &mut Option<(u64, Day)>,
     ) -> Option<String> {
         let now = OffsetDateTime::from_unix_timestamp(i64::from(self.day) * 86_400).unwrap();
+        let mut roots = Vec::new();
+        if let Some(roster) = &self.roster {
+            roster.append(&mut roots);
+        } else {
+            roots.push(env.root.clone());
+        }
         let mut run = Run {
             clock: &env.clock,
-            roster: None,
+            roster: self.roster.take(),
             start_verdicts: crate::snapshots::start_verdict_store::load(
                 &env.state,
                 "synthetic-destination",
@@ -269,7 +281,7 @@ impl Server {
         harvest::recount::step(
             &mut run,
             source,
-            from_ref(&env.root),
+            &roots,
             &mut self.target(start),
             cut,
             history,
@@ -645,7 +657,7 @@ impl Case {
         let now = midnight(last);
         let mut server = Server::new(last, true, 14);
         let path = if source == SOURCE {
-            let path = env.root.join("p/session.jsonl");
+            let path = env.root.join("projects/session.jsonl");
             let mut lines = (0..days)
                 .flat_map(|i| turn(&env.cwd(), first + i, i as u32 + 1))
                 .collect::<Vec<_>>();

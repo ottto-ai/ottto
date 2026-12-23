@@ -17,7 +17,7 @@ use crate::context_composition::v2::window_upload::recount::valid_days;
 #[cfg(test)]
 use crate::context_composition::v2::window_upload::tests::recount::{stop, CRASHED};
 use crate::context_composition::v2::window_upload::{
-    self, next_generation, FirstRead, Opened, Sender, GENERATION_RANDOM_BITS,
+    self, next_generation, FirstRead, GENERATION_RANDOM_BITS,
 };
 use crate::context_counter::Day;
 use std::collections::BTreeSet;
@@ -74,18 +74,11 @@ impl Ready {
 }
 
 impl Pass<'_, '_> {
-    fn check(
-        &self,
-        index: &Index,
-        sender: &Sender<'_>,
-        key: &str,
-        entry: &Entry,
-        posted: Day,
-    ) -> Result<Ready, Held> {
+    fn check(&self, index: &Index, key: &str, entry: &Entry, posted: Day) -> Result<Ready, Held> {
         let gate = &index.gate;
         let (key, pin) = self.pin(index, key).ok_or(Held::Ended("gone"))?;
         let id = self
-            .admitted_scope(index, pin, Some(sender))
+            .admitted_scope(index, pin, true)
             .map_err(|reason| match reason {
                 "waiting" => Held::Wait,
                 "no_folder" => Held::Ended(reason),
@@ -98,7 +91,7 @@ impl Pass<'_, '_> {
         {
             return Err(Held::Wait);
         }
-        let metadata = fs::metadata(path).map_err(|e| match e.kind() {
+        let metadata = self.metadata(path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => Held::Ended("gone"),
             _ => Held::Wait,
         })?;
@@ -294,7 +287,10 @@ impl Pass<'_, '_> {
     // any marks whose old counts were already answered.
     fn owe(&self, keys: &[String], index: &mut Index, stats: &mut SourceStats) -> Result<(), ()> {
         for key in keys.iter().filter_map(|id| self.pins.get(id)) {
-            if let Some(scope) = index.files.get(key).and_then(|pin| pin.scope.clone()) {
+            if let Some(pin) = index.files.get(key)
+                && self.admitted(pin)
+                && let Some(scope) = pin.scope.clone()
+            {
                 index.owe(&scope, BTreeSet::from([shard_id(key)]));
             }
         }
@@ -345,8 +341,6 @@ impl Pass<'_, '_> {
             .filter(|(_, e)| e.behind.is_some())
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
-        let opened = Opened::from_gate(self.source, index.gate.clone());
-        let sender = opened.sender().ok_or(())?;
         index.last_window_ms = index
             .last_window_ms
             .max(journal.highest >> GENERATION_RANDOM_BITS);
@@ -384,7 +378,7 @@ impl Pass<'_, '_> {
                 break;
             }
             let first = first_kept_day(target, cut, self.today).ok_or(())?;
-            let result = match self.check(index, &sender, key, entry, posted) {
+            let result = match self.check(index, key, entry, posted) {
                 Ok(ready) => {
                     if !owed {
                         self.owe(&keys, index, &mut report.stats)?;
@@ -392,7 +386,8 @@ impl Pass<'_, '_> {
                         #[cfg(test)]
                         stop("index")?;
                     }
-                    let guard = sender
+                    let guard = self
+                        .sender
                         .allowed(self.run, self.source, target)
                         .ok_or_else(|| report.stats.count("fenced", 1))?;
                     if self.run.deadline.saturating_duration_since(Instant::now()) <= LAST_START {
@@ -438,7 +433,8 @@ impl Pass<'_, '_> {
             };
             match result {
                 Ok(new) => {
-                    sender.swap(self.run, self.source, target, new, &mut report.stats)?;
+                    self.sender
+                        .swap(self.run, self.source, target, new, &mut report.stats)?;
                     journal.close(key);
                 }
                 Err(Held::Ended(reason)) => journal.end_repair(key, reason),

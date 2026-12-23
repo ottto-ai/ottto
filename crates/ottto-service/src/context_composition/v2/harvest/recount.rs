@@ -137,6 +137,7 @@ struct Report {
 struct Pass<'a, 'r> {
     pins: BTreeMap<String, String>,
     run: &'a Run<'r>,
+    sender: window_upload::Sender<'a>,
     source: Source,
     roots: &'a [PathBuf],
     today: Day,
@@ -332,6 +333,16 @@ pub(in crate::context_composition::v2) fn step(
     }
     if !report.start_unclear {
         let binding = index.gate.binding(target.machine_id)?;
+        let opened = window_upload::Opened::from_gate(source, index.gate.clone());
+        // A partial list must never turn a temporary refusal into a final skip.
+        let Some(sender) = opened.recount_sender().filter(|_| {
+            run.roster
+                .as_ref()
+                .is_none_or(|r| !r.incomplete() && r.current())
+        }) else {
+            report.stats.count("fenced", 1);
+            return Some(journal.line(run.now, source, today, report));
+        };
         // Only the upload hash belongs on disk. Resolve it against the existing
         // pins for this pass without walking transcript folders again.
         let pass = Pass {
@@ -341,6 +352,7 @@ pub(in crate::context_composition::v2) fn step(
                 .map(|key| (window_upload::file_key(key), key.clone()))
                 .collect(),
             run,
+            sender,
             source,
             roots,
             today,

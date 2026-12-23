@@ -825,7 +825,7 @@ pub(super) fn run_for_device(
     struct NormalHint {
         days: u64,
         server_day: Option<crate::context_counter::Day>,
-        opted_out: bool,
+        skip_recount: bool,
     }
 
     // Each pass takes its own roster, relay token and activity hint.
@@ -891,7 +891,7 @@ pub(super) fn run_for_device(
                 clock.finish_source(&mut stats);
                 eprintln!("{}", stats.session_days(source));
                 health.remove(agent_source_label(snapshot_source));
-                observed.opted_out = true;
+                observed.skip_recount = true;
                 return Some(observed);
             }
             let rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
@@ -960,6 +960,7 @@ pub(super) fn run_for_device(
         ));
         print_metrics(source, &stats, now);
         observed.server_day = stats.server_day;
+        observed.skip_recount = run.roster.as_ref().is_some_and(|r| r.incomplete());
         Some(observed)
     };
     let sources = source_order(slot);
@@ -974,7 +975,10 @@ pub(super) fn run_for_device(
         }
         match run_app(&mut run, snapshot_source, source, Some(&mut reservation)) {
             Some(observed) => hints[n] = observed,
-            None => reservation.first_binding = None,
+            None => {
+                reservation.first_binding = None;
+                hints[n].skip_recount = true;
+            }
         }
     }
     reservation.record.repair_used = REPAIR_BYTES_PER_DAY.saturating_sub(run.repair_left);
@@ -990,7 +994,7 @@ pub(super) fn run_for_device(
             continue;
         }
         match recount::local(&dir, source, now, hint.days, hint.server_day) {
-            recount::Action::Work if !hint.opted_out => {
+            recount::Action::Work if !hint.skip_recount => {
                 let _ = run_app(&mut run, snapshot_source, source, None);
             }
             recount::Action::Line(line) => eprintln!("{line}"),

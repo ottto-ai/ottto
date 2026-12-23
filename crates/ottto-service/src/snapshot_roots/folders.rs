@@ -134,6 +134,7 @@ fn pair(configured: PathBuf) -> Result<(PathBuf, PathBuf)> {
 #[derive(Default, Clone)]
 pub(crate) struct Page {
     bindings: Vec<Binding>,
+    pub(crate) registry_incomplete: bool,
     sessions: BTreeMap<String, Option<usize>>,
 }
 
@@ -145,8 +146,17 @@ impl std::fmt::Debug for Page {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_REGISTRY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Page {
     pub(crate) fn capture(source: SnapshotSource, home: &Path, roots: &[PathBuf]) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(dir) = TEST_REGISTRY.with_borrow(Clone::clone) {
+            return Self::with_registry(vec![], roots, &dir, &dir, source);
+        }
         let folders = match source {
             SnapshotSource::ClaudeCode => claude(home, &Default::default())?,
             SnapshotSource::Codex => codex(home, &Default::default())?.collect::<Result<_>>()?,
@@ -173,7 +183,9 @@ impl Page {
         if let Some(registered) = &scope {
             folders.extend(registered.folders());
         }
-        Self::bind_readable(folders, roots, scope.as_ref())
+        let mut page = Self::bind_readable(folders, roots, scope.as_ref())?;
+        page.registry_incomplete = scope.as_ref().is_none_or(confirmed::Scope::incomplete);
+        Ok(page)
     }
 
     #[cfg(test)]

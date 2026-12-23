@@ -9,11 +9,13 @@ pub(in crate::context_composition::v2) fn fetched(
     token_types: bool,
     recount_days: u64,
     skills_cache: bool,
+    folders: bool,
 ) -> FetchedHint {
     Hint {
         token_types,
         recount_days,
         skills_cache,
+        folders,
         ..hint("a", day.into())
     }
     .into()
