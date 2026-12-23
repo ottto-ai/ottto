@@ -56,7 +56,11 @@ use std::fs::{File, Metadata};
 
 impl Gate {
     pub(in crate::context_composition::v2) fn repair_day(&self) -> Option<Day> {
-        (self.fresh_hint && self.active() && self.recent() && !self.clock_unreadable)
+        (self.current.recount_days == 0
+            && self.fresh_hint
+            && self.active()
+            && self.recent()
+            && !self.clock_unreadable)
             .then(|| self.day(&self.current.destination))
     }
 

@@ -938,10 +938,19 @@ impl Repairs<'_, '_> {
 impl Journal {
     fn end_repair(&mut self, key: &str, reason: &str, today: Day) {
         let mut entry = self.files.remove(key).expect("listed repair");
+        let reason = if entry.tries >= MAX_REPAIRS {
+            "stuck"
+        } else {
+            reason
+        };
         self.unmark(entry.ended.replace(reason.into()));
         *self.left.entry(reason.into()).or_default() += 1;
-        entry.behind = None;
-        if entry.watched(today) {
+        // Clearing a refusal after a failed read would give the next stale
+        // answer three fresh tries. Keep the debt until it expires or settles.
+        if reason == "stuck" || entry.tries == 0 {
+            entry.behind = None;
+        }
+        if entry.behind.is_some() || entry.watched(today) {
             self.files.insert(key.into(), entry);
         }
     }
@@ -1031,12 +1040,12 @@ impl Repairs<'_, '_> {
                         #[cfg(test)]
                         stop("index")?;
                     }
-                    if self.run.deadline.saturating_duration_since(Instant::now()) <= LAST_START {
-                        break;
-                    }
                     let guard = sender
                         .allowed(self.run, self.source, target)
                         .ok_or_else(|| report.stats.count("fenced", 1))?;
+                    if self.run.deadline.saturating_duration_since(Instant::now()) <= LAST_START {
+                        break;
+                    }
                     let mut clock = index.last_window_ms;
                     let generation = next_generation(
                         &mut clock,

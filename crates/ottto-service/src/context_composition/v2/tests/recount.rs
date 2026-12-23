@@ -146,8 +146,7 @@ fn old_index_rewrite_then_index_loss_preserve_the_recount_clock() {
 const TODAY: i32 = 20_467;
 
 // These cases serve one file. Scripted split answers only test the signal.
-// A first serve replaces
-// all prior days, later serves of the same generation replace only their day.
+// A first serve replaces all prior days. Later serves replace only their day.
 #[derive(Default)]
 struct Server {
     day: i32,
@@ -930,7 +929,8 @@ fn repair_waits_unread_while_a_shown_day_would_be_held() {
         if old {
             record["window"]["type_rules"] = json!(TYPE_RULES - 1);
             record["window"]["charge"] = Value::Null;
-            cp.parse.counts = vec![serde_json::from_value(record).unwrap()];
+            cp.parse.counts =
+                vec![serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap()];
             let path = scope_path(&c.env.state, SOURCE, &scope.scope_id);
             let generation = scope.begin_masks(&path).unwrap();
             scope
@@ -1142,5 +1142,67 @@ fn off_uses_the_saved_range_and_a_repair_accepts_a_bad_line() {
         midnight(c.first + 1).date().to_string()
     );
     assert_eq!(c.server.posts[0]["requests"], 2);
+    c.env.cleanup();
+}
+
+#[test]
+fn a_refused_day_after_an_empty_read_does_not_reset_the_repair_limit() {
+    let mut c = Case::new("recount-empty");
+    let file = install_path(&c.env.state, SOURCE.label());
+    let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+    install["gate"]["since_nanos"] = json!(i64::MAX);
+    checkpoint::write_json(&file, &install).unwrap();
+    c.behind();
+    c.server.history = Some((midnight(c.first + 3).unix_timestamp(), 0));
+    for attempt in 1..=3 {
+        if attempt > 1 {
+            assert_eq!(
+                c.grow(c.first + attempt - 1, attempt as u32).windows["stale"],
+                1
+            );
+        }
+        let line = c.step();
+        assert_eq!(c.generation(), c.live);
+        if attempt < 3 {
+            assert!(line.contains("nothing_in_range"));
+            assert_eq!(
+                c.saved()["files"][window_upload::file_key(&c.key)]["tries"],
+                attempt
+            );
+        } else {
+            assert!(line.contains(r#"left={"stuck": 1}"#));
+        }
+    }
+    c.env.cleanup();
+}
+
+#[test]
+fn withheld_receipts_mask_the_entire_replacement() {
+    let mut c = Case::new("recount-mask");
+    let scope = c.env.scope(SOURCE);
+    let file = upload::ack_path(&c.env.state, SOURCE, &scope.scope_id);
+    let mut ack = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+    for receipt in ack["windows"].as_object_mut().unwrap().values_mut() {
+        receipt["withheld"] = json!(true);
+    }
+    checkpoint::write_json(&file, &ack).unwrap();
+    c.behind();
+    assert!(c.step().contains("repaired=1"));
+    assert_eq!(c.server.posts[0]["names_withheld"], true);
+    assert_eq!(json!(c.checkpoint().parse.counts[0])["withheld"], true);
+    c.env.cleanup();
+}
+
+#[test]
+fn a_changed_prefix_cannot_replace_the_saved_count() {
+    let mut c = Case::new("recount-prints");
+    c.behind();
+    let mut bytes = fs::read(&c.path).unwrap();
+    bytes[0] = b' ';
+    fs::write(&c.path, bytes).unwrap();
+    let line = c.step();
+    assert!(line.contains(r#"left={"rewritten": 1} tries=1"#));
+    assert!(c.server.posts.is_empty());
+    assert_eq!(c.generation(), c.live);
     c.env.cleanup();
 }
