@@ -163,6 +163,13 @@ impl Saved {
         self.claude.as_ref().is_some_and(|c| c.waiting().is_some())
     }
 
+    /// Whether a body read next may name anything. Gives what held before.
+    pub(in super::super) fn allow_names(&mut self, allowed: bool) -> bool {
+        self.claude
+            .as_mut()
+            .is_some_and(|claude| claude.allow_names(allowed))
+    }
+
     /// The Claude Code index, made at the file's first use of it.
     pub(in super::super) fn claude(&mut self) -> &mut Starts {
         self.claude.get_or_insert_default()

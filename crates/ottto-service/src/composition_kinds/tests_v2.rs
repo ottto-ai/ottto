@@ -1854,42 +1854,70 @@ fn a_full_cache_stops_looking_up_and_counts() {
     assert_eq!(cache.roots.len(), MAX_CACHED_FOLDERS);
 }
 
-/// [behaviour] An instruction file is named only when its real place is in
-/// the checkout, and looking it up leaves the ordinary folders alone.
+/// [behaviour] An instruction file is named only when its path is plain, and
+/// looking it up leaves the ordinary folders alone.
 #[test]
-fn an_instruction_file_is_named_only_inside_its_checkout() {
+fn an_instruction_file_is_named_only_by_a_plain_path() {
     let scratch = crate::test_scratch::ScratchDir::new("composition-instruction-paths");
     let root = scratch.canonicalize().unwrap();
-    for folder in ["repo/.git", "repo/docs", "outside"] {
+    for folder in ["repo/.git", "repo/docs", "repo/vendor/.git", "outside/sub"] {
         std::fs::create_dir_all(root.join(folder)).unwrap();
     }
-    for file in ["repo/AGENTS.md", "repo/docs/a.md", "outside/team.md"] {
+    for file in [
+        "repo/AGENTS.md",
+        "repo/docs/a.md",
+        "repo/vendor/AGENTS.md",
+        "outside/team.md",
+    ] {
         std::fs::write(root.join(file), "x").unwrap();
     }
-    let link = |to: &str, at: &str| {
+    for (to, at) in [
+        ("repo/AGENTS.md", "repo/CLAUDE.md"),
+        ("repo/docs", "repo/linked"),
+        ("repo/vendor", "repo/VENDOR.md"),
+        ("outside", "repo/outside"),
+        ("repo", "alias"),
+    ] {
         std::os::unix::fs::symlink(root.join(to), root.join(at)).unwrap();
-    };
-    link("repo/AGENTS.md", "repo/CLAUDE.md");
-    link("outside", "repo/linked");
-    link("outside/team.md", "repo/team.md");
-    let mut cache = GitRootCache {
+    }
+    let scan = || GitRootCache {
         repository_hash: |root| root.ends_with("repo").then(|| "repo-a".to_string()),
         ..GitRootCache::v2()
     };
-    for (path, name) in [
-        ("repo/docs/a.md", Some("docs/a.md")),
-        ("repo/CLAUDE.md", Some("CLAUDE.md")),
-        ("repo/linked/team.md", None),
-        ("repo/team.md", None),
-        ("repo/gone.md", None),
-        ("outside/team.md", None),
-    ] {
+    let name = |cache: &mut GitRootCache, path: &str| {
         let raw = root.join(path).to_string_lossy().into_owned();
-        let found = cache.path_in_repository(&raw, "repo-a");
-        assert_eq!(found.as_deref(), name, "{path}");
+        cache.path_in_repository(&raw, "repo-a")
+    };
+    let mut cache = scan();
+    for path in ["AGENTS.md", "docs/a.md"] {
+        let found = name(&mut cache, &format!("repo/{path}"));
+        assert_eq!(found.as_deref(), Some(path));
     }
+    for path in [
+        "repo/CLAUDE.md",
+        "repo/linked/a.md",
+        "repo/VENDOR.md",
+        "repo/outside/team.md",
+        "alias/AGENTS.md",
+        "repo/docs/../AGENTS.md",
+        "repo/./AGENTS.md",
+        "repo//AGENTS.md",
+        "repo/vendor/AGENTS.md",
+        "repo/docs",
+        "repo/gone.md",
+        "outside/team.md",
+    ] {
+        assert_eq!(name(&mut cache, path), None, "{path}");
+    }
+    assert_eq!(cache.path_in_repository("AGENTS.md", "repo-a"), None);
+    let file = root.join("repo/AGENTS.md").to_string_lossy().into_owned();
+    assert_eq!(cache.path_in_repository(&file, "repo-b"), None);
     assert!(cache.roots.is_empty() && cache.hashes.is_empty());
     assert_eq!(cache.skipped(), 0);
+
+    // A checkout that appears is seen by the next scan.
+    std::fs::create_dir(root.join("repo/docs/.git")).unwrap();
+    assert_eq!(name(&mut scan(), "repo/docs/a.md"), None);
 }
 
 /// Every Part but `Unsplit`.

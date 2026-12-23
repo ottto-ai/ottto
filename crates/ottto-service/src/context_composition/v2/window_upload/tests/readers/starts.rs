@@ -186,6 +186,59 @@ fn claude_starts_without_a_request_or_consent() {
     assert!(parts.iter().all(|p| p[4].is_null()));
 }
 
+/// [behaviour] A body goes by the last line with a time, also one the index
+/// does not read, and also when the file is saved between the two.
+#[test]
+fn a_claude_body_goes_by_the_last_dated_line() {
+    use crate::start_token_meter::{count_claude, with_test_lend};
+    let added = json!({"name":"mcp__red__go","description":"Goes."});
+    let size = with_test_lend(|| count_claude(&added.to_string()).unwrap()) + 22 + 1;
+    let mut lines = claude_sequence();
+    let mut edit = |line: usize, change: &dyn Fn(&mut Value)| {
+        let mut value = serde_json::from_str(&lines[line]).unwrap();
+        change(&mut value);
+        lines[line] = value.to_string();
+    };
+    edit(2, &|body| {
+        let blocks = body["message"]["content"].as_array_mut().unwrap();
+        blocks.push(json!({"type":"tool_addition","tool":added}));
+    });
+    edit(4, &|reply| {
+        let input = &mut reply["message"]["usage"]["input_tokens"];
+        *input = json!(input.as_u64().unwrap() + size);
+    });
+    let tools = |lines: &[String], split| -> Vec<Option<String>> {
+        let record = page_record(Source::Claude, lines, split, |_, _, _| {});
+        let (_, parts) = project(&record, &record.units[&10].1, true);
+        (parts.iter())
+            .filter(|p| p[1] == "session_start" && p[3] == "tool_full")
+            .map(|p| p[4].as_str().map(Into::into))
+            .collect()
+    };
+    let named = tools(&lines, 0);
+    assert_eq!(named.len(), 2);
+    assert!(named.iter().all(Option::is_some));
+    // Read but not indexed, skipped before decoding, and not readable.
+    for skipped in [
+        r#"{"type":"system","subtype":"informational","timestamp":"1969-12-31T23:59:02Z"}"#,
+        r#"{"attachment":{"type":"prompt_snapshot"},"type":"attachment","timestamp":"1969-12-31T23:59:02Z"}"#,
+        r#"{"type":"system","timestamp":"#,
+    ] {
+        let mut lines = lines.clone();
+        lines.insert(2, skipped.to_string());
+        for split in [0, 2, 3, 4] {
+            let tools = tools(&lines, split);
+            assert_eq!(tools.len(), 2, "{skipped} saved after {split}");
+            assert_eq!(
+                tools.iter().flatten().count(),
+                1,
+                "{skipped} saved after {split}"
+            );
+            assert!(tools.iter().flatten().all(|name| !name.contains("red")));
+        }
+    }
+}
+
 /// [format] A cut inside either start or before the compaction preserves both
 /// starts, the original read weights and the shorter next-day cache charge.
 #[test]

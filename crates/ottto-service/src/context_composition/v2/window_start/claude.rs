@@ -297,6 +297,10 @@ impl Starts {
         });
     }
 
+    pub(super) fn allow_names(&mut self, allowed: bool) -> bool {
+        std::mem::replace(&mut self.named, allowed)
+    }
+
     pub(super) fn waiting(&self) -> Option<Origin> {
         self.waiting
             .as_ref()
@@ -334,7 +338,9 @@ impl Starts {
             digest: key(text.trim()),
             ..at
         };
-        self.named = labels.unwrap_or(self.named);
+        if let Some(labels) = labels {
+            self.allow_names(labels);
+        }
         let owned: Option<String>;
         let line = decode_view!(text, owned, LogLine)?;
         let kind = line.kind.str();
