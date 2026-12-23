@@ -541,6 +541,7 @@ fn local_decision_skips_empty_installs_and_reports_settled_totals_without_setup(
     settled["rule"] = json!(TYPE_RULES - 1);
     checkpoint::write_json(&path, &settled).unwrap();
     assert_eq!(decide(14), Action::Work);
+    assert!(matches!(decide(0), Action::Line(_)));
     let mut lost = empty();
     lost["lost"] = json!(1);
     checkpoint::write_json(&path, &lost).unwrap();
@@ -585,6 +586,10 @@ fn only_a_refused_day_needs_setup_with_the_switch_off() {
             matches!(decide(days, Some(TODAY + 1)), Action::Line(line) if line.contains("watched=0"))
         );
     }
+    saved["files"]["watch"]["ended"] = json!("stuck");
+    checkpoint::write_json(&journal(&env), &saved).unwrap();
+    assert!(matches!(decide(14, Some(TODAY)), Action::Line(line) if line.contains("watched=0")));
+    saved["files"]["watch"]["ended"] = json!("gave_up");
     saved["files"]["watch"]["behind"] = json!(TODAY);
     checkpoint::write_json(&journal(&env), &saved).unwrap();
     for days in [0, 14] {

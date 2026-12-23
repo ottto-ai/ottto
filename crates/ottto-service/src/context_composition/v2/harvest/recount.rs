@@ -260,6 +260,10 @@ impl Journal {
         self.save(&journal_path(&run.state_dir, source), stats).ok()
     }
 
+    fn needs_repair(&self) -> bool {
+        self.files.values().any(|e| e.behind.is_some())
+    }
+
     fn has_history(&self) -> bool {
         self.lost != 0
             || !self.files.is_empty()
@@ -445,9 +449,7 @@ pub(in crate::context_composition::v2) fn local(
             }
         }
         Ok(Saved::Known(j)) => {
-            if j.files.values().any(|e| e.behind.is_some())
-                || (enabled && (j.rule < TYPE_RULES || j.todo() != 0))
-            {
+            if j.needs_repair() || (enabled && (j.rule < TYPE_RULES || j.todo() != 0)) {
                 return Action::Work;
             }
             return if j.has_history() {
@@ -484,20 +486,21 @@ pub(in crate::context_composition::v2) fn step(
     index.gate = gate?;
     let path = journal_path(&run.state_dir, source);
     let (today, cut) = index.gate.recount_range(cut)?;
+    report.start_unclear = first_kept_day(target, cut.unwrap_or(today), today).is_none();
     let mut journal = match load(&path).ok()? {
         Saved::Known(j) => j,
         Saved::Missing if cut.is_some() => Box::new(Journal {
             schema: SCHEMA,
+            rule: if report.start_unclear { TYPE_RULES } else { 0 },
             ..Default::default()
         }),
         _ => return None,
     };
-    if cut.is_none() && !journal.files.values().any(|e| e.behind.is_some()) {
+    if cut.is_none() && !journal.needs_repair() {
         return journal
             .has_history()
             .then(|| journal.line(run.now, source, today, report));
     }
-    report.start_unclear = first_kept_day(target, cut.unwrap_or(today), today).is_none();
     if !report.start_unclear {
         let binding = index.gate.binding(target.machine_id)?;
         // Only the upload hash belongs on disk. Resolve it against the existing
@@ -517,9 +520,7 @@ pub(in crate::context_composition::v2) fn step(
             path,
         };
         journal.choose(&pass, &index, binding, &mut report);
-        if journal.save(&pass.path, &mut report.stats).is_ok()
-            && journal.files.values().any(|e| e.behind.is_some())
-        {
+        if journal.save(&pass.path, &mut report.stats).is_ok() && journal.needs_repair() {
             if pass
                 .process(&mut journal, &mut index, target, &mut report)
                 .is_err()
