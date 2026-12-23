@@ -9,7 +9,7 @@ mod normalize;
 #[cfg(test)]
 mod tests;
 
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::{BuildHasher, RandomState};
 
 const BOW: char = '\u{fdd0}';
 const EOW: char = '\u{fdd1}';
@@ -138,6 +138,8 @@ thread_local! {
 pub(super) struct Words {
     slots: Vec<Entry>,
     sections: Vec<Section>,
+    // New for each pass, so no text can be made to share another's hash.
+    seed: RandomState,
     total: u64,
     gap: Entry,
     gap_len: usize,
@@ -163,6 +165,7 @@ impl Words {
         Some(Self {
             slots,
             sections,
+            seed: RandomState::new(),
             total: 0,
             gap: [0; 32],
             gap_len: 0,
@@ -173,14 +176,13 @@ impl Words {
     }
 
     /// The count of one section ([`section_end`]). A repeated one is looked up
-    /// by its length and a 64-bit hash: transcripts repeat the same
-    /// instructions and output many times.
+    /// by its length and a 64-bit hash, not by its text: transcripts repeat the
+    /// same instructions and output many times. Should two sections of a pass
+    /// ever share both, one gets the other's count: a wrong weight, no more.
     fn section(&mut self, text: &str) -> u64 {
         let mut keep = None;
         if text.len() >= SECTION_BYTES {
-            let mut hash = DefaultHasher::new();
-            hash.write(text.as_bytes());
-            let (hash, len) = (hash.finish(), text.len() as u32);
+            let (hash, len) = (self.seed.hash_one(text), text.len() as u32);
             for i in 0..PROBES {
                 let at = (hash as usize % SECTIONS + i) % SECTIONS;
                 match self.sections[at] {
@@ -197,7 +199,7 @@ impl Words {
         normalize::mark(text, self);
         self.edge();
         if let Some((at, hash, len)) = keep {
-            // A section has at most a few tokens per byte, so it fits.
+            // The caller's 2 MiB bound keeps length and count far below u32.
             self.sections[at] = (hash, len, self.total as u32);
         }
         self.total

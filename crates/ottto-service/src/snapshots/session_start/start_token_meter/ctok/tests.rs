@@ -51,6 +51,7 @@ fn remembered_words_count_like_plain_ones() {
     }
     assert!(words.slots.iter().any(|slot| slot[KEY_BYTES] != 0));
     assert!(full.slots.iter().all(|slot| *slot == entry(b"\xff", GAP)));
+    assert!(full.sections.iter().all(|section| *section == (0, 1, 0)));
     assert_eq!(size_of_val(&words.slots[..]), 1024 * 1024);
     assert_eq!(size_of_val(&words.sections[..]), 128 * 1024);
 
@@ -96,6 +97,13 @@ fn sections_count_like_the_whole_text() {
     assert!(known.next().is_none(), "one long section, met twice");
     section.2 += 1;
     assert_eq!(super::count(&text, &mut words), count + 2);
+
+    // Only a section of 64 bytes or more is kept.
+    for (letters, kept) in [(62, 0), (63, 1)] {
+        let mut words = Words::new().unwrap();
+        super::count(&format!("{}\nend", "a".repeat(letters)), &mut words);
+        assert_eq!(words.sections.iter().filter(|s| s.1 != 0).count(), kept);
+    }
 }
 
 /// [behaviour] Copying plain stretches cleans a text as normalizing all of it
