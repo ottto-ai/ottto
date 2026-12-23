@@ -61,6 +61,12 @@ identifier fails generation until it is reviewed and added to `accepted`.
   bundled `once_cell` Apache-2.0 and MIT files.
 - `webpki-roots` 1.0.12: the root certificate data is under
   CDLA-Permissive-2.0, whose full text must accompany the data.
+- `ctok` 1.4.0 is not a crate. The daemon carries a Rust port and its
+  vocabulary, so `licenses/about.hbs` holds its whole MIT text as a fixed
+  section and the generator checks that text's hash. To release without the
+  table, revert the change that added `start_token_meter/ctok`: Claude Code
+  then goes back to length weights. If the table itself must be withdrawn, also
+  remove the earlier release downloads that contain it.
 - `objc2-core-foundation` and `objc2-core-services` 0.3.2 ship no license file
   and are offered under `Zlib OR Apache-2.0 OR MIT`. Ottto uses them under
   Apache-2.0, so they are listed with the full Apache-2.0 text.
