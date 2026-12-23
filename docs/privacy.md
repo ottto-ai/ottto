@@ -488,15 +488,15 @@ capture time, contract and software versions, generation, starting byte offset,
 revision, piece numbers and whether names were withheld.
 
 For Claude Code and Codex, `wake_ups` gives daily counts of requests that
-came more than an hour after the previous request in the same session file,
-and their input tokens by type. It groups them by checked model ID and by
-what arrived before the request: a message the user typed (`user`), a
-message from another session (`other_session`), a notice that a background
-command ended (`background_command`), more than one of these (`several`), or
-none that could be shown (`unknown`). `scheduled` is reserved and is not
-sent. Codex uses only `unknown`. These totals include no request times, no
-message or command text, and nothing that identifies the other session, the
-message or the task.
+came more than an hour after the previous counted request in the same
+session file, and their input tokens by type. It groups them by checked
+model ID and by what arrived before the request: a message marked as sent by
+the user (`user`), a message from another session (`other_session`), a
+notice that a background command ended (`background_command`), more than one
+of these (`several`), or none that could be shown (`unknown`). `scheduled`
+is reserved and is not sent. Codex uses only `unknown`. These totals include
+no request times, no message or command text, and nothing that identifies
+the other session, the message or the task.
 
 For Claude Code, daily counts can include cache change types, reply counts
 and reported missed input tokens, with each reply counted once per file by
