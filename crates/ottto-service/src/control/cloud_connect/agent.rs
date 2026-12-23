@@ -582,11 +582,12 @@ impl SetupRunServer<'_> {
                         }
                         return Ok(value);
                     }
-                    Some(SignOutcome::AppUnavailable) if matches!(expect, Expect::Gcp { .. }) => {
-                        // A slow app launch must not poison retries of this approval.
-                        sign_queue().cancel(&request);
+                    Some(SignOutcome::BiometricUnavailable | SignOutcome::AppUnavailable) => {
+                        // Vertex has no browser fallback. Retry the same approval with a fresh prompt.
+                        if matches!(expect, Expect::Gcp { .. }) {
+                            sign_queue().cancel(&request);
+                        }
                     }
-                    Some(SignOutcome::BiometricUnavailable | SignOutcome::AppUnavailable) => {}
                     Some(SignOutcome::Superseded | SignOutcome::Expired) => return Ok(attempt),
                     None => {
                         attempt["local_approval"] = json!({"where": "mac", "browser_url": browser_url, "approval_id": approval_id});
@@ -603,7 +604,7 @@ impl SetupRunServer<'_> {
         if matches!(expect, Expect::Gcp { .. }) {
             return Err(Failure::new(
                 "mac_app_required",
-                "Update the Ottto app, open it and set up Touch ID.",
+                "Open Ottto and set up Touch ID if needed. If Touch ID is unavailable right now, open your MacBook lid or try Touch ID again. Then run the same command.",
                 "set_up_on_mac",
             ));
         }

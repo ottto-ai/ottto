@@ -1,6 +1,8 @@
 //! Exercise dispatch with a listening signer but no connected app.
 use super::{Instant, APPROVAL_TAKE_TIMEOUT};
-use crate::control::cloud_connect::{dispatch_agent, sign_queue, signer_listening, wire};
+use crate::control::cloud_connect::{
+    dispatch_agent, sign_queue, signer_listening, wire, SignOutcome,
+};
 use crate::control::tests::{connected_binding_fixture, scripted_json_backend};
 use ottto_protocol::{
     CloudConnectEnsure, CloudConnectSubmit, Expect, GcpTarget, LocalControlCommand as Command,
@@ -53,6 +55,8 @@ fn vertex_dispatch_and_retry_without_a_signer_hello() {
     let (base, server) = scripted_json_backend(vec![
         (503, "{}"),
         (503, "{}"),
+        (200, reply),
+        (200, reply),
         (200, reply),
         (200, reply),
         (200, reply),
@@ -146,6 +150,18 @@ fn vertex_dispatch_and_retry_without_a_signer_hello() {
         assert!(state.last_wake.is_some());
         assert_ne!(state.requests[0].id, old);
     }
+    let taken = sign_queue().poll(1, true).pop().unwrap();
+    sign_queue()
+        .answer(1, &taken.request_id, SignOutcome::BiometricUnavailable)
+        .unwrap();
+    let error = poll()["cloud_error"].clone();
+    assert_eq!(error["code"], "mac_app_required");
+    assert!(error["message"].as_str().unwrap().contains("MacBook lid"));
+    assert!(sign_queue().lock().requests.is_empty());
+    assert_eq!(poll()["local_approval"]["approval_id"], approval_id);
+    let fresh = sign_queue().poll(1, true).pop().unwrap();
+    assert_ne!(fresh.request_id, taken.request_id);
+    assert_eq!(fresh.approval_id, taken.approval_id);
     let requests = server.join().unwrap();
     for request in &requests[..2] {
         assert!(request

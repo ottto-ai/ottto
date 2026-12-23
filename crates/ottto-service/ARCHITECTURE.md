@@ -1775,7 +1775,9 @@ never sees a key.
   the AWS account. For Vertex it verifies canonical bytes, device and generation,
   billing account, export project, table, location and the view, pool and provider
   derived from the setup code. Monitoring grants must be a sorted, unique subset
-  of the requested projects. Only Touch ID can approve Vertex.
+  of the requested projects. Only Touch ID can approve Vertex. If the app or
+  Touch ID is unavailable, the service drops that request so a retry of the
+  same approval can show a fresh prompt.
 - **AWS.** The CLI checks the same compiled template pin as the daemon and uses a
   single exported AWS credential session for identity and CloudFormation. Setup
   state lives on the server. A resume re-reads the attempt and reconciles the verified
