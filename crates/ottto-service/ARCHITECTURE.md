@@ -920,6 +920,11 @@ Deleted custody selects fresh, under existing first-read/cutoff gates, with no A
 
 ### Session-day counts
 
+After 15 minutes of uptime the context reader checks hourly for a run in
+the current 8-hour UTC slot. Unless a first-install follow-up is pending,
+a different or missing build on the last run in that slot allows one more
+run with the day's remaining full-read budget.
+
 Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
 A later verification failure leaves those writes counted. For each ordinary
@@ -955,6 +960,55 @@ the existing proportions apply. Images keep their original estimates.
 Unsupported or uncountable text keeps its length with no allowance. This
 changes attribution only. Lengths, measured totals and the evidence for
 whole cells stay the same.
+
+Each key also gets its tokens by how the provider charged them: cache read,
+cache write (1 hour), cache write (5 minutes), input and output. An open
+window keeps the order of what its prompt holds (`context_counter/order.rs`):
+a list of key and tokens, appended where tokens are placed and deleted with
+the window. Each request with a usage record is walked from the front of
+that order, in the order a provider charges a prompt, so for one request the
+keys of a type add up to the record's number. Nothing is kept per request.
+When a prompt gets smaller and nothing says what left, the part the request
+read from the cache keeps its keys and the rest goes to the key `not_placed`,
+as does growth no item explains. Output is credited once to its own request:
+thinking takes the provider's count and the reply's items share the rest.
+A day also keeps how its requests cut each window's start (`starts`: one
+entry per distinct cut, with the start's length, where each cache type ended
+inside it and a request count), which is what dividing a start into parts
+needs.
+The rules above carry a number (`TYPE_RULES`), raised whenever a change
+moves a token between keys or types. A day keeps the number its requests
+were counted under, and zero when they differ or a build without these
+rules counted one; a window keeps the number its order was built under. A
+day or window under another number is not counted by type: a window another
+build measured first, older or newer, keeps no order or number and adds no
+totals until it is compacted, and every day it credits is marked zero. Known
+limits: two items that enter on one request can share a cache boundary in
+either order, and output a pass credited to what a reply wrote is not moved
+to thinking if the thinking count arrives in a later pass.
+
+For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
+is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
+one through this build's rule number selects columns for the entire pass.
+Otherwise the original body stays byte for byte the same, with no `names`
+and only rows with nonzero ordinary counts, 16 cells plus images when nonzero.
+
+Each table by column is `[row count, column, ...]`. Equal cells share one
+value, other columns list one cell per row and an empty table is `[0]`.
+Pieces are split and packed with text inline. At assembly the sender
+replaces text cells with positions in one `names` list per body.
+Item tables always include exact tokens and images, giving 17 columns.
+Days counted under this build's rules have 22, adding the five totals
+in the order above. After masking and merging, rows join on window start,
+key and model. Either set of counts can keep a row, including `not_placed`
+and output no later request carried. Missing counts are zero.
+
+Only a day due to send 22 columns waits for its open reply to settle, and
+for two days at most: then it is sent short of the output no item took.
+The receipt keeps the layout for all pieces, including those rebuilt from
+the shard. A later attempt chooses again under a higher wire revision.
+Changing the hint alone does not reopen an answered revision. After an
+invalid answer the same build retries only when the layout changes.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

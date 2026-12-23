@@ -1699,7 +1699,7 @@ fn upload_other_scopes(
         let ack = read_json::<super::upload::UploadAck>(&ack_path)
             .ok()
             .flatten()
-            .filter(|ack| ack.destination == target.destination);
+            .filter(|ack| ack.destination == target.receipt_key());
         let due = ack.as_ref().map_or(true, |ack| {
             ack.generation < generation
                 || ack.upload_shape_changed(target, run.now.unix_timestamp())

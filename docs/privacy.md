@@ -558,7 +558,8 @@ either time masks pending counts.
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),
-windows, compactions, tokens, images, calls and their outcomes, first-call
+windows, compactions, tokens (including input by how it was charged, and output),
+images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
 For Claude Code, the Mac estimates the size of visible text locally,
 without a network request, to divide a measured increase between parts. The measured total stays the same.
@@ -944,8 +945,10 @@ server, so nothing already sent is sent again. One exception: turning Claude off
 (or a grant that no longer names it) deletes the Claude Code memory inventory
 record at once. When another account starts on this Mac without its earlier
 history, the daily context composition upload sends that account only whole UTC
-days after the change. All-time totals then cover at most the last 30 of those
-days. Each of these uploads first checks that the account has not changed.
+days after the change. All-time totals of parts and files then cover at most the
+last 30 of those days, and no all-time tool list is sent; daily rows and sessions
+cover up to 92 of them. Each of these uploads first checks that the account has
+not changed.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.

@@ -16941,6 +16941,9 @@ fn owner_return_rotation_matches_main_without_return_proof() {
     promote_relogin(&pending, &candidate, &token);
     assert_eq!(active_namespace(), canonical);
     assert_eq!(fs::read(store.path()).unwrap(), b"unreadable history");
+    // That history may hold another account: this one counts as taking over.
+    let state = crate::backfill::load_backfill_state(&default_support_dir());
+    assert!(state.taken_over.is_some());
 }
 
 #[test]

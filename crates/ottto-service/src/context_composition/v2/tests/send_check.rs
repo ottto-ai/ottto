@@ -23,13 +23,18 @@ struct Pass {
     signed_in: Rc<Cell<&'static str>>,
     sent: Vec<Sent>,
     session_days: usize,
+    /// The server lets session days be counted, so the counter knows since
+    /// when this account is here.
+    counter: bool,
+    /// Uploads fail.
+    refuse: bool,
 }
 
 impl Uploader for Pass {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
-                "destination":self.signed_in.get(),
+                "destination":if self.counter { self.signed_in.get() } else { "" },
                 "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
                 "labels_on_since":1, "folders":false
             }))
@@ -44,6 +49,9 @@ impl Uploader for Pass {
         anyhow::bail!("not answered")
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
+        if self.refuse {
+            anyhow::bail!("offline");
+        }
         self.sent.push(Sent {
             credential: self.credential,
             signed_in: self.signed_in.get(),
@@ -89,6 +97,7 @@ fn transcript(env: &Env, source: Source, name: &str) -> PathBuf {
 fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut Pass) {
     let now = day(n);
     let saved = crate::backfill::load_backfill_state(&env.state);
+    let start = harvest::saved_start(&saved, Some(uploader.credential), now);
     let mut run = Run {
         clock: &env.clock,
         roster: None,
@@ -119,7 +128,7 @@ fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut
         names_withheld: true,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
-        start: harvest::saved_start(&saved, now).map(|(_, first)| first),
+        start: start.map(|(_, first)| first),
     };
     let snapshots = match source {
         Source::Claude => crate::snapshots::SnapshotSource::ClaudeCode,
@@ -135,6 +144,8 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         signed_in: signed_in.clone(),
         sent: Vec::new(),
         session_days: 0,
+        counter: true,
+        refuse: false,
     }
 }
 
@@ -143,11 +154,12 @@ fn kept(env: &Env, source: Source) -> aggregate::Aggregate {
     env.scope(source).agg
 }
 
-/// The answer to the account question, as signing in saves it: a start on day
-/// `n` ("start fresh"), or none ("bring its past usage here").
-fn save_start(env: &Env, n: Option<i64>) {
+/// The answer to the account question, as signing in saves it for `account`:
+/// a start on day `n` ("start fresh"), or none ("bring its past usage here").
+fn save_start(env: &Env, account: &str, n: Option<i64>) {
     let state = crate::backfill::BackfillState {
         backfill_cutoff_at: n.map(rfc),
+        backfill_cutoff_user_id: n.map(|_| account.to_owned()),
         ..Default::default()
     };
     crate::backfill::save_backfill_state(&env.state, &state).unwrap();
@@ -221,7 +233,7 @@ fn change_during_a_pass(source: Source) {
     );
 
     // The next account's own pass takes the rest over from its first day.
-    save_start(&env, Some(2));
+    save_start(&env, "b", Some(2));
     append_records(&grown, &work(source, &other, 3, AFTER));
     let mut pass = pass_for("b", &signed_in);
     run_pass(&env, source, 3, "device-b", &mut pass);
@@ -243,6 +255,8 @@ struct Handover {
     source: Source,
     path: PathBuf,
     signed_in: Rc<Cell<&'static str>>,
+    counter: Cell<bool>,
+    refuse: Cell<bool>,
 }
 
 impl Handover {
@@ -256,6 +270,8 @@ impl Handover {
             source,
             path,
             signed_in,
+            counter: Cell::new(true),
+            refuse: Cell::new(false),
         };
         write_records(&handover.path, &handover.work(0, BEFORE));
         let sent = handover.pass(0, "a", "device-a");
@@ -270,7 +286,7 @@ impl Handover {
 
     fn sign_in(&self, account: &'static str, start: Option<i64>) {
         window_upload::tests::change_account(&self.env.state);
-        save_start(&self.env, start);
+        save_start(&self.env, account, start);
         self.signed_in.set(account);
     }
 
@@ -280,6 +296,7 @@ impl Handover {
 
     fn pass(&self, n: i64, account: &'static str, device: &str) -> Vec<Sent> {
         let mut pass = pass_for(account, &self.signed_in);
+        (pass.counter, pass.refuse) = (self.counter.get(), self.refuse.get());
         run_pass(&self.env, self.source, n, device, &mut pass);
         pass.sent
     }
@@ -322,7 +339,7 @@ fn starts_from_its_own_days(source: Source) {
         &transcript(&own, source, "first"),
         &work(source, &handover.env.cwd(), 2, AFTER),
     );
-    save_start(&own, None);
+    save_start(&own, "b", None);
     let mut pass = pass_for("b", &handover.signed_in);
     run_pass(&own, source, 2, "device-b", &mut pass);
     assert_ne!(all_time(body), 0);
@@ -393,23 +410,145 @@ fn starts_again_when_switched_back(source: Source) {
     handover.env.cleanup();
 }
 
-/// A saved start that cannot be read lets nothing go, also not a transcript
-/// this Mac had not read yet, and drops nothing here.
-fn an_unclear_start_sends_nothing_old(source: Source) {
-    let handover = Handover::new("unclear", source, None);
+/// A start whose date is lost, as an unreadable saved state leaves it.
+fn lose_start(env: &Env) {
     let state = crate::backfill::BackfillState {
         prior_history_unverified: true,
         ..Default::default()
     };
-    crate::backfill::save_backfill_state(&handover.env.state, &state).unwrap();
+    crate::backfill::save_backfill_state(&env.state, &state).unwrap();
+}
+
+/// A saved start that cannot be read lets nothing old go, also not a
+/// transcript this Mac had not read yet, and drops nothing here. The session
+/// day counter first saw this account on the day the test runs (day 10 here):
+/// whole days after that are the account's own.
+fn an_unclear_start_sends_nothing_old(source: Source) {
+    let handover = Handover::new("unclear", source, None);
+    lose_start(&handover.env);
     for n in [1, 2] {
         let sent = handover.pass(n, "b", "device-b");
         assert!(sent.is_empty(), "day {n}: {}", sent[0].body);
     }
-    save_start(&handover.env, None);
-    let sent = handover.pass(2, "b", "device-b");
+    append_records(&handover.path, &handover.work(12, AFTER));
+    let sent = handover.pass(12, "b", "device-b");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(has(&sent[0].body, 12, AFTER), (true, true));
+    for n in [0, 1] {
+        assert_eq!(has(&sent[0].body, n, BEFORE), (false, false), "day {n}");
+    }
+    save_start(&handover.env, "b", None);
+    let sent = handover.pass(12, "b", "device-b");
     assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
     assert_eq!(has(&sent[0].body, 1, BEFORE), (true, true));
+    handover.env.cleanup();
+}
+
+/// While the server keeps the counter closed, the time it holds is still the
+/// earlier account's: nothing goes.
+fn an_unclear_start_sends_nothing_while_the_counter_is_closed(source: Source) {
+    let handover = Handover::new("closed", source, None);
+    lose_start(&handover.env);
+    handover.counter.set(false);
+    append_records(&handover.path, &handover.work(12, AFTER));
+    let sent = handover.pass(12, "b", "device-b");
+    assert!(sent.is_empty(), "{}", sent[0].body);
+    handover.env.cleanup();
+}
+
+/// A start date corrected later on the same registration: the days left out
+/// before go now.
+fn a_corrected_start_sends_the_days_left_out(source: Source) {
+    let handover = Handover::new("corrected", source, Some(3));
+    append_records(&handover.path, &handover.work(2, AFTER));
+    assert!(handover.pass(4, "b", "device-b").is_empty());
+    save_start(&handover.env, "b", Some(1));
+    let sent = handover.pass(4, "b", "device-b");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
+    assert_eq!(has(&sent[0].body, 1, BEFORE), (false, false));
+    handover.env.cleanup();
+}
+
+/// An upload that fails is tried again by the next pass, though nothing new
+/// was read.
+fn a_failed_upload_is_tried_again(source: Source) {
+    let handover = Handover::new("retry", source, Some(1));
+    append_records(&handover.path, &handover.work(2, AFTER));
+    handover.refuse.set(true);
+    assert!(handover.pass(2, "b", "device-b").is_empty());
+    handover.refuse.set(false);
+    let sent = handover.pass(2, "b", "device-b");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
+    handover.env.cleanup();
+}
+
+/// The counter's install record is lost while the folder's state is kept, on
+/// a Mac whose account never changed: the daily upload goes on.
+fn uploads_go_on_without_the_install_record(source: Source) {
+    let env = Env::new(&format!("send-check-no-install-{}", source.label()));
+    let path = transcript(&env, source, "first");
+    let signed_in = Rc::new(Cell::new("a"));
+    let pass = |n: i64| {
+        let mut pass = pass_for("a", &signed_in);
+        run_pass(&env, source, n, "device-a", &mut pass);
+        pass.sent
+    };
+    write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
+    assert_eq!(pass(0).len(), 1);
+    fs::remove_file(install_path(&env.state, source.label())).unwrap();
+    append_records(&path, &work(source, &env.cwd(), 1, AFTER));
+    let sent = pass(1);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(has(&sent[0].body, 1, AFTER), (true, true));
+    env.cleanup();
+}
+
+/// With a start date a file's sessions cover the same 30 days as its reads,
+/// and a period without any use says so with one zero row.
+#[test]
+fn claude_limited_rows_cover_the_same_days() {
+    let handover = Handover::new("rows", Source::Claude, Some(1));
+    let cwd = handover.env.cwd();
+    let file = format!("{cwd}/src/shared.rs");
+    let read = |name: &str, n: i64| {
+        let mut records = claude_read_turn(&cwd, day(n).date(), n as u32 + 1, &file);
+        for record in &mut records {
+            record["uuid"] = json!(format!("{name}-{}", record["uuid"].as_str().unwrap()));
+            record["sessionId"] = json!(name);
+        }
+        write_records(&handover.env.root.join(format!("p/{name}.jsonl")), &records);
+    };
+    read("x", 2);
+    read("y", 2);
+    assert_eq!(handover.pass(2, "b", "device-b").len(), 1);
+
+    let sent = handover.pass(42, "b", "device-b");
+    assert_eq!(sent.len(), 1);
+    let parts = sent[0].body["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert_eq!(
+        (&parts[0]["window"], all_time(&sent[0].body)),
+        (&json!("all"), 0)
+    );
+
+    read("z", 45);
+    let sent = handover.pass(45, "b", "device-b");
+    let files = sent[0].body["top_files"].as_array().unwrap();
+    let row = files
+        .iter()
+        .find(|row| row["relative_path_or_name"] == "src/shared.rs");
+    let row = row.expect("the file is listed");
+    assert_eq!(
+        (
+            &row["events"],
+            &row["session_count"],
+            &row["session_count_30d"]
+        ),
+        (&json!(1), &json!(1), &json!(1))
+    );
+    assert_ne!(all_time(&sent[0].body), 0);
     handover.env.cleanup();
 }
 
@@ -424,18 +563,66 @@ fn brings_the_history(source: Source) {
 
 #[test]
 fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
-    let first = |saved: Option<&str>, lost: bool| {
+    let first = |saved: Option<&str>, owner: Option<&str>, lost: bool| {
         let state = crate::backfill::BackfillState {
             backfill_cutoff_at: saved.map(str::to_owned),
+            backfill_cutoff_user_id: owner.map(str::to_owned),
             prior_history_unverified: lost,
             ..Default::default()
         };
-        harvest::saved_start(&state, day(5)).map(|(_, first)| first)
+        harvest::saved_start(&state, Some("b"), day(5)).map(|(_, first)| first)
     };
-    assert_eq!(first(None, false), None);
-    assert_eq!(first(Some(&rfc(1)), false), Some(day_of(day(2).date())));
-    assert_eq!(first(Some("soon"), false), Some(Day::MAX));
-    assert_eq!(first(None, true), Some(Day::MAX));
+    let saved = rfc(1);
+    assert_eq!(first(None, None, false), None);
+    assert_eq!(
+        first(Some(&saved), Some("b"), false),
+        Some(day_of(day(2).date()))
+    );
+    assert_eq!(first(Some("soon"), Some("b"), false), Some(Day::MAX));
+    assert_eq!(first(None, None, true), Some(Day::MAX));
+    // Saved for another account, or for none.
+    assert_eq!(first(Some(&saved), Some("a"), false), Some(Day::MAX));
+    assert_eq!(first(Some(&saved), None, false), Some(Day::MAX));
+}
+
+#[test]
+fn claude_sends_nothing_while_the_counter_is_closed_and_the_start_unclear() {
+    an_unclear_start_sends_nothing_while_the_counter_is_closed(Source::Claude);
+}
+
+#[test]
+fn codex_sends_nothing_while_the_counter_is_closed_and_the_start_unclear() {
+    an_unclear_start_sends_nothing_while_the_counter_is_closed(Source::Codex);
+}
+
+#[test]
+fn claude_sends_the_days_left_out_once_the_start_is_corrected() {
+    a_corrected_start_sends_the_days_left_out(Source::Claude);
+}
+
+#[test]
+fn codex_sends_the_days_left_out_once_the_start_is_corrected() {
+    a_corrected_start_sends_the_days_left_out(Source::Codex);
+}
+
+#[test]
+fn claude_tries_a_failed_upload_again() {
+    a_failed_upload_is_tried_again(Source::Claude);
+}
+
+#[test]
+fn codex_tries_a_failed_upload_again() {
+    a_failed_upload_is_tried_again(Source::Codex);
+}
+
+#[test]
+fn claude_uploads_go_on_without_the_install_record() {
+    uploads_go_on_without_the_install_record(Source::Claude);
+}
+
+#[test]
+fn codex_uploads_go_on_without_the_install_record() {
+    uploads_go_on_without_the_install_record(Source::Codex);
 }
 
 #[test]

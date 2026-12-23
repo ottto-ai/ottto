@@ -1,4 +1,5 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
+mod columns;
 mod skills_cache;
 use skills_cache::{project_key, projected_sums};
 
@@ -10,7 +11,7 @@ use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
 use crate::composition_kinds::names::masked;
-use crate::context_counter::{DaySums, Window};
+use crate::context_counter::{DaySums, Window, TYPE_RULES};
 use crate::snapshot_client::{
     gzip, relay_sent, relay_token_upload_response, SnapshotApiClient, SNAPSHOT_HTTP_READ_TIMEOUT,
 };
@@ -39,6 +40,9 @@ pub(super) struct Hint {
     // Retain the counting decision across failed fetches. Sending still needs a fresh hint.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills_cache: bool,
+    // Only a live response can select the upload layout. Both readers always count.
+    #[serde(skip)]
+    token_types: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -107,6 +111,9 @@ impl FetchedHint {
             at,
             folders: h.config_root_enabled,
             skills_cache: h.session_days_skills_cache_ok,
+            // The server names the lowest counting rules it accepts. A
+            // build under them sends no tokens by type.
+            token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
         });
         Ok(fetched)
     }
@@ -849,8 +856,9 @@ impl Gate {
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
             // A start that cannot be read: the day after this counter first
-            // saw the account, or nothing.
-            if target.start == Some(super::aggregate::Day::MAX) && gate.since_nanos > 0 {
+            // saw the account, or nothing. Without a current account that
+            // time is still the earlier one's.
+            if target.start == Some(super::aggregate::Day::MAX) && gate.counting() {
                 let since = OffsetDateTime::from_unix_timestamp_nanos(gate.since_nanos.into());
                 target.start = since
                     .ok()
@@ -878,8 +886,11 @@ impl Gate {
         target: &mut UploadTarget,
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
-        let permitted = |saved: &InstallRecord, target: &UploadTarget| {
-            saved.gate.same_pass(self) && target.uploader.binding_current(&self.current.destination)
+        let permitted = |saved: Option<&InstallRecord>, target: &UploadTarget| {
+            // No install record: the counter is closed, and the pass must have
+            // begun that way. Then only the device is checked, as before.
+            saved.map_or(self.era.is_none(), |saved| saved.gate.same_pass(self))
+                && target.uploader.binding_current(&self.current.destination)
         };
         admit(run, source, target, permitted, post)
     }
@@ -1309,11 +1320,6 @@ impl LineSink<'_> {
             }
         }
     }
-    pub(super) fn suspect_request(&mut self, state: &mut ParseState, copied: bool) {
-        if let Some(w) = self.counter(state, copied) {
-            w.suspect_request();
-        }
-    }
 }
 
 impl Gate {
@@ -1413,6 +1419,9 @@ pub(super) struct Receipt {
     folder: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills_cache: bool,
+    // Freeze the whole unit's layout, including pieces rebuilt from the shard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_column: bool,
     #[serde(skip)]
     claude: bool,
     // Detect a legacy cache without retaining its pieces.
@@ -1463,7 +1472,7 @@ impl Gate {
             // Request days never decrease. A pending reply can still credit
             // the latest day on measurement or cold close, even at EOF.
             let caught_up =
-                caught_up && r.window.as_ref().is_none_or(|w| w.current_reply_measured());
+                caught_up && r.window.as_ref().is_none_or(|w| w.current_reply_settled());
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
             r.units.retain(|&day, (revision, _)| {
@@ -1499,21 +1508,14 @@ impl Receipt {
         results.iter().all(|answer| *answer == Answer::Accepted)
     }
 
-    fn owed(&self, revision: u64, build: &str) -> bool {
-        self.invalid_build.as_deref() != Some(build) && (!self.answered || revision > self.revision)
+    fn owed(&self, revision: u64, build: &str, by_column: bool) -> bool {
+        let refused = self.invalid_build.as_deref() == Some(build) && self.by_column == by_column;
+        !refused && (!self.answered || revision > self.revision)
     }
 
     fn project(&self, sums: &DaySums) -> (DaySums, usize) {
         let mut sums = sums.clone();
-        let mut hidden = 0;
-        for (_, rows) in &mut sums.windows {
-            for (_, model, _) in rows {
-                if model.as_deref().is_some_and(|m| !model_id_ok(m)) {
-                    *model = None;
-                    hidden += 1;
-                }
-            }
-        }
+        let hidden = sums.hide_models(|model| !model_id_ok(model));
         // Nulling unsafe models can also collapse two keys.
         (
             projected_sums(&sums, self.claude, self.withheld, self.skills_cache),
@@ -1527,6 +1529,7 @@ fn masked_sums(sums: &DaySums) -> DaySums {
     projected_sums(sums, false, true, true)
 }
 
+const PIECE_ROWS: usize = 5000;
 const PIECE_BYTES: usize = 640 * 1024;
 const POST_BYTES: usize = 512_000;
 const POST_UNITS: usize = 2_000;
@@ -1632,7 +1635,11 @@ impl Receipt {
         if let Some(id) = &self.folder {
             base["config_root_id"] = json!(id);
         }
-        let rows = s.wire_rows();
+        let rows = if self.by_column {
+            s.column_rows()
+        } else {
+            s.wire_rows()
+        };
         let h = s.head;
         let values = json!({
             "requests": h[0],
@@ -1650,13 +1657,27 @@ impl Receipt {
         for (name, value) in values.as_object().unwrap() {
             piece[name] = value.clone();
         }
+        // Only piece zero carries the other tables.
         if !s.tools.is_empty() {
-            piece["tools"] = json!(s.tools);
+            piece["tools"] = if self.by_column {
+                columns::table(&s.tools)?
+            } else {
+                json!(s.tools)
+            };
         }
         if self.claude && self.skills_cache && s.cache_counted {
-            piece["cache_changes"] = json!(s.cache);
+            piece["cache_changes"] = if self.by_column {
+                columns::table(&s.cache)?
+            } else {
+                json!(s.cache)
+            };
         }
-        Ok((hidden, split_pieces(piece, base, &rows)?.into_iter()))
+        let pieces = if self.by_column {
+            columns::split(piece, base, &rows)?
+        } else {
+            split_pieces(piece, base, &rows)?
+        };
+        Ok((hidden, pieces.into_iter()))
     }
 }
 
@@ -1674,7 +1695,7 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
         let row = to_raw_value(row)?;
         let bytes = row.get().len() + 1;
         let held = pieces.last().unwrap().rows.len();
-        if size + bytes > PIECE_BYTES || held == 5000 {
+        if size + bytes > PIECE_BYTES || held == PIECE_ROWS {
             base["piece"] = json!(pieces.len());
             size = base.to_string().len();
             anyhow::ensure!(size + bytes <= PIECE_BYTES);
@@ -1690,8 +1711,8 @@ fn split_pieces<R: Serialize>(first: Value, mut base: Value, rows: &[R]) -> Resu
     Ok(pieces)
 }
 
-/// A piece as its envelope serializes, with `rows` replaced by rows already
-/// written: the same bytes as the envelope holding those rows.
+/// The envelope plus the serialized entries of its `rows` array. These
+/// are either individual rows or the row count followed by columns.
 struct Piece {
     envelope: Value,
     rows: Vec<Box<RawValue>>,
@@ -1724,8 +1745,9 @@ impl Serialize for Piece {
     }
 }
 
-// Count the envelope once and commas only between units. A single large
-// piece travels alone, so taking a batch always advances a nonempty queue.
+// Pack the envelope, separators and independent pieces with text still
+// inline. Indexing names can change the final size. A single large piece
+// travels alone, so taking a batch always advances a nonempty queue.
 fn batch(lengths: impl Iterator<Item = usize>, overhead: usize) -> usize {
     let mut size = overhead;
     let mut count = 0;
@@ -1882,6 +1904,14 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
+        // A day waits for its open reply's output through the two days a
+        // file takes to go cold, not for a session that never writes again.
+        let pending_day = record
+            .window
+            .as_deref()
+            .and_then(Window::unsettled_reply_day)
+            .map(|day| day.max(record.floor))
+            .filter(|&day| gate.day(&record.destination).saturating_sub(day) <= 2);
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
@@ -1910,9 +1940,11 @@ impl Projections {
             if receipt.answered && receipt.revision == revision {
                 continue;
             }
+            let by_column = gate.fresh_hint && gate.current.token_types;
             if record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
-                || !receipt.owed(revision, sender.build)
+                || (by_column && sums.counted_by_type() && pending_day == Some(day))
+                || !receipt.owed(revision, sender.build, by_column)
             {
                 self.held_days.insert(id, shard);
                 continue;
@@ -1922,6 +1954,7 @@ impl Projections {
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
+                by_column,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
@@ -2021,10 +2054,13 @@ fn admit<T>(
     run: &Run,
     source: Source,
     target: &mut UploadTarget,
-    permitted: impl FnOnce(&InstallRecord, &UploadTarget) -> bool,
+    permitted: impl FnOnce(Option<&InstallRecord>, &UploadTarget) -> bool,
     post: impl FnOnce(&mut UploadTarget) -> T,
 ) -> Option<T> {
-    let (saved, guard) = Gate::locked(run, source)?;
+    let guard = lock(&run.state_dir).ok()?;
+    // An unreadable record permits nothing. A missing one is for `permitted`.
+    let install = install_path(&run.state_dir, source.label());
+    let saved = read_json::<InstallRecord>(&install).ok()?;
     let path = admission_path(&run.state_dir).ok()?;
     let (handle, false) = admission(&path).ok()? else {
         return None;
@@ -2032,7 +2068,7 @@ fn admit<T>(
     let file = handle.file.try_lock().ok()?;
     uninterrupted(|| file.lock_shared()).ok()?;
     let _lease = UploadLease(file);
-    if !admission_current(&path, &handle).ok()? || !permitted(&saved, target) {
+    if !admission_current(&path, &handle).ok()? || !permitted(saved.as_ref(), target) {
         return None;
     }
     if run.roster.as_ref().is_some_and(|r| !r.current()) {
@@ -2265,7 +2301,10 @@ impl Sender<'_> {
         target: &mut UploadTarget,
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
-        admit(run, source, target, |s, t| self.permitted(s, t), post)
+        let permitted = |saved: Option<&InstallRecord>, target: &UploadTarget| {
+            saved.is_some_and(|saved| self.permitted(saved, target))
+        };
+        admit(run, source, target, permitted, post)
     }
 
     fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {
@@ -2315,6 +2354,11 @@ pub(super) fn send(
         stats.count("fenced", 1);
         return None;
     }
+    // A same-day hint can be newer in the pass than in the install record.
+    gate.current.token_types &= pass
+        .latest
+        .get(&gate.current.destination)
+        .is_none_or(|&at| gate.current.at >= at);
     let build =
         ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
     let folders = if gate.current.folders {
@@ -2377,6 +2421,14 @@ pub(super) fn send(
                 } else {
                     units.push(json!(receipt.frozen[*i]));
                 }
+            }
+            // Every piece of a pass is staged under one hint, so a body has
+            // one layout. Text becomes positions only when every unit says so.
+            if keys
+                .iter()
+                .all(|(key, _)| delivery.ack.windows[key].by_column)
+            {
+                body["names"] = Value::from(columns::name_positions(&mut units));
             }
             body["units"] = Value::Array(units);
             let bytes = serde_json::to_vec(&body).ok()?;

@@ -194,3 +194,29 @@ fn session_account_placement_before_upload_filtering() {
         assert_eq!(counts, case.counts, "{name}");
     }
 }
+
+/// [money] An item naming another owner holds its Claude session for the whole
+/// batch. A later item that matches the owner does not release it, and another
+/// session is not held with it.
+#[test]
+fn claude_hold_survives_a_later_matching_item() {
+    let mut items =
+        [("held", "A"), ("held", "B"), ("held", "A"), ("other", "C")].map(|(session, account)| {
+            let mut item = valid_v6_batch_request().snapshots.remove(0);
+            item.source_session_id = session.into();
+            let row = &mut item.model_usage[0];
+            row.account_identifier_hash = Some(account.into());
+            item.usage_buckets[0].model_usage[0] = row.clone();
+            item
+        });
+    let mut index = ScanIndex::default();
+    let held = index.bind_session_accounts(SnapshotSource::ClaudeCode, "machine", &mut items, &[]);
+    assert_eq!(held, BTreeSet::from(["held".to_string()]));
+
+    let owners = &index.session_account_bindings;
+    assert_eq!(owners.len(), 2);
+    for (session, account) in [("held", "A"), ("other", "C")] {
+        let key = sha256_hex(&["session_owner:v1", "machine", session]);
+        assert_eq!(owners[&key].account_identifier_hash, account, "{session}");
+    }
+}

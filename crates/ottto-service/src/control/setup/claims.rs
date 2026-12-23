@@ -723,7 +723,8 @@ pub(in crate::control) fn complete_pending_auth_claim(
 /// a poisoned-state error for `"from"` decisions — proceeding without the
 /// cutoff would double-count the previous owner's history at org level.
 /// Also saves when `account` takes this Mac over from another one: a confirmed
-/// switch, or a different owner in the account file or the owner history.
+/// switch, or a different owner in the account file or the owner history. One
+/// of those that cannot be read may hold another owner, so it counts as one.
 fn persist_claim_backfill_policy(
     policy: Option<&str>,
     cutoff_at: Option<&str>,
@@ -739,15 +740,14 @@ fn persist_claim_backfill_policy(
         Some((user, organization.unwrap_or_default()))
     };
     if let Some(own) = id(account) {
-        let active = FileAccountStore::default().load().or_state_poisoned()?;
-        let known = FileOwnerSnapshotNamespaceStore::default()
-            .load()
-            .or_state_poisoned()?;
-        let known = known.into_iter().map(|row| row.key.owner);
+        let active = FileAccountStore::default().load().ok();
+        let known = FileOwnerSnapshotNamespaceStore::default().load().ok();
+        let unread = active.is_none() || known.is_none();
+        let known = known.into_iter().flatten().map(|row| row.key.owner);
         let mut others = known
             .map(|owner| (owner.user_id, owner.organization_id))
-            .chain(id(&active));
-        if switched || others.any(|other| other != own) {
+            .chain(active.as_ref().and_then(id));
+        if switched || unread || others.any(|other| other != own) {
             let at = time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .or_state_poisoned()?;

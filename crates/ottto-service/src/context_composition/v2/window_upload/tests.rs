@@ -154,7 +154,7 @@ fn future_line_then_dated_requests_across_restore() {
         .unwrap();
     request(&mut s, 12);
     request(&mut s, 500);
-    with_sink(|out| out.suspect_request(&mut s, false));
+    with_sink(|out| out.counter(&mut s, false).unwrap().suspect_request());
     let s = save(&mut s, 2, 60);
     let units = &s.counts[0].units;
     assert_eq!(units.len(), 1);
@@ -1205,13 +1205,13 @@ fn logout_erases_only_its_destination_through_last_commit() {
 }
 
 #[test]
-fn invalid_unit_held_not_resent_until_build_changes() {
+fn invalid_unit_in_same_shape_waits_for_build_change() {
     let mut receipt = Receipt::default();
     receipt.answer(&[Answer::Invalid], 1, "one");
-    assert!(!receipt.owed(1, "one"));
-    assert!(receipt.owed(1, "two"));
+    assert!(!receipt.owed(1, "one", false));
+    assert!(receipt.owed(1, "two", false));
     receipt.answer(&[Answer::Invalid], 1, "two");
-    assert!(!receipt.owed(1, "two"));
+    assert!(!receipt.owed(1, "two", false));
 }
 
 #[test]
@@ -1221,12 +1221,12 @@ fn split_unit_all_or_nothing() {
         ..Default::default()
     };
     receipt.answer(&[Answer::Accepted], 2, "one");
-    assert!(receipt.owed(3, "one"));
+    assert!(receipt.owed(3, "one", false));
     assert!(answers(&["duplicate".into(), "unexpected".into()], 2).is_none());
-    assert!(receipt.owed(3, "one"));
+    assert!(receipt.owed(3, "one", false));
     assert!(receipt.answer(&[Answer::Accepted, Answer::Accepted], 2, "one"));
-    assert!(!receipt.owed(3, "one"));
-    assert!(receipt.owed(4, "one"));
+    assert!(!receipt.owed(3, "one", false));
+    assert!(receipt.owed(4, "one", false));
 }
 
 #[test]
@@ -1470,8 +1470,7 @@ impl Uploader for Relay {
             bytes
         });
         if body.len() > POST_BYTES {
-            let value: Value = serde_json::from_slice(body).unwrap();
-            assert_eq!(value["units"].as_array().unwrap().len(), 1);
+            token_types::check_large_body(body);
         }
         self.last_body = body.to_vec();
         let result = post(&client, "synthetic-relay", body);
@@ -2209,6 +2208,7 @@ pub(in crate::context_composition::v2) mod pieces;
 mod readers;
 mod registration;
 mod shards;
+mod token_types;
 mod vectors;
 mod write_bytes;
 

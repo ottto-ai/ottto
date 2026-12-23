@@ -44,6 +44,8 @@ impl ScopeResolver for Labelled {
 struct Folder {
     env: Env,
     setting: Setting,
+    /// What the last pass counted, for a failure to say.
+    last: String,
 }
 
 impl Folder {
@@ -58,6 +60,7 @@ impl Folder {
                 start: None,
                 payloads: Vec::new(),
             },
+            last: String::new(),
         }
     }
 
@@ -123,7 +126,16 @@ impl Folder {
             account_since,
             start,
         };
-        run_source(&mut run, SOURCE, from_ref(&env.root), Some(target), None);
+        let stats = run_source(&mut run, SOURCE, from_ref(&env.root), Some(target), None);
+        self.last = format!(
+            "uploaded {} unchanged {} failed {} files read {} lines {:?} {:?}",
+            stats.uploaded,
+            stats.upload_unchanged,
+            stats.upload_failed,
+            stats.files_read,
+            stats.lines,
+            stats.windows
+        );
         let body = self.setting.payloads[sent..].last().cloned();
         if let Some(body) = &body {
             check_server_rules(body).unwrap();
@@ -171,7 +183,8 @@ fn bodies(name: &str) -> Bodies {
     let nearly = folder.pass(30).expect("29 full days later uploads");
     assert!(nearly.get("top_files").is_none());
     folder.work(31, "s6", AFTER);
-    let month = folder.pass(31).expect("30 full days later uploads");
+    let month = folder.pass(31);
+    let month = month.unwrap_or_else(|| panic!("30 full days later uploads: {}", folder.last));
 
     // Local totals keep every name, whatever the setting.
     let agg = folder.env.scope(SOURCE).agg;
@@ -387,8 +400,9 @@ fn labels_off_and_on_again_bring_no_earlier_name_back() {
     assert!(first.to_string().contains(SWITCH));
     assert_eq!(folder.pass(3), None);
 
-    folder.turn_on(4);
-    let again = folder.pass(4).expect("the names sent before are replaced");
+    let again = folder
+        .turn_on(4)
+        .expect("the names sent before are replaced");
     for word in [OFF, SWITCH, FOLDER] {
         assert!(!again.to_string().contains(word), "{word}");
     }

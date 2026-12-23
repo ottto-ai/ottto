@@ -652,8 +652,8 @@ fn health_fresh_org_opt_out_removes_the_attempt_before_parent_post() {
 }
 
 /// [format] State an earlier build wrote (checkpoint, pin and run record
-/// with retired audit and line-guard keys) loads; its run record gates the
-/// next slot and keeps the day's spent full-read budget.
+/// with retired audit and line-guard keys) loads. Its missing build allows
+/// one run in the same slot and keeps the day's spent full-read budget.
 #[test]
 fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     let env = Env::new("composition-old-audit-state");
@@ -696,7 +696,11 @@ fn old_audit_state_loads_without_reset_and_omits_removed_keys() {
     let loaded: super::super::checkpoint::RunRecord = serde_json::from_value(old.clone()).unwrap();
     assert_eq!((loaded.schema, loaded.repair_used), (STATE_SCHEMA, 123));
     assert_eq!(loaded.last_run_started, Some(now.unix_timestamp()));
-    assert!(begin_run(&env.state, now).unwrap().is_none());
+    assert!(loaded.last_run_build.is_none());
+    let upgrade = reserve(&env, now, "a").unwrap();
+    assert_eq!(upgrade.record.repair_used, 123);
+    assert!(upgrade.finish(&env.state, "here".into()).unwrap().is_none());
+    assert!(saved_run(&env).last_run_build.is_some());
     assert!(begin_run(&env.state, now + time::Duration::hours(2))
         .unwrap()
         .is_none());
@@ -854,6 +858,28 @@ fn saved_run(env: &Env) -> RunRecord {
         .unwrap()
 }
 
+#[test]
+fn a_build_change_allows_one_ordinary_run_in_the_same_slot_with_the_remaining_budget() {
+    let env = Env::uninstalled("composition-build-change");
+    let at = base_now() + time::Duration::hours(8);
+    let start = |now, build: &str, early| {
+        harvest::begin_run_for_build(&env.state, now, &env.clock, Some("a"), early, build.into())
+            .unwrap()
+    };
+    let mut first = start(at, "old", None).unwrap();
+    first.record.repair_used = 123;
+    assert!(first.finish(&env.state, "here".into()).unwrap().is_none());
+    let next = at + time::Duration::minutes(15);
+    assert!(start(next, "old", None).is_none());
+    assert!(start(at - time::Duration::minutes(1), "new", None).is_none());
+    assert!(start(next, "new", Some(at.unix_timestamp())).is_none());
+    let updated = start(next, "new", None).unwrap();
+    assert_eq!(updated.record.repair_used, 123);
+    assert_eq!(saved_run(&env).last_run_build.as_deref(), Some("new"));
+    assert!(start(next + time::Duration::hours(1), "new", None).is_none());
+    env.cleanup();
+}
+
 fn first_install(env: &Env, at: OffsetDateTime) {
     let mut reservation = reserve(env, at, "a").unwrap();
     assert!(saved_run(env).first_followup.is_none());
@@ -870,6 +896,20 @@ fn first_install(env: &Env, at: OffsetDateTime) {
     assert_eq!(install.namespace, "here");
     assert_eq!(install.sources, [ClaudeCode]);
     assert_eq!(saved_run(env).first_followup.as_deref(), Some("a"));
+}
+
+#[test]
+fn an_update_keeps_the_pending_first_followup_delay() {
+    let env = Env::uninstalled("composition-update-followup");
+    let at = base_now();
+    first_install(&env, at);
+    let mut old = saved_run(&env);
+    old.last_run_build = None;
+    checkpoint::write_json(&env.state.join("run.json"), &old).unwrap();
+    assert!(reserve(&env, at + time::Duration::minutes(15), "a").is_none());
+    assert!(reserve(&env, at + time::Duration::hours(1), "a").is_some());
+    assert!(saved_run(&env).first_followup.is_none());
+    env.cleanup();
 }
 
 #[test]
@@ -1079,6 +1119,7 @@ fn previous_run_reader_ignores_and_drops_the_optional_followup() {
     checkpoint::write_json(&path, &old).unwrap();
     let loaded = saved_run(&env);
     assert!(loaded.first_followup.is_none());
+    assert!(loaded.last_run_build.is_none());
     assert_eq!(
         serde_json::to_value(loaded).unwrap(),
         serde_json::to_value(old).unwrap()
@@ -1379,7 +1420,7 @@ fn ignored_registration_does_not_restart_the_wait() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// [behaviour] The run gate allows one run per 8-hour UTC slot: three a day,
+/// [behaviour] One build gets one ordinary run per 8-hour UTC slot: three a day,
 /// never two in one slot (a crash loop, a clock moved back), and one run
 /// after a long sleep. The source order alternates by slot.
 #[test]

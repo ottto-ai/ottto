@@ -94,6 +94,15 @@ pub(super) struct UploadTarget<'a> {
 pub(super) const ALL_DAYS: Day = Day::MIN;
 
 impl UploadTarget<'_> {
+    /// Whom a receipt is for: this destination, from its start on. Days left
+    /// out under another start are not received.
+    pub(super) fn receipt_key(&self) -> String {
+        match self.start {
+            Some(first) => format!("{}|from {first}", self.destination),
+            None => self.destination.to_string(),
+        }
+    }
+
     /// The first day whose names may go: `ALL_DAYS`, or the first full day
     /// after labels were switched on, and after this account came here. The day
     /// of a change cannot be split. `None` sends no name.
@@ -349,9 +358,8 @@ fn upload_known(
     if window.floor > window.today {
         return UploadResult::only(UploadOutcome::Unchanged);
     }
-    let ack = prior
-        .as_ref()
-        .filter(|ack| ack.destination == target.destination);
+    let receipt_key = target.receipt_key();
+    let ack = prior.as_ref().filter(|ack| ack.destination == receipt_key);
     let now_secs = now.unix_timestamp();
     let stale = ack.map_or(true, |ack| {
         now_secs - ack.posted_at >= UPLOAD_STALENESS_SECS
@@ -373,7 +381,6 @@ fn upload_known(
         target.names_from(),
         target.details_enabled,
         target.names_withheld && target.names_from() != Some(ALL_DAYS),
-        target.start,
     );
     if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         if roster.is_some_and(|r| !r.current()) {
@@ -402,7 +409,7 @@ fn upload_known(
         generation: scope.generation,
         state_sha,
         posted_at: now_secs,
-        destination: target.destination.to_string(),
+        destination: receipt_key,
     };
     if target.start.is_some() && !scope.agg.days.keys().any(|(day, _)| window.contains(*day)) {
         // Not used since the start: settled until it is.
@@ -470,7 +477,6 @@ fn state_sha(
     names_from: Option<Day>,
     details_enabled: bool,
     files_withheld: bool,
-    start: Option<Day>,
 ) -> String {
     use sha2::{Digest, Sha256};
     struct Hashing(Sha256);
@@ -504,9 +510,6 @@ fn state_sha(
     }
     if files_withheld {
         hashing.0.update(b"\0top_files_withheld");
-    }
-    if let Some(first) = start {
-        hashing.0.update(format!("\0start {first}").as_bytes());
     }
     format!("{:x}", hashing.0.finalize())
 }
@@ -939,7 +942,10 @@ pub(super) fn build_request(
         // What the server may drop: age only, never a later first day.
         retention_floor: ymd(Window::ending(window.today).floor),
         history_reset_at: if recent_only {
-            Some(ymd(window.period_floor))
+            // A folder that restarted later than that covers less.
+            Some(ymd(window
+                .period_floor
+                .max(scope.history_reset_at.unwrap_or(Day::MIN))))
         } else {
             scope.history_reset_at.map(ymd)
         },
@@ -974,7 +980,23 @@ fn build_parts(
     } else {
         (&agg.all_parts, names_from == Some(ALL_DAYS))
     };
-    rows.extend(part_rows(all, "all", named, dropped));
+    let all = part_rows(all, "all", named, dropped);
+    if recent_only && all.is_empty() {
+        // Known empty: one zero row, always of the same part. Without a row
+        // the server keeps the totals it has.
+        let part = Part::OtherCommands;
+        rows.extend(part.kind().map(|kind| PartRow {
+            kind: kind.as_str().to_string(),
+            part: part.as_str().to_string(),
+            server: None,
+            window: "all",
+            events: 0,
+            tokens_entered_est: 0,
+            residency_weighted_tokens_est: 0,
+            image_count: 0,
+        }));
+    }
+    rows.extend(all);
     rows
 }
 
@@ -1230,7 +1252,11 @@ fn build_files(
             session_count_30d: 0,
         });
     }
-    count_file_sessions(scope, window, &mut rows);
+    let mut counted = window;
+    if recent_only {
+        counted.floor = window.period_floor;
+    }
+    count_file_sessions(scope, counted, &mut rows);
     rows
 }
 
