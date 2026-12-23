@@ -4,7 +4,7 @@
 
 use super::super::image_size::Images;
 use super::aggregate::{stable_hash, Day, Entered, Sink, Slot};
-use super::checkpoint::ParseState;
+use super::checkpoint::{OpenCall, ParseState};
 use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
 use super::replay::ReplayWatch;
@@ -102,6 +102,9 @@ pub(super) struct LineSink<'a> {
     /// Day for lines without a timestamp: the day they are read.
     pub(super) fallback_day: Day,
     pub(super) history_cutoff: Option<super::checkpoint::Stamp>,
+    /// Readable labels are on since then (`Gate::labels_boundary`): a line
+    /// that cannot show it came later is counted without a name.
+    pub(super) labels_since: Option<i64>,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
@@ -289,6 +292,17 @@ impl LineSink<'_> {
         )
     }
 
+    fn may_name(&self, at: Option<i64>) -> bool {
+        self.labels_since
+            .is_none_or(|since| at.is_some_and(|at| at >= since))
+    }
+
+    /// Whether the call behind a result may be named too: it can be older
+    /// than the day its result counts on.
+    pub(super) fn may_name_call(&self, call: Option<&OpenCall>) -> bool {
+        call.is_none_or(|call| (call.at.is_none() && call.labels) || self.may_name(call.at))
+    }
+
     /// One tool call's result, split into the call's shares (`cells`, from
     /// `codex_cell`). Each share counts under its own kind, part and file;
     /// the tool totals count it under the add-on tool behind it, else the
@@ -307,7 +321,10 @@ impl LineSink<'_> {
         copied: bool,
         ctx: &LineCtx<'_>,
         images: Images,
+        named: bool,
     ) {
+        let named = named && self.may_name(ts);
+        let slot = |kind, part, tool: &str| Slot::new(kind, part, if named { tool } else { "" });
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
         for cell in &cells {
@@ -315,14 +332,13 @@ impl LineSink<'_> {
                 .tool
                 .as_ref()
                 .map_or(call.tool.as_str(), |tool| tool.as_str());
-            let slot = Slot::new(cell.kind, cell.part, tool);
             self.composition(
                 state,
                 day,
-                slot,
+                slot(cell.kind, cell.part, tool),
                 cell.tokens,
                 0,
-                cell.file.as_deref(),
+                cell.file.as_deref().filter(|_| named),
                 ts,
                 copied,
             );
@@ -343,10 +359,14 @@ impl LineSink<'_> {
             && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
         {
             image_tokens = images.tokens;
-            let slot = Slot::new(kind, part, call.tool.as_str());
+            let slot = slot(kind, part, call.tool.as_str());
             self.composition(state, day, slot, image_tokens, count, None, ts, copied);
         }
         if copied {
+            return;
+        }
+        if !named {
+            self.sink.unnamed_tool(&state.session);
             return;
         }
         for (tool, tokens, kind, _) in tools {
@@ -397,15 +417,19 @@ impl LineSink<'_> {
         &mut self,
         state: &mut ParseState,
         day: Day,
-        slot: Slot,
+        mut slot: Slot,
         tokens: u64,
         images: u64,
-        file: Option<&str>,
+        mut file: Option<&str>,
         ts: Option<i64>,
         copied: bool,
     ) {
         if !self.sink.window.contains(day) {
             return;
+        }
+        if !self.may_name(ts) {
+            slot.server = None;
+            file = None;
         }
         debug_assert!(
             Kind::V2.contains(&slot.kind),

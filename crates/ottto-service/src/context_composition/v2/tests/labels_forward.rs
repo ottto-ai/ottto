@@ -398,6 +398,103 @@ fn labels_off_and_on_again_bring_no_earlier_name_back() {
     folder.env.cleanup();
 }
 
+/// A result counts on the day it arrives, but its name was used when the call
+/// was made; a line without a time cannot show when it was.
+#[test]
+fn a_call_from_before_labels_stays_unnamed_when_its_result_comes_later() {
+    for (name, split) in [
+        ("labels-forward-late", false),
+        ("labels-forward-split", true),
+    ] {
+        let mut folder = Folder::new(name);
+        let cwd = folder.env.cwd();
+        folder.work(0, "s0", OFF);
+        folder.pass(0).unwrap();
+        folder.turn_on(1);
+
+        let mut late = claude_turn(&cwd, Folder::day(0).date(), 21);
+        late[1]["message"]["content"][0]["name"] = json!(format!("mcp__{SWITCH}__lookup"));
+        let mut read = claude_read_turn(
+            &cwd,
+            Folder::day(0).date(),
+            22,
+            &format!("{cwd}/{SWITCH}.md"),
+        );
+        for (from, record) in late.iter_mut().chain(read.iter_mut()).enumerate() {
+            // Called before the switch; the results come after it.
+            let day = match record.to_string().contains("tool_result") {
+                true => 2,
+                false => 0,
+            };
+            let at = Folder::day(day) + time::Duration::seconds(60 + from as i64);
+            record["timestamp"] = json!(at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap());
+        }
+        let mut undated = claude_turn(&cwd, Folder::day(2).date(), 23);
+        undated[1]["message"]["content"][0]["name"] = json!(format!("mcp__{OFF}__lookup"));
+        for record in &mut undated {
+            record.as_object_mut().unwrap().remove("timestamp");
+        }
+        let path = folder.env.root.join("p/s1.jsonl");
+        let mut records = late;
+        records.extend(read);
+        records.sort_by_key(|record| record["timestamp"].as_str().unwrap().to_owned());
+        records.extend(undated);
+        let records = as_session(records, "s1");
+        if split {
+            // The calls are saved open, and read back by the next pass.
+            let first = records
+                .iter()
+                .position(|record| record.to_string().contains("tool_result"))
+                .unwrap();
+            write_records(&path, &records[..first]);
+            folder.pass(1);
+            append_records(&path, &records[first..]);
+        } else {
+            write_records(&path, &records);
+        }
+        folder.work(2, "s2", AFTER);
+        let body = folder.pass(2).unwrap();
+        assert!(body.to_string().contains(AFTER));
+        for word in [OFF, SWITCH] {
+            assert!(!body.to_string().contains(word), "{name}: {word} in {body}");
+        }
+        assert!(rows(&body, "sessions")
+            .iter()
+            .filter(|row| row["source_session_id"] == "s1")
+            .all(|row| row.get("top_tool").is_none()));
+        // The results themselves still count.
+        let addons = rows(&body, "parts")
+            .iter()
+            .filter(|row| row["part"] == "addon" && row["window"] == "30d")
+            .map(|row| row["events"].as_u64().unwrap())
+            .sum::<u64>();
+        assert_eq!(addons, 4, "{name}");
+        folder.env.cleanup();
+    }
+}
+
+/// A session with only a prompt before labels came on: its totals hold that
+/// day too, so its largest tool is not named beside them.
+#[test]
+fn a_session_that_began_before_labels_names_no_tool() {
+    let mut folder = Folder::new("labels-forward-mixed");
+    let (cwd, date) = (folder.env.cwd(), Folder::day(0).date());
+    let mut prompt = as_session(claude_turn(&cwd, date, 1), "s1");
+    prompt.truncate(1);
+    write_records(&folder.env.root.join("p/s1.jsonl"), &prompt);
+    folder.pass(0);
+    folder.turn_on(1);
+    folder.work(2, "s1", AFTER);
+    let body = folder.pass(2).unwrap();
+    for list in ["sessions", "sessions_7d"] {
+        assert_eq!(rows(&body, list).len(), 1);
+        assert!(rows(&body, list)[0].get("top_tool").is_none(), "{list}");
+    }
+    folder.env.cleanup();
+}
+
 /// Labels on, but since when is not known, or not confirmed on this
 /// Mac: no name.
 #[test]
@@ -409,11 +506,14 @@ fn no_name_without_a_confirmed_labels_time() {
     folder.turn_on(1);
     folder.work(2, "s2", AFTER);
     assert!(folder.pass(2).unwrap().to_string().contains(AFTER));
-    // State from before confirmations were kept, and settings that cannot be
-    // read: this Mac's first look counts, not the days before it.
-    folder.confirm(None);
+    // Settings that cannot be read may have changed: the upload waits.
     folder.setting.unread = true;
     folder.work(3, "s3", AFTER);
+    assert_eq!(folder.pass(3), None);
+    folder.setting.unread = false;
+    // State from before confirmations were kept: this Mac's first look
+    // counts, not the days before it.
+    folder.confirm(None);
     let unconfirmed = folder.pass(3).unwrap();
     for body in [&unknown, &unconfirmed] {
         assert!(rows(body, "tools").is_empty());

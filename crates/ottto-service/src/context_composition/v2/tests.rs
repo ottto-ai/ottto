@@ -123,6 +123,7 @@ impl Reading {
             }
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
+                labels_since: None,
                 replay_seed: None,
                 history_cutoff: None,
                 sink: Sink {
@@ -2630,7 +2631,7 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
         )
     };
     for n in 4096..5000 {
-        state.open_call(format!("c{n:05}").into(), class(), false);
+        state.open_call(format!("c{n:05}").into(), class(), false, None);
     }
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
     assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));
@@ -3648,7 +3649,14 @@ fn local_open_call_paths_never_appear_in_uploads() {
     let wire = serde_json::to_string(&capture.payloads).unwrap();
     assert!(!wire.contains(&secret_path));
     assert!(!wire.contains(&env.cwd()));
-    assert!(wire.contains("example.rs"));
+    // The result arrived and counts. Its name waits for labels.
+    assert!(env
+        .scope(Source::Claude)
+        .agg
+        .all_files
+        .keys()
+        .any(|key| key.path.ends_with("example.rs")));
+    assert!(!wire.contains("example.rs"));
     env.cleanup();
 }
 

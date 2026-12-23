@@ -760,13 +760,21 @@ impl Gate {
     }
 
     /// The time `counter_labels` starts naming lines from, in unix seconds.
-    fn labels_since(&self) -> Option<i64> {
-        if !self.active() || self.clock_unreadable {
-            return None;
-        }
+    pub(super) fn labels_boundary(&self) -> Option<i64> {
         let since = self.current.labels_on_since?;
         let boundary = since.max(self.labels_confirmed_at?.into());
         i64::try_from(boundary.div_euclid(1_000_000_000)).ok()
+    }
+
+    fn labels_since(&self) -> Option<i64> {
+        self.labels_boundary()
+            .filter(|_| self.active() && !self.clock_unreadable)
+    }
+
+    /// Names could go, but this pass did not read the setting: it may have
+    /// changed, so the changed-days uploads wait for a pass that did.
+    pub(super) fn labels_unread(&self) -> bool {
+        !self.fresh_hint && self.labels_since().is_some()
     }
 
     fn recent(&self) -> bool {

@@ -346,6 +346,11 @@ fn upload_known(
         // move the acknowledgment forward instead of uploading.
         let advanced = UploadAck {
             generation: scope.generation,
+            // Labels came on since, on the same day: settled as well.
+            posted_at: target
+                .labels_since
+                .filter(|since| *since <= now_secs)
+                .map_or(ack.posted_at, |since| ack.posted_at.max(since)),
             ..ack.clone()
         };
         return UploadResult {
@@ -927,7 +932,7 @@ fn build_tools(
     }
     let mut period_sessions: BTreeMap<&str, u64> = BTreeMap::new();
     for ((tool, _), last) in &agg.tool_sessions {
-        if *last >= floor {
+        if (floor..=window.today).contains(last) {
             *period_sessions.entry(tool).or_default() += 1;
         }
     }
@@ -1273,8 +1278,8 @@ impl TopKind for Option<(Kind, u64)> {
 }
 
 /// Largest tool by entered tokens, never call frequency. Incomplete histories,
-/// sessions with a tool day before `names_from` and unsafe winners are omitted
-/// rather than replaced by a guessed runner-up.
+/// sessions with a day before `names_from` (its tokens are in the same row)
+/// and unsafe winners are omitted rather than replaced by a guessed runner-up.
 fn session_top_tool(
     scope: &Scope,
     id: &str,
@@ -1282,13 +1287,15 @@ fn session_top_tool(
     names_from: Day,
     dropped: &mut Dropped,
 ) -> Option<SessionTool> {
-    let tools = scope.agg.sessions.get(id)?.tools.as_ref()?;
+    let session = scope.agg.sessions.get(id)?;
+    let tools = session.tools.as_ref()?;
+    let mut days = session.days.iter().map(|(day, _)| *day);
+    if days.any(|day| window.contains(day) && day < names_from) {
+        return None;
+    }
     let mut totals: BTreeMap<&str, (Kind, u64)> = BTreeMap::new();
     for ((day, tool), (kind, tokens)) in tools {
         if window.contains(*day) {
-            if *day < names_from {
-                return None;
-            }
             let entry = totals.entry(tool).or_insert((*kind, 0));
             entry.0 = *kind;
             entry.1 += tokens;

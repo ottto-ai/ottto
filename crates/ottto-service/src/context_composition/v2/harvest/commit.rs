@@ -847,7 +847,7 @@ pub(super) fn run_source_inner(
         ) else {
             continue;
         };
-        if let Some(target) = target.as_mut() {
+        if let Some(target) = target.as_mut().filter(|_| !index.gate.labels_unread()) {
             crate::start_token_meter::assert_no_meter("composition upload");
             let result = upload_checked(
                 &run.state_dir,
@@ -882,9 +882,11 @@ pub(super) fn run_source_inner(
     }
 
     if let Some(target) = target.as_mut() {
-        upload_other_scopes(
-            run, source, &mut index, &uploaded, target, window, &mut stats,
-        );
+        if !index.gate.labels_unread() {
+            upload_other_scopes(
+                run, source, &mut index, &uploaded, target, window, &mut stats,
+            );
+        }
         let upload_clock = || {
             #[cfg(test)]
             if let Some(t) = window_upload::tests::marker::UPLOAD_CLOCK.get() {
@@ -1523,6 +1525,7 @@ fn read_file(
     let before = stats.lines;
     let mut out = LineSink {
         history_cutoff: item.found.history.map(|(_, since)| since),
+        labels_since: index.gate.labels_boundary(),
         replay: Default::default(),
         replay_seed: (index.gate.counting() && !state.counts.is_empty())
             .then_some((&file, &mut stats.bytes_head)),

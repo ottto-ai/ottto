@@ -51,6 +51,7 @@ pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
 
 fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
     f(&mut LineSink {
+        labels_since: None,
         replay: Default::default(),
         replay_seed: None,
         history_cutoff: None,
