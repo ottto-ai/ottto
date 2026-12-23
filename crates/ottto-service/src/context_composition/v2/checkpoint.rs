@@ -68,18 +68,23 @@ pub(super) fn write_atomic<T>(
         NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let temp = dir.join(temp_name);
-    let written = {
-        let mut file = File::create(&temp)?;
-        let written = write(&mut file)?;
-        file.sync_all()?;
-        #[cfg(test)]
-        IO_BYTES.with(|io| {
-            let (read, write) = io.get();
-            io.set((read, write + file.metadata().map_or(0, |m| m.len())));
-        });
-        written
-    };
-    fs::rename(&temp, path)?;
+    let filled = File::create(&temp)
+        .and_then(|mut file| {
+            let written = write(&mut file)?;
+            file.sync_all()?;
+            #[cfg(test)]
+            IO_BYTES.with(|io| {
+                let (read, write) = io.get();
+                io.set((read, write + file.metadata().map_or(0, |m| m.len())));
+            });
+            Ok(written)
+        })
+        .and_then(|written| fs::rename(&temp, path).map(|()| written));
+    if filled.is_err() {
+        // A failed write must not leave its partial file behind to fill the disk.
+        let _ = fs::remove_file(&temp);
+    }
+    let written = filled?;
     sync_dir(dir)?;
     Ok(written)
 }

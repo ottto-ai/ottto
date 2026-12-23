@@ -742,3 +742,15 @@ fn codex_token_weights_preserve_daily_composition_and_session_totals() {
     assert_eq!(metered.agg, plain.agg);
     env.cleanup();
 }
+
+#[test]
+fn a_failed_atomic_write_leaves_no_temp_file() {
+    let env = Env::new("counting-failed-write");
+    let path = env.state.join("probe").join("x.json");
+    let failed =
+        checkpoint::write_atomic(&path, |_| Err::<(), _>(std::io::Error::other("no space")));
+    assert!(failed.is_err());
+    let left = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+    assert_eq!(left, 0);
+    env.cleanup();
+}
