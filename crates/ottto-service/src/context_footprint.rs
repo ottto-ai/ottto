@@ -2202,7 +2202,7 @@ struct FootprintCacheEntry {
 }
 
 /// `still_signed_in` is read after the token is made, right before the send:
-/// false sends nothing and leaves no receipt.
+/// false sends nothing and records no upload.
 pub(crate) fn upload_if_changed(
     client: &SnapshotApiClient,
     mint_relay_token: &dyn Fn() -> Result<String>,

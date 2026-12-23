@@ -1603,7 +1603,7 @@ pub(crate) fn upload_if_changed(
 )]
 /// `current` is read right before the send: whether the folder roster, the
 /// device and the signed-in account are still the ones the pass began with.
-/// False sends nothing and leaves no receipt.
+/// False sends nothing and records no upload.
 pub(crate) fn upload_checked(
     current: &dyn Fn() -> bool,
     client: &SnapshotApiClient,

@@ -951,9 +951,10 @@ read, the transcript waits.
 The context footprint uploads follow the same day, read from the times the
 transcripts record: that account gets only folders Claude Code was used in, and
 Codex sessions started, on a whole UTC day after the change. A folder or session
-whose day is not known, or is later than the day after the upload, is left out.
-Each of these uploads first checks that the account and connection saved on this
-Mac have not changed. The Claude Code memory inventory describes the memory
+whose day is not known, or is later than the day the upload began on by this
+Mac's clock, is left out. Each of these uploads first checks that this Mac's
+registration has not changed, and the signed-in account too when this Mac has
+one saved. The Claude Code memory inventory describes the memory
 folders as they are now, whatever day they were last used, with the repository a
 folder was last linked to when one is known. All of this rests on the start saved
 on this Mac when the account signed in: if that record is lost, the uploads treat

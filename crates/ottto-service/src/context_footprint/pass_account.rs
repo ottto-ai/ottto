@@ -36,8 +36,9 @@ pub(crate) struct PassAccount {
     signed_in: (Option<String>, Option<String>),
     /// The days this account takes when it started here without its earlier
     /// history: from the first whole UTC day after that start to the day
-    /// after the pass began (a use dated later was not recorded by a clock
-    /// that agrees with this one). `None`: it takes every day. A start that
+    /// the pass began on, by this Mac's clock (a use dated later was not
+    /// recorded by a clock that agrees with it, and a use made while the
+    /// pass runs waits for the next one). `None`: it takes every day. A start that
     /// was saved but cannot be read, or was saved for another user, takes no
     /// day.
     days: Option<RangeInclusive<UtcDay>>,
@@ -49,9 +50,17 @@ pub(crate) struct PassAccount {
 impl PassAccount {
     /// Reads the account file and the saved start once, for `device`.
     pub(crate) fn begin(device: &LocalDeviceBinding, support_dir: &Path) -> Self {
+        Self::begin_at(device, support_dir, OffsetDateTime::now_utc())
+    }
+
+    /// [`Self::begin`] for a pass that begins at `now`.
+    pub(crate) fn begin_at(
+        device: &LocalDeviceBinding,
+        support_dir: &Path,
+        now: OffsetDateTime,
+    ) -> Self {
         let signed_in = signed_in();
         let saved = crate::backfill::load_backfill_state(support_dir);
-        let now = OffsetDateTime::now_utc();
         // A saved start whose UTC date is out of range cannot be read.
         let no_utc_date = saved
             .backfill_cutoff_at
@@ -66,7 +75,7 @@ impl PassAccount {
         Self {
             device: device.clone(),
             signed_in,
-            days: first.map(|first| first..=now.date().to_julian_day() + 1),
+            days: first.map(|first| first..=now.date().to_julian_day()),
             left: AtomicBool::new(false),
         }
     }

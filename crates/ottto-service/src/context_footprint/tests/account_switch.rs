@@ -116,8 +116,9 @@ impl Mac {
         self.files_of(user)
     }
 
+    /// A pass that begins at noon of the day the case began.
     fn pass(&self, device: &LocalDeviceBinding) -> PassAccount {
-        PassAccount::begin(device, &self.support)
+        PassAccount::begin_at(device, &self.support, self.noon(0))
     }
 }
 
@@ -141,9 +142,9 @@ fn uses(mac: &Mac) -> Vec<(&'static str, Vec<Option<String>>)> {
         // Not dated itself; in Codex a later row of the same session, for
         // another folder, carries a time the account would take.
         (LATER_ROW, vec![None]),
-        // Dated after the day the pass runs on: no clock that agrees with
-        // this Mac's recorded it.
-        ("dated-ahead", vec![at(3, 0)]),
+        // Dated the day after the pass runs: no clock that agrees with this
+        // Mac's recorded it.
+        ("dated-ahead", vec![at(1, 0)]),
         // A recorded time whose UTC date is past the last one a date holds.
         (
             "no-utc-date",
@@ -206,7 +207,9 @@ fn claude_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<Str
     )
 }
 
-/// Codex: every use is a fresh session start.
+/// Codex: every use is a fresh session start. Answers the folders one pass
+/// of `account` selects; a session with no start time builds no upload in
+/// any case.
 fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<String> {
     let meta = |n: usize, dir: &Path, at: Option<String>| {
         let mut payload = json!({"id": format!("s{n}"), "cwd": dir, "context_window": 1000});
@@ -240,7 +243,7 @@ fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<Stri
 /// as before.
 #[test]
 #[serial_test::serial]
-fn a_saved_start_decides_which_recent_folders_are_uploaded() {
+fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
     type Setup = fn(&Mac) -> LocalDeviceBinding;
     let cases: [(&str, Setup, &[&str]); 6] = [
         (
@@ -375,7 +378,7 @@ fn codex_send(
 /// signed-in account changed. Each upload now reads the account and device
 /// files again right before it goes out: once the user, the organization or
 /// the device differs from what the pass began with, nothing is sent and no
-/// receipt is written, for the rest of that pass.
+/// upload is recorded, for the rest of that pass.
 #[test]
 #[serial_test::serial]
 fn an_account_change_during_a_pass_stops_its_uploads() {
