@@ -53,52 +53,60 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
 }
 
 #[test]
-fn codex_uses_a_fresh_token_hint_independently_of_skills() {
-    let (mut index, mut state) = counted();
-    state.counts[0].window = None;
-    state.counts[0].units.insert(10, (7, rows(1, 1)));
-    let decoded = crate::snapshot_client::decode_activity_hint(json!({
-        "source":"codex", "server_time":"1970-01-13T00:00:00Z",
-        "record_count_15m":0, "record_count_24h":0,
-        "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
-        "recommended_scan_after":"1970-01-13T00:05:00Z",
-        "context_composition_session_days_contract":"context_composition_session_days:v2",
-        "session_days_token_types_ok":true
-    }))
-    .unwrap();
-    let fetched = FetchedHint::from_response(decoded, || Ok(Some("a".into()))).unwrap();
-    index.gate.observe(fetched.settings.unwrap(), 2);
-    assert!(!index.gate.claude);
-    for fresh in [true, false] {
-        index.gate.fresh_hint = fresh;
-        let sender = Sender {
-            gate: &index.gate,
-            build: "test",
-            folders: None,
-        };
-        let mut staged = Projections {
-            prior: BTreeMap::new(),
-            sequence: 7,
-            bad_days: BTreeSet::new(),
-            owner_conflict: false,
-            held_days: BTreeMap::new(),
-            delivery: Delivery::default(),
-        };
-        staged.stage(
-            &sender,
-            (0, &state.counts[0]),
-            Path::new(KEY),
-            KEY,
-            &info(),
-            &mut SourceStats::default(),
-        );
-        let receipt = staged.delivery.ack.windows.values().next().unwrap();
-        let piece: Value = serde_json::from_str(receipt.frozen[0].get()).unwrap();
-        assert_eq!(
-            piece["rows"][0].as_array().unwrap().len(),
-            if fresh { 22 } else { 16 }
-        );
-        assert_eq!(receipt.token_types, fresh);
+fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules() {
+    // The hint names the lowest counting rules the server accepts.
+    let rules = u64::from(crate::context_counter::TYPE_RULES);
+    for (least, accepted) in [
+        (json!(rules), true),
+        (json!(rules + 1), false),
+        (json!(true), false),
+    ] {
+        let (mut index, mut state) = counted();
+        state.counts[0].window = None;
+        state.counts[0].units.insert(10, (7, rows(1, 1)));
+        let decoded = crate::snapshot_client::decode_activity_hint(json!({
+            "source":"codex", "server_time":"1970-01-13T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"1970-01-13T00:05:00Z",
+            "context_composition_session_days_contract":"context_composition_session_days:v2",
+            "session_days_token_types_ok":least
+        }))
+        .unwrap();
+        let fetched = FetchedHint::from_response(decoded, || Ok(Some("a".into()))).unwrap();
+        index.gate.observe(fetched.settings.unwrap(), 2);
+        assert!(!index.gate.claude);
+        for fresh in [true, false] {
+            index.gate.fresh_hint = fresh;
+            let sender = Sender {
+                gate: &index.gate,
+                build: "test",
+                folders: None,
+            };
+            let mut staged = Projections {
+                prior: BTreeMap::new(),
+                sequence: 7,
+                bad_days: BTreeSet::new(),
+                owner_conflict: false,
+                held_days: BTreeMap::new(),
+                delivery: Delivery::default(),
+            };
+            staged.stage(
+                &sender,
+                (0, &state.counts[0]),
+                Path::new(KEY),
+                KEY,
+                &info(),
+                &mut SourceStats::default(),
+            );
+            let receipt = staged.delivery.ack.windows.values().next().unwrap();
+            let piece: Value = serde_json::from_str(receipt.frozen[0].get()).unwrap();
+            assert_eq!(
+                piece["rows"][0].as_array().unwrap().len(),
+                if fresh && accepted { 22 } else { 16 }
+            );
+            assert_eq!(receipt.token_types, fresh && accepted);
+        }
     }
 }
 

@@ -181,7 +181,7 @@ fn ordered_setup_preserves_occurrences() {
             start_token_meter::count_by_start("hello", &[0..2, 2..5]).unwrap(),
             [1, 0]
         );
-        let skills = "### Available skills\n- pack:one [loc]: A\n- pack:one: B\n- unsafe/path: C\n### End\n- skip\n";
+        let skills = "### Available skills\n- pack:one [loc]: A (file: a/SKILL.md)\n- pack:one: B (file: b/SKILL.md)\n- unsafe/path: C (file: c/SKILL.md)\n- not:listed: D\n### End\n- skip\n";
         let listed =
             "Deferred\n- mcp__blue: A\n- kit: B\nRemoved\n- mcp__old\nAdded\n- mcp__apps__red\n";
         let instructions = format!("Top{PROJECT_DOC_SEPARATOR}Local");
@@ -219,6 +219,7 @@ fn ordered_setup_preserves_occurrences() {
                     Kind::Skill,
                     Kind::Skill,
                     Kind::Skill,
+                    Kind::Skill,
                     Kind::ServerListed,
                     Kind::ServerListed,
                     Kind::InstructionsUser,
@@ -234,6 +235,7 @@ fn ordered_setup_preserves_occurrences() {
                         Some("box"),
                         Some("pack:one"),
                         Some("pack:one"),
+                        None,
                         None,
                         Some("blue"),
                         Some("apps/red"),

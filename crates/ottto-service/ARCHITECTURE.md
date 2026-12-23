@@ -1007,8 +1007,10 @@ limits: two items that enter on one request can share a cache boundary in
 either order, and output a pass credited to what a reply wrote is not moved
 to thinking if the thinking count arrives in a later pass.
 
-For Claude Code and Codex, a fresh activity hint with
-`session_days_token_types_ok: true` and a day counted under today's rules select 22 cells
+For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
+is a number: the lowest `TYPE_RULES` the server accepts (absent, zero or not
+a number: none). A fresh hint whose number is not above this build's
+`TYPE_RULES`, and a day counted under today's rules, select 22 cells
 for every row of the unit. If the open reply is unsettled, only its day
 waits when this shape is selected. Within a pass the receipt keeps one
 shape for all pieces, including those rebuilt from the shard. A later

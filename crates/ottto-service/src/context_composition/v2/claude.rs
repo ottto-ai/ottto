@@ -423,8 +423,9 @@ fn start_reply(
         labels,
     };
     if let Some(place) = &mut out.place {
-        // A request's lines are earlier in the file, each read at most once.
-        let mut left = place.at.offset;
+        // A request's lines are earlier in the file, each read at most twice:
+        // for its own text and for the fields that cut another line's text.
+        let mut left = 2 * place.at.offset;
         let read = |at: At| {
             left = left.checked_sub(at.len)?;
             place.read(at)

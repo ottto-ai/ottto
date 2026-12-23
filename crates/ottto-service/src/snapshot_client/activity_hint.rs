@@ -40,7 +40,10 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         _ => None,
     };
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
-    hint.session_days_token_types_ok = flag("session_days_token_types_ok") == Some(true);
+    hint.session_days_token_types_ok = value
+        .get("session_days_token_types_ok")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     hint.session_days_start_parts_ok = flag("session_days_start_parts_ok") == Some(true);
     hint.window_labels_on_since = text("window_labels_on_since");
     hint.config_root_enabled = value
@@ -107,7 +110,7 @@ mod tests {
         let older = decode_activity_hint(value.clone()).unwrap();
         assert_eq!(older.session_days, Some(true));
         assert!(!older.session_days_skills_cache_ok);
-        assert!(!older.session_days_token_types_ok);
+        assert_eq!(older.session_days_token_types_ok, 0);
         assert!(!older.session_days_start_parts_ok);
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
             value["session_days_skills_cache_ok"] = flag.clone();
@@ -117,13 +120,29 @@ mod tests {
         }
         value["session_days_skills_cache_ok"] = json!(false);
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
-            value["session_days_token_types_ok"] = flag.clone();
             value["session_days_start_parts_ok"] = flag.clone();
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            assert_eq!(hint.session_days_token_types_ok, 0);
+            assert_eq!(hint.session_days_start_parts_ok, flag == true);
+        }
+        // A number: the lowest counting rules the server accepts. Anything
+        // else, a plain yes included, accepts none.
+        let answers = [
+            (json!(2), 2),
+            (json!(1), 1),
+            (json!(0), 0),
+            (json!(true), 0),
+            (json!("1"), 0),
+            (json!(-1), 0),
+            (json!(1.5), 0),
+            (Value::Null, 0),
+        ];
+        for (flag, least) in answers {
+            value["session_days_token_types_ok"] = flag;
             let hint = decode_activity_hint(value.clone()).unwrap();
             assert_eq!(hint.session_days, Some(true));
             assert!(!hint.session_days_skills_cache_ok);
-            assert_eq!(hint.session_days_token_types_ok, flag == true);
-            assert_eq!(hint.session_days_start_parts_ok, flag == true);
+            assert_eq!(hint.session_days_token_types_ok, least);
             assert!(serde_json::to_value(hint)
                 .unwrap()
                 .get("session_days_token_types_ok")

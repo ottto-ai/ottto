@@ -11,7 +11,7 @@ use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
 use super::window_start::{NameRules, Saved};
 use crate::composition_kinds::names::masked;
-use crate::context_counter::{DaySums, Window};
+use crate::context_counter::{DaySums, Window, TYPE_RULES};
 use crate::snapshot_client::{
     gzip, relay_sent, relay_token_upload_response, SnapshotApiClient, SNAPSHOT_HTTP_READ_TIMEOUT,
 };
@@ -116,7 +116,9 @@ impl FetchedHint {
             at,
             folders: h.config_root_enabled,
             skills_cache: h.session_days_skills_cache_ok,
-            token_types: h.session_days_token_types_ok,
+            // The server names the lowest counting rules it accepts. A
+            // build under them sends no tokens by type.
+            token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
             start_parts: h.session_days_start_parts_ok,
             instruction_paths: h.workspace_labels_explicit == Some(true),
         });
