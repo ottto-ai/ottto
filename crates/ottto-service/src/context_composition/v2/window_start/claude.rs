@@ -675,43 +675,38 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         }
     }
 
-    /// Split at the first line of each section header and at each hook line.
-    /// At one place the last found wins.
+    /// A hook wins even on a header's first line, which still consumes
+    /// that header. Keep adjacent sections separate for counting.
     fn system_text(&mut self, text: &str) -> Option<()> {
-        let mut cuts = vec![(0, Section::System)];
-        for (header, section) in SECTIONS {
-            if let Some((at, _)) = text
-                .match_indices(header)
-                .find(|(at, _)| *at == 0 || text.as_bytes()[at - 1] == b'\n')
-            {
-                cuts.push((at, section));
-            }
-        }
+        let mut seen = [false; SECTIONS.len()];
+        let (mut from, mut section) = (0, Section::System);
         let mut start = 0;
         for line in text.split_inclusive('\n') {
+            let mut next = None;
+            for (seen, (header, kind)) in seen.iter_mut().zip(SECTIONS) {
+                if !*seen && line.starts_with(header) {
+                    *seen = true;
+                    next = Some(kind);
+                }
+            }
             if line.contains(HOOK_LINE) {
-                cuts.push((start, Section::Hooks));
+                next = Some(Section::Hooks);
+            }
+            if let Some(next) = next {
+                self.section(section, &text[from..start])?;
+                (from, section) = (start, next);
             }
             start += line.len();
         }
-        cuts.sort_by_key(|(at, _)| *at);
-        cuts.dedup_by(|next, kept| {
-            let same = next.0 == kept.0;
-            if same {
-                *kept = *next;
-            }
-            same
-        });
-        for (index, (from, section)) in cuts.iter().enumerate() {
-            let to = cuts.get(index + 1).map_or(text.len(), |(at, _)| *at);
-            let region = &text[*from..to];
-            match section {
-                Section::System => self.weigh(SYSTEM, region)?,
-                Section::Hooks => self.weigh(HOOKS, region)?,
-                Section::Fields(att) => self.fields(*att, self.waiting.latest(*att), region)?,
-            }
+        self.section(section, &text[from..])
+    }
+
+    fn section(&mut self, section: Section, text: &str) -> Option<()> {
+        match section {
+            Section::System => self.weigh(SYSTEM, text),
+            Section::Hooks => self.weigh(HOOKS, text),
+            Section::Fields(att) => self.fields(att, self.waiting.latest(att), text),
         }
-        Some(())
     }
 
     /// A text cut by the fields of the attachment logged for it.

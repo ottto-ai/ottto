@@ -493,3 +493,29 @@ fn unproven_evidence_names_and_divides_nothing() {
         assert!(whole(&mut file).is_none());
     });
 }
+
+/// [behaviour] A hook consumes a coincident first header, and every hook
+/// starts a new count even when the preceding section is also a hook.
+#[test]
+fn hooks_at_headers() {
+    start_token_meter::with_test_lend(|| {
+        let first = "# Environment hook additional context\n# Environment\n";
+        let second = "hook additional context\n";
+        let last = "<total_tokens>\n";
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s", &format!("{first}{second}{last}"), json!([])),
+            request("r", "s", &[]),
+        ]);
+        let expected = Expected::default()
+            .text(HOOKS, first)
+            .text(HOOKS, second)
+            .text(SYSTEM, last)
+            .add(SYSTEM, BLOCK_TOKENS);
+        assert_eq!(
+            sizes(&file.reply("r", expected.total(), true).unwrap()),
+            expected.sizes()
+        );
+    });
+}
