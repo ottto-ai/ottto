@@ -82,6 +82,8 @@ REQUIRED = [
     ("ring", "Apache-2.0", "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f"),
     ("ring", "Apache-2.0", "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"),
     ("ring", "MIT", "6ee2ed6c77710de911761acd5fc1ad1da00f476beb1a7ef27e78c2d1858deafc"),
+    # Ported source, not a crate: the template holds its whole license text.
+    ("ctok", "MIT", "5607d5baf3f475f490487e7c9c3ddbf39a96f8c16c41ff0d563f483615b430f3"),
     ("webpki-roots", "CDLA-Permissive-2.0", "e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8"),
 ]
 # Crates that offer a choice and are used under Apache-2.0, whose full terms
