@@ -1075,7 +1075,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     /// found, `## ` headings of known servers cut the section instead. A
     /// block belongs to the name at its own position in the line. A
     /// claude.ai connector's part holds its id only where the text opens as
-    /// its block does, heading and first line; elsewhere it has no name.
+    /// its block does, heading and first line; elsewhere it has no name, and
+    /// its heading outside every found block takes the name away.
     fn notes(&mut self, text: &str, fields: &Value) -> Option<()> {
         let logged = fields["addedNames"].as_array().into_iter().flatten();
         let added: Vec<(&str, &str)> = logged
@@ -1089,9 +1090,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             .filter_map(|(block, name)| Some((find_block(text, block)?, *name, block.len())))
             .map(|(at, name, len)| (at, at + len, name))
             .collect();
-        // Where every block was found, only an id heading the line has no
-        // entry for is still looked for, and cut as its own line: the id is
-        // refused there, not passed over.
+        // Headings of known servers can cut the section in place of blocks
+        // not found. An id heading outside every found block is cut either
+        // way, never passed over: by itself it opens no block, so the id is
+        // refused there. It has no say in whether headings cut the section.
         let listed = |name: &str| added.iter().any(|(_, known)| *known == name);
         let whole = !cuts.is_empty() && cuts.len() == added.len();
         let mut start = 0;
@@ -1099,22 +1101,28 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         for line in text.split_inclusive('\n') {
             if let Some(name) = line.strip_prefix("## ").map(str::trim)
                 && !name.is_empty()
-                && ((crate::hex::is_uuid(name) && !listed(name))
-                    || (!whole && (added.is_empty() || listed(name))))
             {
-                heads.push((start, start + line.len(), name));
+                let cuts_section = !whole && (added.is_empty() || listed(name));
+                if cuts_section || crate::hex::is_uuid(name) {
+                    heads.push((start, start + line.len(), name, cuts_section));
+                }
             }
             start += line.len();
         }
-        if whole {
-            cuts.extend(heads);
-        } else if heads.len() > cuts.len() {
+        if heads.iter().filter(|head| head.3).count() > cuts.len() {
             cuts = (0..heads.len())
                 .map(|i| {
-                    let end = heads.get(i + 1).map_or(text.len(), |(at, ..)| *at);
+                    let end = heads.get(i + 1).map_or(text.len(), |head| head.0);
                     (heads[i].0, end, heads[i].2)
                 })
                 .collect();
+        } else {
+            let found = cuts.clone();
+            let inside = |at: usize| found.iter().any(|cut| (cut.0..cut.1).contains(&at));
+            let ids = heads
+                .into_iter()
+                .filter(|head| crate::hex::is_uuid(head.2) && !inside(head.0));
+            cuts.extend(ids.map(|(at, end, name, _)| (at, end, name)));
         }
         cuts.sort_unstable();
         let mut ends = Vec::new();

@@ -1005,6 +1005,29 @@ fn connectors_take_the_name_their_own_start_logged() {
         two(logged(good.clone(), unlike), &[unlike]),
         expect(None, b)
     );
+    // So does the id's heading once more, outside the blocks all found,
+    let again: &str = &format!("{slack}\n{calendar}\n## {A}\nUse it well.");
+    assert_eq!(two(logged(good.clone(), again), &[again]), other_twice);
+    // and a heading the line has no entry for, also where the line's
+    // entries were found at one place twice and one not at all.
+    let repeated = |block: &str| {
+        let own = block.split_once('\n').unwrap().1;
+        json!({"type":"mcp_instructions_delta","addedNames":[B,B,"docs"],
+            "addedBlocks":[block,block,"## docs\nRead."],OWN:[own,own,"Read."]})
+    };
+    let stray: &str = &format!("{calendar}\n## {A}\nUse it well.");
+    assert_eq!(
+        two(logged(repeated(calendar), stray), &[stray]),
+        other_twice
+    );
+    // That heading does not make a known server's heading inside a found
+    // block cut it.
+    let with_sub: &str = &format!("{calendar}\n## docs\nMore.");
+    let stray: &str = &format!("{with_sub}\n## {A}\nUse it well.");
+    assert_eq!(
+        two(logged(repeated(with_sub), stray), &[stray]),
+        other_twice
+    );
 
     // Two ids with one name are one server.
     let same: &str = &named(B, "Slack");
