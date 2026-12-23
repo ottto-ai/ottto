@@ -242,7 +242,20 @@ fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> (BTreeSet<Str
 #[serial_test::serial]
 fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
     type Setup = fn(&Mac) -> LocalDeviceBinding;
-    let cases: [(&str, Setup, &[&str]); 7] = [
+    const ALL: &[&str] = &[
+        "after",
+        "again",
+        "before",
+        "dated-ahead",
+        LATER_ROW,
+        "no-utc-date",
+        "returned",
+        "switch-day",
+        "undated",
+    ];
+    let cases: [(&str, Setup, &[&str]); 8] = [
+        // Nothing was ever saved: every folder goes, as before.
+        ("no start file", |mac| mac.files_of("a"), ALL),
         (
             "start fresh",
             |mac| {
@@ -257,17 +270,7 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
                 mac.sign_in("a", None);
                 mac.sign_in("b", None)
             },
-            &[
-                "after",
-                "again",
-                "before",
-                "dated-ahead",
-                LATER_ROW,
-                "no-utc-date",
-                "returned",
-                "switch-day",
-                "undated",
-            ],
+            ALL,
         ),
         (
             "switch back to the first account",
@@ -333,6 +336,43 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
             assert_eq!(taken, expected, "{app}: {case}");
         }
     }
+}
+
+/// A folder is left out only when no transcript dates it on a day the
+/// account takes. One that an old transcript and a new one both name goes,
+/// and is not counted as left; one that two old transcripts name counts once.
+#[test]
+#[serial_test::serial]
+fn a_folder_several_transcripts_name_is_taken_or_left_once() {
+    let mac = Mac::new("several");
+    mac.sign_in("a", None);
+    let device = mac.sign_in("b", Some(mac.noon(-4)));
+    let root = test_scratch::ScratchDir::new("footprint-switch-several");
+    let projection = Arc::new(CwdProjection::default());
+    let now = SystemTime::now();
+    let transcripts = [
+        ("old", "both", -6),
+        ("new", "both", -1),
+        ("older", "before", -7),
+        ("old-again", "before", -6),
+    ];
+    for (transcript, folder, days) in transcripts {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        let path = root.join(format!("{transcript}.jsonl"));
+        fs::write(&path, "").unwrap();
+        let at = mac.noon(days).format(&Rfc3339).unwrap();
+        deliver(
+            &mut projection.observer(),
+            &claude_view(&path, now, DeliveryMode::Full),
+            &[json!({"type": "user", "cwd": dir, "timestamp": at})],
+            DeliveryEnd::Complete,
+        );
+    }
+    let (workspaces, left) = pass_workspaces(&projection, now, &mac.pass(&device), &mut 0);
+    let taken = names(workspaces.into_iter().map(|workspace| workspace.path));
+    assert_eq!(taken, BTreeSet::from(["both".to_string()]));
+    assert_eq!(left, 1);
 }
 
 type Folders = fn(&Mac, &Path, &PassAccount) -> (BTreeSet<String>, usize);

@@ -1407,7 +1407,8 @@ counts, with no paths or values:
 - `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,
   `footprint_start_day` (this cycle): what the start saved for the signed-in
   account did to this upload. `footprint_sent` is the uploads made, the same
-  number as `uploaded`: one per repository, or per folder outside one.
+  number as `uploaded`: one per repository, or per folder when no repository
+  is found for it.
   `footprint_left_no_day` is the working folders in the list that were left
   out because no day kept for them is one this account takes (0 when no
   start is saved); several of them can belong to one repository.
@@ -1424,12 +1425,15 @@ counts, with no paths or values:
   `codex_prelude_start_day`. Each app's daily context line
   `context_composition_v2_metrics` ends with the same four as `upload_sent`
   (the same number as `uploaded`), `upload_left_no_day`,
-  `upload_start_unclear` and `upload_start_day`, counted in folders. There a
-  folder left out is counted in the passes that look at it: once, then again
-  when older work in it is read or after about a week, not in every pass. On
-  the day of the sign-in itself the daily line shows the start day ahead and
-  counts nothing; folders are counted from the first day on. The two
-  footprint lines count from the first pass. Counts and that one date only.
+  `upload_start_unclear` and `upload_start_day`, counted per repository, or
+  per folder outside one, so two folders of one repository count once. There
+  a folder left out is counted only in the passes where it is due to be
+  looked at (at first, when what is kept for it changes, and about weekly),
+  not in every pass. For an account that started without its earlier
+  history, on the day of the sign-in itself the daily line shows the start
+  day ahead and counts nothing; folders are counted from the first day on.
+  The two footprint lines count from the first pass. Counts and that one
+  date only.
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and
   their charged RAM (cwd allocations plus a fixed per-file slot), capped at
   4 MiB with at most 8 cwds per file.

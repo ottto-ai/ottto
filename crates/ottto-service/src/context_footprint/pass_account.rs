@@ -60,14 +60,9 @@ impl PassAccount {
         now: OffsetDateTime,
     ) -> Self {
         let signed_in = signed_in();
-        // A link to nothing opens as "no file", but something was saved here.
-        // Looked at on both sides of the read, so a link whose target comes
-        // back while the file is read does not pass for "nothing saved".
-        let path = crate::backfill::backfill_state_path(support_dir);
-        let to_nothing = || path.symlink_metadata().is_ok() && !path.exists();
-        let before = to_nothing();
-        let mut saved = crate::backfill::load_backfill_state(support_dir);
-        saved.prior_history_unverified |= before || to_nothing();
+        // A start file that is a link to nothing counts as one that cannot
+        // be read, not as "nothing saved".
+        let saved = crate::backfill::load_backfill_state_for_send(support_dir);
         let first = crate::context_composition::saved_start(&saved, signed_in.1.as_deref());
         Self {
             device: device.clone(),
