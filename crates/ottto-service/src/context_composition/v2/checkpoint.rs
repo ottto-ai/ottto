@@ -432,6 +432,26 @@ impl Index {
             ..Self::default()
         }
     }
+
+    /// Report whether the publication added any upload debt.
+    pub(super) fn owe(&mut self, scope: &str, shards: BTreeSet<u16>) -> bool {
+        if shards.is_empty() {
+            return false;
+        }
+        if self.owed_windows.insert(scope.to_owned()) {
+            self.owed_shards.insert(scope.to_owned(), shards);
+            return true;
+        }
+        if let Some(owed) = self.owed_shards.get_mut(scope)
+            && !owed.is_empty()
+        {
+            // Missing or empty coverage still requires a complete scan.
+            let before = owed.len();
+            owed.extend(shards);
+            return owed.len() != before;
+        }
+        false
+    }
 }
 
 // -------------------------------------------------------------------------

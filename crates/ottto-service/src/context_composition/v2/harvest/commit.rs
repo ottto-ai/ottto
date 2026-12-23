@@ -1,10 +1,12 @@
 //! Recover scope commits, read and publish each scope, and finish the source pass with uploads.
-use super::super::aggregate::{day_of, Aggregate, Day, StoredContribution, Window};
+use super::super::aggregate::{day_of, Aggregate, Day, Sink, StoredContribution, Window};
 use super::super::checkpoint::{
     file_identity, fingerprints, fingerprints_match, install_path, read_json, stamp, write_json,
-    Checkpoint, Index, Pin, Stamp, Status, StoredParse, COLD_AFTER_SECS,
+    Checkpoint, Index, ParseState, Pin, Stamp, Status, StoredParse, COLD_AFTER_SECS,
 };
-use super::super::file::{head_cwds, new_parse_state, read_lines, LineSink, Names, Source};
+use super::super::file::{
+    head_cwds, new_parse_state, read_lines, LineSink, LineStats, Names, Source,
+};
 use super::super::scope::{
     checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
     scope_path, set_aside, shard_id, update_members, verify_commit, Handed, Scope, ScopeInfo,
@@ -1206,16 +1208,7 @@ fn process_scope(
     if !index.scope_generations.contains_key(scope_id) {
         initialize_marker(run, source, index, scope_id, generation, stats);
     }
-    if !changes.is_empty() {
-        if index.owed_windows.insert(scope_id.to_owned()) {
-            index.owed_shards.insert(scope_id.to_owned(), changes);
-        } else if let Some(owed) = index.owed_shards.get_mut(scope_id)
-            && !owed.is_empty()
-        {
-            // Missing or empty coverage still requires a complete scan.
-            owed.extend(changes);
-        }
-    }
+    index.owe(scope_id, changes);
     stats.scopes_committed += 1;
     scope.clean_shards(&path);
     index.quarantined_scopes.remove(scope_id);
@@ -1298,7 +1291,76 @@ enum Outcome {
 
 /// A read failed: nothing it read counts, and the file keeps its last
 /// checkpoint.
-struct ReadFailed;
+pub(super) struct ReadFailed;
+
+pub(super) struct ReadStart {
+    pub(super) mode: Mode,
+    pub(super) offset: u64,
+    pub(super) end: u64,
+    pub(super) first: Option<window_upload::FirstRead>,
+    pub(super) created: i64,
+    pub(super) revision: u64,
+}
+
+/// Set the counting and ownership boundaries before reading lines.
+pub(super) fn begin_read(
+    run: &Run,
+    source: Source,
+    metadata: &fs::Metadata,
+    state: &mut ParseState,
+    read: ReadStart,
+    index: &mut Index,
+) -> Result<(), ReadFailed> {
+    index
+        .begin_counts(
+            state,
+            read.mode,
+            read.offset,
+            read.end,
+            read.first,
+            read.revision,
+            (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
+        )
+        .map_err(|_| ReadFailed)?;
+    // A copied reply can precede birth by milliseconds. Keep an earlier
+    // checkpoint time if a replacement file has a later birth second.
+    state.own_from = Some(
+        metadata
+            .created()
+            .ok()
+            .and_then(|birth| birth.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|age| i64::try_from(age.as_millis()).ok())
+            .filter(|ms| ms.div_euclid(1000) <= read.created)
+            .unwrap_or_else(|| read.created.saturating_mul(1000)),
+    );
+    state.start_measured =
+        run.start_verdicts
+            .get(source.label(), &state.session, run.now.unix_timestamp())
+            == crate::snapshots::StartVerdict::Measured;
+    Ok(())
+}
+
+/// Apply the history and copy cutoffs to this read.
+pub(super) fn line_sink<'a>(
+    history: Option<Stamp>,
+    seed: Option<(&'a File, &'a mut u64)>,
+    sink: Sink<'a>,
+    created: i64,
+    lines: &'a mut LineStats,
+    names: Names<'a>,
+) -> LineSink<'a> {
+    LineSink {
+        history_cutoff: history,
+        replay: Default::default(),
+        replay_seed: seed,
+        fallback_day: sink.window.today,
+        sink,
+        // Without a birth time (available on APFS), older Claude lines may count only as residency.
+        copied_before: Some(created - COPIED_SLACK_SECS),
+        stats: lines,
+        names,
+    }
+}
 
 /// Replay suspects a full re-read found move to `replay_suspect_reread`:
 /// only suspects in newly appended bytes are new events.
@@ -1502,59 +1564,45 @@ fn read_file(
     {
         return Ok(None);
     }
-    index
-        .begin_counts(
-            &mut state,
+    begin_read(
+        run,
+        source,
+        &metadata,
+        &mut state,
+        ReadStart {
             mode,
-            checkpoint.offset,
-            end_at,
-            first_read,
-            generation,
-            (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
-        )
-        .map_err(|_| ReadFailed)?;
-    // A copied reply can precede birth by milliseconds. Keep an earlier
-    // checkpoint time if a replacement file has a later birth second.
-    state.own_from = Some(
-        metadata
-            .created()
-            .ok()
-            .and_then(|birth| birth.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|age| i64::try_from(age.as_millis()).ok())
-            .filter(|ms| ms.div_euclid(1000) <= checkpoint.created)
-            .unwrap_or_else(|| checkpoint.created.saturating_mul(1000)),
-    );
-    state.start_measured =
-        run.start_verdicts
-            .get(source.label(), &state.session, run.now.unix_timestamp())
-            == crate::snapshots::StartVerdict::Measured;
+            offset: checkpoint.offset,
+            end: end_at,
+            first: first_read,
+            created: checkpoint.created,
+            revision: generation,
+        },
+        index,
+    )?;
     let mut contribution = std::mem::take(&mut checkpoint.contribution)
         .into_share()
         .unwrap_or_default();
     let mut delta = Aggregate::default();
     let before = stats.lines;
-    let mut out = LineSink {
-        history_cutoff: item.found.history.map(|(_, since)| since),
-        replay: Default::default(),
-        replay_seed: (index.gate.counting() && !state.counts.is_empty())
+    let mut out = line_sink(
+        item.found.history.map(|(_, since)| since),
+        (index.gate.counting() && !state.counts.is_empty())
             .then_some((&file, &mut stats.bytes_head)),
-        sink: super::aggregate::Sink {
+        Sink {
             base: &scope.agg,
             agg: &mut delta,
             contribution: &mut contribution,
             window,
             generation,
         },
-        // Without a birth time (available on APFS), older Claude lines may count only as residency.
-        copied_before: Some(checkpoint.created - COPIED_SLACK_SECS),
-        fallback_day: window.today,
-        stats: &mut stats.lines,
-        names: Names::Resolve {
+        checkpoint.created,
+        &mut stats.lines,
+        Names::Resolve {
             cache: names,
             workspace: Path::new(&scope.info.workspace_path),
             repository_hash: scope.info.identity.repository_hash.as_deref(),
         },
-    };
+    );
     let deadline = run.deadline;
     #[cfg(test)]
     let deadline = tests::read_deadline(&item.found.path, deadline);
