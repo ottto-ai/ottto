@@ -359,7 +359,8 @@ silent, and the schema version changes with any counting rule.
 owned Claude Code requests as the pause list. It requires complete coverage of billed
 transcript replies. Each reply contributes once at its largest single prompt, with its
 billed prefix, reads, writes by lifetime and output summed by hour, model, price bucket
-and 100K-token band. Unknown sizes have no band. Codex requires a single file with
+and 100K-token band. Unknown sizes have no band. A counted reply with an advisor part
+omits the member: those tokens are billed under another model and prompt. Codex requires a single file with
 one unique timed slot per fully admitted native request, no pending or published UI
 fallback, one emitted model and price bucket per hour and exact agreement with each
 hour's usage. Its prompt includes cached tokens and the billing column implies no
