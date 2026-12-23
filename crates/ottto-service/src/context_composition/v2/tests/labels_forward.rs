@@ -50,8 +50,10 @@ struct Folder {
 
 impl Folder {
     fn new(name: &str) -> Self {
+        let env = Env::uninstalled(name);
+        env.install(Self::day(0) - time::Duration::days(1));
         Self {
-            env: Env::new(name),
+            env,
             setting: Setting {
                 on: false,
                 switched: LabelsSwitch::Unknown,
@@ -64,8 +66,10 @@ impl Folder {
         }
     }
 
+    /// Day 31, the last one a test uses, is still behind the real clock: a
+    /// pass dated ahead of it would take a file made afterwards for an old one.
     fn day(n: i64) -> OffsetDateTime {
-        base_now() + time::Duration::days(n)
+        base_now() + time::Duration::days(n - 25)
     }
 
     /// Session `session` calls one add-on tool and reads one file on day `n`.
@@ -680,7 +684,8 @@ fn a_result_is_named_with_its_call_only(source: Source) {
         ("undated result", hours(1), None, false, false),
         ("undated call", None, hours(2), false, false),
     ] {
-        let env = Env::new(&format!("labels-forward-pair-{}", source.label()));
+        let env = Env::uninstalled(&format!("labels-forward-pair-{}", source.label()));
+        env.install(Folder::day(0) - time::Duration::days(1));
         let cwd = env.cwd();
         let (path, mut records) = match source {
             Source::Claude => {
