@@ -64,17 +64,7 @@ impl PassAccount {
         // A link to nothing opens as "no file", but something was saved here.
         let path = crate::backfill::backfill_state_path(support_dir);
         saved.prior_history_unverified |= path.symlink_metadata().is_ok() && !path.exists();
-        // A saved start whose UTC date is out of range cannot be read.
-        let no_utc_date = saved
-            .backfill_cutoff_at
-            .as_deref()
-            .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
-            .is_some_and(|at| at.checked_to_offset(UtcOffset::UTC).is_none());
-        let first = if no_utc_date {
-            Some(UtcDay::MAX)
-        } else {
-            crate::context_composition::saved_start(&saved, signed_in.1.as_deref())
-        };
+        let first = crate::context_composition::saved_start(&saved, signed_in.1.as_deref());
         Self {
             device: device.clone(),
             signed_in,

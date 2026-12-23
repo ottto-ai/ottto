@@ -1407,10 +1407,10 @@ pub(crate) fn saved_start(
     }
     let known = saved
         .filter(|_| user.is_some() && owner == user)
-        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
-    Some(known.map_or(Day::MAX, |at| {
-        day_of(at.to_offset(time::UtcOffset::UTC).date()) + 1
-    }))
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+        // A time past the last UTC date is no date.
+        .and_then(|at| at.checked_to_offset(time::UtcOffset::UTC));
+    Some(known.map_or(Day::MAX, |at| day_of(at.date()) + 1))
 }
 
 pub(super) struct Run<'a> {
