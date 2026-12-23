@@ -78,6 +78,21 @@ pub(super) struct FetchedHint {
     server_time: Option<i64>,
     /// The first day names may go, when this answer gives one.
     names_first: Option<super::aggregate::Day>,
+    /// The account that day is kept for, when no upload of this pass says.
+    account: Option<String>,
+}
+
+/// Where a pass gets its first day with names: only from the refresh that
+/// also keeps it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Named {
+    /// There is no record to keep a day in. Names are left out of the pass;
+    /// its counts still go.
+    #[default]
+    Unsaved,
+    /// The day kept for the account, with this pass's answers in it. None:
+    /// no answer gave one, or the account could not be read.
+    Kept(Option<super::aggregate::Day>),
 }
 
 fn server_nanos(value: &str) -> Option<i64> {
@@ -96,6 +111,7 @@ impl FetchedHint {
             settings: None,
             server_time: Some(seconds * 1_000_000_000),
             names_first: None,
+            account: None,
         }
     }
 
@@ -126,6 +142,7 @@ impl FetchedHint {
             server_time: server_nanos(&h.server_time),
             settings: None,
             names_first: super::upload::first_named_day(h.names_first_day),
+            account: None,
         };
         if !h.context_footprint_harvest_enabled || h.session_days == Some(false) {
             fetched.settings = Some(Hint::default());
@@ -185,6 +202,11 @@ pub(super) struct Gate {
     #[serde(skip)]
     clock_unreadable: bool,
     /// Names and totals of every day may go, also the names of late results.
+    #[serde(skip)]
+    named: Named,
+    /// The account `named` was worked out for, for the pass's later refresh.
+    #[serde(skip)]
+    account: Option<String>,
     #[serde(skip)]
     pub(super) names_all_days: bool,
     /// The server's UTC day in this pass's answer, when it gave one.
@@ -784,7 +806,15 @@ impl Gate {
         Ok(true)
     }
 
-    pub(super) fn disable(run: &Run, source: Source, server_time: &str, stats: &mut SourceStats) {
+    /// Counting is switched off for this app. The answer's first day with
+    /// names is still kept.
+    pub(super) fn disable(
+        run: &Run,
+        source: Source,
+        server_time: &str,
+        named: Option<super::aggregate::Day>,
+        stats: &mut SourceStats,
+    ) {
         Gate::refresh(
             (&run.state_dir, run.clock),
             OffsetDateTime::now_utc,
@@ -792,7 +822,8 @@ impl Gate {
             FetchedHint {
                 settings: Some(Hint::default()),
                 server_time: server_nanos(server_time),
-                names_first: None,
+                names_first: named,
+                account: named.and_then(|_| account_key()),
             },
             None,
             None,
@@ -900,9 +931,15 @@ impl Gate {
         gate.answered(answered_at);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
-            let account = target.uploader.names_account();
-            target.names_first =
-                account.and_then(|account| gate.first_named_day(&account, target.names_first).0);
+            match gate.named {
+                Named::Kept(day) => target.names_first = day,
+                Named::Unsaved => {
+                    target.names_first = None;
+                    target.policy.session_titles_enabled = false;
+                    target.policy.workspace_labels_enabled = false;
+                    stats.count("uploads_names_unsaved", 1);
+                }
+            }
             gate.names_all_days =
                 target.start.is_none() && target.names_from() == Some(super::upload::ALL_DAYS);
         }
@@ -1007,13 +1044,24 @@ impl Gate {
         let sample = samples.record(result, stats);
         // An out-of-range sample still has to apply settings such as opt-out.
         let now = now.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
-        let named = hint.names_first;
-        dirty |= gate.update(hint, sample, now);
         // Every answer counts, the one before the session-day send too: an
         // older answer in a later pass must not bring an earlier day back.
-        if let Some(account) = target.and_then(|t| t.uploader.names_account()) {
-            dirty |= gate.first_named_day(&account, named).1;
+        // The account is read once, here, and kept for the pass.
+        let answered = [hint.names_first, target.and_then(|t| t.names_first)];
+        let account = (hint.account.clone())
+            .or_else(|| pass.and_then(|p| p.account.clone()))
+            .or_else(|| target.and_then(|t| t.uploader.names_account()));
+        dirty |= gate.update(hint, sample, now);
+        let mut day = None;
+        for answered in answered.into_iter().flatten() {
+            let Some(account) = &account else { break };
+            let (kept, moved) = gate.first_named_day(account, Some(answered));
+            (day, dirty) = (kept, dirty | moved);
         }
+        // What the pass uses is what was kept: without the save below there
+        // is no pass.
+        gate.named = Named::Kept(day);
+        gate.account = account;
         if dirty {
             stats.record_install(write_json(&path, &saved).ok()?);
         }

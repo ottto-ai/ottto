@@ -451,14 +451,19 @@ fn work_on_the_day_of_a_change_uploads_without_earlier_names() {
 }
 
 /// A receipt written before the first day was kept in it, or by a build from
-/// before that: which days it named cannot be told, so the folder uploads
-/// once more.
+/// before that: which days it named cannot be told, so the folder is looked
+/// at again. What would go is what the server has, so nothing is sent and the
+/// receipt gets its day. A first day that changes what would go uploads.
 #[test]
-fn a_receipt_without_its_first_day_uploads_once_more() {
+fn a_receipt_without_its_first_day_is_checked_once_more() {
     /// The receipt's fields as released before this one.
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Released {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        windows: BTreeMap<String, Value>,
+        #[serde(default)]
         details_enabled: bool,
+        #[serde(default)]
         names_enabled: Option<bool>,
         generation: u64,
         state_sha: String,
@@ -472,16 +477,60 @@ fn a_receipt_without_its_first_day_uploads_once_more() {
     assert_eq!(folder.pass(1), None);
     let scope = folder.env.scope(SOURCE);
     let path = upload::ack_path(&folder.env.state, SOURCE, &scope.scope_id);
-    let mut receipt = checkpoint::read_json::<Value>(&path).unwrap().unwrap();
-    assert_eq!(receipt["names_from"], json!(Folder::after(0).unwrap()));
-    // What a build from before the field reads, and what it saves again.
-    let released: Released = serde_json::from_value(receipt.clone()).unwrap();
-    receipt.as_object_mut().unwrap().remove("names_from");
-    assert_eq!(serde_json::to_value(&released).unwrap(), receipt);
-    checkpoint::write_json(&path, &receipt).unwrap();
-    let again = folder.pass(1).expect("the folder uploads once more");
-    assert!(again.to_string().contains(AFTER));
+    let saved = || checkpoint::read_json::<Value>(&path).unwrap().unwrap();
+    let written = saved();
+    assert_eq!(written["names_from"], json!(Folder::after(0).unwrap()));
+    // What a build from before the field reads, and what it saves again:
+    // everything but the day, also with session-day entries in the receipt.
+    let mut busy = written.clone();
+    busy["windows"] = json!({"synthetic": {"generation": 3}});
+    for mut receipt in [busy, written.clone()] {
+        let released: Released = serde_json::from_value(receipt.clone()).unwrap();
+        receipt.as_object_mut().unwrap().remove("names_from");
+        assert_eq!(serde_json::to_value(&released).unwrap(), receipt);
+        checkpoint::write_json(&path, &receipt).unwrap();
+    }
+    assert!(saved().get("names_from").is_none());
+    assert_eq!(folder.pass(1), None, "the same rows: nothing to send");
+    assert_eq!(saved(), written);
     assert_eq!(folder.pass(1), None);
+    // The same receipt under another first day.
+    let mut receipt = written.clone();
+    receipt.as_object_mut().unwrap().remove("names_from");
+    checkpoint::write_json(&path, &receipt).unwrap();
+    folder.setting.first = Folder::after(1);
+    let again = folder.pass(1).expect("its names are replaced");
+    assert!(!again.to_string().contains(AFTER));
+    assert_eq!(saved()["names_from"], json!(Folder::after(1).unwrap()));
+    folder.env.cleanup();
+}
+
+/// A Mac whose counter record is gone has nowhere to keep the first day. Its
+/// folders still upload in every pass, without names, and nothing waits.
+#[test]
+fn without_the_counter_record_the_counts_go_without_names() {
+    let mut folder = Folder::new("labels-forward-no-record");
+    (folder.setting.on, folder.setting.first) = (true, Some(ALL_DAYS));
+    folder.work(0, "s1", OFF);
+    assert!(folder.pass(0).unwrap().to_string().contains(OFF));
+    fs::remove_file(install_path(&folder.env.state, SOURCE.label())).unwrap();
+    for (n, session) in [(1, "s2"), (2, "s3")] {
+        folder.work(n, session, AFTER);
+        let body = folder.pass(n).expect("the counts still go");
+        for word in [OFF, AFTER, FOLDER] {
+            assert!(!body.to_string().contains(word), "day {n}: {word}");
+        }
+        let day = crate::context_composition::measure::date_ymd(Folder::day(n).date());
+        assert!(rows(&body, "daily_aggregates")
+            .iter()
+            .any(|row| row["date"] == json!(day) && row["events"] != json!(0)));
+        assert!(
+            folder.last.contains("uploads_names_unsaved"),
+            "{}",
+            folder.last
+        );
+        assert!(!folder.last.contains("uploads_wait_labels_time"));
+    }
     folder.env.cleanup();
 }
 

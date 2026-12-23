@@ -388,14 +388,17 @@ an answer that does. A result read in such a pass after its call goes without
 names, also when the server sets no limit. The Mac saves the latest first day
 it was given for each account, in the state of its session counter under the
 account key that state already holds, and does not go back to an earlier
-one. A Mac that has no such state yet, or lost it, takes each answer as given.
-Each folder's upload receipt holds the first day its last upload was built
-with; when the day in force is another one, or the receipt does not say, the
-folder uploads again in the next pass, so every folder with readable labels on
-uploads once more after the update that brings this. One case stays as an
-earlier version left it: that version stored a tool's name under the day its
-result arrived, so a call made while labels were off, whose result came on a
-later, allowed day, can still go with its name until that day is 30 days old.
+one. A pass uses only a day it could keep there: if the account cannot be
+read, the folders wait for the next pass, and on a Mac that has lost that
+state the daily context upload goes without names, totals as before. Each
+folder's upload receipt holds the first day its last upload was built with;
+when the day in force is another one, or the receipt does not say, the folder
+is checked again in the next pass and uploads if its names would change. One
+case stays as an earlier version left it: that version stored a tool's name
+under the day its result arrived, so a call made while labels were off, whose
+result came on a later, allowed day, can still go with its name: in the tool
+list until that day is 30 days old, and as a session's largest tool until it
+is 92 days old.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks

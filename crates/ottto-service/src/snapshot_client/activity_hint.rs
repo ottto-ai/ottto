@@ -25,11 +25,12 @@ pub(crate) enum NamesFrom {
 crate::heap_layout_bound::no_heap!(true; NamesFrom);
 
 impl NamesFrom {
-    /// A day counts only with the state that carries one, and no day with
-    /// the state that carries none.
+    /// A day counts only with the state that carries one. The state that
+    /// carries none counts only with the day's field there and empty, as the
+    /// server always sends it: a missing field is not an answer.
     fn read(state: Option<&Value>, day: Option<&Value>) -> Self {
         match (state.and_then(Value::as_str), day) {
-            (Some("every_day"), None | Some(Value::Null)) => Self::EveryDay,
+            (Some("every_day"), Some(Value::Null)) => Self::EveryDay,
             (Some("from_day"), Some(Value::String(day))) => {
                 plain_date(day).map_or(Self::Unknown, |day| Self::Day(day.to_julian_day()))
             }
@@ -285,16 +286,18 @@ mod tests {
             value[NAMES_FIRST_DAY] = sent;
             assert_eq!(read(&value), expected, "{value}");
         }
-        // A day without its state says nothing, and the state alone names
-        // every day only when that is the state.
+        // A day without its state says nothing, and neither does a state
+        // without the day's field: the server always sends both.
         let mut bare = value.clone();
         bare.as_object_mut().unwrap().remove(NAMES_STATE);
         bare[NAMES_FIRST_DAY] = json!("2025-03-09");
         assert_eq!(read(&bare), NamesFrom::Unknown);
         bare.as_object_mut().unwrap().remove(NAMES_FIRST_DAY);
-        bare[NAMES_STATE] = json!("from_day");
-        assert_eq!(read(&bare), NamesFrom::Unknown);
-        bare[NAMES_STATE] = json!("every_day");
+        for state in ["from_day", "every_day"] {
+            bare[NAMES_STATE] = json!(state);
+            assert_eq!(read(&bare), NamesFrom::Unknown, "{state}");
+        }
+        bare[NAMES_FIRST_DAY] = Value::Null;
         assert_eq!(read(&bare), NamesFrom::EveryDay);
         // Without a readable time of its own the answer says nothing.
         value[NAMES_STATE] = json!("from_day");

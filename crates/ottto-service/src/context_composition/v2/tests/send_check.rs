@@ -507,7 +507,8 @@ fn a_failed_upload_is_tried_again(source: Source) {
 }
 
 /// The counter's install record is lost while the folder's state is kept, on
-/// a Mac whose account never changed: the daily upload goes on.
+/// a Mac whose account never changed: the daily upload goes on. Without the
+/// record the first day with names cannot be kept, so it goes without names.
 fn uploads_go_on_without_the_install_record(source: Source) {
     let env = Env::new(&format!("send-check-no-install-{}", source.label()));
     let path = transcript(&env, source, "first");
@@ -523,7 +524,8 @@ fn uploads_go_on_without_the_install_record(source: Source) {
     append_records(&path, &work(source, &env.cwd(), 1, AFTER));
     let sent = pass(1);
     assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 1, AFTER), (true, true));
+    assert_eq!(has(&sent[0].body, 1, AFTER), (true, false));
+    assert!(!sent[0].body.to_string().contains(BEFORE));
     env.cleanup();
 }
 

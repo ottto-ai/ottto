@@ -69,21 +69,65 @@ fn every_answer_of_a_pass_is_kept() {
         record.unwrap().unwrap().gate.names_first
     };
     let begun = asked(Some("a"), Some(12), None);
+    assert_eq!(begun.named, Named::Kept(Some(12)));
     assert_eq!(saved().get("a"), Some(&12));
-    // Before the session-day send of the same pass.
-    asked(Some("a"), Some(15), Some(&begun));
+    // Before the session-day send of the same pass. The account is the one
+    // the pass began with, also when it cannot be read just then.
+    asked(None, Some(15), Some(&begun));
     assert_eq!(saved().get("a"), Some(&15));
-    // The next pass gets an older answer.
-    let mut next = asked(Some("a"), Some(12), None);
-    assert_eq!(next.first_named_day("a", Some(12)), (Some(15), false));
-    // An answer without a day changes nothing, and gives none.
-    let mut next = asked(Some("a"), None, None);
-    assert_eq!(next.first_named_day("a", None), (None, false));
-    // Another account has its own. Without an account nothing is kept.
-    asked(Some("b"), Some(13), None);
-    asked(None, Some(20), None);
-    let kept = BTreeMap::from([("a".to_owned(), 15), ("b".to_owned(), 13)]);
+    // The next pass gets an older answer, or one that sets no limit.
+    for older in [12, i32::MIN] {
+        assert_eq!(
+            asked(Some("a"), Some(older), None).named,
+            Named::Kept(Some(15))
+        );
+    }
+    // An answer without a day changes nothing, and gives the pass none.
+    assert_eq!(asked(Some("a"), None, None).named, Named::Kept(None));
+    // Neither does a pass that cannot read its account: nothing is kept, so
+    // nothing is used.
+    assert_eq!(asked(None, Some(20), None).named, Named::Kept(None));
+    // Another account has its own.
+    assert_eq!(
+        asked(Some("b"), Some(13), None).named,
+        Named::Kept(Some(13))
+    );
+    // An answer that switches counting off still has its day kept.
+    let off = FetchedHint {
+        settings: Some(Hint::default()),
+        server_time: None,
+        names_first: Some(16),
+        account: Some("a".to_owned()),
+    };
+    refresh_at(&dir, SOURCE, now, off);
+    let kept = BTreeMap::from([("a".to_owned(), 16), ("b".to_owned(), 13)]);
     assert_eq!(saved(), kept);
+
+    // Without a record there is nothing to keep a day in: the pass is told
+    // so, and sends its counts without names.
+    let bare = ScratchDir::new("window-no-record");
+    let mut uploader = Account(Some("a"));
+    let target = UploadTarget {
+        uploader: &mut uploader,
+        machine_id: "test-machine",
+        destination: "test-device",
+        policy: Default::default(),
+        details_enabled: false,
+        names_withheld: false,
+        names_first: Some(12),
+        start: None,
+    };
+    let gate = Gate::refresh(
+        (&bare, &PassClock::default()),
+        || instant(now),
+        SOURCE,
+        FetchedHint::default().naming(Some(12)),
+        Some(&target),
+        None,
+        &mut SourceStats::default(),
+    );
+    assert_eq!(gate.unwrap().named, Named::Unsaved);
+    assert!(!install_path(&bare, SOURCE.label()).exists());
 }
 
 /// A build from before the saved first day reads a record that has one,
@@ -116,7 +160,7 @@ fn a_record_with_a_first_day_reads_in_the_shape_released_before() {
         cutoff: i64,
     }
     let mut record = InstallRecord {
-        schema: 3,
+        schema: 1,
         cutoff: 7,
         ..Default::default()
     };

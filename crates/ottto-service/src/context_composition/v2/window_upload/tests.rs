@@ -17,6 +17,7 @@ impl From<Hint> for FetchedHint {
             server_time: Some(hint.at),
             settings: Some(hint),
             names_first: None,
+            account: None,
         }
     }
 }
