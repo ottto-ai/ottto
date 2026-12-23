@@ -1794,6 +1794,41 @@ fn codex_unavailable_counts_keep_length_without_a_wrapper() {
     );
 }
 
+/// Short pieces pass the merge limit, so the whole-text bound refuses this
+/// output. It splits the growth by its length, beside a counted prompt.
+#[test]
+fn a_codex_output_over_the_text_bound_splits_by_length() {
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    let before = counts();
+    let large = format!("{} hi", " hello".repeat(2 * 1024 * 1024 / 6));
+    assert_eq!(large.len(), 2 * 1024 * 1024 + 1);
+    let length = large.len().div_ceil(4) as u64;
+    // One token and the wrapper of a user message.
+    let prompt = 1 + 6;
+    let lines = [
+        cell(1, "c"),
+        usage(2, 1, 100, 0, 0),
+        inner(3, command("git status", "ok")),
+        item(
+            4,
+            json!({"type":"function_call_output","call_id":"c","output":large}),
+        ),
+        item(
+            5,
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"ok"}],
+                "internal_chat_message_metadata_passthrough":{"content_item_kinds":["user"]}}),
+        ),
+        usage(6, 2, 100 + length + prompt, 0, 0),
+    ];
+    let metered = codex_pages(&lines, 0);
+    assert_eq!(counts()[12], before[12] + 1);
+    assert_eq!(counts()[10], before[10], "no piece over the merge limit");
+    assert_eq!(cell_sum(&metered, 1), 100 + length + prompt);
+    for (part, share) in [("git", length), ("by_you", prompt)] {
+        assert_eq!(row(&metered, part).2[1], share, "{part}");
+    }
+}
+
 fn cua_call(id: &str) -> String {
     item(
         1,

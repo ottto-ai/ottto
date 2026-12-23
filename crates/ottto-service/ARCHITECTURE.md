@@ -122,7 +122,10 @@ file-system hint / periodic listing → select file → read new bytes from save
   a parked frame is this line, not PARKED_BUDGET or `heap_bound`. A count's merge scratch
   (about 28 bytes per piece byte, reserved up front) is freed after each piece, but after a
   long piece the allocator keeps and reuses it: at most about 20 MiB per meter under the 1 MiB
-  bound, with at most three meters across both processes. A piece
+  bound, with at most three meters across both processes. A count takes text up to 2 MiB,
+  so many short pieces cannot run long; a longer text keeps its length estimate. Only a
+  Codex start's own count has no whole-text bound, so a long opening keeps its exact total
+  and spans. A piece
   is merged only up to 1 MiB (about 28 MiB of scratch); a longer piece fails the count closed
   (`meter_unavailable`) before anything is reserved for it; scratch the allocator refuses
   fails it the same way (never an abort). A build or pattern failure
@@ -1282,7 +1285,7 @@ or sit beside it, and not all of them say what the code does:
 |---|---|
 | `snapshots/` | The local read path: discovery, file readers, reduction to usage, the scan index, the state database and the wire model. No network. |
 | `snapshot_sync/` | The upload cycle per source. Usage flows one way, to the server; the cycle also handles the server's answers and check-in. |
-| `snapshot_client.rs` | The main HTTP client for the Ottto server: snapshot uploads and most other relay calls. A few calls are made elsewhere (`control/backend_http.rs`). |
+| `snapshot_client.rs` | The main HTTP client for the Ottto server: snapshot uploads and most other relay calls. A few calls are made elsewhere (`control/backend_http.rs`). `snapshot_client/ack.rs` validates snapshot acknowledgements. `snapshot_client/wire.rs` defines collector and agent status payloads. |
 | `snapshot_retry.rs` | Response size limits. It holds no retry logic; that is in `snapshot_sync/retry.rs` and `net_resilience.rs`. |
 | `retry_tls.rs` | The TLS connector behind the daemon's HTTP agents. |
 | `snapshot_audit.rs` | The `snapshot-audit` command: a privacy-safe local report. |
