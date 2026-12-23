@@ -4,7 +4,7 @@ use anyhow::Result;
 use notify::event::{EventKind, ModifyKind};
 use notify::RecursiveMode;
 use notify_debouncer_full::{
-    new_debouncer_opt, DebounceEventResult, DebouncedEvent, Debouncer, NoCache,
+    new_debouncer_opt, Config, DebounceEventResult, DebouncedEvent, Debouncer, NoCache,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -418,6 +418,32 @@ fn watch_paths(roots: &[(SnapshotSource, PathBuf)]) -> BTreeMap<PathBuf, Recursi
     paths
 }
 
+/// Stop `current`, then watch `roots`. macOS limits the folders a process
+/// watches, and two running watchers would both count.
+pub(crate) fn replace(
+    current: &mut Option<SnapshotWatcher>,
+    roots: Vec<(SnapshotSource, PathBuf)>,
+) -> Result<()> {
+    drop(current.take());
+    *current = Some(watch_snapshot_roots(roots)?);
+    Ok(())
+}
+
+/// One count-only line when the system refuses this many folders. Other
+/// failures are logged by the caller.
+fn log_watch_refused(error: &notify::Error, folders: usize) {
+    if !matches!(error.kind, notify::ErrorKind::MaxFilesWatch) {
+        return;
+    }
+    #[cfg(unix)]
+    let limit = crate::control_plane_health::descriptor_limit().unwrap_or(0);
+    #[cfg(not(unix))]
+    let limit = 0;
+    eprintln!(
+        "local snapshot sync: filesystem watch refused watched_folders={folders} open_file_limit={limit}"
+    );
+}
+
 pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<SnapshotWatcher> {
     let (raw_tx, raw_rx) = mpsc::sync_channel::<DebounceEventResult>(SNAPSHOT_WATCH_RAW_CAPACITY);
     #[cfg(test)]
@@ -430,8 +456,9 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
     // authority. NoCache avoids the recommended macOS cache's synchronous,
     // symlink-following filesystem walk during watch/refresh.
     let mut debouncer = new_debouncer_opt(
-        SNAPSHOT_WATCH_DEBOUNCE,
-        None,
+        Config::default()
+            .with_timeout(SNAPSHOT_WATCH_DEBOUNCE)
+            .with_notify_config(notify::Config::default()),
         move |result: DebounceEventResult| {
             #[cfg(test)]
             SCOPED_PENDING.with(|pending| pending.set(queue));
@@ -440,14 +467,15 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
             }
         },
         NoCache::new(),
-        notify::Config::default(),
     )?;
 
     // Missing projects directories use their config parent. Recompute these
     // targets on refresh so creation/removal cannot leave a permanent no-watch.
     let watch_paths = watch_paths(&roots);
     for (path, mode) in &watch_paths {
-        debouncer.watch(path, *mode)?;
+        debouncer
+            .watch(path, *mode)
+            .inspect_err(|error| log_watch_refused(error, watch_paths.len()))?;
     }
 
     let (event_tx, event_rx) =
@@ -554,6 +582,92 @@ mod tests {
             assert!(created.matches_roots(&roots));
             assert!(!created.matches_roots(&[]));
         });
+    }
+
+    /// Runs alone in a child process: it changes the process's file limit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "started only by watcher_replacement_fits_the_default_file_limit"]
+    fn default_file_limit_fixture() {
+        use crate::control_plane_health::{descriptor_limit, raise_open_file_limit};
+        let scratch = crate::test_scratch::ScratchDir::new("watch-file-limit");
+        let folders = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    let root = scratch.join(format!("root-{index}"));
+                    std::fs::create_dir_all(&root).unwrap();
+                    (SnapshotSource::Pi, root)
+                })
+                .collect::<Vec<_>>()
+        };
+        let delivers = |watcher: &SnapshotWatcher| {
+            let path = watcher.roots[0].1.join("session.jsonl");
+            (0..40).any(|_| {
+                std::fs::write(&path, "{}\n").unwrap();
+                watcher
+                    .events
+                    .recv_timeout(Duration::from_millis(250))
+                    .is_ok_and(|event| event.paths.contains(&path))
+            })
+        };
+        let refused = |result: Result<()>| {
+            let error = result.unwrap_err();
+            let error = error.downcast_ref::<notify::Error>().unwrap();
+            assert!(
+                matches!(error.kind, notify::ErrorKind::MaxFilesWatch),
+                "{error:?}"
+            );
+        };
+        let mut watcher = None;
+        // The first stream of a process raises the file limit, once. Let that
+        // happen before pinning the limit.
+        replace(&mut watcher, folders(1)).unwrap();
+        assert!(delivers(watcher.as_ref().unwrap()), "first watcher");
+        drop(watcher.take());
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls use the live struct.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = 256;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+
+        replace(&mut watcher, folders(12)).unwrap();
+        // Two watchers at once pass the 21 folders allowed at 256 files.
+        refused(watch_snapshot_roots(folders(13)).map(drop));
+        replace(&mut watcher, folders(13)).unwrap();
+        assert!(delivers(watcher.as_ref().unwrap()), "replaced watcher");
+        refused(replace(&mut watcher, folders(30)));
+        assert!(watcher.is_none());
+        assert_eq!(descriptor_limit(), Some(256));
+
+        raise_open_file_limit().unwrap();
+        assert_eq!(descriptor_limit(), Some(1_024));
+        replace(&mut watcher, folders(30)).unwrap();
+        println!("file limit fixture passed");
+    }
+
+    /// [regress] The new watcher started while the old one still ran, so a
+    /// changed folder list could be refused at a 256-file limit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn watcher_replacement_fits_the_default_file_limit() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "snapshot_watcher::tests::default_file_limit_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("file limit fixture passed"), "{stdout}");
     }
 
     #[test]
