@@ -54,6 +54,134 @@ fn project(record: &Record, sums: &DaySums, harvesting: bool) -> (DaySums, Vec<V
     (items, parts.into_iter().map(|r| json!(r)).collect())
 }
 
+/// The part rows of each start kind and group add up to the item row that
+/// takes the opening's place, type by type.
+fn assert_groups_add_up(items: &DaySums, parts: &[Value]) {
+    for p in parts {
+        let prefix = match p[1].as_str().unwrap() {
+            "session_start" => "start",
+            _ => "restart",
+        };
+        let name = format!("{prefix}_{}", p[2].as_str().unwrap());
+        let rows = items.types.iter().flat_map(|(_, rows)| rows);
+        for i in 0..5 {
+            let row: u64 = (rows.clone())
+                .filter(|(key, ..)| *key.0 == *name)
+                .map(|(_, _, types)| types[i])
+                .sum();
+            let sum: u64 = (parts.iter())
+                .filter(|r| r[1] == p[1] && r[2] == p[2])
+                .map(|r| r[7 + i].as_u64().unwrap())
+                .sum();
+            assert_eq!(sum, row, "{name} {i}");
+        }
+    }
+}
+
+/// A logged first request, a compaction that keeps the request shape and a
+/// second request, with prompts the size the client's text comes to.
+fn claude_sequence() -> Vec<String> {
+    use crate::start_token_meter::{count_claude, with_test_lend};
+    let system = "Follow the project's rules and answer in plain words.";
+    let tool = json!({"name":"mcp__blue__run","description":"Runs one named check.",
+        "input_schema":{"type":"object","properties":{}}});
+    let (ask, summary) = ("Check the build.", "The build was checked and it passed.");
+    let sizes = with_test_lend(|| {
+        let count = |text: &str| count_claude(text).unwrap();
+        let front = 369 + 22 + 4 + 1 + count(system) + count(&tool.to_string());
+        [front + count(ask), front + count(summary)]
+    });
+    let at = |second: u32| format!("1970-01-11T23:59:{second:02}Z");
+    let body = |hash: &str, text: &str| {
+        json!({"type":"api-request-blob","hash":hash,
+            "message":{"role":"user","content":[{"type":"text","text":text}]}})
+    };
+    let request = |second, id: &str, body: &str| {
+        json!({"type":"api-request","timestamp":at(second),"id":id,"shapeHash":"shape",
+            "keep":0,"tail":[body]})
+    };
+    let reply = |second, id: &str, input: u64| {
+        json!({"type":"assistant","timestamp":at(second),"requestRef":id,"message":{
+            "id":format!("message-{id}"),"model":"claude-opus-5-5","content":[],
+            "usage":{"input_tokens":input - 35,"cache_read_input_tokens":20,
+                "cache_creation_input_tokens":15,"output_tokens":0}}})
+    };
+    [
+        json!({"type":"user","timestamp":at(1),"message":{"role":"user","content":ask}}),
+        json!({"type":"api-request-shape","timestamp":at(2),"shapeHash":"shape",
+            "shape":{"system":[{"type":"text","text":system}],"tools":[tool]}}),
+        body("ask", ask),
+        request(3, "one", "ask"),
+        reply(4, "one", sizes[0]),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","timestamp":at(5)}),
+        json!({"type":"user","isCompactSummary":true,"parentUuid":"boundary","timestamp":at(6),
+            "message":{"role":"user","content":summary}}),
+        body("summary", summary),
+        request(7, "two", "summary"),
+        reply(8, "two", sizes[1]),
+    ]
+    .map(|line| line.to_string())
+    .into()
+}
+
+/// [behaviour] A Claude Code file read in one pass, or saved after any line,
+/// gives the same two divided starts, and the second finds the request shape
+/// logged before its compaction.
+#[test]
+fn claude_starts_divide_the_same_after_a_save_at_any_line() {
+    let lines = claude_sequence();
+    let read = |split| page_record(Source::Claude, &lines, split, |_, _, _| {});
+    let record = read(0);
+    let whole = &record.units[&10].1;
+    let (items, parts) = project(&record, whole, true);
+    assert_groups_add_up(&items, &parts);
+    let opening = |sums: &DaySums| {
+        (sums.windows.iter().flat_map(|(_, rows)| rows)).any(|(key, ..)| *key.0 == *"opening")
+    };
+    assert!(opening(whole) && !opening(&items));
+    for i in 0..11 {
+        assert_eq!(cell_sum(&items, i), cell_sum(whole, i), "cell {i}");
+    }
+    let kinds = |origin: &str| -> Vec<_> {
+        (parts.iter())
+            .filter(|p| p[1] == origin)
+            .map(|p| p[3].as_str().unwrap())
+            .collect()
+    };
+    for origin in ["session_start", "after_compaction"] {
+        assert!(kinds(origin).contains(&"system"), "{origin}");
+        assert!(kinds(origin).contains(&"tool_full"), "{origin}");
+    }
+    assert!(!kinds("session_start").contains(&"summary"));
+    assert!(kinds("after_compaction").contains(&"summary"));
+    let tool = parts.iter().find(|p| p[3] == "tool_full").unwrap();
+    assert!(tool[4].is_string());
+    for split in 1..lines.len() {
+        let resumed = read(split);
+        let again = project(&resumed, &resumed.units[&10].1, true);
+        assert_eq!(again, (items.clone(), parts.clone()), "saved after {split}");
+    }
+}
+
+/// [behaviour] A reply that names no logged request leaves its own opening
+/// whole, and a tool list logged before names were allowed stays unnamed.
+#[test]
+fn claude_starts_without_a_request_or_consent() {
+    let mut lines = claude_sequence();
+    lines[4] = lines[4].replace(r#""requestRef":"one""#, r#""requestRef":"gone""#);
+    let record = page_record(Source::Claude, &lines, 0, |_, _, _| {});
+    let (items, parts) = project(&record, &record.units[&10].1, true);
+    assert!(row(&items, "opening").2[1] > 0);
+    assert!(!parts.is_empty() && parts.iter().all(|p| p[1] == "after_compaction"));
+
+    let mut lines = claude_sequence();
+    lines[1] = lines[1].replace("1970-01-11T23:59:02Z", "1969-12-31T23:59:02Z");
+    let record = page_record(Source::Claude, &lines, 0, |_, _, _| {});
+    let (_, parts) = project(&record, &record.units[&10].1, true);
+    assert!(parts.iter().any(|p| p[3] == "tool_full"));
+    assert!(parts.iter().all(|p| p[4].is_null()));
+}
+
 /// [format] A cut inside either start or before the compaction preserves both
 /// starts, the original read weights and the shorter next-day cache charge.
 #[test]
@@ -80,10 +208,8 @@ fn starts_resume_across_pages_and_midnight() {
             .count(),
         4
     );
-    for (origin, prefix, second) in [
-        ("session_start", "start", 86349),
-        ("after_compaction", "restart", 86351),
-    ] {
+    assert_groups_add_up(&items, &parts);
+    for (origin, second) in [("session_start", 86349), ("after_compaction", 86351)] {
         let listed: Vec<_> = parts
             .iter()
             .filter(|p| p[1] == origin && p[3] == "server_listed")
@@ -95,21 +221,6 @@ fn starts_resume_across_pages_and_midnight() {
             assert_eq!(p[0], "model");
             assert_eq!(p[5], 1);
             assert_eq!(p[12], second);
-            let name = format!("{prefix}_{}", p[2].as_str().unwrap());
-            let (_, _, types) = items
-                .types
-                .iter()
-                .flat_map(|(_, rows)| rows)
-                .find(|(key, ..)| key.0.as_ref() == name)
-                .unwrap();
-            for (i, n) in types.iter().enumerate() {
-                let sum: u64 = parts
-                    .iter()
-                    .filter(|r| r[1] == origin && r[2] == p[2])
-                    .map(|r| r[7 + i].as_u64().unwrap())
-                    .sum();
-                assert_eq!(sum, *n);
-            }
         }
     }
     let (later, carried) = project(&record, &record.units[&11].1, false);
