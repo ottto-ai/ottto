@@ -213,5 +213,47 @@ pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {
         .map_or_else(|| product.into(), String::into_boxed_str)
 }
 
+/// The server name of a claude.ai connector the Claude app logged by id, in
+/// the form a terminal session gives that server: `claude_ai_` and the
+/// display name, each character other than an ASCII letter, digit, `_` or
+/// `-` as `_`.
+///
+/// `block` is the instructions block logged for `id` and `own` the same
+/// entry of the line's server instructions, when the line has that field.
+/// The app writes the heading and then one sentence with the name; a
+/// connector's own instructions only follow. So the name counts only when the
+/// block opens with this id's heading, the sentence comes at once in one of
+/// the app's two forms, and `own` opens with the same sentence. A heading or
+/// sentence further down is another server's text or the connector's own.
+pub(crate) fn connector_server(id: &str, block: &str, own: Option<&str>) -> Option<Box<str>> {
+    const NAMED: &str = "This connector is named \"";
+    const WITH_OWN: &str = ", whatever its own instructions below say.";
+    if !crate::hex::is_uuid(id) {
+        return None;
+    }
+    let sentence = block
+        .strip_prefix("## ")?
+        .strip_prefix(id)?
+        .strip_prefix('\n')?;
+    let (name, after) = sentence.strip_prefix(NAMED)?.split_once('"')?;
+    if name.contains('\n') || !(after == "." || after.starts_with(WITH_OWN)) {
+        return None;
+    }
+    if let Some(own) = own {
+        let rest = own.strip_prefix(NAMED)?.strip_prefix(name)?;
+        if !rest.starts_with('"') {
+            return None;
+        }
+    }
+    let name = label(name)?;
+    let server: String = (name.chars())
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') => c,
+            _ => '_',
+        })
+        .collect();
+    label(&format!("claude_ai_{server}")).map(String::into_boxed_str)
+}
+
 #[cfg(test)]
 mod tests;

@@ -201,6 +201,52 @@ fn claude_starts_without_a_request_or_consent() {
     assert!(parts.iter().all(|p| p[4].is_null()));
 }
 
+/// [behaviour] A loaded tool of a claude.ai connector goes up under the name
+/// the app logged in the same start, never its id, and the same when the file
+/// is saved after any line. Without that update it keeps today's name.
+#[test]
+fn a_claude_connector_tool_takes_its_logged_name() {
+    use crate::start_token_meter::{count_claude, with_test_lend};
+    const ID: &str = "11111111-2222-4333-8444-555555555555";
+    let added = json!({"name":format!("mcp__{ID}__go"),"description":"Goes."});
+    let size = with_test_lend(|| count_claude(&added.to_string()).unwrap()) + 22 + 1;
+    let mut lines = claude_sequence();
+    let mut edit = |line: usize, change: &dyn Fn(&mut Value)| {
+        let mut value = serde_json::from_str(&lines[line]).unwrap();
+        change(&mut value);
+        lines[line] = value.to_string();
+    };
+    edit(2, &|body| {
+        let blocks = body["message"]["content"].as_array_mut().unwrap();
+        blocks.push(json!({"type":"tool_addition","tool":added}));
+    });
+    edit(4, &|reply| {
+        let input = &mut reply["message"]["usage"]["input_tokens"];
+        *input = json!(input.as_u64().unwrap() + size);
+    });
+    let tools = |lines: &[String], split| -> Vec<String> {
+        let record = page_record(Source::Claude, lines, split, |_, _, _| {});
+        let (_, parts) = project(&record, &record.units[&10].1, true);
+        assert!(!json!(parts).to_string().contains(ID));
+        (parts.iter())
+            .filter(|p| p[1] == "session_start" && p[3] == "tool_full")
+            .filter_map(|p| p[4].as_str().map(Into::into))
+            .collect()
+    };
+    let unnamed = tools(&lines, 0);
+    assert!(unnamed.contains(&"other connector/go".to_string()));
+    let block = format!("## {ID}\nThis connector is named \"Slack\".");
+    let update = json!({"type":"attachment","timestamp":"1970-01-11T23:59:02Z",
+        "attachment":{"type":"mcp_instructions_delta","addedNames":[ID],"addedBlocks":[block]}});
+    lines.insert(2, update.to_string());
+    let named = tools(&lines, 0);
+    assert_eq!(named.len(), unnamed.len());
+    assert!(named.contains(&"claude_ai_Slack/go".to_string()));
+    for split in 1..lines.len() {
+        assert_eq!(tools(&lines, split), named, "saved after {split}");
+    }
+}
+
 /// [behaviour] A body goes by the last line with a time, also one the index
 /// does not read, and also when the file is saved between the two.
 #[test]

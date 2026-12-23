@@ -175,12 +175,12 @@ fn first_then_compacted() {
                 named(FixedFront, Kind::ToolFull, "Read"),
                 &tools[0].to_string(),
             )
-            .add(SYSTEM, TOOL_TOKENS)
+            .add(named(FixedFront, Kind::ToolFull, "Read"), TOOL_TOKENS)
             .text(
                 named(YourSetup, Kind::ToolFull, "kit/run"),
                 &tools[1].to_string(),
             )
-            .add(SYSTEM, TOOL_TOKENS)
+            .add(named(YourSetup, Kind::ToolFull, "kit/run"), TOOL_TOKENS)
             .text(SYSTEM, "You are a helper.\n")
             .text(SYSTEM, "# Environment\nPlatform: test\n")
             .add(SYSTEM, BLOCK_TOKENS);
@@ -762,6 +762,142 @@ fn a_line_without_a_time_names_nothing() {
     for undated in [0, 1, 3] {
         assert_eq!(names(Some(undated)), 0, "line {undated}");
     }
+}
+
+/// [behaviour] A claude.ai connector, logged by id, takes the name the app
+/// wrote in the same start's instruction update, in the form a terminal
+/// session gives that server: its listed tools, its instructions and its
+/// loaded tools. An update outside the start, one without a time of its own,
+/// one that fails the naming rule or two that disagree name nothing. All
+/// starts here share one pass, so a remembered cut never carries a name from
+/// one start into another. No id is saved or leaves as a name.
+#[test]
+fn connectors_take_the_name_their_own_start_logged() {
+    const A: &str = "11111111-2222-4333-8444-555555555555";
+    const B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let _pass = start_token_meter::PassMeter::open();
+    let _lend = start_token_meter::Lend::for_composition().unwrap();
+    let tools = json!([{"name":format!("mcp__{A}__send"),"description":"Sends."}]);
+    let slack: &str = &format!("## {A}\nThis connector is named \"Slack\".");
+    let calendar: &str = &format!(
+        "## {B}\nThis connector is named \"Google Calendar\", whatever its own instructions below say.\nUse it well."
+    );
+    let system = format!(
+        "Base.\nThe following deferred tools are now available:\nmcp__{A}__send\nmcp__{A}__read\nmcp__{B}__find\n# MCP Server Instructions\n{slack}\n{calendar}\n"
+    );
+    let listed = attachment(
+        json!({"type":"deferred_tools_delta","addedNames":[
+            format!("mcp__{A}__send"),format!("mcp__{A}__read"),format!("mcp__{B}__find")]}),
+        "",
+    );
+    let update = |blocks: [&str; 2]| {
+        json!({"type":"mcp_instructions_delta","addedNames":[A,B],"addedBlocks":blocks,
+            "addedServerInstructions":blocks.map(|block| block.split_once('\n').unwrap().1)})
+    };
+    let good = update([slack, calendar]);
+    let prompt = "Please look at this. ".repeat(40);
+    let whole = TOOL_LIST_TOKENS
+        + TOOL_TOKENS
+        + count(&tools[0].to_string())
+        + system.split_inclusive('\n').map(count).sum::<u64>()
+        + count(&prompt)
+        + MESSAGE_TOKENS
+        + 2 * BLOCK_TOKENS;
+    let file = |before: &[Value]| {
+        let mut file = File::default();
+        file.feed(&[shape("s", &system, tools.clone())]);
+        file.feed(before);
+        file.starts.open(false);
+        file
+    };
+    // One start's names, in prompt order.
+    let start = |file: &mut File, id: &str, labels: bool| -> Vec<String> {
+        let hash = format!("b{id}");
+        file.feed(&[
+            body(&hash, "user", json!(prompt)),
+            request(id, "s", &[hash.as_str()]),
+        ]);
+        let saved = serde_json::to_string(&file.starts).unwrap();
+        let places = file.reply(id, whole, labels).unwrap();
+        let saved = saved + &serde_json::to_string(&places).unwrap();
+        assert!(!saved.contains(A) && !saved.contains(B));
+        let Places(Parts(parts)) = &places;
+        let names = parts.iter().filter_map(|(key, _)| match key {
+            Key::Start(_, kind, Some(name)) => Some(format!("{kind:?} {name}")),
+            _ => None,
+        });
+        names.collect()
+    };
+    let expect = |a: Option<&str>, b: Option<&str>| {
+        let tool = a.map_or("other connector/send".to_string(), |a| format!("{a}/send"));
+        let mut names = vec![format!("ToolFull {tool}")];
+        for kind in ["ServerListed", "ServerInstructions"] {
+            let servers = [a, b].into_iter().flatten();
+            names.extend(servers.map(|name| format!("{kind} {name}")));
+        }
+        names
+    };
+    let (a, b) = (Some("claude_ai_Slack"), Some("claude_ai_Google_Calendar"));
+    let one = |fields: Value, labels: bool| {
+        let mut file = file(&[]);
+        file.feed(&[listed.clone(), attachment(fields, "update")]);
+        start(&mut file, "1", labels)
+    };
+    assert_eq!(one(good.clone(), true), expect(a, b));
+    assert_eq!(one(good.clone(), false), Vec::<String>::new());
+
+    // The same listing and instructions in other starts of this pass.
+    let headed_by_another: &str = &format!("## {B}\nThis connector is named \"Slack\".");
+    assert_eq!(
+        one(update([headed_by_another, calendar]), true),
+        expect(None, b)
+    );
+    let not_first: &str = &format!("## {A}\nRead this.\nThis connector is named \"Slack\".");
+    assert_eq!(one(update([not_first, calendar]), true), expect(None, b));
+    let mut disagrees = good.clone();
+    disagrees["addedServerInstructions"][0] = json!("This connector is named \"Mail\".");
+    assert_eq!(one(disagrees, true), expect(None, b));
+    let mut missing = good.clone();
+    missing["addedServerInstructions"] = json!([]);
+    assert_eq!(one(missing, true), expect(None, None));
+    let mut unlisted = good.clone();
+    unlisted["addedBlocks"] = json!([]);
+    assert_eq!(one(unlisted, true), expect(None, None));
+
+    // Two updates in one start: an id they name differently has no name.
+    let mail: &str = &format!("## {A}\nThis connector is named \"Mail\".");
+    let mut twice = file(&[]);
+    twice.feed(&[
+        listed.clone(),
+        attachment(good.clone(), "first"),
+        attachment(update([mail, calendar]), "second"),
+    ]);
+    assert_eq!(start(&mut twice, "1", true), expect(None, b));
+
+    // Two ids with one name are one server.
+    let same: &str = &format!("## {B}\nThis connector is named \"Slack\".");
+    let names = one(update([slack, same]), true);
+    let listed_as = |name: &str| names.iter().filter(|n| **n == name).count();
+    assert_eq!(listed_as("ServerListed claude_ai_Slack"), 1);
+    assert!(!names.iter().any(|name| name.contains("Google")));
+
+    // An update without a time of its own takes the names of the whole start.
+    let mut undated = file(&[]);
+    undated.feed(&[listed.clone()]);
+    undated.feed_dated(&attachment(good.clone(), "update"), false);
+    assert_eq!(start(&mut undated, "1", true), Vec::<String>::new());
+
+    // An update logged before the start names nothing in it. The one logged
+    // after the compaction names the next start.
+    let mut later = file(&[attachment(good.clone(), "update")]);
+    later.feed(&[listed.clone()]);
+    assert_eq!(start(&mut later, "1", true), expect(None, None));
+    later.starts.open(true);
+    later.feed(&[listed.clone()]);
+    assert_eq!(start(&mut later, "2", true), expect(None, None));
+    later.starts.open(true);
+    later.feed(&[listed.clone(), attachment(good, "update")]);
+    assert_eq!(start(&mut later, "3", true), expect(a, b));
 }
 
 /// [behaviour] The ordinary view of a reply does not know `requestRef`: a

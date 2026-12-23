@@ -76,3 +76,86 @@ fn command_names_use_the_same_bounded_cell_and_shell_arguments() {
         Some("cat")
     );
 }
+
+/// [behaviour] A claude.ai connector takes only the name the app wrote for
+/// its own id, at the head of its own block, in the form a terminal session
+/// gives that server.
+#[test]
+fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
+    let id = "12345678-abcd-1234-5678-123456789abc";
+    let other = "87654321-abcd-1234-5678-123456789abc";
+    let named = |name: &str| format!("This connector is named \"{name}\"");
+    let own = ", whatever its own instructions below say.\nUse it well.";
+    let block = |id: &str, rest: &str| format!("## {id}\n{rest}");
+    let server = |block: &str, own: Option<&str>| connector_server(id, block, own);
+    let slack = format!("{}.", named("Slack"));
+    assert_eq!(
+        server(&block(id, &slack), None).as_deref(),
+        Some("claude_ai_Slack")
+    );
+    assert_eq!(
+        server(&block(id, &slack), Some(slack.as_str())).as_deref(),
+        Some("claude_ai_Slack")
+    );
+    let calendar = format!("{}{own}", named("Google Calendar"));
+    assert_eq!(
+        server(&block(id, &calendar), Some(calendar.as_str())).as_deref(),
+        Some("claude_ai_Google_Calendar")
+    );
+    let odd = format!("{}.", named("A.b c-d_e"));
+    assert_eq!(
+        server(&block(id, &odd), None).as_deref(),
+        Some("claude_ai_A_b_c-d_e")
+    );
+    for (why, block, own) in [
+        ("another id's heading", block(other, &slack), None),
+        ("no heading", slack.clone(), None),
+        (
+            "the sentence is not first",
+            block(id, &format!("Read this.\n{slack}")),
+            None,
+        ),
+        ("a blank line first", block(id, &format!("\n{slack}")), None),
+        (
+            "the sentence does not end as the app ends it",
+            block(id, &format!("{} and more.", named("Slack"))),
+            None,
+        ),
+        (
+            "the line's other field names it differently",
+            block(id, &slack),
+            Some(format!("{}.", named("Mail"))),
+        ),
+        (
+            "the line's other field has no sentence",
+            block(id, &slack),
+            Some("Use it well.".to_string()),
+        ),
+        ("a slash", block(id, &format!("{}.", named("a/b"))), None),
+        (
+            "too long",
+            block(id, &format!("{}.", named(&"n".repeat(65)))),
+            None,
+        ),
+        (
+            "too long with its prefix",
+            block(id, &format!("{}.", named(&"n".repeat(60)))),
+            None,
+        ),
+        (
+            "an id as the name",
+            block(id, &format!("{}.", named(other))),
+            None,
+        ),
+        (
+            "a name over two lines",
+            block(id, &format!("{}.", named("Sla\nck"))),
+            None,
+        ),
+        ("an empty name", block(id, &format!("{}.", named(""))), None),
+    ] {
+        assert_eq!(server(&block, own.as_deref()), None, "{why}");
+    }
+    // Not an id: a server with a name of its own needs no sentence.
+    assert_eq!(connector_server("demo", &block("demo", &slack), None), None);
+}

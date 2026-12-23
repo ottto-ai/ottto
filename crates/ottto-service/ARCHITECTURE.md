@@ -1120,7 +1120,8 @@ tool lists, system sections and rendered attachments. It keeps at most 512
 digests and 8,192 weighted parts (219,136 bytes of array storage inside the
 meter allowance). Names are byte ranges into the current inputs. Each cut
 depends on the exact text and fields, the kind, label permission and whether
-the window follows a compaction. Repository paths are resolved on every use.
+the window follows a compaction. Repository paths and connector ids are
+resolved on every use.
 The reader still verifies the indexed lines and fits each measurement anew.
 A full table or an unrepresentable name just means doing the cut again.
 
@@ -1140,6 +1141,16 @@ plain: real folders from the checkout root down, no link at any step, no
 `..`, no other checkout on the way and a real file at the end. Anything else
 is counted without a name. Each path is checked once per scan and nothing is
 saved. A checkout that appears while a scan runs is seen by the next one.
+
+The Claude app logs a claude.ai connector by id. Its listed tools, its
+instructions and its loaded tools take the server name a terminal session
+gives it (`claude_ai_<Name>`) only when an instruction update logged in the
+same start names that id: the update's block opens with the id's heading and
+then the app's own sentence with the name (`names::connector_server`). The
+start's updates are read again by place at the first reply. An update from
+an earlier start or another file is not used, two updates that disagree name
+nothing, and the id is neither saved nor sent. The tools a start only lists
+by id and a remembered cut hold the id as the file wrote it until then.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

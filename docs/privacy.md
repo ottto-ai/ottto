@@ -561,7 +561,9 @@ the upload has its size in tokens, how many windows started with it, the
 time of the latest one, the checked model ID and the tokens charged for it
 by type. With readable labels on, a part can include the checked name of
 the tool, MCP server, skill or agent, and the path of an instruction file
-inside its repository. An instruction file outside the repository is
+inside its repository. For a connector added through claude.ai, the name is
+the one the Claude app wrote beside the connector's id in the session log.
+The id never leaves the Mac. An instruction file outside the repository is
 counted without a name. With readable labels off, parts have no names. The
 text of a part never leaves the Mac.
 
