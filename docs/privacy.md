@@ -954,7 +954,10 @@ record at once. When another account starts on this Mac without its earlier
 history, the daily context composition upload sends that account only whole UTC
 days after the change. All-time totals of parts and files then cover at most the
 last 30 of those days, and no all-time tool list is sent; daily rows and sessions
-cover up to 92 of them. Each of these uploads first checks that this Mac's
+cover up to 92 of them. If the saved start of that account is later lost on this
+Mac, a folder already uploaded under it sends no daily context until the start
+can be read again or the account connects this Mac again; what it counted stays
+here. Each of these uploads first checks that this Mac's
 registration has not changed, and the account too while the session-day counter
 has a current account.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
