@@ -131,7 +131,8 @@ impl UploadTarget<'_> {
         let window = self.start.map_or(window, |first| window.starting(first));
         let named = |floor: Day| self.names_from().is_some_and(|from| from <= floor);
         (
-            named(window.floor.max(today - 6)),
+            // The 7-day list goes only with details.
+            self.details_enabled && named(window.floor.max(today - 6)),
             named(window.period_floor),
         )
     }

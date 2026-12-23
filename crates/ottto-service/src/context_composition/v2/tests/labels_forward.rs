@@ -856,3 +856,47 @@ fn a_tool_dated_ahead_of_today_does_not_name_the_folder() {
     assert!(!body.to_string().contains(FOLDER), "{body}");
     folder.env.cleanup();
 }
+
+/// With a start date a file list goes by name as soon as every day since the
+/// start may be named. No day before the start is ever in it: not the day of
+/// the change, which cannot be split, and not after the clock was set back.
+#[test]
+fn file_lists_under_a_start_date_hold_no_earlier_day() {
+    let mut folder = Folder::new("labels-forward-start-lists");
+    folder.setting.on = true;
+    folder.setting.switched = LabelsSwitch::At(Folder::day(0).unix_timestamp());
+    // The new account signed in at noon of day 1.
+    let noon = Folder::day(1).date().midnight().assume_utc() + time::Duration::hours(12);
+    let saved = crate::backfill::BackfillState {
+        backfill_cutoff_at: noon
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok(),
+        backfill_cutoff_user_id: Some("b".into()),
+        ..Default::default()
+    };
+    folder.setting.start = harvest::saved_start(&saved, Some("b"));
+    assert_eq!(folder.setting.start, Some(day_of(Folder::day(2).date())));
+    folder.work(0, "s1", OFF);
+    folder.work(1, "s2", SWITCH);
+    // Before the first own day nothing goes.
+    assert_eq!(folder.pass(1), None);
+    folder.work(2, "s3", AFTER);
+    let body = folder.pass(2).expect("the first own day uploads");
+    for list in ["top_files", "top_files_7d"] {
+        let names: Vec<_> = rows(&body, list)
+            .iter()
+            .map(|row| row["relative_path_or_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, [format!("{AFTER}.md")], "{list}");
+    }
+    for word in [OFF, SWITCH] {
+        assert!(!body.to_string().contains(word), "{word} in {body}");
+    }
+    // The clock set back to the day of the change, with new work dated there.
+    folder.work(1, "s4", SWITCH);
+    assert_eq!(folder.pass(1), None);
+    if let Some(later) = folder.pass(3) {
+        assert!(!later.to_string().contains(SWITCH), "{later}");
+    }
+    folder.env.cleanup();
+}

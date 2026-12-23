@@ -739,31 +739,38 @@ fn persist_claim_backfill_policy(
         let organization = account.organization.as_ref().map(|org| org.id.clone());
         Some((user, organization.unwrap_or_default()))
     };
+    let mut takeover = None;
     if let Some(own) = id(account) {
         let active = FileAccountStore::default().load().ok();
         let known = FileOwnerSnapshotNamespaceStore::default().load().ok();
         let unread = active.is_none() || known.is_none();
         let known = known.into_iter().flatten().map(|row| row.key.owner);
         let mut earlier = known.map(|owner| (owner.user_id, owner.organization_id));
-        // Another account is signed in until this sign-in finishes: its work
-        // goes on until now, also when an earlier try already saved a time.
-        let other_now =
-            switched || unread || active.as_ref().and_then(id).is_some_and(|a| a != own);
-        if other_now || earlier.any(|other| other != own) {
+        let signed_in = active.as_ref().and_then(id);
+        let another = switched
+            || unread
+            || signed_in.as_ref().is_some_and(|now| *now != own)
+            || earlier.any(|other| other != own);
+        if another {
             let at = time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .or_state_poisoned()?;
-            let account = format!("{}|{}", own.0, own.1);
-            crate::backfill::record_takeover(&support_dir, &account, &at, other_now)
-                .or_state_poisoned()?;
+            // Only the account signed in right now keeps a time saved before:
+            // after a sign-out, or a try that did not finish, others may have
+            // counted here since.
+            let fresh = switched || signed_in.as_ref() != Some(&own);
+            takeover = Some((format!("{}|{}", own.0, own.1), at, fresh));
         }
     }
-    crate::backfill::apply_claim_backfill_policy_for_destination(
+    crate::backfill::apply_claim(
         &support_dir,
         policy,
         cutoff_at,
         user_id,
         namespace.as_deref(),
+        takeover
+            .as_ref()
+            .map(|(account, at, fresh)| (account.as_str(), at.as_str(), *fresh)),
     )
     .map_err(|error| {
         eprintln!("ottto-service: persisting claim backfill policy failed: {error}");
