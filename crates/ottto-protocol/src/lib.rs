@@ -10,7 +10,7 @@ pub use cloud_connect::{
     CloudTemplatePin, Expect, GcpSetupResult, GcpTarget, TemplatePin, TemplatePinId,
     CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION,
     CLOUD_CONNECT_MAX_TIMEOUT_MS, CLOUD_CONNECT_REGION, CLOUD_CONNECT_WEB_URL, GCP_SCRIPT_PIN,
-    TEMPLATE_ORIGIN,
+    TEMPLATE_ORIGIN, VERTEX_CONTROL_PROTOCOL_VERSION,
 };
 
 mod credit_amount;
@@ -2962,7 +2962,19 @@ pub fn expected_local_control_protocol_version(command: &LocalControlCommand) ->
         // version before discovery so an old service cannot start a new setup.
         LocalControlCommand::CloudStatus {
             source: Some(source),
-        } if source == "vertex" => CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION,
+        }
+        | LocalControlCommand::CloudConnectEnsure {
+            body: CloudConnectEnsure { source, .. },
+            ..
+        } if source == "vertex" => VERTEX_CONTROL_PROTOCOL_VERSION,
+        LocalControlCommand::CloudConnectSubmit {
+            body: CloudConnectSubmit::Gcp { .. },
+            ..
+        }
+        | LocalControlCommand::CloudConnectPoll {
+            gcp_expect: Some(_),
+            ..
+        } => VERTEX_CONTROL_PROTOCOL_VERSION,
         LocalControlCommand::CloudConnectStatus { .. }
         | LocalControlCommand::CloudConnectEnsure { .. }
         | LocalControlCommand::CloudConnectSubmit { .. }
@@ -4342,7 +4354,10 @@ pub enum LocalControlCommand {
     },
     CloudConnectPoll {
         attempt_id: String,
-        expect: Expect,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        observed_aws_account_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gcp_expect: Option<Expect>,
         timeout_ms: u64,
     },
     CloudConnectCancel {

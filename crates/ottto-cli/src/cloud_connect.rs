@@ -786,6 +786,19 @@ fn check_features(status: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
+fn poll_command(id: &str, expect: &Expect, timeout_ms: u64) -> Command {
+    let (observed_aws_account_id, gcp_expect) = match expect {
+        Expect::AwsAccount(account) => (Some(account.clone()), None),
+        Expect::Gcp { .. } => (None, Some(expect.clone())),
+    };
+    Command::CloudConnectPoll {
+        attempt_id: id.into(),
+        observed_aws_account_id,
+        gcp_expect,
+        timeout_ms,
+    }
+}
+
 fn poll(
     invocation: &Invocation,
     deadline: Instant,
@@ -900,11 +913,7 @@ fn poll(
                 return Err(approval_timeout(result, error));
             }
             match call(invocation, deadline, |timeout_ms| {
-                Command::CloudConnectPoll {
-                    attempt_id: id.into(),
-                    expect: expect.clone(),
-                    timeout_ms,
-                }
+                poll_command(id, expect, timeout_ms)
             }) {
                 Ok(value) => {
                     attempt = value;
@@ -1792,6 +1801,67 @@ mod tests {
             output_mode: OutputMode::Json,
             auto_start: false,
         }
+    }
+
+    /// A Bedrock CLI can still be polling when the local service updates.
+    /// Freeze both directions, including the command-specific version and field order.
+    #[test]
+    fn bedrock_requests_match_version_29() {
+        let mut invocation = cloud_invocation(absent_socket("wire"));
+        invocation.request.token = Some("fixture".into());
+        invocation.request.client_kind = Some(ottto_protocol::LocalClientKind::Cli);
+        let timeout_ms = 90_000;
+        let account = "123456789012";
+        for (command, frozen) in [
+            (
+                Command::CloudConnectEnsure {
+                    body: CloudConnectEnsure {
+                        source: "bedrock".into(),
+                        reconnect: false,
+                        restart: false,
+                        metrics: true,
+                        client_request_id: "start".into(),
+                        observed_aws_account_id: Some(account.into()),
+                        gcp_target: None,
+                    },
+                    timeout_ms,
+                },
+                r#""command":"cloud_connect_ensure","body":{"source":"bedrock","reconnect":false,"restart":false,"metrics":true,"client_request_id":"start","observed_aws_account_id":"123456789012"},"timeout_ms":90000"#,
+            ),
+            (
+                Command::CloudConnectSubmit {
+                    attempt_id: ATTEMPT.into(),
+                    body: CloudConnectSubmit::Aws {
+                        input_revision: 1,
+                        account_id: account.into(),
+                        stack_id: format!("arn:aws:cloudformation:us-east-1:{account}:stack/ottto-read-m-abcdefgh/{ATTEMPT}"),
+                        request_id: "submit".into(),
+                    },
+                    timeout_ms,
+                },
+                r#""command":"cloud_connect_submit","attempt_id":"123e4567-e89b-12d3-a456-426614174000","body":{"input_revision":1,"account_id":"123456789012","stack_id":"arn:aws:cloudformation:us-east-1:123456789012:stack/ottto-read-m-abcdefgh/123e4567-e89b-12d3-a456-426614174000","request_id":"submit"},"timeout_ms":90000"#,
+            ),
+            (
+                poll_command(ATTEMPT, &Expect::AwsAccount(account.into()), timeout_ms),
+                r#""command":"cloud_connect_poll","attempt_id":"123e4567-e89b-12d3-a456-426614174000","observed_aws_account_id":"123456789012","timeout_ms":90000"#,
+            ),
+            (
+                Command::CloudConnectStatus { attempt_id: Some(ATTEMPT.into()), timeout_ms },
+                r#""command":"cloud_connect_status","attempt_id":"123e4567-e89b-12d3-a456-426614174000","timeout_ms":90000"#,
+            ),
+            (
+                Command::CloudConnectCancel { attempt_id: ATTEMPT.into(), timeout_ms },
+                r#""command":"cloud_connect_cancel","attempt_id":"123e4567-e89b-12d3-a456-426614174000","timeout_ms":90000"#,
+            ),
+        ] {
+            let wire = format!(r#"{{"request_id":"req_cloud_budget","protocol_version":29,"token":"fixture","client_kind":"cli",{frozen}}}"#);
+            let received: LocalControlRequest = serde_json::from_str(&wire).unwrap();
+            assert_eq!(received.command, command);
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let (sent, _) = budgeted(&invocation, deadline, &|_| command.clone()).unwrap();
+            assert_eq!(serde_json::to_vec(&sent).unwrap(), wire.as_bytes());
+        }
+        assert_eq!(expected_local_control_protocol_version(&features(0)), 15);
     }
 
     fn status(timeout_ms: u64) -> Command {

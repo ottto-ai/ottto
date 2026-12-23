@@ -242,7 +242,8 @@ const ROWS: &[Row] = &[
         authority: "LocalCli",
         sample: || LocalControlCommand::CloudConnectPoll {
             attempt_id: "".into(),
-            expect: ottto_protocol::Expect::AwsAccount("".into()),
+            observed_aws_account_id: Some("".into()),
+            gcp_expect: None,
             timeout_ms: 0,
         },
         cells: [I, N, N, N, A, A, O, A, A, P, P, A],

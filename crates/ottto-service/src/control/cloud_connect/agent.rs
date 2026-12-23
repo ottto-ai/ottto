@@ -127,9 +127,15 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
         }
         Command::CloudConnectPoll {
             attempt_id,
-            expect,
+            observed_aws_account_id,
+            gcp_expect,
             timeout_ms,
         } => {
+            let expect = match (observed_aws_account_id, gcp_expect) {
+                (Some(account), None) => Expect::AwsAccount(account),
+                (None, Some(expect @ Expect::Gcp { .. })) => expect,
+                _ => return Err(invalid_argument()),
+            };
             if !expect.valid() {
                 return Err(invalid_argument());
             }

@@ -102,12 +102,29 @@ fn vertex_dispatch_and_retry_without_a_signer_hello() {
         );
     }
 
+    for (account, gcp_expect) in [
+        (None, None),
+        (Some("123456789012".into()), Some(expect.clone())),
+        (None, Some(Expect::AwsAccount("123456789012".into()))),
+    ] {
+        let result = dispatch_agent(
+            &daemon,
+            Command::CloudConnectPoll {
+                attempt_id: id.into(),
+                observed_aws_account_id: account,
+                gcp_expect,
+                timeout_ms,
+            },
+        );
+        assert_eq!(result["cloud_error"]["code"], "invalid_argument");
+    }
     let poll = || {
         dispatch_agent(
             &daemon,
             Command::CloudConnectPoll {
                 attempt_id: id.into(),
-                expect: expect.clone(),
+                observed_aws_account_id: None,
+                gcp_expect: Some(expect.clone()),
                 timeout_ms,
             },
         )

@@ -1762,7 +1762,10 @@ never sees a key.
   retains the signer Mach service and passes a flag the older binary cannot parse.
 
 - **CLI.** Command-scoped local-control requests require the CLI token. Passive attempt
-  status never presents an approval. Ensure, submit and cancel obtain a fresh app device
+  status never presents an approval. Attempt status, cancel and Bedrock setup keep
+  version 29, including `observed_aws_account_id` on Bedrock polls. Vertex feature
+  status, ensure, submit and poll use version 30 so an older service rejects the
+  first request before discovery. Ensure, submit and cancel obtain a fresh app device
   signature over the frozen HTTP request, with the literal attempt placeholder in the
   digest for attempt-specific routes. One lost reply or invalid proof can retry with
   a fresh challenge and the same request body. The native approval queue offers at most

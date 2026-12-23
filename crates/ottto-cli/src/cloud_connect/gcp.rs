@@ -548,6 +548,7 @@ mod tests {
     fn flags() {
         for (source, flag) in [
             ("vertex", "--metrics"),
+            ("vertex", "--billing-only"),
             ("vertex", "--profile=work"),
             ("bedrock", "--table=p.d.t"),
             ("bedrock", "--metrics-project=my-test"),

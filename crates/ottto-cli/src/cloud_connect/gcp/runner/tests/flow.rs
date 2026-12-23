@@ -51,6 +51,15 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
         let request: Value = serde_json::from_slice(&bytes).unwrap();
         let name = request["command"].as_str().unwrap();
         writeln!(events, "{name}").unwrap();
+        let version = match name {
+            "cloud_connect_status" | "cloud_connect_cancel" => 29,
+            _ => 30,
+        };
+        assert_eq!(request["protocol_version"], version);
+        if name == "cloud_connect_poll" {
+            assert!(request.get("observed_aws_account_id").is_none());
+            assert_eq!(request["gcp_expect"]["Gcp"]["setup_code"], CODE);
+        }
         let payload = match name {
             "cloud_status" => {
                 let kinds = if ensured && case != "old" {
@@ -76,11 +85,17 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
                     "location":"EU","view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_projects":[]}}),
             _ => panic!("unexpected command {name}"),
         };
+        let error = (case == "service29").then(|| ottto_protocol::CliError {
+            code: ottto_protocol::CliErrorCode::InvalidRequest,
+            message: "unsupported local control protocol_version 30; expected 15".into(),
+            retryable: false,
+            details: Default::default(),
+        });
         let reply = LocalControlResponse {
             request_id: request["request_id"].as_str().unwrap().into(),
-            ok: true,
-            payload: Some(payload),
-            error: None,
+            ok: error.is_none(),
+            payload: error.is_none().then_some(payload),
+            error,
         };
         stream
             .write_all(&serde_json::to_vec(&reply).unwrap())
@@ -194,6 +209,8 @@ fn vertex_command_flow() {
     ));
     assert_eq!(poll["status"], "saved");
 
+    let outdated = payload(&exercise("service29", &["cloud_status"]));
+    assert_eq!(outdated["code"], "service_outdated");
     let old = payload(&exercise(
         "old",
         &[
