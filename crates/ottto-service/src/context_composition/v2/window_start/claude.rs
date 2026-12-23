@@ -823,6 +823,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     /// Each file's content where it occurs, in order; labels and wrappers
     /// between them are `other`. With no file found the block is one part.
+    /// Memory notes may come quoted line by line (`quoted_run`).
     fn instructions(&mut self, text: &str, fields: &Value) -> Option<()> {
         let find = |from: usize, needle: &str| {
             let at = find_block(&text[from..], needle)?;
@@ -832,16 +833,22 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         let mut from = 0;
         for file in fields["files"].as_array().into_iter().flatten() {
             let content = file["content"].as_str().unwrap_or("");
-            let Some((at, end)) = find(from, content).or_else(|| {
+            let memory = file["type"] == "AutoMem";
+            let plain = find(from, content).or_else(|| {
                 let trimmed = content.trim();
                 if trimmed.len() == content.len() {
                     return None;
                 }
                 find(from, trimmed)
-            }) else {
+            });
+            let quoted = || {
+                let (at, end) = quoted_run(&text[from..], content)?;
+                Some((from + at, from + end))
+            };
+            let Some((at, end)) = plain.or_else(|| memory.then(quoted).flatten()) else {
                 continue;
             };
-            let key = if file["type"] == "AutoMem" {
+            let key = if memory {
                 MEMORY
             } else {
                 Key::Start(YourSetup, Kind::Instructions, self.path_name(&file["path"]))
@@ -1035,6 +1042,48 @@ fn find_block(text: &str, block: &str) -> Option<usize> {
     } else {
         text.find(block)
     }
+}
+
+/// A file sent quoted: each of its lines behind `> `, an empty one as a
+/// bare `>`. The longest run of such lines from the file's first line, as
+/// byte ends in `text`. The run stops where the lines stop matching, so a
+/// file that was cut short keeps the lines that were sent, and one quoted
+/// line elsewhere does not win over the file itself.
+fn quoted_run(text: &str, content: &str) -> Option<(usize, usize)> {
+    let first = content
+        .lines()
+        .next()
+        .filter(|line| !line.trim().is_empty())?;
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut from = 0;
+    while let Some(found) = text[from..].find(first) {
+        let line = from + found;
+        from = line + first.len();
+        let Some(at) = line.checked_sub(2) else {
+            continue;
+        };
+        if text.get(at..line) != Some("> ") || (at > 0 && text.as_bytes()[at - 1] != b'\n') {
+            continue;
+        }
+        let (mut end, mut next, mut lines) = (at, at, 0);
+        for (want, row) in content.lines().zip(text[at..].split('\n')) {
+            let sent = row.strip_suffix('\r').unwrap_or(row);
+            let same = match sent.strip_prefix("> ") {
+                Some(rest) => rest == want,
+                None => sent == ">" && want.is_empty(),
+            };
+            if !same {
+                break;
+            }
+            end = next + row.len();
+            next = end + 1;
+            lines += 1;
+        }
+        if lines > best.map_or(0, |(_, _, most)| most) {
+            best = Some((at, end, lines));
+        }
+    }
+    best.map(|(at, end, _)| (at, end))
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {
