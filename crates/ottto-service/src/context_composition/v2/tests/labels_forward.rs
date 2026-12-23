@@ -454,6 +454,10 @@ fn a_call_from_before_labels_stays_unnamed_when_its_result_comes_later() {
         } else {
             write_records(&path, &records);
         }
+        let unproven = folder.pass(2).unwrap().to_string();
+        for word in [OFF, SWITCH, FOLDER] {
+            assert!(!unproven.contains(word), "{name}: {word} in {unproven}");
+        }
         folder.work(2, "s2", AFTER);
         let body = folder.pass(2).unwrap();
         assert!(body.to_string().contains(AFTER));
@@ -473,6 +477,33 @@ fn a_call_from_before_labels_stays_unnamed_when_its_result_comes_later() {
         assert_eq!(addons, 4, "{name}");
         folder.env.cleanup();
     }
+}
+
+/// Labels went off and on while a call was open: its result, after that, is
+/// not named by the permission of the earlier period.
+#[test]
+fn a_call_left_open_across_off_and_on_stays_unnamed() {
+    let mut folder = Folder::new("labels-forward-open");
+    folder.work(0, "s0", OFF);
+    folder.pass(0).unwrap();
+    folder.turn_on(1);
+    let cwd = folder.env.cwd();
+    let path = folder.env.root.join("p/s1.jsonl");
+    let turn = |day, id| {
+        let mut turn = claude_turn(&cwd, Folder::day(day).date(), id);
+        turn[1]["message"]["content"][0]["name"] = json!(format!("mcp__{SWITCH}__lookup"));
+        as_session(turn, "s1")
+    };
+    let (call, result) = (turn(2, 31), turn(5, 31));
+    write_records(&path, &call[..2]);
+    folder.pass(2);
+    folder.turn_on(4);
+    append_records(&path, &result[2..]);
+    folder.work(5, "s2", AFTER);
+    let body = folder.pass(5).unwrap().to_string();
+    assert!(body.contains(AFTER));
+    assert!(!body.contains(SWITCH), "{body}");
+    folder.env.cleanup();
 }
 
 /// A session with only a prompt before labels came on: its totals hold that

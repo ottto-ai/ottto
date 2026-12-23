@@ -711,11 +711,15 @@ pub(super) fn build_request(
         .collect();
     let window_start = changed_days.first().copied().unwrap_or(window.today);
     let names_from = target.names_from();
-    // A folder's label goes with its first counted day after labels came on.
+    // A folder's label goes with the first tool named after labels came on:
+    // a daily row alone may hold lines whose time is not known.
     let folder_labels = names_from.is_some_and(|from| {
-        agg.days
-            .iter()
-            .any(|((day, _), bucket)| *day >= from && *day <= window.today && bucket.events > 0)
+        let mut tools = agg.sessions.values().filter_map(|s| s.tools.as_ref());
+        tools.any(|tools| {
+            tools
+                .keys()
+                .any(|(day, _)| (from..=window.today).contains(day))
+        })
     });
     let identity = &scope.info.identity;
     let mut checked = |label: Option<&String>, safe: fn(&str) -> Option<String>| {

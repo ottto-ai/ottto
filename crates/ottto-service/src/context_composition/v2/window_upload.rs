@@ -1168,13 +1168,19 @@ impl Index {
     ) -> Result<()> {
         let gate = &self.gate;
         let records = &mut s.counts;
+        let mut labels_changed = false;
         for record in &mut *records {
-            record.apply_labels(gate);
+            labels_changed |= record.apply_labels(gate);
             if record.extra_other_loads > 0
                 && let Some(w) = &mut record.window
             {
                 let loads = std::mem::take(&mut record.extra_other_loads);
                 w.legacy_loads = Some(("other".into(), loads));
+            }
+        }
+        if labels_changed {
+            for call in s.open_calls.values_mut() {
+                call.labels = false;
             }
         }
         let forward = mode == Mode::Forward && gate.counting();
