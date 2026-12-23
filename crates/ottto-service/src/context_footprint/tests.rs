@@ -1824,7 +1824,7 @@ fn discover_with_counts(home: &Path, now: SystemTime) -> (Vec<WorkspaceCandidate
     let projection = Arc::new(CwdProjection::default());
     project_transcripts(&projection, &files);
     let mut path_scopes = 0;
-    let cwds = projection.recent_cwds(now);
+    let cwds = projection.recent_cwds(now, |_| true);
     let mut found = discover_workspaces(cwds, &mut path_scopes, repository_scope);
     found.truncate(MAX_WORKSPACES_PER_CYCLE);
     (found, path_scopes)
@@ -1859,7 +1859,8 @@ fn startup_harvest_waits_for_first_delivery_then_keeps_cadence() {
                 &mut schedule,
                 &mut |[claude_on, codex_on]: [bool; 2]| {
                     seen.push([
-                        claude_on.then(|| projection.recent_cwds(SystemTime::now()).len()),
+                        claude_on
+                            .then(|| projection.recent_cwds(SystemTime::now(), |_| true).len()),
                         codex_on.then(|| codex.done_for_test().len()),
                     ]);
                     Ok(ContextHarvestOutcome::default())
@@ -2027,7 +2028,7 @@ fn deliver(observer: &mut CwdObserver, view: &FileView, lines: &[Value], end: De
 fn projected(projection: &CwdProjection, view: &FileView) -> Option<Vec<String>> {
     let projection = projection.lock();
     let file = projection.files.get(&view.object)?;
-    Some(file.cwds.clone())
+    Some(file.cwds.iter().map(|(cwd, _)| cwd.clone()).collect())
 }
 
 #[test]
@@ -2233,7 +2234,7 @@ fn projection_rebuilds_its_map_after_evictions_and_pruning() {
 
     // A cycle that forgets every file releases the table.
     let later = start + RECENT_WORKSPACE_WINDOW * 2;
-    assert!(projection.recent_cwds(later).is_empty());
+    assert!(projection.recent_cwds(later, |_| true).is_empty());
     let state = projection.lock();
     assert_eq!(
         (state.bytes, state.table_slots, state.files.capacity()),
@@ -2253,6 +2254,7 @@ fn source_disabled_refusal_is_not_a_receipt() {
     let error = upload_if_changed(
         &client,
         &|| Ok("synthetic-relay".to_string()),
+        &|| true,
         &support,
         "synthetic-destination",
         &mut request,
@@ -2766,6 +2768,7 @@ fn upload_and_capture_body(request: &mut ContextFootprintIngestRequest, name: &s
     let uploaded = upload_if_changed(
         &client,
         &|| Ok("synthetic-relay".to_string()),
+        &|| true,
         &support,
         "synthetic-destination",
         request,
@@ -2836,7 +2839,7 @@ fn codex_prelude_does_not_post_after_a_folder_change() {
     confirmed::tests::change_roster(&support, SnapshotSource::Codex);
     let client = crate::snapshot_client::SnapshotApiClient::new("http://127.0.0.1:9".to_owned());
     assert!(!crate::codex_prelude_footprint::upload_checked(
-        Some(&roster),
+        &|| roster.current(),
         &client,
         "synthetic-relay",
         &support,
@@ -2885,3 +2888,5 @@ fn qualified_skill_origins_use_local_plugin_metadata() {
     }
     fs::remove_dir_all(home).unwrap();
 }
+
+mod account_switch;

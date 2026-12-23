@@ -131,6 +131,68 @@ fn a_start_lost_in_a_rebuild_sends_nothing_either(source: Source) {
     handover.env.cleanup();
 }
 
+/// The saved state turns into a link to nothing, which a pass reads as a
+/// start that cannot be read: no folder is looked at. Then the link is gone
+/// too, which reads as nothing saved: the receipt holds the folder. No step
+/// lets an earlier day go, and the receipt stays as it is.
+fn a_start_unreadable_and_then_gone_sends_nothing(source: Source) {
+    let handover = Handover::new("start-link-gone", source, Some(1));
+    let env = &handover.env;
+    append_records(&handover.path, &handover.work(2, AFTER));
+    assert_eq!(pass(&handover, 2).0.len(), 1);
+    let before = serde_json::to_value(receipt(env, source)).unwrap();
+
+    let saved = crate::backfill::backfill_state_path(&env.state);
+    fs::remove_file(&saved).unwrap();
+    std::os::unix::fs::symlink(env.state.join("unmounted"), &saved).unwrap();
+    append_records(&handover.path, &handover.work(3, AFTER));
+    let (sent, counted) = pass(&handover, 3);
+    assert_eq!((sent.len(), counted.0), (0, 0), "unclear: not waiting yet");
+
+    fs::remove_file(&saved).unwrap();
+    for n in [3, 9] {
+        let (sent, counted) = pass(&handover, n);
+        assert!(sent.is_empty(), "day {n}: {}", sent[0].body);
+        assert_eq!(counted.0, 1, "day {n}");
+    }
+    assert_eq!(serde_json::to_value(receipt(env, source)).unwrap(), before);
+    handover.env.cleanup();
+}
+
+/// Two at once: the start is gone and another account signs in. A pass that
+/// still holds the earlier sign-in sends nothing and leaves the receipt. The
+/// new account, on a connection of its own, gets only its own days.
+fn a_lost_start_and_an_account_change_send_nothing_old(source: Source) {
+    let handover = Handover::new("start-lost-switch", source, Some(1));
+    let env = &handover.env;
+    append_records(&handover.path, &handover.work(2, AFTER));
+    assert_eq!(pass(&handover, 2).0.len(), 1);
+    let before = serde_json::to_value(receipt(env, source)).unwrap();
+
+    fs::remove_file(crate::backfill::backfill_state_path(&env.state)).unwrap();
+    append_records(&handover.path, &handover.work(3, AFTER));
+    window_upload::tests::change_account(&env.state);
+    handover.signed_in.set("c");
+    let (sent, _) = pass(&handover, 3);
+    assert!(sent.is_empty(), "{}", sent[0].body);
+    assert_eq!(serde_json::to_value(receipt(env, source)).unwrap(), before);
+
+    // "c" starts at noon of day 3: its first day is day 4.
+    save_start(env, "c", Some(3));
+    append_records(&handover.path, &handover.work(4, AGAIN));
+    let sent = handover.pass(4, "c", "device-c");
+    assert!(sent.iter().any(|sent| has(&sent.body, 4, AGAIN).0));
+    for sent in &sent {
+        for n in [0, 1, 2, 3] {
+            assert!(!has(&sent.body, n, BEFORE).0, "day {n}");
+        }
+        for word in [BEFORE, AFTER] {
+            assert!(!sent.body.to_string().contains(word), "{word}");
+        }
+    }
+    handover.env.cleanup();
+}
+
 /// An account that never had a start is not held back by this: its receipts
 /// name no start, and those of the account before it are for another device.
 fn an_account_without_a_start_never_waits(source: Source) {
@@ -163,6 +225,26 @@ fn claude_sends_nothing_after_a_rebuild_lost_the_start() {
 #[test]
 fn codex_sends_nothing_after_a_rebuild_lost_the_start() {
     a_start_lost_in_a_rebuild_sends_nothing_either(Source::Codex);
+}
+
+#[test]
+fn claude_sends_nothing_when_the_start_is_unreadable_and_then_gone() {
+    a_start_unreadable_and_then_gone_sends_nothing(Source::Claude);
+}
+
+#[test]
+fn codex_sends_nothing_when_the_start_is_unreadable_and_then_gone() {
+    a_start_unreadable_and_then_gone_sends_nothing(Source::Codex);
+}
+
+#[test]
+fn claude_sends_nothing_old_when_the_start_is_lost_and_the_account_changes() {
+    a_lost_start_and_an_account_change_send_nothing_old(Source::Claude);
+}
+
+#[test]
+fn codex_sends_nothing_old_when_the_start_is_lost_and_the_account_changes() {
+    a_lost_start_and_an_account_change_send_nothing_old(Source::Codex);
 }
 
 #[test]

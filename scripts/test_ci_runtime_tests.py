@@ -257,6 +257,13 @@ class CoverageTests(unittest.TestCase):
         self.assertIn(linux, out.getvalue())
         self.assertIn(native, out.getvalue())
 
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            runner.coverage.verify(None, ubuntu, 'pilot-sha')
+        self.assertIn('Ubuntu only: 3 IDs', out.getvalue())
+        for lanes in ((None, mac, 'pilot-sha'), (None, ubuntu, 'another-sha'), (None, ubuntu, 'pilot-sha', full)):
+            with self.subTest(lanes=lanes), self.assertRaises(runner.coverage.CoverageError):
+                runner.coverage.verify(*lanes)
+
         with self.assertRaisesRegex(runner.coverage.CoverageError, 'different SHA'):
             runner.coverage.verify(mac, ubuntu, 'another-sha', full)
         write(full / 'runtime.json', {native})
@@ -271,6 +278,11 @@ class CoverageTests(unittest.TestCase):
         require = runner.coverage.require_children
         require('split', 'success', 'success', 'skipped')
         require('full', 'success', 'skipped', 'skipped')
+        require('linux', 'skipped', 'success', 'skipped')
+        for macos, ubuntu in (('success', 'success'), ('failure', 'success'), ('abandoned', 'success'),
+                              ('skipped', 'skipped'), ('skipped', 'failure')):
+            with self.subTest(macos=macos, ubuntu=ubuntu), self.assertRaises(runner.coverage.CoverageError):
+                require('linux', macos, ubuntu, 'skipped')
         require('compare', 'success', 'success', 'success')
         for status in ('', 'skipped', 'failure', 'cancelled', 'neutral'):
             with self.subTest(status=status), self.assertRaises(runner.coverage.CoverageError):

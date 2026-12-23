@@ -217,6 +217,8 @@ pub(super) struct UploadResult {
     pub(super) receipt: Option<UploadReceipt>,
     /// Nothing went because the folder's start was lost.
     pub(super) start_lost: bool,
+    /// Left out under a start date: the folder has no day since the start.
+    pub(super) left_no_day: bool,
 }
 
 impl UploadResult {
@@ -228,6 +230,7 @@ impl UploadResult {
             dropped_unsafe: 0,
             receipt: None,
             start_lost: false,
+            left_no_day: false,
         }
     }
 }
@@ -399,6 +402,7 @@ fn upload_known(
         settled.windows = prior.take().unwrap_or_default().windows;
         return UploadResult {
             ack: save_kept(settled, path, disk),
+            left_no_day: true,
             ..UploadResult::only(UploadOutcome::Unchanged)
         };
     }
@@ -410,6 +414,7 @@ fn upload_known(
         dropped_unsafe: dropped.unsafe_text,
         receipt: None,
         start_lost: false,
+        left_no_day: false,
     };
     let Ok(payload) = serde_json::to_value(&request) else {
         return failed;
@@ -670,7 +675,8 @@ pub(super) fn config_hash_v2(agent_source: &str) -> String {
     sha256_hex(&[COUNTER_SOURCE, agent_source, COLLECTOR_VERSION, &descriptor])
 }
 
-fn ymd(day: Day) -> String {
+/// Empty for a day that is no date, as an unclear start is.
+pub(super) fn ymd(day: Day) -> String {
     date_of(day).map(date_ymd).unwrap_or_default()
 }
 
