@@ -822,8 +822,9 @@ fn a_listed_row_goes_by_the_name_it_carries() {
 /// by names the id, its parts take the name a terminal session gives that
 /// server: its listed tools, its instructions and its loaded tools. An older
 /// client, an entry that is not the app's block for its id, a prompt that
-/// differs from the line, two places that disagree or a line that may not be
-/// named name nothing. All starts here share one pass, so a remembered cut
+/// differs from the line, two places that disagree, a heading under a line
+/// with no entry for the id or a line that may not be named, a message line
+/// included, name nothing. All starts here share one pass, so a remembered cut
 /// never carries a name from one start into another. No id is saved or
 /// leaves as a name.
 #[test]
@@ -988,6 +989,22 @@ fn connectors_take_the_name_their_own_start_logged() {
     // the newer line cannot give the id one elsewhere in the request.
     let by_older = logged_by("2.1.340", good.clone(), slack);
     assert_eq!(two(by_older, &[slack]), expect(None, b));
+    // Shown under a line that has no entry for the id, the heading takes
+    // the name away: a line that lists nothing, or only the other id.
+    let nothing = json!({"type":"mcp_instructions_delta","addedNames":[],"addedBlocks":[]});
+    assert_eq!(two(logged(nothing, slack), &[slack]), expect(None, b));
+    let only_other = json!({"type":"mcp_instructions_delta","addedNames":[B],
+        "addedBlocks":[calendar],OWN:[own_of_calendar]});
+    let both: &str = &format!("{slack}\n{calendar}");
+    let mut other_twice = expect(None, b);
+    other_twice.push("ServerInstructions claude_ai_Google_Calendar".to_string());
+    assert_eq!(two(logged(only_other, both), &[both]), other_twice);
+    // So does a text that does not open the block its line has for the id.
+    let unlike: &str = &format!("## {A}\nUse it well.");
+    assert_eq!(
+        two(logged(good.clone(), unlike), &[unlike]),
+        expect(None, b)
+    );
 
     // Two ids with one name are one server.
     let same: &str = &named(B, "Slack");
@@ -1012,6 +1029,16 @@ fn connectors_take_the_name_their_own_start_logged() {
         file.feed_as(&logged(good.clone(), "update"), naming);
         assert_eq!(start(&mut file, "1", system, &[], true), none);
     }
+
+    // A message line that may not be named leaves every connector of its
+    // request without a name. A message goes by the line before it.
+    let mut unnamed = file(system, &[]);
+    unnamed.feed(&[listed.clone(), logged(good.clone(), "update")]);
+    unnamed.feed_as(&user("Earlier."), Some(false));
+    assert_eq!(
+        start(&mut unnamed, "1", system, &[], true),
+        expect(None, None)
+    );
 
     // An update logged before the start names nothing in it. The one logged
     // after the compaction names the next start, and a later start that may

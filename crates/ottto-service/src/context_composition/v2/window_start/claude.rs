@@ -414,6 +414,7 @@ impl Starts {
             parts: Parts::default(),
             labels: false,
             shown: Vec::new(),
+            unnamed_message: false,
             servers: BTreeMap::new(),
         };
         walk.request(&self.shapes)?;
@@ -483,9 +484,12 @@ struct Walk<'w, R, P> {
     parts: Parts,
     /// Every line that names something here was read with consent.
     labels: bool,
-    /// The connector ids whose blocks the text being cut opened; `fields`
-    /// settles them against the line that text is cut by.
-    shown: Vec<Box<str>>,
+    /// The connector ids whose headings the text being cut showed, and
+    /// whether it opened the block its line has for the id; `fields` settles
+    /// them against the line that text is cut by.
+    shown: Vec<(Box<str>, bool)>,
+    /// A message of this request may not be named: no connector is named.
+    unnamed_message: bool,
     /// What each connector this request shows is called. No name once any
     /// place that shows it gives none or another.
     servers: BTreeMap<Box<str>, Option<Box<str>>>,
@@ -529,6 +533,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             }
             let labels = self.labels;
             self.labels &= named;
+            self.unnamed_message |= !named;
             self.message(body.message)?;
             self.labels = labels;
         }
@@ -569,8 +574,18 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                         });
                     }
                     Kind::ServerInstructions => {
-                        let id = name.as_deref().filter(|name| crate::hex::is_uuid(name));
-                        self.shown.extend(id.map(Box::<str>::from));
+                        // An id, or one `notes` refused and holds by its
+                        // heading: that one is shown too, and unnamed here.
+                        let held = name.as_deref().unwrap_or("");
+                        let refused = held.strip_prefix("## ");
+                        let id = refused.unwrap_or(held);
+                        if crate::hex::is_uuid(id) {
+                            let refuse = refused.is_some();
+                            self.shown.push((id.into(), !refuse));
+                            if refuse {
+                                *name = None;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -659,7 +674,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             return;
         }
         let servers = std::mem::take(&mut self.servers);
-        let named = |id: &str| servers.get(id).cloned().flatten();
+        let every = !self.unnamed_message;
+        let named = |id: &str| servers.get(id).filter(|_| every).cloned().flatten();
         let parts = std::mem::take(&mut self.parts);
         for (key, weight) in parts.0 {
             let key = match key {
@@ -684,11 +700,12 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     }
 
     /// Settle what the connectors the last cut text showed are called, from
-    /// the fields `raw` of the line that text was cut by. The line must be
-    /// one that can name (`can_name`), and every entry it has for the id
-    /// must give the same name (`names::connector_server`). Anything else,
-    /// or an earlier place of this request that settled otherwise, leaves
-    /// the id without a name.
+    /// the fields `raw` of the line that text was cut by. The text must
+    /// open the block the line has for the id, the line must be one that
+    /// can name (`can_name`), and every entry it has for the id must give
+    /// the same name (`names::connector_server`). Anything else, a heading
+    /// the line has no entry for included, or an earlier place of this
+    /// request that settled otherwise, leaves the id without a name.
     fn settle(&mut self, raw: &str, can_name: bool) {
         let shown = std::mem::take(&mut self.shown);
         if shown.is_empty() {
@@ -696,7 +713,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         }
         let fields = can_name.then(|| serde_json::from_str::<Value>(raw).ok());
         let fields = fields.flatten().unwrap_or_default();
-        for id in shown {
+        for (id, opened) in shown {
             let logged = fields["addedNames"].as_array().into_iter().flatten();
             let mut given = logged
                 .enumerate()
@@ -706,7 +723,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                     names::connector_server(&id, entry("addedBlocks"), entry(SERVER_INSTRUCTIONS))
                 });
             let first = given.next().flatten();
-            let name = first.filter(|name| given.all(|other| other.as_ref() == Some(name)));
+            let name =
+                first.filter(|name| opened && given.all(|other| other.as_ref() == Some(name)));
             let known = self.servers.entry(id).or_insert_with(|| name.clone());
             if *known != name {
                 *known = None;
@@ -1071,26 +1089,32 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             .filter_map(|(block, name)| Some((find_block(text, block)?, *name, block.len())))
             .map(|(at, name, len)| (at, at + len, name))
             .collect();
-        if cuts.is_empty() || cuts.len() != added.len() {
-            let mut start = 0;
-            let mut heads = Vec::new();
-            for line in text.split_inclusive('\n') {
-                if let Some(name) = line.strip_prefix("## ").map(str::trim)
-                    && !name.is_empty()
-                    && (added.is_empty() || added.iter().any(|(_, known)| *known == name))
-                {
-                    heads.push((start, name));
-                }
-                start += line.len();
+        // Where every block was found, only an id heading the line has no
+        // entry for is still looked for, and cut as its own line: the id is
+        // refused there, not passed over.
+        let listed = |name: &str| added.iter().any(|(_, known)| *known == name);
+        let whole = !cuts.is_empty() && cuts.len() == added.len();
+        let mut start = 0;
+        let mut heads = Vec::new();
+        for line in text.split_inclusive('\n') {
+            if let Some(name) = line.strip_prefix("## ").map(str::trim)
+                && !name.is_empty()
+                && ((crate::hex::is_uuid(name) && !listed(name))
+                    || (!whole && (added.is_empty() || listed(name))))
+            {
+                heads.push((start, start + line.len(), name));
             }
-            if heads.len() > cuts.len() {
-                cuts = (0..heads.len())
-                    .map(|i| {
-                        let end = heads.get(i + 1).map_or(text.len(), |(at, _)| *at);
-                        (heads[i].0, end, heads[i].1)
-                    })
-                    .collect();
-            }
+            start += line.len();
+        }
+        if whole {
+            cuts.extend(heads);
+        } else if heads.len() > cuts.len() {
+            cuts = (0..heads.len())
+                .map(|i| {
+                    let end = heads.get(i + 1).map_or(text.len(), |(at, ..)| *at);
+                    (heads[i].0, end, heads[i].2)
+                })
+                .collect();
         }
         cuts.sort_unstable();
         let mut ends = Vec::new();
@@ -1102,8 +1126,17 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             let block = added.iter().find(|(_, known)| *known == name);
             let labels = self.labels && block.is_some();
             let name = if crate::hex::is_uuid(name) {
+                // Shown otherwise than its line has it, the id is held by
+                // its heading, which `cached` takes as a refusal.
                 let opens = block.is_some_and(|(block, _)| opens_as(text, at, end, block));
-                (labels && opens).then(|| name.into())
+                let held = || -> Box<str> {
+                    if opens {
+                        name.into()
+                    } else {
+                        format!("## {name}").into()
+                    }
+                };
+                self.labels.then(held)
             } else {
                 checked_name(name, labels)
             };
