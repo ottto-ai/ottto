@@ -1057,6 +1057,15 @@ file, because a request after a compaction can use an earlier one. The first
 measured reply reads that one request's lines again by place, weighs them
 and drops the index. Neither the index nor a checkpoint holds text.
 
+Within the composition pass, the lent meter can also reuse successful cuts of
+tool lists, system sections and rendered attachments. It keeps at most 512
+digests and 8,192 weighted parts (219,136 bytes of array storage inside the
+meter allowance). Names are byte ranges into the current inputs. Each cut
+depends on the exact text and fields, the kind, label permission and whether
+the window follows a compaction. Repository paths are resolved on every use.
+The reader still verifies the indexed lines and fits each measurement anew.
+A full table or an unrepresentable name just means doing the cut again.
+
 Dividing happens on a unit's sums when its rows are made for sending
 (`window_start/unit.rs`). Each start's `opening` row becomes one row per
 group (`start_*` for a file's first window, `restart_*` after a compaction)

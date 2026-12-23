@@ -18,7 +18,8 @@
 //! is one more read of one request's lines per start.
 
 use super::super::decode::{decode_view, Raw, ToolView};
-use super::super::file::{loaded_name, tool_entries, Source};
+use super::super::file::loaded_name;
+use super::memory::Cut;
 use super::saved::Origin;
 use super::{checked_name, identifier, Group, Key, Kind, Parts, Places};
 use crate::composition_kinds::{
@@ -73,6 +74,11 @@ enum Att {
     Listed,
     Notes,
 }
+
+// The attachment discriminants are the other cut tags.
+const TOOLS: u8 = ATTACHMENTS.len() as u8;
+const SYSTEM_TEXT: u8 = TOOLS + 1;
+const TOOL_ADDITION: u8 = SYSTEM_TEXT + 1;
 
 const ATTACHMENTS: [(&str, Att); 6] = [
     ("instructions", Att::Instructions),
@@ -488,12 +494,51 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         Some(())
     }
 
+    /// Remember a successful cut before fitting, independently of its
+    /// neighbours. Resolve repository paths and tool labels from this
+    /// read's bytes before joining at either edge.
+    fn cached(
+        &mut self,
+        tag: u8,
+        names: &str,
+        other: &str,
+        build: impl FnOnce(&mut Self) -> Option<()>,
+    ) -> Option<()> {
+        let cut = Cut::new(tag, self.labels, self.waiting.compacted, names, other);
+        let parts = match cut.recall() {
+            Some(parts) => parts,
+            None => {
+                let prior = std::mem::take(&mut self.parts);
+                build(self)?;
+                let parts = std::mem::replace(&mut self.parts, prior);
+                cut.remember(&parts);
+                parts
+            }
+        };
+        for (mut key, weight) in parts.0 {
+            if let Key::Start(_, kind, name) = &mut key {
+                match kind {
+                    Kind::Instructions => *name = name.as_deref().and_then(&mut self.path),
+                    Kind::ToolFull => *name = name.as_deref().map(|raw| loaded_name(raw, true)),
+                    _ => {}
+                }
+            }
+            self.push(key, weight);
+        }
+        Some(())
+    }
+
     fn shape(&mut self, shape: Raw) -> Option<()> {
         let text = shape.text()?;
         let owned: Option<String>;
         let view = decode_view!(text, owned, ShapeView)?;
         if view.tools.is_present() {
-            tool_entries(text, Source::Claude, |entries| self.tools(entries))?;
+            // As in tool_entries, use ToolView's duplicate-field fallback.
+            let owned: Option<String>;
+            let tools = decode_view!(text, owned, ToolView)?.tools;
+            self.cached(TOOLS, tools.text()?, "", |walk| {
+                walk.tools(tools.elements()?)
+            })?;
         }
         for block in view.system.elements().unwrap_or_default() {
             let owned: Option<String>;
@@ -532,7 +577,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         } else {
             FixedFront
         };
-        let label = self.labels.then(|| loaded_name(&name, true));
+        let label = self.labels.then(|| name.into_owned().into_boxed_str());
         self.weigh(Key::Start(group, Kind::ToolFull, label), text)?;
         self.push(SYSTEM, TOOL_TOKENS);
         Some(())
@@ -579,12 +624,14 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                     block.tool
                 };
                 let text = definition.text()?;
-                let owned: Option<String>;
-                let view = decode_view!(text, owned, ToolView)?;
-                if view.defer_loading.bool() == Some(true) {
-                    return Some(());
-                }
-                self.tool(text, &view)
+                self.cached(TOOL_ADDITION, text, "", |walk| {
+                    let owned: Option<String>;
+                    let view = decode_view!(text, owned, ToolView)?;
+                    if view.defer_loading.bool() == Some(true) {
+                        return Some(());
+                    }
+                    walk.tool(text, &view)
+                })
             }
             // Documents and unknown blocks have no measured weight.
             _ => None,
@@ -708,7 +755,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     fn section(&mut self, section: Section, text: &str) -> Option<()> {
         match section {
-            Section::System => self.weigh(SYSTEM, text),
+            Section::System if !text.is_empty() => {
+                self.cached(SYSTEM_TEXT, text, "", |walk| walk.weigh(SYSTEM, text))
+            }
+            Section::System => Some(()),
             Section::Hooks => self.weigh(HOOKS, text),
             Section::Fields(att) => self.fields(att, self.waiting.latest(att), text),
         }
@@ -716,27 +766,35 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     /// A text cut by the fields of the attachment logged for it.
     fn fields(&mut self, att: Att, at: Option<At>, text: &str) -> Option<()> {
-        let fields = match at {
+        let line;
+        let owned: Option<String>;
+        let raw = match at {
             Some(at) => {
-                let line = self.line(at)?;
-                let owned: Option<String>;
-                let line = decode_view!(&line, owned, LogLine)?;
-                if line.kind.str()? != "attachment" {
+                line = self.line(at)?;
+                let view = decode_view!(&line, owned, LogLine)?;
+                if view.kind.str()? != "attachment" {
                     return None;
                 }
-                line.attachment.value()?
+                view.attachment.text()?
             }
-            None => Value::Null,
+            None => "null",
         };
-        match att {
-            Att::Instructions => self.instructions(text, &fields),
-            Att::Nested => {
-                let name = self.path_name(&fields["path"]);
-                self.weigh(Key::Start(YourSetup, Kind::Instructions, name), text)
+        let (names, other) = match att {
+            Att::Instructions | Att::Nested => (raw, text),
+            _ => (text, raw),
+        };
+        self.cached(att as u8, names, other, |walk| {
+            let fields = serde_json::from_str(raw).ok()?;
+            match att {
+                Att::Instructions => walk.instructions(text, &fields),
+                Att::Nested => {
+                    let name = walk.path_name(&fields["path"]);
+                    walk.weigh(Key::Start(YourSetup, Kind::Instructions, name), text)
+                }
+                Att::Notes => walk.notes(text, &fields),
+                Att::Skills | Att::Agents | Att::Listed => walk.list(att, text, &fields),
             }
-            Att::Notes => self.notes(text, &fields),
-            Att::Skills | Att::Agents | Att::Listed => self.list(att, text, &fields),
-        }
+        })
     }
 
     /// Each file's content where it occurs, in order; labels and wrappers
@@ -774,9 +832,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         self.segments(text, ends)
     }
 
-    fn path_name(&mut self, path: &Value) -> Option<Box<str>> {
-        let path = path.as_str().filter(|_| self.labels)?;
-        (self.path)(path)
+    fn path_name(&self, path: &Value) -> Option<Box<str>> {
+        path.as_str().filter(|_| self.labels).map(Into::into)
     }
 
     /// One part per listed line; a run of one MCP server's lines is one
@@ -917,7 +974,13 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     fn weigh(&mut self, key: Key, text: &str) -> Option<()> {
         if !text.is_empty() {
-            self.push(key, count_claude(text)?);
+            let weight = count_claude(text)?;
+            // Resolve each raw path separately, even for adjacent files.
+            if matches!(key, Key::Start(_, Kind::Instructions, Some(_))) {
+                self.parts.push(key, weight);
+            } else {
+                self.push(key, weight);
+            }
         }
         Some(())
     }

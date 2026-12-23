@@ -35,6 +35,7 @@ mod replay;
 mod scope;
 mod upload;
 mod window_start;
+pub(crate) use window_start::StartMemory;
 mod window_upload;
 pub(crate) use window_upload::{finish_window_switch, window_credential_change};
 

@@ -24,6 +24,7 @@ mod measure;
 mod v2;
 #[cfg(test)]
 pub(crate) use v2::source_labels_for_test;
+pub(crate) use v2::StartMemory;
 pub(crate) use v2::{finish_window_switch, recent_scopes, window_credential_change};
 
 pub use harvest::spawn_context_composition_sync;

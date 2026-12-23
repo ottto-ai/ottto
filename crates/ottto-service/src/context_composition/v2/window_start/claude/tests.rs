@@ -46,6 +46,16 @@ impl File {
     }
 
     fn reply(&mut self, request: &str, measured_input: u64, labels: bool) -> Option<Places> {
+        self.reply_in(request, measured_input, labels, "/work/repo/")
+    }
+
+    fn reply_in(
+        &mut self,
+        request: &str,
+        measured_input: u64,
+        labels: bool,
+        root: &str,
+    ) -> Option<Places> {
         let reply = Reply {
             request,
             measured_input,
@@ -58,7 +68,7 @@ impl File {
             let line = bytes.get(at.offset as usize..(at.offset + at.len) as usize)?;
             String::from_utf8(line.to_vec()).ok()
         };
-        let path = |raw: &str| raw.strip_prefix("/work/repo/").map(Into::into);
+        let path = |raw: &str| raw.strip_prefix(root).map(Into::into);
         self.starts.reply(&reply, read, path)
     }
 }
@@ -534,4 +544,108 @@ fn repeated_block_prefix() {
     let text = format!("{prefix}éy{block}{block}");
     assert_eq!(find_block(&text, &block), Some(block.len()));
     assert_eq!(find_block(&text, ""), None);
+}
+
+/// [behaviour] Separate file reads in one pass share cuts, never consent
+/// or evidence. Compare all ordered positions with independent cold reads.
+#[test]
+fn repeated_start_in_one_pass() {
+    use start_token_meter::{Lend, PassMeter};
+    let tools = json!([{"name":"mcp__kit__run"}]);
+    let system = "The following skills are available:\n- pack: Does it.\n";
+    let divide = |labels, logged| {
+        let _lend = Lend::for_composition().unwrap();
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s", system, tools.clone()),
+            attachment(json!({"type":"skill_listing","names":[logged]}), ""),
+            attachment(
+                json!({"type":"instructions","files":[
+                {"path":"/work/repo/CLAUDE.md","type":"Project","content":"Use tabs."}]}),
+                INSTRUCTIONS,
+            ),
+            body("b", "user", json!(INSTRUCTIONS)),
+            request("r", "s", &["b"]),
+        ]);
+        let whole = TOOL_LIST_TOKENS
+            + TOOL_TOKENS
+            + count(&tools[0].to_string())
+            + count(system)
+            + count(INSTRUCTIONS)
+            + MESSAGE_TOKENS
+            + 2 * BLOCK_TOKENS;
+        sizes(&file.reply("r", whole, labels).unwrap())
+    };
+    let fresh = |labels, logged| {
+        let _pass = PassMeter::open();
+        divide(labels, logged)
+    };
+    let named = fresh(true, "pack");
+    let hidden = fresh(false, "pack");
+    let different = fresh(true, "other");
+    assert_ne!(named, hidden);
+    assert_ne!(named, different);
+
+    let tools = tools.to_string();
+    let cut = Cut::new(TOOLS, true, false, &tools, "");
+    {
+        let _pass = PassMeter::open();
+        assert_eq!(divide(true, "pack"), named);
+        {
+            let _lend = Lend::for_composition().unwrap();
+            assert!(cut.recall().is_some());
+        }
+        assert_eq!(divide(true, "pack"), named);
+        assert_eq!(divide(false, "pack"), hidden);
+        assert_eq!(divide(false, "pack"), hidden);
+        assert_eq!(divide(true, "other"), different);
+    }
+    let _pass = PassMeter::open();
+    let _lend = Lend::for_composition().unwrap();
+    assert!(cut.recall().is_none());
+}
+
+/// [behaviour] A warm cut still needs a verified attachment and a path
+/// in the current repository. A different measurement must still fit.
+#[test]
+fn repeated_instructions_check_the_current_file() {
+    let _pass = start_token_meter::PassMeter::open();
+    let _lend = start_token_meter::Lend::for_composition().unwrap();
+    let file = || {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s", "", json!([])),
+            attachment(
+                json!({"type":"instructions","files":[
+                {"path":"/work/repo/rules.md","content":"Use tabs."}]}),
+                "Use tabs.",
+            ),
+            body("b", "user", json!("Use tabs.")),
+            request("r", "s", &["b"]),
+        ]);
+        file
+    };
+    let whole = 2 * BLOCK_TOKENS + MESSAGE_TOKENS + count("Use tabs.");
+    for (root, name) in [("/work/repo/", Some("rules.md")), ("/elsewhere/", None)] {
+        let places = file().reply_in("r", whole, true, root).unwrap();
+        let expected = Expected::default()
+            .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
+            .text(
+                Key::Start(YourSetup, Kind::Instructions, name.map(Into::into)),
+                "Use tabs.",
+            )
+            .add(SYSTEM, BLOCK_TOKENS);
+        assert_eq!(sizes(&places), expected.sizes());
+    }
+    assert!(file().reply("r", whole * 2, true).is_none());
+    let mut changed = file();
+    let at = changed
+        .bytes
+        .windows(8)
+        .position(|w| w == b"rules.md")
+        .unwrap();
+    changed.bytes[at] = b'R';
+    assert!(changed.reply("r", whole, true).is_none());
 }

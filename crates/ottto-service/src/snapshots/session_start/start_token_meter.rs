@@ -33,6 +33,7 @@
 mod ctok;
 mod table_format;
 
+use crate::context_composition::StartMemory;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -437,6 +438,8 @@ const MAX_REBUILDS: u8 = 4;
 pub(crate) struct MeterSlot {
     state: SlotState,
     rebuilds: u8,
+    // Only a composition pass can keep start cuts across reads.
+    starts: Option<Box<StartMemory>>,
 }
 
 impl MeterSlot {
@@ -445,6 +448,7 @@ impl MeterSlot {
         drop(Self {
             state: std::mem::take(&mut self.state),
             rebuilds: 0,
+            starts: None,
         });
     }
 
@@ -499,7 +503,12 @@ pub(crate) struct PassMeter(());
 
 impl PassMeter {
     pub(crate) fn open() -> Self {
-        let previous = PARKED.replace(Some(MeterSlot::default()));
+        let slot = MeterSlot {
+            state: SlotState::Unbuilt,
+            rebuilds: 0,
+            starts: Some(Box::default()),
+        };
+        let previous = PARKED.replace(Some(slot));
         debug_assert!(previous.is_none(), "composition passes do not nest");
         Self(())
     }
@@ -509,6 +518,11 @@ impl Drop for PassMeter {
     fn drop(&mut self) {
         drop(PARKED.take());
     }
+}
+
+/// Borrow only inside a pass's file read, never across a token count.
+pub(crate) fn with_start_memory<T>(f: impl FnOnce(&mut StartMemory) -> Option<T>) -> Option<T> {
+    LENT.with(|lent| f(lent.borrow_mut().as_mut()?.starts.as_deref_mut()?))
 }
 
 /// Built meters alive in the process (a parked page can move threads, so
