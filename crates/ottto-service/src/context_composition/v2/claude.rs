@@ -384,6 +384,11 @@ fn start_line(
     let at = out.place.as_ref()?.at;
     let cwd = state.cwd.as_deref().map(Path::new);
     let ctx = out.ctx(state, cwd, state.has_rendered, author);
+    // Every dated line counts here, also a copied one or a kind the index skips.
+    if let (Some(labels), Some((starts, _))) = (labels, out.start_counter(&mut state.counts, false))
+    {
+        starts.dated(labels);
+    }
     let (starts, window) = out.start_counter(&mut state.counts, copied)?;
     if compacted {
         starts.claude().open(true);

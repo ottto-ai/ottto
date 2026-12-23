@@ -163,6 +163,13 @@ impl Saved {
         self.claude.as_ref().is_some_and(|c| c.waiting().is_some())
     }
 
+    /// Whether a line with a time allowed names: a body after it goes by it.
+    pub(in super::super) fn dated(&mut self, labels: bool) {
+        if let Some(claude) = &mut self.claude {
+            claude.dated(labels);
+        }
+    }
+
     /// The Claude Code index, made at the file's first use of it.
     pub(in super::super) fn claude(&mut self) -> &mut Starts {
         self.claude.get_or_insert_default()

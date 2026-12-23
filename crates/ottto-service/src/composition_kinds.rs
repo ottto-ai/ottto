@@ -887,10 +887,11 @@ impl GitRootCache {
         let path = shell::normalize_lexically(raw);
         let relative = own.in_repository(&path, hash)?;
         let root = Path::new(path.strip_suffix(relative.as_str())?);
-        let inside = Path::new(&path).canonicalize().ok()?;
-        inside
-            .starts_with(root.canonicalize().ok()?)
-            .then_some(relative)
+        // The path as written decides which file it is: `..` after a link
+        // leads elsewhere than the shortened path says.
+        let file = Path::new(raw).canonicalize().ok()?;
+        let same = raw == path || Path::new(&path).canonicalize().ok()? == file;
+        (same && file.starts_with(root.canonicalize().ok()?)).then_some(relative)
     }
 }
 

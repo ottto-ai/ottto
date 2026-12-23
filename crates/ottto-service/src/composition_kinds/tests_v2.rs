@@ -1860,10 +1860,15 @@ fn a_full_cache_stops_looking_up_and_counts() {
 fn an_instruction_file_is_named_only_inside_its_checkout() {
     let scratch = crate::test_scratch::ScratchDir::new("composition-instruction-paths");
     let root = scratch.canonicalize().unwrap();
-    for folder in ["repo/.git", "repo/docs", "outside"] {
+    for folder in ["repo/.git", "repo/docs", "outside/sub"] {
         std::fs::create_dir_all(root.join(folder)).unwrap();
     }
-    for file in ["repo/AGENTS.md", "repo/docs/a.md", "outside/team.md"] {
+    for file in [
+        "repo/AGENTS.md",
+        "repo/docs/a.md",
+        "outside/team.md",
+        "outside/AGENTS.md",
+    ] {
         std::fs::write(root.join(file), "x").unwrap();
     }
     let link = |to: &str, at: &str| {
@@ -1872,6 +1877,7 @@ fn an_instruction_file_is_named_only_inside_its_checkout() {
     link("repo/AGENTS.md", "repo/CLAUDE.md");
     link("outside", "repo/linked");
     link("outside/team.md", "repo/team.md");
+    link("outside/sub", "repo/sub");
     let mut cache = GitRootCache {
         repository_hash: |root| root.ends_with("repo").then(|| "repo-a".to_string()),
         ..GitRootCache::v2()
@@ -1879,6 +1885,9 @@ fn an_instruction_file_is_named_only_inside_its_checkout() {
     for (path, name) in [
         ("repo/docs/a.md", Some("docs/a.md")),
         ("repo/CLAUDE.md", Some("CLAUDE.md")),
+        ("repo/docs/../AGENTS.md", Some("AGENTS.md")),
+        // The link comes first, so this is the file outside.
+        ("repo/sub/../AGENTS.md", None),
         ("repo/linked/team.md", None),
         ("repo/team.md", None),
         ("repo/gone.md", None),
