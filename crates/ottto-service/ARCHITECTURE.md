@@ -1013,6 +1013,8 @@ session under the same name, replies written after the later file's
 creation can count twice, once in each file. The pass log's
 `replies_before_birth` counts only declined replies dated within 60 seconds
 before file creation because the reader treats older lines as copies.
+`reply_lines_older_than_file` counts those older reply lines as a pass
+reads them: lines, not replies, so it is high at a file's first read.
 The replay age check remains a diagnostic and guards the first charge.
 A record summing several prompts cannot supply one order.
 
@@ -1061,7 +1063,9 @@ Pieces are split and packed with text inline. At assembly the sender
 replaces text cells with positions in one `names` list per body.
 Item tables always include exact tokens and images, giving 17 columns.
 Days counted under this build's rules have 22, adding the five totals
-in the order above. After masking and merging, rows join on window start,
+in the order above. A day with requests, none of them unmeasured,
+and no credited token of any type is sent with 17 and without a start
+table, because a zero would read as a count. After masking and merging, rows join on window start,
 key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
 A reply crossing midnight can leave only type totals on its last day.
@@ -1082,7 +1086,8 @@ stopped until the next compaction. If only settled keys remain, they share
 growth equally. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
-Only a day due to send 22 columns waits for its open reply to settle.
+Only a day counted under this build's rules waits for its open reply to
+settle, whichever width it would be sent in.
 A last Claude Code reply without a stop reason holds that day until the
 third UTC day unless the reply settles sooner.
 The hold expires when the server reaches the third UTC day after that day,

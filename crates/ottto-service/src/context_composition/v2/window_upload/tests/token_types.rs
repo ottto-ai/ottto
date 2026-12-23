@@ -269,6 +269,26 @@ fn a_day_whose_measured_requests_credited_no_tokens_goes_out_without_types() {
     assert_eq!(width(&sums), 22);
 }
 
+#[test]
+fn a_day_sent_without_types_carries_no_start_table() {
+    let (_, state) = counted();
+    let receipt = Receipt {
+        by_column: true,
+        ..Default::default()
+    };
+    let start = |sums: &DaySums| {
+        let (_, mut pieces) = receipt
+            .pieces(&state.counts[0], sums, KEY, &info())
+            .unwrap();
+        pieces.next().unwrap().envelope.get("start_parts").cloned()
+    };
+    let mut sums = rows(1, 1);
+    assert_eq!(start(&sums), Some(json!([0])));
+    // Measured requests and no credited token: no types, so no start table.
+    sums.head[0] = 2;
+    assert_eq!(start(&sums), None);
+}
+
 fn charge_prompt(w: &mut Window, types: [u64; 4], output: u64) {
     w.measured_with_charge(
         crate::context_counter::Usage {
