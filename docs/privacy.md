@@ -599,6 +599,8 @@ uses file metadata only. Missing files count as zero bytes. The group is
 omitted without a parsed configuration or complete measurements. Only with
 Readable labels on can it include the home-relative config folder and the
 verified account and workspace hashes.
+These folder details can also include the sizes in bytes of AGENTS.md and
+AGENTS.override.md at the project root, never their contents or paths.
 
 MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
 and Readable labels are on, the daemon starts each enabled stdio

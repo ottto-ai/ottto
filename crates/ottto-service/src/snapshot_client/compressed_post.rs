@@ -43,4 +43,4 @@ pub(super) fn send_json_bytes(token: &str, request: ureq::Request, plain: &[u8])
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
