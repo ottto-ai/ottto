@@ -688,8 +688,7 @@ pub(in crate::snapshots) fn enqueue_watcher_hints(
     let ordered = hinted_paths.iter();
     for path in ordered {
         if !transcript_path_admitted(source, path)
-            || (source == SnapshotSource::ClaudeCode
-                && claude_transcript_excluded_from_snapshots(path))
+            || sources::with_codec!(source, S => S::excludes_transcript(path))
         {
             continue;
         }

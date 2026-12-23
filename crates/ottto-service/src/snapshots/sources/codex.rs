@@ -79,7 +79,8 @@ mod native_lines {
     use super::{line::apply_codex_line_with_raw, Codex};
     use crate::snapshots::{
         codex_archive_path, codex_total_usage, CodexTitleMetadata, FinishCapture, FinishFacts,
-        FinishInputs, NativeLines, OpenFacts, SnapshotAccumulator, UsageEvidence, UsageShape,
+        FinishInputs, NativeLines, OpenFacts, ScanIndex, SnapshotAccumulator, UsageEvidence,
+        UsageShape,
     };
     use serde_json::Value;
     use std::fs::File;
@@ -91,6 +92,11 @@ mod native_lines {
         pub(in crate::snapshots) fn excludes_transcript(_path: &Path) -> bool {
             false
         }
+
+        /// Withdraws what an earlier read of this file proved. The scan calls it
+        /// where a failed or refused read makes that proof invalid.
+        /// Codex keeps no separate request census record for the file.
+        pub(in crate::snapshots) fn withdraw_read_evidence(_index: &mut ScanIndex, _path: &Path) {}
 
         /// Codex launch workers use lowercase UUIDs because UUID case is insignificant.
         /// Other parsed session IDs keep their exact spelling.

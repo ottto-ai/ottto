@@ -275,6 +275,9 @@ pub(super) struct RunRecord {
     pub(super) last_run_day: Option<Day>,
     /// When the last run started: its 8-hour slot gates the next run.
     pub(super) last_run_started: Option<i64>,
+    /// The build that reserved the last run. Older records omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) last_run_build: Option<String>,
     /// Destination digest for one early pass after a successful first install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) first_followup: Option<String>,
