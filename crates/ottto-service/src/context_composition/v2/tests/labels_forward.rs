@@ -923,6 +923,16 @@ fn a_clock_ahead_of_the_server_names_nothing_while_labels_are_off() {
     // The server is still on day 0; the Mac already writes day 1.
     folder.setting.answered = Some(Folder::day(0).unix_timestamp());
     folder.work(1, "s1", OFF);
+    // Also a file named by a line that is no tool result.
+    let (cwd, date) = (folder.env.cwd(), Folder::day(1).date());
+    let note = json!({"type":"attachment","uuid":"note-1","sessionId":"s1","cwd":cwd,"timestamp":ts(date, 9),
+        "attachment":{"type":"nested_memory","filename":format!("{cwd}/{OFF}-notes/CLAUDE.md"),"content":"NESTED"}});
+    fs::OpenOptions::new()
+        .append(true)
+        .open(folder.env.root.join("p/s1.jsonl"))
+        .unwrap()
+        .write_all(body(&as_session(vec![note], "s1")).as_bytes())
+        .unwrap();
     let off = folder.pass(1).expect("the counted day uploads");
     assert!(!off.to_string().contains(OFF), "{off}");
     assert!(folder.last.contains("results_unnamed"), "{}", folder.last);
@@ -934,6 +944,12 @@ fn a_clock_ahead_of_the_server_names_nothing_while_labels_are_off() {
     let body = folder.pass(1).expect("the switch and the new work upload");
     assert!(!body.to_string().contains(OFF), "{body}");
     assert!(body.to_string().contains(AFTER), "{body}");
+    // Seven whole days later the 7-day file list goes by name, without it.
+    folder.setting.answered = Some(Folder::day(7).unix_timestamp());
+    folder.work(7, "s3", AFTER);
+    let week = folder.pass(7).expect("a week later uploads");
+    assert!(!rows(&week, "top_files_7d").is_empty(), "{week}");
+    assert!(!week.to_string().contains(OFF), "{week}");
     folder.env.cleanup();
 }
 
@@ -971,4 +987,8 @@ fn the_seven_day_list_mode_needs_details() {
     target.details_enabled = false;
     assert_eq!(target.lists_named(today(7)), (false, false));
     assert_eq!(target.lists_named(today(30)), (false, true));
+    // An unverified sign-in state, or a takeover time that cannot be read.
+    target.account_since = Some(i64::MAX);
+    assert_eq!(target.names_from(), None);
+    assert_eq!(target.lists_named(today(30)), (false, false));
 }

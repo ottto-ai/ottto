@@ -908,13 +908,7 @@ pub(super) fn run_for_device(
             details_enabled,
             names_withheld: rules.names_withheld,
             labels_switched,
-            // While the saved sign-in state is unverified, who counted here
-            // is not known: no day's names go.
-            account_since: if backfill.prior_history_unverified {
-                Some(i64::MAX)
-            } else {
-                backfill.taken_over_at()
-            },
+            account_since: backfill.names_since(),
             start,
         });
         let agent = agent_source_label(snapshot_source);

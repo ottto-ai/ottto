@@ -633,22 +633,22 @@ fn set_takeover(state: &mut BackfillState, account: &str, at: &str, fresh: bool)
     }
 }
 
-#[cfg(test)]
-pub(crate) fn record_takeover(
-    state_dir: &Path,
-    account: &str,
-    at: &str,
-    fresh: bool,
-) -> Result<()> {
-    update_backfill_state(state_dir, |state| set_takeover(state, account, at, fresh))
-}
-
 impl BackfillState {
     /// Unix seconds. A saved time that cannot be read is the last one there
     /// is: no day counts as this account's own.
     pub(crate) fn taken_over_at(&self) -> Option<i64> {
         let (_, at) = self.taken_over.as_ref()?;
         Some(parse_rfc3339(at).map_or(i64::MAX, time::OffsetDateTime::unix_timestamp))
+    }
+
+    /// The time names may go after. While the saved sign-in state is
+    /// unverified, who counted here is not known: no day's names go.
+    pub(crate) fn names_since(&self) -> Option<i64> {
+        if self.prior_history_unverified {
+            Some(i64::MAX)
+        } else {
+            self.taken_over_at()
+        }
     }
 }
 
@@ -668,8 +668,10 @@ pub fn clear_prior_history_unverified(state_dir: &Path) -> Result<()> {
             // the rebuild (a time that cannot be read is the last one).
             // A sign-in since then keeps its account, not its earlier time.
             eprintln!("ottto-service: sign_in_state_rebuilt=1");
-            let by = state.taken_over.take().map(|(by, _)| by);
-            state.taken_over = Some((by.unwrap_or_default(), now));
+            // Nor a later one, when the clock was set back since.
+            let (by, saved) = state.taken_over.take().unzip();
+            let later = saved.filter(|saved| parse_rfc3339(saved) > parse_rfc3339(&now));
+            state.taken_over = Some((by.unwrap_or_default(), later.unwrap_or(now)));
         }
         state.prior_history_unverified = false;
     })
@@ -944,8 +946,12 @@ mod tests {
         // One save holds both.
         let saves = state_directory_syncs();
         let again = Some(("c|org", "2026-01-03T00:00:00Z", true));
-        apply_claim(&blocked, Some("full"), None, "u", None, again).unwrap();
+        let from = Some("2026-01-03T00:00:00Z");
+        apply_claim(&blocked, Some("from"), from, "u", None, again).unwrap();
         assert_eq!(state_directory_syncs(), saves + 1);
+        let both = load_backfill_state(&blocked);
+        assert_eq!(both.taken_over_at(), Some(1_767_398_400));
+        assert_eq!(both.backfill_cutoff_at.as_deref(), from);
         // A clock set back since then does not move the time back.
         let back = Some(("b|org", "2026-01-02T00:00:00Z", true));
         apply_claim(&blocked, Some("full"), None, "u", None, back).unwrap();
@@ -960,13 +966,25 @@ mod tests {
         fs::create_dir_all(&claimed).unwrap();
         fs::write(backfill_state_path(&claimed), b"{ not json").unwrap();
         apply_claim(&claimed, Some("full"), None, "u", None, takeover).unwrap();
-        assert!(load_backfill_state(&claimed).prior_history_unverified);
+        let marked = load_backfill_state(&claimed);
+        assert!(marked.prior_history_unverified);
+        // Until then no day's names go.
+        assert_eq!(marked.names_since(), Some(i64::MAX));
         let before = now();
         clear_prior_history_unverified(&claimed).unwrap();
         let state = load_backfill_state(&claimed);
         let by = state.taken_over.as_ref().map(|(by, _)| by.as_str());
         assert_eq!(by, Some("b|org"));
         assert!(state.taken_over_at() >= Some(before), "{state:?}");
+        assert_eq!(state.names_since(), state.taken_over_at());
+        // A sign-in dated later than the check, as after the clock was set
+        // back, keeps its time.
+        fs::write(backfill_state_path(&claimed), b"{ not json").unwrap();
+        let ahead = Some(("b|org", "2999-01-01T00:00:00Z", true));
+        apply_claim(&claimed, Some("full"), None, "u", None, ahead).unwrap();
+        clear_prior_history_unverified(&claimed).unwrap();
+        let state = load_backfill_state(&claimed);
+        assert_eq!(state.taken_over_at(), Some(32_472_144_000));
 
         // A link to a state that is gone is a damaged state, not a first install.
         let linked = temp_dir("backfill-rebuilt-takeover-linked");

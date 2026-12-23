@@ -263,15 +263,20 @@ pub(super) fn result_key(
 }
 
 impl LineSink<'_> {
+    /// Whether a line's names may be stored under its day. Under a day limit
+    /// the line has to be dated, and on a day the server had begun: a line
+    /// dated after the server's own day comes from a clock that runs ahead,
+    /// and that day may not have begun when labels were still off.
+    pub(super) fn day_known(&self, day: Day, ts: Option<i64>) -> bool {
+        self.names_all_days || (ts.is_some() && self.names_through.is_none_or(|last| day <= last))
+    }
+
     /// Whether a result's names may be stored under its day: its call was made
     /// on that day too, and was read in this pass. Uploads name whole days, so
     /// a name has to belong to the day it is stored under.
     pub(super) fn may_name(&self, day: Day, ts: Option<i64>, call: Option<&OpenCall>) -> bool {
-        // A line dated after the server's own day comes from a clock that runs
-        // ahead: its day may not have begun when labels were still off.
-        let begun = self.names_through.is_none_or(|last| day <= last);
         self.names_all_days
-            || (ts.is_some() && begun && call.is_some_and(|call| call.day == Some(day)))
+            || (self.day_known(day, ts) && call.is_some_and(|call| call.day == Some(day)))
     }
 
     // Filter before either daily totals or session days consume this line.
@@ -431,8 +436,9 @@ impl LineSink<'_> {
         if !self.sink.window.contains(day) {
             return;
         }
-        // Counted on the day it is read, which is not known to be its own.
-        if ts.is_none() && !self.names_all_days {
+        // Counted on the day it is read, which is not known to be its own, or
+        // on a day the server has not begun.
+        if !self.day_known(day, ts) {
             slot.server = None;
             file = None;
         }

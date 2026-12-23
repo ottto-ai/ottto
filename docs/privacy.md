@@ -373,8 +373,11 @@ largest tool only when all its uploaded days qualify. The seven-day and 30-day
 file lists go by name once all their days qualify. Totals of other days, and
 all-time totals, go without names. The daemon then keeps a result's names only
 if it read the tool call in the same pass and both happened on the same UTC
-day, and only for a day the server had already begun, so a Mac clock that
-runs ahead names nothing early. If the server does not say when labels were
+day, and only for a day the server had already begun when the daemon read it.
+Days are told by the Mac's clock. If that clock runs ahead, work done in the
+last minutes of a UTC day, before labels were switched on in those same
+minutes, can be dated on the next day and named when it is first read, or read
+again, after midnight. If the server does not say when labels were
 switched, or its answer is older than one this Mac already had, the upload
 waits. A result read in such a pass after its call goes without names, also
 when labels were never switched.
@@ -387,7 +390,9 @@ only from the day after. If the file is gone completely, or an earlier
 version of the app that does not know this record saved the file in between,
 the daemon cannot tell this from a first install: names from before an
 account change can then go to the current account while readable labels are
-on.
+on. The same holds for account changes made before the version that
+introduced this record, and when the Mac's clock was set back by a day or
+more at the sign-in that changed the account.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks

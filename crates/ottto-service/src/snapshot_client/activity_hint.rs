@@ -76,6 +76,14 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .unwrap_or(0);
     hint.window_labels_on_since = text("window_labels_on_since");
     hint.labels_switched_on_at = LabelsSwitch::read(value.get("labels_switched_on_at"));
+    // An answer whose own time cannot be read cannot be told from an older one.
+    let timed = time::OffsetDateTime::parse(
+        &hint.server_time,
+        &time::format_description::well_known::Rfc3339,
+    );
+    if timed.is_err() {
+        hint.labels_switched_on_at = LabelsSwitch::Unknown;
+    }
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -218,6 +226,10 @@ mod tests {
             value["labels_switched_on_at"] = sent;
             assert_eq!(read(&value), expected, "{value}");
         }
+        // Without a readable time of its own the answer says nothing.
+        value["labels_switched_on_at"] = Value::Null;
+        value["server_time"] = json!("soon");
+        assert_eq!(read(&value), LabelsSwitch::Unknown);
         // A stored hint keeps no switch time: every pass reads its own.
         let stored = serde_json::to_value(decode_activity_hint(value).unwrap()).unwrap();
         assert!(stored.get("labels_switched_on_at").is_none());
