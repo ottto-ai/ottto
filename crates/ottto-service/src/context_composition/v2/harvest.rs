@@ -736,6 +736,13 @@ fn run_if_due(
     )
 }
 
+/// The saved state a pass reads its start from. A link to nothing opens as
+/// "no file", but something was saved here: the reader's one open decides
+/// that, and the start is then unclear.
+pub(super) fn saved_state_for_pass(support_dir: &Path) -> crate::backfill::BackfillState {
+    crate::backfill::load_backfill_state_for_send(support_dir)
+}
+
 pub(super) fn run_for_device(
     home: &Path,
     support_dir: &Path,
@@ -794,9 +801,7 @@ pub(super) fn run_for_device(
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
     let start_destination =
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
-    // A link to nothing opens as "no file", but something was saved here: the
-    // reader's one open decides that, and the start is then unclear.
-    let backfill = crate::backfill::load_backfill_state_for_send(support_dir);
+    let backfill = saved_state_for_pass(support_dir);
     let history = worktrees.history.then_some(&backfill);
     let account = ottto_core::FileAccountStore::default().load().ok();
     let user = account.and_then(|account| account.user).map(|user| user.id);
