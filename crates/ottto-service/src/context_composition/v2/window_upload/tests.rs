@@ -3,6 +3,7 @@ use super::super::aggregate::{self, Sink};
 use super::super::checkpoint::{Checkpoint, Status, StoredParse};
 use super::super::file::Names;
 use super::super::reader::{LineEvent, LineReader};
+use super::FirstRead::Born;
 use super::*;
 use crate::context_counter::Key;
 use serde_json::Value;
@@ -34,7 +35,7 @@ impl Gate {
     }
 }
 
-fn enabled() -> (Index, ParseState) {
+pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
     index.gate.observe(hint("a", 12), 1);
@@ -43,7 +44,7 @@ fn enabled() -> (Index, ParseState) {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(2), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(2)), 1, 100)
         .unwrap();
     (index, state)
 }
@@ -52,6 +53,7 @@ fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
     f(&mut LineSink {
         replay: Default::default(),
         replay_seed: None,
+        history_cutoff: None,
         sink: Sink {
             base: &Default::default(),
             agg: &mut Default::default(),
@@ -151,7 +153,7 @@ fn future_line_then_dated_requests_across_restore() {
         .unwrap();
     request(&mut s, 12);
     request(&mut s, 500);
-    with_sink(|out| out.suspect_request(&mut s, false));
+    with_sink(|out| out.counter(&mut s, false).unwrap().suspect_request());
     let s = save(&mut s, 2, 60);
     let units = &s.counts[0].units;
     assert_eq!(units.len(), 1);
@@ -239,7 +241,7 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
     e.pass(true);
     assert_eq!(e.index.gate.epoch, 1);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert_eq!(
         e.relay.bodies[1]["units"][0]["tools"],
         json!([["visible_tool", 5, 1]])
@@ -296,7 +298,7 @@ fn deferred_read(server_since: &str, confirmed: i64) {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
         .unwrap();
     with_sink(|out| {
         // Each subsequent request must grow to credit the preceding call.
@@ -752,7 +754,7 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
         index.gate = refresh_at(&dir, SOURCE, now, on.clone());
         assert_eq!(index.gate.labels_confirmed_at, Some(now + 1));
         index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
+            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(now)), 1, 100)
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
@@ -821,8 +823,9 @@ fn failed_clock_write_masks_both_products_even_after_a_successful_sample() {
             session: "session".into(),
             ..Default::default()
         };
+        let first = Some(Born(now + 2));
         index
-            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now + 2), 1, 100)
+            .begin_counts(&mut state, Mode::Forward, 0, 30, first, 1, 100)
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
@@ -946,7 +949,7 @@ fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last:
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(born), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
         .unwrap();
     with_sink(|out| {
         for (name, at, input) in [
@@ -998,7 +1001,7 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(now), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(now)), 1, 100)
         .unwrap();
     with_sink(|out| {
         let visible = |at: i64| {
@@ -1013,7 +1016,7 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
 }
 
 #[test]
-fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
+fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_only_the_marker() {
     use super::super::checkpoint::{IO_BYTES, SYNCED_DIRS};
     let now = 1_800_000_000_000_000_000;
     let dir = ScratchDir::new("clock-sync");
@@ -1036,12 +1039,7 @@ fn every_rise_syncs_file_and_directory_and_unchanged_clock_writes_nothing() {
     e.pass(true);
     let mark = saved_mark(&e.dir);
     for _ in 0..3 {
-        let before = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
-        assert_eq!(e.execute(false, Some(true)).0.state_bytes, 0);
-        assert_eq!(
-            super::super::checkpoint::IO_BYTES.with(|io| io.get().1),
-            before
-        );
+        marker::assert_marker_only(&mut e);
         assert_eq!(saved_mark(&e.dir), mark);
     }
 }
@@ -1206,13 +1204,13 @@ fn logout_erases_only_its_destination_through_last_commit() {
 }
 
 #[test]
-fn invalid_unit_held_not_resent_until_build_changes() {
+fn invalid_unit_in_same_shape_waits_for_build_change() {
     let mut receipt = Receipt::default();
     receipt.answer(&[Answer::Invalid], 1, "one");
-    assert!(!receipt.owed(1, "one"));
-    assert!(receipt.owed(1, "two"));
+    assert!(!receipt.owed(1, "one", false));
+    assert!(receipt.owed(1, "two", false));
     receipt.answer(&[Answer::Invalid], 1, "two");
-    assert!(!receipt.owed(1, "two"));
+    assert!(!receipt.owed(1, "two", false));
 }
 
 #[test]
@@ -1222,12 +1220,12 @@ fn split_unit_all_or_nothing() {
         ..Default::default()
     };
     receipt.answer(&[Answer::Accepted], 2, "one");
-    assert!(receipt.owed(3, "one"));
+    assert!(receipt.owed(3, "one", false));
     assert!(answers(&["duplicate".into(), "unexpected".into()], 2).is_none());
-    assert!(receipt.owed(3, "one"));
+    assert!(receipt.owed(3, "one", false));
     assert!(receipt.answer(&[Answer::Accepted, Answer::Accepted], 2, "one"));
-    assert!(!receipt.owed(3, "one"));
-    assert!(receipt.owed(4, "one"));
+    assert!(!receipt.owed(3, "one", false));
+    assert!(receipt.owed(4, "one", false));
 }
 
 #[test]
@@ -1273,7 +1271,17 @@ fn partial_tail_resumes_from_last_newline() {
 
 #[test]
 fn backlog_read_of_closed_day_is_not_late() {
-    let (index, mut s) = counted();
+    let (index, mut s) = enabled();
+    request(&mut s, 10);
+    s.counts[0]
+        .window
+        .as_mut()
+        .unwrap()
+        .measured(crate::context_counter::Usage {
+            input: Some(4),
+            ..Default::default()
+        });
+    let mut s = save(&mut s, 1, 30);
     let mut ack = UploadAck::default();
     let key = format!("a/{}/10", s.counts[0].generation);
     ack.windows.insert(
@@ -1339,8 +1347,8 @@ fn withheld_tools_merge_after_masking() {
 }
 
 use super::super::harvest::SourceStats;
-use super::super::scope::{save_scope, shard_id, GitScopeResolver, Scope};
-use super::super::upload::{UploadReceipt, Uploader};
+use super::super::scope::{save_scope, shard_id, GitScopeResolver, Handed, Scope};
+use super::super::upload::{upload_scope, UploadReceipt, Uploader};
 use crate::test_scratch::ScratchDir;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -1370,14 +1378,16 @@ pub(super) fn before_transport(attempt: u32) {
 
 pub(super) fn body_prepared(run: &Run) {
     if LOGOUT.replace(false) {
-        let ack = receipts(run, SOURCE, SCOPE);
-        assert!(!ack.windows.values().next().unwrap().frozen.is_empty());
+        let (ack, _) = receipts(run, SOURCE, SCOPE);
+        assert!(ack.windows.is_empty());
+        let marker = scope_path(&run.state_dir, SOURCE, SCOPE).with_extension("committed");
+        assert_eq!(read_json::<u64>(&marker).unwrap(), Some(2));
         logout(&run.state_dir);
     }
 }
 
 // Apply the durable logout transition without touching any real account.
-fn logout(dir: &Path) {
+pub(in crate::context_composition::v2) fn logout(dir: &Path) {
     let _guard =
         credential_change(dir, true, false, || Ok(Some("a".into())), ADMISSION_LIMIT).unwrap();
 }
@@ -1452,8 +1462,7 @@ impl Uploader for Relay {
             bytes
         });
         if body.len() > POST_BYTES {
-            let value: Value = serde_json::from_slice(body).unwrap();
-            assert_eq!(value["units"].as_array().unwrap().len(), 1);
+            token_types::check_large_body(body);
         }
         self.last_body = body.to_vec();
         let result = post(&client, "synthetic-relay", body);
@@ -1471,6 +1480,7 @@ struct Example {
     index: Index,
     relay: Relay,
     now: OffsetDateTime,
+    handed: Handed,
 }
 
 fn info() -> ScopeInfo {
@@ -1498,6 +1508,7 @@ impl Example {
             .save_shard(&path, shard_id(KEY), 1, |_, _| {})
             .unwrap();
         save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+        write_json(&path.with_extension("committed"), &1u64).unwrap();
         index.scope_generations.insert(SCOPE.into(), 1);
         index.owed_windows.insert(SCOPE.into());
         let relay = Relay {
@@ -1522,6 +1533,7 @@ impl Example {
             index,
             relay,
             now: OffsetDateTime::from_unix_timestamp(12 * 86400).unwrap(),
+            handed: Handed::default(),
         }
     }
 
@@ -1536,6 +1548,7 @@ impl Example {
 
     fn execute(&mut self, cut: bool, advertised: Option<bool>) -> (SourceStats, bool) {
         let run = Run {
+            roster: None,
             clock: &Default::default(),
             state_dir: self.dir.to_path_buf(),
             now: self.now,
@@ -1568,19 +1581,12 @@ impl Example {
             let scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
                 .unwrap()
                 .unwrap();
-            stats.record_ack(
-                super::super::upload::upload_scope(
-                    &self.dir,
-                    SOURCE,
-                    &scope,
-                    &mut target,
-                    run.now,
-                    aggregate::Window::ending(aggregate::day_of(run.now.date())),
-                )
-                .ack,
-            );
+            let window = aggregate::Window::ending(aggregate::day_of(run.now.date()));
+            let result = upload_scope(&self.dir, SOURCE, &scope, &mut target, run.now, window);
+            stats.record_ack(result.ack);
         }
-        send(&run, SOURCE, &mut self.index, &mut target, &mut stats);
+        let (index, handed) = (&mut self.index, &mut self.handed);
+        send(&run, SOURCE, index, &mut target, handed, &mut stats);
         (stats, target.details_enabled)
     }
 
@@ -1848,7 +1854,7 @@ fn changed_stamp_masks_before_freezing() {
 }
 
 #[test]
-fn retry_resends_identical_pieces() {
+fn retry_resends_identical_rows_with_a_new_revision() {
     let mut e = Example::new(|r| {
         let mut s = rows(3, 5);
         s.windows[0].1[0].1 = Some("bad\nmodel".into());
@@ -1859,9 +1865,9 @@ fn retry_resends_identical_pieces() {
         .push_back(json!({"accepted":true,"results":[]}));
     assert_eq!(e.run(false).windows["nulled"], 1);
     let ack = e.ack();
-    assert!(!ack.windows.values().next().unwrap().answered);
-    assert!(!e.run(false).windows.contains_key("nulled"));
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    assert!(ack.windows.is_empty());
+    assert_eq!(e.run(false).windows["nulled"], 1);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(!e.relay.bodies[1].to_string().contains("bad"));
     assert!(e.ack().windows.values().next().unwrap().frozen.is_empty());
 }
@@ -1876,7 +1882,7 @@ fn owed_unit_retries_with_file_absent() {
     std::fs::remove_file(file).unwrap();
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert_eq!(
         e.relay.bodies[1]["contract"],
         "context_composition_session_days:v2"
@@ -1965,11 +1971,14 @@ fn split_pieces_share_revision_and_resend_whole() {
         assert_eq!(u["piece"], i);
         assert_eq!(u.get("pieces").is_some(), i == 0);
     }
-    assert!(!e.ack().windows.values().next().unwrap().answered);
+    assert!(e.ack().windows.is_empty());
     assert!(e.pass(true));
-    assert_eq!(e.relay.bodies, first);
+    assert_eq!(e.relay.bodies.len(), first.len());
+    for (original, retry) in first.iter().zip(&e.relay.bodies) {
+        marker::assert_retry(original, retry);
+    }
     assert!(!e.pass(true));
-    assert_eq!(e.relay.bodies, first);
+    assert_eq!(e.relay.bodies.len(), first.len());
 }
 
 fn days(r: &mut Record) {
@@ -2160,21 +2169,12 @@ fn piece_over_post_bound_goes_alone() {
 
 #[test]
 fn batch_respects_envelope_commas_and_unit_count() {
-    let mut ack = UploadAck::default();
-    let key = "unit".to_owned();
-    let piece = to_raw_value(&json!({"piece": 0})).unwrap();
-    let pair_bytes = 2 * piece.get().len() + 1;
-    ack.windows.insert(
-        key.clone(),
-        Receipt {
-            frozen: vec![piece],
-            ..Default::default()
-        },
-    );
-    let queue = vec![(key, 0); 2001];
-    assert_eq!(batch(&ack, &queue, 100).len(), 2000);
-    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes).len(), 2);
-    assert_eq!(batch(&ack, &queue, POST_BYTES - pair_bytes + 1).len(), 1);
+    let bytes = to_raw_value(&json!({"piece": 0})).unwrap().get().len();
+    let pair_bytes = 2 * bytes + 1;
+    let lengths = || std::iter::repeat_n(bytes, 2001);
+    assert_eq!(batch(lengths(), 100), 2000);
+    assert_eq!(batch(lengths(), POST_BYTES - pair_bytes), 2);
+    assert_eq!(batch(lengths(), POST_BYTES - pair_bytes + 1), 1);
 }
 
 #[test]
@@ -2192,7 +2192,12 @@ fn model_ids_follow_the_shared_list() {
     }
 }
 
+pub(in crate::context_composition::v2) mod marker;
+pub(in crate::context_composition::v2) mod pieces;
 mod readers;
+mod registration;
+mod shards;
+mod token_types;
 mod vectors;
 mod write_bytes;
 
@@ -2205,6 +2210,7 @@ fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
         .save_shard(&path, shard_id(KEY), 1, |_, _| {})
         .unwrap();
     save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+    assert!(mark_committed(&path, 1, &mut SourceStats::default()));
     e.index.scope_generations.insert(id.into(), 1);
     e.index.owed_windows.insert(id.into());
 }
@@ -2343,7 +2349,7 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
         ..Default::default()
     };
     index
-        .begin_counts(&mut state, Mode::Forward, 0, 42, Some(born), 1, 100)
+        .begin_counts(&mut state, Mode::Forward, 0, 42, Some(Born(born)), 1, 100)
         .unwrap();
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
@@ -2353,8 +2359,9 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
         session: "new".into(),
         ..Default::default()
     };
+    let first = Some(Born(born + 1));
     index
-        .begin_counts(&mut fresh, Mode::Forward, 0, 42, Some(born + 1), 1, 101)
+        .begin_counts(&mut fresh, Mode::Forward, 0, 42, first, 1, 101)
         .unwrap();
     assert_eq!(fresh.counts[0].start, 0);
     assert!(fresh.counts[0].window.is_some());
@@ -2419,11 +2426,35 @@ fn split_timeout_keeps_details_until_complete() {
     e.relay.fail_after = Some(1);
     assert!(e.pass(true));
     assert_eq!(e.relay.bodies.len(), 1);
-    assert!(!e.ack().windows.values().next().unwrap().answered);
+    assert!(e.ack().windows.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+
+    // The next pass starts a fresh revision, even for the first POST
+    // whose pieces reached the server before the timeout.
     e.relay.fail_after = None;
     assert!(e.pass(true));
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
+    let pieces: Vec<_> = e.relay.bodies[1..]
+        .iter()
+        .flat_map(|body| body["units"].as_array().unwrap())
+        .collect();
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces[0]["pieces"], pieces.len());
+    for (i, piece) in pieces.iter().enumerate() {
+        assert_eq!(piece["piece"], i);
+        assert_eq!(piece["revision"], pieces[0]["revision"]);
+    }
+    let ack = e.ack();
+    let receipt = ack.windows.values().next().unwrap();
+    assert!(receipt.answered && receipt.revision == 7);
+    let uploads = &e.relay.compositions;
+    assert!(uploads.last().unwrap().get("sessions_7d").is_some());
+
+    let posts = e.relay.bodies.len();
     assert!(!e.pass(true));
+    let uploads = &e.relay.compositions;
+    assert!(uploads.last().unwrap().get("sessions_7d").is_none());
+    assert_eq!(e.relay.bodies.len(), posts);
 }
 
 #[test]
@@ -2473,43 +2504,82 @@ fn lost_ack_or_changed_mask_uses_higher_revision_without_source() {
 
 #[test]
 fn damaged_later_shard_bounds_mask_retries_without_touching_receipts() {
-    let mut e = Example::new(|_| {});
-    e.relay.status = 500;
-    e.run(false);
-    let path = scope_path(&e.dir, SOURCE, SCOPE);
-    let ack = ack_path(&e.dir, SOURCE, SCOPE);
-    let receipt = std::fs::read(&ack).unwrap();
-    let mut scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
-        .unwrap()
-        .unwrap();
-    let other = (0..100)
-        .map(|i| format!("absent-{i}.jsonl"))
-        .find(|name| shard_id(name) != shard_id(KEY))
-        .unwrap();
-    assert!(!e.dir.join(KEY).exists() && !e.dir.join(&other).exists());
-    let id = shard_id(&other);
-    let (_, state) = counted();
-    scope.files.insert(other, checkpoint(&state));
-    scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
-    save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
-    let manifest = std::fs::read(&path).unwrap();
-    let first = path.with_extension(format!("s{:03}.1.zst", id.min(shard_id(KEY))));
-    let healthy = std::fs::read(&first).unwrap();
-    let last = path.with_extension(format!("s{:03}.1.zst", id.max(shard_id(KEY))));
-    std::fs::write(&last, b"damaged").unwrap();
-    let files = || super::super::scope::scope_files(&path).len();
-    let initial = files();
-    e.relay.live.as_mut().unwrap().labels_on_since = None;
-    for _ in 0..5 {
-        let stats = e.run(false);
-        assert_eq!(stats.windows["scope_failed"], 1);
-        assert_eq!(files(), initial + 1);
-        assert_eq!(std::fs::read(&first).unwrap(), healthy);
-        assert_eq!(std::fs::read(&last).unwrap(), b"damaged");
-        assert_eq!(std::fs::read(&path).unwrap(), manifest);
-        assert_eq!(std::fs::read(&ack).unwrap(), receipt);
-        assert_eq!(e.relay.bodies.len(), 1);
-        assert!(e.index.owed_windows.contains(SCOPE));
+    for existing in [false, true] {
+        let mut e = Example::new(|_| {});
+        e.relay.status = 500;
+        if existing {
+            e.pass(true);
+        } else {
+            e.run(false);
+        }
+        let path = scope_path(&e.dir, SOURCE, SCOPE);
+        let ack = ack_path(&e.dir, SOURCE, SCOPE);
+        let read_receipt = || match fs::read(&ack) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => panic!("{err}"),
+        };
+        let receipt = read_receipt();
+        assert_eq!(receipt.is_some(), existing);
+        let mut scope = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+            .unwrap()
+            .unwrap();
+        let other = (0..100)
+            .map(|i| format!("absent-{i}.jsonl"))
+            .find(|name| shard_id(name) != shard_id(KEY))
+            .unwrap();
+        assert!(!e.dir.join(KEY).exists() && !e.dir.join(&other).exists());
+        let id = shard_id(&other);
+        let (_, state) = counted();
+        scope.files.insert(other, checkpoint(&state));
+        scope.save_shard(&path, id, 1, |_, _| {}).unwrap();
+        save_scope(&path, SOURCE, &scope, &mut 0).unwrap();
+        let first = path.with_extension(format!("s{:03}.1.zst", id.min(shard_id(KEY))));
+        let healthy = std::fs::read(&first).unwrap();
+        let last = path.with_extension(format!("s{:03}.1.zst", id.max(shard_id(KEY))));
+        let original = fs::read(&last).unwrap();
+        fs::write(&last, b"damaged").unwrap();
+        let files = || super::super::scope::scope_files(&path).len();
+        let initial = files();
+        e.relay.live.as_mut().unwrap().labels_on_since = None;
+        let mut published = None;
+        for attempt in 0..5 {
+            let stats = e.run(false);
+            assert_eq!(stats.windows["shard_failed"], 1);
+            assert!(!stats.windows.contains_key("scope_failed"));
+            assert_eq!(files(), initial);
+            assert_eq!(fs::read(&last).unwrap(), b"damaged");
+            assert_eq!(read_receipt(), receipt);
+            assert_eq!(e.relay.bodies.len(), attempt + 2);
+            let units = e.relay.bodies.last().unwrap()["units"].as_array().unwrap();
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0]["names_withheld"], true);
+            assert!(e.index.owed_windows.contains(SCOPE));
+
+            // The healthy mask publishes once. Retries create no extra versions.
+            let current = fs::read(&path).unwrap();
+            assert_eq!(*published.get_or_insert_with(|| current.clone()), current);
+            let saved = super::super::scope::load_scope(&path, SOURCE, SCOPE)
+                .unwrap()
+                .unwrap();
+            let good = id.min(shard_id(KEY));
+            let generation = saved.shards[&good].generation;
+            assert!(generation > 1);
+            assert_ne!(
+                fs::read(path.with_extension(format!("s{good:03}.{generation}.zst"))).unwrap(),
+                healthy
+            );
+            assert_eq!(saved.shards[&id.max(shard_id(KEY))].generation, 1);
+        }
+        e.relay.status = 200;
+        assert_eq!(e.run(false).windows["stored"], 1);
+        assert_eq!(
+            e.index.owed_shards[SCOPE],
+            BTreeSet::from([id.max(shard_id(KEY))])
+        );
+        fs::write(last, original).unwrap();
+        assert_eq!(e.run(false).windows["stored"], 1);
+        assert!(!e.index.owed_windows.contains(SCOPE));
     }
 }
 
@@ -2529,7 +2599,7 @@ fn damaged_scope_does_not_block_healthy_debt_or_prune_receipts() {
     let bytes = std::fs::read(&file).unwrap();
     let stats = e.run(false);
     assert_eq!(stats.windows["scopes_loaded"], 2);
-    assert_eq!(stats.windows["scope_failed"], 1);
+    assert_eq!(stats.windows["shard_failed"], 1);
     assert_eq!(std::fs::read(file).unwrap(), bytes);
     assert_eq!(e.relay.bodies.len(), 1);
     assert_eq!(e.run(false).windows["scopes_loaded"], 1);
@@ -2561,22 +2631,18 @@ fn counted_writes_match_atomic_bytes_on_retry_and_refresh() {
         if pass == 3 {
             e.relay.status = 200;
         }
+        if pass == 1 {
+            marker::assert_marker_only(&mut e);
+            continue;
+        }
         let before = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         let stats = e.execute(false, Some(true)).0;
         let after = super::super::checkpoint::IO_BYTES.with(|io| io.get().1);
         assert_eq!(stats.state_bytes, after - before);
-        if pass == 2 {
-            // The ordinary stale upload rewrites an existing frozen ack.
-            assert_eq!(stats.session_writes.ack_packed, stats.state_bytes);
-            assert!(stats.session_writes.frozen_uncompressed > 0);
-            assert!(stats.session_writes.receipts_uncompressed > 0);
-        }
-        if pass == 1 {
-            assert!(stats.session_days(SOURCE).contains(" feature_bytes=0 "));
-            assert_eq!(stats.state_bytes, 0);
-        } else {
-            assert!(stats.state_bytes > 0);
-        }
+        assert!(stats.state_bytes > 0);
+        assert_eq!(stats.session_writes.frozen_uncompressed, 0);
+        assert_eq!(stats.session_writes.ack_packed > 0, pass == 3);
+        assert_eq!(stats.session_writes.receipts_uncompressed > 0, pass == 3);
     }
     assert!(!e.run(false).windows.contains_key("scopes_loaded"));
 }
@@ -2592,6 +2658,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
     write_json(&path, &e.index).unwrap();
     e.relay.status = 200;
     let mut run = Run {
+        roster: None,
         clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
         now: e.now,
@@ -2611,11 +2678,11 @@ fn fresh_worker_retries_owed_scope_without_source() {
         details_enabled: true,
         names_withheld: false,
     };
-    let stats = run_source(&mut run, SOURCE, &[], Some(target));
+    let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
     assert_eq!(stats.files_read, 0);
     assert_eq!(stats.windows["scopes_loaded"], 1);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0], e.relay.bodies[1]);
+    marker::assert_retry(&e.relay.bodies[0], &e.relay.bodies[1]);
     assert!(read_json::<Index>(&path)
         .unwrap()
         .unwrap()
@@ -2637,14 +2704,20 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     let mut second = cp.parse.counts[0].clone();
     second.destination = "b".into();
     cp.parse.counts.push(second);
+    cp.parse.cache_counted.insert("prior".into());
     scope.save_shard(&path, id, 2, |_, _| {}).unwrap();
     let original = scope.shards.clone();
     let cp = scope.files.get_mut(KEY).unwrap();
     cp.offset = 120;
+    cp.parse.cache_counted.insert("discarded".into());
+    cp.parse
+        .skill_links
+        .insert("call".into(), "Skill/demo".into());
     cp.parse.counts[1].units.get_mut(&10).unwrap().1.head[0] = 4;
     scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
     logout(&e.dir);
     let run = Run {
+        roster: None,
         clock: &Default::default(),
         state_dir: e.dir.to_path_buf(),
         now: e.now,
@@ -2674,6 +2747,8 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
     scope.load_shard(&path, id).unwrap();
     let cp = &scope.files[KEY];
     assert_eq!(cp.offset, 120);
+    assert!(cp.parse.cache_counted.is_empty());
+    assert!(cp.parse.skill_links.is_empty());
     assert_eq!(cp.parse.counts.len(), 1);
     assert_eq!(cp.parse.counts[0].destination, "b");
     assert_eq!(cp.parse.counts[0].units[&10].1.head[0], 1);
@@ -2683,7 +2758,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         .len();
     let counts = serde_json::to_vec(&cp.parse.counts).unwrap().len();
     assert_eq!(stats.session_days(SOURCE), format!(
-        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 counts={{}}"
+        "session_days source=Claude feature_bytes={packed} counts_shared_uncompressed=0 session_shards={packed} frozen_uncompressed=0 receipts_uncompressed=0 install=0 clock=0 state_bytes={packed} counts_all_uncompressed={counts} ack_packed=0 upload_cpu_ms=0 counted_bytes=0 read_cpu_ms_est=0.000 counts={{}}"
     ));
     drop(guard);
     std::fs::remove_file(path.with_extension(format!("s{id:03}.1.zst"))).unwrap();
@@ -2800,10 +2875,10 @@ fn new_local_confirmation_of_same_server_time_permanently_masks_record() {
     );
     index.gate.observe(hint("a", 12), 3);
     assert_eq!(index.gate.current, original.current);
-    assert!(state.counts[0].apply_labels(&index.gate).unwrap());
+    assert!(state.counts[0].apply_labels(&index.gate));
     assert!(state.counts[0].withheld);
     assert_eq!(state.counts[0].labels_confirmed_at, Some(3));
-    assert!(state.counts[0].apply_labels(&original).unwrap());
+    assert!(state.counts[0].apply_labels(&original));
     assert!(state.counts[0].withheld);
 }
 
@@ -2871,11 +2946,11 @@ fn masking_pending_definitions_keeps_sizes_and_loads() {
     index
         .begin_counts(&mut state, Mode::Forward, 90, 120, None, 4, 103)
         .unwrap();
-    state.counts[0]
-        .window
-        .as_mut()
-        .unwrap()
-        .tool_list([("other".into(), 55)]);
+    state.counts[0].window.as_mut().unwrap().listed(
+        aggregate::stable_hash(b"first_private"),
+        "other".into(),
+        25,
+    );
     request(&mut state, 10);
     let state = save(&mut state, 4, 120);
     assert_eq!(
@@ -2912,3 +2987,5 @@ fn failed_presend_hint_cannot_freeze_names_from_the_start_hint() {
         json!([["other", 7, 1]])
     );
 }
+
+mod skills_cache;

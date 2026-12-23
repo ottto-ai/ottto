@@ -1,6 +1,7 @@
 //! Launch demand: which launcher workers a scan candidate or parsed file
 //! asks launch facts for.
 
+use crate::snapshots::sources::with_codec;
 use crate::snapshots::*;
 
 pub(in crate::snapshots) fn launch_workers_for_candidate(
@@ -8,12 +9,9 @@ pub(in crate::snapshots) fn launch_workers_for_candidate(
     candidate: &CandidateFile,
     inventory: Option<&codex_file_join::HeaderInventory>,
 ) -> Vec<String> {
-    if source == SnapshotSource::Codex {
-        if let Some(owner) =
-            inventory.and_then(|inventory| inventory.owner_for_path(&candidate.path))
-        {
-            return vec![owner.to_owned()];
-        }
+    // Only a Codex scan constructs a header inventory.
+    if let Some(owner) = inventory.and_then(|inventory| inventory.owner_for_path(&candidate.path)) {
+        return vec![owner.to_owned()];
     }
     launch_workers_for_path(source, &candidate.path)
 }
@@ -23,7 +21,7 @@ pub(in crate::snapshots) fn launch_workers_for_path(
     source: SnapshotSource,
     path: &Path,
 ) -> Vec<String> {
-    if claude_subagent_has_no_launch_worker(source, path) {
+    if with_codec!(source, S => S::skips_launch_lookup(path)) {
         return Vec::new();
     }
     match source {
@@ -36,25 +34,15 @@ pub(in crate::snapshots) fn launch_workers_for_path(
     }
 }
 
-// Finish-time demand for the parsed file. A Claude subagent carries its
-// parent's `sessionId`, but `into_items` re-keys it from the path before any
-// launch fact lookup, so demanding that parent would only discard the prepared
-// batch for a key no consumer reads.
+// Finish-time demand for the parsed file.
 pub(in crate::snapshots) fn launch_workers_for_parsed(
     source: SnapshotSource,
     parsed_session_id: Option<&str>,
     path: &Path,
 ) -> Vec<String> {
     match parsed_session_id {
-        _ if claude_subagent_has_no_launch_worker(source, path) => Vec::new(),
-        Some(id) if source == SnapshotSource::Codex => vec![resolve_codex_identity(id)],
-        Some(id) => vec![id.to_owned()],
+        _ if with_codec!(source, S => S::skips_launch_lookup(path)) => Vec::new(),
+        Some(id) => with_codec!(source, S => vec![S::launch_worker_id(id)]),
         None => launch_workers_for_path(source, path),
     }
-}
-
-// Same predicate as the `into_items` re-key: the re-keyed id is never a UUID,
-// and launch workers are UUID-only, so no launch event can name this file.
-fn claude_subagent_has_no_launch_worker(source: SnapshotSource, path: &Path) -> bool {
-    source == SnapshotSource::ClaudeCode && claude_subagent_identity(path).is_some()
 }

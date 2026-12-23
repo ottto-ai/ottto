@@ -96,6 +96,11 @@ fn report(source: SnapshotSource, field: &str, value: &str) {
     );
 }
 
+/// No walk is in progress, so a pass that cannot rest starts one.
+pub(crate) fn between_walks(index: &ScanIndex) -> bool {
+    index.traversal.is_none()
+}
+
 /// The health check in the scan refused a rest the gate allowed.
 pub(crate) fn report_health_veto(source: SnapshotSource) {
     report(source, "rest_veto", "health");

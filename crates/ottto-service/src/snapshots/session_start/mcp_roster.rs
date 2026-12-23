@@ -1,6 +1,9 @@
 //! Per-server evidence from the owned transcript. Only the upload policy turns
 //! these local rows into readable labels or groups.
 
+mod notices;
+use notices::Notice;
+
 use super::codex_full_tools::{OpeningTools, Reconcile};
 use super::codex_tokens::{CodexStartTokens, Outcome, Provisional};
 use super::{mcp_roster, str_at, units, SessionStartState, SnapshotSessionStart};
@@ -23,6 +26,8 @@ pub(in crate::snapshots) const MCP_SERVER_TOKENS_VERSION: u64 = 2;
 pub(in crate::snapshots) const MCP_SERVER_FULL_TOKENS_VERSION: u64 = 3;
 pub(in crate::snapshots) const MCP_SERVER_OPEN_TOKENS_VERSION: u64 = 4;
 
+pub(in crate::snapshots) const MCP_SERVER_NOTICES_VERSION: u64 = 5;
+
 /// One decision for the roster tag and its body.
 #[derive(Clone, Copy)]
 pub(in crate::snapshots) enum McpRosterFact {
@@ -30,6 +35,7 @@ pub(in crate::snapshots) enum McpRosterFact {
     V2,
     V3([u8; 32]),
     V4([u8; 32]),
+    V5,
 }
 
 impl McpRosterFact {
@@ -39,6 +45,7 @@ impl McpRosterFact {
             Self::V2 => MCP_SERVER_TOKENS_VERSION,
             Self::V3(_) => MCP_SERVER_FULL_TOKENS_VERSION,
             Self::V4(_) => MCP_SERVER_OPEN_TOKENS_VERSION,
+            Self::V5 => MCP_SERVER_NOTICES_VERSION,
         }
     }
 }
@@ -53,6 +60,10 @@ pub(crate) struct McpServerRow {
     pub(crate) group: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) servers: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) plugin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<&'static str>,
     #[serde(flatten)]
     pub(crate) metrics: Metrics,
 }
@@ -80,6 +91,8 @@ pub(crate) struct Metrics {
     late_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions_chars: Option<u64>,
+    #[serde(flatten)]
+    notice: Notice,
 }
 
 impl Metrics {
@@ -94,6 +107,7 @@ impl Metrics {
             deferred_tokens: _,
             late_count,
             instructions_chars,
+            notice: _,
         } = *self;
         [
             full_count,
@@ -117,6 +131,7 @@ impl Metrics {
             deferred_tokens: None,
             late_count,
             instructions_chars,
+            notice: Notice::default(),
         }
     }
 
@@ -146,7 +161,8 @@ impl Metrics {
             self.full_chars
                 .unwrap_or(0)
                 .saturating_add(self.deferred_chars.unwrap_or(0))
-                .saturating_add(self.instructions_chars.unwrap_or(0)),
+                .saturating_add(self.instructions_chars.unwrap_or(0))
+                .saturating_add(self.notice.notice_chars.unwrap_or(0)),
             self.late_count.unwrap_or(0),
         )
     }
@@ -167,7 +183,9 @@ impl Metrics {
         } else {
             None
         };
+        let notice = self.notice.grouped(other.notice);
         *self = Self::from_fields(std::array::from_fn(|i| sum(left[i], right[i])));
+        self.notice = notice;
         self.deferred_tokens = tokens;
         self.full_tokens = full_tokens;
     }
@@ -203,6 +221,10 @@ impl LocalRow {
             ..Metrics::default()
         };
         full_count.is_some()
+    }
+
+    fn display_label(&self) -> bool {
+        self.metrics.notice.present() || self.instruction_only()
     }
 
     /// Only an instruction attachment named this row, so a tool segment's
@@ -248,11 +270,14 @@ pub(super) struct McpRoster {
     full_tokens_proven: bool,
     /// Discarded after all fact pages have loaded and the opening is known.
     pending_full_tokens_binding: Option<[u8; 32]>,
+    // Rendered connecting and authentication blocks awaiting request 1.
+    notice_blobs: [Option<(super::ClaudeRequestKey, u64)>; 2],
 }
 
 impl PartialEq for McpRoster {
     fn eq(&self, other: &Self) -> bool {
         (&self.rows, &self.hashes, &self.staged) == (&other.rows, &other.hashes, &other.staged)
+            && self.notice_blobs == other.notice_blobs
             && (self.names_saturated, self.world_tools)
                 == (other.names_saturated, other.world_tools)
     }
@@ -282,13 +307,13 @@ struct StagedName {
     chars: u64,
 }
 
-crate::heap_layout_bound::fields!(McpServerRow; server, group, servers, metrics);
-crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored, opening_tools, full_tokens_proven, pending_full_tokens_binding);
+crate::heap_layout_bound::fields!(McpServerRow; server, group, servers, plugin, origin, metrics);
+crate::heap_layout_bound::fields!(McpRoster; rows, hashes, staged, names_saturated, world_tools, stored, opening_tools, full_tokens_proven, pending_full_tokens_binding, notice_blobs);
 crate::heap_layout_bound::fields!(StagedShape; rows, names, servers_over, names_saturated);
 crate::heap_layout_bound::fields!(StagedRow; name, count, chars);
 crate::heap_layout_bound::fields!(LocalRow; name, metrics);
 crate::heap_layout_bound::fields!(LocalRosterRows; rows, complete);
-crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, full_tokens, deferred_count, deferred_chars, deferred_tokens, late_count, instructions_chars });
+crate::heap_layout_bound::no_heap!(true; Metrics { full_count, full_chars, full_tokens, deferred_count, deferred_chars, deferred_tokens, late_count, instructions_chars, notice });
 crate::heap_layout_bound::no_heap!(true; StagedName { hash, row, chars });
 
 fn hash64(domain: &[u8], bytes: &[u8]) -> u64 {
@@ -333,7 +358,7 @@ fn normalized(name: &str) -> String {
 
 fn row_position(rows: &[LocalRow], name: &str, instruction: bool) -> Option<usize> {
     rows.iter().position(|row| row.name == name).or_else(|| {
-        if name.starts_with('\0') || !instruction && !rows.iter().any(LocalRow::instruction_only) {
+        if name.starts_with('\0') || !instruction && !rows.iter().any(LocalRow::display_label) {
             return None;
         }
         let key = normalized(name);
@@ -341,7 +366,7 @@ fn row_position(rows: &[LocalRow], name: &str, instruction: bool) -> Option<usiz
             return None;
         }
         rows.iter().position(|row| {
-            (instruction || row.instruction_only())
+            (instruction || row.display_label())
                 && !row.name.starts_with('\0')
                 && normalized(&row.name) == key
         })
@@ -519,12 +544,14 @@ impl McpRoster {
         Ok(())
     }
 
-    /// The v1 roster and optional v2 deferred-token section. The roster
+    /// The v1 roster with optional v2 token or v5 notice section. The roster
     /// digest continues to cover this projection, independent of v3 proof.
     fn put_fact(&self, e: &mut Enc<'_>) -> Result<(), Refuse> {
         self.put(e)?;
         if self.has_tokens() {
             self.put_deferred_tokens(e)?;
+        } else if self.has_notices() {
+            self.put_notices(e)?;
         }
         Ok(())
     }
@@ -609,7 +636,7 @@ impl McpRoster {
     fn row(&mut self, name: &str, instruction: bool) -> Option<usize> {
         if let Some(index) = row_position(&self.rows.rows, name, instruction) {
             let row = &mut self.rows.rows[index];
-            if !instruction && row.instruction_only() {
+            if !instruction && row.instruction_only() && !row.metrics.notice.present() {
                 row.name = name.to_owned();
             }
             return Some(index);
@@ -626,12 +653,15 @@ impl McpRoster {
     }
 
     pub(super) fn observe_claude(&mut self, attachment: &Value, opening: bool) {
-        let Some(names) = attachment.get("addedNames").and_then(Value::as_array) else {
-            return;
-        };
+        let names = attachment
+            .get("addedNames")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
         match str_at(attachment, "type") {
             Some("deferred_tools_delta") => {
-                for name in names.iter().filter_map(Value::as_str) {
+                self.observe_notices(attachment, opening);
+                for name in names.filter_map(Value::as_str) {
                     self.note_claude_tool(name, opening);
                 }
             }
@@ -640,7 +670,6 @@ impl McpRoster {
                     return;
                 };
                 for (name, block) in names
-                    .iter()
                     .zip(blocks)
                     .filter_map(|(name, block)| Some((name.as_str()?, block.as_str()?)))
                 {
@@ -735,6 +764,9 @@ impl McpRoster {
     }
 
     pub(super) fn finish_shape(&mut self, measured: bool) {
+        if self.notice_blobs.iter().any(Option::is_some) {
+            self.notice_blobs = [None; 2];
+        }
         let Some(staged) = self.staged.take() else {
             return;
         };
@@ -1180,6 +1212,11 @@ impl McpRoster {
         let instructions_known = attributed.is_some() || instructions_total == Some(0);
         for row in &mut rows.rows {
             let metrics = &mut row.metrics;
+            // Keep the original notice label as a lookup alias through Tail.
+            // Only an opening tool resolves the displayed opening state.
+            if metrics.full_count.unwrap_or(0) > 0 || metrics.deferred_count.unwrap_or(0) > 0 {
+                metrics.notice.loaded();
+            }
             if full_measured {
                 // Past a roster limit a full tool may have been dropped, so a
                 // row without full metrics is unknown there, not 0.
@@ -1265,6 +1302,11 @@ impl LocalRosterRows {
         for row in self.rows {
             if is_named(&row.name) {
                 named.push(McpServerRow {
+                    plugin: row
+                        .name
+                        .strip_prefix("plugin:")
+                        .and_then(crate::mcp_inventory::plugin_origin::plugin_name)
+                        .filter(|name| is_named(name)),
                     server: Some(row.name),
                     metrics: row.metrics,
                     ..Default::default()
@@ -1408,6 +1450,7 @@ impl Durable for McpRoster {
             opening_tools: None,
             full_tokens_proven: false,
             pending_full_tokens_binding: None,
+            notice_blobs: [None; 2],
         };
         roster.stored = roster.digest();
         Ok(roster)
@@ -1531,6 +1574,12 @@ impl SessionStartState {
             McpRosterFact::V3(binding)
         } else if let Some(binding) = self.mcp_open_tokens_binding() {
             McpRosterFact::V4(binding)
+        } else if self
+            .mcp_roster
+            .as_deref()
+            .is_some_and(McpRoster::has_notices)
+        {
+            McpRosterFact::V5
         } else if self.has_mcp_roster_tokens() {
             McpRosterFact::V2
         } else {
@@ -1549,6 +1598,12 @@ impl SessionStartState {
             .ok_or(Refuse::NonEmpty("SessionStartState.mcp_roster"))?;
         match fact {
             McpRosterFact::V1 => roster.put(e),
+            McpRosterFact::V5 => {
+                if roster.has_tokens() {
+                    return Err(Refuse::NonEmpty("McpRoster.deferred_tokens"));
+                }
+                roster.put_fact(e)
+            }
             McpRosterFact::V2 => {
                 roster.put(e)?;
                 roster.put_deferred_tokens(e)
@@ -1597,6 +1652,7 @@ impl SessionStartState {
     ) -> Result<(), Corrupt> {
         let roster = match version {
             1 => McpRoster::take_fact(d, false)?,
+            MCP_SERVER_NOTICES_VERSION => McpRoster::take_notices(d)?,
             MCP_SERVER_TOKENS_VERSION => McpRoster::take_fact(d, true)?,
             MCP_SERVER_FULL_TOKENS_VERSION => McpRoster::take_full_fact(d, false)?,
             MCP_SERVER_OPEN_TOKENS_VERSION => McpRoster::take_full_fact(d, true)?,
@@ -1619,10 +1675,16 @@ impl SnapshotSessionStart {
                 let rows = local.into_wire();
                 self.start_mcp_servers = (complete || !rows.is_empty()).then_some(rows);
             }
-            self.start_mcp_servers_method = self
-                .start_mcp_servers
-                .is_some()
-                .then_some(mcp_roster::METHOD);
+            self.start_mcp_servers_method = self.start_mcp_servers.as_ref().map(|rows| {
+                if rows
+                    .iter()
+                    .any(|row| row.plugin.is_some() || row.metrics.notice.present())
+                {
+                    "mcp_servers_v2"
+                } else {
+                    mcp_roster::METHOD
+                }
+            });
             false
         } else {
             let local_present = !local.is_empty() || local.complete;

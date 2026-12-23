@@ -92,6 +92,25 @@ fn a_replayed_block_is_counted_once_in_any_split() {
 }
 
 #[test]
+fn replayed_rendering_keeps_its_weight_and_file_order_across_cuts() {
+    let records = [
+        reply(1, 180),
+        json!({"type":"attachment","timestamp":at(1),
+            "attachment":{"type":"environment","content":"x"},
+            "rendered":[{"content":"visible"}]}),
+        reply(2, 1),
+        json!({"type":"attachment","timestamp":at(181),
+            "attachment":{"type":"hook_cancelled","command":"stop"}}),
+        reply(3, 181),
+    ];
+    let (whole, pieces) = counts("composition-replay-rendered", &records);
+    assert_eq!(whole.stats.replay_suspect_requests, 1);
+    assert!(pieces.iter().all(|count| *count == 1));
+    assert_eq!(whole.stats.classifier_skipped, 1);
+    assert_eq!(total_tokens(&whole.agg), 2);
+}
+
+#[test]
 fn a_read_starting_inside_a_long_block_counts_a_lower_bound() {
     // Replayed turns of about 2 KB each: a read that starts after the second
     // of them sees only replayed times in the tail before it, so the third is

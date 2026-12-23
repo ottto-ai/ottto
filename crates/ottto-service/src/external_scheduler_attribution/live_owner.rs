@@ -1,5 +1,5 @@
-//! Live proof that a provider session belongs to a launchd job. A stopped
-//! timer may leave a helper in its coalitions after its process tree is gone.
+//! Live proof that a provider session belongs to a launchd job. A timer's
+//! helper may stay in its coalitions after leaving the job's process tree.
 //! The detached check uses separate bounded process and timer lookups.
 //!
 //! Claude Code opens and closes its transcript on every write, so an open-file
@@ -117,7 +117,14 @@ pub(super) struct OwnerQuery<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct RunningJob {
     pid: u32,
-    started_unix_seconds: u64,
+    started_unix_micros: u64,
+}
+
+fn started_unix_micros(record: &ProcessRecord) -> Option<u64> {
+    record
+        .started_unix_seconds
+        .checked_mul(1_000_000)?
+        .checked_add(record.started_us)
 }
 
 impl RunningJob {
@@ -125,19 +132,27 @@ impl RunningJob {
         let record = host.process(pid)?;
         (record.parent == LAUNCHD_PID).then_some(Self {
             pid,
-            started_unix_seconds: record.started_unix_seconds,
+            started_unix_micros: started_unix_micros(&record)?,
         })
     }
 
     /// Whether `record` is still the job's own process, not a later process
     /// that reused its pid.
     fn is_own_process(&self, record: &ProcessRecord) -> bool {
-        record.started_unix_seconds == self.started_unix_seconds && record.parent == LAUNCHD_PID
+        started_unix_micros(record) == Some(self.started_unix_micros)
+            && record.parent == LAUNCHD_PID
     }
 
     fn still_runs(&self, host: &impl ProcessHost) -> bool {
         host.process(self.pid)
             .is_some_and(|record| self.is_own_process(&record))
+    }
+
+    pub(super) fn matches_reported_pid(&self, host: &impl ProcessHost, pid: u32) -> bool {
+        self.pid == pid
+            && host
+                .process(pid)
+                .is_some_and(|record| self.is_own_process(&record) && record.uid == host.user_id())
     }
 }
 
@@ -229,6 +244,12 @@ struct TreeOpenFiles {
     complete: bool,
 }
 
+#[derive(Default)]
+pub(super) struct DetachedCandidates<'a> {
+    pub(super) eligible: BTreeMap<&'a str, Option<RunningJob>>,
+    pub(super) running_pids: BTreeSet<u32>,
+}
+
 /// Process facts gathered once per scan and shared by every session in it.
 #[derive(Default)]
 pub(super) struct LiveScan {
@@ -291,19 +312,33 @@ impl LiveScan {
         }
     }
 
-    pub(super) fn detached_candidates<'a>(&self, labels: &[&'a str]) -> Vec<&'a str> {
+    pub(super) fn detached_candidates<'a>(
+        &self,
+        labels: &[&'a str],
+        requires_open_file_walk: bool,
+    ) -> DetachedCandidates<'a> {
+        let mut candidates = DetachedCandidates::default();
         if labels.iter().any(|&label| {
             self.job_open_files
                 .get(label)
                 .is_some_and(|files| !files.complete)
         }) {
-            return Vec::new();
+            return candidates;
         }
-        labels
-            .iter()
-            .copied()
-            .filter(|&label| matches!(self.jobs.get(label), Some(None)))
-            .collect()
+        for &label in labels {
+            let Some(&job) = self.jobs.get(label) else {
+                continue;
+            };
+            if let Some(running) = job {
+                // Even a skipped job can contradict detached ancestry.
+                candidates.running_pids.insert(running.pid);
+                if requires_open_file_walk && !self.job_open_files.contains_key(label) {
+                    continue;
+                }
+            }
+            candidates.eligible.insert(label, job);
+        }
+        candidates
     }
 
     pub(super) fn claude_owner(
@@ -356,7 +391,7 @@ impl LiveScan {
         }
         jobs.iter()
             .filter(|(_, job)| {
-                job.started_unix_seconds <= record.started_unix_seconds
+                job.started_unix_micros / 1_000_000 <= record.started_unix_seconds
                     && ancestors
                         .get(&job.pid)
                         .is_some_and(|ancestor| job.is_own_process(ancestor))
@@ -442,12 +477,17 @@ fn ancestors(
 /// A timer can start a terminal server that later accepts interactive
 /// commands. Those sessions inherit both coalitions too. Decline any live
 /// chain containing a terminal or missing a link back to launchd.
-pub(super) fn detached_chain(host: &impl ProcessHost, pid: u32, owner: ProcessRecord) -> bool {
+pub(super) fn detached_chain(
+    host: &impl ProcessHost,
+    pid: u32,
+    owner: ProcessRecord,
+) -> Option<BTreeMap<u32, ProcessRecord>> {
     let chain = ancestors(host, pid, owner);
-    chain
+    (chain
         .values()
         .all(|p| !p.terminal && p.uid == host.user_id())
-        && chain.values().any(|p| p.parent == LAUNCHD_PID)
+        && chain.values().any(|p| p.parent == LAUNCHD_PID))
+    .then_some(chain)
 }
 
 /// Open files across a running job's process tree. The root must still be the
@@ -907,7 +947,7 @@ mod native {
 
 crate::heap_layout_bound::fields!(LiveScan; jobs, rollouts, claude_registries, job_open_files, counts);
 
-crate::heap_layout_bound::fields!(RunningJob; pid, started_unix_seconds);
+crate::heap_layout_bound::fields!(RunningJob; pid, started_unix_micros);
 
 crate::heap_layout_bound::fields!(ProcessRecord; parent, started_unix_seconds, started_us, terminal, uid);
 
@@ -931,6 +971,7 @@ mod tests {
         listing: Option<&'static str>,
         jobs: BTreeMap<String, u32>,
         reports: BTreeMap<String, String>,
+        pid_report_after_timer: Option<String>,
         processes: RefCell<BTreeMap<u32, ProcessRecord>>,
         /// Once a pid has been read this many times, it reads as the given
         /// record from then on (`None`: exited), mid-call if need be.
@@ -979,15 +1020,22 @@ mod tests {
             }
         }
         fn launchctl_print(&self, target: &str) -> Option<String> {
-            self.calls.borrow_mut().push(if target.starts_with("pid/") {
-                "pid-report"
+            let mut calls = self.calls.borrow_mut();
+            if target.starts_with("pid/") {
+                calls.push("pid-report");
+                if let Some(body) = &self.pid_report_after_timer
+                    && calls.contains(&"timer-report")
+                {
+                    return Some(body.clone());
+                }
             } else {
-                "timer-report"
-            });
+                calls.push("timer-report");
+            }
             self.reports.get(target).cloned()
         }
 
         fn rollout_processes(&self) -> detached::Rollouts {
+            self.calls.borrow_mut().push("rollout-processes");
             let mut out = detached::Rollouts::new();
             for (&pid, paths) in &self.open_files {
                 for path in paths {
@@ -1586,8 +1634,10 @@ mod tests {
         inventory.definitions[1].provider_source = Some(SnapshotSource::Pi);
         let proven = Mutex::new(ProvenOwners::default());
         let session = session(SnapshotSource::Codex, "rollout", &rollout);
-        let labels = inventory.live_owner_labels(&session, &host, &proven, SystemTime::now());
+        let labels =
+            inventory.live_owner_labels_for_mode(&session, true, &host, &proven, SystemTime::now());
         assert_eq!(labels.len(), 2);
+        assert!(!host.calls().contains(&"rollout-processes"));
         assert!(inventory
             .correlate_with_live_labels(session, &labels)
             .is_none());
@@ -1723,6 +1773,209 @@ mod tests {
             report(&target, JOB, 42).replace("run interval", "other"),
         );
         assert_eq!(check(&host, SnapshotSource::Codex, born), None);
+    }
+
+    /// [behaviour] Open-file proof needs a completed tree walk for a running timer.
+    #[test]
+    fn unwalked_running_timer_is_excluded_when_a_tree_walk_is_required() {
+        let host = job_tree();
+        let mut scan = LiveScan::default();
+        let labels = [JOB, OTHER_JOB];
+        scan.record_jobs(vec![
+            (JOB.to_string(), RunningJob::anchor(&host, 500)),
+            (OTHER_JOB.to_string(), None),
+        ]);
+        let candidates = scan.detached_candidates(&labels, true);
+        assert!(!candidates.eligible.contains_key(JOB));
+        assert!(candidates.eligible.contains_key(OTHER_JOB));
+        assert!(candidates.running_pids.contains(&500));
+        assert!(scan.detached_candidates(&labels, false).eligible[JOB].is_some());
+    }
+
+    /// [regress] A reparented helper can outlive its link to a running launcher.
+    #[test]
+    fn detached_owner_can_match_a_timer_whose_launcher_is_still_running() {
+        let start = 946684800;
+        let witness = process_start_witness(start).expect("process start");
+        let fixture = ClaudeFixture::new("detached", &[(700, &witness)]);
+        let path = fs::canonicalize(&fixture.transcript).expect("canonical path");
+        let target = format!("gui/{USER}/{JOB}");
+        let stopped = report(&target, JOB, 42);
+        let running = stopped.replace("state = not running", "state = running\n\tpid = 500");
+        let mut host = FakeHost {
+            listing: Some(LIST),
+            reports: BTreeMap::from([
+                (target.clone(), running.clone()),
+                ("pid/700".into(), report("pid/700", JOB, 42)),
+            ]),
+            open_files: BTreeMap::from([(700, vec![path.clone()])]),
+            ..FakeHost::default()
+        };
+        host.set(500, record(1, start - 1));
+        host.set(700, record(1, start));
+        let check = |host: &FakeHost, source| {
+            host.calls.borrow_mut().clear();
+            host.reads.borrow_mut().clear();
+            let inventory = scan_inventory(source, &[JOB, OTHER_JOB]);
+            let mut session = session(source, "detached", &path);
+            session.source_started_at = Some("2000-01-01T00:00:01Z");
+            inventory.live_owner_labels_for_mode(
+                &session,
+                true,
+                host,
+                &Mutex::default(),
+                SystemTime::now(),
+            )
+        };
+        for source in [SnapshotSource::Codex, SnapshotSource::ClaudeCode] {
+            assert_eq!(check(&host, source), BTreeSet::from([JOB.to_string()]));
+        }
+
+        for body in [
+            stopped,
+            running.replace("state = running", "state = waiting"),
+            running.replace("state = running", "state = running\n\tstate = running"),
+            running.replace("\tpid = 500\n", ""),
+            running.replace("pid = 500", "pid = 700"),
+            running.replace("pid = 500", "pid = 500\n\tpid = 500"),
+            running.replace("ID = 42", "ID = 44"),
+            running.replace("ID = 43", "ID = 45"),
+            running.replace(&format!("name = {JOB}"), &format!("name = {OTHER_JOB}")),
+        ] {
+            host.reports.insert(target.clone(), body);
+            assert!(check(&host, SnapshotSource::Codex).is_empty());
+        }
+        host.reports.insert(target, running);
+        host.listing = None;
+        assert!(check(&host, SnapshotSource::Codex).is_empty());
+        host.listing = Some(LIST);
+        host.pid_report_after_timer = Some(report("pid/700", JOB, 44));
+        assert!(check(&host, SnapshotSource::Codex).is_empty());
+        host.pid_report_after_timer = None;
+
+        // The initial anchor and ordinary ancestry check see the launcher.
+        // The fresh running-timer check sees it gone or replaced.
+        for replacement in [
+            None,
+            Some(ProcessRecord {
+                started_us: 1,
+                ..record(1, start - 1)
+            }),
+        ] {
+            host.replaced.insert(500, (2, replacement));
+            assert!(check(&host, SnapshotSource::ClaudeCode).is_empty());
+            assert!(host.calls().contains(&"timer-report"));
+        }
+        host.replaced.clear();
+
+        host.cut_short_children.insert(500);
+        assert!(check(&host, SnapshotSource::Codex).is_empty());
+        assert!(!host.calls().contains(&"rollout-processes"));
+        assert!(!host.calls().contains(&"pid-report"));
+        host.cut_short_children.clear();
+
+        host.set(700, record(600, start));
+        assert!(check(&host, SnapshotSource::Codex).is_empty());
+        assert!(!host.calls().contains(&"pid-report"));
+
+        host.set(700, record(500, start));
+        // The tree listing missed the writer, but its live chain still
+        // reaches the launcher, so the coalition fallback cannot claim it.
+        assert!(check(&host, SnapshotSource::Codex).is_empty());
+        assert!(host.calls().contains(&"pid-report"));
+        assert!(!host.calls().contains(&"timer-report"));
+
+        host.children.insert(500, vec![700]);
+        assert_eq!(
+            check(&host, SnapshotSource::Codex),
+            BTreeSet::from([JOB.to_string()])
+        );
+        assert!(!host.calls().contains(&"rollout-processes"));
+        assert!(!host.calls().contains(&"pid-report"));
+    }
+
+    fn running_timer_reports() -> BTreeMap<String, String> {
+        let target = format!("gui/{USER}/{JOB}");
+        let timer =
+            report(&target, JOB, 42).replace("state = not running", "state = running\n\tpid = 500");
+        BTreeMap::from([
+            (target, timer),
+            ("pid/700".into(), report("pid/700", JOB, 42)),
+        ])
+    }
+
+    /// [regress] A cached tree miss cannot hide ancestry under a different candidate.
+    #[test]
+    fn detached_proof_declines_another_running_candidates_descendant() {
+        let fixture = ClaudeFixture::new("rollout", &[]);
+        let path = fs::canonicalize(&fixture.transcript).expect("canonical path");
+        let inventory = scan_inventory(SnapshotSource::Codex, &[JOB, OTHER_JOB]);
+        let proven = Mutex::new(ProvenOwners::default());
+        let session = session(SnapshotSource::Codex, "rollout", &path);
+        let mut host = FakeHost {
+            listing: Some(
+                "PID\tStatus\tLabel\n42\t0\tcom.example.agent\n\
+                500\t0\tcom.example.scheduled\n800\t0\tcom.example.other\n",
+            ),
+            reports: running_timer_reports(),
+            ..FakeHost::default()
+        };
+        host.set(500, record(1, JOB_STARTED));
+        host.set(800, record(1, JOB_STARTED));
+        assert!(inventory
+            .live_owner_labels(&session, &host, &proven, SystemTime::now())
+            .is_empty());
+
+        host.set(700, record(800, OWNER_STARTED));
+        host.children.insert(800, vec![700]);
+        host.open_files.insert(700, vec![path.clone()]);
+        assert!(inventory
+            .live_owner_labels_for_mode(&session, true, &host, &proven, SystemTime::now())
+            .is_empty());
+        assert!(!host.calls().contains(&"timer-report"));
+
+        let next_scan = scan_inventory(SnapshotSource::Codex, &[JOB, OTHER_JOB]);
+        assert_eq!(
+            next_scan.live_owner_labels_for_mode(&session, true, &host, &proven, SystemTime::now()),
+            BTreeSet::from([OTHER_JOB.to_string()])
+        );
+    }
+
+    /// [regress] A second writer can arrive after the scan caches its rollout listing.
+    #[test]
+    fn running_timer_rechecks_unique_writer_after_cached_rollout_listing() {
+        let fixture = ClaudeFixture::new("rollout", &[]);
+        let path = fs::canonicalize(&fixture.transcript).expect("canonical path");
+        let inventory = scan_inventory(SnapshotSource::Codex, &[JOB]);
+        let proven = Mutex::new(ProvenOwners::default());
+        let session = session(SnapshotSource::Codex, "rollout", &path);
+        let mut host = FakeHost {
+            listing: Some(LIST),
+            open_files: BTreeMap::from([(700, vec![path.clone()])]),
+            ..FakeHost::default()
+        };
+        host.set(500, record(1, JOB_STARTED));
+        host.set(700, record(1, OWNER_STARTED));
+        let check = |host: &FakeHost| {
+            inventory.live_owner_labels_for_mode(&session, true, host, &proven, SystemTime::now())
+        };
+        assert!(check(&host).is_empty());
+        assert!(host.calls().contains(&"rollout-processes"));
+
+        host.calls.borrow_mut().clear();
+        host.reports = running_timer_reports();
+        host.set(701, record(1, OWNER_STARTED));
+        host.open_files.insert(701, vec![path.clone()]);
+        assert!(check(&host).is_empty());
+        assert!(host.calls().contains(&"rollout-processes"));
+        assert!(proven
+            .lock()
+            .expect("proven owners")
+            .labels(SnapshotSource::Codex, "rollout")
+            .is_empty());
+
+        host.open_files.remove(&701);
+        assert_eq!(check(&host), BTreeSet::from([JOB.to_string()]));
     }
 
     /// [behaviour] A process reading the transcript does not prove a live owner.

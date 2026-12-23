@@ -619,6 +619,7 @@ fn carry_runtime(from: &ScanIndex, into: &mut ScanIndex) {
     into.first_read_tier_cutoff = from.first_read_tier_cutoff;
     into.backfill_cutoff_nanos = from.backfill_cutoff_nanos;
     into.claude_history_emission = from.claude_history_emission.clone();
+    into.admission = from.admission.clone();
     into.withheld_memo = from.withheld_memo.clone();
 }
 

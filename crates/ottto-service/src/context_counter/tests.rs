@@ -19,11 +19,27 @@ enum Event {
     Reply(Option<i64>, Option<Box<str>>),
     SuspectRequest,
     Measured(Option<u64>, Option<u64>, Option<u64>),
+    /// The four input token types, then output and thinking.
+    Charged(InputTypes, Option<u64>, Option<u64>),
     Entered(Key, u64),
+    EnteredWeighted(Key, u64, u64),
     ReplyItem(Key, u64),
     ToolResult(Vec<(Key, u64)>, Status, Option<u64>, bool, u64),
     Compacted(Option<u64>, Option<i64>),
     Close,
+}
+
+impl Window {
+    // The shared counter fixtures supply displayed names and size fragments.
+    pub(crate) fn tool_list(&mut self, list: impl IntoIterator<Item = (Box<str>, u64)>) {
+        let mut named = DaySums::default();
+        for (name, size) in list {
+            bump(&mut named.tool(&name).1, size);
+        }
+        for (name, size, _) in named.tools {
+            self.listed(crate::start_token_meter::fnv1a(name.as_bytes()), name, size);
+        }
+    }
 }
 
 fn apply(w: &mut Window, event: &Event) {
@@ -35,10 +51,20 @@ fn apply(w: &mut Window, event: &Event) {
         Event::SuspectRequest => w.suspect_request(),
         Event::Measured(input, output, thinking) => w.measured(Usage {
             input: *input,
+            types: None,
+            output: *output,
+            thinking: *thinking,
+        }),
+        Event::Charged(types, output, thinking) => w.measured(Usage {
+            input: None,
+            types: Some(*types),
             output: *output,
             thinking: *thinking,
         }),
         Event::Entered(key, length) => w.entered(key.clone(), *length),
+        Event::EnteredWeighted(key, length, weight) => {
+            w.entered_weighted(key.clone(), *length, *weight)
+        }
         Event::ReplyItem(key, length) => w.reply_item(key.clone(), *length),
         Event::ToolResult(shares, status, hidden, whole, images) => w.tool_result(
             shares.iter().cloned(),
@@ -64,6 +90,8 @@ enum Mode {
     /// What was credited is taken after every event, as a pass boundary does.
     DrainedEachEvent,
     IdleAndSavedEachEvent,
+    /// Roll credited sums into a separate generation and resume the open window.
+    RolledAndSavedEachEvent,
 }
 
 fn replay(events: &[Event], mode: Mode) -> Vec<DaySums> {
@@ -83,18 +111,19 @@ fn replay(events: &[Event], mode: Mode) -> Vec<DaySums> {
         if let Event::LimitDay(day) = event {
             limit = limit.max(Some(*day));
         }
-        if mode == Mode::IdleAndSavedEachEvent {
+        let roll = mode == Mode::RolledAndSavedEachEvent;
+        if mode == Mode::IdleAndSavedEachEvent || roll {
             w.idle();
         }
-        if matches!(mode, Mode::SavedEachEvent | Mode::IdleAndSavedEachEvent) {
+        if mode == Mode::DrainedEachEvent || roll {
+            take_into(&mut w, &mut days);
+        }
+        if matches!(mode, Mode::SavedEachEvent | Mode::IdleAndSavedEachEvent) || roll {
             w = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
             // The reader supplies the limit on each read. It isn't saved in the window.
             if let Some(day) = limit {
                 w.limit_day(day);
             }
-        }
-        if mode == Mode::DrainedEachEvent {
-            take_into(&mut w, &mut days);
         }
     }
     take_into(&mut w, &mut days);
@@ -140,6 +169,20 @@ fn units(days: &[DaySums]) -> Value {
         .collect()
 }
 
+/// Each day's tokens by type: window, key, model, then cache read, cache
+/// write (1 hour), cache write (5 minutes), input and output.
+fn types(days: &[DaySums]) -> Value {
+    days.iter()
+        .map(|day| {
+            let mut rows: Vec<_> = (day.types.iter())
+                .flat_map(|(window, rows)| rows.iter().map(move |(k, m, c)| (window, k, m, c)))
+                .collect();
+            rows.sort();
+            json!({ "day": day_text(day.day), "counted": day.counted_by_type(), "rows": rows })
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 struct Case {
     format: u32,
@@ -154,7 +197,7 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
         env!("CARGO_MANIFEST_DIR"),
         "/fixtures/context_counter/cases"
     );
-    let mut seen = 0;
+    let (mut seen, mut typed) = (0, 0);
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
         let case: Case = serde_json::from_slice(&std::fs::read(&path).unwrap())
@@ -171,24 +214,30 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
             Mode::SavedEachEvent,
             Mode::DrainedEachEvent,
             Mode::IdleAndSavedEachEvent,
+            Mode::RolledAndSavedEachEvent,
         ] {
-            assert_eq!(
-                units(&replay(&case.events, mode)),
-                case.expect["units"],
-                "{}",
-                path.display()
-            );
+            let days = replay(&case.events, mode);
+            // A case states its units, its tokens by type, or both.
+            if let Some(expect) = case.expect.get("units") {
+                assert_eq!(units(&days), *expect, "{}", path.display());
+            }
+            if let Some(expect) = case.expect.get("types") {
+                assert_eq!(types(&days), *expect, "{}", path.display());
+                typed += 1;
+            }
         }
         seen += 1;
     }
-    assert!(seen >= 12);
+    assert!(seen >= 14 && typed >= 5);
 }
 
 /// Paths in `source` (comments skipped) that start outside std, serde and
-/// the module itself: imports, re-exports and fully written paths.
+/// the module itself: imports, re-exports and fully written paths. `order`
+/// is the module's own file.
 fn outside_paths(source: &str) -> Vec<String> {
-    const ROOTS: [&str; 12] = [
+    const ROOTS: [&str; 13] = [
         "std", "serde", "u8", "u16", "u32", "u64", "u128", "usize", "i32", "i64", "str", "bool",
+        "order",
     ];
     let mut found = Vec::new();
     for line in source.lines().map(str::trim_start) {
@@ -199,7 +248,8 @@ fn outside_paths(source: &str) -> Vec<String> {
             .trim_start_matches("pub(crate) ")
             .trim_start_matches("pub ");
         if let Some(path) = words.strip_prefix("use ") {
-            if !path.starts_with("std::") && !path.starts_with("serde::") {
+            let own = path.starts_with("order::");
+            if !path.starts_with("std::") && !path.starts_with("serde::") && !own {
                 found.push(line.to_string());
             }
         }
@@ -226,6 +276,12 @@ fn outside_paths(source: &str) -> Vec<String> {
 fn only_std_and_serde() {
     let source = include_str!("../context_counter.rs");
     assert_eq!(outside_paths(source), Vec::<String>::new());
+    // The order's own tests sit below its code and use the test crates.
+    let order = include_str!("order.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    assert_eq!(outside_paths(order), Vec::<String>::new());
     for outside in [
         "use crate::upload_policy;",
         "pub(crate) use serde_json::Value;",
@@ -427,6 +483,254 @@ fn zero_length_shares_of_two_keys_go_to_the_first_and_are_not_exact() {
     assert_eq!((a[TOKENS], a[EXACT]), (12, 0));
 }
 
+fn opened_window() -> Window {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    apply(&mut w, &Event::Measured(Some(100), Some(0), None));
+    w
+}
+
+#[test]
+fn naming_the_first_share_preserves_checkpoint_and_wire_bytes() {
+    let run = |call| {
+        let mut w = opened_window();
+        w.entered(Key::part("earlier"), 5);
+        let shares = [(Key::part("a"), 10), (Key::part("b"), 15)];
+        w.tool_result_keyed(call, shares, CallStatus::Failed, Some(7), false, 2);
+        let saved = serde_json::to_vec(&w).unwrap();
+        let mut w: Window = serde_json::from_slice(&saved).unwrap();
+        w.reply_starts(None, None);
+        apply(&mut w, &Event::Measured(Some(160), None, None));
+        let wire = serde_json::to_vec(&w.drain()[0].wire_rows()).unwrap();
+        (saved, wire)
+    };
+    assert_eq!(run(Some(Key::part("a"))), run(None));
+}
+
+#[test]
+fn separate_call_key_keeps_growth_exact_across_save_and_drain() {
+    let run = |call: Option<Key>| {
+        let mut w = opened_window();
+        let mut day = w.drain().remove(0);
+        for (length, status) in [(10, CallStatus::Failed), (20, CallStatus::Unknown)] {
+            let shares = [(Key::part("growth"), length)];
+            w.tool_result_keyed(call.clone(), shares, status, Some(7), false, 1);
+        }
+        w.idle();
+        assert!(w.drain().is_empty());
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        if let Some(key) = call {
+            let row = w.rows.iter().find(|row| row.k == key).unwrap();
+            assert_eq!(row.split, [None; 4]);
+            assert_eq!(row.held, [2, 1, 2, 14, 1, 2]);
+        }
+        w.reply_starts(None, None);
+        day.merge(&w.drain().remove(0));
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        apply(&mut w, &Event::Measured(Some(150), Some(0), None));
+        w.reply_starts(None, None);
+        apply(&mut w, &Event::Measured(Some(150), None, None));
+        w.close();
+        day.merge(&w.drain().remove(0));
+        day
+    };
+    let mut keyed = run(Some(Key::part("call")));
+    let plain = run(None);
+    assert_eq!(keyed.head, plain.head);
+    assert_eq!(
+        *keyed.cells(1, &Key::part("call"), &None),
+        [2, 0, 0, 0, 1, 2, 14, 1, 2, 0, 2]
+    );
+    assert_eq!(
+        *keyed.cells(1, &Key::part("growth"), &None),
+        [0, 50, 30, 50, 0, 0, 0, 0, 0, 50, 0]
+    );
+    let merged = keyed.renamed(
+        |key| match key.0.as_ref() {
+            "call" => Key::part("growth"),
+            _ => key.clone(),
+        },
+        |name| name.into(),
+    );
+    assert_eq!(merged, plain);
+}
+
+#[test]
+fn close_credits_an_uncarried_call_without_a_length_or_first_request() {
+    let mut w = opened_window();
+    w.tool_result_keyed(
+        Some(Key::part("call")),
+        [(Key::part("growth"), 12)],
+        CallStatus::Failed,
+        None,
+        false,
+        0,
+    );
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(
+        *day.cells(1, &Key::part("call"), &None),
+        [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(day.cells(1, &Key::part("growth"), &None)[LENGTH], 12);
+    assert!(w.drain().is_empty());
+}
+
+#[test]
+fn delayed_usage_consumes_only_the_frozen_weight() {
+    let mut w = opened_window();
+    let a = Key::part("a");
+    let b = Key::part("b");
+    w.entered_weighted(a.clone(), 10, 40);
+    w.entered(b.clone(), 10);
+    w.reply_starts(None, None);
+    w.entered(a.clone(), 10);
+    w.idle();
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    apply(&mut w, &Event::Measured(Some(150), Some(0), None));
+    let mut first = w.drain().remove(0);
+    assert_eq!(first.cells(1, &a, &None)[TOKENS], 40);
+    assert_eq!(first.cells(1, &b, &None)[TOKENS], 10);
+
+    w.entered(b.clone(), 10);
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(170), Some(0), None));
+    let mut next = w.drain().remove(0);
+    for (key, reads) in [(a, 40), (b, 10)] {
+        let cells = next.cells(1, &key, &None);
+        assert_eq!(
+            (cells[TOKENS], cells[LENGTH], cells[READS]),
+            (10, 10, reads)
+        );
+    }
+}
+
+#[test]
+fn previous_reader_rewrites_pending_weights_as_lengths_once() {
+    #[derive(Deserialize, Serialize)]
+    struct PreviousRow {
+        k: Key,
+        n: [u64; 4],
+        #[serde(default, skip_serializing_if = "is_zero")]
+        held: [u64; 6],
+        #[serde(default, skip_serializing_if = "is_unset")]
+        split: [Option<u64>; 4],
+    }
+
+    let mut w = opened_window();
+    w.entered_weighted(Key::part("a"), 30, 60);
+    w.entered_weighted(Key::part("b"), 70, 40);
+    w.reply_starts(None, None);
+    let mut saved = json!(w);
+    let rows: Vec<PreviousRow> = serde_json::from_value(saved["rows"].take()).unwrap();
+    saved["rows"] = json!(rows);
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    apply(&mut w, &Event::Measured(Some(200), Some(0), None));
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(200), Some(0), None));
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.head[REQUESTS], 3);
+    assert_eq!(day.cells(1, &Key::part("opening"), &None)[TOKENS], 100);
+    for (key, length) in [("a", 30), ("b", 70)] {
+        let cells = day.cells(1, &Key::part(key), &None);
+        assert_eq!((cells[TOKENS], cells[READS]), (length, length));
+        assert_eq!((cells[LENGTH], cells[EXACT]), (length, 0));
+    }
+    assert!(w.drain().is_empty());
+}
+
+#[test]
+fn equal_keys_merge_across_an_unmeasured_request_and_share_with_reply_length() {
+    let mut w = opened_window();
+    w.output = None;
+    w.reply_item(Key::part("reply_text"), 10);
+    let a = Key::part("a");
+    w.entered_weighted(a.clone(), 5, 20);
+    w.entered_weighted(a.clone(), 5, 10);
+    w.reply_starts(None, None);
+    w.entered_weighted(a.clone(), 20, 10);
+    let index = w.index(a.clone());
+    assert_eq!(json!(w.rows[index])["w"], json!([20, -10]));
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(150), None, None));
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.head[UNMEASURED], 1);
+    let cells = day.cells(1, &a, &None);
+    assert_eq!((cells[TOKENS], cells[LENGTH], cells[EXACT]), (40, 30, 0));
+    assert_eq!(day.cells(1, &Key::part("reply_text"), &None)[TOKENS], 10);
+}
+
+#[test]
+fn zero_weights_keep_presence_and_zero_length_can_have_weight() {
+    let mut w = opened_window();
+    let a = Key::part("a");
+    let b = Key::part("b");
+    w.entered_weighted(a.clone(), 0, 0);
+    w.entered_weighted(b.clone(), 30, 0);
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(110), Some(0), None));
+    let mut day = w.drain().remove(0);
+    let cells = day.cells(1, &a, &None);
+    assert_eq!((cells[TOKENS], cells[EXACT]), (10, 0));
+    assert_eq!(day.cells(1, &b, &None)[LENGTH], 10);
+
+    w.tool_result_weighted(
+        None,
+        [(a.clone(), 0, 3), (b.clone(), 4, 1)],
+        CallStatus::Ok,
+        None,
+        true,
+        0,
+    );
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(114), Some(0), None));
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.cells(1, &a, &None)[EXACT], 3);
+    assert_eq!(day.cells(1, &b, &None)[EXACT], 1);
+}
+
+#[test]
+fn unrepresentable_deltas_fall_back_to_length_and_absence_wins() {
+    let mut w = Window::default();
+    let index = w.index(Key::part("a"));
+    let row = &mut w.rows[index];
+    row.w = [5, -2];
+    assert_eq!(row.weight(INCOMING), None);
+    row.merge(INCOMING, 1, 1);
+    row.merge(WAITING, 1, 1);
+    assert!(json!(row).get("w").is_none());
+    row.w = [-2, i32::MAX];
+    assert_eq!(row.weight(INCOMING), Some(1));
+    row.merge(WAITING, 1, 2);
+    assert_eq!(row.weight(WAITING), Some(2));
+    row.merge(INCOMING, u64::MAX, 0);
+    assert_eq!(row.weight(INCOMING), Some(u64::MAX));
+    row.w[0] = 1;
+    assert_eq!(row.weight(INCOMING), Some(u64::MAX));
+    row.merge(WAITING, u64::MAX - 4, u64::MAX);
+    assert_eq!(row.weight(WAITING), Some(u64::MAX));
+    assert_eq!(row.w[1], 2);
+}
+
+#[test]
+fn shrink_and_close_clear_only_consumed_deltas() {
+    let mut w = opened_window();
+    let key = Key::part("a");
+    w.entered_weighted(key.clone(), 20, 10);
+    w.reply_starts(None, None);
+    w.entered_weighted(key.clone(), 10, 40);
+    let index = w.index(key.clone());
+    apply(&mut w, &Event::Measured(Some(90), None, None));
+    assert_eq!(w.rows[index].w, [0, 30]);
+    w.close();
+    assert!(json!(w.rows[index]).get("w").is_none());
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.head[REMOVED], 10);
+    assert_eq!(day.cells(1, &key, &None)[LENGTH], 10);
+}
+
 #[test]
 fn a_far_future_time_lands_on_the_limit_day() {
     let mut w = Window::default();
@@ -435,4 +739,475 @@ fn a_far_future_time_lands_on_the_limit_day() {
     w.reply_starts(Some(i64::MAX), Some("model-a"));
     w.close();
     assert_eq!(w.drain()[0].day, 20_001);
+}
+
+#[test]
+fn day_sums_and_renamed_start_with_cache_coverage() {
+    let mut days = Vec::new();
+    let day = day_sums(&mut days, 10);
+    assert!(day.cache_counted);
+    assert!(day.renamed(Clone::clone, |name| name.into()).cache_counted);
+    day.cache_counted = false;
+    assert!(!day.renamed(Clone::clone, |name| name.into()).cache_counted);
+}
+
+/// The earlier split: 128-bit shares, every remainder sorted.
+fn split_tokens_sorted(total: u64, weights: &[u64]) -> Vec<u64> {
+    let sum: u128 = weights.iter().map(|weight| u128::from(*weight)).sum();
+    if sum == 0 {
+        let mut even = vec![0; weights.len()];
+        if let Some(first) = even.first_mut() {
+            *first = total;
+        }
+        return even;
+    }
+    let mut shares = Vec::new();
+    let mut remainders = Vec::new();
+    for (index, weight) in weights.iter().enumerate() {
+        let exact = u128::from(total) * u128::from(*weight);
+        shares.push((exact / sum) as u64);
+        remainders.push((exact % sum, index));
+    }
+    let mut left = total - shares.iter().sum::<u64>();
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    for (_, index) in remainders {
+        if left == 0 {
+            break;
+        }
+        shares[index] += 1;
+        left -= 1;
+    }
+    shares
+}
+
+#[test]
+fn split_tokens_matches_the_sorted_128_bit_split() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let totals = [
+        0,
+        1,
+        2,
+        7,
+        10,
+        999,
+        1 << 20,
+        u32::MAX as u64,
+        1 << 40,
+        u64::MAX,
+    ];
+    let mut cases: Vec<(u64, Vec<u64>)> = vec![
+        (10, vec![1, 1, 1]),
+        (u64::MAX, vec![u64::MAX, 1]),
+        (u64::MAX, vec![u64::MAX, u64::MAX, u64::MAX]),
+        (5, vec![0, 3, 0, 3, 0, 3]),
+        (7, vec![0, 0]),
+        (3, vec![]),
+    ];
+    for round in 0..3000 {
+        let parts = 1 + (next() % 40) as usize;
+        // Small weights (ties), mixed, and weights near the top of u64.
+        let weights = (0..parts)
+            .map(|_| match round % 3 {
+                0 => next() % 4,
+                1 => next() >> (next() % 64),
+                _ => u64::MAX - next() % 3,
+            })
+            .collect();
+        cases.push((
+            totals[round % totals.len()].wrapping_sub(next() % 2),
+            weights,
+        ));
+    }
+    for (total, weights) in cases {
+        assert_eq!(
+            split_tokens(total, &weights),
+            split_tokens_sorted(total, &weights),
+            "{total} {weights:?}"
+        );
+    }
+}
+
+fn charged(w: &mut Window, types: InputTypes, output: Option<u64>) {
+    w.measured(Usage {
+        types: Some(types),
+        output,
+        ..Usage::default()
+    });
+}
+
+/// A key's tokens by type in the window that started at 1.
+fn typed(day: &mut DaySums, part: &str) -> TypeCells {
+    *day.type_cells(1, &Key::part(part), &None)
+}
+
+/// What a build without these rules saved: no order and no rules.
+fn saved_by_an_older_build(w: &Window) -> Window {
+    let mut saved = json!(w);
+    let fields = saved.as_object_mut().unwrap();
+    assert!(fields.remove("order").is_some() && fields.remove("type_rules").is_some());
+    serde_json::from_value(saved).unwrap()
+}
+
+#[test]
+fn a_window_another_build_measured_is_not_counted_by_type_until_it_is_compacted() {
+    let mut w = opened_window();
+    w.entered(Key::part("a"), 50);
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(150), Some(9), None));
+    w.idle();
+    w.drain();
+    let mut w = saved_by_an_older_build(&w);
+    w.entered(Key::part("b"), 10);
+    w.reply_starts(None, None);
+    charged(&mut w, [150, 0, 10, 0], Some(3));
+    w.idle();
+    // Where its tokens sit in the prompt is not known: none is charged,
+    // no order is kept, and its day says so. Today's cells are as before.
+    assert_eq!(json!(w).get("order"), None);
+    let day = w.drain().remove(0);
+    assert!(day.types.is_empty() && day.starts.is_empty());
+    assert!(!day.counted_by_type());
+    assert!(!day.wire_rows().is_empty());
+    // The window after a compaction is counted from its first request. The
+    // compaction itself is the older window's: its day stays not counted,
+    // and so does a day both windows credit.
+    w.compacted(None, Some(5));
+    let start = DAY_MS + 6;
+    w.reply_starts(Some(start), None);
+    charged(&mut w, [0, 0, 40, 0], Some(2));
+    w.reply_item(Key::part("reply_text"), 2);
+    w.close();
+    let mut days = w.drain();
+    let mut next = days.pop().unwrap();
+    assert!(days.iter().all(|older| !older.counted_by_type()));
+    assert!(next.day == 1 && next.counted_by_type());
+    assert_eq!(
+        *next.type_cells(start, &Key::part("opening"), &None),
+        [0, 0, 40, 0, 0]
+    );
+    assert_eq!(
+        *next.type_cells(start, &Key::part("reply_text"), &None),
+        [0, 0, 0, 0, 2]
+    );
+    next.merge(&day);
+    assert!(!next.counted_by_type());
+}
+
+#[test]
+fn a_day_saved_without_rules_or_under_other_rules_is_not_counted_by_type() {
+    let mut day = DaySums::default();
+    assert!(day.counted_by_type());
+    let head = [0u64; 9];
+    let older = json!({ "day": 0, "head": head, "windows": [], "tools": [] });
+    let older: DaySums = serde_json::from_value(older).unwrap();
+    assert_eq!(older.type_rules, 0);
+    let mut other = DaySums {
+        type_rules: TYPE_RULES + 1,
+        ..DaySums::default()
+    };
+    assert!(!other.counted_by_type());
+    // A day two rule numbers counted is counted under neither.
+    other.merge(&day);
+    assert_eq!(other.type_rules, 0);
+    day.merge(&older);
+    assert!(!day.counted_by_type());
+}
+
+#[test]
+fn a_window_a_newer_build_measured_is_not_counted_by_type_either() {
+    let mut w = opened_window();
+    w.reply_starts(None, None);
+    charged(&mut w, [0, 0, 100, 0], Some(1));
+    w.idle();
+    assert!(w.drain().remove(0).counted_by_type());
+    let mut saved = json!(w);
+    assert!(saved.get("order").is_some());
+    saved["type_rules"] = json!(TYPE_RULES + 1);
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    // A request not measured before the pass ends still marks its day.
+    w.reply_starts(None, None);
+    w.idle();
+    assert!(!w.drain().remove(0).counted_by_type());
+    charged(&mut w, [100, 0, 10, 0], Some(5));
+    w.idle();
+    let day = w.drain().remove(0);
+    assert!(day.types.is_empty() && !day.counted_by_type());
+    // Nothing is left that the newer build could take for its own order.
+    let saved = json!(w);
+    assert_eq!((saved.get("order"), saved.get("type_rules")), (None, None));
+}
+
+#[test]
+fn a_prompt_of_no_tokens_still_credits_its_output() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0; 4], Some(7));
+    w.idle();
+    assert!(!w.current_reply_settled());
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    w.reply_starts(Some(2), None);
+    charged(&mut w, [0, 0, 0, 5], Some(1));
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert!(day.counted_by_type());
+    // The first reply's text is the growth the second request paid for.
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 5, 8]);
+}
+
+#[test]
+fn a_pass_that_ends_inside_a_reply_still_credits_its_output_once() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 0, 10], Some(40));
+    // The pass ends before the reply's items are read: its output waits,
+    // and its day is not finished.
+    w.idle();
+    assert!(w.current_reply_measured() && !w.current_reply_settled());
+    w.reply_item(Key::part("tool_call_text"), 30);
+    w.idle();
+    assert!(w.current_reply_settled());
+    w.reply_item(Key::part("reply_text"), 10);
+    // A later line of the same reply reports more output.
+    charged(&mut w, [0, 0, 0, 10], Some(60));
+    w.idle();
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 40 + 15]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 5]);
+    assert_eq!(typed(&mut day, "opening"), [0, 0, 0, 10, 0]);
+}
+
+#[test]
+fn a_request_that_repeats_an_earlier_one_is_not_charged_again() {
+    let mut w = opened_window();
+    w.reply_starts(Some(2), None);
+    w.suspect_request();
+    charged(&mut w, [100, 0, 20, 0], Some(7));
+    w.reply_item(Key::part("reply_text"), 7);
+    w.reply_starts(Some(3), None);
+    charged(&mut w, [120, 0, 7, 0], Some(1));
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.head[8], 1);
+    // Only the last request is charged; the order still follows the prompt.
+    assert_eq!(typed(&mut day, "opening"), [100, 0, 0, 0, 0]);
+    assert_eq!(typed(&mut day, "not_placed"), [20, 0, 0, 0, 0]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 7, 0, 1]);
+}
+
+#[test]
+fn thinking_reported_late_never_credits_more_than_the_output() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 0, 10], Some(100));
+    w.reply_item(Key::part("reply_text"), 10);
+    w.idle();
+    w.measured(Usage {
+        output: Some(100),
+        thinking: Some(60),
+        ..Usage::default()
+    });
+    w.close();
+    let mut day = w.drain().remove(0);
+    // Known limit: output a pass already credited to what the reply wrote
+    // is not moved to thinking afterwards. The reply's total holds.
+    let credited = typed(&mut day, "reply_text")[OUTPUT] + typed(&mut day, "thinking")[OUTPUT];
+    assert_eq!(credited, 100);
+}
+
+#[test]
+fn each_request_says_where_its_types_cut_the_start() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], None);
+    w.entered(Key::part("a"), 50);
+    for at in [2, 3] {
+        w.reply_starts(Some(at), None);
+        charged(&mut w, [100, 0, 50, 0], None);
+    }
+    // The prompt shrinks; the cache read proves 40 tokens of the start.
+    w.reply_starts(Some(4), None);
+    charged(&mut w, [40, 0, 0, 20], None);
+    w.close();
+    let mut starts = w.drain().remove(0).starts;
+    starts.sort();
+    let cut = |cuts, requests| (1, None, cuts, requests);
+    assert_eq!(
+        starts,
+        [
+            cut([40, 40, 40, 40], 1),
+            cut([100, 0, 0, 100], 1),
+            cut([100, 100, 100, 100], 2),
+        ]
+    );
+}
+
+#[test]
+fn a_compaction_starts_the_order_again() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 500, 0], None);
+    w.compacted(None, Some(2));
+    assert!(json!(w).get("order").is_none());
+    w.reply_starts(Some(3), None);
+    charged(&mut w, [0, 0, 80, 0], None);
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "opening"), [0, 0, 500, 0, 0]);
+    assert_eq!(
+        *day.type_cells(3, &Key::part("opening"), &None),
+        [0, 0, 80, 0, 0]
+    );
+    assert_eq!(
+        day.types.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
+        2
+    );
+}
+
+#[test]
+fn hidden_models_are_cleared_in_cells_and_types_alike() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), Some("secret"));
+    charged(&mut w, [0, 0, 0, 10], Some(4));
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.hide_models(|model| model == "secret"), 1);
+    assert_eq!(typed(&mut day, "opening"), [0, 0, 0, 10, 0]);
+    assert_eq!(typed(&mut day, "reply_text")[OUTPUT], 4);
+    assert_eq!(day.hide_models(|model| model == "secret"), 0);
+}
+
+thread_local! {
+    static WEIGHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stands in for a slow count: ten per byte, plus the frame.
+fn slow_weight(text: &HeldText) -> Option<u64> {
+    WEIGHED.set(WEIGHED.get() + 1);
+    let bytes: usize = text.parts.iter().map(|part| part.len()).sum();
+    Some(bytes as u64 * 10 + text.frame)
+}
+
+/// [behaviour] Holding text back changes no share, and only a step divided
+/// between rows is weighed: one row, the opening after a compaction and a
+/// step that did not grow are not.
+#[test]
+fn only_a_divided_step_weighs_its_text_and_no_share_changes() {
+    // Items by key, then the input that measures them. `None`: not measured,
+    // so its items join the next step.
+    let steps: [(&[&str], Option<u64>, usize); 9] = [
+        (&["a"], Some(150), 0),
+        (&["a", "a"], Some(190), 0),
+        (&["a", "b", "a"], Some(277), 3),
+        (&["b"], None, 0),
+        (&["a"], Some(340), 2),
+        (&["a", "b"], Some(340), 0),
+        // A compaction comes first here: this input is the whole opening.
+        (&["a", "b", "b"], Some(80), 0),
+        (&["b"], Some(95), 0),
+        (&["a", "b"], Some(133), 2),
+    ];
+    let run = |held: bool, saves: bool| {
+        let mut w = opened_window();
+        let mut weighed = Vec::new();
+        for (i, (keys, input, _)) in steps.iter().enumerate() {
+            WEIGHED.set(0);
+            if i == 6 {
+                w.compacted(None, Some(2));
+            }
+            for (n, key) in keys.iter().enumerate() {
+                let key = Key::part(key);
+                let text = HeldText {
+                    parts: vec!["x".repeat(n + i + 1).into()],
+                    frame: 5,
+                    images: 0,
+                };
+                let length = 3;
+                if held && w.divides_next() {
+                    w.entered_weighted(key.clone(), length, length);
+                    w.hold_text(&key, length, text, slow_weight);
+                } else if held {
+                    w.entered_weighted(key, length, length);
+                } else {
+                    w.entered_weighted(key, length, slow_weight(&text).unwrap());
+                }
+                if saves {
+                    w.settle();
+                    w = serde_json::from_value(json!(w)).unwrap();
+                }
+            }
+            w.reply_starts(None, None);
+            apply(&mut w, &Event::Measured(*input, Some(0), None));
+            weighed.push(WEIGHED.get());
+        }
+        assert!(w.held.is_empty());
+        w.close();
+        let mut day = DaySums::default();
+        w.drain().iter().for_each(|more| day.merge(more));
+        ((day.head, json!(day.wire_rows())), weighed)
+    };
+    let (full, _) = run(false, false);
+    let (skipped, weighed) = run(true, false);
+    assert_eq!(skipped, full);
+    assert_eq!(weighed, steps.map(|(.., weighed)| weighed));
+    assert_eq!(run(true, true).0, full, "a save counts what it holds");
+}
+
+/// [behaviour] The next step's text waits while this one is measured late,
+/// held text is bounded, and a failed count keeps the length.
+#[test]
+fn held_text_follows_its_step_is_bounded_and_falls_back_to_length() {
+    let text = |bytes: usize| HeldText {
+        parts: vec!["x".repeat(bytes).into()],
+        frame: 0,
+        images: 0,
+    };
+    let (a, b) = (Key::part("a"), Key::part("b"));
+    let mut w = opened_window();
+    for key in [&a, &b] {
+        w.entered_weighted(key.clone(), 10, 10);
+        w.hold_text(key, 10, text(if *key == a { 3 } else { 1 }), slow_weight);
+    }
+    w.reply_starts(None, None);
+    w.entered_weighted(a.clone(), 10, 10);
+    w.hold_text(&a, 10, text(1), |_| None);
+    apply(&mut w, &Event::Measured(Some(140), Some(0), None));
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.cells(1, &a, &None)[TOKENS], 30);
+    assert_eq!(day.cells(1, &b, &None)[TOKENS], 10);
+    assert_eq!(w.held.len(), 1);
+    assert!(!format!("{w:?}").contains("\"x\""));
+    assert!(!json!(w).to_string().contains("\"x\""));
+
+    w.entered_weighted(b.clone(), 30, 30);
+    w.reply_starts(None, None);
+    apply(&mut w, &Event::Measured(Some(180), Some(0), None));
+    let mut day = w.drain().remove(0);
+    assert_eq!(day.cells(1, &a, &None)[TOKENS], 10);
+    assert_eq!(day.cells(1, &b, &None)[TOKENS], 30);
+
+    w.entered_weighted(a.clone(), 1, 1);
+    let most = HELD_BYTES - 2 * HELD_ITEM - 2 * HELD_PART;
+    w.hold_text(&a, 1, text(most), slow_weight);
+    assert_eq!(w.held.len(), 1);
+    w.entered_weighted(b.clone(), 1, 1);
+    w.hold_text(&b, 1, text(1), slow_weight);
+    assert!(w.held.is_empty(), "over the bound: weighed on arrival");
+
+    // Entries count too: tiny and empty texts cannot pile up.
+    for n in 0..4 * HELD_BYTES / HELD_ITEM {
+        w.entered_weighted(a.clone(), 1, 1);
+        w.hold_text(&a, 1, text(n % 2), slow_weight);
+        assert!(w.held.len() * HELD_ITEM < HELD_BYTES);
+        let bytes = w.held.iter().map(|held| held.text.bytes()).sum::<usize>();
+        assert_eq!(w.held_bytes, bytes);
+    }
+    w.settle();
+    assert_eq!(w.held_bytes, 0);
 }

@@ -245,6 +245,7 @@ impl ScanIndex {
             }),
             decode_holds: self.decode_holds.clone(),
             withheld_memo: self.withheld_memo.clone(),
+            admission: self.admission.clone(),
             first_read_pending: self.first_read_pending,
             first_import_pending: self.first_import_pending,
             first_read_tier_cutoff: self.first_read_tier_cutoff,

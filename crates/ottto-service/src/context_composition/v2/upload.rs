@@ -17,7 +17,7 @@
 //! One refused field would refuse the whole scope's upload every day.
 
 use super::super::measure::date_ymd;
-use super::super::{BUCKET_TIMEZONE, CHARS_PER_TOKEN, COUNTER_SOURCE, IMAGE_NOMINAL_TOKENS};
+use super::super::{BUCKET_TIMEZONE, CHARS_PER_TOKEN, COUNTER_SOURCE};
 use super::aggregate::{
     date_of, merge_file_totals, AggregateRef, Bucket, Day, FileTotals, Slot, Window,
 };
@@ -125,6 +125,26 @@ impl UploadAck {
         }
     }
 
+    /// `load`, with the file's stamp when the file did not change during the
+    /// read (no stamp for a missing or lost file).
+    pub(super) fn load_stamped(path: &Path) -> std::io::Result<(Option<Self>, Option<AckStamp>)> {
+        let before = ack_stamp(path);
+        let saved = Self::load(path)?;
+        let stamp = before.filter(|b| saved.is_some() && ack_stamp(path).as_ref() == Some(b));
+        Ok((saved, stamp))
+    }
+
+    /// Held size, charged against the pass's hand-off bound.
+    pub(super) fn accounted_bytes(&self) -> usize {
+        let entry = std::mem::size_of::<(String, super::window_upload::Receipt)>();
+        self.windows
+            .iter()
+            .map(|(key, receipt)| entry + key.len() + receipt.heap_bytes())
+            .sum::<usize>()
+            + self.state_sha.len()
+            + self.destination.len()
+    }
+
     pub(super) fn save(&self, path: &Path) -> std::io::Result<AckWrite> {
         if self.windows.is_empty() {
             return Ok(AckWrite {
@@ -133,14 +153,10 @@ impl UploadAck {
             });
         }
         let bytes = super::checkpoint::write_packed(path, self)?;
-        // One zstd frame also contains ordinary composition fields. Split the
-        // windows map in JSON bytes, including each frozen array only once.
-        let frozen_uncompressed = self.windows.values().map(|r| r.frozen_bytes()).sum();
         Ok(AckWrite {
             bytes,
-            frozen_uncompressed,
-            receipts_uncompressed: super::checkpoint::json_bytes(&self.windows)
-                - frozen_uncompressed,
+            frozen_uncompressed: 0,
+            receipts_uncompressed: super::checkpoint::json_bytes(&self.windows),
         })
     }
 
@@ -192,6 +208,19 @@ pub(super) struct Dropped {
     pub(super) unsafe_text: u64,
 }
 
+/// A receipts file's identity, size and modification time as it was read or
+/// written: a copy kept within a pass is used only while the file has them.
+pub(super) type AckStamp = ((u64, u64), u64, super::checkpoint::Stamp);
+
+pub(super) fn ack_stamp(path: &Path) -> Option<AckStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((
+        super::checkpoint::file_identity(&metadata),
+        metadata.len(),
+        super::checkpoint::stamp(&metadata),
+    ))
+}
+
 pub(super) fn ack_path(state_dir: &Path, source: Source, scope_id: &str) -> PathBuf {
     state_dir
         .join("scopes")
@@ -199,6 +228,7 @@ pub(super) fn ack_path(state_dir: &Path, source: Source, scope_id: &str) -> Path
 }
 
 /// Upload one scope if it changed (or is stale), and record the ack.
+#[cfg(test)]
 pub(super) fn upload_scope(
     state_dir: &Path,
     source: Source,
@@ -207,10 +237,69 @@ pub(super) fn upload_scope(
     now: OffsetDateTime,
     window: Window,
 ) -> UploadResult {
+    upload_checked(state_dir, source, scope, target, now, window, None, None)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one upload's inputs")]
+pub(super) fn upload_checked(
+    state_dir: &Path,
+    source: Source,
+    scope: &Scope,
+    target: &mut UploadTarget,
+    now: OffsetDateTime,
+    window: Window,
+    roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    mut handed: Option<&mut super::scope::Handed>,
+) -> UploadResult {
     let path = ack_path(state_dir, source, &scope.scope_id);
-    let Ok(prior) = UploadAck::load(&path) else {
-        return UploadResult::only(UploadOutcome::Failed);
+    let kept = handed
+        .as_deref_mut()
+        .and_then(|handed| handed.take_ack(&scope.scope_id, &path));
+    let (mut prior, stamp) = match kept {
+        Some((ack, stamp)) => (Some(ack), Some(stamp)),
+        None => match UploadAck::load_stamped(&path) {
+            Ok(read) => read,
+            Err(_) => return UploadResult::only(UploadOutcome::Failed),
+        },
     };
+    let mut disk = OnDisk::Prior;
+    let result = upload_known(
+        scope, source, target, now, window, roster, &path, &mut prior, &mut disk,
+    );
+    // The receipts as this upload leaves the file, for the same pass's send.
+    let kept = match disk {
+        OnDisk::Prior => prior.zip(stamp),
+        OnDisk::Written(ack, stamp) => stamp.map(|stamp| (ack, stamp)),
+        OnDisk::Unknown => None,
+    };
+    if let (Some(handed), Some((ack, stamp))) = (handed, kept) {
+        handed.keep_ack(&scope.scope_id, stamp, ack);
+    }
+    result
+}
+
+/// What the receipts file holds after an upload.
+enum OnDisk {
+    /// Untouched: the prior receipts.
+    Prior,
+    Written(UploadAck, Option<AckStamp>),
+    /// A write that may have failed.
+    Unknown,
+}
+
+/// `upload_checked` once the prior receipts are known.
+#[expect(clippy::too_many_arguments, reason = "one upload's inputs")]
+fn upload_known(
+    scope: &Scope,
+    source: Source,
+    target: &mut UploadTarget,
+    now: OffsetDateTime,
+    window: Window,
+    roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    path: &Path,
+    prior: &mut Option<UploadAck>,
+    disk: &mut OnDisk,
+) -> UploadResult {
     let ack = prior
         .as_ref()
         .filter(|ack| ack.destination == target.destination);
@@ -237,6 +326,9 @@ pub(super) fn upload_scope(
         target.sends_files_withheld(),
     );
     if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
+        if roster.is_some_and(|r| !r.current()) {
+            return UploadResult::only(UploadOutcome::Failed);
+        }
         // Same content as acknowledged (a re-read that changed nothing):
         // move the acknowledgment forward instead of uploading.
         let advanced = UploadAck {
@@ -244,7 +336,7 @@ pub(super) fn upload_scope(
             ..ack.clone()
         };
         return UploadResult {
-            ack: advanced.save(&path).unwrap_or_default(),
+            ack: save_kept(advanced, path, disk),
             ..UploadResult::only(UploadOutcome::Unchanged)
         };
     }
@@ -259,6 +351,9 @@ pub(super) fn upload_scope(
     let Ok(payload) = serde_json::to_value(&request) else {
         return failed;
     };
+    if roster.is_some_and(|r| !r.current()) {
+        return failed;
+    }
     let Ok(receipt) = target.uploader.upload(&payload) else {
         return failed;
     };
@@ -268,7 +363,7 @@ pub(super) fn upload_scope(
         ..failed
     };
     let ack = UploadAck {
-        windows: prior.unwrap_or_default().windows,
+        windows: prior.take().unwrap_or_default().windows,
         details_enabled: target.details_enabled,
         names_enabled: Some(target.policy.names()),
         generation: scope.generation,
@@ -279,9 +374,21 @@ pub(super) fn upload_scope(
     // If this write fails the upload still landed; the next run sends the
     // same days again, which replaces them with the same values.
     UploadResult {
-        ack: ack.save(&path).unwrap_or_default(),
+        ack: save_kept(ack, path, disk),
         ..uploaded
     }
+}
+
+/// Save the receipts and record what the file now holds.
+fn save_kept(mut ack: UploadAck, path: &Path, disk: &mut OnDisk) -> AckWrite {
+    let Ok(write) = ack.save(path) else {
+        *disk = OnDisk::Unknown;
+        return AckWrite::default();
+    };
+    // The file no longer holds a legacy piece cache.
+    super::window_upload::as_saved(&mut ack);
+    *disk = OnDisk::Written(ack, ack_stamp(path));
+    write
 }
 
 /// Hash of everything an upload is built from (not the commit generations),
@@ -490,9 +597,14 @@ pub(super) fn config_hash_v2(agent_source: &str) -> String {
         .map(|kind| kind.as_str())
         .collect::<Vec<_>>()
         .join(",");
-    let descriptor = format!(
-        "chars_per_token={CHARS_PER_TOKEN};image_nominal={IMAGE_NOMINAL_TOKENS};bucket_tz={BUCKET_TIMEZONE};kinds={kinds};upload=changed_days"
+    let mut descriptor = format!(
+        "chars_per_token={CHARS_PER_TOKEN};images=vision_v1;fallback=520/1040;bucket_tz={BUCKET_TIMEZONE};kinds={kinds};upload=changed_days"
     );
+    if agent_source == Source::Claude.label() {
+        descriptor += ";attachments=rendered_v1;queued=blocks_v1;skip=bare_hook_cancel_v1";
+    } else if agent_source == Source::Codex.label() {
+        descriptor += ";codex_surface=v1";
+    }
     sha256_hex(&[COUNTER_SOURCE, agent_source, COLLECTOR_VERSION, &descriptor])
 }
 
@@ -905,26 +1017,84 @@ fn tool_row(
     })
 }
 
+// Only the five FilesRead parts can pass the upload filter. Keep the
+// totals once per name and only the ranking tokens separately per part.
+#[derive(Default)]
+struct FileRank {
+    all: FileTotals,
+    recent: FileTotals,
+    parts: [Option<Part>; 5],
+    tokens: [u64; 5],
+}
+
+impl FileRank {
+    fn add_part(&mut self, part: Part, tokens: u64) {
+        let i = self
+            .parts
+            .iter()
+            .position(|p| p.is_none() || *p == Some(part))
+            .expect("room for every FilesRead part");
+        self.parts[i] = Some(part);
+        self.tokens[i] += tokens;
+    }
+
+    fn part(&self) -> Option<Part> {
+        self.parts
+            .iter()
+            .zip(self.tokens)
+            .filter_map(|(&part, tokens)| Some((part?, tokens)))
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(part, _)| part)
+    }
+}
+
 fn build_files(
     scope: &Scope,
     window: Window,
     recent_only: bool,
     dropped: &mut Dropped,
 ) -> Vec<FileRow> {
-    let mut rows = all_file_rows(scope, window, recent_only, dropped);
-    rows.truncate(UPLOAD_TOP_FILES);
+    let mut top = BTreeMap::new();
+    for (name, rank) in all_file_rows(scope, window, recent_only, dropped) {
+        let tokens = rank.all.tokens.max(rank.recent.tokens);
+        top.insert((std::cmp::Reverse(tokens), name), rank);
+        if top.len() > UPLOAD_TOP_FILES {
+            top.pop_last();
+        }
+    }
+    let mut rows = Vec::with_capacity(top.len());
+    for ((std::cmp::Reverse(tokens), name), rank) in top {
+        let (all, recent) = (rank.all, rank.recent);
+        rows.push(FileRow {
+            relative_path_or_name: name,
+            category: Kind::FilesRead.as_str().to_string(),
+            events: all.events.max(recent.events),
+            tokens_entered_est: tokens,
+            last_accessed_at: all.last.or(recent.last).and_then(iso),
+            part: rank.part().map(|part| part.as_str().to_string()),
+            events_30d: recent.events,
+            tokens_entered_est_30d: recent.tokens,
+            session_count: 0,
+            session_count_30d: 0,
+        });
+    }
     count_file_sessions(scope, window, &mut rows);
     rows
 }
 
 /// Summed before the top-file cut, over the rows names-on would rank.
 fn files_withheld(scope: &Scope, window: Window, recent_only: bool) -> TopFilesWithheld {
-    let rows = all_file_rows(scope, window, recent_only, &mut Dropped::default());
-    TopFilesWithheld {
-        files: rows.len() as u64,
-        events: rows.iter().map(|row| row.events).sum(),
-        tokens: rows.iter().map(|row| row.tokens_entered_est).sum(),
+    let mut totals = TopFilesWithheld {
+        files: 0,
+        events: 0,
+        tokens: 0,
+    };
+    for (_, rank) in all_file_rows(scope, window, recent_only, &mut Dropped::default()) {
+        totals.files += 1;
+        totals.events += rank.all.events.max(rank.recent.events);
+        totals.tokens += rank.all.tokens.max(rank.recent.tokens);
     }
+    totals
 }
 
 fn all_file_rows(
@@ -932,7 +1102,7 @@ fn all_file_rows(
     window: Window,
     recent_only: bool,
     dropped: &mut Dropped,
-) -> Vec<FileRow> {
+) -> impl Iterator<Item = (String, FileRank)> {
     let agg = &scope.agg;
     // Names were resolved when their lines were read; this only keeps the
     // server's rules. A top file is a file read (a `files_read` part).
@@ -947,19 +1117,14 @@ fn all_file_rows(
         unsafe_names += u64::from(name.is_none());
         name
     };
-    // name -> per (kind, part) totals, all kept and 30 days.
-    type Totals = BTreeMap<(Kind, Part), (FileTotals, FileTotals)>;
-    let mut by_name: BTreeMap<String, Totals> = BTreeMap::new();
+    let mut by_name = BTreeMap::<String, FileRank>::new();
     for (key, totals) in agg.all_files.iter().filter(|_| !recent_only) {
         let Some(name) = keep(&key.path, key.kind, key.part) else {
             continue;
         };
-        let entry = by_name
-            .entry(name)
-            .or_default()
-            .entry((key.kind, key.part))
-            .or_default();
-        merge_file_totals(&mut entry.0, totals);
+        let row = by_name.entry(name).or_default();
+        merge_file_totals(&mut row.all, totals);
+        row.add_part(key.part, totals.tokens);
     }
     for ((day, key), totals) in &agg.day_files {
         if *day < window.period_floor || *day > window.today {
@@ -968,61 +1133,15 @@ fn all_file_rows(
         let Some(name) = keep(&key.path, key.kind, key.part) else {
             continue;
         };
-        let entry = by_name
-            .entry(name)
-            .or_default()
-            .entry((key.kind, key.part))
-            .or_default();
-        merge_file_totals(&mut entry.1, totals);
+        let row = by_name.entry(name).or_default();
+        merge_file_totals(&mut row.recent, totals);
+        row.add_part(key.part, if recent_only { totals.tokens } else { 0 });
     }
     dropped.non_v2 += non_v2;
     dropped.unsafe_text += unsafe_names;
-    let mut rows: Vec<FileRow> = by_name
+    by_name
         .into_iter()
-        .filter_map(|(name, slots)| {
-            // The file's part is the one it entered the most tokens under.
-            let (&(kind, part), _) = slots.iter().max_by(|a, b| {
-                let a_tokens = if recent_only {
-                    (a.1).1.tokens
-                } else {
-                    (a.1).0.tokens
-                };
-                let b_tokens = if recent_only {
-                    (b.1).1.tokens
-                } else {
-                    (b.1).0.tokens
-                };
-                a_tokens.cmp(&b_tokens).then_with(|| b.0.cmp(a.0))
-            })?;
-            let mut all = FileTotals::default();
-            let mut recent = FileTotals::default();
-            for (totals, period) in slots.values() {
-                merge_file_totals(&mut all, totals);
-                merge_file_totals(&mut recent, period);
-            }
-            if all.events == 0 && recent.events == 0 {
-                return None;
-            }
-            Some(FileRow {
-                relative_path_or_name: name,
-                category: kind.as_str().to_string(),
-                events: all.events.max(recent.events),
-                tokens_entered_est: all.tokens.max(recent.tokens),
-                last_accessed_at: all.last.or(recent.last).and_then(iso),
-                part: Some(part.as_str().to_string()),
-                events_30d: recent.events,
-                tokens_entered_est_30d: recent.tokens,
-                session_count: 0,
-                session_count_30d: 0,
-            })
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        b.tokens_entered_est
-            .cmp(&a.tokens_entered_est)
-            .then_with(|| a.relative_path_or_name.cmp(&b.relative_path_or_name))
-    });
-    rows
+        .filter(|(_, row)| row.all.events != 0 || row.recent.events != 0)
 }
 
 /// Fill top-file counts from the incremental membership multiset.
@@ -1224,3 +1343,6 @@ fn session_top_tool(
         tokens_entered_est: tokens,
     })
 }
+
+#[cfg(test)]
+mod tests;

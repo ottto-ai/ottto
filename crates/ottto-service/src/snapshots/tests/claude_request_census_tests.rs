@@ -1170,6 +1170,211 @@ fn census_failed_read_invalidates_old_record() {
     panic!("failure path was not reached");
 }
 
+/// [money] Refused reads withdraw stale request evidence. A prefix that would
+/// shorten the committed body instead keeps it and queues the file again.
+#[test]
+#[cfg(unix)]
+fn census_refused_reads_withdraw_old_requests() {
+    use crate::codex_scan_diagnostics::UnreadableCause;
+    use crate::session_attribution::{
+        SessionAttributionContext, SESSION_ATTRIBUTION_HMAC_KEY_VERSION,
+    };
+    use crate::transcript_acquisition::{set_between_guards, Scope};
+    use base64::Engine;
+    use sampled_scan::test_hooks;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        LaunchLookup,
+        NativeFinish,
+        IncompletePrefix,
+        ChangedPrefix,
+        ReplacedFile,
+        RetainReduction,
+        PrepareAcquisition,
+        WeakerPrefix,
+    }
+    use Case::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Record {
+        Withdrawn,
+        Preserved,
+        Replaced,
+    }
+    use Record::*;
+
+    let reduction = UnreadableCause::Reduction as usize;
+    let scope = UnreadableCause::ScopeObject as usize;
+    let mut failures = Vec::new();
+    for (case, expected_record, expected_causes, expect_retry) in [
+        (LaunchLookup, Withdrawn, vec![reduction], false),
+        (NativeFinish, Withdrawn, vec![reduction], false),
+        (IncompletePrefix, Withdrawn, vec![scope], false),
+        (ChangedPrefix, Withdrawn, vec![scope], false),
+        (ReplacedFile, Withdrawn, vec![], true),
+        (RetainReduction, Withdrawn, vec![reduction], false),
+        (PrepareAcquisition, Withdrawn, vec![reduction], false),
+        (WeakerPrefix, Preserved, vec![], true),
+    ] {
+        let scratch = crate::test_scratch::ScratchDir::new("census-refusal");
+        let root = scratch.join("projects");
+        let session = "b2222222-2222-4222-8222-222222222222";
+        let name = format!("{session}.jsonl");
+        let path = root.join(&name);
+        let first = census_response(session, Some("old"), "old", 1, 10);
+        census_write(&root, &name, std::slice::from_ref(&first));
+        let mut index = ScanIndex::default();
+        census_scan(&root, &mut index, FIRST_WINDOW);
+        let key = census_key(&index, &root, &name);
+        let old = index
+            .claude_request_census_for_test()
+            .get(&key)
+            .unwrap()
+            .clone();
+
+        let next = census_response(session, Some("new"), "new", 2, 10);
+        let body = match case {
+            // No usable snapshot, but the malformed line seals beyond the old end.
+            IncompletePrefix => format!("{}\n", "x".repeat(first.len())),
+            // Withhold the only row, leaving the seal at zero.
+            WeakerPrefix => format!("  {}", first.trim_end()),
+            _ => first + &next,
+        };
+        fs::write(&path, &body).unwrap();
+        let source = SnapshotSource::ClaudeCode;
+        let mut scan = OwnedSourceScan::new(
+            source,
+            std::slice::from_ref(&root),
+            index,
+            SECOND_WINDOW,
+            365,
+            100,
+            None,
+            &[],
+            false,
+        );
+        // Without sampling the native finish itself checks the opened identity.
+        if case != NativeFinish {
+            scan = scan.with_sampled_acquisition(
+                std::sync::Arc::new(sampled_scan::SharedCache::default()),
+                Scope("census-test".into()),
+            );
+        }
+        let inbox = scratch.join(".ottto/launch-events/pending");
+        let attribution = (case == LaunchLookup).then(|| {
+            fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+            SessionAttributionContext::from_activity_hint(
+                source,
+                &scratch,
+                true,
+                Some(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([13_u8; 32])),
+                Some(SESSION_ATTRIBUTION_HMAC_KEY_VERSION),
+            )
+            .unwrap()
+        });
+        test_hooks::clear();
+        if case == PrepareAcquisition {
+            let path = path.clone();
+            set_between_guards(Some(Box::new(move || {
+                fs::write(&path, b"changed during preparation\n").unwrap();
+            })));
+        }
+        let eof = Rc::new(Cell::new(false));
+        let reached = Rc::clone(&eof);
+        let file = path.clone();
+        let state = with_after_reader_eof(
+            move |active| {
+                reached.set(true);
+                match case {
+                    // The path lookup succeeded. Only the parsed worker's lookup fails.
+                    LaunchLookup => fs::write(&inbox, b"not a directory").unwrap(),
+                    NativeFinish | IncompletePrefix | WeakerPrefix => {
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open(&file)
+                            .unwrap()
+                            .write_all(b"\n")
+                            .unwrap();
+                    }
+                    ChangedPrefix => {
+                        let changed = body.replacen("old", "bad", 1) + &next;
+                        fs::write(&file, changed).unwrap();
+                    }
+                    ReplacedFile => {
+                        let replacement = file.with_extension("replacement");
+                        fs::write(&replacement, &body).unwrap();
+                        fs::rename(replacement, &file).unwrap();
+                    }
+                    RetainReduction => {
+                        // Path and stamp still match, but the held offset no longer proves EOF.
+                        let mut held = active.parser.reader.reader.get_ref();
+                        held.rewind().unwrap();
+                    }
+                    PrepareAcquisition => {}
+                }
+            },
+            || {
+                for _ in 0..100 {
+                    scan = match scan.step(attribution.as_ref()) {
+                        OwnedSourceScanStep::Pending(next) => next,
+                        OwnedSourceScanStep::Complete { .. } => {
+                            panic!("{case:?} was never selected")
+                        }
+                    };
+                    if scan.scanned_file_count > 0 && scan.active_file.is_none() {
+                        return scan;
+                    }
+                }
+                panic!("{case:?} never finished its read");
+            },
+        );
+        set_between_guards(None);
+
+        let record = match state.index.claude_request_census_for_test().get(&key) {
+            None => Withdrawn,
+            Some(current) if current == &old => Preserved,
+            Some(_) => Replaced,
+        };
+        let retry = state.index.traversal.as_ref().is_some_and(|walk| {
+            walk.pending_candidates
+                .iter()
+                .any(|pending| pending.path == path)
+        });
+        let causes = test_hooks::unreadable();
+        let finish_errors = test_hooks::finish_errors().len();
+        test_hooks::clear();
+        let sampling = state.sampling.as_ref();
+        let witnessed = match case {
+            PrepareAcquisition => sampling.unwrap().admission.prepare_failed == 1,
+            LaunchLookup => sampling.unwrap().native_bytes == 0,
+            NativeFinish => finish_errors == 1,
+            RetainReduction => sampling.unwrap().native_bytes > 0 && finish_errors == 0,
+            IncompletePrefix | ChangedPrefix => {
+                // Only the refused certificate names a file in the scope diagnostic.
+                let details = serde_json::to_value(state.census.unreadable_causes).unwrap();
+                details["samples"][scope][0]["key"].is_number() == (case == ChangedPrefix)
+            }
+            // The retry itself sets these two apart.
+            ReplacedFile | WeakerPrefix => true,
+        };
+        if record != expected_record
+            || causes != expected_causes
+            || retry != expect_retry
+            || eof.get() != (case != PrepareAcquisition)
+            || !witnessed
+        {
+            failures.push(format!(
+                "{case:?} record={record:?} causes={causes:?} retry={retry} eof={} witnessed={witnessed}",
+                eof.get()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// [format] Released v1 indexes keep their full per-file request evidence
 /// through decode and native save while dropping the retired JSON slot; a
 /// bound route holding one starts fresh instead of importing it.

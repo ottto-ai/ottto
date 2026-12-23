@@ -200,6 +200,37 @@ fn item<'a>(scan: &'a SourceScanResult, session: &str) -> &'a SnapshotItem {
         .unwrap_or_else(|| panic!("missing snapshot for {session}"))
 }
 
+/// [behaviour] Launch demand per source: Codex folds a parsed UUID to
+/// lowercase, Claude Code asks for no worker for a subagent file, and Pi uses
+/// the parsed id or the file stem as written.
+#[test]
+fn launch_workers_follow_source_identity_and_subagent_rules() {
+    let id = "019FA111-2222-7333-8444-555555555555";
+    let path = Path::new("root/session.jsonl");
+    let subagent = PathBuf::from(format!("root/{TOP}/subagents/{UUID_STEM}.jsonl"));
+    let child = subagent.as_path();
+    for (source, parsed, file, expected) in [
+        (SnapshotSource::Codex, id, path, vec![TOP]),
+        (SnapshotSource::ClaudeCode, id, path, vec![id]),
+        (SnapshotSource::Pi, id, path, vec![id]),
+        (SnapshotSource::Codex, "MixedCase", path, vec!["MixedCase"]),
+        (SnapshotSource::ClaudeCode, id, child, vec![]),
+        (SnapshotSource::Codex, id, child, vec![TOP]),
+        (SnapshotSource::Pi, id, child, vec![id]),
+    ] {
+        assert_eq!(
+            launch_workers_for_parsed(source, Some(parsed), file),
+            expected,
+            "{source:?} {parsed} {file:?}"
+        );
+    }
+    let candidate = tests::test_candidate(subagent);
+    assert_eq!(
+        launch_workers_for_candidate(SnapshotSource::Pi, &candidate, None),
+        vec![UUID_STEM]
+    );
+}
+
 #[test]
 fn subagents_with_unbatched_parents_keep_one_prepared_native_batch() {
     let home = Home::new();

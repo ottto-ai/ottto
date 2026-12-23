@@ -1,0 +1,156 @@
+{
+ "format": 1,
+ "counting_version": 1,
+ "about": "Request 1 runs a minute before midnight on model-a and saves its prompt for an hour. Request 2 runs after midnight on model-b, which has its own cache, so the whole prompt is saved again. Each request's tokens stay on its own day and model.",
+ "events": [
+  {
+   "reply": [
+    1797551940000,
+    "model-a"
+   ]
+  },
+  {
+   "charged": [
+    [
+     0,
+     1000,
+     0,
+     0
+    ],
+    10,
+    null
+   ]
+  },
+  {
+   "entered": [
+    [
+     "by_you",
+     null,
+     null,
+     null
+    ],
+    50
+   ]
+  },
+  {
+   "reply": [
+    1797552030000,
+    "model-b"
+   ]
+  },
+  {
+   "charged": [
+    [
+     0,
+     0,
+     1065,
+     0
+    ],
+    5,
+    null
+   ]
+  },
+  "close"
+ ],
+ "expect": {
+  "types": [
+   {
+    "day": "2026-12-17",
+    "counted": true,
+    "rows": [
+     [
+      1797551940000,
+      [
+       "opening",
+       null,
+       null,
+       null
+      ],
+      "model-a",
+      [
+       0,
+       1000,
+       0,
+       0,
+       0
+      ]
+     ],
+     [
+      1797551940000,
+      [
+       "reply_text",
+       null,
+       null,
+       null
+      ],
+      "model-a",
+      [
+       0,
+       0,
+       0,
+       0,
+       10
+      ]
+     ]
+    ]
+   },
+   {
+    "day": "2026-12-18",
+    "counted": true,
+    "rows": [
+     [
+      1797551940000,
+      [
+       "by_you",
+       null,
+       null,
+       null
+      ],
+      "model-b",
+      [
+       0,
+       0,
+       55,
+       0,
+       0
+      ]
+     ],
+     [
+      1797551940000,
+      [
+       "opening",
+       null,
+       null,
+       null
+      ],
+      "model-b",
+      [
+       0,
+       0,
+       1000,
+       0,
+       0
+      ]
+     ],
+     [
+      1797551940000,
+      [
+       "reply_text",
+       null,
+       null,
+       null
+      ],
+      "model-b",
+      [
+       0,
+       0,
+       10,
+       0,
+       5
+      ]
+     ]
+    ]
+   }
+  ]
+ }
+}

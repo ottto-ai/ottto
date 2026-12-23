@@ -1097,6 +1097,21 @@ def main():
         else:
             print("store-wide refusal: not applicable (no writer capability raise)", flush=True)
 
+        # v0.1.291 and v0.1.292 have the same opening reader. Compile the
+        # target's synthetic fixture with each tree's own codec and policy.
+        opening = "crates/ottto-service/src/snapshots/tail_source/facts_tests.rs"
+        test_name = "opening_instructions_survive_rollback_and_return"
+        check_opening = args.previous in {
+            "eb4b6375926c54821d71bc5b4d096e90552ba579",
+            "eddfe9048f4aee59b85478d4743f2b1cf274b8d8",
+        } and test_name in (repo / opening).read_text()
+        if check_opening:
+            fixture = (repo / opening).read_text().split("fn " + test_name, 1)[1]
+            with (old / opening).open("a") as tests:
+                tests.write("\n#[test]\nfn " + test_name + fixture.split("// End opening carry probe.")[0])
+            env["OTTTO_OPENING_PAGE"] = str(root / "opening-page")
+            cargo_test(repo, test_name, dict(env, OTTTO_OPENING_STAGE="write"), ["OPENING_CARRY_OK write"])
+
         cargo_test(repo, "write_per_file_carry_fixture", env,
                    ["PER_FILE_CARRY_FIXTURE_WRITTEN"], ignored=True)
         cargo_test(repo, "write_codex_per_file_carry_fixture", env,
@@ -1113,6 +1128,9 @@ def main():
             run(["rustup", "toolchain", "install", old_channel, "--profile", "minimal"])
         old_target = root / "old-target"
         old_env = dict(env, CARGO_TARGET_DIR=str(old_target), RUSTUP_TOOLCHAIN=old_channel)
+        if check_opening:
+            cargo_test(old, test_name, dict(old_env, OTTTO_OPENING_STAGE="old"), ["OPENING_CARRY_OK old"])
+            cargo_test(repo, test_name, dict(env, OTTTO_OPENING_STAGE="return"), ["OPENING_CARRY_OK return"])
         failed = []
         for label, test, marker, dir_var in PER_FILE_LEGS:
             try:

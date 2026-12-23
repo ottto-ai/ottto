@@ -48,6 +48,9 @@ impl Codex {
                 })
             },
         );
+        if index.admission.has_exclusions() {
+            metadata.admission = Some(Box::new(index.admission.clone()));
+        }
         metadata.scope_created_thread_census(index, roots);
         metadata.record_stage_fields();
         SelectionMetadata {
@@ -62,8 +65,13 @@ impl Codex {
         _cwds: &Arc<CwdProjection>,
         preludes: &Arc<CodexPreludeFeed>,
         roots: &[PathBuf],
+        scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
-        scan.with_line_observer("codex_prelude", preludes.observer(roots))
+        let legacy = scan.index.legacy_root_count().unwrap_or(roots.len());
+        scan.with_line_observer(
+            "codex_prelude",
+            preludes.observer_for_folders(roots, legacy, Some(scope)),
+        )
     }
 }
 
@@ -71,13 +79,36 @@ mod native_lines {
     use super::{line::apply_codex_line_with_raw, Codex};
     use crate::snapshots::{
         codex_archive_path, codex_total_usage, CodexTitleMetadata, FinishCapture, FinishFacts,
-        FinishInputs, NativeLines, OpenFacts, SnapshotAccumulator, UsageEvidence, UsageShape,
+        FinishInputs, NativeLines, OpenFacts, ScanIndex, SnapshotAccumulator, UsageEvidence,
+        UsageShape,
     };
     use serde_json::Value;
     use std::fs::File;
     use std::path::Path;
 
     impl Codex {
+        /// Exclude provider bookkeeping files that can never be sessions.
+        /// Codex has no such files under its transcript roots.
+        pub(in crate::snapshots) fn excludes_transcript(_path: &Path) -> bool {
+            false
+        }
+
+        /// Withdraws what an earlier read of this file proved. The scan calls it
+        /// where a failed or refused read makes that proof invalid.
+        /// Codex keeps no separate request census record for the file.
+        pub(in crate::snapshots) fn withdraw_read_evidence(_index: &mut ScanIndex, _path: &Path) {}
+
+        /// Codex launch workers use lowercase UUIDs because UUID case is insignificant.
+        /// Other parsed session IDs keep their exact spelling.
+        pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
+            super::identity::resolve_codex_identity(id)
+        }
+
+        /// A rollout path alone cannot rule out a launch event for its session.
+        pub(in crate::snapshots) fn skips_launch_lookup(_path: &Path) -> bool {
+            false
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let recognized = value
                 .pointer("/token_count/info/total_token_usage")
