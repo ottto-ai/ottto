@@ -1153,7 +1153,7 @@ fn census_failed_read_invalidates_old_record() {
 }
 
 /// [money] Refused reads withdraw stale request evidence. A prefix that would
-/// shorten the committed body instead keeps its evidence for a file-only retry.
+/// shorten the committed body instead keeps it and queues the file again.
 #[test]
 #[cfg(unix)]
 fn census_refused_reads_withdraw_old_requests() {
@@ -1298,14 +1298,19 @@ fn census_refused_reads_withdraw_old_requests() {
                     PrepareAcquisition => {}
                 }
             },
-            || loop {
-                scan = match scan.step(attribution.as_ref()) {
-                    OwnedSourceScanStep::Pending(next) => next,
-                    OwnedSourceScanStep::Complete { .. } => panic!("{case:?} was never selected"),
-                };
-                if scan.scanned_file_count > 0 && scan.active_file.is_none() {
-                    break scan;
+            || {
+                for _ in 0..100 {
+                    scan = match scan.step(attribution.as_ref()) {
+                        OwnedSourceScanStep::Pending(next) => next,
+                        OwnedSourceScanStep::Complete { .. } => {
+                            panic!("{case:?} was never selected")
+                        }
+                    };
+                    if scan.scanned_file_count > 0 && scan.active_file.is_none() {
+                        return scan;
+                    }
                 }
+                panic!("{case:?} never finished its read");
             },
         );
         set_between_guards(None);
@@ -1334,7 +1339,8 @@ fn census_refused_reads_withdraw_old_requests() {
                 let details = serde_json::to_value(state.census.unreadable_causes).unwrap();
                 details["samples"][scope][0]["key"].is_number() == (case == ChangedPrefix)
             }
-            ReplacedFile | WeakerPrefix => retry,
+            // The retry itself sets these two apart.
+            ReplacedFile | WeakerPrefix => true,
         };
         if record != expected_record
             || causes != expected_causes

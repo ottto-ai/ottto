@@ -195,9 +195,9 @@ fn session_account_placement_before_upload_filtering() {
     }
 }
 
-/// [money] One conflicting login holds its Claude session for the whole batch.
-/// A later item that matches the owner does not release it, and another session
-/// is not held with it.
+/// [money] An item naming another owner holds its Claude session for the whole
+/// batch. A later item that matches the owner does not release it, and another
+/// session is not held with it.
 #[test]
 fn claude_hold_survives_a_later_matching_item() {
     let mut items =
