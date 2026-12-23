@@ -35,8 +35,10 @@ fn not_applied_three_times_ends_the_resending() {
             .push_back(json!({"accepted":true,"results":["not_applied"]}));
     }
     for sent in 1..=3 {
-        e.run(false);
+        let stats = e.run(false);
         assert_eq!(e.relay.bodies.len(), sent);
+        let ended = stats.windows.get("not_applied_ended").copied();
+        assert_eq!(ended, (sent == 3).then_some(1));
     }
     let ack = e.ack();
     let ended: Vec<_> = ack

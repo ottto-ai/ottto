@@ -2624,6 +2624,12 @@ pub(super) fn send(
                             .map_or_else(|| a.frozen.len(), |day| day.lengths.len());
                         if *piece + 1 == pieces && results.len() == pieces {
                             saved.gate.confirmed |= a.answer(&results, pieces, &build);
+                            // Count the answer that ends a unit's resending.
+                            if results.contains(&Answer::NotApplied)
+                                && a.not_applied >= Some(NOT_APPLIED_SENDS)
+                            {
+                                stats.count("not_applied_ended", 1);
+                            }
                             delivery.dirty = true;
                             results.clear();
                         }
