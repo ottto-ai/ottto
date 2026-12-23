@@ -42,9 +42,6 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
             };
             match reply {
                 Ok(value) => {
-                    if value["source"] == "vertex" {
-                        result.source = "vertex";
-                    }
                     result.account_id = string(&value, "account_id").map(str::to_owned);
                     result.record_state(&value);
                     result.web_url = web_url(&value);
@@ -64,7 +61,7 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
         CloudCommand::Connect(mut args) => {
             let deadline = Instant::now() + Duration::from_secs(args.timeout);
             let mut result = ResultState {
-                source: args.source.slug(),
+                source: Some(args.source.slug()),
                 ..ResultState::default()
             };
             let mut error = connect(&invocation, &mut args, deadline, &mut result).err();
@@ -99,6 +96,7 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
             }
             let deadline = Instant::now() + CANCEL_TIMEOUT;
             let mut result = ResultState {
+                source: args.undo.then_some("vertex"),
                 attempt_id: Some(args.attempt.clone()),
                 ..ResultState::default()
             };
@@ -109,9 +107,6 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 }
             });
             let settled = reply.and_then(|value| {
-                if value["source"] == "vertex" {
-                    result.source = "vertex";
-                }
                 result.account_id = string(&value, "account_id").map(str::to_owned);
                 result.record_state(&value);
                 result.web_url = web_url(&value);
@@ -161,7 +156,7 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
 
 #[derive(Default)]
 struct ResultState {
-    source: &'static str,
+    source: Option<&'static str>,
     target: Option<Value>,
     older_access_instructions: Option<String>,
     monitoring: Option<Value>,
@@ -188,6 +183,13 @@ struct ResultState {
 
 impl ResultState {
     fn record_state(&mut self, attempt: &Value) {
+        if self.source.is_none() {
+            self.source = match string(attempt, "source") {
+                Some("bedrock") => Some("bedrock"),
+                Some("vertex") => Some("vertex"),
+                _ => None,
+            };
+        }
         self.state = string(attempt, "state").map(str::to_owned);
         if attempt["source"] == "vertex" && attempt["state"] == "saved" {
             self.older_access_instructions =
@@ -294,7 +296,7 @@ impl ResultState {
         let mut output = json!({
             "schema_version": SCHEMA,
             "status": self.state.as_deref().unwrap_or(if error.is_some() { "failed" } else { "connected" }),
-            "source": if self.source.is_empty() { "bedrock" } else { self.source },
+            "source": self.source,
             "attempt_id": self.attempt_id,
             "account_id": self.account_id,
             "code": error.map(|error| &error.code),
@@ -323,7 +325,7 @@ impl ResultState {
         if let Some(target) = &self.target {
             output["target"] = target.clone();
         }
-        if !self.choices.is_empty() {
+        if !self.choices.is_empty() || error.is_some_and(|e| e.code == "table_choice_needed") {
             output["choices"] = json!(self.choices);
         }
         output
@@ -1089,6 +1091,7 @@ fn resume_after(
 ) -> Option<Vec<String>> {
     if args.source.slug() == "vertex"
         && (error.next_action == "use_web"
+            || (error.code == "table_choice_needed" && args.table.is_none())
             || matches!(
                 error.code.as_str(),
                 "reconnect_required" | "vertex_timeout_too_short"

@@ -2,8 +2,8 @@
 mod runner;
 use self::runner::{Runner, Work};
 use super::{
-    call, check_features, invalid_server, new_request_id, poll, progress, remaining, string,
-    timed_out, web_url, Command, Failure, Invocation, OutputMode, Reply, ResultState,
+    call, check_features, invalid_server, new_request_id, poll, progress, string, web_url, Command,
+    Failure, Invocation, OutputMode, Reply, ResultState,
 };
 use crate::{sanitize_for_terminal, CloudConnectFlags};
 use ottto_protocol::{
@@ -412,8 +412,12 @@ pub(super) fn connect(
             drop(lock);
             return poll(invocation, deadline, result, current, &id, &expect);
         }
-        if remaining(deadline)? < APPLY_BUDGET {
-            return Err(timed_out());
+        if deadline.saturating_duration_since(Instant::now()) < APPLY_BUDGET {
+            return Err(Failure::new(
+                "timed_out",
+                "Too little time remains to start Google setup. Run the same command again.",
+                "run_again",
+            ));
         }
         let work = Work::new()?;
         let mut argv = vec![
@@ -643,7 +647,7 @@ mod tests {
         let argv = super::super::resume(
             &args,
             OutputMode::Json,
-            &timed_out(),
+            &super::super::timed_out(),
             Some("retry"),
             Some("44444444-4444-4444-8444-444444444444"),
         );
@@ -718,7 +722,7 @@ mod tests {
         }))
         .unwrap();
         let mut result = ResultState {
-            source: "vertex",
+            source: Some("vertex"),
             ..ResultState::default()
         };
         check_setup(&output, &expect, &mut result).unwrap();

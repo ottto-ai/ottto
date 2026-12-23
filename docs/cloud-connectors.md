@@ -70,7 +70,9 @@ connect enabled for your workspace. Sign in with `gcloud` and ensure `jq` is ava
 Run `ottto cloud connect --source vertex` to discover a billing export. If
 the tools are unavailable or your network requires proxy or CA environment
 variables, use the web setup. The CLI runs its bundled setup script without
-inheriting your shell environment.
+inheriting your shell environment. If discovery asks you to choose a table or
+reports an incomplete search, run the command again with `--table P.D.T`.
+The `choices` array can be empty when the search stops early.
 
 ### Instructions for agents
 
@@ -119,6 +121,9 @@ ottto cloud status --source vertex --json
 ottto cloud status --attempt <id> --json
 ottto cloud cancel --attempt <id> --json
 ```
+
+If an attempt lookup or cancel fails before the service identifies the source,
+the JSON result has `"source": null`. An explicit `--undo` identifies Vertex.
 
 Status is read-only. Cancel ends the selected setup from this Mac, or confirms
 that it already ended or saved. Any AWS stack remains in your account. When

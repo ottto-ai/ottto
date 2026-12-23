@@ -326,7 +326,22 @@ impl Runner {
                 }
             });
         }
-        crate::cloud_connect::remaining(deadline)?;
+        let discovery = cmd.get_args().any(|arg| arg == "--plan-only");
+        // The standalone gcloud account read is part of undo.
+        let undo = cmd.get_program() == "gcloud" || cmd.get_args().any(|arg| arg == "--undo");
+        let timeout = || {
+            let message = if discovery {
+                "Billing export discovery timed out. Google setup has not started."
+            } else if undo {
+                "Google Cloud undo timed out. Some access may remain. Run the undo command again to finish removal."
+            } else {
+                "Google Cloud setup timed out. Some changes may be incomplete."
+            };
+            Failure::new("timed_out", message, "run_again")
+        };
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err(interrupted());
         }
@@ -353,14 +368,12 @@ impl Runner {
                     if INTERRUPTED.load(Ordering::Relaxed) {
                         return Err(interrupted());
                     }
-                    return Err(other
-                        .err()
-                        .map_or_else(crate::cloud_connect::timed_out, internal));
+                    return Err(other.err().map_or_else(timeout, internal));
                 }
             }
         };
         // The discovery plan names a disposable view. Only show the bound plan.
-        if status.success() && cmd.get_args().any(|arg| arg == "--plan-only") {
+        if status.success() && discovery {
             return fs::read_to_string(work.0.join("out")).map_err(internal);
         }
         let raw = fs::read(work.0.join("err")).map_err(internal)?;
@@ -383,7 +396,7 @@ impl Runner {
         }
         if !status.success() {
             let mut error = failure(status.code(), &lines, choices);
-            if status.code() == Some(6) && cmd.get_args().any(|arg| arg == "--undo") {
+            if status.code() == Some(6) && undo {
                 error.next_action = "none".into();
             }
             return Err(error);

@@ -19,6 +19,14 @@ pub(in crate::cloud_connect::gcp::runner) const STUB: &[u8] = br#"set -eu
 case "$2" in
   --plan-only)
     echo discover >> "$HOME/events"
+    case "$(cat "$HOME/case")" in
+      limited|empty)
+        if [ "$(cat "$HOME/case")" = limited ]; then
+          echo '  1) my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC' >&2
+        fi
+        echo 'Stopped: Only 50 projects were checked. Run again with --table P.D.T.' >&2
+        exit 4 ;;
+    esac
     echo '{"gcloud_account":"test@example.com","target":{"project_id":"my-test","location":"EU","billing_export_table":"my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC"}}'
     ;;
   --undo)
@@ -75,6 +83,9 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
             assert_eq!(request["gcp_expect"]["Gcp"]["setup_code"], CODE);
         }
         let payload = match name {
+            _ if case.ends_with("-failed") => json!({"cloud_error":{
+                "code":"server_unavailable","message":"Try again.","next_action":"run_again"
+            }}),
             "cloud_status" => {
                 let kinds = if ensured && case != "old" {
                     vec!["gcp_billing_export"]
@@ -124,8 +135,12 @@ fn invoke(case: &str) {
     let home = PathBuf::from(std::env::var_os(HOME).unwrap());
     let mut invocation = cloud_invocation(home.join("socket"));
     let mut args = vec!["ottto", "cloud"];
-    if case == "undo" {
+    if matches!(case, "undo" | "undo-failed") {
         args.extend(["cancel", "--attempt", ID, "--undo"]);
+    } else if case == "status-failed" {
+        args.extend(["status", "--attempt", ID]);
+    } else if case == "cancel-failed" {
+        args.extend(["cancel", "--attempt", ID]);
     } else {
         let timeout = match case {
             "short" | "pending" => "301",
@@ -213,6 +228,21 @@ fn vertex_command_flow() {
     if let Ok(case) = std::env::var(CASE) {
         invoke(&case);
         return;
+    }
+    for (case, command, source) in [
+        ("undo-failed", "cloud_connect_cancel", json!("vertex")),
+        ("cancel-failed", "cloud_connect_cancel", Value::Null),
+        ("status-failed", "cloud_connect_status", Value::Null),
+    ] {
+        let failed = payload(&exercise(case, &[command]));
+        assert_eq!(failed.get("source"), Some(&source));
+    }
+    for (case, choices) in [("limited", json!([TABLE])), ("empty", json!([]))] {
+        let limited = payload(&exercise(case, &["cloud_status", "discover"]));
+        assert_eq!(limited["code"], "table_choice_needed");
+        assert_eq!(limited["choices"], choices);
+        assert!(limited["message"].as_str().unwrap().contains("50 projects"));
+        assert!(limited["resume"].is_null());
     }
     let short = payload(&exercise("short", &[]));
     assert_eq!(short["next_action"], "fix_flags");

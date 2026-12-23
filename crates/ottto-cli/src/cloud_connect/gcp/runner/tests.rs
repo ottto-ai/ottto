@@ -286,6 +286,27 @@ echo '{}'"#;
     }
 }
 
+#[test]
+fn timeouts_identify_the_stopped_step() {
+    for (flag, detail) in [
+        ("--plan-only", "has not started"),
+        ("--yes", "changes may be incomplete"),
+        ("--undo", "undo timed out"),
+    ] {
+        let error = stub()
+            .script(
+                &Work::new().unwrap(),
+                b"exit 0",
+                &[flag.into()],
+                Instant::now(),
+                &mut vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "timed_out");
+        assert!(error.message.contains(detail));
+    }
+}
+
 /// [behaviour] Bash can finish its trap, while a descendant ignoring TERM still gets KILL.
 #[test]
 fn group_timeout() {
