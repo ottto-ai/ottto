@@ -1,4 +1,5 @@
 //! One layout per pass, with row width selected independently for each day.
+mod billing;
 use super::*;
 use columns::tests::{decode, inline_names};
 

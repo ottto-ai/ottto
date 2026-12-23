@@ -1,5 +1,5 @@
 //! The same transcript lines through ordinary units and billed item counts.
-use super::*;
+use super::super::*;
 use crate::context_composition::v2::{checkpoint::CopiedMode, claude, codex, replay::ReplayWatch};
 use crate::snapshots::claude_request_money::e2::cache_oracle as money;
 
@@ -172,6 +172,11 @@ fn codex_cases() -> Vec<Case> {
 }
 
 fn read(case: &Case, cuts: bool) -> Record {
+    let birth = money::birth() + if case.name == "birth" { 30 } else { 0 };
+    read_from(case, cuts, birth)
+}
+
+fn read_from(case: &Case, cuts: bool, birth: i64) -> Record {
     let (mut index, mut state) = enabled();
     state.session = SESSION.into();
     state.copied = CopiedMode::Own;
@@ -186,7 +191,6 @@ fn read(case: &Case, cuts: bool) -> Record {
     with_sink(|out| {
         let mut bytes = Vec::new();
         for line in &case.lines {
-            let birth = money::birth() + if case.name == "birth" { 30 } else { 0 };
             state.own_from = Some(birth * 1000);
             out.copied_before = Some(birth - 60);
             let line = line.to_string();
@@ -416,7 +420,14 @@ fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
 
 #[test]
 fn copied_replies_are_billed_once_on_the_owning_file() {
-    let birth = cases().into_iter().find(|c| c.name == "birth").unwrap();
+    let mut birth = cases().into_iter().find(|c| c.name == "birth").unwrap();
+    // The older cache fixtures predate the same-session page proof.
+    let first_birth = money::copy_birth();
+    for (line, ms) in birth.lines.iter_mut().zip([0, 29900, 31500]) {
+        let at = OffsetDateTime::from_unix_timestamp(first_birth).unwrap()
+            + time::Duration::milliseconds(ms);
+        line["timestamp"] = json!(at.format(&Rfc3339).unwrap());
+    }
     for (index, child, expected) in [(0, false, [0, 0, 100, 0, 5]), (1, true, [100, 0, 10, 0, 3])] {
         let parent = Case {
             name: "parent",
@@ -444,11 +455,57 @@ fn copied_replies_are_billed_once_on_the_owning_file() {
             [[110, 0, 1, 0, 1]]
         );
         for cuts in [false, true] {
-            let first = read(&parent, cuts);
-            let next = read(&second, cuts);
+            let first = read_from(&parent, cuts, first_birth);
+            let next = read_from(&second, cuts, first_birth + 30);
             assert_eq!(item_totals(&first), owner);
             assert_eq!(item_totals(&next), other);
             assert_eq!(next.units.values().next().unwrap().1.head[0], 2);
         }
     }
+}
+
+#[test]
+fn quiet_window_survives_fourteen_days_but_never_skipped_bytes() {
+    const DAY_SECS: i64 = 86_400;
+    let (mut index, mut state) = enabled();
+    let line = assistant("a", "10:00:00", 0, 100, 5);
+    with_sink(|out| claude::handle_line(out, &mut state, line.to_string().as_bytes()));
+    let saved = save(&mut state, 1, 30);
+    let mut cp = checkpoint(&saved);
+    let mut closed = cp.clone();
+    assert!(closed.compact(2));
+    assert!(cp.compact_idle(2, 2 * DAY_SECS + 1));
+    assert!(cp.parse.counts[0].window.is_some());
+    let expected = &closed.parse.counts[0].units;
+    assert_eq!(expected.keys().copied().collect::<Vec<_>>(), [13]);
+    assert_eq!(&cp.parse.counts[0].units, expected);
+    assert!(!cp.compact_idle(3, 14 * DAY_SECS));
+    assert_eq!(&cp.parse.counts[0].units, expected);
+
+    // A build that still closes at two days sees the same drained window.
+    let bytes = serde_json::to_vec(&cp).unwrap();
+    let mut restart: Checkpoint = serde_json::from_slice(&bytes).unwrap();
+    assert!(restart.compact(4));
+    assert!(restart.parse.counts[0].window.is_none());
+    assert_eq!(&restart.parse.counts[0].units, expected);
+    let mut resumed = cp.parse.clone().into_state().unwrap();
+    index
+        .begin_counts(&mut resumed, Mode::Forward, 30, 60, None, 4, 102)
+        .unwrap();
+    let line = assistant("b", "10:01:00", 100, 10, 3);
+    with_sink(|out| claude::handle_line(out, &mut resumed, line.to_string().as_bytes()));
+    finish(&mut resumed.counts, 4, true);
+    let record = &resumed.counts[0];
+    assert_eq!(record.generation, cp.parse.counts[0].generation);
+    let day = &record.units.values().next().unwrap().1;
+    assert_eq!((day.head[0], day.head[2]), (2, 1));
+    assert_eq!(
+        item_totals(record).values().copied().collect::<Vec<_>>(),
+        [[100, 0, 110, 0, 8]]
+    );
+
+    assert!(cp.compact_idle(5, 14 * DAY_SECS + 1));
+    assert!(cp.parse.counts[0].window.is_none());
+    assert_eq!(&cp.parse.counts[0].units, expected);
+    assert!(!cp.compact_idle(6, 15 * DAY_SECS));
 }

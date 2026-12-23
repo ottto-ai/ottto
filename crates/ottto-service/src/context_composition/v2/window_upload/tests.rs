@@ -2192,7 +2192,6 @@ fn model_ids_follow_the_shared_list() {
     }
 }
 
-mod billing;
 pub(in crate::context_composition::v2) mod marker;
 pub(in crate::context_composition::v2) mod pieces;
 mod readers;

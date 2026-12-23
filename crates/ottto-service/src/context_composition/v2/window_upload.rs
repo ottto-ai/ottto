@@ -1033,15 +1033,34 @@ fn generation(last: &mut u64, now: u64) -> Option<u64> {
 }
 
 pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool {
+    let end = if close { End::Close } else { End::Pass };
+    finish_window(records, revision, end)
+}
+
+pub(super) fn settle(records: &mut [Record], revision: u64) -> bool {
+    finish_window(records, revision, End::Settle)
+}
+
+enum End {
+    Pass,
+    Settle,
+    Close,
+}
+
+fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
     let Some(r) = records.last_mut() else {
         return false;
     };
     let Some(w) = &mut r.window else { return false };
-    if close {
-        w.close();
-    } else {
-        w.idle();
+    match end {
+        End::Pass => w.idle(),
+        End::Settle => w.settle(),
+        End::Close => w.close(),
     }
+    // A pass counts the bytes read with a window, even without new sums.
+    // An idle visit only changes the checkpoint when it drains new credit.
+    let close = matches!(end, End::Close);
+    let mut changed = !matches!(end, End::Settle);
     for mut sums in w.drain() {
         sums.day = sums.day.max(r.floor);
         // A continuation may add only a diagnostic. With the hint off it
@@ -1049,11 +1068,13 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
         if sums.cache_only() && !r.skills_cache {
             if let Some((_, saved)) = r.units.get_mut(&sums.day) {
                 saved.merge(&sums);
+                changed = true;
             } else if !close {
                 w.defer_cache(&sums);
             }
             continue;
         }
+        changed = true;
         let unit = r.units.entry(sums.day).or_default();
         unit.0 = revision;
         unit.1.day = sums.day;
@@ -1063,7 +1084,7 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
         r.limit = None;
         r.window = None;
     }
-    true
+    changed
 }
 
 // Keep row order and indices intact: an unresolved split refers to them.

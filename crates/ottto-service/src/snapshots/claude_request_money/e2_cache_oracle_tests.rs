@@ -75,14 +75,20 @@ pub(crate) fn prefix(lines: &[Value], proved: bool) -> Decision {
 }
 
 pub(crate) fn twins(a: &[Value], b: &[Value], child: bool) -> Vec<Decision> {
-    paired_items(a, b, child, 1, decisions)
+    paired_items(a, b, child, t0(), 1, decisions)
+}
+
+/// First file birth in seconds for a pair eligible for same-session page proof.
+pub(crate) fn copy_birth() -> i64 {
+    COPY_PROOF_FROM / 1000
 }
 
 /// Use the same page decision for item parity, retaining the actual grains.
 pub(crate) fn billed_items(a: &[Value], b: Option<(&[Value], bool)>) -> Vec<SnapshotItem> {
     let index = ScanIndex::default();
     if let Some((second, child)) = b {
-        return paired_items(a, second, child, 30, |mut items, index| {
+        let first = i128::from(copy_birth()) * 1_000_000_000;
+        return paired_items(a, second, child, first, 30, |mut items, index| {
             decide_page_copies(&mut items, index);
             items
         });
@@ -98,6 +104,7 @@ fn paired_items<T>(
     a: &[Value],
     b: &[Value],
     child: bool,
+    first_birth: i128,
     seconds: i128,
     decide: impl FnOnce(Vec<SnapshotItem>, &ScanIndex) -> T,
 ) -> T {
@@ -115,10 +122,10 @@ fn paired_items<T>(
         root_file("cache-twin")
     };
     let index = ScanIndex::default();
-    let mut items = read_items(&first, Some(t0()), &index, a);
+    let mut items = read_items(&first, Some(first_birth), &index, a);
     items.extend(read_items(
         &second,
-        Some(t0() + seconds * 1_000_000_000),
+        Some(first_birth + seconds * 1_000_000_000),
         &index,
         b,
     ));

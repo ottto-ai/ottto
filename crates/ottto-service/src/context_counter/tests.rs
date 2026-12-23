@@ -1103,3 +1103,68 @@ fn previous_rules_wait_for_a_new_window_and_a_new_day() {
     let next = w.drain().remove(0);
     assert!(next.counted_by_type() && !next.types.is_empty());
 }
+
+#[test]
+fn idle_settlement_preserves_growth_without_recrediting_lengths_calls_or_reads() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(7));
+    w.charge.as_mut().unwrap().done = false;
+    w.reply_item(Key::part("tool_call_text"), 7);
+    w.tool_result(
+        [(Key::part("file_tool"), 12)],
+        CallStatus::Failed,
+        None,
+        false,
+        0,
+    );
+    w.idle();
+    let mut day = w.drain().remove(0);
+    let mut closed = w.clone();
+    closed.close();
+    w.settle();
+    let settled = w.drain();
+    assert_eq!(settled, closed.drain());
+    day.merge(&settled[0]);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 7]);
+
+    let saved = json!(w);
+    assert!(saved.get("charge").is_none());
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    w.settle();
+    assert!(w.drain().is_empty());
+    w.reply_starts(Some(2), None);
+    charged(&mut w, [100, 0, 19, 0], Some(3));
+    w.close();
+    day.merge(&w.drain().remove(0));
+    assert_eq!(day.head, [2, 0, 1, 100, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        *day.cells(1, &Key::part("opening"), &None),
+        [0, 100, 0, 100, 0, 0, 0, 0, 0, 100, 0]
+    );
+    assert_eq!(
+        *day.cells(1, &Key::part("tool_call_text"), &None),
+        [0, 7, 7, 0, 0, 0, 0, 0, 0, 7, 0]
+    );
+    assert_eq!(
+        *day.cells(1, &Key::part("file_tool"), &None),
+        [1, 12, 12, 0, 1, 0, 0, 0, 0, 12, 0]
+    );
+    assert_eq!(typed(&mut day, "opening"), [100, 0, 100, 0, 0]);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 7, 0, 7]);
+    assert_eq!(typed(&mut day, "file_tool"), [0, 0, 12, 0, 0]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 3]);
+    assert_eq!(day.starts.iter().map(|cut| cut.3).sum::<u64>(), 2);
+}
+
+#[test]
+fn idle_settlement_counts_an_unmeasured_reply_once() {
+    let mut w = opened_window();
+    w.reply_starts(Some(2), None);
+    w.settle();
+    w.settle();
+    w.reply_starts(Some(3), None);
+    charged(&mut w, [100, 0, 0, 0], Some(0));
+    w.close();
+    assert_eq!(w.drain()[0].head[UNMEASURED], 1);
+}

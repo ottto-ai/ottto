@@ -1011,6 +1011,13 @@ in the order above. After masking and merging, rows join on window start,
 key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
 
+When a shard is visited, a file idle for more than two days, with no
+pending or current read, settles its last reply, lengths and calls. Its
+window and prompt order stay available until more than fourteen idle
+days have passed. A resumed request can still place growth on the first
+item of a settled reply. A restart that skips bytes drops the window
+immediately. Neither settlement nor closing reads the transcript.
+
 Only a day due to send 22 columns waits for its open reply to settle.
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.

@@ -823,8 +823,7 @@ impl Window {
             let today = day_sums(&mut self.out, self.day);
             today.type_rules = today.type_rules.min(self.type_rules);
         } else if let Some(charge) = bill {
-            self.prompt_is(charge.input(), charge.types[0]);
-            self.charge = Some(charge);
+            self.keep_charge(charge);
         }
     }
 
@@ -838,9 +837,19 @@ impl Window {
             && old.thinking <= charge.thinking
             && old.types.into_iter().zip(charge.types).all(|(a, b)| a <= b)
         {
-            self.prompt_is(charge.input(), charge.types[0]);
-            self.charge = Some(charge);
+            self.keep_charge(charge);
         }
+    }
+
+    fn keep_charge(&mut self, mut charge: Charge) {
+        // A cold checkpoint settles without another read to set day_limit.
+        // Keep the original day cap across that restore.
+        if let Some(limit) = self.day_limit {
+            let end = (i64::from(limit) + 1) * DAY_MS - 1;
+            charge.at = charge.at.map(|at| at.min(end));
+        }
+        self.prompt_is(charge.input(), charge.types[0]);
+        self.charge = Some(charge);
     }
 
     fn prompt_is(&mut self, total: u64, read: u64) {
@@ -938,7 +947,6 @@ impl Window {
     /// Lengths land on the request that measured them, capped at `cap`; at
     /// the window's end, on its last request, uncapped.
     fn credit_lengths(&mut self, cap: u64, slots: &[usize]) {
-        let today = day_sums(&mut self.out, self.day);
         for &slot in slots {
             self.items[slot] = 0;
             self.whole[slot] = false;
@@ -948,6 +956,7 @@ impl Window {
             let length = slots.iter().filter_map(|&slot| row.take_length(slot));
             let length = length.fold(0, u64::saturating_add).min(cap);
             if length > 0 {
+                let today = day_sums(&mut self.out, self.day);
                 bump(
                     &mut today.cells(self.start, &row.k, &self.model)[LENGTH],
                     length,
@@ -1140,11 +1149,11 @@ impl Window {
     /// What entered since the last request is credited to this one (or, at
     /// the window's end, to the last one, which never carried it).
     fn credit_items(&mut self, carried: bool) {
-        let today = day_sums(&mut self.out, self.day);
         for row in &mut self.rows {
             if row.held == [0; 6] {
                 continue;
             }
+            let today = day_sums(&mut self.out, self.day);
             let cells = today.cells(self.start, &row.k, &self.model);
             if row.held[CALLS] > 0 && row.n[CALLED] == 0 {
                 row.n[CALLED] = 1;
@@ -1157,6 +1166,7 @@ impl Window {
             }
         }
         if take(&mut self.tools_changed) {
+            let today = day_sums(&mut self.out, self.day);
             // Replace the day's previous sizes only for names in this window.
             for (name, ..) in &self.tools {
                 today.tool(name).1 = 0;
@@ -1202,7 +1212,25 @@ impl Window {
         }
     }
 
-    /// The window ends here without a compaction (its file went idle).
+    /// Credit an idle window as at close, retaining the first item of each
+    /// split for growth on resume. Its length has already been credited.
+    pub(crate) fn settle(&mut self) {
+        if self.requests == 0 {
+            return;
+        }
+        let first = self.first;
+        self.close();
+        for (slot, index) in first.into_iter().enumerate() {
+            if let Some(index) = index
+                && let Some(row) = self.rows.get_mut(index)
+            {
+                self.first[slot] = Some(index);
+                row.split[slot] = Some(0);
+            }
+        }
+    }
+
+    /// The window ends here without another measurement.
     pub(crate) fn close(&mut self) {
         if self.requests == 0 {
             return;

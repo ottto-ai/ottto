@@ -1121,7 +1121,7 @@ fn process_scope(
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
-                && checkpoint.compact(generation)
+                && checkpoint.compact_idle(generation, run.now.unix_timestamp())
             {
                 compacted += 1;
             }
