@@ -594,13 +594,13 @@ and skill text never leave the Mac. The context-footprint opt-outs (including
 
 When requested, a Codex footprint also identifies the registered config folder,
 reports whether its fallback list includes CLAUDE.md and gives the byte sizes
-of CLAUDE.md, CLAUDE.local.md and .claude/CLAUDE.md at the project root. This
-uses file metadata only. Missing files count as zero bytes. The group is
-omitted without a parsed configuration or complete measurements. Only with
-Readable labels on can it include the home-relative config folder and the
-verified account and workspace hashes.
-These folder details can also include the sizes in bytes of AGENTS.md and
-AGENTS.override.md at the project root, never their contents or paths.
+of CLAUDE.md, CLAUDE.local.md, .claude/CLAUDE.md, AGENTS.md and
+AGENTS.override.md at the project root. This uses file metadata only.
+Missing files count as zero bytes. The group requires a parsed configuration
+and all three CLAUDE file sizes. If either AGENTS file cannot be measured,
+only the two AGENTS sizes are omitted. Only with Readable labels on can it
+include the home-relative config folder and the verified account and
+workspace hashes.
 
 MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
 and Readable labels are on, the daemon starts each enabled stdio
