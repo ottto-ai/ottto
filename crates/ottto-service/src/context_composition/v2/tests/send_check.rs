@@ -510,13 +510,20 @@ fn claude_limited_rows_cover_the_same_days() {
     let handover = Handover::new("rows", Source::Claude, Some(1));
     let cwd = handover.env.cwd();
     let file = format!("{cwd}/src/shared.rs");
+    // One file per session. A pass dated ahead of the real clock takes a file
+    // made after it for an old one, so the later read goes into a file it knows.
     let read = |name: &str, n: i64| {
         let mut records = claude_read_turn(&cwd, day(n).date(), n as u32 + 1, &file);
         for record in &mut records {
             record["uuid"] = json!(format!("{name}-{}", record["uuid"].as_str().unwrap()));
             record["sessionId"] = json!(name);
         }
-        write_records(&handover.env.root.join(format!("p/{name}.jsonl")), &records);
+        let path = handover.env.root.join(format!("p/{name}.jsonl"));
+        if path.exists() {
+            append_records(&path, &records);
+        } else {
+            write_records(&path, &records);
+        }
     };
     read("x", 2);
     read("y", 2);
@@ -531,8 +538,9 @@ fn claude_limited_rows_cover_the_same_days() {
         (&json!("all"), 0)
     );
 
-    read("z", 45);
+    read("x", 45);
     let sent = handover.pass(45, "b", "device-b");
+    assert_eq!(sent.len(), 1);
     let files = sent[0].body["top_files"].as_array().unwrap();
     let row = files
         .iter()
