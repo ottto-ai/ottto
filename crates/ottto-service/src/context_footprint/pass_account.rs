@@ -7,6 +7,7 @@
 //! device is no longer the one it began with. Nothing kept on the Mac changes.
 
 use ottto_core::LocalDeviceBinding;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
@@ -33,11 +34,13 @@ pub(crate) struct PassAccount {
     device: LocalDeviceBinding,
     /// The signed-in organization and user ids.
     signed_in: (Option<String>, Option<String>),
-    /// The first whole UTC day after this account started here without its
-    /// earlier history. `None`: it takes every day. A start that was saved
-    /// but cannot be read, or was saved for another user, is a day that no
-    /// use reaches.
-    first_day: Option<UtcDay>,
+    /// The days this account takes when it started here without its earlier
+    /// history: from the first whole UTC day after that start to the day
+    /// after the pass began (a use dated later was not recorded by a clock
+    /// that agrees with this one). `None`: it takes every day. A start that
+    /// was saved but cannot be read, or was saved for another user, takes no
+    /// day.
+    days: Option<RangeInclusive<UtcDay>>,
     /// Set by the first check that fails: the pass sends nothing after it,
     /// even if the files say the same again later.
     left: AtomicBool,
@@ -48,16 +51,23 @@ impl PassAccount {
     pub(crate) fn begin(device: &LocalDeviceBinding, support_dir: &Path) -> Self {
         let signed_in = signed_in();
         let saved = crate::backfill::load_backfill_state(support_dir);
-        let first_day = crate::context_composition::saved_start(
-            &saved,
-            signed_in.1.as_deref(),
-            OffsetDateTime::now_utc(),
-        )
-        .map(|(_, first)| first);
+        let now = OffsetDateTime::now_utc();
+        // A saved start whose UTC date is out of range cannot be read.
+        let no_utc_date = saved
+            .backfill_cutoff_at
+            .as_deref()
+            .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+            .is_some_and(|at| at.checked_to_offset(UtcOffset::UTC).is_none());
+        let first = if no_utc_date {
+            Some(UtcDay::MAX)
+        } else {
+            crate::context_composition::saved_start(&saved, signed_in.1.as_deref(), now)
+                .map(|(_, first)| first)
+        };
         Self {
             device: device.clone(),
             signed_in,
-            first_day,
+            days: first.map(|first| first..=now.date().to_julian_day() + 1),
             left: AtomicBool::new(false),
         }
     }
@@ -65,9 +75,9 @@ impl PassAccount {
     /// Whether a use on `day` is this account's. A use with no known day is
     /// only when the account takes every day.
     pub(crate) fn takes(&self, day: Option<UtcDay>) -> bool {
-        match self.first_day {
+        match &self.days {
             None => true,
-            Some(first) => day.is_some_and(|day| day >= first),
+            Some(days) => day.is_some_and(|day| days.contains(&day)),
         }
     }
 

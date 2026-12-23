@@ -838,31 +838,17 @@ fn deliver(
     observer.end(&view, &end);
     (want, offset)
 }
-/// For the account-switch cases: one fresh session per `(folder, start time)`
+/// For the account-switch cases: one fresh session per list of meta rows
 /// through the feed, then the folders one pass of `account` would upload.
-pub(crate) fn folders_taken(
-    starts: &[(PathBuf, Option<String>)],
-    account: &PassAccount,
-) -> BTreeSet<PathBuf> {
-    let sessions = ScratchDir::new("codex-account-switch-sessions");
+pub(crate) fn folders_taken(sessions: &[Vec<Value>], account: &PassAccount) -> BTreeSet<PathBuf> {
+    let dir = ScratchDir::new("codex-account-switch-sessions");
     let support = ScratchDir::new("codex-account-switch-support");
-    let roots = [sessions.to_path_buf()];
+    let roots = [dir.to_path_buf()];
     let feed = Arc::new(CodexPreludeFeed::default());
-    for (n, (folder, at)) in starts.iter().enumerate() {
-        let mut payload = json!({"id": format!("s{n}"), "cwd": folder, "context_window": 1000});
-        if let Some(at) = at {
-            payload["timestamp"] = json!(at);
-        }
-        write_rollout(
-            &feed,
-            &roots,
-            &sessions,
-            &format!("rollout-{n}.jsonl"),
-            &[
-                json!({"type": "session_meta", "payload": payload}),
-                usage(10),
-            ],
-        );
+    for (n, metas) in sessions.iter().enumerate() {
+        let mut rows = metas.clone();
+        rows.push(usage(10));
+        write_rollout(&feed, &roots, &dir, &format!("rollout-{n}.jsonl"), &rows);
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     let takes = |day| account.takes(day);

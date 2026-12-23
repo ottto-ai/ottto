@@ -121,6 +121,8 @@ impl Mac {
     }
 }
 
+const LATER_ROW: &str = "dated-by-a-later-row";
+
 /// The folders used on this Mac, each with the recorded times of its uses in
 /// order. `None` is a use whose time was not recorded.
 fn uses(mac: &Mac) -> Vec<(&'static str, Vec<Option<String>>)> {
@@ -136,6 +138,12 @@ fn uses(mac: &Mac) -> Vec<(&'static str, Vec<Option<String>>)> {
         ("again", vec![at(-1, 0)]),
         ("returned", vec![at(-6, 0), at(-1, 0)]),
         ("undated", vec![None]),
+        // Not dated itself; in Codex a later row of the same session, for
+        // another folder, carries a time the account would take.
+        (LATER_ROW, vec![None]),
+        // Dated after the day the pass runs on: no clock that agrees with
+        // this Mac's recorded it.
+        ("dated-ahead", vec![at(3, 0)]),
         // A recorded time whose UTC date is past the last one a date holds.
         (
             "no-utc-date",
@@ -200,12 +208,27 @@ fn claude_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<Str
 
 /// Codex: every use is a fresh session start.
 fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<String> {
-    let starts: Vec<(PathBuf, Option<String>)> = folders(mac, root)
-        .into_iter()
-        .flat_map(|(dir, times)| times.into_iter().map(move |at| (dir.clone(), at)))
-        .collect();
+    let meta = |n: usize, dir: &Path, at: Option<String>| {
+        let mut payload = json!({"id": format!("s{n}"), "cwd": dir, "context_window": 1000});
+        if let Some(at) = at {
+            payload["timestamp"] = json!(at);
+        }
+        json!({"type": "session_meta", "payload": payload})
+    };
+    let mut sessions: Vec<Vec<Value>> = Vec::new();
+    for (dir, times) in folders(mac, root) {
+        for at in times {
+            let n = sessions.len();
+            let mut rows = vec![meta(n, &dir, at)];
+            if dir.ends_with(LATER_ROW) {
+                let dated = mac.noon(-1).format(&Rfc3339).unwrap();
+                rows.push(meta(n, &root.join("again"), Some(dated)));
+            }
+            sessions.push(rows);
+        }
+    }
     names(crate::codex_prelude_footprint::tests::folders_taken(
-        &starts, account,
+        &sessions, account,
     ))
 }
 
@@ -219,7 +242,7 @@ fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<Stri
 #[serial_test::serial]
 fn a_saved_start_decides_which_recent_folders_are_uploaded() {
     type Setup = fn(&Mac) -> LocalDeviceBinding;
-    let cases: [(&str, Setup, &[&str]); 5] = [
+    let cases: [(&str, Setup, &[&str]); 6] = [
         (
             "start fresh",
             |mac| {
@@ -238,6 +261,8 @@ fn a_saved_start_decides_which_recent_folders_are_uploaded() {
                 "after",
                 "again",
                 "before",
+                "dated-ahead",
+                LATER_ROW,
                 "no-utc-date",
                 "returned",
                 "switch-day",
@@ -259,6 +284,19 @@ fn a_saved_start_decides_which_recent_folders_are_uploaded() {
                 mac.sign_in("a", None);
                 mac.sign_in("b", Some(mac.noon(-4)));
                 mac.files_of("c")
+            },
+            &[],
+        ),
+        (
+            "a start with no UTC date",
+            |mac| {
+                mac.sign_in("a", None);
+                let device = mac.sign_in("b", Some(mac.noon(-4)));
+                let path = crate::backfill::backfill_state_path(&mac.support);
+                let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                state["backfill_cutoff_at"] = json!("9999-12-31T23:59:59-01:00");
+                fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+                device
             },
             &[],
         ),

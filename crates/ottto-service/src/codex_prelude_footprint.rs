@@ -321,8 +321,10 @@ impl CodexPreludeParser {
         }
         match kind {
             "session_meta" => {
+                // The start time is the first meta row's, as the folder is.
+                let first = self.session_id.is_none();
                 note_session_meta(prelude, &mut self.session_id, payload);
-                if prelude.started_at.is_none() {
+                if first {
                     prelude.started_at = payload
                         .get("timestamp")
                         .or_else(|| value.get("timestamp"))
