@@ -190,7 +190,8 @@ pub fn load_backfill_state(state_dir: &Path) -> BackfillState {
 /// [`load_backfill_state`] for a reader that decides what to send by the
 /// saved start. A path that is there but opens as "no file", as a link to
 /// nothing does, fails closed too. The one open decides, so a link whose
-/// target comes back right after it does not pass for "nothing saved".
+/// target comes back right after it does not pass for "nothing saved"; and
+/// only a second "no file", from the path itself, says nothing was saved.
 pub fn load_backfill_state_for_send(state_dir: &Path) -> BackfillState {
     load_state(state_dir, true)
 }
@@ -205,7 +206,11 @@ fn load_state(state_dir: &Path, a_link_to_nothing_fails: bool) -> BackfillState 
     match File::open(&path) {
         Ok(file) => serde_json::from_reader(BufReader::new(file)).unwrap_or_else(|_| unverified()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if a_link_to_nothing_fails && path.symlink_metadata().is_ok() {
+            let nothing_there = || {
+                let found = path.symlink_metadata();
+                found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            };
+            if a_link_to_nothing_fails && !nothing_there() {
                 unverified()
             } else {
                 BackfillState::default()

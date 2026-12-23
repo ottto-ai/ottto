@@ -321,10 +321,8 @@ impl CodexPreludeParser {
         }
         match kind {
             "session_meta" => {
-                // The start time is the first meta row's, as the folder is.
-                let first = self.session_id.is_none();
                 note_session_meta(prelude, &mut self.session_id, payload);
-                if first {
+                if prelude.started_at.is_none() {
                     prelude.started_at = payload
                         .get("timestamp")
                         .or_else(|| value.get("timestamp"))
@@ -1450,7 +1448,8 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
     );
     let (mut uploaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
     for (prelude, workspace, codex_home, skill_tokens, shared_root) in candidates {
-        if Instant::now() >= deadline {
+        // Once the account check has failed nothing more goes.
+        if Instant::now() >= deadline || account.stopped() {
             break;
         }
         let mut request = build_request(RequestInputs {

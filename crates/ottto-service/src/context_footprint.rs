@@ -638,7 +638,9 @@ fn harvest_recent_workspaces(
     let mut mcp_sampled = false;
     let managed_mcp = crate::mcp_inventory::claude_has_managed_mcp_config();
     for workspace in workspaces {
-        if Instant::now() >= deadline {
+        // Once the account check has failed nothing more goes: no further
+        // folder is read.
+        if Instant::now() >= deadline || account.stopped() {
             break;
         }
         // Held open from before its trust was checked: the read starts in

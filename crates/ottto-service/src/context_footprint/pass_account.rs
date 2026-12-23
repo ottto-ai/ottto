@@ -111,6 +111,11 @@ impl PassAccount {
         self.still_signed_in_and(|| true)
     }
 
+    /// Whether a check has failed: the pass has nothing more to send.
+    pub(crate) fn stopped(&self) -> bool {
+        self.left.load(Ordering::Acquire)
+    }
+
     /// As [`Self::still_signed_in`], with the caller's own `reads` made before
     /// the identity reservation is read.
     pub(crate) fn still_signed_in_and(&self, reads: impl FnOnce() -> bool) -> bool {

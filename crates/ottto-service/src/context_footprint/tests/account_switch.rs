@@ -139,8 +139,8 @@ fn uses(mac: &Mac) -> Vec<(&'static str, Vec<Option<String>>)> {
         ("again", vec![at(-1, 0)]),
         ("returned", vec![at(-6, 0), at(-1, 0)]),
         ("undated", vec![None]),
-        // Not dated itself; in Codex a later row of the same session, for
-        // another folder, carries a time the account would take.
+        // Not dated itself. In Codex a later meta row of the same session
+        // carries a time: the session is then dated by it, as on main.
         (LATER_ROW, vec![None]),
         // Dated the day after the pass runs: no clock that agrees with this
         // Mac's recorded it.
@@ -331,7 +331,14 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
             let mac = Mac::new("folders");
             let device = setup(&mac);
             let root = test_scratch::ScratchDir::new("footprint-switch-work");
-            let expected: BTreeSet<String> = expected.iter().map(|name| name.to_string()).collect();
+            let mut expected: BTreeSet<String> =
+                expected.iter().map(|name| name.to_string()).collect();
+            // The Codex session's later row is dated the day before the pass,
+            // which both of these accounts take.
+            let dated_later = ["start fresh", "switch back to the first account"];
+            if app == "codex" && dated_later.contains(&case) {
+                expected.insert(LATER_ROW.to_string());
+            }
             let (taken, _) = taken(&mac, &root, &mac.pass(&device));
             assert_eq!(taken, expected, "{app}: {case}");
         }
@@ -425,7 +432,7 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
                 mac.sign_in("a", None);
                 mac.sign_in("b", Some(mac.noon(-4)))
             },
-            [6, 7],
+            [6, 6],
             |mac, left| {
                 let first = mac.noon(-3).date();
                 format!("x_left_no_day={left} x_start_unclear=0 x_start_day={first}")
