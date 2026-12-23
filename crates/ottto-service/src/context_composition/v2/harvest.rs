@@ -881,6 +881,9 @@ pub(super) fn run_for_device(
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
+        let labels_switched = fetched
+            .as_ref()
+            .map_or_else(Default::default, |hint| hint.labels_switched_on_at);
         let mut uploader = relay_token.map(|token| ClientUploader {
             clock,
             state_dir: &dir,
@@ -897,8 +900,9 @@ pub(super) fn run_for_device(
             policy: rules.policy,
             details_enabled,
             names_withheld: rules.names_withheld,
+            labels_switched,
             // Set by `Gate::begin_pass`.
-            labels_since: None,
+            account_since: None,
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));

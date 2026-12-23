@@ -35,7 +35,8 @@ fn composition_reply(body: &'static str) -> (UploadResult, bool) {
         policy: Default::default(),
         details_enabled: false,
         names_withheld: false,
-        labels_since: None,
+        labels_switched: crate::snapshot_client::LabelsSwitch::Never,
+        account_since: None,
     };
     let result = upload_scope(
         &state,

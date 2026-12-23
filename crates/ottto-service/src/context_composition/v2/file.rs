@@ -102,6 +102,8 @@ pub(super) struct LineSink<'a> {
     /// Day for lines without a timestamp: the day they are read.
     pub(super) fallback_day: Day,
     pub(super) history_cutoff: Option<super::checkpoint::Stamp>,
+    /// `Gate::names_all_days`: no name has to belong to a day.
+    pub(super) names_all_days: bool,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
@@ -255,14 +257,14 @@ pub(super) fn result_key(
     key
 }
 
-/// Whether a result's names may be stored under its day: its call was made on
-/// that day too, and was read in this pass. Uploads name whole days only, so a
-/// name has to belong to the day it is stored under.
-pub(super) fn one_day(day: Day, ts: Option<i64>, call: Option<&OpenCall>) -> bool {
-    ts.is_some() && call.is_some_and(|call| call.day == Some(day))
-}
-
 impl LineSink<'_> {
+    /// Whether a result's names may be stored under its day: its call was made
+    /// on that day too, and was read in this pass. Uploads name whole days, so
+    /// a name has to belong to the day it is stored under.
+    pub(super) fn may_name(&self, day: Day, ts: Option<i64>, call: Option<&OpenCall>) -> bool {
+        self.names_all_days || (ts.is_some() && call.is_some_and(|call| call.day == Some(day)))
+    }
+
     // Filter before either daily totals or session days consume this line.
     pub(super) fn before_import(&mut self, at: Option<time::OffsetDateTime>) -> bool {
         if let (Some(since), Some(at)) = (self.history_cutoff, at)
@@ -420,7 +422,7 @@ impl LineSink<'_> {
             return;
         }
         // Counted on the day it is read, which is not known to be its own.
-        if ts.is_none() {
+        if ts.is_none() && !self.names_all_days {
             slot.server = None;
             file = None;
         }

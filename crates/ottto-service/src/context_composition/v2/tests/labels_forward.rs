@@ -1,7 +1,8 @@
-//! Readable labels apply forward in the changed-days upload: names are sent
-//! only for days after labels were turned on.
+//! Names in the changed-days upload: every name while nobody ever switched
+//! readable labels, else only those of days after they were switched on.
 use super::*;
 use crate::composition_kinds::Part;
+use crate::snapshot_client::LabelsSwitch;
 
 const SOURCE: Source = Source::Claude;
 const FOLDER: &str = "quiet-folder";
@@ -10,31 +11,33 @@ const OFF: &str = "amber";
 const SWITCH: &str = "birch";
 const AFTER: &str = "cedar";
 
-/// The server's side of the setting.
-#[derive(Default)]
+/// The server's side of the setting, and who is signed in here.
 struct Setting {
     on: bool,
-    /// Since when, as the server says it; `None` when it does not say.
-    on_since: Option<OffsetDateTime>,
-    /// The settings could not be read: the policy is the remembered one.
-    unread: bool,
+    switched: LabelsSwitch,
+    account: &'static str,
+    device: &'static str,
+    /// The server takes session days: their records name the accounts seen.
+    session_days: bool,
     payloads: Vec<Value>,
 }
 
 impl Uploader for Setting {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
-        if self.unread {
+        if !self.session_days {
             return Ok(Default::default());
         }
-        let since = self.on_since.filter(|_| self.on);
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
-                "destination":"a", "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                "labels_on_since":since.map(|at| at.unix_timestamp_nanos() as i64),
-                "folders":false
+                "destination":self.account,
+                "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                "labels_on_since":null, "folders":false
             }))
             .unwrap(),
         ))
+    }
+    fn binding_current(&self, account: &str) -> bool {
+        account.is_empty() || account == self.account
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         self.payloads.push(request.clone());
@@ -62,7 +65,14 @@ impl Folder {
     fn new(name: &str) -> Self {
         Self {
             env: Env::new(name),
-            setting: Setting::default(),
+            setting: Setting {
+                on: false,
+                switched: LabelsSwitch::Unknown,
+                account: "a",
+                device: "device-a",
+                session_days: false,
+                payloads: Vec::new(),
+            },
         }
     }
 
@@ -93,6 +103,7 @@ impl Folder {
     /// One pass on day `n`: the body it uploaded, if any.
     fn pass(&mut self, n: i64) -> Option<Value> {
         let (env, now, on) = (&self.env, Self::day(n), self.setting.on);
+        let (destination, labels_switched) = (self.setting.device, self.setting.switched);
         let sent = self.setting.payloads.len();
         let mut run = Run {
             clock: &env.clock,
@@ -114,7 +125,7 @@ impl Folder {
         let target = UploadTarget {
             uploader: &mut self.setting,
             machine_id: "machine-test",
-            destination: "device|machine|api",
+            destination,
             policy: crate::snapshots::SnapshotUploadPolicy {
                 session_titles_enabled: on,
                 workspace_labels_enabled: on,
@@ -122,7 +133,8 @@ impl Folder {
             },
             details_enabled: true,
             names_withheld: true,
-            labels_since: None,
+            labels_switched,
+            account_since: None,
         };
         run_source(&mut run, SOURCE, from_ref(&env.root), Some(target), None);
         let body = self.setting.payloads[sent..].last().cloned();
@@ -132,29 +144,11 @@ impl Folder {
         body
     }
 
-    /// Change the first confirmation kept beside the setting. A pass takes it
-    /// from the real clock, which is ahead of these days.
-    fn confirm(&self, at: Option<OffsetDateTime>) {
-        let file = install_path(&self.env.state, SOURCE.label());
-        let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
-        let gate = install["gate"].as_object_mut().unwrap();
-        assert!(gate.remove("labels_confirmed_at").is_some());
-        if let Some(at) = at {
-            gate.insert(
-                "labels_confirmed_at".into(),
-                json!(at.unix_timestamp_nanos() as i64),
-            );
-        }
-        checkpoint::write_json(&file, &install).unwrap();
-    }
-
-    /// Labels are turned on and confirmed on day `n`; what that pass uploads.
+    /// Labels are switched on on day `n`; what that day's pass uploads.
     fn turn_on(&mut self, n: i64) -> Option<Value> {
         self.setting.on = true;
-        self.setting.on_since = Some(Self::day(n));
-        let body = self.pass(n);
-        self.confirm(Some(Self::day(n)));
-        body
+        self.setting.switched = LabelsSwitch::At(Self::day(n).unix_timestamp());
+        self.pass(n)
     }
 }
 
@@ -547,32 +541,115 @@ fn a_session_that_began_before_labels_names_no_tool() {
     folder.env.cleanup();
 }
 
-/// Labels on, but since when is not known, or not confirmed on this
-/// Mac: no name.
+/// Nobody ever switched labels: every name goes, also in the all-time rows and
+/// with a result that came in a later pass.
 #[test]
-fn no_name_without_a_confirmed_labels_time() {
-    let mut folder = Folder::new("labels-forward-unknown");
-    folder.setting.on = true;
+fn labels_never_switched_name_everything() {
+    let mut folder = Folder::new("labels-forward-never");
+    (folder.setting.on, folder.setting.switched) = (true, LabelsSwitch::Never);
     folder.work(0, "s1", OFF);
-    let unknown = folder.pass(0).unwrap();
-    folder.turn_on(1);
-    folder.work(2, "s2", AFTER);
-    assert!(folder.pass(2).unwrap().to_string().contains(AFTER));
-    // Settings that cannot be read may have changed: the upload waits.
-    folder.setting.unread = true;
-    folder.work(3, "s3", AFTER);
-    assert_eq!(folder.pass(3), None);
-    folder.setting.unread = false;
-    // State from before confirmations were kept: this Mac's first look
-    // counts, not the days before it.
-    folder.confirm(None);
-    let unconfirmed = folder.pass(3).unwrap();
-    for body in [&unknown, &unconfirmed] {
-        assert!(rows(body, "tools").is_empty());
-        for word in [OFF, AFTER, FOLDER] {
-            assert!(!body.to_string().contains(word), "{word}");
-        }
+    let first = folder.pass(0).unwrap();
+    let named = |body: &Value, list: &str, window: &str, word: &str| {
+        rows(body, list)
+            .iter()
+            .any(|row| row["window"] == window && row.to_string().contains(word))
+    };
+    for window in ["7d", "30d", "all"] {
+        assert!(named(&first, "tools", window, OFF), "{window}");
     }
+    for window in ["30d", "all"] {
+        assert!(named(&first, "parts", window, OFF), "{window}");
+    }
+    for list in ["top_files", "top_files_7d"] {
+        assert!(rows(&first, list)[0].to_string().contains(OFF), "{list}");
+        let withheld = list.replace("files", "files_withheld");
+        assert!(first.get(withheld).is_none());
+    }
+    assert!(rows(&first, "sessions")[0].get("top_tool").is_some());
+    assert_eq!(first["workspace_label"], FOLDER);
+
+    let (cwd, path) = (folder.env.cwd(), folder.env.root.join("p/s2.jsonl"));
+    let turn = |day| {
+        let mut turn = claude_turn(&cwd, Folder::day(day).date(), 41);
+        turn[1]["message"]["content"][0]["name"] = json!(format!("mcp__{SWITCH}__lookup"));
+        as_session(turn, "s2")
+    };
+    write_records(&path, &turn(1)[..2]);
+    folder.pass(1);
+    append_records(&path, &turn(2)[2..]);
+    assert!(named(&folder.pass(2).unwrap(), "tools", "all", SWITCH));
+    folder.env.cleanup();
+}
+
+/// Labels on, but the settings do not say since when, or could not be read: an
+/// upload would replace the server's names with nothing, so it waits.
+#[test]
+fn an_unknown_switch_time_waits_for_a_pass_that_knows() {
+    let mut folder = Folder::new("labels-forward-unknown");
+    folder.work(0, "s1", OFF);
+    // Labels off: the switch time is not needed.
+    let off = folder.pass(0).expect("labels off still uploads");
+    assert!(!off.to_string().contains(OFF));
+
+    folder.setting.on = true;
+    folder.work(1, "s2", AFTER);
+    assert_eq!(folder.pass(1), None);
+    // The same folder unchanged, and a week later: still nothing.
+    assert_eq!(folder.pass(1), None);
+    assert_eq!(folder.pass(9), None);
+
+    folder.setting.switched = LabelsSwitch::Never;
+    let known = folder.pass(9).expect("nothing counted was lost");
+    for word in [OFF, AFTER, FOLDER] {
+        assert!(known.to_string().contains(word), "{word}");
+    }
+    let days: BTreeSet<_> = rows(&known, "daily_aggregates")
+        .iter()
+        .map(|row| row["date"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        days.contains(&crate::context_composition::measure::date_ymd(
+            Folder::day(1).date()
+        ))
+    );
+    folder.env.cleanup();
+}
+
+/// Another account counted here and its history came along. Labels may have
+/// been off for it, so its days go with their totals and without names. This
+/// account's own days are named, though it never switched labels.
+#[test]
+fn days_of_an_earlier_account_go_without_names() {
+    let mut folder = Folder::new("labels-forward-account");
+    folder.setting.session_days = true;
+    (folder.setting.on, folder.setting.switched) = (true, LabelsSwitch::Never);
+    folder.work(0, "s1", OFF);
+    // A first account keeps its names.
+    assert!(folder.pass(0).unwrap().to_string().contains(OFF));
+
+    // It signs in again on a new registration: still the only one.
+    window_upload::tests::change_account(&folder.env.state);
+    folder.setting.device = "device-a2";
+    assert!(folder.pass(0).unwrap().to_string().contains(OFF));
+
+    window_upload::tests::change_account(&folder.env.state);
+    (folder.setting.account, folder.setting.device) = ("b", "device-b");
+    let brought = folder.pass(0).expect("the history comes along");
+    assert_ne!(rows(&brought, "daily_aggregates").len(), 0);
+    assert_ne!(brought["top_files_withheld"]["files"], 0);
+    for word in [OFF, FOLDER] {
+        assert!(!brought.to_string().contains(word), "{word}");
+    }
+
+    // The change is stamped by the real clock, which is ahead of these days.
+    let file = install_path(&folder.env.state, SOURCE.label());
+    let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+    install["gate"]["since_nanos"] = json!(Folder::day(0).unix_timestamp_nanos() as i64);
+    checkpoint::write_json(&file, &install).unwrap();
+    folder.work(1, "s2", AFTER);
+    let own = folder.pass(1).unwrap().to_string();
+    assert!(own.contains(AFTER) && own.contains(FOLDER));
+    assert!(!own.contains(OFF));
     folder.env.cleanup();
 }
 

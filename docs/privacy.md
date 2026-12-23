@@ -365,15 +365,17 @@ what it uploaded before, and the daemon reads no transcript again to fill it
 in. Turning a setting off takes effect on the server for data already uploaded,
 and on every later upload.
 
-Daily context composition uploads name tools, MCP servers and files only for
-whole UTC days after readable labels were turned on and this Mac confirmed it.
-A folder's label goes only once a tool was used there on such a day, and a
-session's largest tool only when all its uploaded days qualify. The seven-day
-and 30-day file lists go by name once all their days qualify. Totals of other
-days, and all-time totals, go without names. The daemon keeps a result's names
-only if it read the tool call in the same pass and both happened on the same UTC
-day. If a time is not known, the name does not go. Turning labels off and on
-again starts this over.
+While nobody ever switched readable labels, daily context composition uploads
+name tools, MCP servers, files and folders for every day. After a switch they
+name them only for whole UTC days after labels were switched on. A folder's
+label then goes only once a tool was used there on such a day, and a session's
+largest tool only when all its uploaded days qualify. The seven-day and 30-day
+file lists go by name once all their days qualify. Totals of other days, and
+all-time totals, go without names. The daemon then keeps a result's names only
+if it read the tool call in the same pass and both happened on the same UTC
+day. If the server does not say when labels were switched, the upload waits.
+When an account takes over the history another account counted on this Mac,
+those days go with their totals and without names.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks

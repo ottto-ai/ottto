@@ -847,7 +847,7 @@ pub(super) fn run_source_inner(
         ) else {
             continue;
         };
-        if let Some(target) = target.as_mut().filter(|_| !index.gate.labels_unread()) {
+        if let Some(target) = target.as_mut().filter(|t| !t.names_unknown()) {
             crate::start_token_meter::assert_no_meter("composition upload");
             let result = upload_checked(
                 &run.state_dir,
@@ -882,7 +882,7 @@ pub(super) fn run_source_inner(
     }
 
     if let Some(target) = target.as_mut() {
-        if !index.gate.labels_unread() {
+        if !target.names_unknown() {
             upload_other_scopes(
                 run, source, &mut index, &uploaded, target, window, &mut stats,
             );
@@ -1525,6 +1525,7 @@ fn read_file(
     let before = stats.lines;
     let mut out = LineSink {
         history_cutoff: item.found.history.map(|(_, since)| since),
+        names_all_days: index.gate.names_all_days,
         replay: Default::default(),
         replay_seed: (index.gate.counting() && !state.counts.is_empty())
             .then_some((&file, &mut stats.bytes_head)),

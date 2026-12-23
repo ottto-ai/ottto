@@ -138,6 +138,9 @@ pub(super) struct Gate {
     // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
+    /// Names of every day may go (`ALL_DAYS`), also those of late results.
+    #[serde(skip)]
+    pub(super) names_all_days: bool,
 }
 
 fn uninterrupted(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -759,21 +762,6 @@ impl Gate {
                 .is_some_and(|at| self.current.at >= *at)
     }
 
-    /// The time `counter_labels` starts naming lines from, in unix seconds.
-    fn labels_since(&self) -> Option<i64> {
-        let since = self.current.labels_on_since?;
-        let boundary = since.max(self.labels_confirmed_at?.into());
-        i64::try_from(boundary.div_euclid(1_000_000_000))
-            .ok()
-            .filter(|_| self.active() && !self.clock_unreadable)
-    }
-
-    /// Names could go, but this pass did not read the setting: it may have
-    /// changed, so the changed-days uploads wait for a pass that did.
-    pub(super) fn labels_unread(&self) -> bool {
-        !self.fresh_hint && self.labels_since().is_some()
-    }
-
     fn recent(&self) -> bool {
         let age = OffsetDateTime::now_utc()
             .unix_timestamp()
@@ -860,7 +848,12 @@ impl Gate {
         gate.restore_check(index);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
-            target.labels_since = gate.labels_since();
+            // `latest` keeps every account that counted here.
+            let mut accounts = gate.latest.keys();
+            target.account_since = accounts
+                .any(|account| !target.uploader.binding_current(account))
+                .then_some(gate.since_nanos.div_euclid(1_000_000_000));
+            gate.names_all_days = target.names_from() == Some(super::upload::ALL_DAYS);
         }
         Some(gate)
     }

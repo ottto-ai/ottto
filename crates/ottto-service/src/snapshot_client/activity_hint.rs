@@ -1,6 +1,36 @@
 //! Live activity capabilities and tolerant decoding of optional hint fields.
 use super::*;
 
+/// Since when readable labels are on, from `labels_switched_on_at` of the live
+/// response. Only an explicit null means nobody ever switched them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LabelsSwitch {
+    /// Not sent, not readable here, or not readable for the server (which then
+    /// sends the last day of year 9999).
+    #[default]
+    Unknown,
+    Never,
+    /// Unix seconds.
+    At(i64),
+}
+
+crate::heap_layout_bound::no_heap!(true; LabelsSwitch);
+
+impl LabelsSwitch {
+    fn read(value: Option<&Value>) -> Self {
+        match value {
+            Some(Value::Null) => Self::Never,
+            Some(Value::String(at)) => {
+                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+                    .ok()
+                    .filter(|at| at.year() < 9999)
+                    .map_or(Self::Unknown, |at| Self::At(at.unix_timestamp()))
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Decodes a hint and tracks whether the server sent `workspace_labels_enabled`.
 pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse> {
     let mut hint = ActivityHintResponse::deserialize(&value)
@@ -41,6 +71,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     };
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
     hint.window_labels_on_since = text("window_labels_on_since");
+    hint.labels_switched_on_at = LabelsSwitch::read(value.get("labels_switched_on_at"));
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -130,5 +161,36 @@ mod tests {
                 .get("window_labels_on_since")
                 .is_none());
         }
+    }
+
+    /// [behaviour] Only an explicit null says "never switched".
+    #[test]
+    fn a_labels_switch_is_never_guessed() {
+        let mut value = json!({
+            "source":"codex", "server_time":"2026-01-01T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"2026-01-01T00:05:00Z",
+        });
+        let read = |value: &Value| {
+            decode_activity_hint(value.clone())
+                .unwrap()
+                .labels_switched_on_at
+        };
+        assert_eq!(read(&value), LabelsSwitch::Unknown);
+        for (sent, expected) in [
+            (Value::Null, LabelsSwitch::Never),
+            (json!("1970-01-02T00:00:00.5Z"), LabelsSwitch::At(86_400)),
+            (json!("1970-01-02T02:00:00+02:00"), LabelsSwitch::At(86_400)),
+            (json!("9999-12-31T00:00:00Z"), LabelsSwitch::Unknown),
+            (json!("soon"), LabelsSwitch::Unknown),
+            (json!(42), LabelsSwitch::Unknown),
+        ] {
+            value["labels_switched_on_at"] = sent;
+            assert_eq!(read(&value), expected, "{value}");
+        }
+        // A stored hint keeps no switch time: every pass reads its own.
+        let stored = serde_json::to_value(decode_activity_hint(value).unwrap()).unwrap();
+        assert!(stored.get("labels_switched_on_at").is_none());
     }
 }

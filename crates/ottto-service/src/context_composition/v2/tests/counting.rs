@@ -79,7 +79,8 @@ fn upload_history(
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
-        labels_since: None,
+        labels_switched: crate::snapshot_client::LabelsSwitch::Never,
+        account_since: None,
     };
     run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
 }

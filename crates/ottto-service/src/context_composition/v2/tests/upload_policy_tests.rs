@@ -85,9 +85,10 @@ fn a_label_flip_alone_uploads_once_and_an_old_ack_stays_quiet() {
             machine_id: "machine-test",
             destination: "test-destination",
             policy: labels(on),
-            details_enabled: true,
+            details_enabled: false,
             names_withheld: false,
-            labels_since: Some(0),
+            labels_switched: crate::snapshot_client::LabelsSwitch::Never,
+            account_since: None,
         };
         upload_scope(&dir, Source::Claude, &scope, &mut target, now, window).outcome
     };
@@ -97,8 +98,8 @@ fn a_label_flip_alone_uploads_once_and_an_old_ack_stays_quiet() {
     assert_eq!(upload(&mut capture, false), UploadOutcome::Unchanged);
     assert_eq!(upload(&mut capture, true), UploadOutcome::Uploaded);
     assert_eq!(capture.payloads.len(), 3);
-    assert!(capture.payloads[0]["top_files_7d"].is_array());
-    assert!(capture.payloads[1].get("top_files_7d").is_none());
+    assert!(capture.payloads[0]["top_files"].is_array());
+    assert!(capture.payloads[1].get("top_files").is_none());
 
     // An ack saved before this field existed matches any setting.
     let path = ack_path(&dir, Source::Claude, &scope.scope_id);
@@ -120,7 +121,8 @@ fn withheld_payload(scope: &Scope, names_withheld: bool, on: bool) -> Value {
         policy: labels(on),
         details_enabled: true,
         names_withheld,
-        labels_since: Some(0),
+        labels_switched: crate::snapshot_client::LabelsSwitch::Never,
+        account_since: None,
     };
     let (request, _) = build_request(scope, Source::Claude, &target, now, window, 0);
     serde_json::to_value(&request).unwrap()
@@ -175,12 +177,7 @@ fn top_files_withheld_sums_every_file_before_the_top_cut() {
     assert!(off.get("top_files").is_none());
     for key in ["top_files_withheld", "top_files_withheld_7d"] {
         assert!(withheld_payload(&scope, false, false).get(key).is_none());
-    }
-    // Names or withheld totals, never both.
-    let on = withheld_payload(&scope, true, true);
-    for list in ["top_files", "top_files_7d"] {
-        assert!(on[list].is_array());
-        assert!(on.get(list.replace("files", "files_withheld")).is_none());
+        assert!(withheld_payload(&scope, true, true).get(key).is_none());
     }
 }
 
@@ -199,7 +196,8 @@ fn a_changed_roster_defers_a_saved_scope_without_an_ack() {
         policy: labels(true),
         details_enabled: false,
         names_withheld: false,
-        labels_since: Some(0),
+        labels_switched: crate::snapshot_client::LabelsSwitch::Never,
+        account_since: None,
     };
     confirmed::tests::change_roster(&dir, SnapshotSource::ClaudeCode);
     let result = super::super::upload::upload_checked(
