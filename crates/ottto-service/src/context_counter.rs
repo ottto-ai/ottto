@@ -1352,7 +1352,7 @@ impl Window {
 
     /// Credit an idle window as at close, retaining the first item of each
     /// split for growth on resume. Its length has already been credited.
-    pub(crate) fn settle(&mut self) {
+    pub(crate) fn settle_idle(&mut self) {
         if self.requests == 0 {
             return;
         }

@@ -1001,7 +1001,7 @@ fn a_foreign_charge_without_a_prompt_size_cannot_settle_or_be_replaced() {
 
     // A saved row can also hold input awaiting credit to its day.
     w.rows[0].t = [0, 0, 1, 0];
-    w.settle();
+    w.settle_idle();
     let day = w.drain().remove(0);
     assert_eq!(day.head[UNMEASURED], 1);
     assert_eq!(day.type_rules, 0);
@@ -1219,7 +1219,7 @@ fn idle_settlement_preserves_growth_without_recrediting_lengths_calls_or_reads()
     let mut day = w.drain().remove(0);
     let mut closed = w.clone();
     closed.close();
-    w.settle();
+    w.settle_idle();
     let settled = w.drain();
     assert_eq!(settled, closed.drain());
     day.merge(&settled[0]);
@@ -1228,7 +1228,7 @@ fn idle_settlement_preserves_growth_without_recrediting_lengths_calls_or_reads()
     let saved = json!(w);
     assert!(saved.get("charge").is_none());
     let mut w: Window = serde_json::from_value(saved).unwrap();
-    w.settle();
+    w.settle_idle();
     assert!(w.drain().is_empty());
     w.reply_starts(Some(2), None);
     charged(&mut w, [100, 0, 19, 0], Some(3));
@@ -1258,8 +1258,8 @@ fn idle_settlement_preserves_growth_without_recrediting_lengths_calls_or_reads()
 fn idle_settlement_counts_an_unmeasured_reply_once() {
     let mut w = opened_window();
     w.reply_starts(Some(2), None);
-    w.settle();
-    w.settle();
+    w.settle_idle();
+    w.settle_idle();
     w.reply_starts(Some(3), None);
     charged(&mut w, [100, 0, 0, 0], Some(0));
     w.close();

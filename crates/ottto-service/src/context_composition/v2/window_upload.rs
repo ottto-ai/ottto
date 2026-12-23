@@ -1054,7 +1054,7 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
     let Some(w) = &mut r.window else { return false };
     match end {
         End::Pass => w.idle(),
-        End::Settle => w.settle(),
+        End::Settle => w.settle_idle(),
         End::Close => w.close(),
     }
     // A pass counts the bytes read with a window, even without new sums.
@@ -2379,7 +2379,8 @@ pub(super) fn send(
         "agent_source": source.label(),
         "machine_id": target.machine_id,
         "collector_version": super::COLLECTOR_VERSION,
-        "counting_version": 1,
+        // The rule number of every day in this body that is sent by type.
+        "counting_version": TYPE_RULES,
         "captured_at": run.now.format(&Rfc3339).ok()?,
         "units": []
     });
