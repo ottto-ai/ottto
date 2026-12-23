@@ -147,6 +147,10 @@ pub(crate) enum CacheChange {
     System,
     #[serde(rename = "tools_changed")]
     Tools,
+    /// Our own type, never a reported one: any of the reasons above on the
+    /// first reply after a compaction. Kept in a saved field of its own.
+    #[serde(rename = "after_compaction", skip_deserializing)]
+    AfterCompaction,
 }
 
 // Type, replies, missed input tokens, replies with no reported size.
@@ -238,6 +242,10 @@ pub(crate) struct DaySums {
     pub(crate) tools: Vec<(Box<str>, u64, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) cache: Vec<CacheRow>,
+    /// `CacheChange::AfterCompaction` without its type. Beside `cache`, whose
+    /// types an earlier build could not read with one more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) after_compaction: Option<(u64, u64, u64)>,
     // Absent in older checkpoints, where coverage is unknown.
     #[serde(default)]
     pub(crate) cache_counted: bool,
@@ -264,6 +272,7 @@ impl Default for DaySums {
             windows: Vec::new(),
             tools: Vec::new(),
             cache: Vec::new(),
+            after_compaction: None,
             cache_counted: true,
             types: Vec::new(),
             type_rules: TYPE_RULES,
@@ -356,6 +365,16 @@ impl DaySums {
     }
 
     fn add_cache(&mut self, (kind, replies, tokens, missing): CacheRow) {
+        let sum = |a: u64, b| a.saturating_add(b).min(i64::MAX as u64);
+        if kind == CacheChange::AfterCompaction {
+            let held = self.after_compaction.unwrap_or_default();
+            self.after_compaction = Some((
+                sum(held.0, replies),
+                sum(held.1, tokens),
+                sum(held.2, missing),
+            ));
+            return;
+        }
         let i = self
             .cache
             .binary_search_by_key(&kind, |row| row.0)
@@ -364,10 +383,21 @@ impl DaySums {
                 i
             });
         let row = &mut self.cache[i];
-        let sum = |a: u64, b| a.saturating_add(b).min(i64::MAX as u64);
         row.1 = sum(row.1, replies);
         row.2 = sum(row.2, tokens);
         row.3 = sum(row.3, missing);
+    }
+
+    /// Every cache change, in wire order.
+    pub(crate) fn cache_rows(&self) -> Vec<CacheRow> {
+        let after = self.after_compaction.map(|(replies, tokens, missing)| {
+            (CacheChange::AfterCompaction, replies, tokens, missing)
+        });
+        self.cache.iter().copied().chain(after).collect()
+    }
+
+    pub(crate) fn has_cache_changes(&self) -> bool {
+        !self.cache.is_empty() || self.after_compaction.is_some()
     }
 
     pub(crate) fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
@@ -465,8 +495,8 @@ impl DaySums {
         for (window, model, cuts, requests) in &more.starts {
             self.start_cut(*window, model, *cuts, *requests);
         }
-        for row in &more.cache {
-            self.add_cache(*row);
+        for row in more.cache_rows() {
+            self.add_cache(row);
         }
         for (a, b) in self.head.iter_mut().zip(more.head) {
             *a = a.saturating_add(b);
@@ -815,6 +845,9 @@ pub(crate) struct Window {
     /// The open request may repeat an earlier one: its size opens no start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     may_repeat: bool,
+    /// A compaction opened this window. Absent in older checkpoints.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    after_compaction: bool,
 }
 
 fn no_rules(rules: &u8) -> bool {
@@ -838,6 +871,14 @@ impl Window {
         }
     }
 
+    /// A window a compaction opened.
+    pub(crate) fn compaction_start() -> Self {
+        Self {
+            after_compaction: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn arrived(&mut self, reason: WakeReason) {
         self.wake.queued.include(reason);
     }
@@ -856,6 +897,13 @@ impl Window {
     }
 
     pub(crate) fn cache_change(&mut self, kind: CacheChange, tokens: Option<u64>) {
+        // The first reply after a compaction misses the cache because its
+        // prompt is new, whatever the reported reason.
+        let kind = if self.after_compaction && self.requests <= 1 {
+            CacheChange::AfterCompaction
+        } else {
+            kind
+        };
         // A copied or synthetic predecessor can suppress the first owned
         // request start. Its diagnostic still belongs to this line's day.
         let day = if self.requests == 0 {
@@ -1597,7 +1645,7 @@ impl Window {
             day_limit: self.day_limit,
             out: take(&mut self.out),
             wake: take(&mut self.wake),
-            ..Self::default()
+            ..Self::compaction_start()
         };
     }
 

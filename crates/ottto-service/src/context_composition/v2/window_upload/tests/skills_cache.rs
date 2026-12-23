@@ -142,7 +142,7 @@ fn restart_mid_reply_compaction_and_restart_at_end() {
                 s.counts
                     .iter()
                     .flat_map(|r| r.units.values())
-                    .flat_map(|(_, d)| &d.cache)
+                    .flat_map(|(_, d)| d.cache_rows())
                     .map(|row| row.1)
                     .sum::<u64>(),
                 1
@@ -169,9 +169,78 @@ fn idless_copied_and_other_types() {
         &[
             change("a", "previous_message_not_found", 10),
             change("b", "unavailable", 10),
+            change("d", "after_compaction", 10),
             null,
         ],
         json!([]),
+    );
+}
+
+fn boundary() -> Value {
+    json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"})
+}
+
+#[test]
+fn the_first_reply_after_a_compaction_is_counted_apart() {
+    let opening = change("a", "messages_changed", 100);
+    let first = change("b", "system_changed", 2000);
+    let mut lines = vec![
+        opening,
+        boundary(),
+        first.clone(),
+        first,
+        change("c", "model_changed", 30),
+    ];
+    let expected = json!([
+        ["messages_changed", 1, 100, 0],
+        ["model_changed", 1, 30, 0],
+        ["after_compaction", 1, 2000, 0],
+    ]);
+    for chunked in [false, true] {
+        let (_, sums) = counter(&lines, chunked, None);
+        assert_eq!(json!(sums.cache_rows()), expected);
+        assert_eq!(wire(&sums, true, true)[0]["cache_changes"], expected);
+        // An earlier build reads this saved day: `cache` has its types only.
+        let saved = json!(sums);
+        assert_eq!(saved["cache"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["after_compaction"], json!([1, 2000, 0]));
+        assert_eq!(serde_json::from_value::<DaySums>(saved).unwrap(), sums);
+    }
+
+    // The compaction of a copied history opened no window here.
+    lines[1] = inherited(boundary());
+    let (_, sums) = counter(&lines, true, None);
+    assert_eq!(sums.after_compaction, None);
+
+    // The first reply had no reason: the second one's is its own.
+    lines[1] = boundary();
+    for line in &mut lines[2..4] {
+        line["message"]["diagnostics"] = Value::Null;
+    }
+    let (_, sums) = counter(&lines, true, None);
+    assert_eq!(sums.after_compaction, None);
+    assert_eq!(sums.cache.len(), 2);
+}
+
+#[test]
+fn a_compaction_after_skipped_bytes_opens_a_window_too() {
+    let (mut index, mut s) = enabled();
+    index
+        .begin_counts(&mut s, Mode::RestartAtEnd, 99, 99, None, 2, 101)
+        .unwrap();
+    index
+        .begin_counts(&mut s, Mode::Forward, 99, 100, None, 3, 102)
+        .unwrap();
+    assert!(s.counts.last().unwrap().window.is_none());
+    with_sink(|out| {
+        feed(out, &mut s, &boundary());
+        feed(out, &mut s, &change("a", "messages_changed", 9));
+    });
+    finish(&mut s.counts, 4, false);
+    let (_, sums) = &s.counts.last().unwrap().units[&10];
+    assert_eq!(
+        json!(sums.cache_rows()),
+        json!([["after_compaction", 1, 9, 0]])
     );
 }
 
@@ -726,6 +795,52 @@ fn checked_at_call_result_body_and_projection_with_labels_off() {
         4
     );
     assert_eq!(withheld_window_tool("Skill/review"), "other");
+}
+
+#[test]
+fn a_skill_loaded_without_a_call_is_named_by_its_folder() {
+    use crate::composition_kinds::names::loaded_skill;
+    let text = |folder: &str| format!("Base directory for this skill: {folder}\n\n# Steps");
+    let cwd = Some(std::path::Path::new("/work/app"));
+    for (folder, name) in [
+        ("/work/app/.claude/skills/demo", Some("Skill/demo")),
+        ("/home/me/.claude/skills/demo", Some("Skill/demo")),
+        ("/tmp/bundled-skills/2.1/ab12/review", Some("Skill/review")),
+        // Named by a call with a prefix, or not a skill the app bundles.
+        ("/work/app/web/.claude/skills/demo", None),
+        ("/home/me/.claude/plugins/cache/p/1.0/skills/demo", None),
+        ("/tmp/bundled-skills/2.1/ab12/demo", None),
+        ("/work/app/.claude/skills/bearer token", None),
+    ] {
+        assert_eq!(
+            loaded_skill(&text(folder), cwd).as_deref(),
+            name,
+            "{folder}"
+        );
+    }
+
+    let mut loaded = body("x");
+    loaded.as_object_mut().unwrap().remove("sourceToolUseID");
+    loaded["message"]["content"] = json!(text("/work/app/.claude/skills/demo"));
+    let named = |line: &Value, tool: &str| {
+        let mut lines = [
+            change("a", "unused", 1),
+            line.clone(),
+            change("b", "unused", 1),
+        ];
+        lines[2]["message"]["usage"]["input_tokens"] = json!(500);
+        cells(&counter(&lines, true, None).1, "skill_file", tool)
+    };
+    let row = named(&loaded, "Skill/demo");
+    assert!(row[0] == 0 && row[1] > 0 && row[2] > 0);
+    // A call that proved no name keeps its text unnamed.
+    let mut unproved = loaded.clone();
+    unproved["sourceToolUseID"] = json!("x");
+    assert_eq!(named(&unproved, "Skill/demo"), [0; 11]);
+    // Labels off: only a bundled name is kept.
+    loaded.as_object_mut().unwrap().remove("timestamp");
+    assert_eq!(named(&loaded, "Skill/demo"), [0; 11]);
+    assert!(named(&loaded, "Skill")[2] > 0);
 }
 
 fn wire(sums: &DaySums, claude: bool, skills_cache: bool) -> Vec<Value> {

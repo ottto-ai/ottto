@@ -1101,7 +1101,7 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
         // A continuation may add only a cache diagnostic or a zero-token
         // charge across midnight. Only an enabled cache table can create
         // a unit or invalidate a receipt on its own.
-        if sums.extras_only() && (sums.cache.is_empty() || !r.skills_cache) {
+        if sums.extras_only() && !(sums.has_cache_changes() && r.skills_cache) {
             if let Some((_, saved)) = r.units.get_mut(&sums.day) {
                 saved.merge(&sums);
                 changed = true;
@@ -1373,7 +1373,9 @@ impl LineSink<'_> {
             w.compacted(input, at);
         } else if let Some(r) = state.counts.last_mut().filter(|_| !copied) {
             if let Some(limit) = r.limit {
-                r.window.get_or_insert_with(Box::default).limit_day(limit);
+                r.window
+                    .get_or_insert_with(|| Box::new(Window::compaction_start()))
+                    .limit_day(limit);
             }
         }
     }
@@ -1777,9 +1779,9 @@ impl Receipt {
         }
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = if self.by_column {
-                columns::table(&s.cache)?
+                columns::table(&s.cache_rows())?
             } else {
-                json!(s.cache)
+                json!(s.cache_rows())
             };
         }
         if self.by_column
@@ -2082,7 +2084,7 @@ impl Projections {
             // A reply crossing midnight can leave only type totals on its
             // last day. Never send an empty replacement in a narrower layout.
             let skills_cache = gate.claude && gate.fresh_hint && gate.current.skills_cache;
-            let sends_cache = skills_cache && sums.cache_counted && !sums.cache.is_empty();
+            let sends_cache = skills_cache && sums.cache_counted && sums.has_cache_changes();
             if !typed && !sums.types.is_empty() && !sums.has_ordinary_counts() && !sends_cache {
                 // A later hint can enable these totals only under matching rules.
                 if sums.counted_by_type() {

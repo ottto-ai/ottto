@@ -1,6 +1,10 @@
 //! Display names for window rows and tool definitions.
 
 use super::{is_provider, provider, safe_text, shell, split_mcp_name};
+use std::path::Path;
+
+/// How the text of a loaded skill begins.
+pub(crate) const SKILL_TEXT: &str = "Base directory for this skill:";
 
 fn sorted(names: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
     let mut names: Vec<_> = names.into_iter().collect();
@@ -88,6 +92,20 @@ pub(crate) fn skill_name(raw: &str, labels: bool) -> Option<Box<str>> {
     }
     let tool = format!("Skill/{name}");
     tool_name(&tool).filter(|checked| checked.as_ref() == tool)
+}
+
+/// The skill whose text Claude Code loaded without a call, from the folder
+/// the text's first line names: `<root>/.claude/skills/<name>`, or a skill
+/// bundled with the app. A call names a skill of a folder below the current
+/// one, or of a plugin, with a prefix the folder does not show: no name.
+pub(crate) fn loaded_skill(text: &str, cwd: Option<&Path>) -> Option<Box<str>> {
+    let line = text.trim_start().strip_prefix(SKILL_TEXT)?.lines().next()?;
+    let (parent, name) = line.trim().rsplit_once('/')?;
+    let own = parent.strip_suffix("/.claude/skills").is_some_and(|root| {
+        cwd.is_none_or(|cwd| cwd.starts_with(root) || !Path::new(root).starts_with(cwd))
+    });
+    let bundled = parent.contains("/bundled-skills/") && BUILTIN_SKILLS.contains(&name);
+    (own || bundled).then(|| skill_name(name, true)).flatten()
 }
 
 pub(crate) fn skill_tool(tool: &str, labels: bool) -> &str {
