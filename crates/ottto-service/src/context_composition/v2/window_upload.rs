@@ -846,8 +846,9 @@ impl Gate {
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
             // A start that cannot be read: the day after this counter first
-            // saw the account, or nothing.
-            if target.start == Some(super::aggregate::Day::MAX) && gate.since_nanos > 0 {
+            // saw the account, or nothing. Without a current account that
+            // time is still the earlier one's.
+            if target.start == Some(super::aggregate::Day::MAX) && gate.counting() {
                 let since = OffsetDateTime::from_unix_timestamp_nanos(gate.since_nanos.into());
                 target.start = since
                     .ok()

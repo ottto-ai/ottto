@@ -85,6 +85,15 @@ pub(super) struct UploadTarget<'a> {
 }
 
 impl UploadTarget<'_> {
+    /// Whom a receipt is for: this destination, from its start on. Days left
+    /// out under another start are not received.
+    pub(super) fn receipt_key(&self) -> String {
+        match self.start {
+            Some(first) => format!("{}|from {first}", self.destination),
+            None => self.destination.to_string(),
+        }
+    }
+
     /// Whether this upload replaces its file rows with withheld totals.
     fn sends_files_withheld(&self) -> bool {
         self.names_withheld && !self.policy.names()
@@ -313,9 +322,8 @@ fn upload_known(
     if window.floor > window.today {
         return UploadResult::only(UploadOutcome::Unchanged);
     }
-    let ack = prior
-        .as_ref()
-        .filter(|ack| ack.destination == target.destination);
+    let receipt_key = target.receipt_key();
+    let ack = prior.as_ref().filter(|ack| ack.destination == receipt_key);
     let now_secs = now.unix_timestamp();
     let stale = ack.map_or(true, |ack| {
         now_secs - ack.posted_at >= UPLOAD_STALENESS_SECS
@@ -337,7 +345,6 @@ fn upload_known(
         target.policy.names(),
         target.details_enabled,
         target.sends_files_withheld(),
-        target.start,
     );
     if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         if roster.is_some_and(|r| !r.current()) {
@@ -361,7 +368,7 @@ fn upload_known(
         generation: scope.generation,
         state_sha,
         posted_at: now_secs,
-        destination: target.destination.to_string(),
+        destination: receipt_key,
     };
     if target.start.is_some() && !scope.agg.days.keys().any(|(day, _)| window.contains(*day)) {
         // Not used since the start: settled until it is.
@@ -429,7 +436,6 @@ fn state_sha(
     labels_enabled: bool,
     details_enabled: bool,
     files_withheld: bool,
-    start: Option<Day>,
 ) -> String {
     use sha2::{Digest, Sha256};
     struct Hashing(Sha256);
@@ -463,9 +469,6 @@ fn state_sha(
     }
     if files_withheld {
         hashing.0.update(b"\0top_files_withheld");
-    }
-    if let Some(first) = start {
-        hashing.0.update(format!("\0start {first}").as_bytes());
     }
     format!("{:x}", hashing.0.finalize())
 }
@@ -1135,7 +1138,11 @@ fn build_files(
             session_count_30d: 0,
         });
     }
-    count_file_sessions(scope, window, &mut rows);
+    let mut counted = window;
+    if recent_only {
+        counted.floor = window.period_floor;
+    }
+    count_file_sessions(scope, counted, &mut rows);
     rows
 }
 
