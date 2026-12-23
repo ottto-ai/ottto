@@ -5,8 +5,8 @@ use super::*;
 /// the daily upload took that for "nothing was saved": the next account got
 /// every earlier day. A pass reads the file with the reader that takes such
 /// a link as a start that cannot be read, so nothing old goes, also not a
-/// later day, and nothing kept here is dropped. Once the file says there is
-/// no start, all of it goes.
+/// later day. Once the file says there is no start, one upload carries all
+/// three days and both tool names.
 fn a_start_behind_a_link_to_nothing_sends_nothing_old(source: Source) {
     let handover = Handover::new("link", source, None);
     let saved = crate::backfill::backfill_state_path(&handover.env.state);
