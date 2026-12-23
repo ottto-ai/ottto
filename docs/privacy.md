@@ -945,9 +945,7 @@ days after the change. All-time totals of parts and files then cover at most the
 last 30 of those days, and no all-time tool list is sent; daily rows and sessions
 cover up to 92 of them. Each of these uploads first checks that this Mac's
 registration has not changed, and the account too while the session-day counter
-has a current account. A part of a transcript from before Ottto first read it is
-imported only from the time the new account started; while that time cannot be
-read, the transcript waits.
+has a current account.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.

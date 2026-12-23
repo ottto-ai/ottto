@@ -23,8 +23,6 @@ struct Pass {
     signed_in: Rc<Cell<&'static str>>,
     sent: Vec<Sent>,
     session_days: usize,
-    /// What the session-day counter posted.
-    windows: Vec<Value>,
     /// The server lets session days be counted, so the counter knows since
     /// when this account is here.
     counter: bool,
@@ -48,9 +46,8 @@ impl Uploader for Pass {
     fn binding_current(&self, _destination: &str) -> bool {
         self.signed_in.get() == self.credential
     }
-    fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+    fn post_windows(&mut self, _body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         self.session_days += 1;
-        self.windows.push(serde_json::from_slice(body)?);
         anyhow::bail!("not answered")
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
@@ -101,22 +98,9 @@ fn transcript(env: &Env, source: Source, name: &str) -> PathBuf {
 
 /// One pass on day `n`, with the saved start date read as a real pass reads it.
 fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut Pass) {
-    pass_with_import(env, source, n, destination, uploader, None);
-}
-
-/// The same, as a pass that may import what was written since `import`.
-fn pass_with_import(
-    env: &Env,
-    source: Source,
-    n: i64,
-    destination: &str,
-    uploader: &mut Pass,
-    import: Option<checkpoint::Stamp>,
-) -> SourceStats {
     let now = day(n);
     let saved = crate::backfill::load_backfill_state(&env.state);
-    let account = uploader.credential;
-    let start = harvest::saved_start(&saved, Some(account));
+    let start = harvest::saved_start(&saved, Some(uploader.credential));
     let mut run = Run {
         clock: &env.clock,
         roster: None,
@@ -151,10 +135,8 @@ fn pass_with_import(
         Source::Claude => crate::snapshots::SnapshotSource::ClaudeCode,
         Source::Codex => crate::snapshots::SnapshotSource::Codex,
     };
-    let cutoff = import
-        .or_else(|| harvest::history_cutoff(&saved, "synthetic", snapshots))
-        .map(|since| harvest::import_cutoff(since, &saved, Some(account)));
-    run_source(&mut run, source, from_ref(&env.root), Some(target), cutoff)
+    let cutoff = harvest::history_cutoff(&saved, "synthetic", snapshots);
+    run_source(&mut run, source, from_ref(&env.root), Some(target), cutoff);
 }
 
 fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
@@ -163,7 +145,6 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         signed_in: signed_in.clone(),
         sent: Vec::new(),
         session_days: 0,
-        windows: Vec::new(),
         counter: true,
         refuse: false,
         attempts: 0,
@@ -658,136 +639,6 @@ fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
     let own = state(Some(&saved), Some("b"), false);
     assert_eq!(harvest::saved_start(&own, None), Some(Day::MAX));
     assert_eq!(harvest::saved_start(&state(None, None, false), None), None);
-}
-
-/// A transcript from before this app first read the folder: one turn of the
-/// earlier account on day 0, one of the next account on day 2.
-struct Unread {
-    env: Env,
-    source: Source,
-    path: PathBuf,
-    signed_in: Rc<Cell<&'static str>>,
-}
-
-impl Unread {
-    /// "b" signs in at noon of day 1, with `start` saved or lost, and this
-    /// app reads the folder for the first time on day 3.
-    fn new(name: &str, source: Source, start: Option<i64>) -> Self {
-        let env = Env::uninstalled(&format!("send-check-{name}-{}", source.label()));
-        let path = transcript(&env, source, "old");
-        let mut lines = work(source, &env.cwd(), 0, BEFORE);
-        lines.extend(work(source, &env.cwd(), 2, AFTER));
-        write_records(&path, &lines);
-        match start {
-            Some(_) => save_start(&env, "b", start),
-            None => lose_start(&env),
-        }
-        let unread = Self {
-            env,
-            source,
-            path,
-            signed_in: Rc::new(Cell::new("b")),
-        };
-        let (_, pass) = unread.pass(3, None);
-        assert!(pass.sent.is_empty() && pass.windows.is_empty());
-        unread
-    }
-
-    fn pass(&self, n: i64, import: Option<checkpoint::Stamp>) -> (SourceStats, Pass) {
-        let mut pass = pass_for("b", &self.signed_in);
-        let stats = pass_with_import(&self.env, self.source, n, "device-b", &mut pass, import);
-        (stats, pass)
-    }
-
-    /// The days the session-day counter posted in passes on day `n`, the
-    /// first of them an import.
-    fn import(&self, n: i64) -> (SourceStats, Vec<String>, Vec<Sent>) {
-        record_opening_verdict(&self.env, self.source, &self.path, day(n), false);
-        let (stats, mut pass) = self.pass(n, Some((0, 0)));
-        let (_, again) = self.pass(n, None);
-        pass.windows.extend(again.windows);
-        pass.sent.extend(again.sent);
-        let mut days: Vec<String> = pass
-            .windows
-            .iter()
-            .flat_map(|posted| posted["units"].as_array().cloned().unwrap_or_default())
-            .map(|unit| unit["day"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        days.sort();
-        days.dedup();
-        (stats, days, pass.sent)
-    }
-}
-
-/// The first import of such a transcript takes no line from before the start:
-/// not into the daily totals, and not into the session days.
-fn a_first_import_begins_at_the_start(source: Source) {
-    let unread = Unread::new("import", source, Some(1));
-    let (stats, days, sent) = unread.import(3);
-    assert_eq!(stats.files_read, 1);
-    assert_eq!(days, [day(2).date().to_string()]);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
-    assert_eq!(has(&sent[0].body, 0, BEFORE), (false, false));
-    unread.env.cleanup();
-}
-
-/// While the start is unclear a pass that may import leaves the transcript
-/// alone, with what was added to it. Once the start can be read, the import
-/// takes it whole from there.
-fn a_first_import_waits_for_an_unclear_start(source: Source) {
-    let unread = Unread::new("import-held", source, None);
-    for n in [3, 4] {
-        record_opening_verdict(&unread.env, source, &unread.path, day(n), false);
-        let (stats, pass) = unread.pass(n, Some((0, 0)));
-        assert_eq!(stats.files_read, 0, "day {n}");
-        assert_eq!(stats.windows["history_files_held"], 1);
-        assert!(pass.sent.is_empty() && pass.windows.is_empty(), "day {n}");
-        if n == 3 {
-            append_records(&unread.path, &work(source, &unread.env.cwd(), 4, AFTER));
-        }
-    }
-    save_start(&unread.env, "b", Some(1));
-    let (stats, days, sent) = unread.import(5);
-    assert_eq!(stats.files_read, 1);
-    assert_eq!(days, [day(2).date().to_string(), day(4).date().to_string()]);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 4, AFTER), (true, true));
-    assert_eq!(has(&sent[0].body, 0, BEFORE), (false, false));
-    unread.env.cleanup();
-}
-
-#[test]
-fn claude_first_import_begins_at_the_start() {
-    a_first_import_begins_at_the_start(Source::Claude);
-}
-
-#[test]
-fn claude_first_import_waits_for_an_unclear_start() {
-    a_first_import_waits_for_an_unclear_start(Source::Claude);
-}
-
-#[test]
-fn an_import_begins_no_earlier_than_a_start() {
-    let state = |saved: Option<String>, lost: bool| crate::backfill::BackfillState {
-        backfill_cutoff_user_id: saved.as_ref().map(|_| "b".to_owned()),
-        backfill_cutoff_at: saved,
-        prior_history_unverified: lost,
-        ..Default::default()
-    };
-    let at = (day(1) + time::Duration::hours(12)).unix_timestamp();
-    let cutoff = |since, state: &crate::backfill::BackfillState, user| {
-        harvest::import_cutoff((since, 0), state, user)
-    };
-    let own = state(Some(rfc(1)), false);
-    assert_eq!(cutoff(at - 5, &own, Some("b")), (at, 0));
-    assert_eq!(cutoff(at + 5, &own, Some("b")), (at + 5, 0));
-    assert_eq!(cutoff(at - 5, &own, Some("a")), harvest::HELD);
-    assert_eq!(cutoff(at - 5, &own, None), harvest::HELD);
-    assert_eq!(cutoff(at - 5, &state(None, true), Some("b")), harvest::HELD);
-    // No start: a first account, or one that brought the history along.
-    assert_eq!(cutoff(at - 5, &state(None, false), Some("b")), (at - 5, 0));
-    assert_eq!(cutoff(at - 5, &state(None, false), None), (at - 5, 0));
 }
 
 #[test]
