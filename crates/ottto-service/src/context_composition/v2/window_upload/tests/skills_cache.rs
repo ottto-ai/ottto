@@ -877,6 +877,7 @@ fn a_skill_loaded_without_a_call_is_named_by_its_folder() {
 
     let mut loaded = body("x");
     loaded.as_object_mut().unwrap().remove("sourceToolUseID");
+    loaded["cwd"] = json!("/work/app");
     loaded["message"]["content"] = json!(text("/work/app/.claude/skills/demo"));
     let named = |line: &Value, tool: &str| {
         let mut lines = [
