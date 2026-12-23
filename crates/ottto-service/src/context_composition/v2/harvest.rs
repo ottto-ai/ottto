@@ -794,7 +794,10 @@ pub(super) fn run_for_device(
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
     let start_destination =
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
-    let backfill = crate::backfill::load_backfill_state(support_dir);
+    let mut backfill = crate::backfill::load_backfill_state(support_dir);
+    // A link to nothing opens as "no file", but something was saved here.
+    let saved = crate::backfill::backfill_state_path(support_dir);
+    backfill.prior_history_unverified |= saved.symlink_metadata().is_ok() && !saved.exists();
     let history = worktrees.history.then_some(&backfill);
     let account = ottto_core::FileAccountStore::default().load().ok();
     let user = account.and_then(|account| account.user).map(|user| user.id);
@@ -908,7 +911,9 @@ pub(super) fn run_for_device(
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
-        let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
+        let cutoff = history
+            .and_then(|state| history_cutoff(state, &namespace, snapshot_source))
+            .map(|since| import_cutoff(since, &backfill, user.as_deref()));
         let mut stats = run_source(&mut run, source, &roots, target, cutoff);
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);
@@ -1391,15 +1396,13 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // One run.
 // -------------------------------------------------------------------------
 
-/// The first day this account takes, when another one used this Mac before
-/// and its history stays behind: the first whole UTC day after the saved time.
-/// The day itself cannot be split. A start that was saved but cannot be read,
-/// or was not saved for `user` (the signed-in one), is `Day::MAX`, which no day
-/// reaches. This narrows uploads only: what is read and kept here is the same.
-pub(super) fn saved_start(
+/// When this account started on this Mac, if another one used it before and
+/// its history stays behind. `Some(None)` is a start that was saved but cannot
+/// be read, lost its time, or was not saved for `user` (the signed-in one).
+fn start_time(
     state: &crate::backfill::BackfillState,
     user: Option<&str>,
-) -> Option<Day> {
+) -> Option<Option<OffsetDateTime>> {
     let saved = state.backfill_cutoff_at.as_deref();
     let owner = state.backfill_cutoff_user_id.as_deref();
     // An owner or destination without a time is what is left of a start.
@@ -1410,15 +1413,46 @@ pub(super) fn saved_start(
     let known = saved
         .filter(|_| user.is_some() && owner == user)
         .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
-    let first = known.map_or(Day::MAX, |at| {
-        day_of(at.to_offset(time::UtcOffset::UTC).date()) + 1
-    });
     // A sign-in asked for on one day can finish on the next. Until it did, the
-    // work counted here was the earlier account's.
-    let finished = state.taken_over_at().map_or(Day::MIN, |at| {
-        OffsetDateTime::from_unix_timestamp(at).map_or(Day::MAX, |at| day_of(at.date()) + 1)
-    });
-    Some(first.max(finished))
+    // work counted here was the earlier account's: the later time is the start.
+    let finished = match state.taken_over_at() {
+        None => Some(OffsetDateTime::UNIX_EPOCH),
+        Some(at) => OffsetDateTime::from_unix_timestamp(at).ok(),
+    };
+    Some(
+        known
+            .zip(finished)
+            .map(|(at, finished)| at.to_offset(time::UtcOffset::UTC).max(finished)),
+    )
+}
+
+/// The first day of this account that an upload takes: the first whole UTC
+/// day after its start, since the day itself cannot be split. An unclear start
+/// is `Day::MAX`, which no day reaches.
+pub(super) fn saved_start(
+    state: &crate::backfill::BackfillState,
+    user: Option<&str>,
+) -> Option<Day> {
+    start_time(state, user).map(|at| at.map_or(Day::MAX, |at| day_of(at.date()) + 1))
+}
+
+/// In place of an import cutoff while this account's start is unclear: a part
+/// of a transcript from before this app read it waits, with what was added
+/// after it, so neither is counted for the wrong account or lost.
+pub(super) const HELD: Stamp = (i64::MAX, 0);
+
+/// Where the import of such a part begins: not before this account's start,
+/// so no line of the earlier account is counted for this one.
+pub(super) fn import_cutoff(
+    since: Stamp,
+    state: &crate::backfill::BackfillState,
+    user: Option<&str>,
+) -> Stamp {
+    match start_time(state, user) {
+        None => since,
+        Some(Some(at)) => since.max((at.unix_timestamp(), at.nanosecond())),
+        Some(None) => HELD,
+    }
 }
 
 pub(super) struct Run<'a> {
@@ -1677,9 +1711,9 @@ fn walk(
                 pin.path = path.to_string_lossy().into_owned();
                 stats.moved += 1;
             }
-            if let Some(since) = cutoff
-                && stamp(&metadata) >= since
-                && (pin.dev, pin.ino) == identity
+            // Pinned at install and not read since: its first part can
+            // still be imported.
+            let unread = (pin.dev, pin.ino) == identity
                 && pin.first_seen == index.created
                 && pin.start > 0
                 && pin.start == pin.size
@@ -1689,7 +1723,14 @@ fn walk(
                 && !pin.waiting
                 && !pin.restart_at_end
                 && !pin.quarantined
-                && !pin.done
+                && !pin.done;
+            if unread && cutoff == Some(HELD) {
+                stats.count("history_files_held", 1);
+                return;
+            }
+            if let Some(since) = cutoff
+                && stamp(&metadata) >= since
+                && unread
             {
                 history = Some((pin.start, since));
             }
