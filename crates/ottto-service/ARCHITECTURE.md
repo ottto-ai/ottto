@@ -950,8 +950,9 @@ Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
 A later verification failure leaves those writes counted. For each ordinary
 shard save the estimate includes only `counts_shared_uncompressed`, the
-JSON length of its nonempty counts arrays. For each masking or consent
-rewrite it includes only the packed shard size in `session_shards`. It also
+JSON length of its nonempty counts arrays. For each sender settlement,
+masking or consent rewrite it includes only the packed shard size in
+`session_shards`. It also
 includes `receipts_uncompressed` (the JSON in the acknowledgement's windows
 map), plus install and clock file lengths. `frozen_uncompressed` stays zero
 because projected pieces live only in memory. Shared zstd frames have no
@@ -1083,12 +1084,21 @@ growth equally. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
 Only a day due to send 22 columns waits for its open reply to settle.
-A last Claude Code reply without a stop reason holds that day until the
-third UTC day unless the reply settles sooner.
-The hold expires when the server reaches the third UTC day after that day,
-48 to 72 hours after the last usage line. The next upload includes ordinary
-counts and any type totals already credited. The pending charge stays with
-the window. If it settles later, a new revision includes its totals.
+For a pending charge on day D, the sender holds the day through server
+day D+2 in UTC. On D+3 through D+5 it can settle the counts in an already
+selected checkpoint, even if the file was touched recently. This uses the
+same settlement as an idle read and leaves the window and repair data
+intact. Before posting, the sender verifies and publishes the replacement
+shards together with any masking changes under the account and label fence.
+A failed save or verification leaves the scope owed for the next pass.
+
+Settlement needs a matching, caught-up pin and checkpoint. A file selected
+for reading, awaiting repair or restart, quarantined or with a failed read
+sends its day after the normal hold with the charge still pending. From
+D+6 the sender also takes this path for any remaining pending charge.
+`charge_left_waiting` counts each such typed day once when its first piece
+goes to transport. Later settlement can send a revised day.
+
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an

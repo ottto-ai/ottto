@@ -327,49 +327,120 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
     }
 }
 
-#[test]
-fn a_typed_day_stops_waiting_for_owed_output_after_two_days() {
-    let mut e = Example::new(|r| {
+fn waiting_day() -> (Example, u16) {
+    let (mut e, other) = shards::two_shards(10);
+    shards::edit_shard(&e, shard_id(KEY), |r| {
         let w = r.window.as_mut().unwrap();
         charge_prompt(w, [0, 0, 0, 10], 0);
         w.reply_starts(Some(10 * DAY + 1), None);
         charge_prompt(w, [10, 0, 0, 0], 40);
-        finish(std::slice::from_mut(r), 2, false);
+        finish(std::slice::from_mut(r), 1, false);
         assert_eq!(r.window.as_ref().unwrap().unsettled_reply_day(), Some(10));
     });
+    e.index.files.insert(
+        KEY.into(),
+        serde_json::from_value(json!({
+            "path": e.dir.join(KEY), "dev": 0, "ino": 0, "scope": SCOPE,
+            "start": 30, "size": 30, "mtime": [0, 0], "last_seen": 12
+        }))
+        .unwrap(),
+    );
     e.relay.live.as_mut().unwrap().token_types = true;
     e.run(false);
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
-    // Server day 12 still holds day 10. Two days later, without a shard
-    // visit, only the first request's charge has landed.
-    e.relay.live.as_mut().unwrap().at += 2 * DAY * 1_000_000;
+    (e, other)
+}
+
+#[test]
+fn a_typed_day_stops_waiting_for_owed_output_after_two_days() {
+    let (mut e, _) = waiting_day();
+    e.relay.live.as_mut().unwrap().at += DAY * 1_000_000;
+    // Stop after publication, before reserving or posting the new revision.
+    marker::FAIL_MARKER.set(true);
+    assert_eq!(e.run(false).windows["scope_failed"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+    assert!(marker::saved_record(&e)
+        .window
+        .unwrap()
+        .current_reply_settled());
+    e.run(false);
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 1);
     let decoded = decode(&e.relay.bodies[0]);
     let unit = &decoded["units"][0];
     assert_eq!(unit["day"], "1970-01-11");
     assert_eq!(unit["requests"], 2);
-    assert_eq!(unit["rows"].as_array().unwrap().len(), 1);
-    let row = unit["rows"][0].as_array().unwrap();
-    assert_eq!(row[0], "opening");
-    assert_eq!(row[6], 10);
-    assert_eq!(json!(&row[17..]), json!([0, 0, 0, 10, 0]));
-
-    // Sending did not consume the charge. Idle settlement can still credit it.
-    shards::edit_shard(&e, shard_id(KEY), |r| {
-        assert!(settle(std::slice::from_mut(r), 3));
-        assert!(r.window.as_ref().unwrap().current_reply_settled());
-    });
-    e.index.owed_windows.insert(SCOPE.into());
-    e.run(false);
-    assert_eq!(e.relay.bodies.len(), 2);
-    let updated = decode(&e.relay.bodies[1]);
-    let rows = updated["units"][0]["rows"].as_array().unwrap();
+    let rows = unit["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0], "opening");
+    assert_eq!(rows[0][6], 10);
     assert_eq!(rows[0][17], 10);
     assert_eq!(rows[0][20], 10);
     assert_eq!(rows[1][21], 40);
+}
+
+#[test]
+fn a_failed_save_keeps_the_day_held() {
+    for recover in [true, false] {
+        let (mut e, _) = waiting_day();
+        let release = if recover { 5 } else { 6 };
+        for age in 3..release {
+            e.relay.live.as_mut().unwrap().at = hint("a", 10 + age).at;
+            super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
+            let stats = e.run(false);
+            assert_eq!(stats.windows["scope_failed"], 1);
+            assert!(!stats.windows.contains_key("charge_left_waiting"));
+            assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+            assert!(e.index.owed_windows.contains(SCOPE));
+            assert!(e.relay.bodies.is_empty());
+        }
+        e.relay.live.as_mut().unwrap().at = hint("a", 10 + release).at;
+        let stats = e.run(false);
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), 1);
+        let decoded = decode(&e.relay.bodies[0]);
+        let rows = decoded["units"][0]["rows"].as_array().unwrap();
+        if recover {
+            assert_eq!(rows[1][21], 40);
+            assert!(!stats.windows.contains_key("charge_left_waiting"));
+            assert_eq!(marker::saved_record(&e).pending_day(), None);
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][17], 0);
+            assert_eq!(stats.windows["charge_left_waiting"], 1);
+            assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+        }
+    }
+}
+
+#[test]
+fn deferred_pieces_use_the_settled_shard_without_loading_other_history() {
+    let (mut e, other) = waiting_day();
+    shards::edit_shard(&e, shard_id(KEY), |r| {
+        r.units.get_mut(&10).unwrap().1.merge(&rows(11000, 56));
+    });
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    fs::remove_file(path.with_extension(format!("s{other:03}.1.zst"))).unwrap();
+    fs::remove_file(path.with_extension("totals.1.zst")).unwrap();
+    e.relay.live.as_mut().unwrap().at = hint("a", 13).at;
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("full_scan"));
+    assert!(!stats.windows.contains_key("shard_failed"));
+    assert_eq!(stats.windows["units"], 1);
+    assert!(stats.windows["pieces"] > 1);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+    let mut output = 0u64;
+    for body in &e.relay.bodies {
+        let decoded = decode(body);
+        for unit in decoded["units"].as_array().unwrap() {
+            for row in unit["rows"].as_array().unwrap() {
+                output += row[21].as_u64().unwrap();
+            }
+        }
+    }
+    assert_eq!(output, 40);
 }
 
 fn closed_day(r: &mut Record) {

@@ -1094,7 +1094,7 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
         End::Close => w.close(),
     }
     // A pass counts the bytes read with a window, even without new sums.
-    // An idle visit only changes the checkpoint when it drains new credit.
+    // An idle visit reports only new credit. A consumed charge also needs saving.
     let mut changed = !matches!(end, End::Settle);
     for mut sums in w.drain() {
         sums.day = sums.day.max(r.floor);
@@ -1175,6 +1175,35 @@ impl Record {
         self.labels_on_since = stamp;
         self.labels_confirmed_at = gate.labels_confirmed_at;
         true
+    }
+
+    pub(super) fn pending_day(&self) -> Option<i32> {
+        self.window
+            .as_deref()
+            .and_then(Window::unsettled_reply_day)
+            .map(|day| day.max(self.floor))
+    }
+
+    fn due_to_settle(&self, sender: &Sender<'_>, prior: &BTreeMap<String, Receipt>) -> bool {
+        let gate = sender.gate;
+        if !gate.by_column() || self.destination != gate.current.destination {
+            return false;
+        }
+        let Some(day) = self.pending_day() else {
+            return false;
+        };
+        let Some((revision, sums)) = self.units.get(&day) else {
+            return false;
+        };
+        // Try on the release day and for one more hold interval.
+        let release = CHARGE_HOLD_DAYS + 1;
+        let age = gate.day(&self.destination).saturating_sub(day);
+        (release..=release + CHARGE_HOLD_DAYS).contains(&age)
+            && sums.counted_by_type()
+            && (1..=i64::MAX as u64).contains(revision)
+            && prior
+                .get(&format!("{}/{}/{day}", self.destination, self.generation))
+                .is_none_or(|a| a.owed(*revision, sender.build, true))
     }
 
     pub(super) fn changed(&self, generation: u64) -> bool {
@@ -1483,6 +1512,8 @@ pub(super) struct Receipt {
     by_column: bool,
     #[serde(skip)]
     claude: bool,
+    #[serde(skip)]
+    charge_left_waiting: bool,
     // Detect a legacy cache without retaining its pieces.
     #[serde(default, rename = "frozen", skip_serializing)]
     legacy: Option<serde::de::IgnoredAny>,
@@ -1607,6 +1638,7 @@ const PIECE_ROWS: usize = 5000;
 const PIECE_BYTES: usize = 640 * 1024;
 const POST_BYTES: usize = 512_000;
 const POST_UNITS: usize = 2_000;
+const CHARGE_HOLD_DAYS: i32 = 2;
 // A unit answered `not_applied` this many times in a row is not sent again by this build.
 const NOT_APPLIED_SENDS: u8 = 3;
 
@@ -2019,14 +2051,7 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
-        // Hold the whole pending charge through the next two server days.
-        // A later settlement can still send a revised day.
-        let pending_day = record
-            .window
-            .as_deref()
-            .and_then(Window::unsettled_reply_day)
-            .map(|day| day.max(record.floor))
-            .filter(|&day| gate.day(&record.destination).saturating_sub(day) <= 2);
+        let pending_day = record.pending_day();
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
@@ -2057,9 +2082,11 @@ impl Projections {
             }
             let by_column = gate.by_column();
             let typed = by_column && sums.counted_by_type();
+            let waiting = typed && pending_day == Some(day);
+            let today = gate.day(&record.destination);
             if record.destination != gate.current.destination
-                || day > gate.day(&record.destination)
-                || (typed && pending_day == Some(day))
+                || day > today
+                || (waiting && today.saturating_sub(day) <= CHARGE_HOLD_DAYS)
                 || !receipt.owed(revision, sender.build, by_column)
             {
                 self.held_days.insert(id, shard);
@@ -2080,6 +2107,7 @@ impl Projections {
                 revision,
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
+                charge_left_waiting: waiting,
                 skills_cache,
                 by_column,
                 shard: Some(shard),
@@ -2218,7 +2246,7 @@ impl Sender<'_> {
         run: &Run,
         source: Source,
         id: &str,
-        index: &Index,
+        (index, busy): (&Index, &dyn Fn(&str) -> bool),
         handed: &mut super::scope::Handed,
         stats: &mut SourceStats,
     ) -> Result<(Delivery, Replay), ()> {
@@ -2283,6 +2311,7 @@ impl Sender<'_> {
             },
         };
         let mut replacement = None;
+        let mut settled = false;
         // A retry has no saved projection to carry a clock failure's mask.
         let mut labels = self.gate.clone();
         if labels.clock_unreadable {
@@ -2299,16 +2328,38 @@ impl Sender<'_> {
                 }
             }
             visited.insert(shard);
-            let mut masked = false;
+            let mut dirty = false;
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
-            for (key, cp) in &mut scope.files {
-                masked |= self.gate.erase_parse(&mut cp.parse);
-                for (record_index, record) in cp.parse.counts.iter_mut().enumerate() {
+            // Borrow the manifest independently to allocate a revision only on the first edit.
+            let mut files = std::mem::take(&mut scope.files);
+            for (key, cp) in &mut files {
+                dirty |= self.gate.erase_parse(&mut cp.parse);
+                for record in &mut cp.parse.counts {
                     record.inherit_mask(&staged.prior);
                     if mask_changed && !record.withheld {
-                        masked |= record.apply_labels(&index.gate);
+                        dirty |= record.apply_labels(&index.gate);
                     }
-                    masked |= record.apply_labels(&labels);
+                    dirty |= record.apply_labels(&labels);
+                }
+                if cp
+                    .parse
+                    .counts
+                    .last()
+                    .is_some_and(|r| r.due_to_settle(self, &staged.prior))
+                    && !busy(key)
+                    && let Some(pin) = index.files.get(key)
+                    && cp.can_settle(pin, id)
+                {
+                    let generation = scope.replacement_generation(&path, &mut replacement)?;
+                    settle(&mut cp.parse.counts, generation);
+                    let remaining = cp.parse.counts.last().and_then(Record::pending_day);
+                    if remaining.is_some() {
+                        return Err(());
+                    }
+                    settled = true;
+                    dirty = true;
+                }
+                for (record_index, record) in cp.parse.counts.iter().enumerate() {
                     staged.stage(
                         self,
                         (record_index, record),
@@ -2319,6 +2370,7 @@ impl Sender<'_> {
                     );
                 }
             }
+            scope.files = files;
             if staged.owner_conflict && !full_scan {
                 full_scan = true;
                 stats.count("full_scan", 1);
@@ -2329,29 +2381,33 @@ impl Sender<'_> {
                         .filter(|id| !visited.contains(*id) && !failed.contains(*id)),
                 );
             }
-            if masked {
+            if dirty {
                 if run.roster.as_ref().is_some_and(|r| !r.current()) {
                     return Err(());
                 }
                 // Only replace readable shards. Failed shards keep their references.
-                let generation = match replacement {
-                    Some(n) => n,
-                    None => {
-                        let next = scope.begin_masks(&path)?;
-                        replacement = Some(next);
-                        next
-                    }
-                };
+                let generation = scope.replacement_generation(&path, &mut replacement)?;
+                stats.peak_accounted_bytes =
+                    stats.peak_accounted_bytes.max(scope.accounted_bytes());
                 scope
                     .save_shard(&path, shard, generation, stats.shard_write(true))
                     .map_err(|_| ())?;
             }
         }
         if let Some(generation) = replacement {
+            let _guard = if settled {
+                let (saved, guard) = Gate::locked(run, source).ok_or(())?;
+                if !saved.gate.same_pass(self.gate) || saved.gate.mask_stamp() != stamp {
+                    return Err(());
+                }
+                Some(guard)
+            } else {
+                None
+            };
             if run.roster.as_ref().is_some_and(|r| !r.current()) {
                 return Err(());
             }
-            scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
+            scope.publish_replacements(&path, source, generation, &mut stats.state_bytes)?;
         }
         let full = visited.len() == scope.shards.len();
         let mut delivery = staged.delivery;
@@ -2456,6 +2512,7 @@ pub(super) fn send(
     run: &Run,
     source: Source,
     index: &mut Index,
+    busy: &dyn Fn(&str) -> bool,
     target: &mut UploadTarget,
     handed: &mut super::scope::Handed,
     stats: &mut SourceStats,
@@ -2522,7 +2579,8 @@ pub(super) fn send(
             continue;
         }
         stats.count("scopes_loaded", 1);
-        let Ok((mut delivery, mut replay)) = sender.prepare(run, source, &id, index, handed, stats)
+        let Ok((mut delivery, mut replay)) =
+            sender.prepare(run, source, &id, (index, busy), handed, stats)
         else {
             stats.count("scope_failed", 1);
             continue;
@@ -2567,7 +2625,16 @@ pub(super) fn send(
             #[cfg(test)]
             tests::body_prepared(run);
             let Some(reply) = sender.admitted(run, source, target, |target| {
-                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
+                let mut units = 0;
+                for (key, piece) in keys {
+                    if *piece == 0 {
+                        units += 1;
+                        if delivery.ack.windows[key].charge_left_waiting {
+                            stats.count("charge_left_waiting", 1);
+                        }
+                    }
+                }
+                stats.count("units", units);
                 stats.count("pieces", keys.len());
                 stats.count("bytes", bytes.len());
                 target.uploader.post_windows(&bytes)

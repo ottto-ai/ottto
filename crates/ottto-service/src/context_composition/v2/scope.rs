@@ -439,6 +439,11 @@ fn shard_path(path: &Path, id: u16, generation: u64) -> PathBuf {
     path.with_extension(format!("s{id:03}.{generation}.zst"))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DAMAGE_REPLACEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) type HandedShard = (u16, ShardRef, BTreeMap<String, Checkpoint>);
 
 /// Decoded shards a pass's commit saved, kept for the same pass's send so
@@ -589,7 +594,14 @@ impl Scope {
     /// Called under the worker lease before staging the first replacement.
     /// Only canonical shards newer than every manifest reference can be
     /// abandoned writes. Keep totals and older generations until verification.
-    pub(super) fn begin_masks(&self, path: &Path) -> Result<u64, ()> {
+    pub(super) fn replacement_generation(
+        &self,
+        path: &Path,
+        replacement: &mut Option<u64>,
+    ) -> Result<u64, ()> {
+        if let Some(generation) = *replacement {
+            return Ok(generation);
+        }
         let dir = path.parent().ok_or(())?;
         let stem = path.file_stem().and_then(|s| s.to_str()).ok_or(())?;
         let published = self
@@ -608,12 +620,14 @@ impl Scope {
                 std::fs::remove_file(file).map_err(|_| ())?;
             }
         }
-        highest.checked_add(1).ok_or(())
+        let generation = highest.checked_add(1).ok_or(())?;
+        *replacement = Some(generation);
+        Ok(generation)
     }
 
-    /// Only the checkpoint names changed. Keep the composition generation,
+    /// Only session-day state changed. Keep the composition generation,
     /// pins and totals untouched. The worker holds its exclusive scan lease.
-    pub(super) fn publish_masks(
+    pub(super) fn publish_replacements(
         &mut self,
         path: &Path,
         source: Source,
@@ -633,6 +647,10 @@ impl Scope {
             .iter()
             .filter_map(|(&id, r)| (r.generation == generation).then_some(id))
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        if DAMAGE_REPLACEMENT.take() {
+            std::fs::write(shard_path(path, changed[0], generation), b"damaged").unwrap();
+        }
         if !self.verify_shards(path, changed).is_empty() {
             return Err(());
         }

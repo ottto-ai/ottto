@@ -516,6 +516,21 @@ pub(super) fn name_hash(name: &str) -> u32 {
 }
 
 impl Checkpoint {
+    pub(super) fn can_settle(&self, pin: &Pin, scope: &str) -> bool {
+        pin.scope.as_deref() == Some(scope)
+            && !pin.waiting
+            && !pin.restart_at_end
+            && !pin.quarantined
+            && pin.failures == 0
+            && (pin.dev, pin.ino) == (self.dev, self.ino)
+            && pin.head == self.head
+            && pin.tail == self.tail
+            && pin.mtime == self.mtime
+            && pin.start == pin.size
+            && pin.size == self.size
+            && self.offset == self.size
+    }
+
     /// Bytes held in memory, approximately (the run's memory figure).
     pub(super) fn accounted_bytes(&self) -> usize {
         256 + self.path.len()

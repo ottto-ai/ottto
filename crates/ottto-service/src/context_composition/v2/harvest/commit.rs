@@ -829,6 +829,8 @@ pub(super) fn run_source_inner(
     let mut names = GitRootCache::v2();
     let mut uploaded = BTreeSet::new();
     let mut handed = Handed::default();
+    // Discovery includes unsuccessful and deferred reads as well as committed ones.
+    let busy = |key: &str| present.contains_key(key);
     for (_, scope_id) in order {
         if stats.cut {
             break;
@@ -842,6 +844,7 @@ pub(super) fn run_source_inner(
             source,
             &scope_id,
             items,
+            &busy,
             &mut index,
             window,
             &mut names,
@@ -897,7 +900,15 @@ pub(super) fn run_source_inner(
             thread_cpu_micros()
         };
         let start = upload_clock();
-        window_upload::send(run, source, &mut index, target, &mut handed, &mut stats);
+        window_upload::send(
+            run,
+            source,
+            &mut index,
+            &busy,
+            target,
+            &mut handed,
+            &mut stats,
+        );
         if let Some((start, end)) = start.zip(upload_clock()) {
             stats.session_writes.upload_us = end.saturating_sub(start);
         }
@@ -917,12 +928,16 @@ pub(super) fn run_source_inner(
 /// Failed reads in a row that quarantine a file.
 const QUARANTINE_AFTER: u8 = 2;
 
-#[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scope work and shared pass state"
+)]
 fn process_scope(
     run: &mut Run,
     source: Source,
     scope_id: &str,
     mut items: Vec<Work>,
+    busy: &dyn Fn(&str) -> bool,
     index: &mut Index,
     window: Window,
     names: &mut GitRootCache,
@@ -1125,6 +1140,13 @@ fn process_scope(
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
+                && (checkpoint
+                    .parse
+                    .counts
+                    .last()
+                    .and_then(window_upload::Record::pending_day)
+                    .is_none()
+                    || (!busy(key) && checkpoint.can_settle(pin, scope_id)))
                 && checkpoint.compact_idle(generation, run.now.unix_timestamp())
             {
                 compacted += 1;
