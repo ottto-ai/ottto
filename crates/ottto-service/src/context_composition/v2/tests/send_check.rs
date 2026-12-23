@@ -23,11 +23,6 @@ struct Pass {
     signed_in: Rc<Cell<&'static str>>,
     sent: Vec<Sent>,
     session_days: usize,
-    /// What the session-day counter posted.
-    windows: Vec<Value>,
-    /// The server lets session days be counted, so the counter knows since
-    /// when this account is here.
-    counter: bool,
     /// Uploads fail.
     refuse: bool,
     /// Uploads tried, failed ones too.
@@ -38,7 +33,7 @@ impl Uploader for Pass {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
-                "destination":if self.counter { self.signed_in.get() } else { "" },
+                "destination":self.signed_in.get(),
                 "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
                 "labels_on_since":1, "folders":false
             }))
@@ -48,9 +43,8 @@ impl Uploader for Pass {
     fn binding_current(&self, _destination: &str) -> bool {
         self.signed_in.get() == self.credential
     }
-    fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+    fn post_windows(&mut self, _body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         self.session_days += 1;
-        self.windows.push(serde_json::from_slice(body)?);
         anyhow::bail!("not answered")
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
@@ -100,23 +94,16 @@ fn transcript(env: &Env, source: Source, name: &str) -> PathBuf {
 }
 
 /// One pass on day `n`, with the saved start date read as a real pass reads it.
-fn run_pass(env: &Env, source: Source, n: i64, destination: &str, uploader: &mut Pass) {
-    pass_with_import(env, source, n, destination, uploader, None);
-}
-
-/// The same, as a pass that may import what was written since `import`.
-fn pass_with_import(
+fn run_pass(
     env: &Env,
     source: Source,
     n: i64,
     destination: &str,
     uploader: &mut Pass,
-    import: Option<checkpoint::Stamp>,
 ) -> SourceStats {
     let now = day(n);
     let saved = crate::backfill::load_backfill_state(&env.state);
-    let account = uploader.credential;
-    let start = harvest::saved_start(&saved, Some(account));
+    let start = harvest::saved_start(&saved, Some(uploader.credential));
     let mut run = Run {
         clock: &env.clock,
         roster: None,
@@ -151,9 +138,7 @@ fn pass_with_import(
         Source::Claude => crate::snapshots::SnapshotSource::ClaudeCode,
         Source::Codex => crate::snapshots::SnapshotSource::Codex,
     };
-    let cutoff = import
-        .or_else(|| harvest::history_cutoff(&saved, "synthetic", snapshots))
-        .map(|since| harvest::import_cutoff(since, &saved, Some(account)));
+    let cutoff = harvest::history_cutoff(&saved, "synthetic", snapshots);
     run_source(&mut run, source, from_ref(&env.root), Some(target), cutoff)
 }
 
@@ -163,8 +148,6 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         signed_in: signed_in.clone(),
         sent: Vec::new(),
         session_days: 0,
-        windows: Vec::new(),
-        counter: true,
         refuse: false,
         attempts: 0,
     }
@@ -276,7 +259,6 @@ struct Handover {
     source: Source,
     path: PathBuf,
     signed_in: Rc<Cell<&'static str>>,
-    counter: Cell<bool>,
     refuse: Cell<bool>,
     /// Uploads tried over all passes.
     attempts: Cell<usize>,
@@ -293,7 +275,6 @@ impl Handover {
             source,
             path,
             signed_in,
-            counter: Cell::new(true),
             refuse: Cell::new(false),
             attempts: Cell::new(0),
         };
@@ -320,7 +301,7 @@ impl Handover {
 
     fn pass(&self, n: i64, account: &'static str, device: &str) -> Vec<Sent> {
         let mut pass = pass_for(account, &self.signed_in);
-        (pass.counter, pass.refuse) = (self.counter.get(), self.refuse.get());
+        pass.refuse = self.refuse.get();
         run_pass(&self.env, self.source, n, device, &mut pass);
         self.attempts.set(self.attempts.get() + pass.attempts);
         pass.sent
@@ -444,10 +425,10 @@ fn lose_start(env: &Env) {
     crate::backfill::save_backfill_state(&env.state, &state).unwrap();
 }
 
-/// A saved start that cannot be read lets nothing old go, also not a
-/// transcript this Mac had not read yet, and drops nothing here. The session
-/// day counter first saw this account on the day the test runs (day 10 here):
-/// whole days after that are the account's own.
+/// A saved start that cannot be read lets nothing go, also not a transcript
+/// this Mac had not read yet or a later day, and drops nothing here: the time
+/// the session day counter first saw the account is this Mac's own clock, and
+/// no date to start from. Once the state says there is no start, all of it goes.
 fn an_unclear_start_sends_nothing_old(source: Source) {
     let handover = Handover::new("unclear", source, None);
     lose_start(&handover.env);
@@ -457,27 +438,13 @@ fn an_unclear_start_sends_nothing_old(source: Source) {
     }
     append_records(&handover.path, &handover.work(12, AFTER));
     let sent = handover.pass(12, "b", "device-b");
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 12, AFTER), (true, true));
-    for n in [0, 1] {
-        assert_eq!(has(&sent[0].body, n, BEFORE), (false, false), "day {n}");
-    }
+    assert!(sent.is_empty(), "day 12: {}", sent[0].body);
     save_start(&handover.env, "b", None);
     let sent = handover.pass(12, "b", "device-b");
+    assert_eq!(sent.len(), 1);
     assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
     assert_eq!(has(&sent[0].body, 1, BEFORE), (true, true));
-    handover.env.cleanup();
-}
-
-/// While the server keeps the counter closed, the time it holds is still the
-/// earlier account's: nothing goes.
-fn an_unclear_start_sends_nothing_while_the_counter_is_closed(source: Source) {
-    let handover = Handover::new("closed", source, None);
-    lose_start(&handover.env);
-    handover.counter.set(false);
-    append_records(&handover.path, &handover.work(12, AFTER));
-    let sent = handover.pass(12, "b", "device-b");
-    assert!(sent.is_empty(), "{}", sent[0].body);
+    assert_eq!(has(&sent[0].body, 12, AFTER), (true, true));
     handover.env.cleanup();
 }
 
@@ -486,8 +453,14 @@ fn an_unclear_start_sends_nothing_while_the_counter_is_closed(source: Source) {
 fn a_corrected_start_sends_the_days_left_out(source: Source) {
     let handover = Handover::new("corrected", source, Some(3));
     append_records(&handover.path, &handover.work(2, AFTER));
-    for _ in 0..2 {
-        assert!(handover.pass(4, "b", "device-b").is_empty());
+    for repeat in [false, true] {
+        let mut pass = pass_for("b", &handover.signed_in);
+        let stats = run_pass(&handover.env, source, 4, "device-b", &mut pass);
+        assert!(pass.sent.is_empty());
+        if repeat {
+            // Settled by the pass before: the folder is not loaded again.
+            assert_eq!(stats.upload_unchanged, 0);
+        }
         // The pass without a day to send is settled under its own start.
         let scope = handover.env.scope(source);
         let file = upload::ack_path(&handover.env.state, source, &scope.scope_id);
@@ -506,22 +479,6 @@ fn a_corrected_start_sends_the_days_left_out(source: Source) {
     assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
     assert_eq!(has(&sent[0].body, 1, BEFORE), (false, false));
     assert!(handover.pass(4, "b", "device-b").is_empty(), "sent once");
-    handover.env.cleanup();
-}
-
-/// The counter's record names the account but lost since when: that is no
-/// date to start from.
-fn an_unclear_start_sends_nothing_without_a_counter_time(source: Source) {
-    let handover = Handover::new("no-time", source, None);
-    lose_start(&handover.env);
-    assert!(handover.pass(1, "b", "device-b").is_empty());
-    let file = install_path(&handover.env.state, source.label());
-    let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
-    install["gate"]["since_nanos"] = json!(0);
-    checkpoint::write_json(&file, &install).unwrap();
-    append_records(&handover.path, &handover.work(5, AFTER));
-    let sent = handover.pass(5, "b", "device-b");
-    assert!(sent.is_empty(), "{}", sent[0].body);
     handover.env.cleanup();
 }
 
@@ -658,156 +615,6 @@ fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
     let own = state(Some(&saved), Some("b"), false);
     assert_eq!(harvest::saved_start(&own, None), Some(Day::MAX));
     assert_eq!(harvest::saved_start(&state(None, None, false), None), None);
-}
-
-/// A transcript from before this app first read the folder: one turn of the
-/// earlier account on day 0, one of the next account on day 2.
-struct Unread {
-    env: Env,
-    source: Source,
-    path: PathBuf,
-    signed_in: Rc<Cell<&'static str>>,
-}
-
-impl Unread {
-    /// "b" signs in at noon of day 1, with `start` saved or lost, and this
-    /// app reads the folder for the first time on day 3.
-    fn new(name: &str, source: Source, start: Option<i64>) -> Self {
-        let env = Env::uninstalled(&format!("send-check-{name}-{}", source.label()));
-        let path = transcript(&env, source, "old");
-        let mut lines = work(source, &env.cwd(), 0, BEFORE);
-        lines.extend(work(source, &env.cwd(), 2, AFTER));
-        write_records(&path, &lines);
-        match start {
-            Some(_) => save_start(&env, "b", start),
-            None => lose_start(&env),
-        }
-        let unread = Self {
-            env,
-            source,
-            path,
-            signed_in: Rc::new(Cell::new("b")),
-        };
-        let (_, pass) = unread.pass(3, None);
-        assert!(pass.sent.is_empty() && pass.windows.is_empty());
-        unread
-    }
-
-    fn pass(&self, n: i64, import: Option<checkpoint::Stamp>) -> (SourceStats, Pass) {
-        let mut pass = pass_for("b", &self.signed_in);
-        let stats = pass_with_import(&self.env, self.source, n, "device-b", &mut pass, import);
-        (stats, pass)
-    }
-
-    /// The days the session-day counter posted in passes on day `n`, the
-    /// first of them an import.
-    fn import(&self, n: i64) -> (SourceStats, Vec<String>, Vec<Sent>) {
-        record_opening_verdict(&self.env, self.source, &self.path, day(n), false);
-        let (stats, mut pass) = self.pass(n, Some((0, 0)));
-        let (_, again) = self.pass(n, None);
-        pass.windows.extend(again.windows);
-        pass.sent.extend(again.sent);
-        let mut days: Vec<String> = pass
-            .windows
-            .iter()
-            .flat_map(|posted| posted["units"].as_array().cloned().unwrap_or_default())
-            .map(|unit| unit["day"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        days.sort();
-        days.dedup();
-        (stats, days, pass.sent)
-    }
-}
-
-/// The first import of such a transcript takes no line from before the start:
-/// not into the daily totals, and not into the session days.
-fn a_first_import_begins_at_the_start(source: Source) {
-    let unread = Unread::new("import", source, Some(1));
-    let (stats, days, sent) = unread.import(3);
-    assert_eq!(stats.files_read, 1);
-    assert_eq!(days, [day(2).date().to_string()]);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
-    assert_eq!(has(&sent[0].body, 0, BEFORE), (false, false));
-    unread.env.cleanup();
-}
-
-/// While the start is unclear a pass that may import leaves the transcript
-/// alone, with what was added to it. Once the start can be read, the import
-/// takes it whole from there.
-fn a_first_import_waits_for_an_unclear_start(source: Source) {
-    let unread = Unread::new("import-held", source, None);
-    for n in [3, 4] {
-        record_opening_verdict(&unread.env, source, &unread.path, day(n), false);
-        let (stats, pass) = unread.pass(n, Some((0, 0)));
-        assert_eq!(stats.files_read, 0, "day {n}");
-        assert_eq!(stats.windows["history_files_held"], 1);
-        assert!(pass.sent.is_empty() && pass.windows.is_empty(), "day {n}");
-        if n == 3 {
-            append_records(&unread.path, &work(source, &unread.env.cwd(), 4, AFTER));
-        }
-    }
-    save_start(&unread.env, "b", Some(1));
-    let (stats, days, sent) = unread.import(5);
-    assert_eq!(stats.files_read, 1);
-    assert_eq!(days, [day(2).date().to_string(), day(4).date().to_string()]);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 4, AFTER), (true, true));
-    assert_eq!(has(&sent[0].body, 0, BEFORE), (false, false));
-    unread.env.cleanup();
-}
-
-#[test]
-fn claude_first_import_begins_at_the_start() {
-    a_first_import_begins_at_the_start(Source::Claude);
-}
-
-#[test]
-fn claude_first_import_waits_for_an_unclear_start() {
-    a_first_import_waits_for_an_unclear_start(Source::Claude);
-}
-
-#[test]
-fn an_import_begins_no_earlier_than_a_start() {
-    let state = |saved: Option<String>, lost: bool| crate::backfill::BackfillState {
-        backfill_cutoff_user_id: saved.as_ref().map(|_| "b".to_owned()),
-        backfill_cutoff_at: saved,
-        prior_history_unverified: lost,
-        ..Default::default()
-    };
-    let at = (day(1) + time::Duration::hours(12)).unix_timestamp();
-    let cutoff = |since, state: &crate::backfill::BackfillState, user| {
-        harvest::import_cutoff((since, 0), state, user)
-    };
-    let own = state(Some(rfc(1)), false);
-    assert_eq!(cutoff(at - 5, &own, Some("b")), (at, 0));
-    assert_eq!(cutoff(at + 5, &own, Some("b")), (at + 5, 0));
-    assert_eq!(cutoff(at - 5, &own, Some("a")), harvest::HELD);
-    assert_eq!(cutoff(at - 5, &own, None), harvest::HELD);
-    assert_eq!(cutoff(at - 5, &state(None, true), Some("b")), harvest::HELD);
-    // No start: a first account, or one that brought the history along.
-    assert_eq!(cutoff(at - 5, &state(None, false), Some("b")), (at - 5, 0));
-    assert_eq!(cutoff(at - 5, &state(None, false), None), (at - 5, 0));
-}
-
-#[test]
-fn claude_sends_nothing_when_the_counter_lost_its_time_and_the_start_is_unclear() {
-    an_unclear_start_sends_nothing_without_a_counter_time(Source::Claude);
-}
-
-#[test]
-fn codex_sends_nothing_when_the_counter_lost_its_time_and_the_start_is_unclear() {
-    an_unclear_start_sends_nothing_without_a_counter_time(Source::Codex);
-}
-
-#[test]
-fn claude_sends_nothing_while_the_counter_is_closed_and_the_start_unclear() {
-    an_unclear_start_sends_nothing_while_the_counter_is_closed(Source::Claude);
-}
-
-#[test]
-fn codex_sends_nothing_while_the_counter_is_closed_and_the_start_unclear() {
-    an_unclear_start_sends_nothing_while_the_counter_is_closed(Source::Codex);
 }
 
 #[test]

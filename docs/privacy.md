@@ -945,9 +945,7 @@ days after the change. All-time totals of parts and files then cover at most the
 last 30 of those days, and no all-time tool list is sent; daily rows and sessions
 cover up to 92 of them. Each of these uploads first checks that this Mac's
 registration has not changed, and the account too while the session-day counter
-has a current account. A part of a transcript from before Ottto first read it is
-imported only from the time the new account started; while that time cannot be
-read, the transcript waits.
+has a current account.
 The context footprint uploads follow the same day, read from the times the
 transcripts record: that account gets only folders Claude Code was used in, and
 Codex sessions started, on a whole UTC day after the change. A folder or session
