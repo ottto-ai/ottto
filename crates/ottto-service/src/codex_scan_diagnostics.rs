@@ -427,7 +427,7 @@ impl LoaderEvidence {
             self.first_failure_stage = error.downcast_ref::<LoaderStage>().copied();
             self.sqlite_extended_code = error.downcast_ref::<rusqlite::Error>().and_then(|error| {
                 if let rusqlite::Error::SqliteFailure(code, _) = error {
-                    Some(code.extended_code)
+                    Some(code.extended_code.get())
                 } else {
                     None
                 }
