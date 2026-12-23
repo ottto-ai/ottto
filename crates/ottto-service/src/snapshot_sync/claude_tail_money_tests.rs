@@ -7,6 +7,9 @@ use serde_json::Value;
 
 mod tests {
     #[cfg(unix)]
+    mod claude_advisor_identity_move;
+    mod claude_advisor_tail_cases;
+    #[cfg(unix)]
     mod claude_mcp_image_start;
     mod codex_desktop_start;
     #[cfg(unix)]
