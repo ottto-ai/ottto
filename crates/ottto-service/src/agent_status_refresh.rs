@@ -49,6 +49,10 @@ struct StatusSchedule {
     next_due: Duration,
     retry_not_before: Duration,
     last_started: Option<Duration>,
+    /// Start of the last pass that uploads, an app's included
+    /// ([`StatusSchedule::start_app_pass`]): events keep
+    /// [`EVENT_MIN_INTERVAL`] from it.
+    last_upload_started: Option<Duration>,
     pending: bool,
     /// A provider reading was saved since the last fresh start
     /// ([`StatusLane::request_after_reading`]): the next start waits
@@ -60,7 +64,7 @@ struct StatusSchedule {
 impl StatusSchedule {
     fn deadline(&self) -> Duration {
         let due = if self.pending {
-            self.last_started
+            self.last_upload_started
                 .map(|at| at + EVENT_MIN_INTERVAL)
                 .unwrap_or_default()
                 .min(self.next_due)
@@ -72,12 +76,52 @@ impl StatusSchedule {
     fn start(&mut self, now: Duration) {
         self.pending = false;
         self.last_started = Some(now);
+        self.last_upload_started = Some(now);
         self.last_period = if std::mem::take(&mut self.follows_reading) {
             READING_PERIOD
         } else {
             INTERVAL
         };
         self.next_due = now + self.last_period;
+    }
+    /// Start a pass that only an app's or CLI's request runs. It collects and
+    /// uploads, so it answers a pending event and holds the next one off, but
+    /// the timer and the reading gap ([`READING_MIN_GAP`]) keep counting from
+    /// the lane's own last pass. An app that asks every 5 minutes would
+    /// otherwise leave every saved reading waiting for its next request.
+    ///
+    /// Returns `follows_reading` and clears it, so that at the end
+    /// ([`Self::finish_app_pass`]) it tells a reading saved while the pass ran.
+    fn start_app_pass(&mut self, now: Duration) -> bool {
+        self.pending = false;
+        self.last_upload_started = Some(now);
+        std::mem::take(&mut self.follows_reading)
+    }
+    /// Settle a pass [`Self::start_app_pass`] began at `began`. It may have
+    /// collected before a reading saved meanwhile, so that one still gets its
+    /// own pass. A failed pass becomes the lane's own last one, so the retry
+    /// sends its exact body.
+    fn finish_app_pass(&mut self, began: Duration, followed: bool, now: Duration, success: bool) {
+        let saved_meanwhile = std::mem::replace(&mut self.follows_reading, followed);
+        // A wake meanwhile (`last_started` is gone) restarted the schedule and
+        // called the collection stale: a failure leaves both so.
+        if !success && self.last_started.is_some() {
+            let pending = self.pending;
+            self.start(began);
+            self.pending = pending;
+        }
+        self.follows_reading |= saved_meanwhile;
+        if success {
+            self.pending |= saved_meanwhile && !self.recent(now);
+        } else {
+            self.finish(now, false);
+        }
+    }
+    /// Whether the lane's own last pass is too recent for a reading to start
+    /// one at `now`.
+    fn recent(&self, now: Duration) -> bool {
+        self.last_started
+            .is_some_and(|at| now < at + READING_MIN_GAP)
     }
     /// The timer period of the last fresh start: an automatic caller reuses
     /// its collection that long, so it cannot take the pass a reading is due
@@ -122,7 +166,7 @@ impl LaneState {
     fn serves_cached(&self, now: Duration, manual: bool) -> bool {
         let age = self
             .schedule
-            .last_started
+            .last_upload_started
             .max(self.last_app_pass)
             .map(|at| now.saturating_sub(at));
         let window = if manual {
@@ -137,9 +181,9 @@ impl LaneState {
 }
 struct StatusLane {
     origin: Instant,
-    /// Claude: a pass an app's request starts serves stored provider readings,
-    /// leaves the timer alone and uploads nothing. Provider reads come from
-    /// the lane's own passes, which run only while the source is enabled.
+    /// Claude: a pass an app's request starts serves stored provider readings
+    /// and uploads nothing. Provider reads come from the lane's own passes,
+    /// which run only while the source is enabled.
     app_passes_saved_only: bool,
     state: Mutex<LaneState>,
     changed: Condvar,
@@ -185,10 +229,11 @@ impl StatusLane {
             self.changed.notify_all();
         }
     }
-    /// A provider reading was saved: start a pass for it unless one started
-    /// within [`READING_MIN_GAP`], one is running, or an upload retry is
-    /// waiting (it sends its exact body). Either way the next fresh start waits
-    /// [`READING_PERIOD`], so the following reading starts its own pass.
+    /// A provider reading was saved: start a pass for it unless one of the
+    /// lane's own started within [`READING_MIN_GAP`] or is running, or an
+    /// upload retry is waiting (it sends its exact body). A running app's pass
+    /// comes first. Either way the next fresh start waits [`READING_PERIOD`],
+    /// so the following reading starts its own pass.
     /// Wakes the worker only when this sets `pending`, so a disabled lane's
     /// grant recheck is not postponed by every reading.
     fn request_after_reading(&self, now: Duration) {
@@ -202,10 +247,11 @@ impl StatusLane {
         let running = state.running;
         let schedule = &mut state.schedule;
         schedule.follows_reading = true;
-        let recent = schedule
-            .last_started
-            .is_some_and(|at| now < at + READING_MIN_GAP);
-        if !recent && !running && schedule.retry_not_before == Duration::ZERO && !schedule.pending {
+        if !schedule.recent(now)
+            && !running
+            && schedule.retry_not_before == Duration::ZERO
+            && !schedule.pending
+        {
             schedule.pending = true;
             self.changed.notify_all();
         }
@@ -245,6 +291,7 @@ impl StatusLane {
             // collection clock only to detect overdue work; never rewrite it.
             state.schedule.next_due = now;
             state.schedule.last_started = None;
+            state.schedule.last_upload_started = None;
             state.schedule.pending = true;
             self.changed.notify_all();
         }
@@ -352,7 +399,7 @@ impl StatusLane {
         publish: impl FnOnce(&AgentStatusCollection) -> bool,
         finished_at: impl FnOnce() -> Duration,
     ) -> bool {
-        let (reused, app_only, first_pass) = {
+        let (reused, app_only, app_upload, first_pass) = {
             let mut state = self
                 .state
                 .lock()
@@ -364,6 +411,14 @@ impl StatusLane {
             // Only an app's request: saved readings, and the timer keeps its
             // time. A request that meets a due pass is that pass.
             let app_only = self.app_passes_saved_only && !due;
+            // Any other app's request uploads and keeps the timer too, unless
+            // it stands in for a waiting retry or the lane has no pass of its
+            // own to count from.
+            let keeps_timer = !app_only
+                && !due
+                && state.schedule.retry_not_before == Duration::ZERO
+                && state.schedule.last_started.is_some();
+            let mut followed = false;
             // Transport retries reuse the exact collected body until the next
             // normal acquisition. A lost response cannot multiply provider
             // reads or change observed_at/captured_at on the retried body.
@@ -387,6 +442,8 @@ impl StatusLane {
             state.startup_pass_ran |= first_pass;
             if app_only {
                 state.last_app_pass = Some(now);
+            } else if keeps_timer {
+                followed = state.schedule.start_app_pass(now);
             } else if reused.is_none() {
                 state.schedule.start(now);
             } else {
@@ -394,8 +451,18 @@ impl StatusLane {
                     state.schedule.last_started.unwrap() + state.schedule.period();
                 state.schedule.retry_not_before = Duration::ZERO;
             }
-            (reused, app_only, first_pass)
+            (
+                reused,
+                app_only,
+                keeps_timer.then_some(followed),
+                first_pass,
+            )
         };
+        let settle =
+            |schedule: &mut StatusSchedule, finished: Duration, success: bool| match app_upload {
+                Some(followed) => schedule.finish_app_pass(now, followed, finished, success),
+                None => schedule.finish(finished, success),
+            };
         let _stage = StageWindow::begin("unknown", "offpass_agent_status");
         let collection = if let Some(collection) = reused {
             collection
@@ -430,7 +497,7 @@ impl StatusLane {
                     // reacquires after the ordinary failure delay.
                     state.generation += 1;
                     if !app_only {
-                        state.schedule.finish(finished_at(), false);
+                        settle(&mut state.schedule, finished_at(), false);
                     }
                     self.changed.notify_all();
                     eprintln!("agent status acquisition panicked; retry deferred");
@@ -468,7 +535,7 @@ impl StatusLane {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.running = false;
-        state.schedule.finish(finished_at(), success);
+        settle(&mut state.schedule, finished_at(), success);
         self.changed.notify_all();
         true
     }
@@ -970,12 +1037,301 @@ mod tests {
         let shared = lane.collection_at(seconds(300), true).unwrap();
         assert_eq!(lane.state.lock().unwrap().generation, 5);
         drop(shared);
-        // Other sources keep their old manual passes.
-        let codex = StatusLane::for_source(&SourceKind::Codex);
-        assert!(pass(&codex, 0, 2, true));
-        codex.state.lock().unwrap().manual = true;
-        assert!(pass(&codex, 120, 122, true));
-        assert_eq!(codex.state.lock().unwrap().schedule.next_due, seconds(420));
+    }
+    fn app_pass(lane: &StatusLane, at: u64, end: u64, success: bool) -> bool {
+        lane.state.lock().unwrap().manual = true;
+        pass(lane, at, end, success)
+    }
+    /// Codex and Pi: a pass only an app's request starts uploads and leaves
+    /// the timer and the reading gap alone, but an event still keeps 60 s from
+    /// it. A person's request does not wait for that gap.
+    #[test]
+    fn app_passes_upload_keep_the_timer_and_hold_events_off() {
+        for source in [SourceKind::Codex, SourceKind::Pi] {
+            let lane = StatusLane::for_source(&source);
+            assert!(pass(&lane, 0, 2, true));
+            let uploads = std::cell::Cell::new(0);
+            lane.state.lock().unwrap().manual = true;
+            assert!(lane.pass(
+                seconds(120),
+                true,
+                || specimen(source.clone()),
+                |_| {
+                    uploads.set(uploads.get() + 1);
+                    true
+                },
+                || seconds(122),
+            ));
+            assert_eq!(uploads.get(), 1);
+            assert_eq!(lane.state.lock().unwrap().schedule.next_due, seconds(300));
+            lane.request();
+            assert!(!pass(&lane, 179, 179, true), "event right after an upload");
+            assert!(app_pass(&lane, 179, 180, true), "a person's request");
+            assert!(!pass(&lane, 299, 299, true), "that pass answered the event");
+            assert!(pass(&lane, 300, 301, true));
+        }
+    }
+    /// A reading saved after or during an app's pass gets its own pass 60 s
+    /// after that upload: the app's pass may have collected before the save.
+    #[test]
+    fn a_reading_near_an_app_pass_still_gets_its_own_pass() {
+        for during in [false, true] {
+            let lane = StatusLane::new();
+            lane.request_after_reading(seconds(0));
+            assert!(pass(&lane, 0, 1, true)); // The timer is at 360.
+            lane.state.lock().unwrap().manual = true;
+            assert!(lane.pass(
+                seconds(295),
+                true,
+                || specimen(SourceKind::Codex),
+                |_| {
+                    if during {
+                        lane.request_after_reading(seconds(296));
+                    }
+                    true
+                },
+                || seconds(297),
+            ));
+            if !during {
+                lane.request_after_reading(seconds(298));
+            }
+            assert!(!pass(&lane, 354, 354, true));
+            assert!(pass(&lane, 355, 356, true));
+            assert_eq!(lane.state.lock().unwrap().schedule.next_due, seconds(715));
+        }
+    }
+    /// A failed app upload is resent with its exact body, as a timer pass's
+    /// is, and an app's request while that retry waits collects afresh and
+    /// restarts the timer, as before.
+    #[test]
+    fn a_failed_app_upload_retries_its_exact_body() {
+        let lane = StatusLane::new();
+        assert!(pass(&lane, 0, 1, true));
+        assert!(app_pass(&lane, 250, 252, false));
+        let original = lane.state.lock().unwrap().collection.clone().unwrap();
+        assert!(!pass(&lane, 311, 311, true));
+        let sent = std::cell::Cell::new(false);
+        assert!(lane.pass(
+            seconds(312),
+            true,
+            || panic!("a retry must reuse its body"),
+            |collection| {
+                sent.set(std::ptr::eq(collection, &*original));
+                false
+            },
+            || seconds(313),
+        ));
+        assert!(sent.get(), "the retry sent the kept body");
+        assert_eq!(lane.state.lock().unwrap().generation, 2);
+        assert!(app_pass(&lane, 320, 321, true));
+        let state = lane.state.lock().unwrap();
+        assert_eq!(state.generation, 3);
+        assert_eq!(state.schedule.retry_not_before, Duration::ZERO);
+        assert_eq!(state.schedule.next_due, seconds(620));
+    }
+    /// A failed app upload counts its timer from its start, 5 minutes, even
+    /// when a reading was saved while it ran: that reading keeps the longer
+    /// timer for the next fresh pass, which uploads it.
+    #[test]
+    fn a_reading_saved_during_a_failed_app_upload_is_not_put_off() {
+        let lane = StatusLane::new();
+        assert!(pass(&lane, 0, 1, true));
+        lane.state.lock().unwrap().manual = true;
+        assert!(lane.pass(
+            seconds(290),
+            true,
+            || specimen(SourceKind::Codex),
+            |_| {
+                lane.request_after_reading(seconds(291));
+                false
+            },
+            || seconds(292),
+        ));
+        assert!(lane.pass(
+            seconds(352),
+            true,
+            || panic!("a retry must reuse its body"),
+            |_| true,
+            || seconds(353),
+        ));
+        assert_eq!(lane.state.lock().unwrap().schedule.next_due, seconds(590));
+        assert!(!pass(&lane, 589, 589, true));
+        assert!(pass(&lane, 590, 591, true));
+        assert_eq!(lane.state.lock().unwrap().schedule.next_due, seconds(950));
+    }
+    /// A wake check that finds the collection stale while an app's upload runs
+    /// still holds when that upload fails: automatic callers are not served
+    /// it, and the retry collects afresh.
+    #[test]
+    fn a_wake_during_a_failed_app_upload_still_collects_afresh() {
+        let lane = StatusLane::new();
+        assert!(pass(&lane, 0, 1, true));
+        lane.state.lock().unwrap().manual = true;
+        assert!(lane.pass(
+            seconds(100),
+            true,
+            || specimen(SourceKind::Codex),
+            |_| {
+                let wall = OffsetDateTime::parse("2026-10-05T01:00:00Z", &Rfc3339).unwrap();
+                lane.wake_if_stale(seconds(101), wall);
+                false
+            },
+            || seconds(102),
+        ));
+        assert!(!lane
+            .state
+            .lock()
+            .unwrap()
+            .serves_cached(seconds(103), false));
+        assert!(!pass(&lane, 161, 161, true));
+        assert!(pass(&lane, 162, 163, true));
+        assert_eq!(lane.state.lock().unwrap().generation, 3);
+    }
+    /// An app's pass whose collection panics defers the lane's next one by the
+    /// ordinary failure delay.
+    #[test]
+    fn a_panicked_app_pass_retries_after_the_failure_delay() {
+        let lane = StatusLane::new();
+        assert!(pass(&lane, 0, 1, true));
+        lane.state.lock().unwrap().manual = true;
+        assert!(lane.pass(
+            seconds(100),
+            true,
+            || panic!("synthetic acquisition panic"),
+            |_| true,
+            || seconds(101),
+        ));
+        assert!(!pass(&lane, 160, 160, true));
+        assert!(pass(&lane, 161, 162, true));
+    }
+    /// With the Mac app open (a request every 307.5 s), one or five logins in
+    /// use and up to four Refresh clicks an hour (an event and an app's request
+    /// together), the lane uploads at most 10% more than before readings started
+    /// passes, when an app's request restarted the timer and a reading waited
+    /// for the next pass, and most of one login's readings upload at once. More clicks than that all day can add more;
+    /// the worst pattern found, five logins and a click every 320 s, stays at
+    /// 33 an hour (24 before).
+    #[test]
+    fn an_open_app_adds_no_uploads_and_readings_do_not_wait_for_it() {
+        const HOURS: u64 = 24;
+        // Irregular but repeatable (SplitMix64).
+        let random = |now: u64| {
+            let z = now.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        // Uploads, and each reading's wait for the next one.
+        let simulate = |before: bool, logins: u64, click: &dyn Fn(u64) -> bool| {
+            let lane = StatusLane::new();
+            let (mut uploads, mut waiting, mut waits) = (0_u32, Vec::new(), Vec::new());
+            let mut next_app = 400; // Half seconds.
+            for now in 0..HOURS * 3600 {
+                if (0..logins).any(|login| now % 302 == 37 + 61 * login) {
+                    waiting.push(now);
+                    if !before {
+                        lane.request_after_reading(seconds(now));
+                    }
+                }
+                let clicked = click(now);
+                if clicked {
+                    lane.request();
+                }
+                let asked = now * 2 >= next_app;
+                if asked {
+                    next_app += 615;
+                }
+                if clicked || asked {
+                    let mut state = lane.state.lock().unwrap();
+                    state.manual = true;
+                    if before {
+                        // As a pass of the lane's own.
+                        state.schedule.next_due = seconds(now);
+                    }
+                }
+                if pass(&lane, now, now, true) {
+                    uploads += 1;
+                    waits.extend(waiting.drain(..).map(|at| now - at));
+                }
+            }
+            waits.sort_unstable();
+            (uploads, waits)
+        };
+        for logins in [1, 5] {
+            for clicks in [0, 1, 4] {
+                let click = |now: u64| random(now) % 3600 < clicks;
+                let (today, _) = simulate(true, logins, &click);
+                let (uploads, waits) = simulate(false, logins, &click);
+                assert!(
+                    uploads * 10 <= today * 11,
+                    "{logins} logins, {clicks} clicks/h: {uploads} uploads, {today} before"
+                );
+                assert!(waits.last().is_some_and(|wait| *wait <= 360));
+            }
+        }
+        let (worst, _) = simulate(false, 5, &|now| now % 320 == 11);
+        assert!(u64::from(worst) <= 33 * HOURS, "worst pattern: {worst}");
+        let median = |waits: &[u64]| waits[waits.len() / 2];
+        assert!(median(&simulate(true, 1, &|_| false).1) >= 120);
+        assert_eq!(median(&simulate(false, 1, &|_| false).1), 0);
+    }
+    /// With the Mac app open, a network change every minute starts no upload of
+    /// its own: the collection it checks is younger than the timer's period.
+    /// After a longer sleep (the monotonic clock stood still) the first check
+    /// starts one, and the next finds it fresh.
+    #[test]
+    fn network_checks_add_no_uploads_while_an_app_asks_and_catch_up_after_sleep() {
+        let start = OffsetDateTime::parse("2026-10-05T00:00:00Z", &Rfc3339).unwrap();
+        // `slept`: wall-clock time the monotonic clock did not count.
+        let run = |lane: &StatusLane, at: u64, slept: u64| {
+            lane.pass(
+                seconds(at),
+                true,
+                || {
+                    let mut collection = specimen(SourceKind::Codex);
+                    collection.source_health_snapshot.captured_at =
+                        (start + seconds(at + slept)).format(&Rfc3339).unwrap();
+                    collection
+                },
+                |_| true,
+                || seconds(at),
+            )
+        };
+        let day = |checks: bool| {
+            let lane = StatusLane::new();
+            let mut starts = Vec::new();
+            for now in 0..6 * 3600 {
+                if now % 302 == 37 {
+                    lane.request_after_reading(seconds(now));
+                }
+                if checks && now % 60 == 59 {
+                    lane.wake_if_stale(seconds(now), start + seconds(now));
+                }
+                if now % 307 == 200 {
+                    lane.state.lock().unwrap().manual = true;
+                }
+                if run(&lane, now, 0) {
+                    starts.push(now);
+                }
+            }
+            (lane, starts)
+        };
+        let (lane, checked) = day(true);
+        assert_eq!(checked, day(false).1);
+        let (now, slept) = (checked.last().unwrap() + 1, 1200);
+        assert!(!run(&lane, now, 0));
+        // The app asked just before the sleep: automatic callers were served
+        // that collection, and are not once the check finds it stale.
+        lane.state.lock().unwrap().manual = true;
+        assert!(run(&lane, now, 0));
+        let now = now + 1;
+        let serves = |at| lane.state.lock().unwrap().serves_cached(seconds(at), false);
+        assert!(serves(now));
+        lane.wake_if_stale(seconds(now), start + seconds(now + slept));
+        assert!(!serves(now));
+        assert!(run(&lane, now, slept));
+        lane.wake_if_stale(seconds(now + 1), start + seconds(now + 1 + slept));
+        assert!(!run(&lane, now + 1, slept));
     }
     /// The provider calls of a lane's first pass after daemon start are
     /// labelled `startup`; an app-only pass before it does not count, and

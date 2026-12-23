@@ -210,21 +210,36 @@ the settings, credential and saved files while they are unchanged.
 A scheduled round that saves a new reading asks the Codex status upload for a
 pass, instead of leaving the reading for the upload's next 5-minute pass. This
 is a best-effort request: the pass collects the latest eligible saved reading of
-each login at that time, and only while uploads are on. The upload keeps its own
-rate. A reading starts a pass only when none started in the last 290 seconds,
-none is running and no upload retry is waiting. Otherwise it waits for the next
-pass, and a newer reading of the same home may replace it before then. The first
-fresh pass after a reading waits 6 minutes instead of 5, and automatic status
-reads reuse its collection that long, so the next reading of a home in use (5
-minutes plus its read time later) starts its own pass. Once a home in use lines
-up this way, each of its readings is uploaded within seconds. Lining up takes
-one or two reads after the daemon starts; after a pass at another time (a manual
-refresh, a network change) it can take up to five reads, about 25 minutes,
-during which each reading waits for the next pass as before, at most 6 minutes.
-With several logins due at different times, the first reading in each window
-goes out at once and the others with the next pass. The reading keeps the time
-the provider observed it. A failed read, a read whose login changed while it
-ran, or a file that could not be written asks for nothing.
+each login at that time, and only while uploads are on. A reading starts a pass
+only when the upload's own last pass started at least 290 seconds ago and no
+upload retry is waiting. Otherwise it waits for the next pass, and a newer
+reading of the same home may replace it before then. The first fresh pass after
+a reading waits 6 minutes instead of 5, and automatic status reads reuse its
+collection that long, so the next reading of a home in use (5 minutes plus its
+read time later) starts its own pass. Lining up this way takes one or two reads
+after the daemon starts, and up to five, about 25 minutes, after the upload's own
+pass ran at another time (a network change, a failed upload).
+
+The Mac app also asks for status about every 5 minutes while it runs. Such a
+request, from an app or the CLI, normally starts a pass that collects and
+uploads at once and neither moves the upload's own timer nor counts as its last
+pass. Requests less than a second apart, or made while a pass is collecting,
+share one pass. A request made when the upload's own pass is due, before its
+first one, or while an upload retry waits, becomes that pass and restarts the
+timer; so does one whose upload fails. A reading saved less than a minute after
+such a request waits until that minute is over, or for the timer if that is
+sooner.
+
+So when one home is in use and lined up, most of its readings start their upload
+when they are saved, with the app open or closed. The others wait for the next
+pass, normally at most 6 minutes, and longer while uploads fail: a reading near
+another request or a retry, and, with several logins due at different times,
+every reading after the first in each window. In a simulation with the app open,
+using one Mac's readings of a day (two logins), a reading waited 35 seconds on
+average, against 149 seconds when it always waited for the next pass.
+
+The reading keeps the time the provider observed it. A failed read, a read whose
+login changed while it ran, or a file that could not be written asks for nothing.
 
 "Background limit refresh" turns these scheduled reads off for every Codex home
 on this Mac at once, the default home included. It is on until the owner
