@@ -2,6 +2,7 @@
 //! readable labels, else only those of days after they were switched on.
 use super::*;
 use crate::composition_kinds::Part;
+use crate::context_composition::v2::window_upload::FetchedHint;
 use crate::snapshot_client::LabelsSwitch;
 
 const SOURCE: Source = Source::Claude;
@@ -20,10 +21,15 @@ struct Setting {
     taken_over: Option<i64>,
     /// The first day that may go, when the history before it stays behind.
     start: Option<Day>,
+    /// The server's time in this pass's answer, when it differs from the Mac's.
+    answered: Option<i64>,
     payloads: Vec<Value>,
 }
 
 impl Uploader for Setting {
+    fn window_hint(&mut self) -> anyhow::Result<FetchedHint> {
+        Ok(self.answered.map(FetchedHint::at).unwrap_or_default())
+    }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         self.payloads.push(request.clone());
         Ok(UploadReceipt::default())
@@ -60,6 +66,7 @@ impl Folder {
                 device: "device-a",
                 taken_over: None,
                 start: None,
+                answered: None,
                 payloads: Vec::new(),
             },
             last: String::new(),
@@ -901,8 +908,67 @@ fn file_lists_under_a_start_date_hold_no_earlier_day() {
     // The clock set back to the day of the change, with new work dated there.
     folder.work(1, "s4", SWITCH);
     assert_eq!(folder.pass(1), None);
-    if let Some(later) = folder.pass(3) {
-        assert!(!later.to_string().contains(SWITCH), "{later}");
-    }
+    folder.work(3, "s5", AFTER);
+    let later = folder.pass(3).expect("new work uploads");
+    assert!(!later.to_string().contains(SWITCH), "{later}");
     folder.env.cleanup();
+}
+
+/// A Mac whose clock runs ahead dates its lines on a day the server has not
+/// begun. Counted while labels were off, their names go on no day, also when
+/// labels are switched on before that day begins.
+#[test]
+fn a_clock_ahead_of_the_server_names_nothing_while_labels_are_off() {
+    let mut folder = Folder::new("labels-forward-clock-ahead");
+    // The server is still on day 0; the Mac already writes day 1.
+    folder.setting.answered = Some(Folder::day(0).unix_timestamp());
+    folder.work(1, "s1", OFF);
+    let off = folder.pass(1).expect("the counted day uploads");
+    assert!(!off.to_string().contains(OFF), "{off}");
+    assert!(folder.last.contains("results_unnamed"), "{}", folder.last);
+    // Switched on at the end of the server's day 0: day 1 is a whole day after.
+    folder.setting.on = true;
+    folder.setting.switched = LabelsSwitch::At(Folder::day(0).unix_timestamp());
+    folder.setting.answered = Some(Folder::day(1).unix_timestamp());
+    folder.work(1, "s2", AFTER);
+    let body = folder.pass(1).expect("the switch and the new work upload");
+    assert!(!body.to_string().contains(OFF), "{body}");
+    assert!(body.to_string().contains(AFTER), "{body}");
+    folder.env.cleanup();
+}
+
+/// The seven-day list is by name only with details: without them the day it
+/// would turn is no reason to upload.
+#[test]
+fn the_seven_day_list_mode_needs_details() {
+    let mut setting = Setting {
+        on: true,
+        switched: LabelsSwitch::At(Folder::day(0).unix_timestamp()),
+        device: "device-a",
+        taken_over: None,
+        start: None,
+        answered: None,
+        payloads: Vec::new(),
+    };
+    let switched = setting.switched;
+    let mut target = UploadTarget {
+        uploader: &mut setting,
+        machine_id: "machine-test",
+        destination: "device-a",
+        policy: crate::snapshots::SnapshotUploadPolicy {
+            workspace_labels_enabled: true,
+            ..Default::default()
+        },
+        details_enabled: true,
+        names_withheld: true,
+        labels_switched: switched,
+        account_since: None,
+        start: None,
+    };
+    let today = |n: i64| day_of(Folder::day(n).date());
+    assert_eq!(target.lists_named(today(6)), (false, false));
+    assert_eq!(target.lists_named(today(7)), (true, false));
+    target.details_enabled = false;
+    assert_eq!(target.lists_named(today(7)), (false, false));
+    assert_eq!(target.lists_named(today(30)), (false, true));
 }

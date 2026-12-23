@@ -81,6 +81,15 @@ fn server_nanos(value: &str) -> Option<i64> {
 }
 
 impl FetchedHint {
+    /// An answer that carries only the server's time.
+    #[cfg(test)]
+    pub(in crate::context_composition::v2) fn at(seconds: i64) -> Self {
+        Self {
+            settings: None,
+            server_time: Some(seconds * 1_000_000_000),
+        }
+    }
+
     pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Result<Self> {
         Self::from_response(h, destination)
     }
@@ -151,6 +160,9 @@ pub(super) struct Gate {
     /// Names and totals of every day may go, also the names of late results.
     #[serde(skip)]
     pub(super) names_all_days: bool,
+    /// The server's UTC day in this pass's answer, when it gave one.
+    #[serde(skip)]
+    pub(super) names_through: Option<super::aggregate::Day>,
 }
 
 fn uninterrupted(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -847,6 +859,7 @@ impl Gate {
             Some(t) => t.uploader.window_hint().ok()?,
             None => FetchedHint::default(),
         };
+        let answered_at = hint.server_time;
         let mut gate = Self::refresh(
             (&run.state_dir, run.clock),
             OffsetDateTime::now_utc,
@@ -857,6 +870,7 @@ impl Gate {
             stats,
         )?;
         gate.restore_check(index);
+        gate.answered(answered_at);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
             if gate.stale_hint {
@@ -868,6 +882,16 @@ impl Gate {
                 target.start.is_none() && target.names_from() == Some(super::upload::ALL_DAYS);
         }
         Some(gate)
+    }
+
+    /// What the time of this pass's answer says: the server's day, and whether
+    /// the answer is older than one already seen here, also when it names no
+    /// account.
+    fn answered(&mut self, at: Option<i64>) {
+        self.names_through = at
+            .and_then(|at| OffsetDateTime::from_unix_timestamp_nanos(at.into()).ok())
+            .map(|at| super::aggregate::day_of(at.date()));
+        self.stale_hint |= at.is_some_and(|at| self.latest.values().any(|seen| at < *seen));
     }
 
     fn same_pass(&self, pass: &Self) -> bool {

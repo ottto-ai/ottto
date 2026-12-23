@@ -373,16 +373,21 @@ largest tool only when all its uploaded days qualify. The seven-day and 30-day
 file lists go by name once all their days qualify. Totals of other days, and
 all-time totals, go without names. The daemon then keeps a result's names only
 if it read the tool call in the same pass and both happened on the same UTC
-day. If the server does not say when labels were switched, or its answer is
-older than one this Mac already had, the upload waits. A result read in such
-a pass after its call goes without names, also when labels were never switched.
+day, and only for a day the server had already begun, so a Mac clock that
+runs ahead names nothing early. If the server does not say when labels were
+switched, or its answer is older than one this Mac already had, the upload
+waits. A result read in such a pass after its call goes without names, also
+when labels were never switched.
 When an account takes over this Mac and its history from another account, the
 days up to the change go with their totals and without names. The Mac
-saves which account took over last, and when. If that saved sign-in state is
-damaged, the daemon rebuilds it and names go only from the day after the
-rebuild. If the file is gone completely, the daemon cannot tell this from a
-first install: names from before an account change can then go to the current
-account while readable labels are on.
+saves which account took over last, and when; signing in again after a
+sign-out moves that time forward, never back. If that saved sign-in state is
+damaged, the daemon rebuilds it; no names go until it is checked, and then
+only from the day after. If the file is gone completely, or an earlier
+version of the app that does not know this record saved the file in between,
+the daemon cannot tell this from a first install: names from before an
+account change can then go to the current account while readable labels are
+on.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks

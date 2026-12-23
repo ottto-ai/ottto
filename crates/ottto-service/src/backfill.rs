@@ -197,7 +197,14 @@ pub fn load_backfill_state(state_dir: &Path) -> BackfillState {
     };
     match File::open(&path) {
         Ok(file) => serde_json::from_reader(BufReader::new(file)).unwrap_or_else(|_| unverified()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BackfillState::default(),
+        // A link to nothing opens as "no file", but something was saved here.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if path.symlink_metadata().is_ok() {
+                unverified()
+            } else {
+                BackfillState::default()
+            }
+        }
         Err(_) => unverified(),
     }
 }
@@ -617,7 +624,12 @@ pub(crate) fn apply_claim(
 fn set_takeover(state: &mut BackfillState, account: &str, at: &str, fresh: bool) {
     let taken = state.taken_over.as_ref();
     if fresh || taken.is_none_or(|(by, _)| by != account) {
-        state.taken_over = Some((account.to_owned(), at.to_owned()));
+        // Never earlier than a time already saved: the clock may have been
+        // set back since.
+        let later = taken
+            .map(|(_, saved)| saved.as_str())
+            .filter(|saved| parse_rfc3339(saved) > parse_rfc3339(at));
+        state.taken_over = Some((account.to_owned(), later.unwrap_or(at).to_owned()));
     }
 }
 
@@ -654,8 +666,10 @@ pub fn clear_prior_history_unverified(state_dir: &Path) -> Result<()> {
             // The saved state was lost and rebuilt. Which accounts counted
             // here before is no longer known, so names go from the day after
             // the rebuild (a time that cannot be read is the last one).
+            // A sign-in since then keeps its account, not its earlier time.
             eprintln!("ottto-service: sign_in_state_rebuilt=1");
-            state.taken_over.get_or_insert((String::new(), now));
+            let by = state.taken_over.take().map(|(by, _)| by);
+            state.taken_over = Some((by.unwrap_or_default(), now));
         }
         state.prior_history_unverified = false;
     })
@@ -927,7 +941,39 @@ mod tests {
         let saved = load_backfill_state(&blocked);
         assert_eq!(saved.taken_over_at(), Some(1_767_225_600));
         assert!(saved.claim_backfill_policy_full);
-        for dir in [dir, healthy, blocked] {
+        // One save holds both.
+        let saves = state_directory_syncs();
+        let again = Some(("c|org", "2026-01-03T00:00:00Z", true));
+        apply_claim(&blocked, Some("full"), None, "u", None, again).unwrap();
+        assert_eq!(state_directory_syncs(), saves + 1);
+        // A clock set back since then does not move the time back.
+        let back = Some(("b|org", "2026-01-02T00:00:00Z", true));
+        apply_claim(&blocked, Some("full"), None, "u", None, back).unwrap();
+        let saved = load_backfill_state(&blocked);
+        let by = saved.taken_over.as_ref().map(|(by, _)| by.as_str());
+        assert_eq!(by, Some("b|org"));
+        assert_eq!(saved.taken_over_at(), Some(1_767_398_400));
+
+        // A sign-in while the rebuilt state is still unverified keeps its
+        // account; its time moves to the moment the state counts again.
+        let claimed = temp_dir("backfill-rebuilt-takeover-claimed");
+        fs::create_dir_all(&claimed).unwrap();
+        fs::write(backfill_state_path(&claimed), b"{ not json").unwrap();
+        apply_claim(&claimed, Some("full"), None, "u", None, takeover).unwrap();
+        assert!(load_backfill_state(&claimed).prior_history_unverified);
+        let before = now();
+        clear_prior_history_unverified(&claimed).unwrap();
+        let state = load_backfill_state(&claimed);
+        let by = state.taken_over.as_ref().map(|(by, _)| by.as_str());
+        assert_eq!(by, Some("b|org"));
+        assert!(state.taken_over_at() >= Some(before), "{state:?}");
+
+        // A link to a state that is gone is a damaged state, not a first install.
+        let linked = temp_dir("backfill-rebuilt-takeover-linked");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(linked.join("gone.json"), backfill_state_path(&linked)).unwrap();
+        assert!(load_backfill_state(&linked).prior_history_unverified);
+        for dir in [dir, healthy, blocked, claimed, linked] {
             let _ = fs::remove_dir_all(dir);
         }
     }

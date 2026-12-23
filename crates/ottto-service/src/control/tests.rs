@@ -16431,6 +16431,15 @@ fn a_takeover_is_saved_when_another_account_signs_in() {
     assert_eq!(&taken[3], &taken[2]);
     assert_eq!(by(4), Some("b|org"));
     assert_ne!(&taken[4], &taken[2]);
+    let at = |n: usize| {
+        let taken_over = taken[n].clone();
+        let state = crate::backfill::BackfillState {
+            taken_over,
+            ..Default::default()
+        };
+        state.taken_over_at()
+    };
+    assert!(at(4) >= at(2), "never back: {:?} {:?}", at(4), at(2));
 
     // A sign-in of b that saved its time and then failed, while a stayed
     // signed in and went on working: b's next sign-in moves the time.

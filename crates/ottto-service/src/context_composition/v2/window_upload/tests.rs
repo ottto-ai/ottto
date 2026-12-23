@@ -46,6 +46,29 @@ fn an_older_answer_is_marked_stale() {
     assert!(gate.stale_hint);
 }
 
+/// An answer that names no account is still compared with the times seen, and
+/// gives the server's day.
+#[test]
+fn an_answer_without_an_account_is_compared_too() {
+    let nanos = |day: i64| day * DAY * 1_000_000;
+    let epoch =
+        crate::context_composition::v2::aggregate::day_of(OffsetDateTime::UNIX_EPOCH.date());
+    let mut gate = Gate::default();
+    gate.observe(hint("a", 12), 1);
+    gate.answered(None);
+    assert_eq!((gate.stale_hint, gate.names_through), (false, None));
+    gate.answered(Some(nanos(12)));
+    assert_eq!(
+        (gate.stale_hint, gate.names_through),
+        (false, Some(12 + epoch))
+    );
+    gate.answered(Some(nanos(12) - 1));
+    assert_eq!(
+        (gate.stale_hint, gate.names_through),
+        (true, Some(11 + epoch))
+    );
+}
+
 pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
     let mut index = Index::new(0);
     index.gate.era = Some(1);
@@ -63,6 +86,7 @@ pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
 fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
     f(&mut LineSink {
         names_all_days: true,
+        names_through: None,
         replay: Default::default(),
         replay_seed: None,
         history_cutoff: None,

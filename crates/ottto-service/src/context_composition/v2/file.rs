@@ -107,6 +107,8 @@ pub(super) struct LineSink<'a> {
     pub(super) history_cutoff: Option<super::checkpoint::Stamp>,
     /// `Gate::names_all_days`: no name has to belong to a day.
     pub(super) names_all_days: bool,
+    /// `Gate::names_through`: the server's UTC day when this pass began.
+    pub(super) names_through: Option<Day>,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
@@ -265,7 +267,11 @@ impl LineSink<'_> {
     /// on that day too, and was read in this pass. Uploads name whole days, so
     /// a name has to belong to the day it is stored under.
     pub(super) fn may_name(&self, day: Day, ts: Option<i64>, call: Option<&OpenCall>) -> bool {
-        self.names_all_days || (ts.is_some() && call.is_some_and(|call| call.day == Some(day)))
+        // A line dated after the server's own day comes from a clock that runs
+        // ahead: its day may not have begun when labels were still off.
+        let begun = self.names_through.is_none_or(|last| day <= last);
+        self.names_all_days
+            || (ts.is_some() && begun && call.is_some_and(|call| call.day == Some(day)))
     }
 
     // Filter before either daily totals or session days consume this line.

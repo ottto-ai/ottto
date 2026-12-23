@@ -124,6 +124,7 @@ impl Reading {
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
                 names_all_days: true,
+                names_through: None,
                 replay_seed: None,
                 history_cutoff: None,
                 sink: Sink {

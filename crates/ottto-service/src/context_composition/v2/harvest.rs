@@ -908,7 +908,13 @@ pub(super) fn run_for_device(
             details_enabled,
             names_withheld: rules.names_withheld,
             labels_switched,
-            account_since: backfill.taken_over_at(),
+            // While the saved sign-in state is unverified, who counted here
+            // is not known: no day's names go.
+            account_since: if backfill.prior_history_unverified {
+                Some(i64::MAX)
+            } else {
+                backfill.taken_over_at()
+            },
             start,
         });
         let agent = agent_source_label(snapshot_source);
@@ -1417,13 +1423,7 @@ pub(crate) fn saved_start(
         .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
         // A time past the last UTC date is no date.
         .and_then(|at| at.checked_to_offset(time::UtcOffset::UTC));
-    let first = known.map_or(Day::MAX, |at| day_of(at.date()) + 1);
-    // A sign-in asked for on one day can finish on the next. Until it did, the
-    // work counted here was the earlier account's.
-    let finished = state.taken_over_at().map_or(Day::MIN, |at| {
-        OffsetDateTime::from_unix_timestamp(at).map_or(Day::MAX, |at| day_of(at.date()) + 1)
-    });
-    Some(first.max(finished))
+    Some(known.map_or(Day::MAX, |at| day_of(at.date()) + 1))
 }
 
 pub(super) struct Run<'a> {
