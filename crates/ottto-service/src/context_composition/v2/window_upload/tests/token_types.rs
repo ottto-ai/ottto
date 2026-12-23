@@ -292,3 +292,26 @@ fn older_same_day_hint_cannot_enable_token_types() {
     let row = &e.relay.bodies[1]["units"][0]["rows"][0];
     assert_eq!(row.as_array().unwrap().len(), 22);
 }
+
+#[test]
+fn invalid_day_retries_only_when_the_shape_changes_on_the_same_build() {
+    let mut e = Example::new(closed_day);
+    for _ in 0..2 {
+        e.relay
+            .replies
+            .push_back(json!({"accepted":true, "results":["invalid"]}));
+    }
+    for (flag, posts) in [(true, 1), (true, 1), (false, 2), (false, 2), (true, 3)] {
+        e.relay.live.as_mut().unwrap().token_types = flag;
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), posts);
+    }
+    let mut revision = 0;
+    for (body, width) in e.relay.bodies.iter().zip([22, 16, 22]) {
+        let unit = &body["units"][0];
+        assert_eq!(unit["rows"][0].as_array().unwrap().len(), width);
+        let next = unit["revision"].as_u64().unwrap();
+        assert!(next > revision);
+        revision = next;
+    }
+}

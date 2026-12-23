@@ -984,6 +984,8 @@ waits when this shape is selected. Within a pass the receipt keeps one
 shape for all pieces, including those rebuilt from the shard. A later
 attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision.
+After an invalid answer the same build tries the day again only in the other
+shape, when the server's flag has changed.
 After masking and merging, rows join on window start, key and model.
 The sender includes a row if either set of counts is nonzero. It always
 sends exact tokens and images, followed by the five totals in the order

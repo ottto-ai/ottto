@@ -1466,8 +1466,10 @@ impl Receipt {
         results.iter().all(|answer| *answer == Answer::Accepted)
     }
 
-    fn owed(&self, revision: u64, build: &str) -> bool {
-        self.invalid_build.as_deref() != Some(build) && (!self.answered || revision > self.revision)
+    fn owed(&self, revision: u64, build: &str, token_types: bool) -> bool {
+        let refused =
+            self.invalid_build.as_deref() == Some(build) && self.token_types == token_types;
+        !refused && (!self.answered || revision > self.revision)
     }
 
     fn project(&self, sums: &DaySums) -> (DaySums, usize) {
@@ -1882,7 +1884,7 @@ impl Projections {
             if record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
                 || (token_types && pending_day == Some(day))
-                || !receipt.owed(revision, sender.build)
+                || !receipt.owed(revision, sender.build, token_types)
             {
                 self.held_days.insert(id, shard);
                 continue;
