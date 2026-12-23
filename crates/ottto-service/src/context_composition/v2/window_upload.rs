@@ -1556,11 +1556,19 @@ impl Gate {
     }
 }
 
+fn stale_mixed(results: &[Answer]) -> bool {
+    results.contains(&Answer::Stale) && results.contains(&Answer::Accepted)
+}
+
 impl Receipt {
-    // Only complete revisions settle. A stale or expired revision is final
+    // Only complete revisions settle. A wholly stale or expired revision is final
     // but is not evidence that the server has started serving these rows.
     fn answer(&mut self, results: &[Answer], pieces: usize, build: &str) -> bool {
         if results.len() != pieces || pieces == 0 {
+            return false;
+        }
+        // A newer generation can age out between posts, leaving only part of this day.
+        if stale_mixed(results) {
             return false;
         }
         if results.contains(&Answer::Invalid) {
@@ -1614,6 +1622,7 @@ const NOT_APPLIED_SENDS: u8 = 3;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
     Accepted,
+    Stale,
     Final,
     Invalid,
     // The server kept its earlier count of this file: the unit goes again.
@@ -1628,7 +1637,8 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
         .iter()
         .map(|word| match word.as_str() {
             "stored" | "replaced" | "duplicate" => Some(Answer::Accepted),
-            "expired" | "stale" => Some(Answer::Final),
+            "stale" => Some(Answer::Stale),
+            "expired" => Some(Answer::Final),
             "invalid" => Some(Answer::Invalid),
             "not_applied" => Some(Answer::NotApplied),
             _ => None,
@@ -2624,8 +2634,9 @@ pub(super) fn send(
                             .map_or_else(|| a.frozen.len(), |day| day.lengths.len());
                         if *piece + 1 == pieces && results.len() == pieces {
                             saved.gate.confirmed |= a.answer(&results, pieces, &build);
-                            // Count the answer that ends a unit's resending.
-                            if results.contains(&Answer::NotApplied)
+                            if stale_mixed(&results) {
+                                stats.count("stale_mixed", 1);
+                            } else if results.contains(&Answer::NotApplied)
                                 && a.not_applied >= Some(NOT_APPLIED_SENDS)
                             {
                                 stats.count("not_applied_ended", 1);
