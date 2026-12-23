@@ -116,6 +116,15 @@ impl Parts {
             end += size;
             *position = end;
         }
+        // Neighbours with one key are cut and charged as one.
+        self.0.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 = next.1;
+            }
+            same
+        });
+        self.0.shrink_to_fit();
         Some(Places(self))
     }
 }
