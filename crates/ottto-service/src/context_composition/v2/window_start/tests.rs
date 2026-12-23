@@ -67,30 +67,22 @@ fn fit_requires_positive_close_evidence() {
     }
 }
 
-/// [format] A server named on its own needs both settings. Its loaded tools
-/// and everything else need readable labels only.
+/// [format] Every name needs readable labels, and nothing else but the path
+/// of an instruction file does: a listed server is named like a loaded one.
 #[test]
-fn server_names_need_harvesting_too() {
-    for (labels, harvesting, tool, server) in [
-        (true, true, true, true),
-        (true, false, true, false),
-        (false, true, false, false),
-        (false, false, false, false),
-    ] {
-        for (kind, kept) in [
-            (Kind::ToolFull, tool),
-            (Kind::Skill, tool),
-            (Kind::ServerListed, server),
-            (Kind::ServerInstructions, server),
-            (Kind::Instructions, false),
+fn names_need_readable_labels() {
+    for (labels, paths) in [(true, true), (true, false), (false, true), (false, false)] {
+        for kind in [
+            Kind::ToolFull,
+            Kind::Skill,
+            Kind::ServerListed,
+            Kind::ServerInstructions,
+            Kind::Instructions,
         ] {
             let mut parts = Parts::default();
             parts.push(Key::Start(Group::YourSetup, kind, Some("name".into())), 1);
-            parts.hide_names(NameRules {
-                labels,
-                servers: harvesting,
-                paths: false,
-            });
+            parts.hide_names(NameRules { labels, paths });
+            let kept = labels && (paths || kind != Kind::Instructions);
             assert!(matches!(&parts.0[0].0, Key::Start(_, _, name) if name.is_some() == kept));
         }
     }
@@ -100,10 +92,7 @@ fn server_names_need_harvesting_too() {
 #[test]
 fn hidden_rows_count_starts_once() {
     let mut places = parts(&[4, 6]).fit(10, true).unwrap();
-    places.hide_names(NameRules {
-        servers: true,
-        ..Default::default()
-    });
+    places.hide_names(NameRules::default());
     let tally = [Tally {
         length: 10,
         read_end: 5,

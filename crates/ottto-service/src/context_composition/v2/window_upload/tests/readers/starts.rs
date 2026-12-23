@@ -48,10 +48,9 @@ fn sequence() -> Vec<String> {
     ]
 }
 
-fn project(record: &Record, sums: &DaySums, harvesting: bool) -> (DaySums, Vec<Value>) {
+fn project(record: &Record, sums: &DaySums, labels: bool) -> (DaySums, Vec<Value>) {
     let names = NameRules {
-        labels: true,
-        servers: harvesting,
+        labels,
         paths: true,
     };
     let (projected, _) = Receipt::default().project(sums);

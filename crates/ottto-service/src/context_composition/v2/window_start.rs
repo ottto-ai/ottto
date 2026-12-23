@@ -81,9 +81,6 @@ fn identifier(word: &str) -> bool {
 pub(super) struct NameRules {
     /// Readable labels: every name needs them.
     pub(super) labels: bool,
-    /// MCP inventory harvesting: also needed for a server named on its own,
-    /// not through one of its loaded tools.
-    pub(super) servers: bool,
     /// The folder names setting, sent as on: also needed for the path of an
     /// instruction file.
     pub(super) paths: bool,
@@ -91,12 +88,7 @@ pub(super) struct NameRules {
 
 impl NameRules {
     fn allow(self, kind: Kind) -> bool {
-        self.labels
-            && match kind {
-                Kind::ServerListed | Kind::ServerInstructions => self.servers,
-                Kind::Instructions => self.paths,
-                _ => true,
-            }
+        self.labels && (self.paths || kind != Kind::Instructions)
     }
 }
 

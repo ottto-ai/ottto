@@ -45,10 +45,7 @@ pub(super) struct Hint {
     token_types: bool,
     #[serde(skip)]
     start_parts: bool,
-    // Only a live response can let a server be named on its own, or an
-    // instruction file by its path.
-    #[serde(skip)]
-    harvesting: bool,
+    // Only a live response can let an instruction file be named by its path.
     #[serde(skip)]
     instruction_paths: bool,
 }
@@ -122,8 +119,6 @@ impl FetchedHint {
             token_types: h.session_days_token_types_ok,
             start_parts: h.session_days_start_parts_ok,
             instruction_paths: h.workspace_labels_explicit == Some(true),
-            harvesting: h.mcp_inventory_harvest_enabled
-                && !crate::upload_policy::server_names_off_here(),
         });
         Ok(fetched)
     }
@@ -1417,8 +1412,6 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     start_parts: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    harvesting: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     instruction_paths: bool,
     #[serde(skip)]
     claude: bool,
@@ -1632,7 +1625,6 @@ impl Receipt {
         let start_parts = divided.then(|| {
             let names = NameRules {
                 labels: !self.withheld,
-                servers: self.harvesting,
                 paths: self.instruction_paths,
             };
             let (divided, parts) = r.starts.divide_openings(std::mem::take(&mut s), names);
@@ -1966,7 +1958,6 @@ impl Projections {
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
                 token_types,
                 start_parts: gate.fresh_hint && gate.current.start_parts,
-                harvesting: gate.fresh_hint && gate.current.harvesting,
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
@@ -2285,10 +2276,6 @@ impl Sender<'_> {
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
         let (saved, guard) = Gate::locked(run, source)?;
-        // The switch on this Mac can close after the rows were made.
-        if self.gate.current.harvesting && crate::upload_policy::server_names_off_here() {
-            return None;
-        }
         let path = admission_path(&run.state_dir).ok()?;
         let (handle, false) = admission(&path).ok()? else {
             return None;

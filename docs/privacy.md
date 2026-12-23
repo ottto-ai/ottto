@@ -513,9 +513,7 @@ latest one and the tokens charged for it by type. With readable labels on, a
 part can include the checked name of the tool, MCP server, skill or agent,
 and the path of an instruction file inside its repository. An instruction
 file outside the repository is counted without a name. With readable labels
-off, parts have no names. The text of a part never leaves the Mac. The name
-of an MCP server on its tool list or its instructions is included only while
-MCP inventory harvesting is also on.
+off, parts have no names. The text of a part never leaves the Mac.
 
 Other non-built-in tool names become `other` unless the line is dated
 at or after both the
