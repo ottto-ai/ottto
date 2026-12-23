@@ -839,7 +839,7 @@ fn deliver(
     (want, offset)
 }
 /// For the account-switch cases: one fresh session per list of meta rows
-/// through the feed, then the folders one pass of `account` would upload.
+/// through the feed, then the folders one pass of `account` selects.
 pub(crate) fn folders_taken(sessions: &[Vec<Value>], account: &PassAccount) -> BTreeSet<PathBuf> {
     let dir = ScratchDir::new("codex-account-switch-sessions");
     let support = ScratchDir::new("codex-account-switch-support");

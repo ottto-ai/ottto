@@ -245,7 +245,7 @@ fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<Stri
 #[serial_test::serial]
 fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
     type Setup = fn(&Mac) -> LocalDeviceBinding;
-    let cases: [(&str, Setup, &[&str]); 6] = [
+    let cases: [(&str, Setup, &[&str]); 7] = [
         (
             "start fresh",
             |mac| {
@@ -299,6 +299,18 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
                 let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
                 state["backfill_cutoff_at"] = json!("9999-12-31T23:59:59-01:00");
                 fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+                device
+            },
+            &[],
+        ),
+        (
+            "a start behind a link to nothing",
+            |mac| {
+                mac.sign_in("a", None);
+                let device = mac.sign_in("b", Some(mac.noon(-4)));
+                let path = crate::backfill::backfill_state_path(&mac.support);
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(mac.support.join("unmounted"), &path).unwrap();
                 device
             },
             &[],

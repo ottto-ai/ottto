@@ -60,7 +60,10 @@ impl PassAccount {
         now: OffsetDateTime,
     ) -> Self {
         let signed_in = signed_in();
-        let saved = crate::backfill::load_backfill_state(support_dir);
+        let mut saved = crate::backfill::load_backfill_state(support_dir);
+        // A link to nothing opens as "no file", but something was saved here.
+        let path = crate::backfill::backfill_state_path(support_dir);
+        saved.prior_history_unverified |= path.symlink_metadata().is_ok() && !path.exists();
         // A saved start whose UTC date is out of range cannot be read.
         let no_utc_date = saved
             .backfill_cutoff_at
