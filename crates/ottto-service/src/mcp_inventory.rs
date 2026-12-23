@@ -2255,7 +2255,7 @@ const LOCAL_DISABLE_ENV: &str = "OTTTO_MCP_HARVEST_DISABLED";
 /// True when the machine-local override disables the harvest: either the
 /// `OTTTO_MCP_HARVEST_DISABLED` env var is truthy, or a sentinel file exists at
 /// `<support>/mcp_inventory/disabled`.
-pub(crate) fn local_harvest_disabled(support_dir: &Path) -> bool {
+fn local_harvest_disabled(support_dir: &Path) -> bool {
     if std::env::var(LOCAL_DISABLE_ENV)
         .map(|value| is_truthy(&value))
         .unwrap_or(false)

@@ -117,7 +117,9 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
                 assert_eq!(piece["rows"][0], 1);
                 assert_eq!(piece["rows"][1], "addon");
                 assert_eq!(piece["rows"].as_array().unwrap().len(), 23);
+                assert_eq!(piece["start_parts"], json!([0]));
             } else {
+                assert!(piece.get("start_parts").is_none());
                 assert_eq!(piece["rows"][0].as_array().unwrap().len(), 16);
                 assert!(json!(receipt).get("by_column").is_none());
             }

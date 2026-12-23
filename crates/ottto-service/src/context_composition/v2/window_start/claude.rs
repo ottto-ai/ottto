@@ -154,7 +154,8 @@ struct Waiting {
 pub(in super::super) struct Starts {
     /// With each shape, whether its line may name its tools.
     shapes: BTreeMap<u64, (At, bool)>,
-    /// Whether the last line with a time allowed names. A body has no time.
+    /// Whether the last line with a time allowed names, for a body: the log
+    /// gives it no time.
     named: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting: Option<Waiting>,
@@ -169,6 +170,21 @@ pub(in super::super) struct Reply<'a> {
     pub(in super::super) ctx: LineCtx<'a>,
     pub(in super::super) images: ImageRule,
     pub(in super::super) labels: bool,
+}
+
+/// The request a reply answers. Read apart from the ordinary line view, so
+/// this field can never change what that view counts.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Answered<'a> {
+    #[serde(rename = "requestRef", borrow)]
+    request: Raw<'a>,
+}
+
+pub(in super::super) fn answered(line: &str) -> Option<String> {
+    let owned: Option<String>;
+    let view = decode_view!(line, owned, Answered)?;
+    view.request.str().map(|id| id.into_owned())
 }
 
 /// The fields of the log lines this reads, one view for all of them.
@@ -319,11 +335,13 @@ impl Starts {
             ..at
         };
         self.named = labels.unwrap_or(self.named);
-        let labels = self.named;
         let owned: Option<String>;
         let line = decode_view!(text, owned, LogLine)?;
         let kind = line.kind.str();
         let kind = kind.as_deref().unwrap_or("");
+        // Only a body goes by the line before it. Any other line without a
+        // time of its own names nothing.
+        let labels = labels.unwrap_or(kind == "api-request-blob" && self.named);
         let field = match kind {
             "api-request-shape" => line.shape_hash,
             "api-request-blob" => line.hash,

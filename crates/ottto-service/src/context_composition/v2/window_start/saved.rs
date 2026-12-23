@@ -151,12 +151,16 @@ impl Saved {
 
     /// Whether a Claude Code line of this type can matter now.
     pub(in super::super) fn reads_line(&self, kind: &str) -> bool {
-        let waiting = || self.claude.as_ref().is_some_and(|c| c.waiting().is_some());
         match kind {
             "api-request-shape" => true,
-            "api-request" | "api-request-blob" | "attachment" | "user" => waiting(),
+            "api-request" | "api-request-blob" | "attachment" | "user" => self.awaits_reply(),
             _ => false,
         }
+    }
+
+    /// Whether a Claude Code window still waits for its first measured reply.
+    pub(in super::super) fn awaits_reply(&self) -> bool {
+        self.claude.as_ref().is_some_and(|c| c.waiting().is_some())
     }
 
     /// The Claude Code index, made at the file's first use of it.

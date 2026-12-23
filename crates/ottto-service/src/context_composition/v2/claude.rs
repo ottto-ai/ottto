@@ -19,7 +19,7 @@ use super::decode::{
     OutputDetailsView, PermissionView, Raw, Rendering, UsageView, Visible,
 };
 use super::file::{result_key, LineSink, Source};
-use super::window_start::claude::{At, Reply};
+use super::window_start::claude::{answered, At, Reply};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
@@ -403,7 +403,7 @@ fn start_line(
 fn start_reply(
     out: &mut LineSink,
     state: &mut ParseState,
-    request: Raw,
+    line: &str,
     author: Author,
     labels: bool,
 ) {
@@ -412,7 +412,10 @@ fn start_reply(
     let Some((starts, Some(window))) = out.start_counter(&mut state.counts, false) else {
         return;
     };
-    let request = request.str();
+    if !starts.awaits_reply() {
+        return;
+    }
+    let request = answered(line);
     let reply = Reply {
         request: request.as_deref().unwrap_or(""),
         measured_input: 0,
@@ -589,7 +592,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if let Some(usage) = message.as_ref().and_then(|m| usage(m.usage)) {
                 w.measured(usage);
             }
-            start_reply(out, state, view.request_ref, author, labels);
+            start_reply(out, state, text, author, labels);
         }
     } else {
         suspect = out.replay.line(ts_secs.filter(|_| !copied), false);

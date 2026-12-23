@@ -1854,6 +1854,44 @@ fn a_full_cache_stops_looking_up_and_counts() {
     assert_eq!(cache.roots.len(), MAX_CACHED_FOLDERS);
 }
 
+/// [behaviour] An instruction file is named only when its real place is in
+/// the checkout, and looking it up leaves the ordinary folders alone.
+#[test]
+fn an_instruction_file_is_named_only_inside_its_checkout() {
+    let scratch = crate::test_scratch::ScratchDir::new("composition-instruction-paths");
+    let root = scratch.canonicalize().unwrap();
+    for folder in ["repo/.git", "repo/docs", "outside"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for file in ["repo/AGENTS.md", "repo/docs/a.md", "outside/team.md"] {
+        std::fs::write(root.join(file), "x").unwrap();
+    }
+    let link = |to: &str, at: &str| {
+        std::os::unix::fs::symlink(root.join(to), root.join(at)).unwrap();
+    };
+    link("repo/AGENTS.md", "repo/CLAUDE.md");
+    link("outside", "repo/linked");
+    link("outside/team.md", "repo/team.md");
+    let mut cache = GitRootCache {
+        repository_hash: |root| root.ends_with("repo").then(|| "repo-a".to_string()),
+        ..GitRootCache::v2()
+    };
+    for (path, name) in [
+        ("repo/docs/a.md", Some("docs/a.md")),
+        ("repo/CLAUDE.md", Some("CLAUDE.md")),
+        ("repo/linked/team.md", None),
+        ("repo/team.md", None),
+        ("repo/gone.md", None),
+        ("outside/team.md", None),
+    ] {
+        let raw = root.join(path).to_string_lossy().into_owned();
+        let found = cache.path_in_repository(&raw, "repo-a");
+        assert_eq!(found.as_deref(), name, "{path}");
+    }
+    assert!(cache.roots.is_empty() && cache.hashes.is_empty());
+    assert_eq!(cache.skipped(), 0);
+}
+
 /// Every Part but `Unsplit`.
 const PARTS: [Part; 31] = [
     Part::ShellRead,

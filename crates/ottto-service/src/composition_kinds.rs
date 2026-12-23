@@ -724,6 +724,9 @@ pub(crate) struct GitRootCache {
     /// Lookups not made because a map was full.
     skipped: u64,
     repository_hash: fn(&Path) -> Option<String>,
+    /// The lookups for instruction files, apart: they must never use up the
+    /// folders the ordinary file names need.
+    instructions: Option<Box<GitRootCache>>,
 }
 
 impl Default for GitRootCache {
@@ -734,6 +737,7 @@ impl Default for GitRootCache {
             hashes: Default::default(),
             skipped: 0,
             repository_hash,
+            instructions: None,
         }
     }
 }
@@ -866,13 +870,27 @@ impl GitRootCache {
 }
 
 impl GitRootCache {
-    /// An absolute path relative to the root of any checkout of this
-    /// repository, or `None` when the file is not proven to be in one.
+    /// An instruction file's absolute path relative to the root of any
+    /// checkout of this repository, or `None` when the file is not proven to
+    /// be in one: a link that leads out of the checkout is not.
     pub(crate) fn path_in_repository(&mut self, raw: &str, hash: &str) -> Option<String> {
         if !self.lookup || !raw.starts_with('/') {
             return None;
         }
-        self.in_repository(&shell::normalize_lexically(raw), hash)
+        let own = self.instructions.get_or_insert_with(|| {
+            Box::new(Self {
+                lookup: true,
+                repository_hash: self.repository_hash,
+                ..Self::default()
+            })
+        });
+        let path = shell::normalize_lexically(raw);
+        let relative = own.in_repository(&path, hash)?;
+        let root = Path::new(path.strip_suffix(relative.as_str())?);
+        let inside = Path::new(&path).canonicalize().ok()?;
+        inside
+            .starts_with(root.canonicalize().ok()?)
+            .then_some(relative)
     }
 }
 

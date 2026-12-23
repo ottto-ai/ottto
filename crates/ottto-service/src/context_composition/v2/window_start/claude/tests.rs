@@ -26,23 +26,21 @@ struct File {
 impl File {
     fn feed(&mut self, lines: &[Value]) {
         for line in lines {
-            let text = line.to_string();
-            let at = At {
-                offset: self.bytes.len() as u64,
-                len: text.len() as u64,
-                digest: 0,
-            };
-            self.bytes.extend_from_slice(text.as_bytes());
-            self.bytes.push(b'\n');
-            let dated = line["type"] != "api-request-blob";
-            let _ = self.starts.line(
-                at,
-                &text,
-                &ctx(),
-                dated.then_some(true),
-                ("", Raw::default()),
-            );
+            self.feed_dated(line, line["type"] != "api-request-blob");
         }
+    }
+
+    fn feed_dated(&mut self, line: &Value, dated: bool) {
+        let text = line.to_string();
+        let at = At {
+            offset: self.bytes.len() as u64,
+            len: text.len() as u64,
+            digest: 0,
+        };
+        self.bytes.extend_from_slice(text.as_bytes());
+        self.bytes.push(b'\n');
+        let labels = dated.then_some(true);
+        let _ = (self.starts).line(at, &text, &ctx(), labels, ("", Raw::default()));
     }
 
     fn reply(&mut self, request: &str, measured_input: u64, labels: bool) -> Option<Places> {
@@ -648,4 +646,59 @@ fn repeated_instructions_check_the_current_file() {
         .unwrap();
     changed.bytes[at] = b'R';
     assert!(changed.reply("r", whole, true).is_none());
+}
+
+/// [behaviour] A line without a time of its own names nothing, even after a
+/// line that may be named. Only a body goes by the line before it.
+#[test]
+fn a_line_without_a_time_names_nothing() {
+    let _pass = start_token_meter::PassMeter::open();
+    let _lend = start_token_meter::Lend::for_composition().unwrap();
+    let tools = json!([{"name":"mcp__kit__run"}]);
+    let listing = "- pack: Does it.\n";
+    let lines = [
+        shape("s", "", tools.clone()),
+        attachment(json!({"type":"skill_listing","names":["pack"]}), listing),
+        body("b", "user", json!(listing)),
+        request("r", "s", &["b"]),
+    ];
+    let whole = TOOL_LIST_TOKENS
+        + TOOL_TOKENS
+        + count(&tools[0].to_string())
+        + count(listing)
+        + MESSAGE_TOKENS
+        + 2 * BLOCK_TOKENS;
+    let names = |undated: Option<usize>| {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[user("Ask")]);
+        for (index, line) in lines.iter().enumerate() {
+            file.feed_dated(
+                line,
+                line["type"] != "api-request-blob" && undated != Some(index),
+            );
+        }
+        let Places(Parts(parts)) = file.reply("r", whole, true).unwrap();
+        parts
+            .iter()
+            .filter(|(key, _)| matches!(key, Key::Start(_, _, Some(_))))
+            .count()
+    };
+    assert_eq!(names(None), 2);
+    for undated in [0, 1, 3] {
+        assert_eq!(names(Some(undated)), 0, "line {undated}");
+    }
+}
+
+/// [behaviour] The ordinary view of a reply does not know `requestRef`: a
+/// line it reads today is still read when that field is odd.
+#[test]
+fn an_odd_request_reference_changes_no_count() {
+    use crate::context_composition::v2::decode::ClaudeLine;
+    let line = r#"{"type":"assistant","requestRef":"a","requestRef":"b","other":1e999}"#;
+    let view = serde_json::from_str::<ClaudeLine>(line).unwrap();
+    assert_eq!(view.kind.str().as_deref(), Some("assistant"));
+    assert_eq!(answered(line), None);
+    let line = r#"{"type":"assistant","requestRef":"a"}"#;
+    assert_eq!(answered(line).as_deref(), Some("a"));
 }
