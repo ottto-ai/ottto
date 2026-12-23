@@ -230,6 +230,7 @@ impl DaySums {
     }
 
     /// Every request credited here was counted by type under today's rules.
+    #[cfg(test)]
     pub(crate) fn counted_by_type(&self) -> bool {
         self.type_rules == TYPE_RULES
     }
