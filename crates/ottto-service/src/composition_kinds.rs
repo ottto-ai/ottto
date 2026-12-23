@@ -713,7 +713,9 @@ const MAX_CACHED_FOLDERS: usize = 4096;
 /// without running git), so a file in another checkout of the same
 /// repository keeps its repo-relative path. Once a map holds
 /// `MAX_CACHED_FOLDERS` entries, new folders and roots are not looked up
-/// (the file keeps its basename) and `skipped` counts them.
+/// (the file keeps its basename) and `skipped` counts them. The same holds
+/// for instruction file paths: past that many in one scan, a file is counted
+/// without a name.
 #[derive(Debug)]
 pub(crate) struct GitRootCache {
     lookup: bool,
@@ -879,6 +881,7 @@ impl GitRootCache {
         }
         if !self.plain_paths.contains_key(raw) {
             if self.plain_paths.len() >= MAX_CACHED_FOLDERS {
+                self.skipped += 1;
                 return None;
             }
             let plain = plain_path(raw).and_then(|(root, relative)| {
