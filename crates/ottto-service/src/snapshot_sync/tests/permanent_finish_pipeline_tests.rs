@@ -863,6 +863,8 @@ pub(crate) mod reason_reoffer_pipeline_tests {
                 item,
                 crate::upload_policy::SnapshotUploadPolicy::default()
             ));
+        // Each cycle stamps the real clock here. No hash covers it.
+        expected["collected_at"] = accepted["collected_at"].clone();
         assert_eq!(
             crate::canonical_json::canonicalize(accepted).unwrap(),
             crate::canonical_json::canonicalize(&expected).unwrap()
