@@ -23,9 +23,6 @@ struct Pass {
     signed_in: Rc<Cell<&'static str>>,
     sent: Vec<Sent>,
     session_days: usize,
-    /// The server lets session days be counted, so the counter knows since
-    /// when this account is here.
-    counter: bool,
     /// Uploads fail.
     refuse: bool,
     /// Uploads tried, failed ones too.
@@ -36,7 +33,7 @@ impl Uploader for Pass {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
-                "destination":if self.counter { self.signed_in.get() } else { "" },
+                "destination":self.signed_in.get(),
                 "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
                 "labels_on_since":1, "folders":false
             }))
@@ -145,7 +142,6 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         signed_in: signed_in.clone(),
         sent: Vec::new(),
         session_days: 0,
-        counter: true,
         refuse: false,
         attempts: 0,
     }
@@ -257,7 +253,6 @@ struct Handover {
     source: Source,
     path: PathBuf,
     signed_in: Rc<Cell<&'static str>>,
-    counter: Cell<bool>,
     refuse: Cell<bool>,
     /// Uploads tried over all passes.
     attempts: Cell<usize>,
@@ -274,7 +269,6 @@ impl Handover {
             source,
             path,
             signed_in,
-            counter: Cell::new(true),
             refuse: Cell::new(false),
             attempts: Cell::new(0),
         };
@@ -301,7 +295,7 @@ impl Handover {
 
     fn pass(&self, n: i64, account: &'static str, device: &str) -> Vec<Sent> {
         let mut pass = pass_for(account, &self.signed_in);
-        (pass.counter, pass.refuse) = (self.counter.get(), self.refuse.get());
+        pass.refuse = self.refuse.get();
         run_pass(&self.env, self.source, n, device, &mut pass);
         self.attempts.set(self.attempts.get() + pass.attempts);
         pass.sent
@@ -425,10 +419,10 @@ fn lose_start(env: &Env) {
     crate::backfill::save_backfill_state(&env.state, &state).unwrap();
 }
 
-/// A saved start that cannot be read lets nothing old go, also not a
-/// transcript this Mac had not read yet, and drops nothing here. The session
-/// day counter first saw this account on the day the test runs (day 10 here):
-/// whole days after that are the account's own.
+/// A saved start that cannot be read lets nothing go, also not a transcript
+/// this Mac had not read yet or a later day, and drops nothing here: the time
+/// the session day counter first saw the account is this Mac's own clock, and
+/// no date to start from. Once the state says there is no start, all of it goes.
 fn an_unclear_start_sends_nothing_old(source: Source) {
     let handover = Handover::new("unclear", source, None);
     lose_start(&handover.env);
@@ -438,27 +432,13 @@ fn an_unclear_start_sends_nothing_old(source: Source) {
     }
     append_records(&handover.path, &handover.work(12, AFTER));
     let sent = handover.pass(12, "b", "device-b");
-    assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 12, AFTER), (true, true));
-    for n in [0, 1] {
-        assert_eq!(has(&sent[0].body, n, BEFORE), (false, false), "day {n}");
-    }
+    assert!(sent.is_empty(), "day 12: {}", sent[0].body);
     save_start(&handover.env, "b", None);
     let sent = handover.pass(12, "b", "device-b");
+    assert_eq!(sent.len(), 1);
     assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
     assert_eq!(has(&sent[0].body, 1, BEFORE), (true, true));
-    handover.env.cleanup();
-}
-
-/// While the server keeps the counter closed, the time it holds is still the
-/// earlier account's: nothing goes.
-fn an_unclear_start_sends_nothing_while_the_counter_is_closed(source: Source) {
-    let handover = Handover::new("closed", source, None);
-    lose_start(&handover.env);
-    handover.counter.set(false);
-    append_records(&handover.path, &handover.work(12, AFTER));
-    let sent = handover.pass(12, "b", "device-b");
-    assert!(sent.is_empty(), "{}", sent[0].body);
+    assert_eq!(has(&sent[0].body, 12, AFTER), (true, true));
     handover.env.cleanup();
 }
 
@@ -487,22 +467,6 @@ fn a_corrected_start_sends_the_days_left_out(source: Source) {
     assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
     assert_eq!(has(&sent[0].body, 1, BEFORE), (false, false));
     assert!(handover.pass(4, "b", "device-b").is_empty(), "sent once");
-    handover.env.cleanup();
-}
-
-/// The counter's record names the account but lost since when: that is no
-/// date to start from.
-fn an_unclear_start_sends_nothing_without_a_counter_time(source: Source) {
-    let handover = Handover::new("no-time", source, None);
-    lose_start(&handover.env);
-    assert!(handover.pass(1, "b", "device-b").is_empty());
-    let file = install_path(&handover.env.state, source.label());
-    let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
-    install["gate"]["since_nanos"] = json!(0);
-    checkpoint::write_json(&file, &install).unwrap();
-    append_records(&handover.path, &handover.work(5, AFTER));
-    let sent = handover.pass(5, "b", "device-b");
-    assert!(sent.is_empty(), "{}", sent[0].body);
     handover.env.cleanup();
 }
 
@@ -639,26 +603,6 @@ fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
     let own = state(Some(&saved), Some("b"), false);
     assert_eq!(harvest::saved_start(&own, None), Some(Day::MAX));
     assert_eq!(harvest::saved_start(&state(None, None, false), None), None);
-}
-
-#[test]
-fn claude_sends_nothing_when_the_counter_lost_its_time_and_the_start_is_unclear() {
-    an_unclear_start_sends_nothing_without_a_counter_time(Source::Claude);
-}
-
-#[test]
-fn codex_sends_nothing_when_the_counter_lost_its_time_and_the_start_is_unclear() {
-    an_unclear_start_sends_nothing_without_a_counter_time(Source::Codex);
-}
-
-#[test]
-fn claude_sends_nothing_while_the_counter_is_closed_and_the_start_unclear() {
-    an_unclear_start_sends_nothing_while_the_counter_is_closed(Source::Claude);
-}
-
-#[test]
-fn codex_sends_nothing_while_the_counter_is_closed_and_the_start_unclear() {
-    an_unclear_start_sends_nothing_while_the_counter_is_closed(Source::Codex);
 }
 
 #[test]
