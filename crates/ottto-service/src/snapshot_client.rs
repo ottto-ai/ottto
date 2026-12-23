@@ -808,8 +808,10 @@ pub struct ActivityHintResponse {
     pub(crate) session_days: Option<bool>,
     #[serde(skip)]
     pub(crate) session_days_skills_cache_ok: bool,
+    /// The lowest token type counting rules the server accepts; zero when
+    /// it accepts none.
     #[serde(skip)]
-    pub(crate) session_days_token_types_ok: bool,
+    pub(crate) session_days_token_types_ok: u64,
     #[serde(skip)]
     pub(crate) window_labels_on_since: Option<String>,
     #[serde(skip)]
