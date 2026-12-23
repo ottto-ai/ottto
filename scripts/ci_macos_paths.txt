@@ -1,0 +1,80 @@
+# Paths whose changes need the macOS job before merge (scripts/ci_mac_needed.py).
+# One pattern per line; * also matches "/". A line starting with ! takes a path
+# back out. The script also looks inside every changed Rust file: a change in a
+# function or item that is compiled only for macOS, branches on the OS or names
+# an Apple facility needs the Mac too, listed here or not. When in doubt, add it.
+
+# Dependencies, toolchain and native build.
+Cargo.toml
+Cargo.lock
+crates/*Cargo.toml
+crates/*Cargo.lock
+.cargo/*
+rust-toolchain*
+*clippy.toml
+*build.rs
+*.c
+*.h
+*.m
+*.mm
+*.swift
+*.plist
+*.entitlements
+
+# The macOS job itself and every script it runs. Its last step parses all
+# public scripts with macOS /bin/bash 3.2.
+.github/workflows/ci.yml
+.github/workflows/mac-main.yml
+.github/actions/*
+scripts/*.sh
+scripts/ci_*
+scripts/mac_batch.py
+scripts/libtest_log.py
+scripts/rust_source_tree.py
+scripts/*macos*
+
+# File watcher (FSEvents) and the folders it watches.
+crates/ottto-service/src/snapshot_watcher*
+crates/ottto-service/src/snapshot_roots*
+
+# XPC, launchd, app bundle and service lifecycle.
+crates/ottto-service/src/xpc_*
+crates/ottto-service/src/macos_service*
+crates/ottto-service/src/service_bootstrap*
+crates/ottto-service/src/homebrew_step_aside*
+crates/ottto-service/src/app_bundle_version*
+crates/ottto-service/src/daemon/repair*
+crates/ottto-service/src/control/peer*
+crates/ottto-service/src/control/cloud_connect/wake*
+crates/ottto-service/src/external_scheduler_attribution*
+crates/ottto-core/src/service_lifecycle*
+crates/ottto-core/src/local_service*
+crates/ottto-core/src/lifecycle*
+
+# Keychain and sign-in.
+crates/ottto-service/src/keychain*
+crates/ottto-service/src/claude_spawn_gate*
+crates/ottto-service/src/grant_rebind*
+crates/ottto-service/src/codex_sign_in*
+crates/ottto-service/src/agent_status/claude/login*
+crates/ottto-core/src/token_store*
+
+# Sockets, network changes, processes and power.
+crates/ottto-service/src/unix_socket*
+crates/ottto-service/src/otlp_relay/legacy*
+crates/ottto-service/src/net_transition*
+crates/ottto-service/src/net_resilience*
+crates/ottto-service/src/control_plane_health*
+crates/ottto-service/src/process_guard*
+crates/ottto-service/src/codex_process_homes*
+crates/ottto-service/src/claude_session_registrations*
+crates/ottto-service/src/session_launch*
+crates/ottto-service/src/local_state_sweep*
+crates/ottto-service/src/local_resource_diagnostics*
+!crates/ottto-service/src/local_resource_diagnostics/start_tokens.rs
+crates/ottto-service/src/snapshot_sync/resource_schedule*
+crates/ottto-core/src/local_client*
+
+# APFS birth times, extended attributes and heap layout.
+crates/ottto-service/src/transcript_acquisition*
+crates/ottto-service/src/heap_layout_bound*

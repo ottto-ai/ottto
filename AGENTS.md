@@ -52,13 +52,24 @@
   share one machine. For compile and test feedback, push a branch and run the
   free Linux lane on it: `gh workflow run linux-tests.yml --ref <branch>`, then
   read `Rust tests (Linux)`. Pull-request runs use no macOS runner either: the
-  macOS child of `Rust contracts` runs only in the merge queue, on manual dispatch
-  and in the daily `main` cache refresh. Build locally only when
+  macOS child of `Rust contracts` runs only in the merge queue (for a change to
+  macOS code), on manual dispatch and in the daily `main` cache refresh; every
+  other change gets its Mac run on `main` after the merge (`mac-main.yml`). Build locally only when
   no CI path works: one changed crate, one build at a time, on an idle machine,
   and say why in your report. Linux unit-test builds also run the heap-layout
   (`layout_supported()`) paths; macOS APIs, tools and `cfg(target_os = "macos")`
-  tests still run on the Mac. The queue's `Rust contracts` verdict requires both
-  the selected macOS tests and the full Ubuntu runtime suite on the merged SHA.
+  tests still run on the Mac. The queue's `Rust contracts` verdict requires the
+  full Ubuntu runtime suite on the merged SHA, and the selected macOS tests too
+  when `scripts/ci_mac_needed.py` finds macOS code in the change: a path in
+  `scripts/ci_macos_paths.txt`, or a changed function or item that is macOS-only,
+  branches on the OS or names an Apple facility. Add new native files to that
+  list; when in doubt, add the path.
+- A red `Mac tests on main` run opens an issue labelled `mac-main-red`. `main`
+  already has the change: fix it or revert it before other work. A run that got
+  no hosted Mac opens no issue; start it again with
+  `gh workflow run mac-main.yml --ref main -f sha=<commit>`. A release tag needs
+  a green macOS run on its exact commit
+  (`scripts/macos_release_source_check.sh mac-run <commit>`).
 - CI runs on ready pull requests. Draft pushes start no jobs; marking the PR
   ready (the merge guard does) starts both workflows. For feedback on a draft,
   dispatch `linux-tests.yml` on its branch. Do not also start Public CI by
@@ -101,13 +112,14 @@
   tests (Linux)`, `Rust format (Linux)`), and enqueues
   exactly that head. `main`'s ruleset requires `Rust contracts`, `Public surface
   checks` and `Rust advisory audit` in the merge queue. `gh pr checks` exit 0 is
-  not evidence. The queue requires both platform jobs through `Rust contracts`.
+  not evidence. The queue requires the Ubuntu job through `Rust contracts`, and
+  the macOS job when the change touches macOS code.
   A manually started (`workflow_dispatch`) run tests only the branch head.
 - The PR title becomes the squash subject on `main`: keep it a plain
   conventional title with no internal tracking tags. The guard refuses a title
   that matches the local deny list in `OTTTO_PR_TITLE_DENY_FILE` (default
   `${XDG_CONFIG_HOME:-~/.config}/ottto/pr-title-deny.ere`) when that file exists.
-- `main` has a merge queue: the guard enqueues the PR and waits for the merge (default timeout 2 h; rerunning it for a queued PR resumes the wait). The queue retests the PR on top of `main` and the PRs ahead of it, including both children of `Rust contracts`; a PR that fails there is removed (exit 4, with the failing run): fix it, push and rerun the guard.
+- `main` has a merge queue: the guard enqueues the PR and waits for the merge (default timeout 2 h; rerunning it for a queued PR resumes the wait). The queue retests the PR on top of `main` and the PRs ahead of it, including the children of `Rust contracts` that the change needs; a PR that fails there is removed (exit 4, with the failing run): fix it, push and rerun the guard.
 - The author merges its own reviewed, green, mergeable PR; no merge window, slot
   or extra approval is needed. Wait only for a real dependency or conflict, an
   explicit dated hold, or an announced release freeze.

@@ -51,6 +51,8 @@ case "$path" in
   repos/ottto-ai/ottto/git/ref/tags/*) file=ref.json ;;
   repos/ottto-ai/ottto/git/tags/*) file=tag.json ;;
   repos/ottto-ai/ottto/actions/workflows/ci.yml/runs) file=runs.json ;;
+  repos/ottto-ai/ottto/actions/workflows/mac-main.yml/runs) file=mac_runs.json ;;
+  repos/ottto-ai/ottto/actions/runs/77/jobs) file=mac_jobs.json ;;
   repos/ottto-ai/ottto/actions/runs/*/jobs) file=jobs.json ;;
   *) echo "unexpected gh api path: $*" >&2; exit 2 ;;
 esac
@@ -84,10 +86,11 @@ write_run() {
   }' > "$fixtures/runs.json"
 }
 
-# write_jobs <conclusion of Rust advisory audit>
+# write_jobs <conclusion of Rust advisory audit> [conclusion of the macOS job]
 write_jobs() {
-  jq -n --arg audit "$1" '{
+  jq -n --arg audit "$1" --arg mac "${2:-success}" '{
     jobs: [
+      {name: "Rust contracts (macOS)", status: "completed", conclusion: $mac},
       {name: "Rust contracts", status: "completed", conclusion: "success"},
       {name: "Public surface checks", status: "completed", conclusion: "success"},
       {name: "Rust advisory audit", status: "completed", conclusion: $audit},
@@ -96,7 +99,21 @@ write_jobs() {
   }' > "$fixtures/jobs.json"
 }
 
+# write_mac_run <tested sha> [head_branch] [head_repository] [conclusion of the verdict job]
+write_mac_run() {
+  # A dispatched run: head_sha is main's tip, the title names the tested commit.
+  jq -n --arg title "Mac tests on $1" --arg head "$main_sha" --arg branch "${2:-main}" --arg repo "${3:-ottto-ai/ottto}" '{
+    workflow_runs: [
+      {id: 77, event: "workflow_dispatch", status: "completed", conclusion: "success", display_title: $title,
+       head_sha: $head, head_branch: $branch, head_repository: {full_name: $repo}}
+    ]
+  }' > "$fixtures/mac_runs.json"
+  jq -n --arg verdict "${4:-success}" \
+    '{jobs: [{name: "Mac tests on main", status: "completed", conclusion: $verdict}]}' > "$fixtures/mac_jobs.json"
+}
+
 good_fixtures() {
+  printf '{"workflow_runs":[]}\n' > "$fixtures/mac_runs.json"
   write_ref tag "$tag_object"
   write_tag "$release_sha" "$(printf 'Ottto 0.1.2\n\nApp-Source-Commit: %s\n' "$app_commit")"
   write_run "$release_sha" "gh-readonly-queue/main/pr-12-abc" ottto-ai/ottto
@@ -226,5 +243,25 @@ expect_reject fork-run "no successful Public CI merge_group run" refs/tags/v0.1.
 good_fixtures
 write_jobs failure
 expect_reject failed-job 'has no successful "Rust advisory audit" job' refs/tags/v0.1.2
+
+# [behaviour] macOS tests passed on the exact SHA: in its queue run, or after the
+# merge when the queue skipped the Mac.
+good_fixtures
+[[ "$(bash "$CHECK" mac-run "$release_sha")" == 41 ]] || { echo "mac-run missed the queue's Mac job" >&2; exit 1; }
+write_jobs success skipped
+expect_reject no-mac-run "no successful macOS test run for $release_sha" refs/tags/v0.1.2
+[[ "$(bash "$CHECK" ci-run "$release_sha")" == 41 ]] || { echo "ci-run needs no Mac job" >&2; exit 1; }
+write_mac_run "$release_sha"
+[[ "$(bash "$CHECK" mac-run "$release_sha")" == 77 ]] || { echo "mac-run missed the run after the merge" >&2; exit 1; }
+if ! run_check refs/tags/v0.1.2 || ! grep -Fq "macOS run 77" "$TMP_DIR/out"; then
+  echo "The release source check refused a green Mac run after the merge" >&2
+  cat "$TMP_DIR/out" >&2
+  exit 1
+fi
+for bad in "$main_sha" "$release_sha topic" "$release_sha main someone/ottto" "$release_sha main ottto-ai/ottto failure"; do
+  # shellcheck disable=SC2086 # the words are the arguments
+  write_mac_run $bad
+  expect_reject "mac-run: $bad" "no successful macOS test run for $release_sha" refs/tags/v0.1.2
+done
 
 echo "macos_release_source_check tests passed"

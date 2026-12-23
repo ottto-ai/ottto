@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Regressions for ci_mac_needed.py and for the workflows that use its answer."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import ci_mac_needed as needed
+import mac_batch
+import test_workflow_runner_policy as policy
+
+ROOT = Path(__file__).resolve().parent.parent
+BASE = '''use std::fs;
+
+pub fn portable() -> u32 {
+    1
+}
+
+pub fn branches() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        fs::metadata("/").ok();
+    }
+    2
+}
+
+#[cfg(target_os = "macos")]
+pub fn native() -> u32 {
+    3
+}
+
+#[cfg(unix)]
+pub fn both_platforms() -> u32 {
+    4
+}
+'''
+SHARED = "crates/ottto-service/src/shared.rs"
+
+
+class DecisionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.git("init", "-q")
+        self.write(SHARED, BASE)
+        self.write("crates/ottto-service/src/snapshot_watcher/queue.rs", "pub fn plain() {}\n")
+        self.write("docs/guide.md", "one\n")
+        self.base = self.commit()
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, path, text):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+        return self.git("rev-parse", "HEAD")
+
+    def reasons(self, base=None):
+        return needed.reasons(mac_batch.Runner(str(self.root)), base or self.base, self.commit())
+
+    def test_portable_changes_need_no_mac(self):
+        self.write(SHARED, BASE.replace("    1\n", "    10\n").replace("    4\n", "    40\n"))
+        self.write("docs/guide.md", "two\n")
+        self.write("crates/ottto-service/src/brand_new.rs", "pub fn added() -> u32 {\n    7\n}\n")
+        self.assertEqual(self.reasons(), [])
+
+    def test_macos_code_in_a_shared_file_needs_the_mac(self):
+        for old, new in (("    2\n", "    20\n"),  # a function with an OS branch
+                         ("    3\n", "    30\n"),  # a macOS-only function
+                         ('#[cfg(target_os = "macos")]\npub fn native() -> u32 {\n    3\n}\n\n', "")):  # deleted
+            with self.subTest(old=old):
+                self.git("checkout", "-q", self.base)
+                self.write(SHARED, BASE.replace(old, new, 1))
+                self.assertTrue(self.reasons())
+
+    def test_native_words_and_neighbouring_attributes_count(self):
+        self.write(SHARED, BASE.replace("    1\n", '    run("launchctl")\n'))
+        self.assertIn("launchctl", " ".join(self.reasons()))
+        self.git("checkout", "-q", self.base)
+        self.write(SHARED, BASE.replace("use std::fs;\n", 'use std::fs;\n#[cfg(target_os = "macos")]\nuse std::io;\n'))
+        self.assertTrue(self.reasons())
+
+    def test_listed_paths_need_the_mac_even_for_portable_text(self):
+        self.write("crates/ottto-service/src/snapshot_watcher/queue.rs", "pub fn plain() { let _ = 1; }\n")
+        self.assertIn("listed", self.reasons()[0])
+        self.git("checkout", "-q", self.base)
+        self.write("crates/ottto-service/src/snapshot_watcher/notes.md", "x\n")
+        self.assertTrue(self.reasons())
+
+    def test_a_moved_macos_file_counts_on_both_sides(self):
+        self.git("checkout", "-q", self.base)
+        (self.root / SHARED).rename(self.root / "crates/ottto-service/src/renamed.rs")
+        found = " ".join(self.reasons())
+        self.assertIn("shared.rs", found)
+        self.assertIn("renamed.rs", found)
+
+    def test_a_selected_mac_test_needs_the_mac(self):
+        rule = next(rule for rule in needed.coverage.read_selectors(needed.coverage.MANIFEST) if "::*" not in rule)
+        name = rule.rsplit("::", 1)[1]
+        self.write(SHARED, BASE + f"\n#[test]\nfn {name}() {{\n    assert!(true);\n}}\n")
+        self.assertIn("macOS test selection", " ".join(self.reasons()))
+
+    def test_diff_content_that_looks_like_a_header(self):
+        self.write(SHARED, BASE + "/*\n++ b/other.rs\n-- a/other.rs\n@@ -1 +1 @@\n*/\n")
+        before = self.commit()
+        self.write(SHARED, BASE)
+        self.assertEqual(self.reasons(before), [])
+
+    def test_errors_give_no_answer(self):
+        output = self.root / "output"
+        for base, head in ((self.base, self.base), (self.base, "0" * 40), ("main", self.base)):
+            with self.subTest(base=base, head=head), mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    needed.main(["--base", base, "--head", head, "--repo-dir", str(self.root)]), 1)
+        self.assertFalse(output.exists())
+
+    def test_answer_reaches_the_workflow(self):
+        self.write("docs/guide.md", "two\n")
+        head = self.commit()
+        output = self.root / "output"
+        with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(needed.main(["--base", self.base, "--head", head, "--repo-dir", str(self.root)]), 0)
+        self.assertEqual(output.read_text(), "needed=false\n")
+
+
+class PathListTests(unittest.TestCase):
+    def test_every_pattern_matches_a_tracked_file(self):
+        # A renamed module must not silently leave the list.
+        tracked = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, check=True, capture_output=True,
+                                 text=True).stdout.split("\0")
+        wanted, dropped = needed.read_patterns()
+        future = {"*clippy.toml", "*.mm", "*.swift", "*.plist", "*.entitlements"}
+        dead = [rule for rule in (*wanted, *dropped)
+                if rule not in future and not any(needed.fnmatchcase(path, rule) for path in tracked)]
+        self.assertEqual(dead, [])
+
+    def test_named_areas_are_listed(self):
+        patterns = needed.read_patterns()
+        for path in ("Cargo.lock", "crates/Cargo.lock", "crates/ottto-service/Cargo.toml", "crates/ottto-service/build.rs",
+                     "crates/ottto-service/src/snapshot_watcher.rs", "crates/ottto-service/src/xpc_mach.rs",
+                     "crates/ottto-service/src/macos_service.rs", "crates/ottto-service/src/keychain.rs",
+                     "crates/ottto-core/src/token_store.rs", ".github/workflows/ci.yml",
+                     "scripts/ci_mac_needed.py", "scripts/ci_macos_paths.txt", "scripts/ci_macos_runtime_tests.txt"):
+            with self.subTest(path=path):
+                self.assertIsNotNone(needed.listed(path, patterns))
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        load = policy.loaders()[0][1]
+        self.ci, self.main = (
+            load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8")) for name in ("ci.yml", "mac-main.yml"))
+
+    @staticmethod
+    def words(run):
+        return " ".join(re.sub(r"(?m)^\s*#.*$", "", run).split())
+
+    def test_the_mac_is_skipped_only_on_an_explicit_no(self):
+        condition = self.ci["jobs"]["rust-macos"]["if"]
+        self.assertIn("!(needs.mac-needed.result == 'success' && needs.mac-needed.outputs.needed == 'false')", condition)
+        self.assertIn("!cancelled()", condition)
+        rust = self.ci["jobs"]["rust"]
+        self.assertIn("mac-needed", rust["needs"])
+        self.assertIn("always()", rust["if"])
+        gate = next(step for step in rust["steps"] if step.get("name") == "Require Rust children")
+        self.assertIn("needs.mac-needed.result == 'success'", gate["env"]["MAC_NEEDED"])
+
+    def test_both_mac_jobs_run_the_same_commands(self):
+        queue = {step["name"]: step for step in self.ci["jobs"]["rust-macos"]["steps"]}
+        main = {step["name"]: step for step in self.main["jobs"]["mac-1"]["steps"]}
+        for name in ("Check macOS test selection", "macOS-native public surface checks", "Runtime clippy",
+                     "Connector clippy", "Discover Mac connector tests"):
+            with self.subTest(step=name):
+                self.assertEqual(self.words(queue[name]["run"]), self.words(main[name]["run"]))
+        # The queue assembles these arguments from its mode; compare the parts.
+        tests = self.words(main["Runtime tests"]["run"])
+        for part in re.findall(r"args\+?=\((.*?)\)", queue["Runtime tests"]["run"]):
+            with self.subTest(part=part):
+                self.assertIn(part.replace('"$OTTTO_CI_SELECTION"', "macos"), tests)
+        self.assertEqual(self.ci["jobs"]["rust-macos"]["runs-on"], self.main["jobs"]["mac-1"]["runs-on"])
+        for key in ("OTTTO_REQUIRE_LAYOUT", "CARGO_PROFILE_TEST_DEBUG"):
+            self.assertEqual(self.ci["jobs"]["rust-macos"]["env"][key], self.main["jobs"]["mac-1"]["env"][key])
+        # Every step of the queue's Mac job is here, except those for other modes.
+        self.assertEqual(set(queue) - set(main), {
+            "Identify partial pre-check", "Rust format", "Connector format", "Connector tests",
+            "Filtered Rust tests (partial pre-check)"})
+
+    def test_a_retry_starts_only_when_no_runner_came(self):
+        jobs = self.main["jobs"]
+        for number in (2, 3, 4):
+            job, before = jobs[f"mac-{number}"], f"mac-{number - 1}"
+            self.assertEqual(job["needs"], ["plan", before])
+            self.assertEqual(job["if"], "${{ !cancelled() && needs." + before + ".result == 'abandoned' }}")
+            self.assertEqual(job["steps"], jobs["mac-1"]["steps"])
+            self.assertEqual(job["runs-on"], "macos-15")
+        self.assertNotIn("mac-5", jobs)
+        for name in ("verdict", "report"):
+            self.assertLessEqual({"plan", "mac-1", "mac-2", "mac-3", "mac-4"}, set(jobs[name]["needs"]))
+        writers = [name for name, job in jobs.items() if "write" in (job.get("permissions") or {}).values()]
+        self.assertEqual(writers, ["report"])
+
+    def test_release_check_and_workflow_agree_on_names(self):
+        script = (ROOT / "scripts/macos_release_source_check.sh").read_text(encoding="utf-8")
+        self.assertEqual(self.main["run-name"], "Mac tests on ${{ inputs.sha || github.sha }}")
+        self.assertIn('"Mac tests on $sha"', script)
+        self.assertIn(f'"{self.main["jobs"]["verdict"]["name"]}"', script)
+        self.assertIn(f'"{self.ci["jobs"]["rust-macos"]["name"]}"', script)
+
+
+if __name__ == "__main__":
+    unittest.main()
