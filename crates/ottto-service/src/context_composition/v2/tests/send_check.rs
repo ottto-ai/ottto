@@ -27,6 +27,8 @@ struct Pass {
     refuse: bool,
     /// Uploads tried, failed ones too.
     attempts: usize,
+    /// The pass's own time: the server answers no earlier than that.
+    now: Option<OffsetDateTime>,
 }
 
 impl Uploader for Pass {
@@ -34,7 +36,7 @@ impl Uploader for Pass {
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
                 "destination":self.signed_in.get(),
-                "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                "at":self.now.max(Some(OffsetDateTime::now_utc())).unwrap().unix_timestamp_nanos() as i64,
                 "labels_on_since":1, "folders":false
             }))
             .unwrap(),
@@ -102,6 +104,7 @@ fn run_pass(
     uploader: &mut Pass,
 ) -> SourceStats {
     let now = day(n);
+    uploader.now = Some(now);
     let saved = crate::backfill::load_backfill_state(&env.state);
     let start = harvest::saved_start(&saved, Some(uploader.credential));
     let mut run = Run {
@@ -152,6 +155,7 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         session_days: 0,
         refuse: false,
         attempts: 0,
+        now: None,
     }
 }
 
