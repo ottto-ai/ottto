@@ -1845,6 +1845,11 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
+        let pending_day = record
+            .window
+            .as_deref()
+            .and_then(Window::unsettled_reply_day)
+            .map(|day| day.max(record.floor));
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
@@ -1873,8 +1878,10 @@ impl Projections {
             if receipt.answered && receipt.revision == revision {
                 continue;
             }
+            let token_types = gate.fresh_hint && gate.current.token_types && sums.counted_by_type();
             if record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
+                || (token_types && pending_day == Some(day))
                 || !receipt.owed(revision, sender.build)
             {
                 self.held_days.insert(id, shard);
@@ -1885,7 +1892,7 @@ impl Projections {
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
-                token_types: gate.fresh_hint && gate.current.token_types && sums.counted_by_type(),
+                token_types,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),

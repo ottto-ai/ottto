@@ -762,6 +762,10 @@ impl Window {
         self.current_reply_measured() && self.output_owed() == 0
     }
 
+    pub(crate) fn unsettled_reply_day(&self) -> Option<Day> {
+        (!self.current_reply_settled()).then_some(self.day)
+    }
+
     /// The window's order follows its whole prompt under today's rules. A
     /// window another build measured first has no such order: its tokens
     /// are not counted by type until it is compacted.

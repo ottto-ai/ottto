@@ -979,8 +979,10 @@ to thinking if the thinking count arrives in a later pass.
 
 For Claude Code and Codex, a fresh activity hint with
 `session_days_token_types_ok: true` and a day counted under today's rules select 22 cells
-for every row of the unit. The receipt keeps that choice for all pieces of
-the wire revision, including deferred pieces rebuilt from the shard.
+for every row of the unit. If the open reply is unsettled, only its day
+waits when this shape is selected. Within a pass the receipt keeps one
+shape for all pieces, including those rebuilt from the shard. A later
+attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision.
 After masking and merging, rows join on window start, key and model.
 The sender includes a row if either set of counts is nonzero. It always
