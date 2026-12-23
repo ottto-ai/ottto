@@ -1377,6 +1377,7 @@ type Pause = (u32, Box<dyn FnOnce()>);
 
 thread_local! {
     static LOGOUT: Cell<bool> = const { Cell::new(false) };
+    static BEFORE_SETTLEMENT: Cell<Option<fn(&mut Gate)>> = const { Cell::new(None) };
     static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
 }
 
@@ -1387,6 +1388,15 @@ pub(super) fn before_transport(attempt: u32) {
         } else {
             PAUSE.set(Some((on, pause)));
         }
+    }
+}
+
+pub(super) fn before_settlement_publish(run: &Run) {
+    if let Some(change) = BEFORE_SETTLEMENT.take() {
+        let path = install_path(&run.state_dir, SOURCE.label());
+        let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
+        change(&mut saved.gate);
+        write_json(&path, &saved).unwrap();
     }
 }
 

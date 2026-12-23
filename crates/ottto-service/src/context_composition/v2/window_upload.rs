@@ -1184,26 +1184,25 @@ impl Record {
             .map(|day| day.max(self.floor))
     }
 
-    fn due_to_settle(&self, sender: &Sender<'_>, prior: &BTreeMap<String, Receipt>) -> bool {
+    fn settlement_age(
+        &self,
+        sender: &Sender<'_>,
+        prior: &BTreeMap<String, Receipt>,
+    ) -> Option<i32> {
         let gate = sender.gate;
         if !gate.by_column() || self.destination != gate.current.destination {
-            return false;
+            return None;
         }
-        let Some(day) = self.pending_day() else {
-            return false;
-        };
-        let Some((revision, sums)) = self.units.get(&day) else {
-            return false;
-        };
-        // Try on the release day and for one more hold interval.
-        let release = CHARGE_HOLD_DAYS + 1;
+        let day = self.pending_day()?;
+        let (revision, sums) = self.units.get(&day)?;
         let age = gate.day(&self.destination).saturating_sub(day);
-        (release..=release + CHARGE_HOLD_DAYS).contains(&age)
+        (age > CHARGE_HOLD_DAYS
             && sums.counted_by_type()
             && (1..=i64::MAX as u64).contains(revision)
             && prior
                 .get(&format!("{}/{}/{day}", self.destination, self.generation))
-                .is_none_or(|a| a.owed(*revision, sender.build, true))
+                .is_none_or(|a| a.owed(*revision, sender.build, true)))
+        .then_some(age)
     }
 
     pub(super) fn changed(&self, generation: u64) -> bool {
@@ -2043,7 +2042,7 @@ impl Projections {
     fn stage(
         &mut self,
         sender: &Sender<'_>,
-        (record_index, record): (usize, &Record),
+        (record_index, record, hold_for_retry): (usize, &Record, bool),
         file: &Path,
         key: &str,
         info: &ScopeInfo,
@@ -2086,7 +2085,7 @@ impl Projections {
             let today = gate.day(&record.destination);
             if record.destination != gate.current.destination
                 || day > today
-                || (waiting && today.saturating_sub(day) <= CHARGE_HOLD_DAYS)
+                || (waiting && (hold_for_retry || today.saturating_sub(day) <= CHARGE_HOLD_DAYS))
                 || !receipt.owed(revision, sender.build, by_column)
             {
                 self.held_days.insert(id, shard);
@@ -2238,6 +2237,18 @@ fn admit<T>(
     Some(post(target))
 }
 
+#[derive(Clone, Copy)]
+enum PrepareError {
+    Stop,
+    RetryWithoutSettlement,
+}
+
+impl From<()> for PrepareError {
+    fn from(_: ()) -> Self {
+        Self::Stop
+    }
+}
+
 impl Sender<'_> {
     // Visit all selected shards before retiring receipts or reserving a
     // revision. A damaged shard must never look like a removal.
@@ -2246,10 +2257,10 @@ impl Sender<'_> {
         run: &Run,
         source: Source,
         id: &str,
-        (index, busy): (&Index, &dyn Fn(&str) -> bool),
+        (index, busy, fallback): (&Index, &dyn Fn(&str) -> bool, bool),
         handed: &mut super::scope::Handed,
         stats: &mut SourceStats,
-    ) -> Result<(Delivery, Replay), ()> {
+    ) -> Result<(Delivery, Replay), PrepareError> {
         let path = scope_path(&run.state_dir, source, id);
         let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
@@ -2312,6 +2323,7 @@ impl Sender<'_> {
         };
         let mut replacement = None;
         let mut settled = false;
+        let mut save_error = PrepareError::Stop;
         // A retry has no saved projection to carry a clock failure's mask.
         let mut labels = self.gate.clone();
         if labels.clock_unreadable {
@@ -2341,28 +2353,40 @@ impl Sender<'_> {
                     }
                     dirty |= record.apply_labels(&labels);
                 }
-                if cp
+                let mut hold_for_retry = false;
+                if let Some(age) = cp
                     .parse
                     .counts
                     .last()
-                    .is_some_and(|r| r.due_to_settle(self, &staged.prior))
+                    .and_then(|r| r.settlement_age(self, &staged.prior))
                     && !busy(key)
                     && let Some(pin) = index.files.get(key)
                     && cp.can_settle(pin, id)
                 {
-                    let generation = scope.replacement_generation(&path, &mut replacement)?;
-                    settle(&mut cp.parse.counts, generation);
-                    let remaining = cp.parse.counts.last().and_then(Record::pending_day);
-                    if remaining.is_some() {
-                        return Err(());
+                    let overdue = age > 2 * CHARGE_HOLD_DAYS + 1;
+                    if fallback {
+                        // A younger charge in this scope still has time to retry.
+                        hold_for_retry = !overdue;
+                    } else {
+                        if overdue {
+                            save_error = PrepareError::RetryWithoutSettlement;
+                        }
+                        let generation = scope
+                            .replacement_generation(&path, &mut replacement)
+                            .map_err(|()| save_error)?;
+                        settle(&mut cp.parse.counts, generation);
+                        settled = true;
+                        dirty = true;
                     }
-                    settled = true;
-                    dirty = true;
                 }
                 for (record_index, record) in cp.parse.counts.iter().enumerate() {
                     staged.stage(
                         self,
-                        (record_index, record),
+                        (
+                            record_index,
+                            record,
+                            hold_for_retry && record_index + 1 == cp.parse.counts.len(),
+                        ),
                         cp.path.as_ref(),
                         key,
                         &scope.info,
@@ -2383,31 +2407,35 @@ impl Sender<'_> {
             }
             if dirty {
                 if run.roster.as_ref().is_some_and(|r| !r.current()) {
-                    return Err(());
+                    return Err(PrepareError::Stop);
                 }
                 // Only replace readable shards. Failed shards keep their references.
-                let generation = scope.replacement_generation(&path, &mut replacement)?;
-                stats.peak_accounted_bytes =
-                    stats.peak_accounted_bytes.max(scope.accounted_bytes());
+                let generation = scope
+                    .replacement_generation(&path, &mut replacement)
+                    .map_err(|()| save_error)?;
                 scope
                     .save_shard(&path, shard, generation, stats.shard_write(true))
-                    .map_err(|_| ())?;
+                    .map_err(|_| save_error)?;
             }
         }
         if let Some(generation) = replacement {
             let _guard = if settled {
+                #[cfg(test)]
+                tests::before_settlement_publish(run);
                 let (saved, guard) = Gate::locked(run, source).ok_or(())?;
                 if !saved.gate.same_pass(self.gate) || saved.gate.mask_stamp() != stamp {
-                    return Err(());
+                    return Err(PrepareError::Stop);
                 }
                 Some(guard)
             } else {
                 None
             };
             if run.roster.as_ref().is_some_and(|r| !r.current()) {
-                return Err(());
+                return Err(PrepareError::Stop);
             }
-            scope.publish_replacements(&path, source, generation, &mut stats.state_bytes)?;
+            scope
+                .publish_replacements(&path, source, generation, &mut stats.state_bytes)
+                .map_err(|()| save_error)?;
         }
         let full = visited.len() == scope.shards.len();
         let mut delivery = staged.delivery;
@@ -2454,11 +2482,11 @@ impl Sender<'_> {
         }
         if !delivery.queue.is_empty() {
             if run.roster.as_ref().is_some_and(|r| !r.current()) {
-                return Err(());
+                return Err(PrepareError::Stop);
             }
             #[cfg(test)]
             if tests::marker::FAIL_MARKER.take() {
-                return Err(());
+                return Err(PrepareError::Stop);
             }
             // Only surviving projections can raise the reservation.
             let sequence = delivery
@@ -2579,14 +2607,21 @@ pub(super) fn send(
             continue;
         }
         stats.count("scopes_loaded", 1);
-        let Ok((mut delivery, mut replay)) =
-            sender.prepare(run, source, &id, (index, busy), handed, stats)
-        else {
+        let mut prepare =
+            |fallback| sender.prepare(run, source, &id, (index, busy, fallback), handed, stats);
+        // Discard all projections from a failed replacement. Only the manifest
+        // can tell us which counts are durable.
+        let prepared = match prepare(false) {
+            Err(PrepareError::RetryWithoutSettlement) => prepare(true),
+            result => result,
+        };
+        let Ok((mut delivery, mut replay)) = prepared else {
             stats.count("scope_failed", 1);
             continue;
         };
         let mut queue = delivery.queue.as_slice();
         let mut results = Vec::new();
+        let mut accepted_waiting = 0;
         let mut stop = false;
         'posts: while !queue.is_empty() {
             let lengths = queue
@@ -2625,16 +2660,7 @@ pub(super) fn send(
             #[cfg(test)]
             tests::body_prepared(run);
             let Some(reply) = sender.admitted(run, source, target, |target| {
-                let mut units = 0;
-                for (key, piece) in keys {
-                    if *piece == 0 {
-                        units += 1;
-                        if delivery.ack.windows[key].charge_left_waiting {
-                            stats.count("charge_left_waiting", 1);
-                        }
-                    }
-                }
-                stats.count("units", units);
+                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
                 stats.count("pieces", keys.len());
                 stats.count("bytes", bytes.len());
                 target.uploader.post_windows(&bytes)
@@ -2676,7 +2702,11 @@ pub(super) fn send(
                             .get(k)
                             .map_or_else(|| a.frozen.len(), |day| day.lengths.len());
                         if *piece + 1 == pieces && results.len() == pieces {
-                            saved.gate.confirmed |= a.answer(&results, pieces, &build);
+                            let accepted = a.answer(&results, pieces, &build);
+                            saved.gate.confirmed |= accepted;
+                            if accepted && a.charge_left_waiting {
+                                accepted_waiting += 1;
+                            }
                             delivery.dirty = true;
                             results.clear();
                         }
@@ -2701,6 +2731,9 @@ pub(super) fn send(
             match save_receipts(&delivery.ack, &ack_path(&run.state_dir, source, &id)) {
                 Ok(write) => {
                     stats.record_ack(write);
+                    if accepted_waiting > 0 {
+                        stats.count("charge_left_waiting", accepted_waiting);
+                    }
                     #[cfg(test)]
                     tests::marker::UPLOAD_CLOCK
                         .set(tests::marker::UPLOAD_CLOCK.get().map(|t| t + 7000));

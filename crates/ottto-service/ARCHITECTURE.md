@@ -1085,19 +1085,27 @@ immediately. Neither settlement nor closing reads the transcript.
 
 Only a day due to send 22 columns waits for its open reply to settle.
 For a pending charge on day D, the sender holds the day through server
-day D+2 in UTC. On D+3 through D+5 it can settle the counts in an already
-selected checkpoint, even if the file was touched recently. This uses the
-same settlement as an idle read and leaves the window and repair data
-intact. Before posting, the sender verifies and publishes the replacement
-shards together with any masking changes under the account and label fence.
-A failed save or verification leaves the scope owed for the next pass.
+day D+2 in UTC. From D+3 it tries to settle the counts in an already
+selected checkpoint, even on a late first visit or after a recent touch.
+This uses the same settlement as an idle read and leaves the window and
+repair data intact. Before posting, the sender verifies and publishes the
+replacement shards together with any masking changes under the account
+and label fence.
+A failed save or verification holds the scope for retry through D+5.
+From D+6 a failed save triggers one fresh preparation from the published
+manifest without settlement. Younger charges still within their retry
+period stay held. An account or label fence failure stops publication
+and delivery for that scope.
 
 Settlement needs a matching, caught-up pin and checkpoint. A file selected
 for reading, awaiting repair or restart, quarantined or with a failed read
-sends its day after the normal hold with the charge still pending. From
-D+6 the sender also takes this path for any remaining pending charge.
-`charge_left_waiting` counts each such typed day once when its first piece
-goes to transport. Later settlement can send a revised day.
+sends its day after the normal hold with the charge still pending.
+A later visit to the shard by the reader can still settle an idle
+quarantined file. The reader skips a pending charge with unread data,
+a failed read this pass or a pending repair or restart.
+`charge_left_waiting` counts a typed day once when the sender saves
+acceptance of all its pieces with the charge still pending. Later
+settlement can send a revised day.
 
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.

@@ -844,7 +844,7 @@ pub(super) fn run_source_inner(
             source,
             &scope_id,
             items,
-            &busy,
+            &present,
             &mut index,
             window,
             &mut names,
@@ -937,7 +937,7 @@ fn process_scope(
     source: Source,
     scope_id: &str,
     mut items: Vec<Work>,
-    busy: &dyn Fn(&str) -> bool,
+    present: &BTreeMap<String, Found>,
     index: &mut Index,
     window: Window,
     names: &mut GitRootCache,
@@ -1049,6 +1049,7 @@ fn process_scope(
                 .then_with(|| a.found.path.cmp(&b.found.path))
         });
         let mut read_files: Vec<(String, Checkpoint)> = Vec::new();
+        let mut failed_reads = BTreeSet::new();
         for mut item in items {
             if Instant::now() >= run.deadline {
                 stats.cut = true;
@@ -1083,8 +1084,13 @@ fn process_scope(
                     }
                 }
                 // A missed optional prefix must never quarantine the file.
-                Ok(None) | Err(ReadFailed) if item.found.history.is_some() => {
+                Ok(None | Some(Outcome::OpenFailed)) | Err(ReadFailed)
+                    if item.found.history.is_some() =>
+                {
                     stats.count("history_files_skipped", 1);
+                }
+                Ok(Some(Outcome::OpenFailed)) => {
+                    failed_reads.insert(item.key);
                 }
                 Ok(None) => {}
                 Err(ReadFailed) => {
@@ -1098,6 +1104,7 @@ fn process_scope(
                             stats.quarantined += 1;
                         }
                     }
+                    failed_reads.insert(item.key);
                 }
             }
         }
@@ -1137,6 +1144,18 @@ fn process_scope(
                     .gate
                     .clear(&mut checkpoint.parse.counts, receipts, caught_up);
             }
+            let can_settle = || {
+                if pin.restart_at_end || failed_reads.contains(key) {
+                    return false;
+                }
+                // Once quarantined, no more lines will be read from this file.
+                pin.quarantined
+                    || (checkpoint.offset == checkpoint.size
+                        && pin.start == pin.size
+                        && present
+                            .get(key)
+                            .is_none_or(|file| file.size <= checkpoint.offset))
+            };
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
@@ -1146,7 +1165,7 @@ fn process_scope(
                     .last()
                     .and_then(window_upload::Record::pending_day)
                     .is_none()
-                    || (!busy(key) && checkpoint.can_settle(pin, scope_id)))
+                    || can_settle())
                 && checkpoint.compact_idle(generation, run.now.unix_timestamp())
             {
                 compacted += 1;
@@ -1319,6 +1338,7 @@ fn scope_quarantine_marker(state_dir: &Path, source: Source, scope_id: &str) -> 
 enum Outcome {
     Read(Box<Checkpoint>),
     Waiting,
+    OpenFailed,
 }
 
 /// A read failed: nothing it read counts, and the file keeps its last
@@ -1366,7 +1386,7 @@ fn read_file(
         .and_then(|file| Ok((file.metadata()?, file.try_clone()?, file)));
     let Ok((metadata, reader_file, file)) = opened else {
         stats.scan_errors += 1;
-        return Ok(None);
+        return Ok(Some(Outcome::OpenFailed));
     };
     let size = metadata.len();
     let identity = file_identity(&metadata);

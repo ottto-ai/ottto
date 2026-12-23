@@ -551,6 +551,38 @@ fn neighbour_and_expiry_send_the_day_once() {
 }
 
 #[test]
+fn a_neighbour_settles_a_quarantined_file_and_lets_it_go_cold() {
+    let (env, mut receiver, now, path) = unfinished_reply("quarantined-reply");
+    let other = neighbour(&env);
+    let events = as_session(turn(&env.cwd(), now.date(), 8), "other");
+    write_records(&other, &events[..1]);
+    receiver.typed_pass(&env, now);
+    let generation = record(&env, KEY)["generation"].clone();
+    append_records(&path, &[json!({"type":"progress"})]);
+    harvest::tests::set_fail_read(Some(&path));
+    receiver.typed_pass(&env, now + time::Duration::days(1));
+    let failed = receiver.typed_pass(&env, now + time::Duration::days(2));
+    harvest::tests::set_fail_read(None);
+    assert_eq!(failed.quarantined, 1);
+    assert!(record(&env, KEY)["window"]["charge"].is_object());
+    assert!(receiver.posts.is_empty());
+
+    append_records(&other, &events[1..]);
+    let stats = receiver.typed_pass(&env, now + time::Duration::days(3));
+    assert_eq!(stats.files_read, 1);
+    assert!(read_index(&env.state, SOURCE).files[KEY].quarantined);
+    assert!(env.scope(SOURCE).files[KEY].cold.is_some());
+    let mut target = receiver
+        .posts
+        .iter()
+        .flatten()
+        .filter(|u| u["generation"] == generation);
+    assert_eq!(totals(target.next().unwrap()), [100, 5, 2, 103, 16]);
+    assert!(target.next().is_none());
+    env.cleanup();
+}
+
+#[test]
 fn a_day_not_safe_to_settle_goes_out_as_before() {
     enum Read {
         Touch,

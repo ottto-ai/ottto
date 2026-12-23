@@ -105,7 +105,7 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
             };
             staged.stage(
                 &sender,
-                (0, &state.counts[0]),
+                (0, &state.counts[0], false),
                 Path::new(KEY),
                 KEY,
                 &info(),
@@ -382,6 +382,22 @@ fn a_typed_day_stops_waiting_for_owed_output_after_two_days() {
 }
 
 #[test]
+fn a_first_visit_after_the_retry_days_still_settles() {
+    let (mut e, _) = waiting_day();
+    e.relay.live.as_mut().unwrap().at = hint("a", 17).at;
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("charge_left_waiting"));
+    assert_eq!(marker::saved_record(&e).pending_day(), None);
+    let decoded = decode(&e.relay.bodies[0]);
+    let unit = &decoded["units"][0];
+    assert_eq!(unit["day"], "1970-01-11");
+    assert_eq!(unit["rows"][0][17], 10);
+    assert_eq!(unit["rows"][1][21], 40);
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
 fn a_failed_save_keeps_the_day_held() {
     for recover in [true, false] {
         let (mut e, _) = waiting_day();
@@ -397,7 +413,10 @@ fn a_failed_save_keeps_the_day_held() {
             assert!(e.relay.bodies.is_empty());
         }
         e.relay.live.as_mut().unwrap().at = hint("a", 10 + release).at;
+        super::super::super::scope::DAMAGE_REPLACEMENT.set(!recover);
         let stats = e.run(false);
+        assert!(!super::super::super::scope::DAMAGE_REPLACEMENT.get());
+        assert_eq!(e.relay.bodies.len(), 1);
         e.run(false);
         assert_eq!(e.relay.bodies.len(), 1);
         let decoded = decode(&e.relay.bodies[0]);
@@ -412,6 +431,87 @@ fn a_failed_save_keeps_the_day_held() {
             assert_eq!(stats.windows["charge_left_waiting"], 1);
             assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
         }
+    }
+}
+
+#[test]
+fn a_failed_save_releases_only_the_day_past_its_retries() {
+    let (mut e, other) = waiting_day();
+    shards::edit_shard(&e, other, |r| {
+        let w = r.window.as_mut().unwrap();
+        w.reply_starts(Some(12 * DAY), None);
+        charge_prompt(w, [0, 0, 0, 10], 40);
+        finish(std::slice::from_mut(r), 1, false);
+        r.units.remove(&10);
+        assert_eq!(r.pending_day(), Some(12));
+    });
+    let other_key = (0..100)
+        .map(|n| format!("other-{n}.jsonl"))
+        .find(|k| shard_id(k) == other)
+        .unwrap();
+    e.index.files.insert(other_key, e.index.files[KEY].clone());
+    e.index.owed_shards.get_mut(SCOPE).unwrap().insert(other);
+    e.relay.live.as_mut().unwrap().at = hint("a", 16).at;
+    super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["charge_left_waiting"], 1);
+    assert_eq!(stats.windows["units"], 1);
+    assert_eq!(e.relay.bodies[0]["units"][0]["day"], "1970-01-11");
+    assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([other]));
+    e.run(false);
+    assert_eq!(e.relay.bodies[1]["units"][0]["day"], "1970-01-13");
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn only_a_saved_acceptance_counts_a_charge_left_waiting() {
+    let (mut e, _) = waiting_day();
+    e.index.files.get_mut(KEY).unwrap().waiting = true;
+    e.relay.live.as_mut().unwrap().at = hint("a", 13).at;
+    e.relay.fail_after = Some(0);
+    let failed = e.run(false);
+    assert_eq!(failed.windows["units"], 1);
+    assert!(!failed.windows.contains_key("charge_left_waiting"));
+    e.relay.fail_after = None;
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":["not_applied"]}));
+    let retry = e.run(false);
+    assert_eq!(retry.windows["not_applied"], 1);
+    assert!(!retry.windows.contains_key("charge_left_waiting"));
+    marker::FAIL_ACK.set(true);
+    let lost = e.run(false);
+    assert_eq!(lost.windows["scope_failed"], 1);
+    assert!(!lost.windows.contains_key("charge_left_waiting"));
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":["duplicate"]}));
+    assert_eq!(e.run(false).windows["charge_left_waiting"], 1);
+    assert!(!e.run(false).windows.contains_key("charge_left_waiting"));
+    assert_eq!(e.relay.bodies.len(), 3);
+}
+
+#[test]
+fn a_changed_account_or_label_fence_blocks_settlement_publication() {
+    // Change one field at a time so the other checks cannot hide a missed fence.
+    let changes: [fn(&mut Gate); 3] = [
+        |gate| gate.epoch += 1,
+        |gate| gate.current.labels_on_since = None,
+        |gate| gate.labels_confirmed_at = None,
+    ];
+    for change in changes {
+        let (mut e, _) = waiting_day();
+        e.relay.live.as_mut().unwrap().at = hint("a", 16).at;
+        let path = scope_path(&e.dir, SOURCE, SCOPE);
+        let before = fs::read(&path).unwrap();
+        BEFORE_SETTLEMENT.set(Some(change));
+        let stats = e.run(false);
+        assert!(BEFORE_SETTLEMENT.take().is_none());
+        assert_eq!(stats.windows["scope_failed"], 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+        assert!(e.index.owed_windows.contains(SCOPE));
+        assert!(e.relay.bodies.is_empty());
     }
 }
 
