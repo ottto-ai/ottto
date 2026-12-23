@@ -193,7 +193,9 @@ pub(crate) use sources::claude::billed_line::claude_charged_line;
 mod codex_usage_occurrence;
 mod context_curve;
 mod session_start;
-pub(crate) use session_start::start_token_meter;
+pub(crate) use session_start::{
+    codex_full_tools, codex_metadata_tested, codex_system_digest, start_token_meter,
+};
 /// Tail state codecs: each source's head and pages in the state database.
 #[cfg(unix)]
 mod tail_source;

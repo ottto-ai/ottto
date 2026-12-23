@@ -46,15 +46,15 @@ impl Key {
 /// tokens measured alone and images.
 pub(crate) type Cells = [u64; 11];
 const CALLS: usize = 0;
-const TOKENS: usize = 1;
+pub(crate) const TOKENS: usize = 1;
 const LENGTH: usize = 2;
-const READS: usize = 3;
+pub(crate) const READS: usize = 3;
 const FAILED: usize = 4;
 const CUT: usize = 5;
 const HIDDEN: usize = 6;
 const UNKNOWN: usize = 7;
 const FIRST: usize = 8;
-const EXACT: usize = 9;
+pub(crate) const EXACT: usize = 9;
 const IMAGES: usize = 10;
 
 // A day's own numbers, in wire order.
@@ -370,11 +370,11 @@ impl DaySums {
         row.3 = sum(row.3, missing);
     }
 
-    fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
+    pub(crate) fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
         keyed(&mut self.windows, window, key, model)
     }
 
-    fn type_cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut TypeCells {
+    pub(crate) fn type_cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut TypeCells {
         keyed(&mut self.types, window, key, model)
     }
 
@@ -812,6 +812,9 @@ pub(crate) struct Window {
     /// Only a charged measurement with a matching baseline extends the order.
     #[serde(skip)]
     in_step: bool,
+    /// The open request may repeat an earlier one: its size opens no start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    may_repeat: bool,
 }
 
 fn no_rules(rules: &u8) -> bool {
@@ -906,6 +909,7 @@ impl Window {
     pub(crate) fn reply_starts(&mut self, ts_ms: Option<i64>, model: Option<&str>) {
         self.land();
         self.wake.start();
+        self.may_repeat = false;
         let output = self.output.take();
         let thinking = self.thinking.take();
         self.note_time(ts_ms);
@@ -972,6 +976,7 @@ impl Window {
     /// The age diagnostic is independent of request admission.
     pub(crate) fn suspect_request(&mut self) {
         self.head(SUSPECT, 1);
+        self.may_repeat = true;
     }
 
     /// Before the first reply the next item also needs a request boundary.
@@ -992,6 +997,15 @@ impl Window {
     /// Only a new window or one started under these rules can count by type.
     fn typed(&self) -> bool {
         self.requests == 0 || self.type_rules == TYPE_RULES
+    }
+
+    pub(crate) fn start_ms(&self) -> i64 {
+        self.start
+    }
+
+    pub(crate) fn opening_input(&self) -> Option<u64> {
+        self.last_input
+            .filter(|_| self.requests == 1 && self.measured && !self.may_repeat)
     }
 
     /// Such a window is not this build's to count by type: every day it

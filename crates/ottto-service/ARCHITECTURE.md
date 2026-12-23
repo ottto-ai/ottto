@@ -562,6 +562,24 @@ The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
 a logged System copy. Tested `codex_exec` versions may fall back to the
 System text in session metadata.
 
+## Claude entrypoint inheritance
+
+The first owned row with an entrypoint supplies both the raw launcher and
+any affirmative `entrypointInherited` evidence. Copied fork history cannot
+set either. An inherited launcher supplies no surface or execution mode.
+Other signals such as the background marker still apply. Account placement
+continues to use the raw entrypoint.
+
+Claude stores affirmative evidence as session fact kind 7, version 1. The
+tag alone records presence. Shared positional heads keep their layout.
+An older head has no observation, even if later rows carry the flag. An
+older daemon holds files with the unfamiliar fact until upgraded.
+
+Only a live `entrypoint_inherited_supported: true` hint permits
+`origin.entrypoint_inherited: true` in an upload. This qualifies the raw
+origin independently of optional attribution facts. The upload filter
+removes unsupported evidence before final hashing on each pass.
+
 ## T3 Code sender evidence
 
 Only a live activity hint enabling attribution and advertising host dispatch
@@ -1062,6 +1080,11 @@ Claude Code uses explicit human and peer markers and command completion
 notices. Several distinct arrivals count once under `several`. With no
 proven arrival the reason is `unknown`, including every Codex request.
 
+For Codex days with 22-column rows, the first piece also carries
+`start_parts`, with `[0]` when no start could be divided. If the table
+would exceed the piece size limit, the sender omits it and keeps the
+openings whole. Claude Code always sends whole openings without this table.
+
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
 window and prompt order stay available until more than fourteen idle
@@ -1086,6 +1109,24 @@ A unit answered `not_applied` stays owed and is sent again on the next pass
 while the other units in the body keep their answers. Resending has an end:
 after three such answers in a row the build leaves the unit as it leaves an
 invalid one. An accepted answer clears the count.
+
+The Codex reader weighs owned input items from the outer header or a
+verified replacement history until the first measured request. A file's
+count record keeps the pending weights, checked labels and local digests
+for matching base instructions and the preceding usage record across reads.
+A complete start that fits the measurement keeps ordered end positions once
+per window. Its first drained tally fixes its day after the receipt floor.
+Closing a window drops pending evidence. Places remain while that window
+is open or a retained day still names it. Label withdrawal masks names in
+both pending and fitted parts.
+
+Dividing happens on a unit's sums when its rows are made for sending
+(`window_start/unit.rs`). Each start's `opening` row becomes one row per
+group (`start_*` for a file's first window, `restart_*` after a compaction)
+and `by_you` for a first typed message, and the parts of a group add up to
+its row for each token type. If evidence is incomplete, any weight is
+unknown or zero, or the total differs from the measurement by 10% or more,
+the start keeps its one `opening` row and sends no parts.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

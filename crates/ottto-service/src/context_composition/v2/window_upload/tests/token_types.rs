@@ -139,13 +139,30 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
                 assert_eq!(piece["rows"][0], 1);
                 assert_eq!(piece["rows"][1], "addon");
                 assert_eq!(piece["rows"].as_array().unwrap().len(), 23);
+                assert_eq!(piece["start_parts"], json!([0]));
             } else {
+                assert!(piece.get("start_parts").is_none());
                 assert_eq!(piece["rows"][0].as_array().unwrap().len(), 16);
                 assert!(json!(receipt).get("by_column").is_none());
             }
             assert_eq!(receipt.by_column, fresh && accepted);
         }
     }
+}
+
+#[test]
+fn only_the_first_codex_piece_reports_an_empty_start_table() {
+    let (_, state) = counted();
+    let receipt = Receipt {
+        by_column: true,
+        ..Default::default()
+    };
+    let (_, mut pieces) = receipt
+        .pieces(&state.counts[0], &rows(PIECE_ROWS + 1, 1), KEY, &info())
+        .unwrap();
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces.next().unwrap().envelope["start_parts"], json!([0]));
+    assert!(pieces.all(|p| p.envelope.get("start_parts").is_none()));
 }
 
 #[test]
@@ -193,6 +210,7 @@ fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
     assert!(posted[1..]
         .iter()
         .all(|unit| unit.get("wake_ups").is_none()));
+    assert!(posted.iter().all(|p| p.get("start_parts").is_none()));
     assert_eq!(count, 4200);
 
     let receipt = e.ack().windows.into_values().next().unwrap();

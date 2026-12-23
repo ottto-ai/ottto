@@ -183,9 +183,18 @@ fn bounded_file_ranking_matches_full_sort() {
             tokens: expected.iter().map(|row| row.tokens_entered_est).sum(),
         };
         expected.truncate(UPLOAD_TOP_FILES);
-        count_file_sessions(&scope, window, &mut expected);
+        let mut counted = window;
+        if recent_only {
+            counted.floor = window.period_floor;
+        }
+        count_file_sessions(&scope, counted, &mut expected);
         let mut drops = Dropped::default();
         let rows = build_files(&scope, window, recent_only, &mut drops);
+        // A session from before the 30 days counts only with the all-time values.
+        let shared = rows
+            .iter()
+            .find(|row| row.relative_path_or_name == "shared file");
+        assert_eq!(shared.unwrap().session_count, 2 - u64::from(recent_only));
         assert_eq!(
             serde_json::to_vec(&rows).unwrap(),
             serde_json::to_vec(&expected).unwrap()
