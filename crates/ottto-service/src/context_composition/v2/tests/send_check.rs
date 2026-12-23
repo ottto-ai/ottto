@@ -626,6 +626,20 @@ fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
     let mut left = state(None, None, false);
     left.backfill_cutoff_destination_namespace = Some("destination".into());
     assert_eq!(harvest::saved_start(&left, Some("b")), Some(Day::MAX));
+    // Asked for on day 1, finished on day 2: day 2 is not whole either.
+    let mut late = state(Some(&saved), Some("b"), false);
+    late.taken_over = Some(("b|org".into(), rfc(2)));
+    assert_eq!(
+        harvest::saved_start(&late, Some("b")),
+        Some(day_of(day(3).date()))
+    );
+    late.taken_over = Some(("b|org".into(), rfc(0)));
+    assert_eq!(
+        harvest::saved_start(&late, Some("b")),
+        Some(day_of(day(2).date()))
+    );
+    late.taken_over = Some(("b|org".into(), "soon".into()));
+    assert_eq!(harvest::saved_start(&late, Some("b")), Some(Day::MAX));
     // The account file cannot be read in this pass.
     let own = state(Some(&saved), Some("b"), false);
     assert_eq!(harvest::saved_start(&own, None), Some(Day::MAX));

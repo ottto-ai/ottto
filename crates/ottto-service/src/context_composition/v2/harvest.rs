@@ -1410,9 +1410,15 @@ pub(super) fn saved_start(
     let known = saved
         .filter(|_| user.is_some() && owner == user)
         .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
-    Some(known.map_or(Day::MAX, |at| {
+    let first = known.map_or(Day::MAX, |at| {
         day_of(at.to_offset(time::UtcOffset::UTC).date()) + 1
-    }))
+    });
+    // A sign-in asked for on one day can finish on the next. Until it did, the
+    // work counted here was the earlier account's.
+    let finished = state.taken_over_at().map_or(Day::MIN, |at| {
+        OffsetDateTime::from_unix_timestamp(at).map_or(Day::MAX, |at| day_of(at.date()) + 1)
+    });
+    Some(first.max(finished))
 }
 
 pub(super) struct Run<'a> {
