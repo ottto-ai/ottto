@@ -418,6 +418,29 @@ fn watch_paths(roots: &[(SnapshotSource, PathBuf)]) -> BTreeMap<PathBuf, Recursi
     paths
 }
 
+/// Stop `current`, then watch `roots`. macOS limits the folders a process
+/// watches, and two running watchers would both count.
+pub(crate) fn replace(
+    current: &mut Option<SnapshotWatcher>,
+    roots: Vec<(SnapshotSource, PathBuf)>,
+) -> Result<()> {
+    drop(current.take());
+    *current = Some(watch_snapshot_roots(roots)?);
+    Ok(())
+}
+
+/// Counts only: how many folders the refused watcher needed, and the open-file
+/// limit that bounds them.
+fn log_watch_refused(folders: usize) {
+    #[cfg(unix)]
+    let limit = crate::control_plane_health::descriptor_limit().unwrap_or(0);
+    #[cfg(not(unix))]
+    let limit = 0;
+    eprintln!(
+        "local snapshot sync: filesystem watch refused watched_folders={folders} open_file_limit={limit}"
+    );
+}
+
 pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<SnapshotWatcher> {
     let (raw_tx, raw_rx) = mpsc::sync_channel::<DebounceEventResult>(SNAPSHOT_WATCH_RAW_CAPACITY);
     #[cfg(test)]
@@ -447,7 +470,9 @@ pub fn watch_snapshot_roots(roots: Vec<(SnapshotSource, PathBuf)>) -> Result<Sna
     // targets on refresh so creation/removal cannot leave a permanent no-watch.
     let watch_paths = watch_paths(&roots);
     for (path, mode) in &watch_paths {
-        debouncer.watch(path, *mode)?;
+        debouncer
+            .watch(path, *mode)
+            .inspect_err(|_| log_watch_refused(watch_paths.len()))?;
     }
 
     let (event_tx, event_rx) =
@@ -554,6 +579,71 @@ mod tests {
             assert!(created.matches_roots(&roots));
             assert!(!created.matches_roots(&[]));
         });
+    }
+
+    /// Runs alone in a child process: it changes the process's file limit.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "started only by watcher_replacement_fits_the_default_file_limit"]
+    fn default_file_limit_fixture() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls use the live struct.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = 256;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        let scratch = crate::test_scratch::ScratchDir::new("watch-file-limit");
+        let folders = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    let root = scratch.join(format!("root-{index}"));
+                    std::fs::create_dir_all(&root).unwrap();
+                    (SnapshotSource::Pi, root)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut watcher = None;
+        replace(&mut watcher, folders(12)).unwrap();
+        // Two watchers at once pass the 21 folders macOS allows at 256 files.
+        #[cfg(target_os = "macos")]
+        assert!(watch_snapshot_roots(folders(13)).is_err());
+        replace(&mut watcher, folders(13)).unwrap();
+        assert!(watcher.as_ref().unwrap().matches_roots(&folders(13)));
+        #[cfg(target_os = "macos")]
+        assert!(replace(&mut watcher, folders(30)).is_err());
+        crate::control_plane_health::raise_open_file_limit().unwrap();
+        assert_eq!(crate::control_plane_health::descriptor_limit(), Some(1_024));
+        replace(&mut watcher, folders(30)).unwrap();
+        println!("file limit fixture passed");
+    }
+
+    /// [regress] The new watcher started while the old one still ran, so a
+    /// changed folder list could be refused at the default 256-file limit.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_replacement_fits_the_default_file_limit() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "snapshot_watcher::tests::default_file_limit_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("file limit fixture passed"), "{stdout}");
+        #[cfg(target_os = "macos")]
+        assert!(
+            stderr.contains("filesystem watch refused watched_folders=30 open_file_limit=256"),
+            "{stderr}"
+        );
     }
 
     #[test]

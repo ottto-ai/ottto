@@ -310,6 +310,36 @@ pub(crate) fn descriptor_limit() -> Option<usize> {
         .then(|| usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
 }
 
+/// Soft open-file limit the service runs with. launchd starts it with 256,
+/// which lets it watch only 21 transcript folders (`snapshot_watcher`); this
+/// allows 85. Child processes inherit it, so it stays at `FD_SETSIZE`.
+#[cfg(unix)]
+const OPEN_FILE_LIMIT: libc::rlim_t = 1_024;
+
+/// Raise this process's soft open-file limit to [`OPEN_FILE_LIMIT`], or to the
+/// hard limit when that is lower. Never lowers it.
+#[cfg(unix)]
+pub fn raise_open_file_limit() -> std::io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one rlimit into the live struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let wanted = OPEN_FILE_LIMIT.min(limit.rlim_max);
+    if limit.rlim_cur >= wanted {
+        return Ok(());
+    }
+    limit.rlim_cur = wanted;
+    // SAFETY: setrlimit reads one rlimit from the live struct.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// A one-line count of this process's open descriptors by kind.
 #[cfg(unix)]
 pub(crate) fn descriptor_census() -> String {
