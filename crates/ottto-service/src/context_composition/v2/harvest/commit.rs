@@ -882,7 +882,9 @@ pub(super) fn run_source_inner(
     }
 
     if let Some(target) = target.as_mut() {
-        if !target.names_unknown() {
+        if target.names_unknown() {
+            stats.count("uploads_wait_labels_time", 1);
+        } else {
             upload_other_scopes(
                 run, source, &mut index, &uploaded, target, window, &mut stats,
             );
