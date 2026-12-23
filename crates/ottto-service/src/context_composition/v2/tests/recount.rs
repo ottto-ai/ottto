@@ -1241,3 +1241,46 @@ fn a_late_result_and_compaction_keep_the_same_daily_rows_after_repair() {
     };
     assert_eq!(run(true), run(false));
 }
+
+#[test]
+fn a_missing_folder_keeps_the_refused_day_until_access_returns() {
+    let mut c = Case::new("recount-folder");
+    c.behind();
+    let path = harvest::index_path(&c.env.state, SOURCE);
+    let original = read_index(&c.env.state, SOURCE);
+    let mut blocked = original.clone();
+    blocked.scope_info.clear();
+    checkpoint::write_json(&path, &blocked).unwrap();
+    assert!(c.step().contains(r#"left={"no_folder": 1} tries=0"#));
+    assert_eq!(
+        c.saved()["files"][window_upload::file_key(&c.key)]["behind"],
+        c.first
+    );
+    checkpoint::write_json(&path, &original).unwrap();
+    assert!(c.step().contains("repaired=1"));
+    c.env.cleanup();
+}
+
+#[test]
+fn one_unreadable_manifest_does_not_block_another_repair() {
+    let mut c = Case::new("recount-manifest");
+    c.behind();
+    let mut index = read_index(&c.env.state, SOURCE);
+    let mut pin = index.files[&c.key].clone();
+    let id = pin.scope.replace("broken".into()).unwrap();
+    index
+        .scope_info
+        .insert("broken".into(), index.scope_info[&id].clone());
+    index
+        .window_masks
+        .insert("broken".into(), index.window_masks[&id].clone());
+    index.files.insert("other".into(), pin);
+    checkpoint::write_json(&harvest::index_path(&c.env.state, SOURCE), &index).unwrap();
+    fs::write(scope_path(&c.env.state, SOURCE, "broken"), b"{").unwrap();
+    let other = window_upload::file_key("other");
+    c.change(|j, k| j["files"][&other] = j["files"][k].clone());
+    assert!(c.step().contains("repaired=1"));
+    assert_eq!(c.saved()["files"][&other]["tries"], 0);
+    assert!(c.generation() > c.posted);
+    c.env.cleanup();
+}

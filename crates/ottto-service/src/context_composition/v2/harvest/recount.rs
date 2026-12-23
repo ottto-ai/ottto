@@ -305,7 +305,7 @@ impl Journal {
         self.unread.len() + self.files.values().filter(|e| e.ended.is_none()).count()
     }
 
-    fn close_swapped(&mut self, pass: &Selection) -> Result<(), ()> {
+    fn close_swapped(&mut self, pass: &Selection) {
         let mut closed = Vec::new();
         for (id, entry) in &self.files {
             if let Some(generation) = entry.r#gen
@@ -315,7 +315,7 @@ impl Journal {
                     .files
                     .get(key)
                     .and_then(|pin| pin.scope.as_deref())
-                && swapped(pass.dir, pass.source, scope, key, generation)?
+                && swapped(pass.dir, pass.source, scope, key, generation).unwrap_or(false)
             {
                 closed.push(id.clone());
             }
@@ -323,7 +323,6 @@ impl Journal {
         for key in closed {
             self.close(&key);
         }
-        Ok(())
     }
 
     fn close(&mut self, key: &str) {
@@ -344,14 +343,9 @@ impl Journal {
         }
     }
 
-    fn choose(
-        &mut self,
-        pass: &Selection,
-        binding: Binding,
-        report: &mut Report,
-    ) -> Result<bool, ()> {
+    fn choose(&mut self, pass: &Selection, binding: Binding, report: &mut Report) -> bool {
         let previous = self.files.len();
-        self.close_swapped(pass)?;
+        self.close_swapped(pass);
         let mut changed = self.active.take().is_some() || self.bound.is_none();
         if let Some(old) = &self.bound
             && *old != binding
@@ -371,7 +365,7 @@ impl Journal {
         }
         self.bound = Some(binding);
         if pass.cut.is_none() {
-            return Ok(changed || self.files.len() != previous);
+            return changed || self.files.len() != previous;
         }
         let choosing = self.rule < TYPE_RULES;
         if choosing {
@@ -393,7 +387,9 @@ impl Journal {
                 carry
             });
         }
-        let selected = self.selected.ok_or(())?;
+        let Some(selected) = self.selected else {
+            return changed;
+        };
         let expired = pass.today.saturating_sub(selected) >= MAX_WAIT_DAYS;
         for entry in self.files.values_mut() {
             if expired && entry.ended.is_none() && entry.behind.is_none() {
@@ -410,7 +406,7 @@ impl Journal {
             if !unread.is_empty() {
                 *self.left.entry("waited".into()).or_default() += unread.len() as u64;
             }
-            return Ok(changed);
+            return changed;
         }
         let mut consider = |key: &str, pin: Option<&Pin>| {
             let reason = match pin.map(|pin| pass.skip(pin, selected)) {
@@ -439,7 +435,7 @@ impl Journal {
                 );
             }
         }
-        Ok(changed)
+        changed
     }
 
     fn save_selection(&self, path: &Path, stats: &mut SourceStats) -> Result<(), ()> {
@@ -618,14 +614,8 @@ pub(in crate::context_composition::v2) fn step(
             today,
             cut,
         };
-        let selected = match journal.choose(&pass, binding, &mut report) {
-            Ok(true) => journal.save_selection(&path, &mut report.stats).is_ok(),
-            Ok(false) => true,
-            Err(()) => {
-                report.stats.count("checkpoint_error", 1);
-                false
-            }
-        };
+        let selected = !journal.choose(&pass, binding, &mut report)
+            || journal.save_selection(&path, &mut report.stats).is_ok();
         if selected && journal.files.values().any(|e| e.behind.is_some()) {
             let repairs = Repairs {
                 pins,
@@ -945,9 +935,8 @@ impl Journal {
         };
         self.unmark(entry.ended.replace(reason.into()));
         *self.left.entry(reason.into()).or_default() += 1;
-        // Clearing a refusal after a failed read would give the next stale
-        // answer three fresh tries. Keep the debt until it expires or settles.
-        if reason == "stuck" || entry.tries == 0 {
+        // A temporary refusal must not retire an already acknowledged stale day.
+        if reason == "stuck" {
             entry.behind = None;
         }
         if entry.behind.is_some() || entry.watched(today) {
