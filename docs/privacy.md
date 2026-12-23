@@ -378,20 +378,29 @@ This label transport reuses data already read by the incremental transcript
 scanner. It adds no filesystem polling, process inspection, permission prompt,
 or always-on watcher.
 
-On macOS, the normal running-job check below has one fallback. A detached
-Claude Code or Codex process can still belong to a stopped launchd timer. The provider must mark the run as headless and its live
-process chain must reach launchd without a controlling terminal. This rules
-out interactive sessions in a terminal server the job left running.
-For Codex a bounded `lsof` lookup lists open rollouts for
-the same user. The daemon verifies the unique writer through its writable file
-descriptors. For Claude Code it verifies the unique session registration. Both
-the transcript and its earliest observed activity must start during that process.
-The process and the stopped timer must have the same launchd label and resource
-and jetsam coalition IDs. Unknown formats yield no detached match. This identifies
-the job, including one manually triggered, without determining why it ran.
-A bounded process lookup identifies a single candidate job to check. The
-daemon rechecks the process after checking that job. Process and coalition
-IDs, raw command output and open paths stay local.
+On macOS, if the normal process-tree check finds no owner, a detached Claude
+Code or Codex process can still belong to a launchd timer whose launcher has
+stopped or is still running. The provider must mark the run as headless, and
+its live process chain must reach launchd without a controlling terminal.
+This rules out interactive sessions in a terminal server the job left running.
+For Codex a bounded `lsof` lookup lists open rollouts for the same user, and
+the daemon checks that the sole listed process has the transcript open for
+writing. Before remembering a detached Codex match to a running timer, the
+daemon makes one fresh bounded `lsof` lookup and confirms the same process is
+still the sole listed process and still has the transcript open for writing.
+For Claude Code the daemon verifies the unique session registration. Both the
+transcript and its earliest observed activity must start during that process.
+The process and the timer in the user's GUI domain must have the same launchd
+label and resource and jetsam coalition IDs. A running timer must report one PID
+matching the previously observed launcher, which the daemon confirms is still
+running with the same start time. The helper's live chain must exclude every
+running candidate launcher. For Codex, the matching running launcher also
+requires a complete open-file walk of its process tree.
+A bounded process lookup identifies one candidate job to check, and the daemon
+rechecks the process afterward. Unknown or changed evidence yields no detached
+match. This identifies the job, including one manually triggered, without
+determining why it ran. Process and coalition IDs, raw command output, and open
+paths stay local.
 
 On macOS, external-scheduler attribution may also inventory bounded user
 launchd definitions and the user's crontab. The daemon checks for added or removed
@@ -945,7 +954,24 @@ upload receipts all stay. Turning a source back on resumes from that kept state 
 continues forward: data uploaded before the source was turned off stays on the
 server, so nothing already sent is sent again. One exception: turning Claude off
 (or a grant that no longer names it) deletes the Claude Code memory inventory
-record at once.
+record at once. When another account starts on this Mac without its earlier
+history, the daily context composition upload sends that account only whole UTC
+days after the change. All-time totals of parts and files then cover at most the
+last 30 of those days, and no all-time tool list is sent; daily rows and sessions
+cover up to 92 of them. Each of these uploads first checks that this Mac's
+registration has not changed, and the account too while the session-day counter
+has a current account.
+The context footprint uploads follow the same day, read from the times the
+transcripts record: that account gets only folders Claude Code was used in, and
+Codex sessions started, on a whole UTC day after the change. A folder or session
+whose day is not known, or is later than the day the upload began on by this
+Mac's clock, is left out. Each of these uploads first checks that this Mac's
+registration has not changed, and the signed-in account too when this Mac can
+read the one it saved. The Claude Code memory inventory describes the memory
+folders as they are now, whatever day they were last used, with the repository a
+folder was last linked to when one is known. All of this rests on the start saved
+on this Mac when the account signed in: if that record is lost, the uploads treat
+the account as one that brought its history.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.

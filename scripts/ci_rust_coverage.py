@@ -430,9 +430,16 @@ def read_receipts(folder: Path, sha: str, *, selected: bool) -> tuple[set[str], 
     return executed, catalog
 
 
-def verify(selected: Path, linux: Path, sha: str, full: Path | None = None) -> None:
-    mac_run, mac_catalog = read_receipts(selected, sha, selected=True)
+def verify(selected: Path | None, linux: Path, sha: str, full: Path | None = None) -> None:
     linux_run, _ = read_receipts(linux, sha, selected=False)
+    if selected is None:
+        # A queue entry with no macOS code: mac-main.yml compares the two
+        # platforms after the merge.
+        if full is not None:
+            raise CoverageError("a full Mac receipt needs the selected Mac receipt")
+        print(f"Rust coverage verified on Ubuntu only: {len(linux_run)} IDs")
+        return
+    mac_run, mac_catalog = read_receipts(selected, sha, selected=True)
     if full is not None:
         mac_full, _ = read_receipts(full, sha, selected=False)
         compare_sets("full Mac execution vs Mac discovery", mac_catalog, mac_full)
@@ -455,7 +462,7 @@ def verify(selected: Path, linux: Path, sha: str, full: Path | None = None) -> N
 
 
 def require_children(mode: str, macos: str, ubuntu: str, baseline: str) -> None:
-    expected = ("success", "success" if mode != "full" else "skipped",
+    expected = ("success" if mode != "linux" else "skipped", "success" if mode != "full" else "skipped",
                 "success" if mode == "compare" else "skipped")
     for label, actual, wanted in zip(("macOS", "Ubuntu", "full Mac baseline"), (macos, ubuntu, baseline), expected):
         if actual != wanted:
@@ -471,7 +478,7 @@ def main() -> int:
     runner.add_argument("executable")
     runner.add_argument("test_args", nargs=argparse.REMAINDER)
     children = commands.add_parser("children")
-    children.add_argument("mode", choices=("full", "split", "compare"))
+    children.add_argument("mode", choices=("full", "split", "linux", "compare"))
     children.add_argument("macos")
     children.add_argument("ubuntu")
     children.add_argument("baseline")
@@ -482,7 +489,7 @@ def main() -> int:
     connector_input.add_argument("--log", type=Path)
     verify_command = commands.add_parser("verify")
     verify_command.add_argument("--sha", required=True)
-    verify_command.add_argument("--mac", type=Path, required=True)
+    verify_command.add_argument("--mac", type=Path)
     verify_command.add_argument("--ubuntu", type=Path, required=True)
     verify_command.add_argument("--full-mac", type=Path)
     args = parser.parse_args()

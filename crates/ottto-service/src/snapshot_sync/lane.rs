@@ -105,14 +105,12 @@ pub fn spawn_local_snapshot_sync(daemon: LocalDaemon) -> Result<()> {
                         crate::snapshot_watcher::request_listing_all(
                             crate::snapshot_watcher::ListingTrigger::Watcher,
                         );
-                        watcher = crate::snapshot_watcher::watch_snapshot_roots(roots)
-                            .inspect_err(|error| {
-                                eprintln!(
-                                    "local snapshot sync: filesystem watch re-create failed: {}",
-                                    safe_error(error)
-                                );
-                            })
-                            .ok();
+                        if let Err(error) = crate::snapshot_watcher::replace(&mut watcher, roots) {
+                            eprintln!(
+                                "local snapshot sync: filesystem watch re-create failed: {}",
+                                safe_error(&error)
+                            );
+                        }
                     }
                 }
                 // The walk gate idles only roots a live, current watcher hints.

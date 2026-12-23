@@ -384,6 +384,16 @@ class MacBatchTests(unittest.TestCase):
                 self.assertIn(f"{mb.RUST_CHECK}: {aggregate}", out)
                 self.assertIn(f"#3 {verdict} (", out)
 
+        # A queue run that skipped the Mac says nothing about macOS.
+        run.update(conclusion="success", jobs=[
+            {**native, "conclusion": "skipped", "steps": []},
+            {"name": mb.RUST_CHECK, "conclusion": "success", "databaseId": 20},
+            {"name": mb.UBUNTU_JOB, "conclusion": "success", "databaseId": 21}])
+        rc, out, _ = self.run_main(["report", "--run", "5"], run=run, job_log="")
+        self.assertEqual(rc, 5, out)
+        self.assertIn("macOS job skipped", out)
+        self.assertNotIn("failed before Runtime tests", out)
+
     def test_attribution_tiers(self):
         r = mb.Runner(str(self.repo.work))
         changes = {

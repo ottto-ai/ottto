@@ -54,15 +54,15 @@ libc = "0.2"
 # receive custom credential headers verbatim. Both caps are needed: the
 # release_* features take precedence in release builds.
 log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
-notify = "8"
-notify-debouncer-full = "0.6"
+notify = "9"
+notify-debouncer-full = "0.8"
 plist = "1"
 prost = "0.14"
 security-framework = "3.7"
 security-framework-sys = "2.17"
-# 0.41.1 bundles SQLite 3.54.1 (libsqlite3-sys 0.39.1), which fixes
-# RUSTSEC-2026-0459 and keeps the 3.51.3 WAL-reset fix.
-rusqlite = { version = "=0.43.0", features = ["bundled", "fallible_uint"] }
+# 0.44.0 bundles SQLite 3.55.0 (libsqlite3-sys 0.41.0). Stay at 3.54.1 or
+# later: it fixes RUSTSEC-2026-0459 and keeps the 3.51.3 WAL-reset fix.
+rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 rustls = { version = "0.23.19", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

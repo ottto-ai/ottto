@@ -1404,6 +1404,39 @@ counts, with no paths or values:
   folder.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
+- `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,
+  `footprint_start_day` (this cycle): what the start saved for the signed-in
+  account did to this upload. `footprint_sent` is the uploads made, the same
+  number as `uploaded`: one per repository, or per folder when no repository
+  is found for it.
+  `footprint_left_no_day` is the working folders in the list that were left
+  out because no day kept for them is one this account takes (0 when no
+  start is saved); several of them can belong to one repository.
+  `footprint_start_unclear` is 1 when a start was saved but cannot be read,
+  is not this account's, or has no first day that is a date, so nothing
+  goes; otherwise 0. With an unclear start `footprint_left_no_day` stays 0:
+  everything is left out, and this field says so once.
+  `footprint_start_day` is the first UTC day that goes; it is absent when no
+  start is saved and when the start is unclear. On the day of the start
+  itself it is the next day, and everything is still left out.
+  The Codex line `codex_session_start_harvest_metrics` carries the same four
+  as `codex_prelude_sent` (uploads made), `codex_prelude_left_no_day`
+  (session starts left out), `codex_prelude_start_unclear` and
+  `codex_prelude_start_day`. Each app's daily context line
+  `context_composition_v2_metrics` ends with the same four as `upload_sent`
+  (the same number as `uploaded`), `upload_left_no_day`,
+  `upload_start_unclear` and `upload_start_day`, counted per repository, or
+  per folder when no repository is found for it, so two folders that resolve
+  to one repository count once. There a folder left out is counted only in
+  the passes where it is due to be looked at (at first, when what is kept
+  for it or a setting that shapes the upload changes, about weekly, and
+  again after a receipt that could not be saved), not in every pass, and
+  it stays 0 in a pass that has no upload target. For an account that
+  started without its earlier history, on the day of the sign-in itself the
+  daily line shows the start day ahead and counts nothing; folders are
+  counted from the first day on.
+  The two footprint lines count from the first pass. Counts and that one
+  date only.
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and
   their charged RAM (cwd allocations plus a fixed per-file slot), capped at
   4 MiB with at most 8 cwds per file.
@@ -2246,8 +2279,11 @@ affects money.
 `usage_iteration_model_differs` in `process_retained_cache_lifecycle_totals`
 counts each Claude usage line with a `usage.iterations[]` entry whose `model`
 differs from the line's model (a refusal fallback's declined first attempt, which
-is billed at the line's model); rereads count again. It is a cumulative
-saturating process total with no path or session id, and it never affects money.
+is billed at the line's model); rereads count again. An advisor iteration
+(`"type": "advisor_message"`) is not counted: the advisor tool's sub-inference is
+priced under its own model, on a row with no request of its own. It is a
+cumulative saturating process total with no path or session id, and it never
+affects money.
 
 ## Claude usage keys the parser does not read
 

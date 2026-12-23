@@ -281,6 +281,7 @@ fn claude_layout() -> String {
         // Stored in the opening-settings fact (v2, v3), never in a head.
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I entrypoint_inherited: Option<bool>;", "")
         // Stored in the Codex prelude fact (v2), never in a head.
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
@@ -307,6 +308,7 @@ fn codex_layout() -> String {
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I entrypoint_inherited: Option<bool>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
 }
@@ -378,7 +380,7 @@ fn pi_layout() -> String {
     String::shape(&mut s); // Hourly bucket key.
     UsageBucketState::shape(&mut s);
     s.push(&format!("fact-version={}", super::super::FACT_VERSION));
-    for fact in super::super::FACTS {
+    for &fact in crate::snapshots::SnapshotSource::Pi.session_facts() {
         s.push(&format!("fact-kind={}", fact as u64));
     }
     // Live markers and fact-only fields store no bytes in any head.
@@ -387,6 +389,7 @@ fn pi_layout() -> String {
         .replace("I claude_desktop_scheduled_task_id: Option<String>;", "")
         .replace("I mcp_schemas: Option<u64>;", "")
         .replace("I start_media_blocks: u64;", "")
+        .replace("I entrypoint_inherited: Option<bool>;", "")
         .replace("I codex_sealed_start: Option<SealedCodexStart>;", "")
         .replace("I codex_tokens: CodexStartTokens;", "")
 }
