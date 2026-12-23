@@ -430,7 +430,7 @@ fn save_kept(mut ack: UploadAck, path: &Path, disk: &mut OnDisk) -> AckWrite {
 
 /// Hash of everything an upload is built from (not the commit generations),
 /// written straight into the hash. The same value as `sha256_hex` over the
-/// stored totals, the scope info, the labels setting and a start date.
+/// stored totals, the scope info and the labels setting.
 fn state_sha(
     scope: &Scope,
     labels_enabled: bool,

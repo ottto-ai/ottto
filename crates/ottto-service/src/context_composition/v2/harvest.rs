@@ -798,7 +798,7 @@ pub(super) fn run_for_device(
     let history = worktrees.history.then_some(&backfill);
     let account = ottto_core::FileAccountStore::default().load().ok();
     let user = account.and_then(|account| account.user).map(|user| user.id);
-    let start = saved_start(&backfill, user.as_deref(), now);
+    let start = saved_start(&backfill, user.as_deref());
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
@@ -899,13 +899,11 @@ pub(super) fn run_for_device(
             policy: rules.policy,
             details_enabled,
             names_withheld: rules.names_withheld,
-            start: start.map(|(_, first)| first),
+            start,
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
-        let cutoff = history
-            .and_then(|state| history_cutoff(state, &namespace, snapshot_source))
-            .map(|since| start.map_or(since, |(at, _)| since.max(at)));
+        let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
         let mut stats = run_source(&mut run, source, &roots, target, cutoff);
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);
@@ -1388,27 +1386,28 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // One run.
 // -------------------------------------------------------------------------
 
-/// Where this account starts, when another one used this Mac before and its
-/// history stays behind: the saved time and the first whole day after it. The
-/// day itself cannot be split. A start that was saved but cannot be read, or
-/// was not saved for `user` (the signed-in one), is `Day::MAX`, which no day
-/// reaches.
+/// The first day this account takes, when another one used this Mac before
+/// and its history stays behind: the first whole UTC day after the saved time.
+/// The day itself cannot be split. A start that was saved but cannot be read,
+/// or was not saved for `user` (the signed-in one), is `Day::MAX`, which no day
+/// reaches. This narrows uploads only: what is read and kept here is the same.
 pub(super) fn saved_start(
     state: &crate::backfill::BackfillState,
     user: Option<&str>,
-    now: OffsetDateTime,
-) -> Option<(Stamp, Day)> {
+) -> Option<Day> {
     let saved = state.backfill_cutoff_at.as_deref();
-    if saved.is_none() && !state.prior_history_unverified {
+    let owner = state.backfill_cutoff_user_id.as_deref();
+    // An owner or destination without a time is what is left of a start.
+    let traces = owner.is_some() || state.backfill_cutoff_destination_namespace.is_some();
+    if saved.is_none() && !traces && !state.prior_history_unverified {
         return None;
     }
-    let own = user.is_some() && state.backfill_cutoff_user_id.as_deref() == user;
     let known = saved
-        .filter(|_| own)
+        .filter(|_| user.is_some() && owner == user)
         .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
-    let at = known.unwrap_or(now).to_offset(time::UtcOffset::UTC);
-    let first = known.map_or(Day::MAX, |_| day_of(at.date()) + 1);
-    Some(((at.unix_timestamp(), at.nanosecond()), first))
+    Some(known.map_or(Day::MAX, |at| {
+        day_of(at.to_offset(time::UtcOffset::UTC).date()) + 1
+    }))
 }
 
 pub(super) struct Run<'a> {

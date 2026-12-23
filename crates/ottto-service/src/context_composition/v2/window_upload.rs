@@ -854,8 +854,9 @@ impl Gate {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
             // A start that cannot be read: the day after this counter first
             // saw the account, or nothing. Without a current account that
-            // time is still the earlier one's.
-            if target.start == Some(super::aggregate::Day::MAX) && gate.counting() {
+            // time is still the earlier one's, and a lost one reads as zero.
+            let seen = gate.counting() && gate.since_nanos > 0;
+            if target.start == Some(super::aggregate::Day::MAX) && seen {
                 let since = OffsetDateTime::from_unix_timestamp_nanos(gate.since_nanos.into());
                 target.start = since
                     .ok()
@@ -2056,6 +2057,9 @@ fn admit<T>(
     // An unreadable record permits nothing. A missing one is for `permitted`.
     let install = install_path(&run.state_dir, source.label());
     let saved = read_json::<InstallRecord>(&install).ok()?;
+    if saved.is_none() && !absent(&install) {
+        return None;
+    }
     let path = admission_path(&run.state_dir).ok()?;
     let (handle, false) = admission(&path).ok()? else {
         return None;
