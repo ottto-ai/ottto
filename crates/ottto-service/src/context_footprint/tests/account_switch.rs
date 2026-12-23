@@ -342,13 +342,16 @@ const APPS: [(&str, Folders); 2] = [("claude", claude_folders), ("codex", codex_
 /// "nothing went because the start is unclear": it counts what went and what
 /// the saved start left out (folders for Claude Code, session starts for
 /// Codex, where one folder was used in two sessions), and names the first
-/// day that goes. An unclear start, and no start, name no day.
+/// day that goes. An unclear start, and no start, name no day; an unclear
+/// start leaves everything out and says so in its own field, with a count
+/// of 0.
 #[test]
 #[serial_test::serial]
 fn a_pass_log_line_counts_what_a_saved_start_left_out() {
     type Setup = fn(&Mac) -> LocalDeviceBinding;
-    type Start = fn(&Mac) -> String;
-    let cases: [(&str, Setup, [usize; 2], Start); 3] = [
+    // What the line says after `x_sent=2 `.
+    type Line = fn(&Mac, usize) -> String;
+    let cases: [(&str, Setup, [usize; 2], Line); 3] = [
         (
             "start fresh",
             |mac| {
@@ -356,7 +359,10 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
                 mac.sign_in("b", Some(mac.noon(-4)))
             },
             [6, 7],
-            |mac| format!("x_start_unclear=0 x_start_day={}", mac.noon(-3).date()),
+            |mac, left| {
+                let first = mac.noon(-3).date();
+                format!("x_left_no_day={left} x_start_unclear=0 x_start_day={first}")
+            },
         ),
         (
             "bring past usage",
@@ -365,7 +371,7 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
                 mac.sign_in("b", None)
             },
             [0, 0],
-            |_| "x_start_unclear=0".to_string(),
+            |_, _| "x_left_no_day=0 x_start_unclear=0".to_string(),
         ),
         (
             "a start that cannot be read",
@@ -376,10 +382,10 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
                 device
             },
             [9, 10],
-            |_| "x_start_unclear=1".to_string(),
+            |_, _| "x_left_no_day=0 x_start_unclear=1".to_string(),
         ),
     ];
-    for (case, setup, expected, start) in cases {
+    for (case, setup, expected, line) in cases {
         for ((app, taken), expected) in APPS.into_iter().zip(expected) {
             let mac = Mac::new("log");
             let device = setup(&mac);
@@ -389,7 +395,7 @@ fn a_pass_log_line_counts_what_a_saved_start_left_out() {
             assert_eq!(left, expected, "{app}: {case}");
             assert_eq!(
                 account.log_fields("x", 2, left),
-                format!("x_sent=2 x_left_no_day={left} {}", start(&mac)),
+                format!("x_sent=2 {}", line(&mac, left)),
                 "{app}: {case}"
             );
         }
