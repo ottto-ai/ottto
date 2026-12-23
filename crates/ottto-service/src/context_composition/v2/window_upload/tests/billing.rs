@@ -1,0 +1,252 @@
+//! The same transcript lines through ordinary units and billed item counts.
+use super::*;
+use crate::context_composition::v2::{checkpoint::CopiedMode, claude, codex, replay::ReplayWatch};
+use crate::snapshots::claude_request_money::e2::cache_oracle as money;
+
+const SESSION: &str = "0199f7a0-0000-7000-8000-00000000c0de";
+const POST: &str = "2026-10-18T10:00:00Z";
+
+struct Case {
+    name: &'static str,
+    source: Source,
+    lines: Vec<Value>,
+}
+
+fn assistant(id: &str, time: &str, read: u64, write: u64, output: u64) -> Value {
+    let mut line = money::change(0);
+    line["timestamp"] = json!(format!("2026-08-02T{time}Z"));
+    line["requestId"] = json!(id);
+    line["message"] = json!({"id":id,"model":"claude-haiku-4-5","stop_reason":"end_turn",
+        "usage":{"input_tokens":0,"cache_read_input_tokens":read,
+            "cache_creation_input_tokens":write,"output_tokens":output}});
+    line
+}
+
+fn cases() -> Vec<Case> {
+    let a = assistant("a", "10:00:00", 0, 100, 5);
+    let b = assistant("b", "10:00:10", 100, 10, 3);
+    let mut same = b.clone();
+    same["message"]["id"] = json!("a");
+    let tool = json!({"type":"user","timestamp":"2026-08-02T10:00:01Z",
+        "message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"ok"}]}});
+    let start = assistant("a", "10:00:00", 0, 100, 0);
+    let mut first = assistant("a", "10:00:00", 0, 100, 100);
+    first["message"]["stop_reason"] = Value::Null;
+    first["message"]["content"] = json!([{"type":"text","text":"a short answer"}]);
+    let mut last = assistant("a", "10:00:01", 0, 100, 100);
+    last["message"]["usage"]["reasoning_output_tokens"] = json!(60);
+    let mut down = first.clone();
+    down["message"]["usage"]["reasoning_output_tokens"] = json!(60);
+    let mut midnight = assistant("a", "23:59:58", 0, 100, 9);
+    midnight["message"]["stop_reason"] = Value::Null;
+    let mut next = assistant("a", "00:00:02", 0, 100, 9);
+    next["timestamp"] = json!("2026-08-03T00:00:02Z");
+    let mut replay = vec![a.clone(), b.clone(), assistant("c", "12:00:00", 110, 0, 1)];
+    for _ in 0..12 {
+        replay.extend([a.clone(), b.clone()]);
+    }
+    let claude = |name, lines| Case {
+        name,
+        source: Source::Claude,
+        lines,
+    };
+    let mut cases = vec![
+        claude(
+            "order",
+            vec![
+                start.clone(),
+                tool,
+                assistant("b", "10:00:10", 100, 20, 0),
+                start,
+                assistant("c", "10:00:20", 120, 0, 0),
+            ],
+        ),
+        claude("repeat", vec![a.clone(), b, a.clone()]),
+        claude("pair", vec![a.clone(), same]),
+        claude(
+            "user clock",
+            vec![
+                a.clone(),
+                json!({"type":"user","timestamp":"2026-08-02T12:00:00Z"}),
+                assistant("b", "10:30:00", 100, 10, 3),
+            ],
+        ),
+        claude(
+            "older",
+            vec![
+                assistant("a", "12:00:00", 0, 100, 5),
+                assistant("b", "11:00:00", 100, 10, 3),
+            ],
+        ),
+        claude("late", vec![first, last]),
+        claude(
+            "decrease",
+            vec![down, assistant("a", "10:00:01", 0, 100, 100)],
+        ),
+        claude(
+            "synthetic",
+            vec![
+                a.clone(),
+                json!({"type":"assistant","message":{"model":"<synthetic>","id":"s"}}),
+                a,
+            ],
+        ),
+        claude("midnight", vec![midnight, next]),
+        claude(
+            "birth",
+            vec![
+                assistant("x", "07:00:00", 0, 100, 5),
+                assistant("y", "07:00:29.900", 100, 10, 3),
+                assistant("z", "07:00:31.500", 110, 1, 1),
+            ],
+        ),
+        claude("long replay", replay),
+    ];
+    cases.extend(codex_cases());
+    cases
+}
+
+fn codex_cases() -> Vec<Case> {
+    let event =
+        |kind| json!({"timestamp":POST,"type":"event_msg","payload":{"type":kind,"turn_id":"1"}});
+    let native = |id, input, cached, output, reasoning, total_in, total_out, total_thinking| {
+        let tokens = |i: u64, o: u64, t| {
+            json!({"input_tokens":i,"cached_input_tokens":cached,
+            "output_tokens":o,"reasoning_output_tokens":t,"total_tokens":i+o})
+        };
+        json!({"timestamp":POST,"type":"token_usage_record","payload":{"thread_id":SESSION,
+            "turn_id":"1","response_id":id,"usage":tokens(input,output,reasoning),
+            "thread_token_usage":tokens(total_in,total_out,total_thinking)}})
+    };
+    let one = native("a", 226675, 225408, 1143, 399, 226675, 1143, 399);
+    let mut compact = native("b", 50000, 0, 9000, 0, 276675, 10143, 399);
+    let mut last = native("c", 228308, 0, 782, 201, 504983, 10925, 600);
+    for line in [&mut compact, &mut last] {
+        line["payload"]["thread_token_usage"]["cached_input_tokens"] = json!(225408);
+    }
+    let mut other = one.clone();
+    other["payload"]["thread_id"] = json!("other");
+    let mut missing = one.clone();
+    missing["payload"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reasoning_output_tokens");
+    let mut outside = one.clone();
+    outside["payload"]["turn_id"] = json!("2");
+    let codex = |name, records: Vec<Value>| {
+        let mut lines = vec![
+            json!({"timestamp":POST,"type":"session_meta","payload":{"id":SESSION,"timestamp":POST,"source":"cli"}}),
+            event("task_started"),
+            json!({"timestamp":POST,"type":"turn_context","payload":{"turn_id":"1","model":"gpt-5.6-sol"}}),
+        ];
+        lines.extend(records);
+        Case {
+            name,
+            source: Source::Codex,
+            lines,
+        }
+    };
+    let mut inside = codex("inside", vec![one.clone()]);
+    inside.lines.remove(1);
+    vec![
+        codex(
+            "restated",
+            vec![one.clone(), compact.clone(), compact, last],
+        ),
+        codex("thread", vec![other]),
+        codex("missing", vec![missing]),
+        codex("outside", vec![outside]),
+        codex(
+            "closed",
+            vec![event("task_complete"), event("task_started"), one],
+        ),
+        codex(
+            "overlap",
+            vec![
+                native("a", 200000, 0, 0, 0, 200000, 0, 0),
+                native("b", 300000, 0, 0, 0, 400000, 0, 0),
+            ],
+        ),
+        inside,
+    ]
+}
+
+fn read(case: &Case, cuts: bool) -> Record {
+    let (mut index, mut state) = enabled();
+    state.session = SESSION.into();
+    state.copied = CopiedMode::Own;
+    state.counts[0].generation = 1;
+    index
+        .gate
+        .latest
+        .insert("a".into(), 21000 * 86_400_000_000_000);
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, None, 1, 100)
+        .unwrap();
+    with_sink(|out| {
+        let mut bytes = Vec::new();
+        for line in &case.lines {
+            let line = line.to_string();
+            match case.source {
+                Source::Claude => claude::handle_line(out, &mut state, line.as_bytes()),
+                Source::Codex => codex::handle_line(out, &mut state, line.as_bytes()),
+            }
+            if cuts {
+                bytes.extend_from_slice(line.as_bytes());
+                bytes.push(b'\n');
+                let offset = bytes.len() as u64;
+                state = save(&mut state, offset, offset);
+                index
+                    .begin_counts(
+                        &mut state,
+                        Mode::Forward,
+                        offset,
+                        offset + 1,
+                        None,
+                        offset + 1,
+                        100,
+                    )
+                    .unwrap();
+                let start = bytes.len().saturating_sub(4096);
+                out.replay = ReplayWatch::from_tail(&bytes[start..], start == 0);
+            }
+        }
+        assert_eq!(out.stats.bad_lines, 0);
+    });
+    finish(&mut state.counts, 100, true);
+    state.counts.remove(0)
+}
+
+#[test]
+fn ordinary_unit_bytes() {
+    let mut hashes = Vec::new();
+    for case in cases() {
+        let record = read(&case, false);
+        let mut bytes = Vec::new();
+        for (_, day) in record.units.values() {
+            if day.head == [0; 9] && day.windows.is_empty() && day.tools.is_empty() {
+                continue;
+            }
+            let mut receipt = Receipt {
+                revision: 1,
+                claude: matches!(case.source, Source::Claude),
+                ..Default::default()
+            };
+            receipt.freeze(&record, day, KEY, &info()).unwrap();
+            for piece in receipt.frozen {
+                bytes.extend_from_slice(piece.get().as_bytes());
+            }
+        }
+        assert!(!bytes.is_empty(), "{}", case.name);
+        hashes.push((case.name, crate::hex::sha256_lower(&bytes)));
+    }
+    // Capture these hashes on the unchanged counter before changing the rules.
+    let expected: &[(&str, &str)] = &[];
+    assert_eq!(
+        hashes
+            .iter()
+            .map(|(name, hash)| (*name, hash.as_str()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+}

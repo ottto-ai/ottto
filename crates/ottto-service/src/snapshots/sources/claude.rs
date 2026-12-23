@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(in crate::snapshots) mod account;
+pub(crate) mod billed_line;
 pub(in crate::snapshots) mod census;
 pub(crate) mod context_file_birth;
 pub(in crate::snapshots) mod context_posture;
