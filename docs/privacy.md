@@ -945,12 +945,13 @@ days after the change. All-time totals of parts and files then cover at most the
 last 30 of those days, and no all-time tool list is sent; daily rows and sessions
 cover up to 92 of them. Each of these uploads first checks that the account has
 not changed.
-The context footprint uploads follow the same day: that account gets only
-folders Claude Code was used in, and Codex sessions started, on a whole UTC day
-after the change, a folder or session whose day is not known is left out, and
-each of these uploads first checks that the account and this Mac's connection
-have not changed. The Claude Code memory inventory describes the memory folders
-as they are now, whatever day they were last used.
+The context footprint uploads follow the same day, read from the times the
+transcripts record: that account gets only folders Claude Code was used in, and
+Codex sessions started, on a whole UTC day after the change, a folder or session
+whose day is not known is left out, and each of these uploads first checks that
+the account and this Mac's connection have not changed. The Claude Code memory
+inventory describes the memory folders as they are now, whatever day they were
+last used, each with the repository it was last linked to.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.

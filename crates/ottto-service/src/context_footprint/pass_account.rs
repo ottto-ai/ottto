@@ -8,6 +8,7 @@
 
 use ottto_core::LocalDeviceBinding;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 /// A UTC day as its Julian day number.
@@ -16,7 +17,8 @@ pub(crate) type UtcDay = i32;
 /// The UTC day of an RFC 3339 time, as transcript lines carry it.
 pub(crate) fn utc_day(stamp: &str) -> Option<UtcDay> {
     let at = OffsetDateTime::parse(stamp, &Rfc3339).ok()?;
-    Some(at.to_offset(UtcOffset::UTC).date().to_julian_day())
+    // A time whose UTC date is out of range has no known day.
+    Some(at.checked_to_offset(UtcOffset::UTC)?.date().to_julian_day())
 }
 
 /// The UTC day of a time in unix seconds.
@@ -36,6 +38,9 @@ pub(crate) struct PassAccount {
     /// but cannot be read, or was saved for another user, is a day that no
     /// use reaches.
     first_day: Option<UtcDay>,
+    /// Set by the first check that fails: the pass sends nothing after it,
+    /// even if the files say the same again later.
+    left: AtomicBool,
 }
 
 impl PassAccount {
@@ -53,6 +58,7 @@ impl PassAccount {
             device: device.clone(),
             signed_in,
             first_day,
+            left: AtomicBool::new(false),
         }
     }
 
@@ -67,7 +73,8 @@ impl PassAccount {
 
     /// Read right before each send: the device file and the account file
     /// still say what the pass began with, and no identity change (logout,
-    /// registration, claim) is in progress.
+    /// registration, claim) is in progress. Once false, false for the rest
+    /// of the pass.
     pub(crate) fn still_signed_in(&self) -> bool {
         self.still_signed_in_and(|| true)
     }
@@ -75,16 +82,21 @@ impl PassAccount {
     /// As [`Self::still_signed_in`], with the caller's own `reads` made before
     /// the identity reservation is read.
     pub(crate) fn still_signed_in_and(&self, reads: impl FnOnce() -> bool) -> bool {
-        super::memory_inventory_admitted_after(|| {
-            ottto_core::FileDeviceStore::default()
-                .load()
-                .ok()
-                .flatten()
-                .as_ref()
-                == Some(&self.device)
-                && signed_in() == self.signed_in
-                && reads()
-        })
+        let still = !self.left.load(Ordering::Acquire)
+            && super::memory_inventory_admitted_after(|| {
+                ottto_core::FileDeviceStore::default()
+                    .load()
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(&self.device)
+                    && signed_in() == self.signed_in
+                    && reads()
+            });
+        if !still {
+            self.left.store(true, Ordering::Release);
+        }
+        still
     }
 }
 

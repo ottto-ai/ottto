@@ -37,6 +37,9 @@ impl Drop for EnvGuard {
 /// One Mac's support folder, as the account, device and start files name it.
 struct Mac {
     support: test_scratch::ScratchDir,
+    /// Midnight UTC of the day the case began: every time in it counts from
+    /// here, so a case that runs across midnight keeps its days.
+    today: OffsetDateTime,
     _env: EnvGuard,
 }
 
@@ -44,11 +47,20 @@ impl Mac {
     fn new(name: &str) -> Self {
         let support = test_scratch::ScratchDir::new(&format!("footprint-switch-{name}"));
         let _env = EnvGuard::set("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support);
-        Self { support, _env }
+        Self {
+            support,
+            today: OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT),
+            _env,
+        }
     }
 
-    /// The account and device files a finished sign-in of `user` leaves.
-    fn files_of(&self, user: &str) -> LocalDeviceBinding {
+    /// Noon UTC, `days` from the day the case began.
+    fn noon(&self, days: i64) -> OffsetDateTime {
+        self.today + time::Duration::days(days) + time::Duration::hours(12)
+    }
+
+    /// The account file of `user` in `organization`.
+    fn account_file(&self, user: &str, organization: &str) {
         ottto_core::FileAccountStore::default()
             .save(&LocalAccountBinding {
                 state: LocalAccountState::Connected,
@@ -58,7 +70,7 @@ impl Mac {
                     display_name: None,
                 }),
                 organization: Some(LocalAccountOrganization {
-                    id: "org".to_string(),
+                    id: organization.to_string(),
                     name: "Example".to_string(),
                 }),
                 connected_at: None,
@@ -67,8 +79,12 @@ impl Mac {
                 can_reconnect: None,
             })
             .unwrap();
+    }
+
+    /// The device file of the connection `id`.
+    fn device_file(&self, id: &str) -> LocalDeviceBinding {
         let device = LocalDeviceBinding {
-            device_id: format!("device-{user}"),
+            device_id: id.to_string(),
             machine_id: Some("otm_test".to_string()),
             sources: vec!["claude_code".to_string(), "codex".to_string()],
         };
@@ -76,6 +92,12 @@ impl Mac {
             .save(&device)
             .unwrap();
         device
+    }
+
+    /// The account and device files a finished sign-in of `user` leaves.
+    fn files_of(&self, user: &str) -> LocalDeviceBinding {
+        self.account_file(user, "org");
+        self.device_file(&format!("device-{user}"))
     }
 
     /// `user` signs in. `start` is its answer to the account question, saved
@@ -99,17 +121,13 @@ impl Mac {
     }
 }
 
-/// Noon UTC, `days` from today.
-fn noon(days: i64) -> OffsetDateTime {
-    OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT)
-        + time::Duration::days(days)
-        + time::Duration::hours(12)
-}
-
-/// The folders used on this Mac, each with the times of its uses in order.
-/// `None` is a use whose time was not recorded.
-fn uses() -> Vec<(&'static str, Vec<Option<OffsetDateTime>>)> {
-    let at = |days: i64, hours: i64| Some(noon(days) + time::Duration::hours(hours));
+/// The folders used on this Mac, each with the recorded times of its uses in
+/// order. `None` is a use whose time was not recorded.
+fn uses(mac: &Mac) -> Vec<(&'static str, Vec<Option<String>>)> {
+    let at = |days: i64, hours: i64| {
+        let at = mac.noon(days) + time::Duration::hours(hours);
+        Some(at.format(&Rfc3339).unwrap())
+    };
     vec![
         ("before", vec![at(-6, 0)]),
         // After the start time of day -4, but on that same UTC day.
@@ -118,11 +136,16 @@ fn uses() -> Vec<(&'static str, Vec<Option<OffsetDateTime>>)> {
         ("again", vec![at(-1, 0)]),
         ("returned", vec![at(-6, 0), at(-1, 0)]),
         ("undated", vec![None]),
+        // A recorded time whose UTC date is past the last one a date holds.
+        (
+            "no-utc-date",
+            vec![Some("9999-12-31T23:59:59-01:00".to_string())],
+        ),
     ]
 }
 
-fn folders(root: &Path) -> Vec<(PathBuf, Vec<Option<OffsetDateTime>>)> {
-    uses()
+fn folders(mac: &Mac, root: &Path) -> Vec<(PathBuf, Vec<Option<String>>)> {
+    uses(mac)
         .into_iter()
         .map(|(name, times)| {
             let dir = root.join(name);
@@ -142,18 +165,18 @@ fn names(paths: impl IntoIterator<Item = PathBuf>) -> BTreeSet<String> {
 /// Claude Code: every use is a transcript line read by snapshot sync, the
 /// first as a whole-file read and each later one as added lines. Answers the
 /// folders one pass of `account` reads.
-fn claude_folders(root: &Path, account: &PassAccount) -> BTreeSet<String> {
+fn claude_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<String> {
     let transcripts = root.join("transcripts");
     fs::create_dir_all(&transcripts).unwrap();
     let projection = Arc::new(CwdProjection::default());
     let now = SystemTime::now();
-    for (index, (dir, times)) in folders(root).into_iter().enumerate() {
+    for (index, (dir, times)) in folders(mac, root).into_iter().enumerate() {
         let path = transcripts.join(format!("session-{index}.jsonl"));
         fs::write(&path, "").unwrap();
         for (read, at) in times.into_iter().enumerate() {
             let mut line = json!({"type": "user", "cwd": dir});
             if let Some(at) = at {
-                line["timestamp"] = json!(at.format(&Rfc3339).unwrap());
+                line["timestamp"] = json!(at);
             }
             let mode = if read == 0 {
                 DeliveryMode::Full
@@ -176,14 +199,10 @@ fn claude_folders(root: &Path, account: &PassAccount) -> BTreeSet<String> {
 }
 
 /// Codex: every use is a fresh session start.
-fn codex_folders(root: &Path, account: &PassAccount) -> BTreeSet<String> {
-    let starts: Vec<(PathBuf, Option<String>)> = folders(root)
+fn codex_folders(mac: &Mac, root: &Path, account: &PassAccount) -> BTreeSet<String> {
+    let starts: Vec<(PathBuf, Option<String>)> = folders(mac, root)
         .into_iter()
-        .flat_map(|(dir, times)| {
-            times
-                .into_iter()
-                .map(move |at| (dir.clone(), at.map(|at| at.format(&Rfc3339).unwrap())))
-        })
+        .flat_map(|(dir, times)| times.into_iter().map(move |at| (dir.clone(), at)))
         .collect();
     names(crate::codex_prelude_footprint::tests::folders_taken(
         &starts, account,
@@ -205,7 +224,7 @@ fn a_saved_start_decides_which_recent_folders_are_uploaded() {
             "start fresh",
             |mac| {
                 mac.sign_in("a", None);
-                mac.sign_in("b", Some(noon(-4)))
+                mac.sign_in("b", Some(mac.noon(-4)))
             },
             &["after", "again", "returned"],
         ),
@@ -219,6 +238,7 @@ fn a_saved_start_decides_which_recent_folders_are_uploaded() {
                 "after",
                 "again",
                 "before",
+                "no-utc-date",
                 "returned",
                 "switch-day",
                 "undated",
@@ -228,8 +248,8 @@ fn a_saved_start_decides_which_recent_folders_are_uploaded() {
             "switch back to the first account",
             |mac| {
                 mac.sign_in("a", None);
-                mac.sign_in("b", Some(noon(-4)));
-                mac.sign_in("a", Some(noon(-2)))
+                mac.sign_in("b", Some(mac.noon(-4)));
+                mac.sign_in("a", Some(mac.noon(-2)))
             },
             &["again", "returned"],
         ),
@@ -237,7 +257,7 @@ fn a_saved_start_decides_which_recent_folders_are_uploaded() {
             "a start saved for another user",
             |mac| {
                 mac.sign_in("a", None);
-                mac.sign_in("b", Some(noon(-4)));
+                mac.sign_in("b", Some(mac.noon(-4)));
                 mac.files_of("c")
             },
             &[],
@@ -246,14 +266,14 @@ fn a_saved_start_decides_which_recent_folders_are_uploaded() {
             "a start that cannot be read",
             |mac| {
                 mac.sign_in("a", None);
-                let device = mac.sign_in("b", Some(noon(-4)));
+                let device = mac.sign_in("b", Some(mac.noon(-4)));
                 fs::write(crate::backfill::backfill_state_path(&mac.support), b"{").unwrap();
                 device
             },
             &[],
         ),
     ];
-    type Folders = fn(&Path, &PassAccount) -> BTreeSet<String>;
+    type Folders = fn(&Mac, &Path, &PassAccount) -> BTreeSet<String>;
     let apps: [(&str, Folders); 2] = [("claude", claude_folders), ("codex", codex_folders)];
     for (case, setup, expected) in cases {
         for (app, taken) in apps {
@@ -261,20 +281,27 @@ fn a_saved_start_decides_which_recent_folders_are_uploaded() {
             let device = setup(&mac);
             let root = test_scratch::ScratchDir::new("footprint-switch-work");
             let expected: BTreeSet<String> = expected.iter().map(|name| name.to_string()).collect();
-            assert_eq!(taken(&root, &mac.pass(&device)), expected, "{app}: {case}");
+            let taken = taken(&mac, &root, &mac.pass(&device));
+            assert_eq!(taken, expected, "{app}: {case}");
         }
     }
 }
 
+/// One upload of a Claude Code pass. `during` runs while its token is made,
+/// which is before the account is read again.
 fn claude_send(
     account: &PassAccount,
     client: &SnapshotApiClient,
     support: &Path,
     request: &mut ContextFootprintIngestRequest,
+    during: &dyn Fn(),
 ) -> Result<bool> {
     upload_if_changed(
         client,
-        &|| Ok("synthetic-relay".to_string()),
+        &|| {
+            during();
+            Ok("synthetic-relay".to_string())
+        },
         &|| account.still_signed_in(),
         support,
         "synthetic-destination",
@@ -283,12 +310,16 @@ fn claude_send(
     )
 }
 
+/// One upload of a Codex pass, whose token was made when the pass began:
+/// `during` runs between two of its uploads.
 fn codex_send(
     account: &PassAccount,
     client: &SnapshotApiClient,
     support: &Path,
     request: &mut ContextFootprintIngestRequest,
+    during: &dyn Fn(),
 ) -> Result<bool> {
+    during();
     request.agent_source = "codex".to_string();
     crate::codex_prelude_footprint::upload_checked(
         &|| account.still_signed_in(),
@@ -304,8 +335,9 @@ fn codex_send(
 
 /// [regress] A pass kept sending with the credential it began with after the
 /// signed-in account changed. Each upload now reads the account and device
-/// files again right before it goes out: once either differs from what the
-/// pass began with, nothing is sent and no receipt is written.
+/// files again right before it goes out: once the user, the organization or
+/// the device differs from what the pass began with, nothing is sent and no
+/// receipt is written, for the rest of that pass.
 #[test]
 #[serial_test::serial]
 fn an_account_change_during_a_pass_stops_its_uploads() {
@@ -314,6 +346,7 @@ fn an_account_change_during_a_pass_stops_its_uploads() {
         &SnapshotApiClient,
         &Path,
         &mut ContextFootprintIngestRequest,
+        &dyn Fn(),
     ) -> Result<bool>;
     type Change = fn(&Mac);
     let apps: [(&str, Send, &str); 2] = [
@@ -324,16 +357,16 @@ fn an_account_change_during_a_pass_stops_its_uploads() {
             crate::codex_prelude_footprint::STATE_DIR,
         ),
     ];
-    let changes: [(&str, Change); 3] = [
+    let changes: [(&str, Change); 5] = [
         ("another account signed in", |mac| {
-            mac.sign_in("b", Some(noon(0)));
+            mac.sign_in("b", Some(mac.noon(0)));
         }),
-        ("the account file names another user", |mac| {
-            let device = ottto_core::FileDeviceStore::default().load().unwrap();
-            mac.files_of("b");
-            ottto_core::FileDeviceStore::default()
-                .save(&device.unwrap())
-                .unwrap();
+        ("only the user differs", |mac| mac.account_file("b", "org")),
+        ("only the organization differs", |mac| {
+            mac.account_file("a", "another-org");
+        }),
+        ("only the device differs", |mac| {
+            mac.device_file("device-new");
         }),
         ("signed out", |_| {
             ottto_core::FileAccountStore::default().reset().unwrap();
@@ -349,24 +382,34 @@ fn an_account_change_during_a_pass_stops_its_uploads() {
                     .join(state_dir)
                     .join(format!("{}.json", request.workspace_hash))
             };
+            let folder = |name: &str| ContextFootprintIngestRequest {
+                workspace_hash: name.to_string(),
+                ..sample_request()
+            };
+            let nowhere = SnapshotApiClient::new("http://127.0.0.1:9".to_string());
 
             // The first folder goes out while the account is still signed in.
-            let mut first = sample_request();
+            let mut first = folder("workspace-a");
             let (client, server) = config_upload_backend(ACCEPTED);
-            let sent = send(&account, &client, &mac.support, &mut first);
+            let sent = send(&account, &client, &mac.support, &mut first, &|| ());
             assert!(matches!(sent, Ok(true)), "{app}: {change}: {sent:?}");
             server.join().unwrap();
             assert!(receipt(&first).exists(), "{app}: {change}");
 
-            apply(&mac);
-
             // The next folder of the same pass: nothing may reach a server.
-            let mut second = sample_request();
-            second.workspace_hash = "workspace-b".to_string();
-            let nowhere = SnapshotApiClient::new("http://127.0.0.1:9".to_string());
-            let sent = send(&account, &nowhere, &mac.support, &mut second);
+            let mut second = folder("workspace-b");
+            let sent = send(&account, &nowhere, &mac.support, &mut second, &|| {
+                apply(&mac)
+            });
             assert!(matches!(sent, Ok(false)), "{app}: {change}: {sent:?}");
             assert!(!receipt(&second).exists(), "{app}: {change}");
+
+            // The files say the first account again: the pass stays stopped.
+            mac.files_of("a");
+            let mut third = folder("workspace-c");
+            let sent = send(&account, &nowhere, &mac.support, &mut third, &|| ());
+            assert!(matches!(sent, Ok(false)), "{app}: {change}: {sent:?}");
+            assert!(!receipt(&third).exists(), "{app}: {change}");
         }
     }
 }
