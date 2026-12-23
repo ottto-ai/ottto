@@ -372,33 +372,31 @@ fn skill_result(
     )
 }
 
-/// Handle one Claude Code line.
-/// Indexes an owned line for the window start that may use it.
+/// Index an owned line and reuse any value decoded for its start.
 fn start_line(
     out: &LineSink,
     state: &mut ParseState,
-    (kind, text): (&str, &str),
+    (kind, text, attachment): (&str, &str, Raw),
     author: Author,
     labels: Option<bool>,
     (compacted, copied): (bool, bool),
-) {
-    let Some(at) = out.place.as_ref().map(|place| place.at) else {
-        return;
-    };
+) -> Option<Value> {
+    let at = out.place.as_ref()?.at;
     let cwd = state.cwd.as_deref().map(Path::new);
     let ctx = out.ctx(state, cwd, state.has_rendered, author);
-    let Some((starts, window)) = out.start_counter(&mut state.counts, copied) else {
-        return;
-    };
+    let (starts, window) = out.start_counter(&mut state.counts, copied)?;
     if compacted {
         starts.claude().open(true);
     } else if state.own_lines == 1 && window.is_some_and(|w| !w.divides_next()) {
         // Only a window read from its file's first own line has all of it.
         starts.claude().open(false);
     }
-    if starts.reads_line(kind) {
-        starts.claude().line(at, text, &ctx, labels);
+    if !starts.reads_line(kind) {
+        return None;
     }
+    starts
+        .claude()
+        .line(at, text, &ctx, labels, (kind, attachment))
 }
 
 /// Divides the window start its first measured reply answers.
@@ -547,10 +545,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     } else {
         Author::You
     };
-    start_line(
+    let indexed = start_line(
         out,
         state,
-        (line_type, text),
+        (line_type, text, view.attachment),
         author,
         ts.map(|_| labels),
         (compacted, copied),
@@ -693,7 +691,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
 
     if line_type == "attachment" {
-        let fields = (view.attachment, text);
+        let fields = (view.attachment, text, indexed);
         attachment(out, state, &ctx, fields, day, ts_secs, copied);
         return;
     }
@@ -809,7 +807,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     // A user record's own text (prompts, notifications, summaries): the
     // classifier decides.
     if line_type == "user" && !has_result && (content_is_string || !user_text.is_empty()) {
-        if let Ok(line_value) = serde_json::from_str::<Value>(text) {
+        if let Some(line_value) = indexed.or_else(|| serde_json::from_str(text).ok()) {
             if let Verdict::Count { kind, part } = kinds::claude_user_text(&ctx, &line_value) {
                 if let Some(content) = message.as_ref().and_then(|message| message.content.str()) {
                     user_text = Joined::counting(counting);
@@ -857,13 +855,13 @@ fn attachment(
     out: &mut LineSink,
     state: &mut ParseState,
     ctx: &LineCtx,
-    (raw, line): (Raw, &str),
+    (raw, line, indexed): (Raw, &str, Option<Value>),
     day: Day,
     ts: Option<i64>,
     copied: bool,
 ) {
     let att = if raw.is_present() {
-        raw.value().unwrap_or(Value::Null)
+        indexed.or_else(|| raw.value()).unwrap_or(Value::Null)
     } else {
         Value::Object(Default::default())
     };

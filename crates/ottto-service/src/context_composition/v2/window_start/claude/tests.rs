@@ -35,7 +35,13 @@ impl File {
             self.bytes.extend_from_slice(text.as_bytes());
             self.bytes.push(b'\n');
             let dated = line["type"] != "api-request-blob";
-            self.starts.line(at, &text, &ctx(), dated.then_some(true));
+            let _ = self.starts.line(
+                at,
+                &text,
+                &ctx(),
+                dated.then_some(true),
+                ("", Raw::default()),
+            );
         }
     }
 

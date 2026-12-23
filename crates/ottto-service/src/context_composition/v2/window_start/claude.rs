@@ -298,23 +298,24 @@ impl Starts {
 
     /// Each owned line once, in file order, with its place and whether its
     /// time allows names (`None` for a line without a time).
+    /// Return the user record or attachment fields for the ordinary reader
+    /// when both views selected the same bytes.
     pub(in super::super) fn line(
         &mut self,
         at: At,
         text: &str,
         ctx: &LineCtx,
         labels: Option<bool>,
-    ) {
-        let at = At {
+        (outer_kind, attachment): (&str, Raw),
+    ) -> Option<Value> {
+        let place = || At {
             digest: key(text.trim()),
             ..at
         };
         self.named = labels.unwrap_or(self.named);
         let labels = self.named;
         let owned: Option<String>;
-        let Some(line) = decode_view!(text, owned, LogLine) else {
-            return;
-        };
+        let line = decode_view!(text, owned, LogLine)?;
         let kind = line.kind.str();
         let kind = kind.as_deref().unwrap_or("");
         let field = match kind {
@@ -325,24 +326,34 @@ impl Starts {
         };
         let field = field.str().map(|value| key(&value));
         if let Some(hash) = field.filter(|_| kind == "api-request-shape") {
-            self.shapes.insert(hash, (at, labels));
-            return;
+            self.shapes.insert(hash, (place(), labels));
+            return None;
         }
-        let Some(waiting) = &mut self.waiting else {
-            return;
-        };
+        let waiting = self.waiting.as_mut()?;
         waiting.unnamed |= !labels && matches!(kind, "api-request" | "attachment");
         match (kind, field) {
             ("api-request-blob", Some(hash)) => {
-                waiting.bodies.insert(hash, (at, labels));
+                waiting.bodies.insert(hash, (place(), labels));
             }
             ("api-request", Some(id)) => {
-                waiting.requests.insert(id, at);
+                waiting.requests.insert(id, place());
             }
-            ("attachment", _) => waiting.attachment(at, &line, ctx),
-            ("user", _) => waiting.user(text, &line, ctx),
+            ("attachment", _) => {
+                let att = line.attachment.value()?;
+                waiting.attachment(place(), &line, &att, ctx);
+                // Duplicate fields can make only one view reserialize the line.
+                return (kind == outer_kind
+                    && std::ptr::eq(line.attachment.text()?, attachment.text()?))
+                .then_some(att);
+            }
+            ("user", _) => {
+                let value = serde_json::from_str(text).ok()?;
+                waiting.user(&value, &line, ctx);
+                return (kind == outer_kind).then_some(value);
+            }
             _ => {}
         }
+        None
     }
 
     /// `read` gives a line again by its place, `path` an instruction file's
@@ -376,14 +387,11 @@ impl Waiting {
         *known = known.or(seen);
     }
 
-    fn user(&mut self, text: &str, line: &LogLine, ctx: &LineCtx) {
-        let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return;
-        };
+    fn user(&mut self, value: &Value, line: &LogLine, ctx: &LineCtx) {
         let seen = if line.is_compact_summary.truthy() {
             Seen::Summary
         } else {
-            match kinds::claude_user_text(&later(ctx), &value) {
+            match kinds::claude_user_text(&later(ctx), value) {
                 Verdict::Count { part, .. } => Seen::Typed(part),
                 Verdict::Skip(_) => return,
             }
@@ -393,10 +401,7 @@ impl Waiting {
         }
     }
 
-    fn attachment(&mut self, at: At, line: &LogLine, ctx: &LineCtx) {
-        let Some(att) = line.attachment.value() else {
-            return;
-        };
+    fn attachment(&mut self, at: At, line: &LogLine, att: &Value, ctx: &LineCtx) {
         let att_type = att["type"].as_str().unwrap_or("");
         let facts = ClaudeAttachment {
             att_type,
