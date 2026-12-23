@@ -1205,13 +1205,13 @@ fn logout_erases_only_its_destination_through_last_commit() {
 }
 
 #[test]
-fn invalid_unit_held_not_resent_until_build_changes() {
+fn invalid_unit_in_same_shape_waits_for_build_change() {
     let mut receipt = Receipt::default();
     receipt.answer(&[Answer::Invalid], 1, "one");
-    assert!(!receipt.owed(1, "one"));
-    assert!(receipt.owed(1, "two"));
+    assert!(!receipt.owed(1, "one", false));
+    assert!(receipt.owed(1, "two", false));
     receipt.answer(&[Answer::Invalid], 1, "two");
-    assert!(!receipt.owed(1, "two"));
+    assert!(!receipt.owed(1, "two", false));
 }
 
 #[test]
@@ -1221,12 +1221,12 @@ fn split_unit_all_or_nothing() {
         ..Default::default()
     };
     receipt.answer(&[Answer::Accepted], 2, "one");
-    assert!(receipt.owed(3, "one"));
+    assert!(receipt.owed(3, "one", false));
     assert!(answers(&["duplicate".into(), "unexpected".into()], 2).is_none());
-    assert!(receipt.owed(3, "one"));
+    assert!(receipt.owed(3, "one", false));
     assert!(receipt.answer(&[Answer::Accepted, Answer::Accepted], 2, "one"));
-    assert!(!receipt.owed(3, "one"));
-    assert!(receipt.owed(4, "one"));
+    assert!(!receipt.owed(3, "one", false));
+    assert!(receipt.owed(4, "one", false));
 }
 
 #[test]

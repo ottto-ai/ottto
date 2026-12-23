@@ -22,6 +22,7 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
             [0, 0, 0, 0, 7],
         ));
         sums.types.push((1000, types));
+        record.window = None;
         record.units.insert(10, (7, sums));
     });
     e.relay.live = Some(Hint {
@@ -54,6 +55,7 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
 #[test]
 fn codex_uses_a_fresh_token_hint_independently_of_skills() {
     let (mut index, mut state) = counted();
+    state.counts[0].window = None;
     state.counts[0].units.insert(10, (7, rows(1, 1)));
     let decoded = crate::snapshot_client::decode_activity_hint(json!({
         "source":"codex", "server_time":"1970-01-13T00:00:00Z",
@@ -111,6 +113,7 @@ fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
         sums.types.push((*window, types));
     }
     let mut e = Example::new(|record| {
+        record.window = None;
         record.units.insert(10, (7, sums));
     });
     e.relay.live.as_mut().unwrap().token_types = true;
@@ -157,6 +160,7 @@ fn unrepresentable_total_does_not_send_a_partial_unit() {
             1000,
             vec![(Key::part("reply_text"), None, [0, 0, 0, 0, u64::MAX])],
         ));
+        record.window = None;
         record.units.insert(10, (7, sums));
     });
     e.relay.live.as_mut().unwrap().token_types = true;
@@ -195,4 +199,119 @@ fn same_key_keeps_its_window_and_model_and_omits_all_zero_rows() {
             [2000, null, 0, 8]
         ])
     );
+}
+
+#[test]
+fn only_the_unsettled_typed_day_waits_across_restart() {
+    for (flag, counted) in [(true, true), (false, true), (true, false)] {
+        let mut e = Example::new(|r| {
+            let mut earlier = rows(1, 1);
+            earlier.day = 9;
+            r.units.insert(9, (1, earlier));
+            let w = r.window.as_mut().unwrap();
+            w.measured(crate::context_counter::Usage {
+                types: Some([0, 0, 0, 10]),
+                output: Some(40),
+                ..Default::default()
+            });
+            finish(std::slice::from_mut(r), 2, false);
+            if !counted {
+                r.units.get_mut(&10).unwrap().1.type_rules = 0;
+            }
+        });
+        e.relay.live.as_mut().unwrap().token_types = flag;
+        e.run(false);
+        let first = e.relay.bodies[0]["units"].as_array().unwrap();
+        assert_eq!(first[0]["day"], "1970-01-10");
+        if flag && counted {
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0]["rows"][0].as_array().unwrap().len(), 22);
+            assert!(e.index.owed_windows.contains(SCOPE));
+        } else {
+            assert_eq!(first.len(), 2);
+            assert_eq!(first[1]["day"], "1970-01-11");
+            assert_eq!(first[1]["rows"][0].as_array().unwrap().len(), 16);
+            // The next shard save puts the changed legacy day back on the list.
+            e.index.owed_windows.insert(SCOPE.into());
+        }
+
+        shards::edit_shard(&e, shard_id(KEY), |r| {
+            let w = r.window.as_mut().unwrap();
+            assert!(w.current_reply_measured() && !w.current_reply_settled());
+            w.reply_item(Key::part("reply_text"), 40);
+            finish(std::slice::from_mut(r), 3, true);
+        });
+        e.run(false);
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), 2);
+        let units = e.relay.bodies[1]["units"].as_array().unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0]["day"], "1970-01-11");
+        let rows = units[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let width = if flag && counted { 22 } else { 16 };
+        for row in rows {
+            assert_eq!(row.as_array().unwrap().len(), width);
+        }
+        if flag && counted {
+            assert_eq!(rows[0][20], 10);
+            assert_eq!(rows[0][21], 0);
+            assert_eq!(rows[1][21], 40);
+        }
+    }
+}
+
+fn closed_day(r: &mut Record) {
+    r.window = None;
+    r.generation = 41;
+    r.units.insert(10, (7, rows(1, 1)));
+}
+
+#[test]
+fn older_same_day_hint_cannot_enable_token_types() {
+    let mut legacy = Example::new(closed_day);
+    legacy.run(false);
+    let mut e = Example::new(closed_day);
+    let t = e.index.gate.current.at;
+    let mut h = hint("a", 12);
+    h.at = t + 2;
+    e.index.gate = refresh_at(&e.dir, SOURCE, t, h);
+    let path = install_path(&e.dir, SOURCE.label());
+    let saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
+    assert_eq!(saved.gate.current.at, t);
+    assert_eq!(e.index.gate.latest["a"], t + 2);
+    let live = e.relay.live.as_mut().unwrap();
+    live.at = t + 1;
+    live.token_types = true;
+    // Leave the day owed for a later hint.
+    e.relay.replies.push_back(json!({"accepted":false}));
+    e.run(false);
+    assert_eq!(e.relay.last_body, legacy.relay.last_body);
+    e.relay.live.as_mut().unwrap().at = t + 3;
+    e.run(false);
+    let row = &e.relay.bodies[1]["units"][0]["rows"][0];
+    assert_eq!(row.as_array().unwrap().len(), 22);
+}
+
+#[test]
+fn invalid_day_retries_only_when_the_shape_changes_on_the_same_build() {
+    let mut e = Example::new(closed_day);
+    for _ in 0..2 {
+        e.relay
+            .replies
+            .push_back(json!({"accepted":true, "results":["invalid"]}));
+    }
+    for (flag, posts) in [(true, 1), (true, 1), (false, 2), (false, 2), (true, 3)] {
+        e.relay.live.as_mut().unwrap().token_types = flag;
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), posts);
+    }
+    let mut revision = 0;
+    for (body, width) in e.relay.bodies.iter().zip([22, 16, 22]) {
+        let unit = &body["units"][0];
+        assert_eq!(unit["rows"][0].as_array().unwrap().len(), width);
+        let next = unit["revision"].as_u64().unwrap();
+        assert!(next > revision);
+        revision = next;
+    }
 }

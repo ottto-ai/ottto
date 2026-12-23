@@ -1507,8 +1507,10 @@ impl Receipt {
         results.iter().all(|answer| *answer == Answer::Accepted)
     }
 
-    fn owed(&self, revision: u64, build: &str) -> bool {
-        self.invalid_build.as_deref() != Some(build) && (!self.answered || revision > self.revision)
+    fn owed(&self, revision: u64, build: &str, token_types: bool) -> bool {
+        let refused =
+            self.invalid_build.as_deref() == Some(build) && self.token_types == token_types;
+        !refused && (!self.answered || revision > self.revision)
     }
 
     fn project(&self, sums: &DaySums) -> (DaySums, usize) {
@@ -1915,6 +1917,11 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
+        let pending_day = record
+            .window
+            .as_deref()
+            .and_then(Window::unsettled_reply_day)
+            .map(|day| day.max(record.floor));
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
@@ -1943,9 +1950,11 @@ impl Projections {
             if receipt.answered && receipt.revision == revision {
                 continue;
             }
+            let token_types = gate.fresh_hint && gate.current.token_types && sums.counted_by_type();
             if record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
-                || !receipt.owed(revision, sender.build)
+                || (token_types && pending_day == Some(day))
+                || !receipt.owed(revision, sender.build, token_types)
             {
                 self.held_days.insert(id, shard);
                 continue;
@@ -1955,7 +1964,7 @@ impl Projections {
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
                 skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
-                token_types: gate.fresh_hint && gate.current.token_types && sums.counted_by_type(),
+                token_types,
                 start_parts: gate.fresh_hint && gate.current.start_parts,
                 harvesting: gate.fresh_hint && gate.current.harvesting,
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
@@ -2344,6 +2353,11 @@ pub(super) fn send(
         stats.count("fenced", 1);
         return None;
     }
+    // A same-day hint can be newer in the pass than in the install record.
+    gate.current.token_types &= pass
+        .latest
+        .get(&gate.current.destination)
+        .is_none_or(|&at| gate.current.at >= at);
     let build =
         ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
     let folders = if gate.current.folders {
