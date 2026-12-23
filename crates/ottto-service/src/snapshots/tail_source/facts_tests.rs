@@ -192,8 +192,9 @@ fn assert_unknown_fact_version_holds(edit: impl FnOnce(&Path)) {
 }
 
 /// [format] The request-1 MCP schema count rides in the opening-settings fact
-/// as its v2, and a restart restores it. Without it the fact stays v1, byte
-/// for byte, so every other session's stored state is unchanged.
+/// as its v2, and request 1's image and document count then as its v3; a
+/// restart restores both. Without them the fact stays v1, byte for byte, so
+/// every other session's stored state is unchanged.
 #[test]
 fn opening_settings_v2_carries_the_mcp_schema_count() {
     let mut route = route();
@@ -204,22 +205,41 @@ fn opening_settings_v2_carries_the_mcp_schema_count() {
         acc.session_start.opening_fact_for_test("RULES", "a.md");
         acc.session_start.set_mcp_schemas_for_test(Some(0));
     });
+    let (media, media_native) = route.complete("media.jsonl", &lines(3), None, |acc| {
+        acc.session_start.opening_fact_for_test("RULES", "a.md");
+        acc.session_start.set_mcp_schemas_for_test(Some(0));
+        acc.session_start.set_start_media_blocks_for_test(2);
+    });
     let page = (Collection::SessionFacts, 3);
     let v1 = &plain.staged_for_test().unwrap().pages[&page];
     let v2 = &tail.staged_for_test().unwrap().pages[&page];
+    let v3 = &media.staged_for_test().unwrap().pages[&page];
     assert_eq!(v1[..2], [3, 1], "kind 3, version 1");
     assert_eq!(v2[..2], [3, 2], "kind 3, version 2");
+    assert_eq!(v3[..2], [3, 3], "kind 3, version 3");
     assert_eq!(v2[2..v1.len()], v1[2..], "v2 appends the count to v1");
-    let key = tail.key_for_test().to_owned();
+    assert_eq!(v3[2..v2.len()], v2[2..], "v3 appends the media count to v2");
+    let keys = [
+        (tail.key_for_test().to_owned(), "mcp.jsonl", 0),
+        (media.key_for_test().to_owned(), "media.jsonl", 2),
+    ];
     assert!(tail.publish(&native));
+    assert!(media.publish(&media_native));
     route.save(false);
-    let (Load::Reused(taken, _), records) = loaded(&route, &route.dir.join("mcp.jsonl"), &key)
-    else {
-        panic!("the committed head is reused");
-    };
-    assert_eq!(counted(&records), ("hit".into(), vec![]));
-    let (acc, _, _) = taken.state.finish_view();
-    assert_eq!(acc.session_start.mcp_schemas_for_test(), Some(0));
+    for (key, name, blocks) in keys {
+        let (load, records) = loaded(&route, &route.dir.join(name), &key);
+        assert_eq!(counted(&records), ("hit".into(), vec![]), "{name}");
+        let Load::Reused(taken, _) = load else {
+            panic!("{name}: the committed head is reused");
+        };
+        let (acc, _, _) = taken.state.finish_view();
+        assert_eq!(acc.session_start.mcp_schemas_for_test(), Some(0), "{name}");
+        assert_eq!(
+            acc.session_start.start_media_blocks_for_test(),
+            blocks,
+            "{name}"
+        );
+    }
 }
 
 /// [behaviour] Opening-settings counts are checked against the head's call
@@ -399,12 +419,12 @@ fn committed_with_fact(route: &mut Route, name: &str, page: u64, bytes: &[u8]) -
 }
 
 /// [format] An unknown fact version or kind holds the file as a newer
-/// build's: roster version 5 and kind 7.
+/// build's: roster version 6 and kind 7.
 #[test]
 fn other_unknown_facts_still_hold() {
     let mut route = route();
     for (name, page, bytes) in [
-        ("v5.jsonl", 6, &[6, 5, 0, 0, 0, 0, 0][..]),
+        ("v6.jsonl", 6, &[6, 6, 0, 0, 0, 0, 0][..]),
         ("kind7.jsonl", 7, &[7, 1, 0][..]),
     ] {
         let key = committed_with_fact(&mut route, name, page, bytes);
@@ -419,3 +439,132 @@ fn other_unknown_facts_still_hold() {
         assert_eq!(counters::total("tail_held_newer_build", "fact"), before + 1);
     }
 }
+
+/// [format] An old Claude checkpoint can count new notices without
+/// replaying history. A truncated notice extension cannot become a v1 page.
+#[test]
+fn claude_roster_upgrades_on_the_first_notice() {
+    use crate::snapshots::tail_source::{fact_pages, read_fact_page};
+
+    let mut state = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    read_fact_page(6, &[6, 1, 0, 0, 0, 0, 0], &mut state).unwrap();
+    state.session_start.observe_claude_line(
+        &serde_json::json!({
+            "type":"attachment", "attachment":{"type":"deferred_tools_delta",
+                "needsAuthMcpServers":["plugin:studio:draw"]}
+        }),
+        8,
+        None,
+    );
+    let facts = fact_pages(&state).unwrap();
+    let (_, page) = facts.iter().find(|(kind, _)| *kind == 6).unwrap();
+    assert_eq!(page[..2], [6, 5]);
+    let mut restored = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
+    assert!(matches!(
+        read_fact_page(6, &page[..page.len() - 1], &mut restored),
+        Err(ReconstructCause::Corrupt)
+    ));
+    read_fact_page(6, page, &mut restored).unwrap();
+    assert_eq!(facts, fact_pages(&restored).unwrap());
+    let mut start = restored
+        .session_start
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .unwrap();
+    assert!(!start.mcp_roster_changed);
+    start.apply_mcp_upload_policy(true);
+    let wire = serde_json::to_value(start).unwrap();
+    assert_eq!(
+        wire["start_mcp_servers"][0],
+        serde_json::json!({
+            "server":"plugin:studio:draw", "plugin":"studio", "notice_count":1
+        })
+    );
+}
+
+/// [format] The carry harness also compiles this test on the stable reader.
+/// Transfer only the opening page between identical synthetic transcripts.
+#[test]
+fn opening_instructions_survive_rollback_and_return() {
+    use crate::snapshots::{
+        apply_upload_policy,
+        session_start::CLAUDE_PARTS_METHOD,
+        tail_source::{fact_pages, read_fact_page},
+        SnapshotItem, SnapshotSource, SnapshotUploadPolicy,
+    };
+    use serde_json::json;
+    let stage = std::env::var("OTTTO_OPENING_STAGE").unwrap_or_default();
+    let transfer = std::env::var_os("OTTTO_OPENING_PAGE").map(PathBuf::from);
+    let mut route = route();
+    let mut rows = lines(3);
+    let files = vec![json!({"type":"Project","path":"CLAUDE.md","content":"rules"}); 70];
+    rows.insert(
+        1,
+        json!({"type":"attachment","attachment":{
+            "type":"instructions","files":files
+        }})
+        .to_string(),
+    );
+    let name = "instructions.jsonl";
+    let (tail, native) = route.complete(name, &rows, None, |acc| {
+        if matches!(stage.as_str(), "old" | "return") {
+            let page = std::fs::read(transfer.as_ref().unwrap()).unwrap();
+            read_fact_page(3, &page, acc).unwrap();
+        }
+    });
+    let key = tail.key_for_test().to_owned();
+    let page = &tail.staged_for_test().unwrap().pages[&(Collection::SessionFacts, 3)];
+    assert_eq!(page[..2], [3, 1]);
+    assert!(tail.publish(&native));
+    route.save(false);
+    let path = route.dir.join(name);
+    let (load, records) = loaded(&route, &path, &key);
+    assert_eq!(counted(&records), ("hit".into(), vec![]));
+    assert!(route.marker(&key).is_none());
+    let Load::Reused(taken, _) = load else {
+        panic!("expected an intact checkpoint")
+    };
+    let (acc, _, _) = taken.state.finish_view();
+    if let Some(file) = transfer {
+        let (_, bytes) = fact_pages(acc)
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| *id == 3)
+            .unwrap();
+        if stage != "write" {
+            assert_eq!(bytes, std::fs::read(&file).unwrap());
+        }
+        std::fs::write(file, bytes).unwrap();
+    }
+    let mut restored = acc.clone();
+    restored.finalize_claude_responses();
+    let mut start = restored
+        .session_start
+        .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
+        .unwrap();
+    start.apply_upload_policy(true, true);
+    assert!(start.opening_files.is_empty());
+    assert_eq!(start.opening_file_overflow, Some(0));
+    let mut item = SnapshotItem {
+        session_start: Some(Box::new(start)),
+        ..Default::default()
+    };
+    apply_upload_policy(
+        SnapshotSource::ClaudeCode,
+        std::slice::from_mut(&mut item),
+        SnapshotUploadPolicy::default(),
+    );
+    let wire = json!(item.session_start);
+    if stage == "old" {
+        assert!(wire.get("instruction_files").is_none());
+        assert!(!wire.to_string().contains("CLAUDE.md"));
+        assert!(!wire.to_string().contains("\"instructions\""));
+    } else {
+        let expected = vec![json!({"role":"project","name":"CLAUDE.md"}); 70];
+        assert_eq!(wire["instruction_files"]["entries"], json!(expected));
+    }
+    let (parser, mode, _) = read(&route, &path, Some(taken));
+    assert!(matches!(mode, ReadMode::Unchanged));
+    assert_eq!(parser.reader.consumed_bytes(), 0);
+    println!("OPENING_CARRY_OK {stage}");
+}
+// End opening carry probe.

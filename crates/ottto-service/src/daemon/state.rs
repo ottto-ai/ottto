@@ -119,6 +119,8 @@ pub enum LocalApiError {
     /// caller is authorized. The message must never echo request fields.
     #[error("{0}")]
     RetiredCommand(&'static str),
+    #[error("Folder unavailable")]
+    TranscriptFolder(&'static str),
     #[error("Ottto left the configuration unchanged. Review the Ottto telemetry entries and fence markers in the source config, then retry.")]
     ManualFenceReviewRequired,
     #[error("local operation failed: {0}")]

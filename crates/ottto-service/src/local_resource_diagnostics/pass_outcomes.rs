@@ -5,6 +5,23 @@ use serde::Serialize;
 #[derive(Default, Serialize)]
 pub(crate) struct PassOutcomes {
     pub(crate) selected: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_no_map: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_deadline: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_omitted: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_incomplete: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_opening_person: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_opening_agent: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_opening_schedule: u64,
+    #[serde(skip_serializing_if = "super::is_zero")]
+    pub(crate) t3_opening_app: u64,
+
     pub(crate) accepted: u64,
     pub(crate) counted_positions_trimmed_items: u64,
     #[serde(skip_serializing_if = "super::is_zero")]

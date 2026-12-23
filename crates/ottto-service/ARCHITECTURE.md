@@ -106,18 +106,30 @@ file-system hint / periodic listing → select file → read new bytes from save
   budget. Exact plaintext siblings win before either header opens. Decoder memory is funded
   inside the shared state-memory allowance; a refusal requeues the ordinary candidate with its
   census and watcher flags. The start-token meter (`start_token_meter`) is not charged there:
-  it is its own fixed MeterBound line (build at most 48 MiB, held at most 40 MiB, at most two
-  per process: the sync lane and the continuation worker). Its o200k rank table is generated
+  each meter has its own fixed MeterBound allowance outside the cache, at most 48 MiB
+  during build and 40 MiB while held. The main process has at most two meters
+  (sync lane and continuation worker). The locked composition worker has at most one,
+  built lazily for owned Codex text with window counting enabled. Claude text uses the
+  same slot for its word memory (1 MiB): whichever counter is built is dropped before the
+  other is made. In the composition worker only, one pass counter may stay built, but not
+  lent, through that pass's saves and uploads; it is dropped when the pass ends, also on an
+  error or unwind, and is never stored. Each synchronous
+  file read drops its lend before save, upload, wait or return, including on a
+  deadline cut, error or unwind. The o200k rank table is generated
   at build time, its token bytes stored transformed (XORed with a key of their offset), and linked as
   static bytes read in place; a lent meter holds only the
-  compiled pre-tokenizer pattern. A scan page lends it to each step, builds it on the first
+  compiled pre-tokenizer pattern and the token counts of merged pieces it already counted
+  (at most 32K pieces of up to 32 bytes, about 3 MiB, inside the 40 MiB held line). A scan page lends it to each step, builds it on the first
   count and drops it when the page completes. It is never stored in SharedCache, a cursor, a
   Tail head or page, a fact or any stored row, and none is lent at `finish_sync_source`, its
   upload, saves and waits, a continuation return or the end of a snapshot cycle. A meter in
   a parked frame is this line, not PARKED_BUDGET or `heap_bound`. A count's merge scratch
   (about 28 bytes per piece byte, reserved up front) is freed after each piece, but after a
   long piece the allocator keeps and reuses it: at most about 20 MiB per meter under the 1 MiB
-  bound, with at most two meters. A piece
+  bound, with at most three meters across both processes. A count takes text up to 2 MiB,
+  so many short pieces cannot run long; a longer text keeps its length estimate. Only a
+  Codex start's own count has no whole-text bound, so a long opening keeps its exact total
+  and spans. A piece
   is merged only up to 1 MiB (about 28 MiB of scratch); a longer piece fails the count closed
   (`meter_unavailable`) before anything is reserved for it; scratch the allocator refuses
   fails it the same way (never an abort). A build or pattern failure
@@ -268,6 +280,35 @@ file-system hint / periodic listing → select file → read new bytes from save
   different telemetry accounts; the keeper's placement
   follows the existing reconciliation policy.
 
+- **Confirmed transcript folders.** The trusted companion lists, adds and
+  removes Claude Code and Codex folders through protocol 16. The daemon owns
+  `transcript-folders.json` in its support directory. The schema 1 registry
+  holds the source, random id, path, device and inode of each registration.
+  Writers take the sync turn and discard the retained Codex continuation.
+  The saved directory identity prevents duplicate admission after a rename.
+  A replacement at the saved path can qualify under the same id after validation.
+  An absent registry means empty. An unreadable registry defers both sources
+  and keeps their previous watches. A missing or invalid required tree prevents
+  a complete census. Only validated trees enter discovery and watch lists.
+  The memory inventory and Codex prelude check ids and paths again before
+  sending. Composition checks the registration list at publication and before
+  each post. Session-day rows keep default and account-slot labels only, so a
+  delayed retry cannot assign a new registration id to an older session.
+  Composition and the tool catalog keep their existing permissions.
+  Folder selection grants no account, launch or quota authority.
+- **Removing a registration.** Only an absent home can be removed. The daemon
+  checks the saved path without following its last component. A dangling link
+  still occupies the path. Removal forgets the registration and the usual
+  deleted-root reconciliation applies. An independent process sighting can
+  still admit a Codex home. Adding a home again gives it a fresh id.
+- **Config folder labels.** For Claude Code and Codex, the live activity hint's
+  `config_root_sources` opts each source into `config_root_id`. A page combines
+  transcript roots by session, including indexed Claude twins on other pages.
+  Only one proven registered home qualifies. Process sightings alone provide no
+  label. Missing or changed registrations suppress labels. The existing Claude
+  scan scope check still governs acquisition independently.
+  Projection happens after packing and yields to the item and request limits.
+  The label is absent from saved state, account binding, hashes and ACKs.
 - **Upload.** A session is uploaded as a whole-session replacement, idempotent at the receiver. It
   settles only on an exact acknowledgement of the exact bytes sent to that destination. A local
   receipt never counts as an acknowledgement; refused, not-stored and partial answers are not
@@ -293,6 +334,13 @@ the saved ACK head etag; an owed conflict challenge replaces that base in the
 semantic envelope after the ordinary evidence chunk rebuilds the telemetry body.
 Normal source requests retain their existing batch classes and ACK contracts.
 
+**Claude Code compactions.** After pairing legacy summaries, the provisional and
+owned counts and totals use the first boundary in each file with a given exact
+timestamp string, pre and post token counts, cumulative dropped tokens and
+duration. These fields survive Tail reads. Two genuine boundaries with identical
+values count once. Untimed boundaries count separately. Pairing, event positions
+and cache observations still use every marker.
+
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
 time the item is built, from the requests the cache detector already reads, less those the money
@@ -306,6 +354,23 @@ previous request's size in 100K-token bands. Subagent files add the provider's b
 Nothing is stored. The list sits outside the session fingerprint and the body witness, so it
 travels with the session's next upload that changes usage. Coverage is complete or partial, never
 silent, and the schema version changes with any counting rule.
+
+**Context size counts.** The optional session member `context_size_counts` uses the same
+owned Claude Code requests as the pause list. It requires complete coverage of billed
+transcript replies. Each reply contributes once at its largest single prompt, with its
+billed prefix, reads, writes by lifetime and output summed by hour, model, price bucket
+and 100K-token band. Unknown sizes have no band. Codex requires a single file with
+one unique timed slot per fully admitted native request, no pending or published UI
+fallback, one emitted model and price bucket per hour and exact agreement with each
+hour's usage. Its prompt includes cached tokens and the billing column implies no
+cache lifetime. Joined files omit the member.
+
+The optional session bust count compares consecutive requests across hours and models.
+A read below 90 percent of the previous read plus writes, down at least 2,000 tokens,
+counts once. The first request and the first after a compaction start new comparisons.
+Uncertain order, inconsistent or missing counters and unpositioned compactions omit
+the count. Both lists rebuild from the existing saved reductions and travel outside
+the fingerprint and body witness.
 
 Stale-older refusals from current servers mean the server already holds the
 newer usage. Earlier refusals stay counted as owed, with their dispositions
@@ -360,6 +425,15 @@ loading holds no cache lock. Census, refusal, pruning and retry rules are unchan
 and callers without a shared cache load cold. The status lane keeps its separate
 Desktop metadata cache.
 
+Claude Code's first instructions attachment lists files in load order,
+including repeats. These belong to the owned session start, separate from
+files opened in requests two and three. Codex supplies combined text.
+The working directory does not prove checkout containment for an attachment.
+Only exact product file names can accompany roles, even with labels on.
+An empty key in the opening file map holds the list with zero reads. A real
+file always has a nonempty key. Older readers skip the row when choosing
+files to send. On size refusal the whole list goes first.
+
 The owned-line fold records session-start MCP evidence for Claude Code and
 Codex. A separate per-file fact keeps deduplication across Tail checkpoints.
 Upload policy groups opaque names, ranks readable rows and omits the roster
@@ -372,11 +446,12 @@ pair like any roster. Two cases still read as empty because the roster fact
 keeps no bit for them: a Codex tool section first seen after the opening, and a
 Claude MCP tool sent only as a deferred entry of the request shape with no
 deferred-tools text, tool addition or attachment. Claude Code's full tool
-rows can also come from a matching request-1 shape when every tail blob is
-present, none is an assistant message, and the request has no base. Images
-and documents still leave the request's size breakdown unknown. In that
-case, instruction sizes come only from attachments, and only servers with
-observed full definitions carry full counts and sizes. A Codex row also carries
+rows come from a matching request-1 shape when every tail blob is present,
+none is an assistant message, and the request has no base. An image or
+document block in a user blob does not stop that measurement: its blob's
+text is measured as usual, `start_chars_prompt` counts only text, and
+`start_prompt_media_blocks` counts request 1's image and document blocks
+(sent beside `start_parts_method`, only when above 0). A Codex row also carries
 `deferred_tokens`: the tokens of the start's one count of its request-1
 deferred block that lie wholly inside the row's namespace line (the line
 `deferred_chars` counts), sent only beside `start_tokens_mcp_names`; a token
@@ -406,7 +481,8 @@ matches inside the band, drift beyond it and restored binding mismatches
 without logging tool definitions. A Full re-read whose meter fails and that
 re-sends the stored group sends no row tokens: they come only from a count of
 the block on that read. Under item-size pressure an oversize item
-sheds the roster first, then chart positions, and is held if it is still
+sheds the whole instruction list first, then the roster, then chart positions,
+and is held if it is still
 too large. The Codex start-token group is never shed. The roster fact is written, empty if need be, for every Claude
 Code and Codex file read from byte zero. An earlier build that can read and
 skip this page keeps collecting. When it next writes a file's checkpoint, it
@@ -418,6 +494,17 @@ hold each file that carries the page when it changes, including files with
 no MCP servers. They keep its checkpoint and facts as stored and update only
 its upload-debt record, as for any held file. After upgrading again, a held
 file continues from its checkpoint and collects what was deferred.
+
+[Claude connection notices](../../docs/claude-mcp-notices.md) use the same
+owned lines, roster and label filter. Catalog replay ignores the notices.
+Claude roster fact kind 6 version 5 appends one tag per v1 row, with
+optional whole-session notice count and opening size varints. A trailing
+length-prefixed pair holds candidate block sizes and hashed blob keys
+until the first request selects its tail. A missing or unselected blob
+leaves the estimate in place. The local
+change digest includes this extension. Only files with notice evidence
+need v5. Its first writer is the rollback floor for those files. Older
+readers hold them until upgrade. Legacy facts still decode without replay.
 
 The MCP tool-name catalog (`mcp_inventory/tool_catalog.rs`) runs in the 6-hour
 inventory job. Under a permit from one owner (fresh hint with its contract,
@@ -439,6 +526,33 @@ permit check and the POST hold one dispatch lock that every local stop waits
 on; logout, forget and account change hold permits off until the new
 credentials are in.
 
+MCP project settings and plugin declarations have a 1 MiB raw input limit.
+An MCP server's selected Claude account file has a separate 16 MiB limit.
+These reads check the resolved target before opening and the descriptor before
+reading. Paths a workspace supplies and the user's own settings (home and
+managed) each have two workers, so stalled workspace reads cannot block the
+user's defaults. Each read has one two-second deadline, which includes any
+wait for a worker. A stalled read keeps its slot; a timeout, or a pool whose
+workers all hold stalled reads, refuses the read. The harvest logs refusals
+by reason without paths or config contents.
+
+One harvest reads each project config path once. Approval, cross-project
+vetoes, managed policy and loading mode share that outcome. A refused
+project settings file, or an MCP file whose read timed out, found no worker
+or failed, leaves the harvest's config unknown, even when no server was
+found: the harvest starts no server and preserves its last published
+inventory. A refused settings file also never approves that project's
+`.mcp.json` servers. A refused loading-only override yields an unknown mode.
+I/O errors resolving a Codex plugin's declared MCP file defer publication.
+Missing files and files outside the plugin root declare nothing.
+
+The daemon builds its `rev-parse`, cached `ls-files` and `worktree list` probes with
+`context_footprint::git_command`. It disables hooks, fsmonitor, credential
+helpers, prompts and lazy fetching where supported. A random protocol
+allowlist restricts transports even when Git starts a lazy fetch child.
+Review new commands separately. For example, `status` and `diff` can run
+repository-defined filters that the helper leaves in place.
+
 Exact counting supports request-1 models `gpt-6.2-sol`, `gpt-6.1-sol`,
 `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-luna`
 and `gpt-6.2-astra` when the other gates pass. An older build treats an
@@ -446,6 +560,52 @@ unfamiliar model index in an open start fact as unsupported.
 The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
 a logged System copy. Tested `codex_exec` versions may fall back to the
 System text in session metadata.
+
+## T3 Code sender evidence
+
+Only a live activity hint enabling attribution and advertising host dispatch
+allows a read of T3 Code's production store. The guarded SQLite reader verifies
+the main file and WAL stamps. One query scans attempts across all threads.
+An orphan attempt can invalidate a binding. A read that exceeds the one-second
+deadline counts as a missing map and publishes no partial evidence.
+The shared map stores one sorted entry per provider and native session pair.
+It retains no T3 record ids. A paused Codex job keeps its owner
+and filename candidates from the page. Selection and Tail storage are
+independent of the map. A busy store or a late turn can leave a quiet session
+without sender evidence until the next transcript read.
+
+For T3-launched Claude and Codex roots, an attempt binds by provider and native
+session id. A started attempt needs a provider turn. The provider thread's
+first run can establish an opening only on a fresh session. Restart steering
+makes that run's sender unknown. Missing records or deleted threads suppress
+the member. Only sender classes enter the optional attribution component.
+Size pressure drops them before identity evidence.
+
+## Conductor sender evidence
+
+The same live attribution and receiver gates enable Conductor detection.
+Claude needs a nonterminal entrypoint and a local Conductor tool in the
+stored roster. Codex needs the TypeScript SDK, the opening Conductor
+namespace and a first-header directory below the default workspaces root.
+Pi has no matching host signal. A custom Codex workspace stays unclassified.
+
+Owned Claude tool calls pair with a single successful result by caller and
+tool id. Claude targets bind by session id. Codex targets have different
+native ids, so a unique message and timestamp match is required in both
+directions within a minute. The opening can have prefixed context. Later
+messages must match exactly. The cache keeps process-salted SHA-256
+digests of complete messages and no message text. To recognize a call
+that arrives after its target, an opening also indexes one 32-byte digest
+per proper nonempty suffix. Hashing in reverse Unicode scalar order lets
+one pass produce every suffix without splitting a character. Calls and
+follow-ups need only the complete digest. All slots, including Claude
+bindings and the suffix index, expire after ten minutes of scan time,
+checked on access and at scan boundaries. Space scales with live calls,
+items, bindings and opening characters. The cache clears when support
+or consent is disabled. Restart, expiry or late evidence can leave the
+sender unknown until another normal read.
+No additional file is selected. Only the app and proved sender classes
+enter the existing optional member.
 
 ## Codex sidecar facts
 
@@ -703,8 +863,9 @@ backfill-state save, so re-upgrade omits the cutoff for existing destinations.
   determine identity. Path-only Workspace v1 facts remain readable; only bound Workspace facts
   write v2. OpeningSettings has its own v2: the v1 payload followed by the request-1 MCP schema
   count, written only when that count is present (a measured zero included); without it the
-  fact stays v1. Other fact kinds stay v1. An older reader holds a file with any v2 fact it
-  cannot read. The per-file hold keeps the checkpoint and changes no money. Even if the file
+  fact stays v1. Its v3 is v2 followed by request 1's image and document count, written only
+  when that count is above 0 (so only for a measured request 1). Other fact kinds stay v1. An
+  older reader holds a file with any fact version it cannot read. The per-file hold keeps the checkpoint and changes no money. Even if the file
   changed or was pulled as a forced family member (twin or native), it never reads Full. Such
   a member is unknown for copy ownership, so copies that depend on it are withheld for that
   pass. Builds released before this protection could read such a
@@ -756,6 +917,269 @@ writers may drop that map, causing one bounded re-walk after upgrade. Quiet retu
 reads no bodies or parser bytes and sends no historical bodies; identity samples
 follow uninterrupted census behavior. Server cutoffs still exclude pre-cutoff debt.
 Deleted custody selects fresh, under existing first-read/cutoff gates, with no ACKs.
+
+### Session-day counts
+
+After 15 minutes of uptime the context reader checks hourly for a run in
+the current 8-hour UTC slot. Unless a first-install follow-up is pending,
+a different or missing build on the last run in that slot allows one more
+run with the day's remaining full-read budget.
+
+Each source pass logs one `session_days` line. Compare `feature_bytes` with
+`state_bytes`, the bytes from successful tracked state saves for that source.
+A later verification failure leaves those writes counted. For each ordinary
+shard save the estimate includes only `counts_shared_uncompressed`, the
+JSON length of its nonempty counts arrays. For each masking or consent
+rewrite it includes only the packed shard size in `session_shards`. It also
+includes `receipts_uncompressed` (the JSON in the acknowledgement's windows
+map), plus install and clock file lengths. `frozen_uncompressed` stays zero
+because projected pieces live only in memory. Shared zstd frames have no
+compressed field boundaries.
+`counts_all_uncompressed` includes counts in both kinds of shard saves and
+`ack_packed` covers whole compressed acknowledgements containing windows.
+Both are diagnostics outside the sum.
+
+`upload_cpu_ms` covers the sender through its final receipt save.
+`counted_bytes` measures the forward byte range on reads that fed the
+counter, including any prefix before the window opened. `read_cpu_ms_est`
+estimates read CPU at 0.5 ms per MB of that range.
+
+Counting off can still charge an install, reset or settings change and
+ordinary saves carrying earlier counts or receipts. The first source reached
+takes the slot's initial clock write. Each source takes its own hint and
+gate samples. If no source takes the initial sample, the worker logs any
+pending clock bytes and errors once under `source=none`, outside product ratios.
+
+For Codex, incoming text shares measured growth by estimated token count
+where available. The first counted group in a user or developer message
+includes an allowance of six or four tokens respectively. A nonempty tool
+result includes ten tokens once. For whole cells, a single encoding of the
+visible result counts tokens wholly inside each matched inner output.
+These counts divide the result weight in item order. Without usable spans
+the existing proportions apply. Images keep their original estimates.
+Unsupported or uncountable text keeps its length with no allowance. This
+changes attribution only. Lengths, measured totals and the evidence for
+whole cells stay the same.
+
+Each key also gets its tokens by how the provider charged them: cache read,
+cache write (1 hour), cache write (5 minutes), input and output. An open
+window keeps the order of what its prompt holds (`context_counter/order.rs`):
+a list of key and tokens, appended where tokens are placed and deleted with
+the window. Each request with a usage record is walked from the front of
+that order, in the order a provider charges a prompt, so for one request the
+keys of a type add up to the record's number. Nothing is kept per request.
+When a prompt gets smaller and nothing says what left, the part the request
+read from the cache keeps its keys and the rest goes to the key `not_placed`,
+as does growth no item explains. Output is credited once to its own request:
+thinking takes the provider's count and the reply's items share the rest.
+A day also keeps how its requests cut each window's start (`starts`: one
+entry per distinct cut, with the start's length, where each cache type ended
+inside it and a request count), which is what dividing a start into parts
+needs.
+The rules above carry a number (`TYPE_RULES`), raised whenever a change
+moves a token between keys or types. A day keeps the number its requests
+were counted under, and zero when they differ or a build without these
+rules counted one; a window keeps the number its order was built under. A
+day or window under another number is not counted by type: a window another
+build measured first, older or newer, keeps no order or number and adds no
+totals until it is compacted, and every day it credits is marked zero. Known
+limits: two items that enter on one request can share a cache boundary in
+either order, and output a pass credited to what a reply wrote is not moved
+to thinking if the thinking count arrives in a later pass.
+
+For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
+is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
+one through this build's rule number selects columns for the entire pass.
+Otherwise the original body stays byte for byte the same, with no `names`
+and only rows with nonzero ordinary counts, 16 cells plus images when nonzero.
+
+Each table by column is `[row count, column, ...]`. Equal cells share one
+value, other columns list one cell per row and an empty table is `[0]`.
+Pieces are split and packed with text inline. At assembly the sender
+replaces text cells with positions in one `names` list per body.
+Item tables always include exact tokens and images, giving 17 columns.
+Days counted under this build's rules have 22, adding the five totals
+in the order above. After masking and merging, rows join on window start,
+key and model. Either set of counts can keep a row, including `not_placed`
+and output no later request carried. Missing counts are zero.
+
+Only a day due to send 22 columns waits for its open reply to settle, and
+for two days at most: then it is sent short of the output no item took.
+The receipt keeps the layout for all pieces, including those rebuilt from
+the shard. A later attempt chooses again under a higher wire revision.
+Changing the hint alone does not reopen an answered revision. After an
+invalid answer the same build retries only when the layout changes.
+
+For Claude Code, visible text shares measured growth by an estimated count
+from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
+newest, and every model uses it, also one whose name is new or unknown: only
+the split of a measured total depends on it. Each text block is counted
+alone. A tool result adds five tokens once, a prompt or a rendered addition
+four. The counter runs offline and its estimate only sets a split weight, in
+the same length unit images use. Text and method are never saved or sent. An
+open step saves that weight, as before, and uploads carry the shares made
+from it.
+Rebuilt attachment fields, documents, tool references, ToolSearch results
+and items with a text block over 2 MiB keep their previous weights. Replies still split by
+length, and session starts do not use it. New vocabularies come only from
+public ctok releases.
+
+An item enters with its length weight and its text is held in memory, at
+most 256 KiB per window with its entries, and as much for the item being
+read. `Window::split` counts held text when the step it divides landed on
+several rows. A step on one row gives that row everything, and a window's
+opening is never divided, so neither needs a count and no share changes.
+Text over the bound, and what a read still holds when it returns, is counted
+at once: held text is never saved. The rule for what is a row lives only in
+`split`. While counting, the lent slot holds the counts of up to 32K words
+and texts between words (1 MiB), for one pass. Longer words, and any that
+find no free place, are counted each time. A 2 MiB block that needs Unicode
+normalization can take up to 30 MiB of scratch until its count ends.
+
+Each product keeps the last confirmed counting settings in its composition
+install record. Logout advances a destination-wide erase boundary through
+the current epoch. Both logout and account switch advance the epoch before
+replacing credentials. The daemon and its composition child process cache
+handles to `window-send.lock` at the support root. Uninstall keeps this
+empty lock file alongside the service lock. Under the composition directory
+lock, each process checks the handle's device and inode against the path.
+Replacement fences that upload and refreshes the handle. Each logout or
+switch fence drains the current and all displaced files within one deadline.
+A displaced handle stays cached until an exclusive drain succeeds, so the
+next fence retries it after a timeout or error. Uninstall preserves the
+admission file at the configured support root, including a legacy root.
+The sender takes a shared lock under the directory lock
+before checking the epoch and account. It releases the directory lock
+before the network call and holds admission through the final response.
+A transport failure permits one retry of the same compressed bytes.
+The HTTP client uses fresh connections and follows no redirects. The
+sender releases admission before taking the directory lock to settle.
+Logout and switch take admission exclusively after advancing the epoch,
+while still holding the directory lock. No upload is in flight once they
+acquire admission. A lock error or a wait beyond 31 seconds (two 15-second
+attempts plus one second) counts as `admission_failed`. The credential
+change proceeds and a previously admitted upload can still send afterwards.
+If both install-record writes fail at logout, there is no durable erase
+boundary. A later login to the same account can send the pending units.
+
+A reset preserves the gate under the state directory lock. Recovery after
+loss of the install record creates a random era and rejects all counts from
+other eras. A changed era or epoch at commit restores only the previous
+counts from immutable shards and applies erasures. A local settings or
+binding read failure skips the source pass. The install gate and each
+record keep the server's `window_labels_on_since` and the Mac's first
+confirmation of that value for the destination in UTC nanoseconds.
+Both products share one wall-clock high-water mark in `v2/wall-clock.json`.
+At each due pass start, around each hint fetch and before confirmation, the
+worker samples the Mac's clock. Under the composition directory lock, it
+saves each rise immediately by syncing a temporary file, renaming it
+and syncing the directory. The stored mark never decreases. Legacy install
+and run marks are ignored. With no mark or temporary file, the worker
+checks both products' install records and indexes for counting history
+under the same lock. A counting era in either index rules out first use.
+If an index or install record is missing,
+any remaining scope files for that product also rule it out.
+On first use, the worker immediately saves the local sample and counts
+`clock_first_install`, even at pass start before fetching a hint.
+A missing mark with prior or uncertain history, a corrupt mark or a
+leftover temporary file requires recovery. The worker waits for usable
+server time, counts `clock_recovered` and raises the mark to at least that
+time plus 24 hours before removing leftover files and syncing the directory.
+
+Each failed clock sample counts `clock_unreadable`, including lock, scan,
+read, write, cleanup and sync errors. An unreadable mark stays untouched.
+Ordinary composition and sampling continue. For the rest of the run, even
+if a later sample succeeds, both products defer new label confirmations
+and mask custom names on session-day reads and uploads.
+Before sending under an unreadable clock, the sender persists the mask in
+the affected checkpoints so a lost response cannot expose names on retry.
+The installation keeps its confirmation times.
+
+At first confirmation, the worker caps the mark in memory at the confirming
+hint's server time plus 24 hours after checking the source, binding and gate.
+It saves the later of that bound and the Mac's current time as the confirmation.
+A legacy gate loaded without a fresh hint uses the full known mark.
+A backward clock correction between a line's write and the next sample
+can still expose that line's tool name on a deferred first read.
+A crash or storage failure between a clock sample and its durable save,
+followed by a backward clock step, can also expose that one line's tool
+name on a deferred first read. With the clock more than a day fast, a line
+dated beyond the confirmation cap can become readable after correction.
+
+A line may contribute custom tool names only if dated at or after both
+the server timestamp and the saved confirmation, and no later than the
+Mac's time at read. Missing or invalid times mask
+the line. Open calls and Codex inner items save their
+line's label permission separately from composition classification. A result
+can use a custom name only if the call, any contributing inner item and the
+result all qualify. Missing checkpoint permissions default to masked.
+Before reading or freezing a projection, a change or missing value in
+either timestamp permanently masks those names in accumulated
+counts and open windows. Listed connectors retain a public provider ID
+when masked. Each open window keeps a local 64-bit hash of each raw tool
+name alongside its displayed name, latest definition size and load flag.
+Only displayed names and their summed sizes and loads enter daily counts.
+A request credits each new definition once. Compaction clears the hashes.
+Completions attach to the last open call. The item ID only determines
+whether to read a surface tag. It must match that call unless the call
+is an open code cell or its wait. The checkpoint keeps that tag until
+output arrives. Tagged results use the provider ID even with labels on.
+Earlier call text keeps its original classification. Command names always
+use the same closed list, regardless of readable labels. Counting continues
+at the same offset and generation. The sender publishes changed checkpoint
+shards through the existing manifest before saving the projection, preserving
+the composition totals and generation even when the source file is absent.
+A withheld receipt from an older writer invalidates the record's label
+confirmation before counting or sending, including on subsequent days.
+Before staging replacements under the worker lease, it removes unpublished
+shards newer than every generation referenced by the current manifest.
+
+The discovery index tracks scopes with outstanding units, including absent
+files. A manifest ahead of the index rebuilds this obligation. Only a proven
+first read from byte zero after consent can replace lower generations. Other
+generations start at a positive boundary and join at an owned compaction.
+
+Each publication adds changed session-day shards to the scope's outstanding
+set. The sender loads the manifest without totals and reads only those
+shards. A missing, empty or invalid set, a generation or label mismatch,
+or an unknown or conflicting receipt owner triggers a scan of every shard
+in that scope and increments `full_scan` once. The label check includes
+the destination and both confirmation timestamps. A change also brings
+settled scopes back for masking.
+In the same pass the commit keeps each changed shard it saved, decoded, up
+to 16 MiB, and the sender uses that copy instead of reading the file while
+the manifest still names the same generation and hash; each use counts in
+`shard_handed`. Any other shard, or one rewritten since, is read from disk.
+
+Receipts in unvisited shards survive a partial scan. Unresolved receipts
+keep their owning shards in the next set. The sender narrows the set only
+after saving any receipt changes. It skips revisions outside the positive
+signed 64-bit range and every copy of a duplicate day key. Each skipped key
+counts once in `bad_day` per visit. Its receipt retains withholding and wire
+history without scheduling another visit.
+
+Before the first POST, the sender removes any legacy cached pieces from the
+saved acknowledgement and reserves the highest outgoing revision in the
+scope's committed marker. Each new attempt uses a fresh hint and rebuilds
+every piece above the marker and all saved wire revisions.
+Transport retries within a POST reuse the same bytes.
+Receipts settle only when every piece has a final answer. A pending reply
+keeps its request day available for later measurement or close. Seven-day detail
+lists stop on the next pass after a complete accepted revision.
+
+Ordinary pins and upload debt recover even if creating the first marker
+fails. `markers_created` counts successful first writes. The sender waits
+for a marker, and recovery checks for prior uploads before creating one.
+A failed first-marker check or write on an indexed scope is recorded before
+publishing new counts. The next pass retries without rebuilding matching pins.
+With a valid index, an isolated directory entry error allows pinned files and
+new files resolved to known scopes to proceed. Files with uncertain ownership
+count in `files_deferred` and the discovery boundary stays in place.
+An incomplete directory listing cannot establish a first install or reset.
+During session-day upload, an unreadable shard increments `shard_failed`
+and stays owed with its receipts intact. Eligible days in readable shards
+still send. If a readable shard claims a key owned by the unreadable shard,
+that key waits until both copies can be checked.
 
 ## Hot and cold state
 
@@ -893,7 +1317,9 @@ placement and the three flat lists; it does not measure visibility or imports.
   `claude_upkeep`, `codex_sign_in`.
 - **Context-window collectors**: `context_composition/`, `composition_kinds/`,
   `context_footprint` (with its Claude auto memory arm, `context_footprint/memory_inventory`,
-  which also posts the Claude desktop scheduled task lists),
+  which resolves auto-compact and runtime defaults together for each Claude
+  config folder when requested and also posts the Claude desktop scheduled task lists,
+  with inventory upload limits described in [privacy](../../docs/privacy.md)),
   `context_posture`, `context_file_counts`, `instruction_inventory`,
   `mcp_inventory/`, `codex_prelude_footprint/`.
 - **Local control API**: `control/`, `unix_socket`, `xpc_mach` (with `xpc_shim.c`),
@@ -917,7 +1343,7 @@ or sit beside it, and not all of them say what the code does:
 |---|---|
 | `snapshots/` | The local read path: discovery, file readers, reduction to usage, the scan index, the state database and the wire model. No network. |
 | `snapshot_sync/` | The upload cycle per source. Usage flows one way, to the server; the cycle also handles the server's answers and check-in. |
-| `snapshot_client.rs` | The main HTTP client for the Ottto server: snapshot uploads and most other relay calls. A few calls are made elsewhere (`control/backend_http.rs`). |
+| `snapshot_client.rs` | The main HTTP client for the Ottto server: snapshot uploads and most other relay calls. A few calls are made elsewhere (`control/backend_http.rs`). `snapshot_client/ack.rs` validates snapshot acknowledgements. `snapshot_client/wire.rs` defines collector and agent status payloads. Collector and agent status, local health, provider daily references, inventories and context footprints share a sender in `snapshot_client/compressed_post.rs`. It gzips bodies of at least 512 bytes when the compressed body and extra header together are smaller than the original JSON. After a 415 response to a gzip body, the sender does not replay the refused body and uses plain JSON for later sends until the process restarts. |
 | `snapshot_retry.rs` | Response size limits. It holds no retry logic; that is in `snapshot_sync/retry.rs` and `net_resilience.rs`. |
 | `retry_tls.rs` | The TLS connector behind the daemon's HTTP agents. |
 | `snapshot_audit.rs` | The `snapshot-audit` command: a privacy-safe local report. |
@@ -957,13 +1383,28 @@ sake.
     File length alone does not justify a split: split along a real seam (a responsibility, a
     type and its methods, a phase).
 
-`scripts/check_source_layout.py` reports how the whole crate measures up to these rules. It
-fails a change only for: an added `mod.rs`; and an added production file without a `//!` line or
-over 3,000 lines. A file counts as added unless git sees an exact rename, so rename a file and
-edit it in separate changes. It also reports, without failing yet, when a directory holds more
+`scripts/check_source_layout.py` reports how the whole crate measures up to these rules.
+CI enforces a 3,000-line ceiling for Rust files under `src/` unless
+`scripts/source_layout_limits.tsv` lists a different ceiling. With a base commit, CI
+limits increases in individual ceilings and their total and checks added files. It rejects
+any added production Rust file over 3,000 lines. Under this crate's `src/`, it also rejects
+an added `mod.rs` or an added production Rust file without a `//!` line. A file counts as
+added unless git sees an exact rename, so rename a file and edit it in separate changes.
+
+The check also reports, without failing yet, when a directory holds more
 `.rs` files directly in it than its ceiling in `scripts/source_layout_flat.tsv` (today `src/`,
 `snapshots/` and `snapshot_sync/`). The ceilings only fall: lower a row in the change that moves
 files out. The one exception is a new top-level feature (rule 1).
+
+In shared code, `source-gates` counts `==`, `!=` and `matches!` against a named
+source variant. It ignores `let` patterns and counts external test-only modules as
+shared code unless their files are named `tests.rs` or `*_tests.rs` or live under `tests/`.
+The lexical check misses parenthesized operands, `matches!` with `{}` or `[]`, raw
+identifiers, aliases and comparisons generated by macros. See the `source-gates`
+entry in the `scripts/check_source_layout.py` docstring for all limits. With a base commit,
+CI rejects an increase for either `SnapshotSource` or `SourceKind`, counted separately.
+Put each source's answer in a method that matches every source without a `_` arm or
+in an item on the source's marker type.
 
 ## Module map: snapshots/ (target; migration in progress)
 
@@ -1043,6 +1484,51 @@ that read its settings; it never refuses a body, and hashes are computed afterwa
 sent.
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
+Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a
+folder taken from transcripts only when the user trusted it in Claude Code. Once per cycle the
+`/context` footprint read (`context_footprint::folder_trust`) reads `projects` from
+`~/.claude.json` and from each registered Claude config slot's `.claude.json`
+(`mcp_inventory::parse_json`, `project_trusted`), each through one non-blocking handle capped at
+64 MiB on the user read pool with its two-second deadline. A file counts only when it
+and its folder are the user's and not group- or
+world-writable (a slot's file is never a link; when `~/.claude.json` is one, the folder it
+resolves into must pass too). On macOS the daemon refuses access grants in extended
+ACLs on the opened file and required containing folders. It accepts deny-only ACLs.
+A file that fails to parse grants nothing that cycle. A
+workspace whose resolved path, or a folder above it up to the root of the git repository it sits
+in (never the home folder or above; a nested clone or submodule needs its own key, as in Claude
+Code), has `hasTrustDialogAccepted: true` in any of them, or that is a linked git worktree whose
+main checkout has it, is read inside it, hooks on (`counter_source`
+`claude_code_context_v1`). A worktree counts only when the user alone controls its folders, its
+`.git` file names a record directly in the main checkout's `.git/worktrees/`, that record's
+`gitdir` names the worktree's `.git` by its exact resolved path, and the main checkout's
+`git worktree list --porcelain -z` holds a complete, non-prunable record for exactly that
+worktree root. On macOS the worktree folders and `.git` file must also pass the ACL check.
+The trust walk checks `.git` and worktree ownership from the open workspace
+and verified ancestor handles. The child starts in the checked workspace by `fchdir`
+(`claude_spawn_gate::start_in_dir`). Capture metadata uses the verified workspace and launch
+folder while their directory identities still match. The upload keeps the original workspace
+hash. Only the cycle's first trusted workspace runs without `--strict-mcp-config`. Claude Code
+rejects strict mode with a readable, valid `managed-mcp.json`, so the daemon skips strict reads
+in that case and counts them in `managed_mcp_blocked`. A refused read of that file
+(including over 1 MiB) also blocks strict reads and MCP inventory probes. It
+leaves the inventory config unknown, preserving the last upload and cache. Any other
+workspace starts in one fixed, empty, owner-only folder, `<support>/claude-empty-cwd`
+(`claude_spawn_gate::fixed_empty_working_dir`: one run at a time, refused when it is a link, not
+a directory, not this user's, not empty, or on macOS when its extended ACL grants access
+or cannot be checked). The child starts in the checked folder and keeps the reservation until it settles.
+Contents that appear remain in place and block future reads while present. This route passes
+the absolute workspace with `--add-dir`, always runs with
+`--strict-mcp-config` (the added workspace's `enabledPlugins` could otherwise start an installed
+plugin's MCP server), turns hooks off with `--settings`, and sets
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` so the workspace's CLAUDE.md files still count
+(`counter_source` `claude_code_context_add_dir_v1`). Its instruction inventory records
+`started_at_root: false`. Both reads ask for the OpenTelemetry
+exporters off with `--settings` (managed settings can still enforce one), pass
+`--no-session-persistence`, and reuse Verify's reserved `--session-id` (`internal_session`,
+dropped by the local relay). A refused folder shows as `probe_folder`, and the trust files and
+routes as `trust_files_*`, `trusted_workspaces` and `empty_folder_workspaces`, in the cycle's
+metrics line.
 Source removal, grant loss, logout, account switch and forget installation only stop
 collection and keep local state; re-enabling a source resumes from it and drops
 nothing, so nothing already sent is re-sent. User-facing detail: [docs/privacy.md](../../docs/privacy.md).
@@ -1180,6 +1666,35 @@ also require a CLI token. Cached agent status checks caller authority alone.
 Public updates and backend-token commands use their own handler paths. Identity
 commands keep their handler-side authorization and invalidate pending launch
 handoffs before mutation.
+
+On macOS the default Unix socket uses the legacy support-directory address
+when it fits. For oversized defaults, the CLI and daemon use a short name
+derived from the effective support directory under Darwin's per-user
+`net.ottto` directory. The support directory is resolved through the
+filesystem first, so aliases of one directory select one address. `serve`
+and `serve-xpc` resolve the address only after the state lock has created the
+support directory. The legacy address given by `--socket` or
+`OTTTO_SERVICE_SOCKET`, spelled through any path to the same home, means the
+default in both processes; any other explicit path is literal. LaunchAgent
+jobs register that legacy address, never the short one, so the binary that
+binds resolves it, and an older release run by the same job never creates
+`net.ottto`. When the short address is needed but Darwin's directory is
+unavailable, connect and bind refuse rather than fall back.
+
+The listener publishes a mode-0600 socket through a held, mode-0700
+directory. Clients check that directory and its entry before connecting and
+require the same filesystem identities before writing. The reserved name is
+matched case-insensitively before it is resolved, so a link at any spelling
+is refused. Mode checks alone miss extended ACLs, so any ACL `allow` entry
+for an account other than the owner on the Darwin directory, `net.ottto` or
+the socket is refused; covering inherit-only entries on the Darwin directory
+keeps new entries from inheriting a grant. Missing entries use ordinary
+startup handling. Unsafe permissions, ACLs, links and paths that change
+during connect produce a non-retryable socket-path refusal (exit 18). A
+generated job carries no socket variable, and an explicit shell socket
+override stays local to the invocation. A Terminal session launcher exports
+the service's support override, if any, for `launch-check`, and the launch
+plan unsets it so the agent does not inherit it.
 
 ## Cloud connect signer channel
 

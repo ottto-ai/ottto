@@ -236,6 +236,16 @@ move_check() {
   fi
 }
 
+service_caps_check() {
+  local base
+  base="$(move_check_base)"
+  if [[ -z "$base" ]]; then
+    echo "public-surface-ci: no base commit; skipping scripts/check_service_caps.py"
+    return 0
+  fi
+  env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_service_caps.py --base "$base"
+}
+
 # Whole-file module moves and their path-absolutizing prep changes: same base,
 # report always; a line starting with `File-move:` or `Absolutize:` in the pull
 # request description makes the matching mode blocking.
@@ -255,16 +265,14 @@ file_move_check() {
   fi
 }
 
-# Size is enforced: a .rs file over 3,000 lines needs a row in
-# scripts/source_layout_limits.tsv and stays under it, and rows only fall.
-# Other rules report only for existing files. Added files have hard rules
-# (line ceiling, no mod.rs, a module doc). The flat-directory ceilings are
-# reported; add `--enforce flat` to make them fail.
+# Always enforce size ceilings. With a base commit, also enforce the rules
+# for added files and reject increases in either source gate count.
+# Other layout rules, including flat-directory ceilings, report only.
 source_layout_report() {
   local base
   base="$(move_check_base)"
   if [[ -n "$base" ]]; then
-    env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_source_layout.py --enforce size --enforce-new --base "$base"
+    env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_source_layout.py --enforce size,source-gates --enforce-new --base "$base"
   else
     env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_source_layout.py --enforce size
   fi
@@ -276,6 +284,9 @@ run_step P "shellcheck public scripts" bash -c 'shellcheck scripts/*.sh'
 run_step P "test local autoreview helper" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_autoreview.py
 run_step P "test money equivalence decoded-body comparison" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_money_equivalence.py
 run_step P "test runtime test split" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_ci_runtime_tests.py
+# A test that compiles only for macOS never runs on Ubuntu, so the queue's split
+# needs it in ci_macos_runtime_tests.txt. Catch a missing entry on the PR.
+run_step P "check macOS test selection" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci_rust_coverage.py check-macos-selection
 run_step P "test flaky test report" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_flaky_tests.py
 run_step P "test previous-release carry checks" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_previous_release_carry.py
 run_step P "test PR merge guard" bash scripts/test_pr_merge_when_mac_green.sh
@@ -284,6 +295,8 @@ run_step P "test move ledger check" env PYTHONDONTWRITEBYTECODE=1 python3 script
 run_step P "test test-ID map check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_test_id_map.py
 run_step P "test source layout check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_source_layout.py
 run_step P "test file move check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_file_moves.py
+run_step P "test service limit check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_service_caps.py
+run_step P "check service limit disclosures" service_caps_check
 run_step P "check that a move-only change only moves items" move_check scripts/check_move_ledger.py
 run_step P "check that a file-move change only moves whole module files" file_move_check move File-move:
 run_step P "check that an absolutize change only makes super paths absolute" file_move_check absolutize Absolutize:
@@ -291,7 +304,7 @@ run_step P "check that an absolutize change only makes super paths absolute" fil
 # their labels also make the test-ID map blocking.
 run_step P "check test IDs and never-retry decisions" \
   move_check scripts/check_test_id_map.py 'Move-only:|File-move:|Absolutize:'
-run_step P "report source layout and enforce the rules for new files" source_layout_report
+run_step P "check source layout, size ceilings, added files and source gates" source_layout_report
 
 run_step P "test public manifest derivation" bash scripts/test_public_repo_manifest.sh
 # PUBLIC_EXPORT_MANIFEST.json is derived from the commit tree

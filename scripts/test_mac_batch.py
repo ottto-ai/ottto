@@ -356,13 +356,33 @@ class MacBatchTests(unittest.TestCase):
         self.prs[9] = pr(9, r.rev("train"), "train")
         run = {"status": "completed", "conclusion": "failure", "headSha": squash, "headBranch": branch,
                "event": "merge_group", "url": "u",
-               "jobs": [{"name": mb.MAC_JOB, "conclusion": "failure", "databaseId": 9,
+               "jobs": [{"name": mb.RUST_CHECK, "conclusion": "failure", "databaseId": 9,
                          "steps": [{"name": "Runtime tests", "conclusion": "failure"}]}]}
         rc, out, _ = self.run_main(["report", "--run", "5"], run=run,
                                    job_log="test tests::ignored_off_mac ... FAILED")
         self.assertEqual(rc, 4, out)
         self.assertIn("#3 SUSPECT (", out)
         self.assertIn("#4 CLEARED (", out)
+
+        # Split queue runs report the native job's evidence and the verdicts
+        # for the Ubuntu and aggregate jobs. A red or missing lane cannot clear.
+        native = {"name": mb.MAC_JOB, "conclusion": "success", "databaseId": 19,
+                  "steps": [{"name": "Runtime tests", "conclusion": "success"}]}
+        for ubuntu, aggregate, verdict, expected_rc in (
+                ("success", "success", "CLEARED", 0),
+                ("failure", "failure", "NO-EVIDENCE", 5),
+                (None, "success", "NO-EVIDENCE", 5),
+                ("success", "failure", "NO-EVIDENCE", 5)):
+            with self.subTest(ubuntu=ubuntu, aggregate=aggregate):
+                run["jobs"] = [native, {"name": mb.RUST_CHECK, "conclusion": aggregate, "databaseId": 20}]
+                if ubuntu:
+                    run["jobs"].append({"name": mb.UBUNTU_JOB, "conclusion": ubuntu, "databaseId": 21})
+                rc, out, _ = self.run_main(["report", "--run", "5"], run=run,
+                                           job_log="test tests::ignored_off_mac ... ok")
+                self.assertEqual(rc, expected_rc, out)
+                self.assertIn(f"{mb.UBUNTU_JOB}: {ubuntu or 'missing'}", out)
+                self.assertIn(f"{mb.RUST_CHECK}: {aggregate}", out)
+                self.assertIn(f"#3 {verdict} (", out)
 
     def test_attribution_tiers(self):
         r = mb.Runner(str(self.repo.work))

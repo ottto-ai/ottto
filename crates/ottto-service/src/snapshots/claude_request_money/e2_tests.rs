@@ -4729,3 +4729,7 @@ mod subagent_twin_tests;
 
 #[path = "e2_subagent_twin_tail_tests.rs"]
 mod subagent_twin_tail_tests;
+
+/// Observations for the context reader's synthetic cache fixtures.
+#[path = "e2_cache_oracle_tests.rs"]
+pub(crate) mod cache_oracle;

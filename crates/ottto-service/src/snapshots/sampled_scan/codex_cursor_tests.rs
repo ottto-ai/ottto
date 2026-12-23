@@ -3,11 +3,12 @@
 use super::*;
 use crate::snapshots::sampled_scan::transition_fixture::observe_consumed;
 use crate::snapshots::transcript_acquisition_tests::accept_after_policy;
+use crate::transcript_cache::ENTRY_BYTES;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
-
-use crate::transcript_cache::ENTRY_BYTES;
+#[path = "codex_cursor/unavailable.rs"]
+mod unavailable;
 
 fn plain_path() -> &'static Path {
     Path::new("fixture.jsonl")
@@ -720,8 +721,7 @@ fn page_in(
     page_at(fixture, index, cache, namespace, NOW)
 }
 
-/// A page collected at `collected_at`: a census generation that starts on a
-/// later page gets its own window, hence its own fence token (K7).
+/// A later generation gets a fresh window and fence token.
 fn page_at(
     fixture: &ScanRoot,
     index: ScanIndex,
@@ -6878,7 +6878,7 @@ fn continuation_prepares_no_group_attempt() {
         let started = first.jobs_started;
         // Even a future acceleration regression must not mint a group ticket.
         let (mut job, lease) = cache
-            .cursor_resume(&Scope("group-fixture".into()), false)
+            .cursor_resume(&Scope("group-fixture".into()), false, |_| true)
             .unwrap();
         let mut budget = PageBudget::default();
         budget.charge(true, Limits::current().cursor);
@@ -7169,7 +7169,9 @@ fn paced_defer_is_pending_not_waiter_not_fenced() {
             cache
                 .with_cursor(|cursor| cursor.rotation.page += NAMESPACE_STALE_PAGES)
                 .unwrap();
-            assert!(cache.cursor_resume(&Scope("other".into()), false).is_none());
+            assert!(cache
+                .cursor_resume(&Scope("other".into()), false, |_| true)
+                .is_none());
         });
         assert_eq!(counter(&cache, |c| c.jobs_lost), 1);
         cache
@@ -7486,6 +7488,8 @@ fn pace_table_is_charged_once_in_admission_release_and_whole_cache() {
     cache.withheld_memo.heap_bound(&mut parts).unwrap();
     cache.sidecars.heap_bound(&mut parts).unwrap();
     cache.desktop_titles.heap_bound(&mut parts).unwrap();
+    cache.t3.heap_bound(&mut parts).unwrap();
+    cache.conductor.heap_bound(&mut parts).unwrap();
     assert_eq!(
         whole.bytes,
         shared_root + align_of::<SharedCache>() + 2 * size_of::<usize>() + parts.bytes
@@ -8826,7 +8830,7 @@ fn a_continued_job_on_its_share_keeps_money_and_placement() {
                 ],
             );
             let whole = CodexTitleMetadata::load_from_roots(roots);
-            let narrowed = whole.narrowed_to(&job_path);
+            let narrowed = whole.narrowed_to(&job_path, None);
             assert_eq!(
                 narrowed.spawn_parents.get(SESSION).map(String::as_str),
                 Some(SPAWN_PARENT),

@@ -37,6 +37,24 @@ fn scope_with_file() -> Scope {
 }
 
 #[test]
+fn source_methodology_hashes_include_rendered_additions_and_codex_surfaces() {
+    use super::super::upload::config_hash_v2;
+
+    assert_eq!(
+        config_hash_v2(Source::Claude.label()),
+        "ef4066b1b98cd928a9616e1c5101828cd7cc40ad91cea9ababb18d72a659e22b"
+    );
+    assert_eq!(
+        config_hash_v2(Source::Codex.label()),
+        "7b33d84d946e1656842dcd8281f05c7dc3d9fdd6518060ca7becc26e6e9f5aaa"
+    );
+    assert_eq!(
+        config_hash_v2("pi"),
+        "06571f6086042ff99792e239eb44cbf781ccdb00781bb8eb122395b7e0d6e4cc"
+    );
+}
+
+#[test]
 fn names_off_omits_file_rows_and_keeps_the_same_body_otherwise() {
     let scope = scope_with_file();
     let on = super::details::payload(&scope, true, true);
@@ -157,4 +175,37 @@ fn top_files_withheld_sums_every_file_before_the_top_cut() {
         assert!(withheld_payload(&scope, false, false).get(key).is_none());
         assert!(withheld_payload(&scope, true, true).get(key).is_none());
     }
+}
+
+#[test]
+fn a_changed_roster_defers_a_saved_scope_without_an_ack() {
+    use crate::{snapshot_roots::confirmed, snapshots::SnapshotSource};
+    let dir = scratch("composition-change");
+    let roster = confirmed::Scope::capture(&dir, &dir, SnapshotSource::ClaudeCode).unwrap();
+    let now = base_now();
+    let scope = scope_with_file();
+    let mut capture = Capture::default();
+    let mut target = UploadTarget {
+        uploader: &mut capture,
+        machine_id: "machine-test",
+        destination: "test-destination",
+        policy: labels(true),
+        details_enabled: false,
+        names_withheld: false,
+    };
+    confirmed::tests::change_roster(&dir, SnapshotSource::ClaudeCode);
+    let result = super::super::upload::upload_checked(
+        &dir,
+        Source::Claude,
+        &scope,
+        &mut target,
+        now,
+        Window::ending(day_of(now.date())),
+        Some(&roster),
+        None,
+    );
+    assert_eq!(result.outcome, UploadOutcome::Failed);
+    assert!(capture.payloads.is_empty());
+    assert!(!ack_path(&dir, Source::Claude, &scope.scope_id).exists());
+    fs::remove_dir_all(dir).unwrap();
 }

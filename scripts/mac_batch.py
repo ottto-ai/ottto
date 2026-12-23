@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Combine several open PRs into ONE branch Mac run of Public CI (ci.yml).
 
-A branch Mac run ("Rust contracts" on workflow_dispatch) takes ~35-49 min of
+A branch Mac run (the macOS child of "Rust contracts" on workflow_dispatch) takes ~35-49 min of
 one of the org's five hosted Macs. When several PRs wait for one, this helper
 merges their heads onto the base branch as one temporary integration branch
 (mac-batch/<stamp>-<prs>), dispatches one run on it, and afterwards maps each
@@ -63,7 +63,9 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import libtest_log
 
 WORKFLOW = "ci.yml"
-MAC_JOB = "Rust contracts"
+RUST_CHECK = "Rust contracts"
+MAC_JOB = "Rust contracts (macOS)"
+UBUNTU_JOB = "Rust contracts (Ubuntu)"
 LINUX_CHECKS = ("Rust tests (Linux)", "Rust format (Linux)")
 BRANCH_PREFIX = "mac-batch/"
 TRAILER_BASE = "Mac-Batch-Base"
@@ -880,9 +882,19 @@ def cmd_report(r: Runner, a: argparse.Namespace) -> int:
     if base is None or not trailer_members:
         raise Refused(f"run {a.run} ({run['headBranch']}) is not a mac-batch run")
     fetch(r, a.remote, [sha for _, sha in trailer_members])
-    job = next((j for j in run["jobs"] if j["name"] == MAC_JOB), None)
+    jobs = {job["name"]: job for job in run["jobs"]}
+    aggregate = jobs.get(RUST_CHECK, {})
+    separate_mac = MAC_JOB in jobs or UBUNTU_JOB in jobs or any(
+        step["name"] == "Require Rust children" for step in aggregate.get("steps") or []
+    )
+    split_queue = run["event"] == "merge_group" and separate_mac
+    # Older runs used the required check name for the Mac job itself.
+    job = jobs.get(MAC_JOB if separate_mac else RUST_CHECK)
     if job is None:
-        raise Refused(f"run {a.run} has no {MAC_JOB} job")
+        raise Refused(f"run {a.run} has no macOS Rust job")
+    combined_passed = not split_queue or all(
+        jobs.get(name, {}).get("conclusion") == "success" for name in (UBUNTU_JOB, RUST_CHECK)
+    )
     steps = job.get("steps") or []
     failed_steps = [s["name"] for s in steps if s.get("conclusion") == "failure"]
     names = [s["name"] for s in steps]
@@ -891,10 +903,12 @@ def cmd_report(r: Runner, a: argparse.Namespace) -> int:
     if a.log_file:
         with open(a.log_file, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
-    else:
-        # The whole job log, once: --log-failed would drop a passing "Runtime
-        # tests" step when a later step failed.
+    elif steps:
+        # The whole Mac job log, once: --log-failed would drop a passing
+        # "Runtime tests" step when a later step failed.
         text = r.gh("run", "view", str(a.run), "-R", a.repo, "--job", str(job["databaseId"]), "--log").stdout
+    else:
+        text = ""
     log = parse_log(text)
     macos_paths = macos_only_paths(r, run["headSha"])
     changes = {n: member_change(r, base, sha) for n, sha in trailer_members}
@@ -902,7 +916,12 @@ def cmd_report(r: Runner, a: argparse.Namespace) -> int:
     attributions = attribute(r, run["headSha"], log, changes, {n: d.changed_fns for n, d in dets.items()})
 
     print(f"run {a.run} {run['url']}")
-    print(f"{MAC_JOB}: {job['conclusion']}" + (f" (failed step: {', '.join(failed_steps)})" if failed_steps else ""))
+    print(f"{job['name']}: {job['conclusion']}" + (f" (failed step: {', '.join(failed_steps)})" if failed_steps else ""))
+    if split_queue:
+        for name in (UBUNTU_JOB, RUST_CHECK):
+            other = jobs.get(name, {})
+            red = [step["name"] for step in other.get("steps") or [] if step.get("conclusion") == "failure"]
+            print(f"{name}: {other.get('conclusion') or 'missing'}" + (f" (failed step: {', '.join(red)})" if red else ""))
     print(f"base {base[:10]}; members: " + " ".join(f"#{n}@{s[:10]}" for n, s in trailer_members))
     pre_test = job["conclusion"] != "success" and not tests_reached
     blamed: Dict[int, List[str]] = {}
@@ -945,6 +964,8 @@ def cmd_report(r: Runner, a: argparse.Namespace) -> int:
             verdict = "SUSPECT" if n in blamed else "NO-EVIDENCE"
         elif n in blamed:
             verdict = "SUSPECT"
+        elif not combined_passed:
+            verdict = "NO-EVIDENCE"
         elif job["conclusion"] == "success":
             verdict = "CLEARED" if not missing or not tests_reached else "NO-EVIDENCE"
         elif not missing and attributions and all(

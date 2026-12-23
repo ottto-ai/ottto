@@ -31,9 +31,14 @@ fn round_trip(state: &SessionStartState) -> SessionStartState {
     assert!(!restored.has_mcp_roster());
     if state.has_opening_fact() {
         let settings = Enc::count_write(usize::MAX, |e| state.put_opening_fact(e)).unwrap();
+        let mut decoder = Dec::new(&settings);
         restored
-            .take_opening_fact(&mut Dec::new(&settings), state.has_mcp_schemas())
+            .take_opening_fact(&mut decoder, state.has_mcp_schemas())
             .unwrap();
+        if state.has_start_media_blocks() {
+            restored.take_start_media_blocks(&mut decoder).unwrap();
+        }
+        decoder.finish().unwrap();
     }
     if state.has_codex_prelude() {
         let bytes = Enc::count_write(usize::MAX, |e| state.put_codex_prelude_fact(e)).unwrap();
@@ -193,82 +198,39 @@ fn assert_full_fields_absent(wire: &Value) {
     }
 }
 
-/// [regress] A user image or document leaves positive full metrics and
-/// attachment sizes, while the whole request's size breakdown stays unknown.
+/// [regress] An image adds nothing to the config fingerprint, and the text
+/// after it folds as it does without the image.
 #[test]
-fn opaque_blobs_keep_proven_full_rows() {
-    let full = json!({"name":"mcp__docs__search","description":"Search the docs."});
-    let instructions = "## Calendar\nUse the list tool.";
-    for kind in ["image", "document"] {
-        let mut state = new_state();
-        attach(
-            &mut state,
-            0,
-            json!({"type":"mcp_instructions_delta",
-                "addedNames":["Calendar"], "addedBlocks":[instructions]}),
-        );
-        state.observe_claude_line(&opening_shape(vec![full.clone()]), 0, None);
-        observe_blob(&mut state, "opaque", "user", json!({"type":kind}));
-        state.observe_claude_line(&image_request(), 0, None);
-        let mut start = state
-            .finish(true, None, CLAUDE_PARTS_METHOD, None, None, None)
-            .unwrap();
-        assert!(!start.mcp_roster_rows.complete_for_test(), "{kind}");
-        start.apply_mcp_upload_policy(true);
-        let wire = serde_json::to_value(start).unwrap();
-        assert_eq!(
-            named(&wire, "docs"),
-            &json!({"server":"docs", "full_count":1, "full_chars":json_units(&full)})
-        );
-        assert_eq!(
-            named(&wire, "Calendar"),
-            &json!({"server":"Calendar", "instructions_chars":units(instructions)})
-        );
-        assert!(wire.get("start_parts_method").is_none());
-        assert!(wire.get("start_chars_mcp_schemas").is_none());
-        assert!(wire.get("start_chars_tools").is_none());
-    }
-
-    // An empty roster with an image is incomplete.
-    let mut empty = new_state();
-    empty.observe_claude_line(&opening_shape(vec![]), 0, None);
-    observe_blob(&mut empty, "opaque", "user", json!({"type":"image"}));
-    empty.observe_claude_line(&image_request(), 0, None);
-    assert!(finish(empty, true, false, true)
-        .get("start_mcp_servers")
-        .is_none());
-}
-
-/// [regress] The fingerprint still stops folding at the first unmeasurable
-/// blob, even when shape proof reads the rest of the tail.
-#[test]
-fn an_image_preserves_the_config_fingerprint_cutoff() {
-    let mut state = image_opening();
-    for (hash, text) in [("before", "Sample"), ("after", "Ignored")] {
-        observe_blob(
-            &mut state,
-            hash,
-            "user",
-            json!({"type":"text", "text":format!("{CLAUDE_INSTRUCTIONS_PREFIX} {text}")}),
-        );
-    }
-    let mut request = image_request();
-    request["tail"] = json!(["before", "opaque", "after"]);
-    state.observe_claude_line(&request, 0, None);
-    let start = state
-        .finish(
-            true,
-            None,
-            CLAUDE_PARTS_METHOD,
-            None,
-            Some(&[0x5a; 32]),
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        start.start_config_fingerprint.as_deref(),
-        Some("01dd5577cd532caf")
-    );
+fn an_image_leaves_the_config_fingerprint_unchanged() {
+    let fingerprint = |tail: Value| {
+        let mut state = image_opening();
+        for (hash, text) in [("before", "Sample"), ("after", "Folded")] {
+            observe_blob(
+                &mut state,
+                hash,
+                "user",
+                json!({"type":"text", "text":format!("{CLAUDE_INSTRUCTIONS_PREFIX} {text}")}),
+            );
+        }
+        let mut request = image_request();
+        request["tail"] = tail;
+        state.observe_claude_line(&request, 0, None);
+        state
+            .finish(
+                true,
+                None,
+                CLAUDE_PARTS_METHOD,
+                None,
+                Some(&[0x5a; 32]),
+                None,
+            )
+            .unwrap()
+            .start_config_fingerprint
+    };
+    let with_image = fingerprint(json!(["before", "opaque", "after"]));
+    assert!(with_image.is_some());
+    assert_eq!(with_image, fingerprint(json!(["before", "after"])));
+    assert_ne!(with_image, fingerprint(json!(["before"])));
 }
 
 /// [regress] An admission failure fences the tools too, even when the
@@ -373,8 +335,9 @@ fn incomplete_request_proof_withholds_full_rows() {
     }
 }
 
-/// [regress] Row overflow keeps admitted full metrics and clears deferred
-/// and late counts without filling in missing full rows.
+/// [regress] Row overflow on a measured image opening keeps admitted full
+/// metrics and clears deferred and late counts. A row whose full tool was
+/// dropped gets no full metrics, not a 0.
 #[test]
 fn opaque_opening_overflow_keeps_only_admitted_full_metrics() {
     let mut state = new_state();
@@ -391,10 +354,17 @@ fn opaque_opening_overflow_keeps_only_admitted_full_metrics() {
         .collect();
     tools.push(json!({"name":"mcp__dropped__pinned"}));
     state.observe_claude_line(&opening_shape(tools), 0, None);
+    observe_system(
+        &mut state,
+        &format!("# MCP Server Instructions\nPreamble.\n\n{instructions}"),
+    );
     observe_blob(&mut state, "opaque", "user", json!({"type":"image"}));
-    state.observe_claude_line(&image_request(), 0, None);
+    let mut request = image_request();
+    request["tail"] = json!(["system", "opaque"]);
+    state.observe_claude_line(&request, 0, None);
     deferred(&mut state, 1, &["mcp__server-000__late"]);
     let wire = finish(state, true, false, true);
+    assert_eq!(wire["start_prompt_media_blocks"], 1);
     let dropped = named(&wire, "dropped");
     assert_eq!(dropped["deferred_chars"], units("mcp__dropped__fetch"));
     assert!(dropped.get("deferred_count").is_none());
@@ -484,19 +454,23 @@ fn proven_image_shape_preserves_deferred_and_late_tool_evidence() {
     );
     let wire = finish(state, true, false, true);
     assert_eq!(wire["start_mcp_servers"].as_array().unwrap().len(), 3);
+    // Request 1 is measured, so every row has full and instruction sizes.
     assert_eq!(
         named(&wire, "docs"),
         &json!({"server":"docs", "full_count":1,
             "full_chars":json_units(&json!({"name":"mcp__docs__search"})),
-            "deferred_count":1, "deferred_chars":units("mcp__docs__fetch"), "late_count":1})
+            "deferred_count":1, "deferred_chars":units("mcp__docs__fetch"), "late_count":1,
+            "instructions_chars":0})
     );
     assert_eq!(
         named(&wire, "names"),
-        &json!({"server":"names", "deferred_count":1, "deferred_chars":units("mcp__names__fetch")})
+        &json!({"server":"names", "full_count":0, "full_chars":0, "deferred_count":1,
+            "deferred_chars":units("mcp__names__fetch"), "instructions_chars":0})
     );
     assert_eq!(
         named(&wire, "late"),
-        &json!({"server":"late", "late_count":1})
+        &json!({"server":"late", "full_count":0, "full_chars":0, "late_count":1,
+            "instructions_chars":0})
     );
 }
 
@@ -1360,4 +1334,219 @@ fn roster_with_rows_keeps_its_bytes() {
         sent.contains(r#""start_mcp_servers":[{"server":"docs""#),
         "{sent}"
     );
+}
+
+/// [format] The host marker is identical on a cold fold, a split opening
+/// restored from its stored facts, and a refold with no further lines.
+#[test]
+fn host_marker_survives_a_split_and_refold() {
+    let marker = "mcp__conductor__GetDiffComments";
+    let mut full = new_state();
+    deferred(&mut full, 0, &[marker]);
+    let mut tail = round_trip(&full);
+    for state in [&mut full, &mut tail] {
+        deferred(state, 1, &["mcp__fixture__later"]);
+    }
+    for state in [&full, &tail, &round_trip(&tail)] {
+        assert!(state.has_tool(marker));
+        assert!(!state.has_tool("mcp__conductor__get_diff_comments"));
+    }
+}
+
+/// [regress] Servers without tools share a rendered notice. A late sign-in
+/// adds tools to the original spelling, even after a checkpoint and freeze.
+#[test]
+fn claude_notices_share_opening_size_and_count_late_repeats() {
+    let mut state = new_state();
+    let delta = json!({"type":"deferred_tools_delta",
+        "needsAuthMcpServers":["plugin:studio:draw", "claude.ai Example (2)"],
+        "failedMcpServers":["offline"], "pendingMcpServers":["slow"]});
+    attach(&mut state, 0, delta.clone());
+    assert_eq!(state.mcp_roster_fact().version(), 5);
+    let mut state = round_trip(&state);
+    let block = "The following MCP servers require authentication before their tools can be used:\nplugin:studio:draw\nclaude.ai Example (2)\n\nSign in 🔑.";
+    observe_blob(
+        &mut state,
+        "notice",
+        "user",
+        json!({"type":"text",
+        "text":format!("<system-reminder>\n{block}\n</system-reminder>")}),
+    );
+    state.observe_claude_line(&opening_shape(vec![]), 0, None);
+    let mut state = round_trip(&state);
+    let mut abandoned = state.clone();
+    abandoned.observe_claude_line(
+        &json!({"type":"api-request","shapeHash":"opening","tail":[]}),
+        0,
+        None,
+    );
+    let unselected = finish(abandoned, true, false, true);
+    assert_eq!(
+        named(&unselected, "plugin:studio:draw")["notice_chars_estimated"],
+        true
+    );
+    state.observe_claude_line(
+        &json!({"type":"api-request","shapeHash":"opening","tail":["notice"]}),
+        0,
+        None,
+    );
+    let mut state = round_trip(&state);
+    attach(&mut state, 6, delta);
+    let changed = state
+        .clone()
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .unwrap();
+    assert!(changed.mcp_roster_changed);
+    deferred(
+        &mut state,
+        7,
+        &[
+            "mcp__plugin_studio_draw__read",
+            "mcp__plugin_studio_draw__list",
+            "mcp__claude_ai_Example_2__read",
+        ],
+    );
+    let state = round_trip(&state);
+    let hidden = finish(state.clone(), true, false, false);
+    assert!(hidden.get("start_mcp_servers").is_none());
+    assert!(hidden.get("start_mcp_servers_method").is_none());
+    let wire = finish(state, true, false, true);
+    assert_eq!(wire["start_mcp_servers_method"], "mcp_servers_v2");
+    assert_eq!(wire["start_mcp_servers"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        named(&wire, "plugin:studio:draw"),
+        &json!({
+            "server":"plugin:studio:draw", "plugin":"studio", "state":"needs_auth",
+            "notice_count":2, "notice_chars":units(block).div_ceil(2), "late_count":2,
+            "full_count":0, "full_chars":0, "instructions_chars":0
+        })
+    );
+    let second = named(&wire, "claude.ai Example (2)");
+    assert_eq!(second["notice_chars"], units(block) / 2);
+    assert_eq!(second["late_count"], 1);
+    assert_eq!(
+        named(&wire, "offline"),
+        &json!({"server":"offline","state":"failed","full_count":0,"full_chars":0,"instructions_chars":0})
+    );
+    let slow = named(&wire, "slow");
+    assert_eq!(slow["state"], "pending");
+    assert_eq!(slow["notice_chars_estimated"], true);
+    assert_eq!(slow["notice_count"], 2);
+}
+
+/// [behaviour] Only unresolved opening states remain. Groups carry counts
+/// and estimates, never the hidden plugin, spelling or connection state.
+#[test]
+fn opening_tool_and_final_delta_resolve_pending_across_tail() {
+    let mut state = new_state();
+    attach(
+        &mut state,
+        0,
+        json!({"type":"deferred_tools_delta","addedNames":[],
+        "pendingMcpServers":["plugin:studio:one","gone","waiting","full"]}),
+    );
+    let mut state = round_trip(&state);
+    attach(
+        &mut state,
+        0,
+        json!({"type":"deferred_tools_delta",
+        "addedNames":["mcp__plugin_studio_one__read"],"pendingMcpServers":["waiting","full"],
+        "needsAuthMcpServers":["plugin:unsafe/name:test","bad/path"]}),
+    );
+    state.observe_claude_line(
+        &opening_shape(vec![json!({"name":"mcp__full__read"})]),
+        0,
+        None,
+    );
+    observe_system(&mut state, "System");
+    state.observe_claude_line(&closing_request(), 0, None);
+    let wire = finish(round_trip(&state), true, false, true);
+    for server in ["gone", "plugin:studio:one", "full"] {
+        assert!(named(&wire, server).get("state").is_none());
+    }
+    assert_eq!(named(&wire, "plugin:studio:one")["deferred_count"], 1);
+    assert_eq!(named(&wire, "full")["full_count"], 1);
+    assert_eq!(named(&wire, "waiting")["state"], "pending");
+    assert_eq!(named(&wire, "waiting")["notice_count"], 2);
+    let group = wire["start_mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["group"] == "unnamed")
+        .unwrap();
+    assert_eq!(group["servers"], 2);
+    assert_eq!(group["notice_count"], 2);
+    assert_eq!(group["notice_chars_estimated"], true);
+    assert!(group.get("state").is_none() && group.get("plugin").is_none());
+    assert!(!wire.to_string().contains("unsafe"));
+}
+
+/// [behaviour] The upload boundary resolves only readable server rows.
+/// Give the child a synthetic HOME without modifying other tests' environment.
+#[test]
+fn upload_resolves_only_readable_plugin_origins() {
+    use crate::snapshots::{
+        apply_upload_policy, cache_adapter_tests::cache_fixture_item, SnapshotSource,
+        SnapshotUploadPolicy,
+    };
+    const CHILD: &str = "OTTTO_MCP_ROSTER_ORIGIN_FIXTURE";
+    if std::env::var_os(CHILD).is_none() {
+        let home = crate::test_scratch::ScratchDir::new("roster-origin");
+        let plugins = home.join(".claude/plugins");
+        std::fs::create_dir_all(plugins.join("synced/account/studio")).unwrap();
+        std::fs::write(
+            plugins.join("installed_plugins.json"),
+            br#"{"plugins":{"local@market":[{}]}}"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "snapshots::session_start::mcp_roster_tests::upload_resolves_only_readable_plugin_origins"])
+            .env(CHILD, "1")
+            .env("HOME", &*home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    let mut state = new_state();
+    attach(
+        &mut state,
+        0,
+        json!({"type":"deferred_tools_delta",
+        "needsAuthMcpServers":["plugin:studio:draw","plugin:local:read","plugin:studio:bad/path"]}),
+    );
+    let mut item = cache_fixture_item();
+    item.session_start = state
+        .finish(true, None, "claude_wire_v1", None, None, None)
+        .map(Box::new);
+    let mut private = item.clone();
+    apply_upload_policy(
+        SnapshotSource::ClaudeCode,
+        std::slice::from_mut(&mut private),
+        SnapshotUploadPolicy::MOST_PRIVATE,
+    );
+    let hidden = serde_json::to_value(private.session_start).unwrap();
+    assert!(hidden.get("start_mcp_servers").is_none());
+    apply_upload_policy(
+        SnapshotSource::ClaudeCode,
+        std::slice::from_mut(&mut item),
+        SnapshotUploadPolicy::default(),
+    );
+    let wire = serde_json::to_value(item.session_start).unwrap();
+    assert_eq!(
+        named(&wire, "plugin:studio:draw")["origin"],
+        "claude_ai_synced"
+    );
+    assert_eq!(named(&wire, "plugin:local:read")["origin"], "installed");
+    let group = wire["start_mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["group"] == "unnamed")
+        .unwrap();
+    assert!(group.get("origin").is_none() && group.get("plugin").is_none());
 }

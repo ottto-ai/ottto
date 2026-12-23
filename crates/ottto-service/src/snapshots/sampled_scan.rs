@@ -22,6 +22,8 @@ pub(crate) struct SharedCache {
     /// Reusable Codex home facts for the active cycle scope only. Cycles are
     /// serialized; returning facts replace every idle scope's entry.
     sidecars: Mutex<BTreeMap<String, crate::snapshots::sources::codex::sidecar::SidecarFacts>>,
+    t3: Mutex<super::scan::host_dispatch::Facts>,
+    pub(super) conductor: Mutex<Option<Box<super::scan::host_dispatch::conductor::Links>>>,
     desktop_titles: Mutex<super::sources::claude::desktop_titles::DesktopTitleFacts>,
     pub(crate) withheld_memo: withheld_account::Memo,
     /// The resumable Codex job slot and held-singleton memo. Charged once,
@@ -39,6 +41,8 @@ impl Default for SharedCache {
     fn default() -> Self {
         Self {
             sidecars: Mutex::default(),
+            t3: Mutex::default(),
+            conductor: Mutex::default(),
             desktop_titles: Mutex::default(),
             withheld_memo: Default::default(),
             cursor: Mutex::new(codex_cursor::CursorState::default()),
@@ -73,6 +77,10 @@ impl HeapLayoutBound for SharedCache {
         self.withheld_memo.heap_bound(c)?;
         self.cursor.heap_bound(c)?;
         self.sidecars.heap_bound(c)?;
+        self.t3.heap_bound(c)?;
+        if let Some(links) = self.conductor.try_lock().ok()?.as_ref() {
+            links.heap_bound(c)?;
+        }
         self.desktop_titles.heap_bound(c)?;
         c.add(self.root_reservation())
     }
@@ -94,6 +102,17 @@ impl SharedCache {
         let mut sidecars = self.sidecars.lock().unwrap_or_else(|e| e.into_inner());
         sidecars.clear();
         sidecars.insert(scope.0.clone(), facts);
+        result
+    }
+
+    pub(in crate::snapshots) fn t3_dispatch(
+        &self,
+        home: &Path,
+    ) -> Option<Arc<super::scan::host_dispatch::T3Dispatch>> {
+        let borrow = || self.t3.lock().unwrap_or_else(|e| e.into_inner());
+        let mut facts = std::mem::take(&mut *borrow());
+        let result = super::scan::host_dispatch::load(home, &mut facts);
+        *borrow() = facts;
         result
     }
 
@@ -149,6 +168,7 @@ impl SharedCache {
 }
 
 pub(super) struct Context {
+    pub(super) conductor_root: Option<Arc<PathBuf>>,
     pub(super) cache: Arc<SharedCache>,
     pub(super) namespace: Scope,
     pub(super) full_files: usize,
@@ -180,7 +200,7 @@ pub(super) struct Context {
 crate::heap_layout_bound::fields!(Context; cache, namespace,
     full_files, tail_files, unchanged_files, native_bytes, full_native_bytes, sample_bytes, full_reasons,
     priority_replays, same_size_touch_proven, codex_side_only_reselect, codex_side_only_reselect_incomplete_census, codex_side_only_first_binding,
-    admission);
+    admission; optional conductor_root);
 
 pub(super) struct Active {
     pub(super) key: String,
@@ -264,6 +284,7 @@ impl OwnedSourceScan {
         if admitted {
             sampled_audit::normalize_marker_storage(&mut self.index);
             self.sampling = Some(Context {
+                conductor_root: None,
                 cache,
                 namespace,
                 full_files: 0,
@@ -503,6 +524,8 @@ mod cache_lifecycle_tests {
         cache.withheld_memo.heap_bound(&mut parts).unwrap();
         cache.sidecars.heap_bound(&mut parts).unwrap();
         cache.desktop_titles.heap_bound(&mut parts).unwrap();
+        cache.t3.heap_bound(&mut parts).unwrap();
+        cache.conductor.heap_bound(&mut parts).unwrap();
         assert_eq!(
             whole.bytes,
             OFF_MAIN_SHARED_BYTES
@@ -512,6 +535,10 @@ mod cache_lifecycle_tests {
         );
         {
             let _held = cache.cursor.lock().unwrap();
+            assert!(bound(&cache, usize::MAX).is_none());
+        }
+        {
+            let _held = cache.t3.lock().unwrap();
             assert!(bound(&cache, usize::MAX).is_none());
         }
         assert!(bound(&cache, usize::MAX).is_some());

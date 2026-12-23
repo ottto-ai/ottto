@@ -2,14 +2,14 @@ mod cloud_connect;
 mod launch_check;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use ottto_core::local_client::LocalSocketPath;
 use ottto_core::{
-    client_control_token, compiled_release_version, default_socket_path, execute_local_uninstall,
-    failure_summary, ingest_claude_statusline_payload, install_owner_for_path,
-    kickstart_macos_launch_agent, kickstart_macos_launch_agent_by,
-    load_or_create_control_token_unless_daemon_owns, local_lifecycle_home_dir,
-    request_unix_socket_until, request_unix_socket_until_once, request_unix_socket_with_timeout,
-    LocalRequestError, TokenStoreError, UninstallExecutionOptions, LOCAL_CONTROL_REFRESH_TIMEOUT,
-    LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME, OTTTO_SOCKET_ENV,
+    client_control_token, compiled_release_version, execute_local_uninstall, failure_summary,
+    ingest_claude_statusline_payload, install_owner_for_path, kickstart_macos_launch_agent,
+    kickstart_macos_launch_agent_by, load_or_create_control_token_unless_daemon_owns,
+    local_lifecycle_home_dir, LocalRequestError, TokenStoreError, UninstallExecutionOptions,
+    LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME,
+    OTTTO_SOCKET_ENV,
 };
 use ottto_protocol::{
     expected_local_control_protocol_version, AgentContextQuery, AgentCostsQuery,
@@ -157,7 +157,7 @@ struct CloudArgs {
 enum CloudCommand {
     #[command(
         about = "Connect Amazon Bedrock billing from this Mac",
-        after_help = "Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume."
+        after_help = "Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume.\n\nThe default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only."
     )]
     Connect(CloudConnectArgs),
     #[command(about = "Show connectors and any setup in progress")]
@@ -170,7 +170,14 @@ enum CloudCommand {
 struct CloudConnectArgs {
     #[arg(long, value_enum, help = "Cloud billing source")]
     source: CloudSourceArg,
-    #[arg(long, help = "Also read Bedrock usage numbers from CloudWatch")]
+    #[arg(
+        long,
+        help = "Read Bedrock cost only, without CloudWatch usage numbers"
+    )]
+    billing_only: bool,
+    /// Usage numbers are the default; resume commands name this flag so a rerun sends
+    /// the same request.
+    #[arg(long, hide = true, conflicts_with = "billing_only")]
     metrics: bool,
     #[arg(long, help = "Replace the AWS account already connected")]
     reconnect: bool,
@@ -190,6 +197,18 @@ struct CloudConnectArgs {
     /// read first so a rerun stops once it saved or ended.
     #[arg(long, hide = true, value_name = "ID", requires = "request_id", value_parser = cloud_connect::valid_attempt)]
     attempt: Option<String>,
+}
+
+impl CloudConnectArgs {
+    /// CloudWatch usage numbers, like the browser connect, unless `--billing-only`.
+    fn reads_metrics(&self) -> bool {
+        if self.metrics || self.billing_only {
+            return self.metrics;
+        }
+        // A resume command names one of the two flags. One that names neither came from a
+        // CLI before usage numbers were the default, and meant cost only.
+        self.request_id.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -833,7 +852,7 @@ struct DiagnosticsCollectArgs {
 
 #[derive(Debug)]
 struct Invocation {
-    socket: PathBuf,
+    socket: LocalSocketPath,
     request: LocalControlRequest,
     output_mode: OutputMode,
     auto_start: bool,
@@ -859,7 +878,7 @@ fn main() {
     if let Command::LaunchCheck(args) = &cli.command {
         let code = launch_check::run(
             args,
-            cli.socket.clone().unwrap_or_else(default_socket_path),
+            LocalSocketPath::resolve(cli.socket.clone()),
             cli.token.as_deref(),
         );
         std::process::exit(code);
@@ -1114,34 +1133,60 @@ fn request_with_autostart_budget(
     deadline: Option<Instant>,
     retry: &dyn Fn() -> Option<(LocalControlRequest, ExchangeBound)>,
 ) -> Result<LocalControlResponse, CliError> {
-    let error = match send_local(&invocation.socket, request, bound) {
+    finish_request(
+        invocation,
+        send_local(&invocation.socket, request, bound),
+        deadline,
+        || {
+            let kickstart = |deadline: Option<Instant>| match deadline {
+                Some(deadline) => kickstart_macos_launch_agent_by(deadline),
+                None => kickstart_macos_launch_agent(),
+            };
+            autostart_and_retry(&invocation.socket, kickstart, deadline, retry)
+        },
+    )
+}
+
+fn finish_request(
+    invocation: &Invocation,
+    result: Result<LocalControlResponse, LocalRequestError>,
+    deadline: Option<Instant>,
+    autostart: impl FnOnce() -> anyhow::Result<LocalControlResponse>,
+) -> Result<LocalControlResponse, CliError> {
+    let error = match result {
         Ok(response) => return Ok(response),
         Err(error) => error,
     };
+    if matches!(error, LocalRequestError::UnsafeSocketPath(_)) {
+        return Err(unsafe_socket_path_error(&error, false));
+    }
     // Only kickstart+retry when the daemon was not accepting
     // connections. A post-connect timeout means the daemon is alive but
     // busy (e.g. a slow multi-source agent-status refresh); restarting
     // it would interrupt healthy in-flight work and not help anyway.
     let (mut failure, autostart_error) = if invocation.auto_start && error.is_connect_failure() {
-        let kickstart = |deadline: Option<Instant>| match deadline {
-            Some(deadline) => kickstart_macos_launch_agent_by(deadline),
-            None => kickstart_macos_launch_agent(),
-        };
-        match autostart_and_retry(&invocation.socket, kickstart, deadline, retry) {
+        match autostart() {
             Ok(response) => return Ok(response),
-            Err(autostart_error) => (
-                daemon_unavailable_error(
-                    error.to_string(),
-                    &invocation.socket,
-                    true,
-                    Some(autostart_error.to_string()),
-                ),
-                Some(autostart_error),
-            ),
+            Err(autostart_error) => {
+                if let Some(error @ LocalRequestError::UnsafeSocketPath(_)) =
+                    autostart_error.downcast_ref::<LocalRequestError>()
+                {
+                    return Err(unsafe_socket_path_error(error, true));
+                }
+                (
+                    daemon_unavailable_error(
+                        error.to_string(),
+                        invocation.socket.as_ref(),
+                        true,
+                        Some(autostart_error.to_string()),
+                    ),
+                    Some(autostart_error),
+                )
+            }
         }
     } else {
         (
-            daemon_unavailable_error(error.to_string(), &invocation.socket, false, None),
+            daemon_unavailable_error(error.to_string(), invocation.socket.as_ref(), false, None),
             None,
         )
     };
@@ -1183,33 +1228,31 @@ fn add_cause_details(
 }
 
 fn send_local(
-    socket: &Path,
+    socket: &LocalSocketPath,
     request: &LocalControlRequest,
     bound: ExchangeBound,
 ) -> Result<LocalControlResponse, LocalRequestError> {
     match bound {
-        ExchangeBound::PerCall(timeout) => {
-            request_unix_socket_with_timeout(socket, request, timeout)
-        }
-        ExchangeBound::Until(at) => request_unix_socket_until(socket, request, at),
+        ExchangeBound::PerCall(timeout) => socket.request_with_timeout(request, timeout),
+        ExchangeBound::Until(at) => socket.request_until(request, at),
     }
 }
 
 /// [`send_local`] for one probe of a daemon that is starting: the boot loop already polls, so a
 /// refused connect gets no retry window of its own.
 fn probe_local(
-    socket: &Path,
+    socket: &LocalSocketPath,
     request: &LocalControlRequest,
     bound: ExchangeBound,
 ) -> Result<LocalControlResponse, LocalRequestError> {
     match bound {
-        ExchangeBound::Until(at) => request_unix_socket_until_once(socket, request, at),
+        ExchangeBound::Until(at) => socket.probe_until(request, at),
         bound => send_local(socket, request, bound),
     }
 }
 
 fn autostart_and_retry(
-    socket: &Path,
+    socket: &LocalSocketPath,
     kickstart: impl FnOnce(Option<Instant>) -> anyhow::Result<()>,
     deadline: Option<Instant>,
     retry: &dyn Fn() -> Option<(LocalControlRequest, ExchangeBound)>,
@@ -2239,7 +2282,7 @@ fn build_invocation(cli: Cli, output_mode: OutputMode) -> Invocation {
     let token = cli
         .token
         .unwrap_or_else(|| default_cli_control_token(output_mode));
-    let socket = cli.socket.unwrap_or_else(default_socket_path);
+    let socket = LocalSocketPath::resolve(cli.socket);
     let command = local_command(cli.command);
     let cached = matches!(command, LocalControlCommand::AgentStatusCached { .. });
     let protocol_version = expected_local_control_protocol_version(&command);
@@ -2757,6 +2800,25 @@ fn payload_summary(payload: &serde_json::Value) -> String {
     )
 }
 
+fn unsafe_socket_path_error(error: &LocalRequestError, autostart_attempted: bool) -> CliError {
+    CliError {
+        code: CliErrorCode::UnsafeSocketPath,
+        message: format!("Ottto refused the local service socket path: {error}"),
+        retryable: false,
+        details: BTreeMap::from([
+            (
+                "stage".to_string(),
+                RedactedValue::String(error.stage().to_string()),
+            ),
+            ("cause".to_string(), RedactedValue::String(error.cause())),
+            (
+                "autostart_attempted".to_string(),
+                RedactedValue::Bool(autostart_attempted),
+            ),
+        ]),
+    }
+}
+
 fn daemon_unavailable_error(
     message: String,
     socket: &Path,
@@ -2858,6 +2920,44 @@ mod tests {
         let actual = serde_json::to_value(&invocation.request).expect("request serializes");
         let expected: serde_json::Value = serde_json::from_str(fixture).expect("fixture parses");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn unsafe_socket_refusal_survives_direct_requests_and_autostart_probes() {
+        let mut invocation = invocation_from_cli(
+            Cli::try_parse_from(["ottto", "--token", "synthetic", "status"]).unwrap(),
+        );
+        invocation.auto_start = true;
+        let unsafe_path =
+            || LocalRequestError::UnsafeSocketPath(anyhow::anyhow!("unsafe directory"));
+        let deadline = Some(Instant::now() + Duration::from_secs(1));
+        let ordinary = finish_request(&invocation, Err(unsafe_path()), None, || {
+            panic!("an unsafe path must never kickstart the service")
+        })
+        .unwrap_err();
+        let cloud = finish_request(&invocation, Err(unsafe_path()), deadline, || {
+            panic!("an unsafe path must never kickstart the service")
+        })
+        .unwrap_err();
+        let post_kickstart = finish_request(
+            &invocation,
+            Err(LocalRequestError::Connect(anyhow::anyhow!("daemon absent"))),
+            deadline,
+            || Err(anyhow::Error::new(unsafe_path())),
+        )
+        .unwrap_err();
+        for (error, attempted) in [(ordinary, false), (cloud, false), (post_kickstart, true)] {
+            assert_eq!(error.code, CliErrorCode::UnsafeSocketPath);
+            assert!(!error.retryable);
+            assert_eq!(
+                error.details["autostart_attempted"],
+                RedactedValue::Bool(attempted)
+            );
+            assert_eq!(
+                error.details["stage"],
+                RedactedValue::String("socket_path".into())
+            );
+        }
     }
 
     #[test]
@@ -3697,7 +3797,7 @@ mod tests {
             seen
         });
         let invocation = Invocation {
-            socket: path.clone(),
+            socket: path.clone().into(),
             request: LocalControlRequest {
                 request_id: "req_setup_test".to_string(),
                 protocol_version: LOCAL_CONTROL_PROTOCOL_VERSION,
@@ -4039,7 +4139,7 @@ mod tests {
         );
         invocation.request.request_id = "req_cli_fix_codex_fixture".to_string();
 
-        assert_eq!(invocation.socket, PathBuf::from("/tmp/ottto.sock"));
+        assert_eq!(invocation.socket.as_ref(), Path::new("/tmp/ottto.sock"));
         assert_eq!(invocation.output_mode, OutputMode::Json);
         assert_eq!(invocation.request.token.as_deref(), Some("test-token"));
         assert_eq!(

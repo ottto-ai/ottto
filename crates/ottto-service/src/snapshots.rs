@@ -210,6 +210,7 @@ mod launcher_recognition_tests;
 mod local_context_points;
 pub(crate) use local_context_points::LocalContextPoint;
 use local_context_points::LocalContextPoints;
+pub(crate) use sources::codex::line::codex_tool_surface_from_meta;
 pub(crate) use sources::codex::mcp_version as codex_version;
 pub(crate) mod discovery_growth;
 #[cfg(test)]
@@ -608,6 +609,7 @@ pub struct SourceScanResult {
     /// earlier census, not this scan) and when it completed clean.
     pub census_residue_index_key_count: usize,
     pub census_residue_archived_rollout_count: usize,
+    pub(crate) folders: crate::snapshot_roots::folders::Page,
     pub snapshots: Vec<SnapshotItem>,
     /// Forced Claude twins held for a newer build on this acquisition page.
     pub(crate) newer_build_held: BTreeSet<String>,
@@ -1165,8 +1167,8 @@ pub use scan::lines::parser::{
     parse_claude_code_jsonl_file, parse_codex_jsonl_file, parse_pi_jsonl_file,
 };
 use scan::lines::parser::{
-    FinishCapture, FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines, OwnedJsonlParser,
-    ParsedJsonlFile, PreFinalization, UsageEvidence, UsageShape,
+    ClaudeFinish, FinishCapture, FinishFacts, FinishInputs, FinishRequest, LineFn, NativeLines,
+    OpenFacts, OwnedJsonlParser, ParsedJsonlFile, PreFinalization, UsageEvidence, UsageShape,
 };
 
 pub(crate) use scan::lines::parser::release_line_buffer;
@@ -1221,6 +1223,13 @@ fn system_time_unix_nanos_i128(value: SystemTime) -> Option<i128> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|duration| i128::try_from(duration.as_nanos()).ok())
+}
+
+/// Share response identity and numeric usage admission with the context reader.
+/// A qualifying record with neither ID is a distinct reply on every line.
+pub(crate) fn claude_cache_reply(line: &[u8]) -> Option<Option<String>> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    claude_code_delta_usage(&value).map(|_| claude_code_usage_dedup_key(&value))
 }
 
 fn claude_response_key(value: &Value, sequence: u64) -> String {
@@ -1324,13 +1333,15 @@ fn bounded_rfc3339_millis(ms: i64) -> Option<String> {
 fn activity_bucket_from_timestamp(value: &str) -> Option<(String, String)> {
     let parsed = OffsetDateTime::parse(value, &Rfc3339).ok()?;
     let utc = parsed.to_offset(time::UtcOffset::UTC);
-    let bucket_seconds = utc.unix_timestamp().div_euclid(3600) * 3600;
-    let bucket_start = OffsetDateTime::from_unix_timestamp(bucket_seconds)
+    Some((activity_hour(utc)?, utc.format(&Rfc3339).ok()?))
+}
+
+fn activity_hour(at: OffsetDateTime) -> Option<String> {
+    let bucket_seconds = at.unix_timestamp().div_euclid(3600) * 3600;
+    OffsetDateTime::from_unix_timestamp(bucket_seconds)
         .ok()?
         .format(&Rfc3339)
-        .ok()?;
-    let normalized_timestamp = utc.format(&Rfc3339).ok()?;
-    Some((bucket_start, normalized_timestamp))
+        .ok()
 }
 
 fn usd_picos_string(value: u128) -> String {
@@ -1376,8 +1387,10 @@ pub(crate) use discovery::candidate::{
 const CODEX_SIDECAR_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) use sources::claude::settings_defaults::{
-    load_claude_settings_defaults, read_claude_settings_document, ClaudeConfigDefaultsOutcome,
-    ClaudeSettingsDocument, ClaudeSettingsScope,
+    claude_settings_chain, claude_settings_defaults_from_documents, load_claude_settings_defaults,
+    parse_claude_settings_bytes, read_bounded_settings_file, read_claude_settings_document,
+    ClaudeConfigDefaultsOutcome, ClaudeDefaultsView, ClaudeSettingsDocument, ClaudeSettingsScope,
+    SettingsFileOwner, SettingsFileRefusal,
 };
 pub(crate) use sources::codex::config_defaults::parse_codex_config_defaults;
 

@@ -1137,6 +1137,9 @@ pub(in crate::snapshots) fn semantic_attribution(item: &SnapshotItem) -> Value {
         "origin": &item.origin,
         "facts": semantic_attribution_facts(item),
     });
+    if let Some(dispatch) = item.host_dispatch {
+        value["host_dispatch"] = json!(dispatch);
+    }
     if matches!(
         item.provenance.collector.as_str(),
         claude_request_accounts::COMPLETE

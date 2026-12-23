@@ -3,6 +3,8 @@ use super::*;
 #[cfg(unix)]
 mod claude_collection_oracle_tests;
 #[cfg(unix)]
+mod claude_default_slot_binding;
+#[cfg(unix)]
 mod claude_selection_oracle_tests;
 
 /// The account resolution `collect_claude_status` performs, for tests that
@@ -1662,6 +1664,7 @@ exit 1
                             "refresh_token",
                             "identity_path",
                             "credential_path",
+                            "host_apps",
                         ]
                         .contains(&key.as_str()),
                         "private field leaked: {key}"
@@ -1729,6 +1732,7 @@ exit 1
         serde_json::json!({"diagnostics": [{"code": "claude_slot_worker_reconciliation_refused"}]}),
         serde_json::json!({"diagnostics": [{"message": collection_code}]}),
         serde_json::json!({"code": collection_code}),
+        serde_json::json!({"accounts": [{"host_apps": []}]}),
     ] {
         assert!(std::panic::catch_unwind(|| assert_public_fields(&forbidden, "")).is_err());
     }
@@ -11417,6 +11421,7 @@ fn single_caller_accounts_status(
         auth_code_entry_supported: None,
         retained_provisional_login_count: None,
         consent_covers_limit_reads: None,
+        host_apps: Vec::new(),
     }
 }
 
@@ -13160,6 +13165,7 @@ fn claude_anchor_projection_supports_five_accounts_and_default_switching() {
         auth_code_entry_supported: None,
         retained_provisional_login_count: None,
         consent_covers_limit_reads: None,
+        host_apps: Vec::new(),
     };
 
     for switched_to in [0, 1, 4, 2, 0] {
@@ -13985,6 +13991,111 @@ fn claude_runtime_defaults_carry_auto_compact_settings() {
     );
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// [money] The upload for a default folder whose settings set a 400k
+/// window, a 500k window for one model and a 300k env window: the env window
+/// with its label, no per-model map or map source, the switch unchanged. An
+/// env window above 10M is not applied, so that upload is byte for byte the
+/// one without the env entry. A credential-shaped model key and other env
+/// entries are never uploaded.
+#[test]
+fn claude_runtime_defaults_upload_the_env_auto_compact_window() {
+    let wire = |name: &str, env: &str| {
+        let (root, paths) = claude_settings_fixture(
+            name,
+            &format!(
+                "{{\"autoCompactWindow\": 400000, \"autoCompactEnabled\": true, \"modelSettings\": {{\"claude-opus-5-5\": {{\"autoCompactWindow\": 500000}}, \"sk-synthetic-model\": {{\"autoCompactWindow\": 450000}}}}, \"env\": {{\"SYNTHETIC_TOKEN\": \"sentinel-env-value\"{env}}}}}\n"
+            ),
+        );
+        let mut snapshot = base_snapshot(
+            SourceKind::ClaudeCode,
+            AgentStatusState::Available,
+            AgentStatusCollectionMethod::CliJson,
+            "2026-07-25T10:00:00Z".to_string(),
+            "2026-07-25T10:05:00Z".to_string(),
+        );
+        snapshot.runtime_defaults =
+            claude_runtime_defaults_from_paths("2026-07-25T10:00:00Z", &paths).defaults;
+        let survived = snapshot
+            .redacted_for_backend()
+            .runtime_defaults
+            .expect("survives redaction");
+        let _ = std::fs::remove_dir_all(root);
+        let wire = serde_json::to_string(&survived).expect("serialize runtime defaults");
+        assert!(!wire.contains("sentinel") && !wire.contains("sk-synthetic"));
+        wire
+    };
+    let expected = |tokens: u64, source: &str, by_model: serde_json::Value| {
+        let mut sources = serde_json::json!({
+            "auto_compact_enabled": "claude_code.settings.autoCompactEnabled",
+            "auto_compact_tokens": source,
+            "fast_mode_enabled": "claude_code.default.fastMode",
+        });
+        let mut wire = serde_json::json!({
+            "captured_at": "2026-07-25T10:00:00Z",
+            "provenance": "config_file",
+            "fast_mode_enabled": false,
+            "auto_compact_tokens": tokens,
+            "auto_compact_enabled": true,
+            "selector_context": {
+                "auto_compact_enabled": "true",
+                "auto_compact_tokens": tokens.to_string(),
+                "fast_mode_enabled": "false",
+            },
+        });
+        if !by_model.is_null() {
+            wire["auto_compact_tokens_by_model"] = by_model;
+            sources["auto_compact_tokens_by_model"] =
+                serde_json::json!("claude_code.settings.modelSettings");
+        }
+        wire["selector_sources"] = sources;
+        wire
+    };
+    let parsed = |wire: &str| serde_json::from_str::<serde_json::Value>(wire).unwrap();
+
+    let env = wire(
+        "auto-compact-env",
+        ", \"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"300000\"",
+    );
+    assert_eq!(
+        parsed(&env),
+        expected(
+            300_000,
+            "claude_code.settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            serde_json::Value::Null
+        )
+    );
+    let without_env = wire("auto-compact-no-env", "");
+    assert_eq!(
+        parsed(&without_env),
+        expected(
+            400_000,
+            "claude_code.settings.autoCompactWindow",
+            serde_json::json!({"claude-opus-5-5": 500000})
+        )
+    );
+    // The exact bytes main uploads for this fixture, which reads no `env`.
+    assert_eq!(
+        without_env,
+        concat!(
+            r#"{"captured_at":"2026-07-25T10:00:00Z","provenance":"config_file","#,
+            r#""fast_mode_enabled":false,"auto_compact_tokens":400000,"#,
+            r#""auto_compact_tokens_by_model":{"claude-opus-5-5":500000},"#,
+            r#""auto_compact_enabled":true,"selector_context":{"#,
+            r#""auto_compact_enabled":"true","auto_compact_tokens":"400000","#,
+            r#""fast_mode_enabled":"false"},"selector_sources":{"#,
+            r#""auto_compact_enabled":"claude_code.settings.autoCompactEnabled","#,
+            r#""auto_compact_tokens":"claude_code.settings.autoCompactWindow","#,
+            r#""auto_compact_tokens_by_model":"claude_code.settings.modelSettings","#,
+            r#""fast_mode_enabled":"claude_code.default.fastMode"}}"#,
+        )
+    );
+    let above_bound = wire(
+        "auto-compact-env-above-bound",
+        ", \"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"20000000\"",
+    );
+    assert_eq!(above_bound, without_env);
 }
 
 /// A higher file's top-level `"auto"` answers for that file: the lower file's

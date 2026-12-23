@@ -611,9 +611,15 @@ impl SnapshotAccumulator {
     }
 
     pub(in crate::snapshots) fn set_title(&mut self, title: Option<String>, source: &str) {
-        // Claude transcript titles come from already validated customTitle records.
-        // Preserve that validation policy through this second normalization while
-        // retaining the existing emitted source and Codex transcript-title policy.
+        // Only user-set Desktop titles reach this guard with a title already
+        // present. A Claude subagent still gets its own independent label.
+        if self.title_source.as_deref() == Some("custom_title")
+            && !matches!(source, "custom_title" | "desktop_title" | "agent_label")
+        {
+            return;
+        }
+        // Claude customTitle fields on other records retain their validation
+        // policy even though they carry no explicit rename provenance.
         let normalization_source =
             if self.source == SnapshotSource::ClaudeCode && source == "transcript_title" {
                 "custom_title"

@@ -4162,3 +4162,27 @@ fn spanless_first_desktop_request_fold_respects_cutoff() {
         }
     });
 }
+
+/// [money] Optional sender classes give way to launcher and tagged shares first.
+#[test]
+fn dispatch_is_shed_before_any_identity_or_launcher_evidence() {
+    let (mut item, proof) = sticky_session(3);
+    item.origin = Some(SnapshotOrigin {
+        entrypoint: Some("t3-code".into()),
+        ..Default::default()
+    });
+    sticky_receiver_totals(&mut item);
+    let ledger = identity::AcceptedBuckets::for_test();
+    let mut expected = item.clone();
+    identity::apply_with_accepted_for_test(&mut expected, &proof, &ledger).unwrap();
+    assert!(!expected.request_evidence.is_empty());
+    let reserve = identity::MAX_ITEM_BYTES - identity::item_bytes(&expected);
+    item.host_dispatch = Some(Default::default());
+    identity::apply_with_reserved_bytes_for_test(&mut item, &proof, &ledger, reserve, None)
+        .unwrap();
+    assert!(item.host_dispatch.is_none());
+    assert_eq!(
+        serde_json::to_value(item).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+}

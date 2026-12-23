@@ -251,7 +251,7 @@ accepting version 1 binaries; there is no version negotiation.
 
 | Stage | Local fields | Meaning |
 | --- | --- | --- |
-| `startup` | `counts.malloc_large_cache_set`, `counts.malloc_large_cache`, `counts.malloc_space_efficient_set`, `counts.malloc_space_efficient` | Once before serving: each allocator setting's presence and numeric value (null if absent or nonnumeric); `source` is `unknown` because this is process-wide. Confirms launch configuration, not allocator support. |
+| `startup` | `counts.malloc_large_cache_set`, `counts.malloc_large_cache`, `counts.malloc_space_efficient_set`, `counts.malloc_space_efficient`, `counts.layout_supported` | Once before serving, with `source` set to `unknown` for this process-wide row. Each allocator setting reports presence and numeric value (null if absent or nonnumeric), without verifying allocator support. `layout_supported` is always a boolean. It is `true` when the daemon can use its validated heap size bounds for this build's compiler and target. |
 | `shutdown` | none (`counts` is `{}`) | Once when the process receives SIGTERM, after startup diagnostics. Unix only. Records that the stop signal arrived; it does not detect hangs or say who sent it. The process still dies by SIGTERM. A missing row proves nothing: SIGKILL, a crash, a signal before startup or a failed write leave none. |
 | `claude_request_identity_over_cap` | `counts.claude_request_identity_over_cap`: `evidence_entries`, `authority_keys`, `parts_per_row`, `parts_per_item`, `rows`, `bytes`, `near_cap`, `identity_over_cap_held`; `counts.claude_request_identity_last_over_cap_item_bytes` | Cumulative, saturating process counters per cap reason, plus the attempted tagged item's last budgeted compact wire byte size, including semantic framing. One attempt can increment several reasons; retries count separately. `near_cap` counts tagged bodies above half the negotiated increased Claude cap, including bodies that fit; it is a warning, never a refusal. Missing/invalid receiver hints preserve the existing six-label output. `identity_over_cap_held` alarms from the first increased-cap body still over a cap after display shedding; its prior ACK remains and usage stays owed until a higher receiver cap or settled-history segments permit sending. Both additive labels are omitted while zero. The last size also includes these warning attempts. Recorded before budget recovery or full-strip fallback. Labels are append-only. No row content or identity is logged or uploaded. |
 
@@ -314,9 +314,26 @@ pass:
   boundary (`alive_at_boundary`, report-only: the continuation worker may hold
   its own), pieces over the 1 MiB merge bound (`piece_over_bound`), merge
   scratch the allocator refused (`alloc_failed`; the count fails closed, never
-  an abort), the longest pre-tokenizer piece a count saw in bytes
+  an abort), texts over the 2 MiB whole-text bound (`text_over_bound`; a Codex
+  start's own count has none), the longest pre-tokenizer piece a count saw in bytes
   (`longest_piece_bytes`, a refused piece included), and the process's
   `alive_high_water`.
+
+The separate composition worker reports one `context_composition_meter` line
+per Codex or Claude Code pass (`source`) in the service error log. For Claude
+Code a build is the 1 MiB word memory of its counter, made on the pass's first
+count. Sum `builds` by the UTC date of `at` for daily builds. The line includes total native build time in
+`build_ms`, `drops`, `build_failed`, `alive_high_water`, `lent_at_boundary`
+and `alive_at_boundary`. The peak should be at most one, with both boundary
+counts zero. The main process reports its own peak separately.
+
+The same line reports total milliseconds holding built meters (`held_ms`).
+It counts overflows (`count_failed`), caught counting panics (`panicked`),
+calls without a lend (`out_of_scope`), pieces exceeding the merge limit
+(`piece_over_bound`), refused scratch allocations (`alloc_failed`) and texts
+over the 2 MiB whole-text bound (`text_over_bound`).
+A single failed build can leave multiple items using length for the rest of a read.
+
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census
 flags are part of the binding, so every reached head moves with no real
@@ -1358,6 +1375,33 @@ persisted). Coverage follows that read:
 Each footprint cycle's `context_footprint_harvest_metrics` line adds these
 counts, with no paths or values:
 
+- `probe_folder` (this cycle, when at least one workspace was found): `ok`, or
+  why the fixed working folder `<support>/claude-empty-cwd` stopped the
+  cycle's empty-folder `/context` reads: `not_empty`, `symlink`,
+  `not_a_directory`, `not_owned` or `unavailable`. On macOS, a folder is
+  `unavailable` when its extended access control list grants access or
+  cannot be checked. The daemon preserves the folder's contents. Empty or remove
+  a populated folder to resume empty-folder reads. The next read recreates a
+  missing folder.
+- `managed_mcp_blocked` (this cycle): reads skipped because a readable,
+  valid `managed-mcp.json` makes Claude Code reject `--strict-mcp-config`.
+  A refused file read, including one over 1 MiB or two seconds, also counts.
+  Empty-folder reads always require strict mode. The one read that samples
+  MCP servers in a trusted workspace can still run.
+  [Claude Code managed MCP configuration](https://code.claude.com/docs/en/managed-mcp#servers-passed-with---mcp-config-or---strict-mcp-config).
+- `trust_files_read`, `trust_files_missing`, `trust_files_skipped` (this
+  cycle): Claude Code `.claude.json` files (the default one and one per
+  registered Claude account folder) read for folder trust, absent, or skipped:
+  unreadable, not a regular file, over 64 MiB, not valid JSON, or a file
+  (or the folder holding it) that is not yours alone to write. On macOS,
+  access grants in an extended access control list or an error checking the
+  list also skip the file. Deny-only lists are accepted.
+  A skipped file grants no trust that cycle.
+- `trusted_workspaces`, `empty_folder_workspaces` (this cycle): route
+  selections, counted before each read starts (a read refused before Claude
+  Code starts still counts): workspaces routed to a read inside the folder
+  because you trusted it in Claude Code, and workspaces routed to the empty
+  folder.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `footprint_observer_files`, `footprint_observer_bytes` (now): files held and
@@ -1847,6 +1891,17 @@ walk, or `generation`; a retiring finish that exits before arming reports
 `entity_deferred`, `entity_refused` or `receipt_failed`; one whose terminal
 receipt read a zero window reports `window_zero` and clears the record).
 Counts and enum names only.
+
+A pass that starts a walk while cache heads are pending emits a second
+`walk_gate` point, whatever its `rest_veto`, with counts of those rows, one
+row per file: `pending_cache_heads_total`; `pending_cache_heads_headless` (no
+session of the row holds an accepted head yet); and
+`pending_cache_heads_oldest_unchanged_hours` (the most whole hours since any
+row's indexed file last changed; 0 when no row's file is indexed). The ledger
+keeps no pending-since time, so the hours are a clue to a row's age and not a
+measure of it: a row recorded on an old file reads old at once, and a row
+whose file changed again reads young. Hours that keep rising from one reading
+to the next while the total holds point at rows that do not settle.
 
 `bounded_traversal_transition` rows carry the walk's counts, including
 `listing_changes_without_hint`: changed files a listing queued that no watcher

@@ -132,7 +132,57 @@ review, it runs on Linux:
   repository script tests, and the public export and secret checks;
 - `Rust advisory audit` and `Dependency review`.
 
-The macOS job, `Rust contracts`, does not run on pull requests. It runs in the
-merge queue, which retests each queued pull request on top of `main`. The exact
-commands are in [.github/workflows/ci.yml](../.github/workflows/ci.yml) and
+The merge queue retests each queued pull request on top of `main`.
+`Rust contracts` is the required verdict for the macOS and Ubuntu jobs on that
+merge-group SHA. Ubuntu runs the runtime suite, doctests, connector tests, and
+both format checks. The macOS job runs Clippy for both workspaces, macOS
+surface checks, the layout receipt, and the runtime tests selected in
+[`scripts/ci_macos_runtime_tests.txt`](../scripts/ci_macos_runtime_tests.txt).
+Keep native watcher, APFS, and xattr assertions in that selection even when
+the tests also run on Ubuntu. Before either workspace builds on the selected
+Mac job, the source guard checks test bodies and direct unqualified calls to
+same-file functions for OS-dependent cfgs. Add the test to the selection or
+record a test-specific reason in
+[`scripts/ci_macos_runtime_exclusions.txt`](../scripts/ci_macos_runtime_exclusions.txt)
+when it has no Mac-specific assertion to cover. The daily cache refresh and ordinary full
+dispatch still run the full Mac suite.
+
+The queue compares both jobs' executed IDs with the unfiltered runnable Mac
+catalog. IDs include the workspace, Cargo target, and Rust test name. The
+verifier prints the exact Linux-only IDs from the Ubuntu execution that are
+absent from the Mac catalog. Mac-only runnable IDs must appear in the native
+execution. Libtest's ignored tests keep their normal policy. Adding a new
+Mac-only unit or integration test outside an existing selector requires a list
+update. Adding a Mac-only doctest or connector test also requires expanding the
+native execution scope before the queue can pass.
+
+The same source guard also runs in `Public surface checks` on every pull
+request (Linux, a few seconds), so a missing list entry fails there instead of
+in the queue. It finds tests that compile only for macOS through a `cfg` on the
+test, an enclosing module, the module declaration, or a file-level `#![cfg]`.
+Such a test must be selected; an exclusion cannot cover it, because it never
+runs on Ubuntu. Run `python3 scripts/ci_rust_coverage.py check-macos-selection`
+to see the exact line to add.
+
+For a same-SHA coverage and timing comparison, use a branch with a green Linux
+run on its head and dispatch `gh workflow run ci.yml --ref <branch> -f rust_compare=true`.
+The comparison adds one full Mac baseline and requires its executed IDs to
+equal the split's combined coverage after excluding the listed Linux-only IDs.
+Use the first attempt or rerun all jobs together so every coverage artifact
+belongs to the same attempt. The exact commands are in
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) and
 [.github/workflows/linux-tests.yml](../.github/workflows/linux-tests.yml).
+
+## Landing Pull Requests
+
+Run `scripts/pr_merge_when_mac_green.sh <pr-number> [<pr-number>...]` to wait
+for the pull-request checks and land through the merge queue. Pass several PR
+numbers in one invocation to enqueue them together. Each PR is enqueued as
+soon as its own checks pass, so ready PRs can share a merge group while any
+other PR continues waiting or fails independently.
+
+For a batch, the guard prefixes its live output with the PR number and prints
+a final result and exit code per PR. The batch exits 0 when all PRs merge.
+Otherwise it returns the highest-priority failure in this order:
+2 (usage), 7 (GitHub CLI error), 3 (refused), 4 (failed check or queue removal),
+5 (head moved), 6 (timeout), then the first unexpected failure in input order.

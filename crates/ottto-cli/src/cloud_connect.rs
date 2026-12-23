@@ -314,13 +314,7 @@ fn call(
     let bound = crate::ExchangeBound::Until(until);
     let response =
         crate::request_with_autostart_budget(invocation, &request, bound, Some(deadline), &retry)
-            .map_err(|error| {
-            if Instant::now() >= deadline {
-                timed_out()
-            } else {
-                daemon_failure(error)
-            }
-        })?;
+            .map_err(|error| request_failure(error, deadline))?;
     if !response.ok {
         return Err(response.error.map_or_else(invalid_server, daemon_failure));
     }
@@ -333,6 +327,16 @@ fn call(
         return Err(normalize_error(error));
     }
     Ok(value)
+}
+
+/// A failed exchange after the deadline reads as a timeout, except a socket
+/// path refusal: that is final and keeps its own code and exit status.
+fn request_failure(error: CliError, deadline: Instant) -> Failure {
+    if error.code != CliErrorCode::UnsafeSocketPath && Instant::now() >= deadline {
+        timed_out()
+    } else {
+        daemon_failure(error)
+    }
 }
 
 /// The service's own cap on a cloud command's `timeout_ms`.
@@ -440,6 +444,17 @@ fn daemon_failure(error: CliError) -> Failure {
             return Failure::new("not_paired", "Pair this Mac with Ottto first.", "pair_mac");
         }
         CliErrorCode::DaemonUnavailable => return daemon_unavailable_because(&error),
+        CliErrorCode::UnsafeSocketPath => {
+            let mut failure = Failure::new(
+                "unsafe_socket_path",
+                "Ottto refused the local service socket path.",
+                "none",
+            );
+            if let Some(RedactedValue::String(cause)) = error.details.get("cause") {
+                failure.reason = Some(cause.as_str().into());
+            }
+            return failure;
+        }
         CliErrorCode::LocalAuthFailed => "local_auth_failed",
         CliErrorCode::LocalClientNotTrusted => "local_client_not_trusted",
         CliErrorCode::PermissionDenied => "permission_denied",
@@ -517,7 +532,7 @@ fn connect(
         source: args.source.slug().into(),
         reconnect: args.reconnect,
         restart: args.restart,
-        metrics: args.metrics,
+        metrics: args.reads_metrics(),
         client_request_id,
         observed_aws_account_id: account.clone(),
     };
@@ -543,16 +558,8 @@ fn connect(
     ) {
         result.predecessor_cleanup = Some(cleanup);
     }
-    match attempt["state"].as_str() {
-        Some("connected" | "saved") => return Ok(()),
-        Some("web_open") => {
-            return Err(Failure::new(
-                "continue_on_web",
-                "Continue the open setup in the Ottto web app.",
-                "use_web",
-            ))
-        }
-        _ => {}
+    if let Some(outcome) = ensure_settled(&attempt, result) {
+        return outcome;
     }
     let id = string(&attempt, "attempt_id")
         .filter(|id| cloud_uuid(id))
@@ -596,8 +603,8 @@ fn connect(
         let native = methods.iter().any(|method| method == "mac");
         let mut plan: Plan =
             serde_json::from_value(attempt["aws"].take()).map_err(|_| invalid_server())?;
-        plan.check(args.metrics)?;
-        let plan_lines = plan_lines(&attempt, args.metrics);
+        plan.check(args.reads_metrics())?;
+        let plan_lines = plan_lines(&attempt, args.reads_metrics());
         let revision = attempt["input_revision"]
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
@@ -607,7 +614,7 @@ fn connect(
             invocation,
             "plan",
             json!({
-                "stack_name": plan.stack_name, "account_id": account, "metrics": args.metrics,
+                "stack_name": plan.stack_name, "account_id": account, "metrics": args.reads_metrics(),
                 "where": if native { "mac" } else { "browser" }, "plan": plan_lines,
             }),
         );
@@ -668,10 +675,9 @@ fn connect(
     poll(invocation, deadline, result, attempt, &id, &account)
 }
 
-/// The server's plan lines (access, billing reach and usage), else two fixed lines from an
-/// older server.
+/// Describe the selected grant before creating the stack, including with older servers.
 fn plan_lines(attempt: &Value, metrics: bool) -> Vec<String> {
-    let lines: Vec<String> = attempt["plan"]
+    let mut lines: Vec<String> = attempt["plan"]
         .as_array()
         .map(|lines| {
             lines
@@ -681,16 +687,19 @@ fn plan_lines(attempt: &Value, metrics: bool) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    if !lines.is_empty() {
-        return lines;
+    if lines.is_empty() {
+        lines = vec![
+            "Ottto reads Bedrock cost. AWS billing access cannot be limited to one service.".into(),
+            format!(
+                "CloudWatch usage numbers are {}.",
+                if metrics { "included" } else { "off" }
+            ),
+        ];
     }
-    vec![
-        "Ottto reads Bedrock cost. AWS billing access cannot be limited to one service.".into(),
-        format!(
-            "CloudWatch usage numbers are {}.",
-            if metrics { "included" } else { "off" }
-        ),
-    ]
+    if metrics {
+        lines.push("The default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only.".into());
+    }
+    lines
 }
 
 fn check_features(status: &Value) -> Result<(), Failure> {
@@ -917,6 +926,30 @@ fn ended_cleanup(
 }
 
 /// The connections page the service built from the web origin paired with its Ottto API.
+/// An ensure reply that ends the run before any AWS work.
+fn ensure_settled(attempt: &Value, result: &mut ResultState) -> Option<Result<(), Failure>> {
+    match attempt["state"].as_str() {
+        // Without --reconnect the server reports the saved connection and opens nothing. That
+        // connection may be another AWS account than this sign-in, so name no account.
+        Some("connected") => {
+            result.account_id = None;
+            Some(Err(normalize_error(Failure::new(
+                string(attempt, "code").unwrap_or("reconnect_required"),
+                string(attempt, "message")
+                    .unwrap_or("Bedrock is already connected. Add --reconnect to replace it."),
+                "fix_flags",
+            ))))
+        }
+        Some("saved") => Some(Ok(())),
+        Some("web_open") => Some(Err(Failure::new(
+            "continue_on_web",
+            "Continue the open setup in the Ottto web app.",
+            "use_web",
+        ))),
+        _ => None,
+    }
+}
+
 fn web_url(value: &Value) -> Option<String> {
     string(value, "connect_url")
         .filter(|url| url.starts_with("https://"))
@@ -998,7 +1031,7 @@ fn resume_after(
 /// Whether the outcome closed the attempt this request read, so a rerun must ask for a new one.
 fn ends_attempt(error: &Failure, state: Option<&str>) -> bool {
     error.next_action == "restart"
-        || matches!(state, Some("expired" | "cancelled" | "saved"))
+        || matches!(state, Some("expired" | "cancelled" | "saved" | "connected"))
         || matches!(
             error.code.as_str(),
             "expired" | "cancelled" | "approval_declined"
@@ -1097,9 +1130,15 @@ fn resume(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    if args.metrics {
-        argv.push("--metrics".into());
-    }
+    // Always named, so the rerun sends the same request whatever a later default is.
+    argv.push(
+        if args.reads_metrics() {
+            "--metrics"
+        } else {
+            "--billing-only"
+        }
+        .into(),
+    );
     if args.reconnect {
         argv.push("--reconnect".into());
     }
@@ -1206,9 +1245,83 @@ mod tests {
         args
     }
 
+    const ATTEMPT: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    #[test]
+    fn an_older_cost_only_resume_stays_cost_only() {
+        // Before usage numbers were the default, a cost-only connect's resume command named
+        // neither flag. Rerun now, it must send the same request, not one with usage numbers.
+        let attempt = format!("--attempt={ATTEMPT}");
+        let old = connect_args(&["--request-id=abc", &attempt]);
+        assert!(!old.reads_metrics());
+        // A changed request ID asks for a restart, which must not widen the grant either.
+        let reused = normalize_error(Failure::new("request_id_reused", "Changed.", "none"));
+        let argv = resume(&old, OutputMode::Json, &reused, None, None);
+        assert!(argv.iter().any(|arg| arg == "--billing-only"), "{argv:?}");
+        assert!(argv.iter().any(|arg| arg == "--restart"), "{argv:?}");
+        // A resume command made now always names the choice, so it reads the same later.
+        let argv = resume(
+            &connect_args(&[]),
+            OutputMode::Json,
+            &timed_out(),
+            Some("abc"),
+            None,
+        );
+        assert!(argv.iter().any(|arg| arg == "--metrics"), "{argv:?}");
+        assert!(connect_args(&["--metrics", "--request-id=abc"]).reads_metrics());
+    }
+
+    #[test]
+    fn an_existing_connection_never_reports_the_signed_in_account() {
+        // Without --reconnect the server answers that Bedrock is already connected. That
+        // connection may be another AWS account than this sign-in.
+        // As `connect` records them before reading the reply.
+        let mut result = ResultState {
+            account_id: Some("111111111111".into()),
+            state: Some("connected".into()),
+            ..Default::default()
+        };
+        let reply = json!({
+            "source": "bedrock", "state": "connected", "next_action": "reconnect_required",
+            "code": "reconnect_required", "message": "Bedrock is already connected.",
+        });
+        let outcome = ensure_settled(&reply, &mut result).expect("settled");
+        let error = outcome.expect_err("already connected is not a new connection");
+        assert_eq!(error.code, "reconnect_required");
+        assert_eq!(result.account_id, None);
+        let payload = result.payload(OutputMode::Json, Some(&error), None, None, None);
+        assert_eq!(payload["account_id"], Value::Null);
+        assert_eq!(payload["status"], "connected");
+    }
+
+    #[test]
+    fn cloud_connect_reads_usage_numbers_unless_billing_only() {
+        // A Mac connect reads CloudWatch usage numbers, like the browser.
+        assert!(connect_args(&[]).reads_metrics());
+        // Older resume commands and agent instructions still pass --metrics.
+        assert!(connect_args(&["--metrics"]).reads_metrics());
+        assert!(!connect_args(&["--billing-only"]).reads_metrics());
+        let both = [
+            "ottto",
+            "cloud",
+            "connect",
+            "--source",
+            "bedrock",
+            "--metrics",
+            "--billing-only",
+        ];
+        assert!(Cli::try_parse_from(both).is_err());
+    }
+
     #[test]
     fn cloud_resume_repeats_a_sent_request_until_the_attempt_ends() {
-        let args = connect_args(&["--metrics", "--reconnect", "--restart", "--profile", "work"]);
+        let args = connect_args(&[
+            "--billing-only",
+            "--reconnect",
+            "--restart",
+            "--profile",
+            "work",
+        ]);
         // A lost reply or a wait: the same request and flags read the same attempt back.
         let waiting = timed_out();
         assert!(!ends_attempt(&waiting, Some("cli_approval")));
@@ -1227,7 +1340,7 @@ mod tests {
                 "connect",
                 "--source",
                 "bedrock",
-                "--metrics",
+                "--billing-only",
                 "--reconnect",
                 "--restart",
                 "--profile=work",
@@ -1547,9 +1660,48 @@ mod tests {
         assert_eq!(error.message.as_ref(), "Failed.");
     }
 
+    #[test]
+    fn cloud_connect_keeps_unsafe_socket_refusal_non_retryable_and_path_free() {
+        let error = ottto_core::LocalRequestError::UnsafeSocketPath(
+            anyhow::anyhow!("unsafe socket directory").context("/fixture/private/path"),
+        );
+        let failure = daemon_failure(crate::unsafe_socket_path_error(&error, true));
+        assert_eq!(failure.code, "unsafe_socket_path");
+        assert_eq!(exit_code(&failure), 18);
+        assert!(!failure.retryable);
+        assert!(!failure.message.contains("/fixture/private/path"));
+        assert_eq!(
+            failure.reason.as_deref(),
+            Some("socket_path: unsafe socket directory")
+        );
+    }
+
+    /// The refusal can arrive as the outer deadline expires, including on the
+    /// first probe after a kickstart. It must not turn into a retryable timeout.
+    #[test]
+    fn an_expired_deadline_keeps_the_unsafe_socket_refusal() {
+        let expired = Instant::now();
+        let error = ottto_core::LocalRequestError::UnsafeSocketPath(anyhow::anyhow!("unsafe"));
+        for attempted in [false, true] {
+            let failure =
+                request_failure(crate::unsafe_socket_path_error(&error, attempted), expired);
+            assert_eq!(failure.code, "unsafe_socket_path");
+            assert_eq!(exit_code(&failure), 18);
+            assert!(!failure.retryable);
+        }
+        let unavailable = ottto_core::LocalRequestError::Connect(anyhow::anyhow!("refused"));
+        let error = crate::daemon_unavailable_error(
+            unavailable.to_string(),
+            std::path::Path::new("/fixture/socket"),
+            true,
+            None,
+        );
+        assert_eq!(request_failure(error, expired).code, "timed_out");
+    }
+
     fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
         Invocation {
-            socket,
+            socket: socket.into(),
             request: LocalControlRequest {
                 request_id: "req_cloud_budget".into(),
                 protocol_version: 0,
@@ -1931,9 +2083,14 @@ mod tests {
             plan_lines(&server, false),
             ["Access note.", "Covers all linked accounts.", "Usage."]
         );
+        let disclosure = "The default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only.";
+        let mut with_usage = plan_lines(&server, true);
+        assert_eq!(with_usage.pop().as_deref(), Some(disclosure));
+        assert_eq!(with_usage, plan_lines(&server, false));
         let fallback = plan_lines(&json!({"plan": null}), true);
-        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback.len(), 3);
         assert!(fallback[1].contains("included"));
+        assert_eq!(fallback[2], disclosure);
         assert_eq!(plan_lines(&json!({"plan": []}), false).len(), 2);
     }
 

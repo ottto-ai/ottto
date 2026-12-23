@@ -4,6 +4,7 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub(super) const SCHEMA: &str = "agent_memory_inventory.v1";
 /// One serialized budget per upload.
@@ -52,13 +53,7 @@ pub(super) enum SkipReason {
     UnsupportedPath,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum RootKind {
-    Default,
-    OtttoSlot,
-    CustomEnv,
-}
+pub(super) use crate::snapshot_roots::folders::Kind as RootKind;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(super) struct RootRow {
@@ -69,6 +64,52 @@ pub(super) struct RootRow {
     pub(super) account_identifier_hash: Option<String>,
     pub(super) organization_identifier_hash: Option<String>,
     pub(super) auto_memory: AutoMemory,
+    /// Both settings rows are omitted together when the hint is off, the
+    /// folder was skipped or any settings file could not be read. Retried
+    /// until accepted, with unchanged content sent weekly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) auto_compact: Option<AutoCompactRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) runtime_defaults: Option<RuntimeDefaultsRow>,
+    /// With the same hint, UTC day of the newest project folder change,
+    /// an approximate last session start (resuming does not move it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) last_session_day: Option<String>,
+    #[serde(flatten)]
+    pub(super) facts: FolderFacts,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub(super) struct FolderFacts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) claude_mode: Option<crate::instruction_inventory::ClaudeInstructionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) personal_skills: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) personal_agents: Option<usize>,
+}
+
+/// Nulls are sent: a null window means Claude Code's default applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(super) struct AutoCompactRow {
+    pub(super) window_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) window_tokens_by_model: BTreeMap<String, u64>,
+    pub(super) enabled: Option<bool>,
+    pub(super) source: Option<String>,
+}
+
+/// A measured folder sends nulls for unset or filtered values and omits an
+/// empty map. Unset Fast is null here, while agent status reports its default (off).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(super) struct RuntimeDefaultsRow {
+    pub(super) model: Option<String>,
+    pub(super) reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) reasoning_effort_by_model: BTreeMap<String, String>,
+    pub(super) fast_mode_enabled: Option<bool>,
+    pub(super) idle_compaction_enabled: Option<bool>,
+    pub(super) precompute_compaction_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]

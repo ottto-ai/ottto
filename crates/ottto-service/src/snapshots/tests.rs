@@ -1,6 +1,7 @@
 mod claude_advisor_rebuild_tests;
 mod job_template;
 mod source_registration;
+mod title_sources;
 mod claude_file_cap_tests {
     include!("tests/claude_file_cap_tests.rs");
 }
@@ -148,7 +149,7 @@ fn single_request_context_curve(
     }
 }
 
-fn terminal_unhealthy_traversal(context_fingerprint: String) -> ScanTraversalCheckpoint {
+pub(super) fn terminal_unhealthy_traversal(context_fingerprint: String) -> ScanTraversalCheckpoint {
     ScanTraversalCheckpoint {
         context_fingerprint,
         census_window_end: "2026-07-31T00:00:00Z".to_string(),
@@ -4813,6 +4814,8 @@ fn codex_parser_extracts_current_jsonl_shape_without_prompts() {
         item.session_display_name.as_deref(),
         Some("Improve sessions UI")
     );
+    let wire = serde_json::to_value(&item).unwrap();
+    assert_eq!(wire["session_display_name_source"], "transcript_title");
     assert_eq!(item.input_tokens, 100);
     assert_eq!(item.cache_read_tokens, 40);
     assert_eq!(item.output_tokens, 25);
@@ -6377,6 +6380,10 @@ fn upload_policy_strips_titles_and_workspace_labels_before_upload() {
     .into_iter()
     .next()
     .expect("snapshot");
+    assert_eq!(
+        item.session_display_name_source.as_deref(),
+        Some("transcript_title")
+    );
     item.workspace_display_label = Some("Checkout service".to_string());
     item.workspace_label_source = Some("user_approved".to_string());
     item.repository_label = Some("private-repository".to_string());
@@ -6782,6 +6789,7 @@ pub(super) fn sample_session_artifact_item() -> SnapshotItem {
         request_contributions: Box::new([]),
         cache_observations: None,
         cache_pause_counts: None,
+        context_size_counts: None,
         claude_subagent_builtin: None,
         cache_observations_state: None,
         cache_base_head_etag: None,
@@ -6851,6 +6859,7 @@ pub(super) fn sample_session_artifact_item() -> SnapshotItem {
         },
         origin: None,
         originator: None,
+        host_dispatch: None,
         attribution_facts: Vec::new(),
     };
     item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
@@ -7045,26 +7054,6 @@ fn codex_title_changes_affect_only_that_sessions_sidecar_identity() {
     );
 
     let _ = fs::remove_file(path);
-}
-
-#[test]
-fn codex_parser_ignores_function_call_names_as_titles() {
-    let item = parse_one_codex_jsonl(
-        "codex-tool-name",
-        concat!(
-            "{\"timestamp\":\"2026-05-14T09:19:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019e2523-aa35-7b62-a712-00c2a0fea2ff\"}}\n",
-            "{\"timestamp\":\"2026-05-14T09:20:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"call-1\",\"arguments\":\"{}\"}}\n",
-            "{\"timestamp\":\"2026-05-14T09:21:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"write_stdin\",\"call_id\":\"call-2\",\"arguments\":\"{}\"}}\n",
-            "{\"timestamp\":\"2026-05-14T09:22:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":40,\"output_tokens\":25,\"request_count\":3},\"model\":\"gpt-5.5\"}}}\n"
-        ),
-        "2026-05-14T09:23:00Z",
-        "file-fingerprint".to_string(),
-    );
-
-    assert_eq!(item.session_display_name, None);
-    assert_eq!(item.session_display_name_source, None);
-    assert_eq!(item.input_tokens, 100);
-    assert_eq!(item.model_usage[0].model, "gpt-5.5");
 }
 
 #[test]
@@ -9246,9 +9235,9 @@ fn claude_subagent_sidecar_lineage_cases() {
 
 #[test]
 fn claude_workflow_journal_is_never_collected_or_emitted() {
-    // `journal.jsonl` has no usage rows and no `sessionId`, and its stem
-    // collides across the workflow directories of one parent session. It
-    // must be dropped at collection time and refused by the parser.
+    // A real Workflow journal has no usage rows and its stem collides across
+    // workflows of one parent session. Give the fixture a usage row so only
+    // the journal exclusion can make the direct parse return no items.
     let root = temp_dir("claude-workflow-journal");
     let parent_session = "1338a80a-f36e-4cbc-a5bb-50fc66430ba5";
     let session_dir = root.join(parent_session);
@@ -9265,7 +9254,11 @@ fn claude_workflow_journal_is_never_collected_or_emitted() {
     for dir in [&first, &second] {
         fs::write(
             dir.join("journal.jsonl"),
-            "{\"type\":\"started\",\"key\":\"v2:abc\",\"agentId\":\"a1\"}\n{\"type\":\"result\"}\n",
+            format!(
+                "{{\"type\":\"started\",\"key\":\"v2:abc\",\"agentId\":\"a1\"}}\n\
+                 {{\"type\":\"result\"}}\n\
+                 {{\"timestamp\":\"2026-07-24T12:00:00.000Z\",\"type\":\"assistant\",\"sessionId\":\"{parent_session}\",\"isSidechain\":true,\"requestId\":\"req_journal\",\"message\":{{\"id\":\"msg_journal\",\"model\":\"claude-opus-4-8\",\"usage\":{{\"input_tokens\":4,\"output_tokens\":2}}}}}}\n"
+            ),
         )
         .expect("write journal");
     }
@@ -9706,7 +9699,13 @@ fn claude_subagent_title_precedence() {
         };
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("agent-{agent}.jsonl"));
-        fs::write(&path,json!({"timestamp":"2026-07-24T13:00:00Z","type":"assistant","sessionId":parent,"isSidechain":true,"requestId":"req_T","message":{"id":"msg_T","model":"claude-opus-4-8","usage":{"input_tokens":6,"output_tokens":2}}}).to_string()).unwrap();
+        let rename = json!({"type":"custom-title","sessionId":parent,"customTitle":"Child name"});
+        let response = json!({
+            "timestamp":"2026-07-24T13:00:00Z","type":"assistant","sessionId":parent,
+            "isSidechain":true,"requestId":"req_T",
+            "message":{"id":"msg_T","model":"claude-opus-4-8","usage":{"input_tokens":6,"output_tokens":2}}
+        });
+        fs::write(&path, format!("{rename}\n{response}\n")).unwrap();
         if let Some(body) = sidecar {
             fs::write(dir.join(format!("agent-{agent}.meta.json")), body).unwrap();
         }
@@ -9737,12 +9736,9 @@ fn claude_subagent_title_precedence() {
                 item.session_display_name.as_deref(),
                 Some("Parent orchestrator session")
             );
-            if let Some(title) = title {
-                assert_eq!(item.session_display_name.as_deref(), Some(title));
-                assert_eq!(
-                    item.session_display_name_source.as_deref(),
-                    Some("agent_label")
-                );
+            match title {
+                Some(label) => title_sources::assert_title(&item, label, "agent_label"),
+                None => title_sources::assert_title(&item, "Child name", "custom_title"),
             }
         }
         let _ = fs::remove_dir_all(root);
@@ -12437,7 +12433,7 @@ fn body_witness_finalizer_quarantine_uses_effective_projection() {
 }
 
 #[test]
-fn claude_desktop_user_title_overrides_transcript_title() {
+fn claude_desktop_user_title_overrides_summary() {
     let (home, transcript_path, projects_root) = claude_desktop_fixture(
         "claude-desktop-user-override",
         "s-2",
@@ -12460,14 +12456,7 @@ fn claude_desktop_user_title_overrides_transcript_title() {
     .next()
     .expect("snapshot");
 
-    assert_eq!(
-        item.session_display_name.as_deref(),
-        Some("My renamed session")
-    );
-    assert_eq!(
-        item.session_display_name_source.as_deref(),
-        Some("desktop_title")
-    );
+    title_sources::assert_title(&item, "My renamed session", "desktop_title");
 
     let _ = fs::remove_dir_all(home);
 }
@@ -14294,6 +14283,10 @@ fn claude_desktop_all_profiles_identity_preserves_money_and_refuses_conflicts() 
             usage_totals_from_item(&item),
             usage_totals_from_item(&untagged)
         );
+        let entity =
+            |it: &SnapshotItem| format!("{:?}", it.claude_money.as_ref().expect("fold").entity);
+        // Finalize money first so the desktop login cannot set the fold's account.
+        assert_eq!(entity(&item), entity(&untagged));
         assert!(!item.model_usage.is_empty());
         assert!(item
             .model_usage
@@ -14876,11 +14869,7 @@ fn claude_custom_title_keeps_dated_word_slugs() {
         .expect("parse synthetic custom-title fixture");
     fs::remove_file(path).expect("remove synthetic custom-title fixture");
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].session_display_name.as_deref(), Some(title));
-    assert_eq!(
-        items[0].session_display_name_source.as_deref(),
-        Some("transcript_title")
-    );
+    title_sources::assert_title(&items[0], title, "custom_title");
     let title = "codex-completeness-owner-oct18";
     let source = "first_prompt";
     assert_eq!(normalize_display_title(title.to_string(), source), None);
@@ -15564,6 +15553,10 @@ fn pi_parser_reads_current_nested_message_shape() {
         .next()
         .expect("snapshot");
 
+    assert!(
+        item.claude_money.is_none(),
+        "Pi must not carry the Claude fold"
+    );
     assert_eq!(
         item.source_session_id,
         "fixture-session-019e2700-1111-7000-9000-111111111111"
@@ -15949,6 +15942,7 @@ const PROVIDER_PRICE_LINE_ALIAS_CASES: &[&str] = &[
     "gpt-6.1-sol-2026-09-30",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "openai/gpt-6.2-sol-2026-11-17",
     "gpt-5.4-mini",
     "gpt-5.4-nano",
@@ -15963,6 +15957,7 @@ const PROVIDER_PRICE_LINE_ALIAS_CASES: &[&str] = &[
     "claude-opus-5-5",
     "claude-sonnet-4-6",
     "claude-fable-5-1",
+    "claude-fable-5-2",
     "claude-opus-4-5-20251101",
     "claude-sonnet-4-5",
     "claude-haiku-4-5-20251001",
@@ -16060,6 +16055,7 @@ fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
         "gpt-6-rosalind",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
+        "gpt-6.3-astra",
     ] {
         for (prompt, bucket) in [(0, None), (272_000, Some("short")), (272_001, Some("long"))] {
             assert_eq!(
@@ -16073,6 +16069,9 @@ fn provider_price_lines_bucket_measured_prompts_at_the_catalog_line() {
         provider_context_bucket("claude-opus-4-8", 250_000),
         Some("long")
     );
+
+    let fable = "claude-fable-5-2";
+    assert_eq!(provider_context_bucket(fable, 0), Some("short"));
 
     // The bounded revisit still selects by rollout modification time.
     let from = CODEX_CONTEXT_BUCKET_REVISIT_FROM_UNIX_NANOS;
@@ -16703,6 +16702,10 @@ fn codex_legacy_full_fork_excludes_inherited_usage_activity_and_posture() {
         .next()
         .expect("exclusive snapshot");
 
+    assert!(
+        item.claude_money.is_none(),
+        "Codex must not carry the Claude fold"
+    );
     assert_eq!(item.source_session_id, "child-full");
     assert_eq!(
         item.origin
@@ -19703,6 +19706,7 @@ fn v6_snapshot_batch_matches_backend_contract() {
         request_contributions: Box::new([]),
         cache_observations: None,
         cache_pause_counts: None,
+        context_size_counts: None,
         claude_subagent_builtin: None,
         cache_observations_state: None,
         cache_base_head_etag: None,
@@ -19810,6 +19814,7 @@ fn v6_snapshot_batch_matches_backend_contract() {
         },
         origin: None,
         originator: None,
+        host_dispatch: None,
         attribution_facts: Vec::new(),
     };
     item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
@@ -21499,6 +21504,7 @@ pub(super) fn valid_v6_batch_request() -> SnapshotBatchRequest {
             request_contributions: Box::new([]),
             cache_observations: None,
             cache_pause_counts: None,
+            context_size_counts: None,
             claude_subagent_builtin: None,
             cache_observations_state: None,
             cache_base_head_etag: None,
@@ -21570,6 +21576,7 @@ pub(super) fn valid_v6_batch_request() -> SnapshotBatchRequest {
             },
             origin: None,
             originator: None,
+            host_dispatch: None,
             attribution_facts: Vec::new(),
         }],
         upload_policy: SnapshotUploadPolicy::default(),

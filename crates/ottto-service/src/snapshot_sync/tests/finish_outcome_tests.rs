@@ -701,14 +701,97 @@ fn settled(cycle: &Cycle, body: &transition::Accepted) -> bool {
             .contains(fingerprint)
 }
 
+/// [money] Re-registering a home under another id between scan and
+/// finish withholds the stale label without refusing the ordinary offer.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn replaced_folder_id_still_posts_and_settles() {
+    let server = AckScriptedServer::new();
+    *server.observer.lock().unwrap() = Some(AckBatchObserver {
+        hint_fields: json!({"config_root_sources":["claude_code"]})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    });
+    let mut home = AckFinishHome::new(&server);
+    let store = ottto_core::FileClaudeConfigSlotSettingsStore::default();
+    assert!(store.path().starts_with(&home.support));
+    let dir = home.fixture.home.join("slot");
+    let projects = dir.join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::rename(
+        home.fixture.home.join(".claude/projects/-synthetic-repo"),
+        projects.join("-synthetic-repo"),
+    )
+    .unwrap();
+    let register = || {
+        store
+            .register_path(1, dir.to_string_lossy().into_owned())
+            .unwrap()
+            .external_slots[0]
+            .slot_id
+            .clone()
+    };
+    let first = register();
+    let (prep, index, scan) = home.prepare_raw();
+    assert_eq!(scan.snapshots.len(), 1);
+    assert_eq!(scan.folders.id(&scan.snapshots[0]), Some(first.as_str()));
+    store.remove(1, &first).unwrap();
+    assert_ne!(register(), first);
+    home.finish(prep, index, scan).unwrap();
+    let offered = server.offered.lock().unwrap();
+    assert_eq!(offered.len(), 1);
+    assert!(offered[0].get("config_root_id").is_none());
+}
+
+fn folder_offer(
+    cycle: &mut Cycle,
+    source: SnapshotSource,
+    server: &OracleServer,
+    tagged: bool,
+) -> (transition::RouteResult, Value) {
+    if tagged {
+        line_restart::take_default_folder(&mut cycle.batches[0]);
+    }
+    let (mut route, reference) = captured_offer(cycle, source, server);
+    if tagged {
+        let body = &mut route.accepted.get_mut(line_restart::SESSION).unwrap().body;
+        assert_eq!(
+            body.as_object_mut().unwrap().remove("config_root_id"),
+            Some(json!("default"))
+        );
+    }
+    (route, reference)
+}
+
 fn finish_append(
     home: &mut OracleHome,
     server: &OracleServer,
     recording: &Recording,
     prior: &Settles,
+    tagged: bool,
 ) -> transition::RouteResult {
-    let grown = home.cycle(server, recording);
-    let (route, reference) = captured_offer(&grown, home.source, server);
+    let mut grown = if tagged {
+        server
+            .script
+            .lock()
+            .unwrap()
+            .push_back(vec![Answer::Transient]);
+        let (mut retry, waits) =
+            crate::snapshot_sync::retry::with_inplace_retry_test_clock(None, || {
+                home.cycle(server, recording)
+            });
+        assert_eq!(waits.len(), 1);
+        assert_eq!(retry.batches.len(), 2);
+        assert_eq!(retry.batches[0], retry.batches[1]);
+        retry.batches.pop();
+        retry
+    } else {
+        home.cycle(server, recording)
+    };
+    let (route, reference) = folder_offer(&mut grown, home.source, server, tagged);
     line_restart::assert_offer(&route, &reference, true);
     let body = &route.accepted[line_restart::SESSION];
     assert_ne!(body.body["snapshot_fingerprint"], prior.fingerprint);
@@ -719,6 +802,11 @@ fn finish_append(
     assert!(settled(&grown, body));
     let placed = server.placement.lock().unwrap().clone();
     drop(grown);
+    server
+        .hint_extra
+        .lock()
+        .unwrap()
+        .remove("config_root_sources");
     home.restart();
     let quiet = home.cycle(server, recording);
     assert!(quiet.finish.is_ok(), "{:?}", quiet.finish);
@@ -749,6 +837,10 @@ fn finish_append(
 
 impl line_restart::Transcript {
     pub(crate) fn assert_restart(self) {
+        self.check_restart(false);
+    }
+
+    pub(crate) fn check_restart(self, compare_folders: bool) {
         let Self {
             source,
             prefix,
@@ -776,6 +868,17 @@ impl line_restart::Transcript {
         let prior = Settles::of(prior);
         home.cold_restart();
 
+        // Simulate an upgrade from a pass that knew nothing about labels.
+        let enable = |server: &OracleServer| {
+            if compare_folders {
+                server
+                    .hint_extra
+                    .lock()
+                    .unwrap()
+                    .insert("config_root_sources".into(), json!([source.api_slug()]));
+            }
+        };
+        enable(&server);
         // Independent destination ledgers read the same physical object. Both
         // commit the prefix before the single append that both readers observe.
         // The control then forgets its graph and continuation, keeping its
@@ -791,8 +894,10 @@ impl line_restart::Transcript {
                 OTTTO_SECRET_FALLBACK_DIR_ENV,
                 &home.fixture.base.join("oracle-secrets"),
             );
-            let prior = control.cycle(&server, &recording);
-            let (full_a, reference) = captured_offer(&prior, source, &server);
+            enable(&server);
+            let mut prior = control.cycle(&server, &recording);
+            let (full_a, reference) = folder_offer(&mut prior, source, &server, compare_folders);
+            server.hint_extra.lock().unwrap().clear();
             line_restart::assert_offer(&full_a, &reference, false);
             line_restart::assert_same_offer(&full_a, &continued_a);
             control.restore_pre_cycle_index(&prior);
@@ -806,9 +911,9 @@ impl line_restart::Transcript {
             file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(NOW - 1800))
                 .unwrap();
             drop(file);
-            finish_append(&mut control, &server, &recording, &prior)
+            finish_append(&mut control, &server, &recording, &prior, false)
         };
-        let mut continued = finish_append(&mut home, &server, &recording, &prior);
+        let mut continued = finish_append(&mut home, &server, &recording, &prior, compare_folders);
         continued.mode = transition::Mode::DiskRestore;
         line_restart::assert_modes(
             &full,
@@ -1402,9 +1507,27 @@ fn claude_finish_publishes_copy_invalidation_before_upload() {
         .map(|arm| arm.as_object_mut().unwrap().remove("item").unwrap());
     let [retry, control, telemetry] = arms;
     let receipt = json!({"item":items[0],"retry":retry,"control":control,"telemetry":telemetry});
+    let wire = crate::canonical_json::canonicalize(&receipt).unwrap();
+    println!("{}", String::from_utf8(wire).unwrap());
+    // Pin the new display cells independently. The existing receipt still
+    // checks every other wire field and all three arms byte for byte.
+    let mut prior = receipt;
+    let cell = |hour: &str| json!({
+        "bucket_start":hour, "model":"claude-haiku-4-5", "size_band":"lt_100k",
+        "requests":1, "prefix_tokens":20, "cache_read_tokens":3,
+        "write_5m_tokens":5, "write_1h_tokens":2, "output_tokens":10
+    });
+    assert_eq!(
+        prior["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("context_size_counts"),
+        Some(json!({"schema_version":1,"bust_requests":0,"cells":[
+            cell("2026-08-02T07:00:00Z"), cell("2026-08-02T08:00:00Z")
+        ]}))
+    );
     let receipt =
-        String::from_utf8(crate::canonical_json::canonicalize(&receipt).unwrap()).unwrap();
-    println!("{receipt}");
+        String::from_utf8(crate::canonical_json::canonicalize(&prior).unwrap()).unwrap();
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(receipt.as_bytes())),
         FINISH_FOLD_RECEIPT_SHA256,

@@ -304,6 +304,7 @@ fn scheduler_label_wire_matches_the_shared_fixture() {
                 std::slice::from_mut(&mut item),
                 policy,
                 receiver_supports,
+                false,
             );
             validate_fact_limits(&item.attribution_facts).unwrap();
             let body: Value = serde_json::from_str(&wire(&item, policy)).unwrap();

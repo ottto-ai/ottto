@@ -46,6 +46,8 @@ sha2.workspace = true
 ring.workspace = true
 subtle.workspace = true
 regex = "1"
+# The meter's anchored pre-split search; the same build regex already uses.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "unicode", "hybrid"] }
 thiserror.workspace = true
 time.workspace = true
 toml_edit.workspace = true

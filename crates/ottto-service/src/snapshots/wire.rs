@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::usage::cache_pause_counts::CachePauseCounts;
+use super::usage::context_size_counts::ContextSizeCounts;
 use super::{
     claude_history_upgrade, claude_request_identity, claude_request_money, CacheObservations,
     ClaudeCompactionObservation, ClaudeFileBirth, ClaudeFileBirthVerdict,
@@ -23,6 +24,7 @@ use super::{
     PI_SNAPSHOT_PARSER_VERSION, SNAPSHOT_ENTITY_ACK_CONTRACT, SNAPSHOT_HEAD_CAS_CONTRACT,
     USAGE_DECREASE_HOLD_ACK_CONTRACT,
 };
+use crate::snapshot_roots::folders::Page as FolderPage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +105,16 @@ impl SnapshotSource {
         }
     }
 
+    /// Whether this source retains file growth as debt across passes.
+    /// Unsampled reads of such files also pass through Full admission.
+    pub(super) const fn retains_growth_debt(self) -> bool {
+        match self {
+            Self::Codex => false,
+            Self::ClaudeCode => true,
+            Self::Pi => false,
+        }
+    }
+
     pub fn parser_version(self) -> &'static str {
         match self {
             SnapshotSource::Codex => CODEX_SNAPSHOT_PARSER_VERSION,
@@ -129,6 +141,48 @@ impl SnapshotSource {
         match self {
             SnapshotSource::Codex | SnapshotSource::ClaudeCode => true,
             SnapshotSource::Pi => false,
+        }
+    }
+
+    /// With no per-file evidence, only a combined prelude proves why.
+    pub(crate) const fn missing_instruction_files(self) -> &'static str {
+        match self {
+            Self::Codex => "combined",
+            Self::ClaudeCode | Self::Pi => "not_recorded",
+        }
+    }
+
+    /// Whether this source reports a context window beside a watermark when
+    /// available. Only Codex records the window from a matching observation.
+    /// A later observation that ties the peak can supply a window the first lacked.
+    pub(super) const fn emits_context_windows(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
+    /// Whether this source can report the activity summary's tool total.
+    /// Codex counts all ordinary tool calls it recognizes by name plus MCP
+    /// calls and reports web searches and subagent starts separately.
+    /// Claude Code's capability classifier covers only an allowlisted subset,
+    /// so Claude Code reports zero to avoid a partial total, while Pi omits
+    /// the summary.
+    pub(super) const fn has_complete_tool_total(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
+    /// Whether this source reports a capability collection version.
+    /// Codex and Claude Code run a capability and skill detector and report
+    /// its version even when it counts nothing. Pi collects no capability
+    /// calls or skills.
+    pub(super) const fn emits_capability_collection_version(self) -> bool {
+        match self {
+            Self::Codex | Self::ClaudeCode => true,
+            Self::Pi => false,
         }
     }
 
@@ -227,15 +281,40 @@ pub(super) struct SnapshotItemWire<'a> {
 
 impl Serialize for SnapshotItemWire<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_with_folder(None, serializer)
+    }
+}
+
+struct ProjectedItem<'a> {
+    wire: SnapshotItemWire<'a>,
+    config_root_id: Option<&'a str>,
+}
+
+impl Serialize for ProjectedItem<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.wire
+            .serialize_with_folder(self.config_root_id, serializer)
+    }
+}
+
+impl SnapshotItemWire<'_> {
+    fn serialize_with_folder<S: Serializer>(
+        &self,
+        id: Option<&str>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Wire<'a> {
             #[serde(flatten)]
             snapshot: &'a SnapshotItem,
             semantic_envelope: &'a SnapshotSemanticEnvelope,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            config_root_id: Option<&'a str>,
         }
         let wire = Wire {
             snapshot: self.snapshot,
             semantic_envelope: &self.semantic_envelope,
+            config_root_id: id,
         };
         if self.snapshot.evidence_basis != Some("otel_only") {
             return wire.serialize(serializer);
@@ -293,6 +372,7 @@ const TELEMETRY_ONLY_FIELDS: &[&str] = &[
 pub(crate) struct SnapshotBatchWireRequest<'a, T> {
     request: &'a SnapshotBatchRequest<T>,
     enforce_head_cas: bool,
+    projection: Option<(&'a FolderPage, usize, &'a std::cell::Cell<bool>)>,
 }
 
 impl<T: Borrow<SnapshotItem>> SnapshotBatchRequest<T> {
@@ -304,7 +384,36 @@ impl<T: Borrow<SnapshotItem>> SnapshotBatchRequest<T> {
         SnapshotBatchWireRequest {
             request: self,
             enforce_head_cas: true,
+            projection: None,
         }
+    }
+
+    /// Called only after chunking and ordinary preflight. The original
+    /// request remains the sole input to ACKs, witnesses and receipts.
+    pub(crate) fn upload_bytes(
+        &self,
+        enforce_head_cas: bool,
+        folders: Option<&FolderPage>,
+        item_cap: usize,
+    ) -> serde_json::Result<(Vec<u8>, bool)> {
+        if let Some(page) = folders {
+            let projected = std::cell::Cell::new(false);
+            let wire = SnapshotBatchWireRequest {
+                request: self,
+                enforce_head_cas,
+                projection: Some((page, item_cap, &projected)),
+            };
+            let body = serde_json::to_vec(&wire)?;
+            if body.len() <= MAX_SNAPSHOT_BATCH_WIRE_BYTES {
+                return Ok((body, projected.get()));
+            }
+        }
+        let body = if enforce_head_cas {
+            serde_json::to_vec(&self.wire_with_head_cas())
+        } else {
+            serde_json::to_vec(self)
+        }?;
+        Ok((body, false))
     }
 }
 
@@ -322,6 +431,7 @@ pub(crate) fn declares_usage_decrease_hold_ack(
 fn serialize_snapshot_batch<S: Serializer>(
     request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
     enforce_head_cas: bool,
+    projection: Option<(&FolderPage, usize, &std::cell::Cell<bool>)>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     let source = SnapshotSource::from_api_slug(&request.source)
@@ -338,10 +448,25 @@ fn serialize_snapshot_batch<S: Serializer>(
                     "semantic_envelope exceeds {MAX_SEMANTIC_ENVELOPE_BYTES} bytes"
                 )));
             }
-            Ok(SnapshotItemWire {
-                snapshot,
-                semantic_envelope,
-            })
+            let mut item = ProjectedItem {
+                wire: SnapshotItemWire {
+                    snapshot,
+                    semantic_envelope,
+                },
+                config_root_id: projection.and_then(|(page, ..)| page.id(snapshot)),
+            };
+            if let Some((_, cap, projected)) = projection.filter(|_| item.config_root_id.is_some())
+            {
+                if crate::snapshot_sync::snapshot_packing_json_length(&item)
+                    .map_err(serde::ser::Error::custom)?
+                    > cap
+                {
+                    item.config_root_id = None;
+                } else {
+                    projected.set(true);
+                }
+            }
+            Ok(item)
         })
         .collect::<Result<Vec<_>, S::Error>>()?;
     let mut state = serializer.serialize_struct("SnapshotBatchRequest", 9)?;
@@ -381,6 +506,7 @@ impl<T: Borrow<SnapshotItem>> Serialize for SnapshotBatchRequest<T> {
         serialize_snapshot_batch(
             self,
             self.items().any(crate::snapshot_client::declares_head_cas),
+            None,
             serializer,
         )
     }
@@ -388,7 +514,12 @@ impl<T: Borrow<SnapshotItem>> Serialize for SnapshotBatchRequest<T> {
 
 impl<T: Borrow<SnapshotItem>> Serialize for SnapshotBatchWireRequest<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_snapshot_batch(self.request, self.enforce_head_cas, serializer)
+        serialize_snapshot_batch(
+            self.request,
+            self.enforce_head_cas,
+            self.projection,
+            serializer,
+        )
     }
 }
 
@@ -583,6 +714,10 @@ pub struct SnapshotItem {
     /// outside every semantic component, the fingerprint and the body witness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cache_pause_counts: Option<CachePauseCounts>,
+    /// Complete owned usage only. Like pause counts this is wire-only,
+    /// outside the fingerprint and body witness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context_size_counts: Option<ContextSizeCounts>,
     /// Local-only: the subagent sidecar's `isBuiltIn`, read when the item is
     /// built. Never serialized; only `cache_pause_counts` carries it.
     #[serde(skip)]
@@ -786,6 +921,9 @@ pub struct SnapshotItem {
     /// Additive/optional so older backends ignore it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub originator: Option<String>,
+    /// Host-reported sender classes, independent of attribution fact history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host_dispatch: Option<super::scan::host_dispatch::HostDispatch>,
     /// Compact evidence-first facts derived locally without transcript content.
     /// Empty fact sets stay off the wire; populated sets use the backend's v1
     /// field-evidence contract. Opaque template/skill facts may carry optional
@@ -1016,7 +1154,7 @@ crate::heap_layout_bound::fields!(SnapshotActivitySummary; capability_collection
 crate::heap_layout_bound::fields!(SnapshotCapabilityBucket; bucket_start, capability_id, raw_origin, call_count);
 crate::heap_layout_bound::fields!(SnapshotCapabilityCount; capability_id, raw_origin, count);
 crate::heap_layout_bound::fields!(SnapshotCost; total_cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, evidence_source);
-crate::heap_layout_bound::split_fields!(SnapshotItem; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cache_requests_complete, claude_context_curve_identity_complete, claude_context_curve_request_index_complete, claude_context_curve_owned_start_proven, claude_file_birth, tool_usage_truncated, request_identity_refusals]; heap: [evidence_basis, session_account_evidence, source_session_id, snapshot_fingerprint, status, usage_accounting_contract, removed_request_count, removed_usage, telemetry_owned_complete, resolver_conflict_count, claude_money, claude_usage_request_ids, claude_usage_occurrences, request_contributions, cache_observations, cache_pause_counts, claude_subagent_builtin, cache_observations_state, cache_base_head_etag, cache_conflict_answer, cache_requests, avg_duration_ms, avg_time_to_first_token_ms, max_duration_ms, max_time_to_first_token_ms, peak_context_fill_tokens, first_turn_context_tokens, last_turn_context_tokens, context_request_count, claude_counted_request_candidates, first_turn_context_window_tokens, peak_context_fill_window_tokens, last_turn_context_window_tokens, compaction_count, compaction_timestamps, compaction_events, first_own_request_at, local_context_points, compaction_total_pre_tokens, compaction_total_post_tokens, compaction_total_cumulative_dropped_tokens, compaction_total_duration_ms, context_curve, claude_context_curve_boundaries, claude_file_birth_verdict, activity_summary, tool_usage, session_start, model_usage, usage_buckets, cost, session_display_name, session_display_name_source, source_started_at, source_ended_at, source_last_activity_at, collected_at, workspace_hash, workspace_display_label, workspace_label_source, repository_hash, repository_label, repository_label_source, repository_identity_source, workspace_kind, source_file_fingerprint, session_artifacts, provenance, origin, originator, attribution_facts, request_evidence, claude_org_markers, claude_account_withheld_reason, claude_account_display]);
+crate::heap_layout_bound::split_fields!(SnapshotItem; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cache_requests_complete, claude_context_curve_identity_complete, claude_context_curve_request_index_complete, claude_context_curve_owned_start_proven, claude_file_birth, tool_usage_truncated, request_identity_refusals]; heap: [host_dispatch, evidence_basis, session_account_evidence, source_session_id, snapshot_fingerprint, status, usage_accounting_contract, removed_request_count, removed_usage, telemetry_owned_complete, resolver_conflict_count, claude_money, claude_usage_request_ids, claude_usage_occurrences, request_contributions, cache_observations, cache_pause_counts, context_size_counts, claude_subagent_builtin, cache_observations_state, cache_base_head_etag, cache_conflict_answer, cache_requests, avg_duration_ms, avg_time_to_first_token_ms, max_duration_ms, max_time_to_first_token_ms, peak_context_fill_tokens, first_turn_context_tokens, last_turn_context_tokens, context_request_count, claude_counted_request_candidates, first_turn_context_window_tokens, peak_context_fill_window_tokens, last_turn_context_window_tokens, compaction_count, compaction_timestamps, compaction_events, first_own_request_at, local_context_points, compaction_total_pre_tokens, compaction_total_post_tokens, compaction_total_cumulative_dropped_tokens, compaction_total_duration_ms, context_curve, claude_context_curve_boundaries, claude_file_birth_verdict, activity_summary, tool_usage, session_start, model_usage, usage_buckets, cost, session_display_name, session_display_name_source, source_started_at, source_ended_at, source_last_activity_at, collected_at, workspace_hash, workspace_display_label, workspace_label_source, repository_hash, repository_label, repository_label_source, repository_identity_source, workspace_kind, source_file_fingerprint, session_artifacts, provenance, origin, originator, attribution_facts, request_evidence, claude_org_markers, claude_account_withheld_reason, claude_account_display]);
 crate::heap_layout_bound::split_fields!(SnapshotModelUsage; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count]; heap: [model, reasoning_effort, selector_context, selector_sources, auth_mode, billing_channel, billing_provider, gateway_provider, model_provider, subscription_product, account_identifier_hash, evidence_ref, identity_parts, cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd]);
 crate::heap_layout_bound::fields!(SnapshotIdentityPart; account_identifier_hash, evidence_ref, input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd);
 crate::heap_layout_bound::fields!(SnapshotRequestEvidence; identity_basis, provider_workspace_hash, account_source);

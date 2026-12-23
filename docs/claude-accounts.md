@@ -296,9 +296,11 @@ account replaces the Claude login inside that connection. Ottto then reports
 example a Claude Ultra login in a Claude Team Premium connection). Until the
 approved account signs in again, Ottto starts no Claude command, credential
 refresh or usage request for that connection and uploads nothing for the other
-account; the approved account keeps its own profile and its last full reading,
-marked stale, so its card shows that it needs attention. Accounts are never
-merged. Signing in again with the approved account, from Terminal or the app,
+account. The owner check described under "Login state without running Claude
+Code" can still run, to see whose token it is. The approved account keeps its
+own profile and its last full reading, marked stale, so its card shows that it
+needs attention. Accounts are never merged. Signing in again with the approved
+account, from Terminal or the app,
 resumes collection on the next pass. If the connection's Claude account file
 (`.claude.json`) is missing, unreadable or lacks strong ids, Ottto fails closed
 the same way and reports `identity_unknown`: no command, refresh or usage
@@ -341,8 +343,22 @@ two reads is a concurrent login). From the credential it uses only token
 presence, the access and refresh deadlines, the scopes and the stored plan;
 `claude auth status` printed exactly these fields. The credential is read with
 `security find-generic-password -w`, so it passes through a pipe into daemon
-memory; Ottto keeps only the access token, for the usage request, and never
-stores, logs or uploads it.
+memory; Ottto keeps only the access token and never stores, logs or uploads it.
+
+Ottto sends the access token to two Anthropic endpoints, both at
+`api.anthropic.com`, and nowhere else:
+
+- `/api/oauth/usage`, to read that login's plan limits;
+- `/api/oauth/profile`, to check which account the token belongs to. This runs
+  only when the local files disagree: the default login's stored plan
+  contradicts the plan in `.claude.json`, or a registered connection's
+  `.claude.json` names a different account than the one it is approved for.
+  Ottto reads only the account and organization ids from the answer, hashes
+  them and drops the rest. It remembers the answer for that token in memory and
+  asks again only for a new token, after a daemon restart, or after a failed
+  request (1 minute later at first, then up to 60 minutes).
+
+An expired token is never sent. The login states are:
 
 - No stored login: `credential_unavailable`.
 - A keychain error, a locked keychain, no `security` tool, unparseable JSON,
@@ -463,10 +479,11 @@ this Mac: the default login, registered slots and accounts read through a
 slot alike. Stored readings are still served and age as usual; a login with no
 stored reading says background limit refresh is off. A person's **Refresh
 limits**, setup and account checks still read, as does a collection outside the
-lane. Nothing new is read, stored or uploaded. The same setting gates the
-default login's owner check (`oauth/profile`), which runs only when a valid
-token's plan contradicts `.claude.json`: with it off, no call is made and that
-login fails closed (`claude_login_owner_unproven`).
+lane. Nothing new is read, stored or uploaded. The same setting gates the owner
+check (`oauth/profile`, described under "Login state without running Claude
+Code"), for the default login and for registered connections: with it off, those
+passes make no such call. A login whose owner was not already proven then fails
+closed; for the default login that is `claude_login_owner_unproven`.
 
 The setting keeps its name and wire contract
 (`claude_account_set_upkeep_consent`, `consent`). A status that carries
@@ -479,6 +496,25 @@ regardless of the local clock; a crash or power loss between the provider
 rotating the token and Claude Code saving it; the customer's own short Claude
 Code commands; and Claude processes started under user MCP servers or hooks of
 the `/context` read.
+
+## Accounts used by T3 Code
+
+When T3 Code is installed, authenticated account status lists each T3 Code
+Claude provider under the account whose config folder it uses, in
+`host_apps`. Each provider shows its display name and its two compaction
+settings under T3 Code's own names: **Auto-compact after** (set in T3 Code,
+or not set, and then the account folder's own `settings.json` window or
+Claude Code's default) and **Compact idle threads** (set on the provider, or
+"Use default" with the app-wide value it falls to). Two providers on one
+folder are two rows. A provider with no folder is shown on the default account
+as unconfirmed, because its own environment could point elsewhere.
+
+The daemon reads only named keys of `~/.t3/userdata/settings.json`, again only
+when the file changes, and only while the Claude source is on. It never
+decodes a provider's `environment` (where API keys live) or launch arguments,
+never writes T3 Code's files, and never reads T3 Code's database or secrets.
+Nothing is saved, logged beyond a count line, or uploaded. The match is
+display only: it never moves usage or cost between accounts.
 
 ## Tips
 

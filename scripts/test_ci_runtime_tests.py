@@ -108,6 +108,349 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(runner.shard_of(names, (1, 1)), names)
 
 
+class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        sha = mock.patch.dict(os.environ, {'GITHUB_SHA': 'pilot-sha'})
+        sha.start()
+        self.addCleanup(sha.stop)
+
+    def test_mac_selection_resolves_exact_names_and_reviewed_modules(self):
+        manifest = self.root / 'manifest.txt'
+        manifest.write_text('# native coverage\nwatcher::tests::*\nlayout::receipt\n')
+        catalog = {
+            'runtime/service src/lib.rs\twatcher::tests::native_event',
+            'runtime/service src/lib.rs\twatcher::tests::ignored_fixture',
+            'runtime/core src/lib.rs\tlayout::receipt',
+            'runtime/core src/lib.rs\tlayout::receipt_fixture',
+            'runtime/service src/lib.rs\tportable',
+        }
+        selected = runner.coverage.mac_selection(catalog, manifest)
+        self.assertEqual(selected, catalog - {
+            'runtime/core src/lib.rs\tlayout::receipt_fixture',
+            'runtime/service src/lib.rs\tportable',
+        })
+        manifest.write_text('misspelled::test\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'matches no tests'):
+            runner.coverage.mac_selection(catalog, manifest)
+
+    def test_execution_joins_unit_and_doctest_ids_but_excludes_ignored(self):
+        rows = [
+            '     Running unittests src/lib.rs (target/debug/deps/service-1234abcd)',
+            'test same_name ... ok',
+            'test fixture ... ignored, invoked as a subprocess',
+            'test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 3 filtered out',
+            '     Running tests/scope.rs (target/debug/deps/scope-3456abcd)',
+            'test same_name ... FAILED',
+            'failures:',
+            'test captured_child ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out',
+            'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out',
+            '   Doc-tests service',
+            'test src/lib.rs - example (line 42) ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+        ]
+        executed, ignored = runner.coverage.test_ids(rows, 'runtime', listing=False)
+        self.assertEqual(executed, {
+            'runtime/service src/lib.rs\tsame_name',
+            'runtime/scope tests/scope.rs\tsame_name',
+            'runtime/doc service\tsrc/lib.rs - example (line 42)',
+        })
+        self.assertEqual(ignored, {'runtime/service src/lib.rs\tfixture'})
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'libtest reported'):
+            runner.coverage.test_ids(rows[0:1] + rows[2:], 'runtime', listing=False)
+
+    def test_receipt_counts_inherited_fixture_successes_once(self):
+        for binary, fixture, child_count in (
+            ('ottto_core', 'claude_config_slots::tests::multiprocess_settings_child', 9),
+            ('ottto_service', 'agent_status::tests::claude_collection_attempt_lock_child', 2),
+        ):
+            with self.subTest(binary=binary):
+                marker = f'     Running unittests src/lib.rs (target/debug/deps/{binary}-1234abcd)'
+                success = f'test {fixture} ... ok'
+                child_summary = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out'
+                parent_summary = 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+                rows = [
+                    marker, 'running 3 tests', success, 'running 1 test', 'running 1 test',
+                    success, child_summary, 'test tests::unrelated ... ok',
+                    *([success, child_summary] * (child_count - 1)),
+                    'test tests::multiprocess_parent ... ok', parent_summary,
+                ]
+                executed, ignored = runner.coverage.test_ids(rows, 'runtime', listing=False)
+                prefix = f'runtime/{binary} src/lib.rs\t'
+                self.assertEqual(executed, {prefix + name for name in
+                                            (fixture, 'tests::unrelated', 'tests::multiprocess_parent')})
+                self.assertEqual(ignored, set())
+
+                with self.assertRaisesRegex(runner.coverage.CoverageError, 'libtest reported'):
+                    runner.coverage.test_ids(
+                        [row for row in rows if 'tests::unrelated' not in row], 'runtime', listing=False
+                    )
+                for duplicate in (f'test {fixture} ... FAILED', f'test {fixture} ... ignored',
+                                  'test tests::unrelated ... ok'):
+                    with self.subTest(duplicate=duplicate), self.assertRaisesRegex(
+                        runner.coverage.CoverageError, 'duplicate executed ID'
+                    ):
+                        runner.coverage.test_ids([*rows[:-1], duplicate, parent_summary], 'runtime', listing=False)
+
+                with self.assertRaisesRegex(runner.coverage.CoverageError, 'duplicate executed ID'):
+                    runner.coverage.test_ids(
+                        [*rows, marker, 'running 1 test', success, child_summary], 'runtime', listing=False
+                    )
+
+    def test_binary_log_supplies_top_level_ids_when_diagnostics_split_console_results(self):
+        directory = self.root / 'main'
+        executable = 'target/debug/deps/ottto_core-1234abcd'
+        binary = Path(executable).name
+        runner.coverage.binary_log_config(directory, {binary: ['--lib']})
+        path = directory / f'{binary}.log'
+        with mock.patch.object(runner.coverage.os, 'execv') as execute:
+            runner.coverage.exec_test_binary(directory, executable, ['--exact', 'case'])
+            execute.assert_called_once_with(executable, [executable, '--exact', 'case', '--logfile', str(path)])
+            with self.assertRaises(FileExistsError):
+                runner.coverage.exec_test_binary(directory, executable, ['--exact', 'case'])
+
+        fixture = 'claude_config_slots::tests::multiprocess_settings_child'
+        path.write_text(f'ok {fixture}\nok case\nignored: helper ignored_case\n')
+        rows = [
+            f'     Running unittests src/lib.rs ({executable})',
+            'running 3 tests',
+            'running 1 test',
+            f'test {fixture} ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out',
+            f'test {fixture} ... ok',
+            'test case ... ottto-service: local_resources diagnostic',
+            'ok',
+            'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out',
+            '   Doc-tests ottto_core',
+            'test src/lib.rs - example (line 7) ... ok',
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+        ]
+        executed, ignored = runner.coverage.test_ids(rows, 'runtime', listing=False, binary_logs=directory)
+        self.assertEqual(executed, {
+            f'runtime/ottto_core src/lib.rs\t{fixture}',
+            'runtime/ottto_core src/lib.rs\tcase',
+            'runtime/doc ottto_core\tsrc/lib.rs - example (line 7)',
+        })
+        self.assertEqual(ignored, {'runtime/ottto_core src/lib.rs\tignored_case'})
+        path.write_text(f'ok {fixture}\nok {fixture}\nignored: helper ignored_case\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'duplicate executed ID'):
+            runner.coverage.test_ids(rows, 'runtime', listing=False, binary_logs=directory)
+
+    def test_receipts_detect_lost_native_coverage_and_bind_comparison_to_sha(self):
+        mac, ubuntu, full = (self.root / lane for lane in ('mac', 'ubuntu', 'full'))
+        native = 'runtime/service src/lib.rs\tnative'
+        portable = 'runtime/doc service\tsrc/lib.rs - portable (line 1)'
+        linux = 'runtime/service src/lib.rs\tlinux_only'
+        connector = 'connectors/sdk src/lib.rs\tconnector_contract'
+        write = runner.coverage.write_receipt
+        for lane in (mac, ubuntu, full):
+            write(lane / 'connectors.json', {connector} if lane != mac else set(),
+                  {connector} if lane == mac else None)
+        write(mac / 'runtime.json', {native}, {native, portable})
+        write(ubuntu / 'runtime.json', {portable, linux})
+        write(full / 'runtime.json', {native, portable})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            runner.coverage.verify(mac, ubuntu, 'pilot-sha', full)
+        self.assertIn(linux, out.getvalue())
+        self.assertIn(native, out.getvalue())
+
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'different SHA'):
+            runner.coverage.verify(mac, ubuntu, 'another-sha', full)
+        write(full / 'runtime.json', {native})
+        with self.assertRaisesRegex(runner.coverage.CoverageError, 'full Mac execution'):
+            runner.coverage.verify(mac, ubuntu, 'pilot-sha', full)
+        write(mac / 'runtime.json', {native}, {native, portable, 'runtime/service src/lib.rs\tnew_macos_only'})
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                runner.coverage.CoverageError, '(?s)missing .*new_macos_only.*ci_macos_runtime_tests.txt'):
+            runner.coverage.verify(mac, ubuntu, 'pilot-sha')
+
+    def test_aggregate_requires_success_for_every_active_child(self):
+        require = runner.coverage.require_children
+        require('split', 'success', 'success', 'skipped')
+        require('full', 'success', 'skipped', 'skipped')
+        require('compare', 'success', 'success', 'success')
+        for status in ('', 'skipped', 'failure', 'cancelled', 'neutral'):
+            with self.subTest(status=status), self.assertRaises(runner.coverage.CoverageError):
+                require('split', status, 'success', 'skipped')
+            with self.subTest(status=status), self.assertRaises(runner.coverage.CoverageError):
+                require('split', 'success', status, 'skipped')
+        with self.assertRaises(runner.coverage.CoverageError):
+            require('compare', 'success', 'success', 'skipped')
+
+
+class MacSelectionGuardTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/runtime"]\n')
+        crate = self.root / "crates/runtime"
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text('[package]\nname = "runtime"\n')
+        (crate / "src/lib.rs").write_text('mod checks;\n')
+        self.source = crate / "src/checks.rs"
+        self.manifest = self.root / "macos.txt"
+        self.manifest.write_text('checks::selected::*\n')
+        self.exclusions = self.root / "excluded.txt"
+        self.exclusions.write_text('# Reviewed exclusions\n')
+
+    def guard(self, source):
+        self.source.write_text(source)
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.coverage.guard_macos_selection(self.root, self.manifest, self.exclusions)
+
+    def test_selected_platform_tests_pass(self):
+        self.guard("""
+mod selected {
+    #[test]
+    fn native() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(cfg!(target_os = "macos") || cfg!(target_os = "linux"));
+    }
+}
+""")
+
+    def test_an_unselected_test_with_an_os_specific_assertion_fails(self):
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"checks::native \(body\)"):
+            self.guard("""
+#[test]
+fn native() {
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    let answer = cfg!(target_os = "macos");
+}
+""")
+
+    def test_unselected_caller_of_platform_helper_fails(self):
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"checks::native \(helper answer\)"):
+            self.guard("""
+fn answer() -> bool { cfg!(target_os = "macos") }
+#[test]
+fn native() { assert_eq!(answer(), false); }
+""")
+
+    def test_a_reasoned_exact_exclusion_passes(self):
+        self.exclusions.write_text(
+            'crates/runtime/src/checks.rs:checks::linux_watch # Only Linux adds an inotify assertion.\n'
+        )
+        self.guard("""
+#[test]
+fn linux_watch() {
+    #[cfg(target_os = "linux")]
+    assert!(true);
+}
+""")
+        self.exclusions.write_text('crates/runtime/src/checks.rs:checks::linux_watch\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, "needs a unique test and a reason"):
+            self.guard("")
+
+    def test_portable_body_ignores_comments_strings_and_non_macos_outer_cfg(self):
+        self.guard("""
+#[cfg(unix)]
+#[test]
+fn portable_body() {
+    // #[cfg(target_os = "macos")] panic!();
+    let text = r#"cfg!(target_os = "macos")"#;
+    assert!(!text.is_empty());
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_only() {}
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn not_mac() {}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn both() {}
+#[cfg(target_os = "macos")]
+#[ignore = "manual"]
+#[test]
+fn ignored_mac() {}
+""")
+
+    def test_an_unselected_macos_only_test_fails_and_no_exclusion_covers_it(self):
+        source = """
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::serial]
+fn acl_check() {}
+"""
+        with self.assertRaisesRegex(
+                runner.coverage.CoverageError,
+                r"checks\.rs:2: checks::acl_check \(macOS-only cfg\) must run on Mac: add it to "
+                r"scripts/ci_macos_runtime_tests\.txt"):
+            self.guard(source)
+        self.exclusions.write_text('crates/runtime/src/checks.rs:checks::acl_check # Never runs on Linux.\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, "checks::acl_check \\(macOS-only cfg\\)"):
+            self.guard(source)
+        self.exclusions.write_text('# Reviewed exclusions\n')
+        self.manifest.write_text('checks::selected::*\nchecks::acl_check\n')
+        self.guard(source)
+
+    def test_macos_only_modules_and_file_attributes_need_selection(self):
+        (self.root / "crates/runtime/src/lib.rs").write_text(
+            'mod checks;\n#[cfg(all(unix, target_os = "macos"))]\nmod native;\n'
+        )
+        native = self.root / "crates/runtime/src/native.rs"
+        native.write_text('#[cfg(test)]\nmod tests {\n    #[test]\n    fn handoff() {}\n}\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"native::tests::handoff \(macOS-only cfg\)"):
+            self.guard("")
+        native.unlink()
+        (self.root / "crates/runtime/src/lib.rs").write_text('mod checks;\n')
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"checks::inline::gated \(macOS-only cfg\)"):
+            self.guard("""
+mod inline {
+    #![cfg(target_os = "macos")]
+    #[test]
+    fn gated() {}
+}
+""")
+        with self.assertRaisesRegex(runner.coverage.CoverageError, r"checks::by_feature \(macOS-only cfg\)"):
+            self.guard("""
+#[cfg(all(target_os = "macos", feature = "native"))]
+#[test]
+fn by_feature() {}
+""")
+
+    def test_cfg_evaluation(self):
+        keeps = runner.coverage.cfg_keeps
+        cases = {
+            '#[cfg(target_os = "macos")]': (True, False),
+            '#[cfg(not(target_os = "macos"))]': (False, True),
+            '#[cfg(all(unix, any(target_os = "macos", target_os = "ios")))]': (True, False),
+            '#[cfg(any())]': (False, False),
+            '#[cfg(all())]': (True, True),
+            '#[cfg(feature = "x")]': (None, None),
+            '#[cfg(any(feature = "x", target_os = "macos"))]': (True, None),
+            '#[cfg(target_family = "windows")]': (False, False),
+            '#[cfg(not(target_os = "macos", unix))]': (None, None),
+            '#[cfg(target_os = )]': (None, None),
+            '#[cfg_attr(target_os = "macos", ignore)]': (True, True),
+            '#[serial_test::serial]': (True, True),
+        }
+        for attr, expected in cases.items():
+            with self.subTest(attr=attr):
+                self.assertEqual((keeps(attr, "macos"), keeps(attr, "linux")), expected)
+
+    def test_connector_cfg_requires_review_even_if_name_matches_runtime_selector(self):
+        crate = self.root / "crates/connector"
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text('[package]\nname = "connector"\n')
+        (self.root / "crates/Cargo.toml").write_text('[workspace]\nmembers = ["connector"]\n')
+        (crate / "src/lib.rs").write_text("""
+mod checks {
+    mod selected {
+        #[test]
+        fn connector_only() { assert!(cfg!(target_os = "macos")); }
+    }
+}
+""")
+        with self.assertRaisesRegex(runner.coverage.CoverageError, "checks::selected::connector_only"):
+            self.guard("")
+
+
 class SummaryTests(unittest.TestCase):
     STREAM = [
         '\x1b[1m\x1b[92m     Running\x1b[0m unittests src/lib.rs (target/debug/deps/ottto_core-0123abcd)\n',
@@ -372,6 +715,24 @@ class RetryTests(unittest.TestCase):
         self.assertTrue(runner.never_retry('snapshots::sampled_scan::codex_cursor::tests::x', set(), real))
         self.assertTrue(runner.never_retry('snapshot_sync::stale_owed::tests::x', set(), real))
 
+    def test_retry_uses_final_target_summaries_when_diagnostics_split_the_test_line(self):
+        marker = '     Running unittests src/lib.rs (target/debug/deps/ottto_service-89abcdef)'
+        passed = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5559 filtered out'
+        no_match = 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5560 filtered out'
+        output = [
+            '     Running unittests src/lib.rs (target/debug/deps/ottto_core-0123abcd)',
+            no_match,
+            marker,
+            'test otlp_relay::tests::supervisor_rebinds_a_drained_listener_on_the_same_port ... relay stopped',
+            'local OTLP relay listening again',
+            'ok',
+            passed,
+        ]
+        self.assertTrue(runner.exact_retry_passed(output))
+        self.assertFalse(runner.exact_retry_passed([*output, marker, passed]))
+        self.assertFalse(runner.exact_retry_passed([*output, no_match]))
+        self.assertFalse(runner.exact_retry_passed(output[:-1]))
+
     def test_retry_passes_kills_on_timeout_and_reports(self):
         lock = threading.Lock()
 
@@ -384,7 +745,12 @@ class RetryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, \
                 contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())):
-            passed = runner.retry_alone(fake_cargo(tmp, 'print("test a::b ... ok")'), 'a::b', ['--lib'], 30, lock)
+            successful_output = (
+                '     Running unittests src/lib.rs (target/debug/deps/ottto_service-89abcdef)\n'
+                'test a::b ... ok\n'
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out'
+            )
+            passed = runner.retry_alone(fake_cargo(tmp, f'print({successful_output!r})'), 'a::b', ['--lib'], 30, lock)
             failed = runner.retry_alone(fake_cargo(tmp, 'print("test a::b ... FAILED"); raise SystemExit(101)'),
                                         'a::b', ['--lib'], 30, lock)
             started = time.monotonic()

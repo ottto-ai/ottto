@@ -847,13 +847,16 @@ fn read_shared_page(
 /// rewritten when its fact changes. An unknown kind or version holds its file
 /// as future state. Workspace accepts path-only v1 and v2 with a Git or non-Git
 /// binding independently of the other v1 facts, and opening settings accepts
-/// v1 and v2, which appends the request-1 MCP schema count. The Codex prelude
-/// accepts v1 and v2, which is v1 followed by one length-prefixed extension a
-/// later build writes for a start it counted: this build keeps a sealed
+/// v1, v2, which appends the request-1 MCP schema count, and v3, which then
+/// appends request 1's image and document count (written only above 0, for a
+/// measured request 1). The Codex prelude accepts v1 and v2, which is v1
+/// followed by one length-prefixed extension a later build writes for a
+/// start it counted: this build keeps a sealed
 /// start's extension and writes it back unchanged as v2, and writes v1
 /// otherwise. The MCP servers roster accepts v1, v2 with deferred tokens,
 /// v3 with full-tool tokens bound to a sealed Codex opening, and v4 with
-/// pending counts bound to an open Codex start.
+/// pending counts bound to an open Codex start. Claude notices append
+/// per-row state and counts to v1 in v5.
 /// The head reduction revision stays unchanged. Kinds are shared by every codec; a kind
 /// its source never sets is never stored (the Codex agent label and prelude on
 /// Claude).
@@ -881,6 +884,7 @@ const FACTS: [Fact; 7] = [
 const FACT_VERSION: u64 = 1;
 const WORKSPACE_BINDING_VERSION: u64 = 2;
 const OPENING_MCP_SCHEMAS_VERSION: u64 = 2;
+const OPENING_MEDIA_BLOCKS_VERSION: u64 = 3;
 /// A Codex prelude fact with an extension after the v1 fields: a sealed
 /// start a later build counted. This build writes it back only as it read it,
 /// so that build can roll back to this one with nothing held, re-read or
@@ -914,6 +918,9 @@ impl Fact {
         e.varint(self as u64)?;
         let version = match self {
             Self::Workspace if acc.repository_binding.is_some() => WORKSPACE_BINDING_VERSION,
+            Self::OpeningSettings if acc.session_start.has_start_media_blocks() => {
+                OPENING_MEDIA_BLOCKS_VERSION
+            }
             Self::OpeningSettings if acc.session_start.has_mcp_schemas() => {
                 OPENING_MCP_SCHEMAS_VERSION
             }
@@ -973,7 +980,11 @@ impl Fact {
         let version = d.varint()?;
         if version != FACT_VERSION
             && !(fact == Self::Workspace && version == WORKSPACE_BINDING_VERSION)
-            && !(fact == Self::OpeningSettings && version == OPENING_MCP_SCHEMAS_VERSION)
+            && !(fact == Self::OpeningSettings
+                && matches!(
+                    version,
+                    OPENING_MCP_SCHEMAS_VERSION | OPENING_MEDIA_BLOCKS_VERSION
+                ))
             && !(fact == Self::CodexPrelude && version == CODEX_PRELUDE_EXTENSION_VERSION)
             && !(fact == Self::McpServers
                 && matches!(
@@ -981,6 +992,7 @@ impl Fact {
                     super::session_start::MCP_SERVER_TOKENS_VERSION
                         | super::session_start::MCP_SERVER_FULL_TOKENS_VERSION
                         | super::session_start::MCP_SERVER_OPEN_TOKENS_VERSION
+                        | super::session_start::MCP_SERVER_NOTICES_VERSION
                 ))
         {
             return Err(ReconstructCause::INCOMPATIBLE);
@@ -1011,8 +1023,11 @@ impl Fact {
                 };
             }
             Self::OpeningSettings => {
-                let mcp_schemas = version == OPENING_MCP_SCHEMAS_VERSION;
-                into.session_start.take_opening_fact(&mut d, mcp_schemas)?
+                let mcp_schemas = version != FACT_VERSION;
+                into.session_start.take_opening_fact(&mut d, mcp_schemas)?;
+                if version == OPENING_MEDIA_BLOCKS_VERSION {
+                    into.session_start.take_start_media_blocks(&mut d)?;
+                }
             }
             Self::AgentLabel => into.codex_agent_label = <Option<String> as Durable>::take(&mut d)?,
             Self::McpServers => into.session_start.take_mcp_roster(&mut d, version)?,
