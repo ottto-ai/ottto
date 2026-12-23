@@ -1903,8 +1903,8 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
-        // A day waits for its open reply's output through the two days a
-        // file takes to go cold, not for a session that never writes again.
+        // Hold the whole pending charge through the next two server days.
+        // A later settlement can still send a revised day.
         let pending_day = record
             .window
             .as_deref()

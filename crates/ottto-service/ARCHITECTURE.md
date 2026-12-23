@@ -993,11 +993,11 @@ needs.
 The rules above carry a number (`TYPE_RULES`), raised whenever a change
 moves a token between keys or types. A day keeps the number its requests
 were counted under, and zero when they differ or a build without these
-rules counted one; a window keeps the number its order was built under. A
-day or window under another number is not counted by type: a window another
-build measured first, older or newer, keeps no order or number and adds no
-totals until it is compacted, and every day it credits is marked zero. Rules 2
-use the request checks above. Two items entering on the same request can
+rules counted one. A window records the number at its first request because
+a charge can arrive before the ordinary prompt size. An open window with
+missing or different rules drops its order, number and waiting charge.
+Until compaction it adds no type totals and marks every day it credits zero.
+Rules 2 use the request checks above. Two items entering on the same request can
 share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
 
@@ -1024,8 +1024,10 @@ days have passed. A resumed request can still place growth on the first
 item of a settled reply. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
-Only a day due to send 22 columns waits for its open reply to settle, and
-for two days at most: then it is sent short of the output no item took.
+Only a day due to send 22 columns waits for its open reply to settle.
+After the next two server days, the upload includes the ordinary counts and
+any type totals already credited. The whole pending charge stays with the
+window. If it settles later, a new revision includes its totals.
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an

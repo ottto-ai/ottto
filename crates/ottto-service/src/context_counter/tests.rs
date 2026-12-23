@@ -852,11 +852,12 @@ fn typed(day: &mut DaySums, part: &str) -> TypeCells {
     *day.type_cells(1, &Key::part(part), &None)
 }
 
-/// What a build without these rules saved: no order and no rules.
+/// A build without these rules saved no order, number or charge.
 fn saved_by_an_older_build(w: &Window) -> Window {
     let mut saved = json!(w);
     let fields = saved.as_object_mut().unwrap();
     assert!(fields.remove("order").is_some() && fields.remove("type_rules").is_some());
+    fields.remove("charge");
     serde_json::from_value(saved).unwrap()
 }
 
@@ -883,6 +884,9 @@ fn a_window_another_build_measured_is_not_counted_by_type_until_it_is_compacted(
     // The window after a compaction is counted from its first request. A
     // day both windows credit stays not counted.
     w.compacted(None, Some(5));
+    let end = w.drain().remove(0);
+    assert_eq!(end.type_rules, 0);
+    assert!(end.types.is_empty() && end.starts.is_empty());
     w.reply_starts(Some(6), None);
     charged(&mut w, [0, 0, 40, 0], Some(2));
     w.reply_item(Key::part("reply_text"), 2);
@@ -909,40 +913,108 @@ fn a_day_saved_without_rules_or_under_other_rules_is_not_counted_by_type() {
     let older = json!({ "day": 0, "head": head, "windows": [], "tools": [] });
     let older: DaySums = serde_json::from_value(older).unwrap();
     assert_eq!(older.type_rules, 0);
-    let mut other = DaySums {
-        type_rules: TYPE_RULES + 1,
-        ..DaySums::default()
-    };
-    assert!(!other.counted_by_type());
     // A day two rule numbers counted is counted under neither.
-    other.merge(&day);
-    assert_eq!(other.type_rules, 0);
+    for type_rules in [1, TYPE_RULES + 1] {
+        let mut other = DaySums {
+            type_rules,
+            ..DaySums::default()
+        };
+        assert!(!other.counted_by_type());
+        let mut current = DaySums::default();
+        current.merge(&other);
+        other.merge(&day);
+        assert_eq!(current.type_rules, 0);
+        assert_eq!(other.type_rules, 0);
+    }
     day.merge(&older);
-    assert!(!day.counted_by_type());
+    assert_eq!(day.type_rules, 0);
+}
+
+fn waiting_under_newer_rules(input: Option<u64>) -> Window {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    w.measured_with_charge(
+        Usage {
+            input,
+            output: Some(1),
+            thinking: None,
+        },
+        Some(Charge {
+            types: [0, 0, 100, 0],
+            output: 1,
+            done: true,
+            ..Default::default()
+        }),
+    );
+    w.idle();
+    let day = w.drain().remove(0);
+    assert!(day.counted_by_type() && day.types.is_empty());
+    let mut saved = json!(w);
+    assert!(saved.get("order").is_some() && saved.get("charge").is_some());
+    assert_eq!(saved["type_rules"], TYPE_RULES);
+    saved["type_rules"] = json!(TYPE_RULES + 1);
+    serde_json::from_value(saved).unwrap()
+}
+
+fn assert_disowned(w: &Window) {
+    let saved = json!(w);
+    for field in ["order", "type_rules", "charge"] {
+        assert!(saved.get(field).is_none(), "{field}");
+    }
 }
 
 #[test]
 fn a_window_a_newer_build_measured_is_not_counted_by_type_either() {
-    let mut w = opened_window();
-    w.reply_starts(None, None);
-    charged(&mut w, [0, 0, 100, 0], Some(1));
+    let mut w = waiting_under_newer_rules(Some(100));
+    // The first of these requests never gets measured. The second is
+    // still waiting for its measurement at the end of the pass.
+    w.reply_starts(Some(DAY_MS + 1), None);
+    w.reply_starts(Some(2 * DAY_MS + 1), None);
     w.idle();
-    assert!(w.drain().remove(0).counted_by_type());
-    let mut saved = json!(w);
-    assert!(saved.get("order").is_some());
-    saved["type_rules"] = json!(TYPE_RULES + 1);
-    let mut w: Window = serde_json::from_value(saved).unwrap();
-    // A request not measured before the pass ends still marks its day.
-    w.reply_starts(None, None);
-    w.idle();
-    assert!(!w.drain().remove(0).counted_by_type());
+    let days = w.drain();
+    assert_eq!(days.len(), 2);
+    assert_eq!((days[0].day, days[1].day), (1, 2));
+    assert_eq!(days[0].head[UNMEASURED], 1);
+    for day in days {
+        assert_eq!(day.type_rules, 0);
+        assert!(day.types.is_empty() && day.starts.is_empty());
+    }
+    assert_disowned(&w);
     charged(&mut w, [100, 0, 10, 0], Some(5));
     w.idle();
     let day = w.drain().remove(0);
-    assert!(day.types.is_empty() && !day.counted_by_type());
-    // Nothing is left that the newer build could take for its own order.
-    let saved = json!(w);
-    assert_eq!((saved.get("order"), saved.get("type_rules")), (None, None));
+    assert_eq!(day.type_rules, 0);
+    assert!(day.types.is_empty() && day.starts.is_empty());
+    assert_disowned(&w);
+}
+
+#[test]
+fn a_foreign_charge_without_a_prompt_size_cannot_settle_or_be_replaced() {
+    let mut w = waiting_under_newer_rules(None);
+    let mut later = w.clone();
+    later.recharged(Charge {
+        types: [0, 0, 100, 0],
+        output: 2,
+        ..Default::default()
+    });
+    assert_disowned(&later);
+
+    // A saved row can also hold input awaiting credit to its day.
+    w.rows[0].t = [0, 0, 1, 0];
+    w.settle();
+    let day = w.drain().remove(0);
+    assert_eq!(day.head[UNMEASURED], 1);
+    assert_eq!(day.type_rules, 0);
+    assert!(day.types.is_empty() && day.starts.is_empty());
+    assert_disowned(&w);
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    w.reply_starts(Some(DAY_MS + 1), None);
+    charged(&mut w, [0, 0, 0, 10], Some(2));
+    w.close();
+    let day = w.drain().remove(0);
+    assert_eq!(day.type_rules, 0);
+    assert!(day.types.is_empty() && day.starts.is_empty());
+    assert_disowned(&w);
 }
 
 #[test]
@@ -1121,7 +1193,7 @@ fn previous_rules_wait_for_a_new_window_and_a_new_day() {
     let delta = w.drain().remove(0);
     assert!(delta.types.is_empty() && !delta.counted_by_type());
     day.merge(&delta);
-    assert!(!day.counted_by_type());
+    assert_eq!(day.type_rules, 0);
     w.reply_starts(Some(DAY_MS + 1), None);
     charged(&mut w, [0, 0, 10, 0], Some(0));
     w.close();

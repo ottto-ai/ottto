@@ -628,8 +628,8 @@ pub(crate) struct Window {
     /// What the prompt holds, in prompt order.
     #[serde(skip_serializing_if = "Order::is_empty")]
     order: Order,
-    /// The `TYPE_RULES` this window's order was built under, set by its
-    /// first measured request. Absent in older checkpoints.
+    /// Set at the first request. A charge can build an order before the
+    /// first ordinary prompt size is known. Absent in older checkpoints.
     #[serde(skip_serializing_if = "no_rules")]
     type_rules: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -707,6 +707,7 @@ impl Window {
         let at = ts_ms.or(self.latest).unwrap_or(0);
         if self.requests == 0 {
             self.start = at.max(1);
+            self.type_rules = TYPE_RULES;
         } else if self.measured {
             self.previous_output = output;
             self.previous_thinking = thinking;
@@ -783,11 +784,9 @@ impl Window {
             .map(|c| c.at.map_or(self.day, |at| self.request_day(at)))
     }
 
-    /// The window's order follows its whole prompt under today's rules. A
-    /// window another build measured first has no such order: its tokens
-    /// are not counted by type until it is compacted.
+    /// Only a new window or one started under these rules can count by type.
     fn typed(&self) -> bool {
-        self.last_input.is_none() || self.type_rules == TYPE_RULES
+        self.requests == 0 || self.type_rules == TYPE_RULES
     }
 
     /// Such a window is not this build's to count by type: every day it
@@ -825,7 +824,6 @@ impl Window {
             let cap = input.saturating_sub(self.last_input.unwrap_or_default());
             match self.last_input.replace(input) {
                 None => {
-                    self.type_rules = TYPE_RULES;
                     self.head(START_INPUT, input);
                     self.place_part("opening", input);
                 }
@@ -844,6 +842,7 @@ impl Window {
     /// A later usage line can refine a waiting charge. A falling counter
     /// conflicts with the earlier observation and cancels this charge.
     pub(crate) fn recharged(&mut self, charge: Charge) {
+        self.disown_types();
         let Some(old) = self.charge.take() else {
             return;
         };
@@ -1198,8 +1197,11 @@ impl Window {
     }
 
     fn credit_types(&mut self, day: Day) {
+        let typed = self.typed();
         for row in &mut self.rows {
-            if row.t != [0; 4] {
+            if !typed {
+                row.t = [0; 4];
+            } else if row.t != [0; 4] {
                 let today = day_sums(&mut self.out, day);
                 let cells = today.type_cells(self.start, &row.k, &self.model);
                 for (cell, tokens) in cells.iter_mut().zip(take(&mut row.t)) {
