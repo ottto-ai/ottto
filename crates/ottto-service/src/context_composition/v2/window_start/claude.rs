@@ -1001,9 +1001,16 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         } else {
             "addedNames"
         };
+        // The client lists a row for most names, not for all: a pair counts
+        // only when the row carries its name, alone or before a colon.
+        let carries = |&(line, name): &(&str, &str)| {
+            let rest = line.strip_prefix("- ").unwrap_or(line).strip_prefix(name);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        };
         let added: BTreeMap<&str, &str> = strs(fields, "addedLines")
             .into_iter()
             .zip(strs(fields, names_field))
+            .filter(carries)
             .collect();
         let built_in = strs(fields, "builtInTypes");
         let mut end = 0;
