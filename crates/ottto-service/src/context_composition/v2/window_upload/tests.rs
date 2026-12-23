@@ -2039,6 +2039,34 @@ fn not_applied_leaves_only_that_unit_owed() {
 }
 
 #[test]
+fn not_applied_three_times_ends_the_resending() {
+    let mut e = Example::new(days);
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":["stored","not_applied","replaced"]}));
+    for _ in 0..2 {
+        e.relay
+            .replies
+            .push_back(json!({"accepted":true,"results":["not_applied"]}));
+    }
+    for sent in 1..=3 {
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), sent);
+    }
+    let ack = e.ack();
+    let ended: Vec<_> = ack
+        .windows
+        .values()
+        .filter(|a| a.invalid_build.is_some())
+        .collect();
+    assert_eq!(ended.len(), 1);
+    assert!(!ended[0].answered);
+    assert_eq!(ended[0].not_applied, Some(3));
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 3);
+}
+
+#[test]
 fn stale_and_expired_are_final() {
     let mut e = Example::new(days);
     e.relay

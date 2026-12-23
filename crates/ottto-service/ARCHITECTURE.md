@@ -993,8 +993,8 @@ open turn, highest closed UUIDv7 turn id and last closed id of any other
 kind. A new UUIDv7 id must exceed the saved one. Other ids are checked
 for an exact reopen. A mid-file read can begin inside a turn. Counting
 from byte zero requires a turn start. In that case, Codex state first
-created mid-turn starts closed, so if the turn compacts, the rest of it
-gets no type totals.
+created mid-turn starts closed, so the rest of that turn gets no type
+totals.
 A restatement, partial overlap or out-of-turn record gets no charge.
 Declined requests leave the order alone. If their ordinary measurements
 put growth out of step with the order, missing growth goes to `not_placed`.
@@ -1059,8 +1059,10 @@ The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an
 invalid answer the same build retries only when the layout changes.
-A unit answered `not_applied` stays owed and is sent again on each pass
-while the other units in the body keep their answers.
+A unit answered `not_applied` stays owed and is sent again on the next pass
+while the other units in the body keep their answers. Resending has an end:
+after three such answers in a row the build leaves the unit as it leaves an
+invalid one. An accepted answer clears the count.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

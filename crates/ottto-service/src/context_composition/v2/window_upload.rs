@@ -1425,6 +1425,9 @@ pub(super) struct Receipt {
     wire_revision: Option<u64>,
     answered: bool,
     invalid_build: Option<String>,
+    // Answers `not_applied` for this unit in a row; the last one ends the resending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_applied: Option<u8>,
     withheld: bool,
     folder: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1517,10 +1520,17 @@ impl Receipt {
             return false;
         }
         if results.contains(&Answer::NotApplied) {
+            let times = self.not_applied.unwrap_or(0).saturating_add(1);
+            self.not_applied = Some(times);
+            if times >= NOT_APPLIED_SENDS {
+                // The end of resending: this build leaves the unit as it leaves a refused one.
+                self.invalid_build = Some(build.to_owned());
+            }
             return false;
         }
         self.answered = true;
         self.invalid_build = None;
+        self.not_applied = None;
         self.frozen.clear();
         results.iter().all(|answer| *answer == Answer::Accepted)
     }
@@ -1550,6 +1560,8 @@ const PIECE_ROWS: usize = 5000;
 const PIECE_BYTES: usize = 640 * 1024;
 const POST_BYTES: usize = 512_000;
 const POST_UNITS: usize = 2_000;
+// A unit answered `not_applied` this many times in a row is not sent again by this build.
+const NOT_APPLIED_SENDS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
@@ -1996,6 +2008,8 @@ impl Projections {
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
+                // The count outlives each new attempt; only an accepted answer clears it.
+                not_applied: receipt.not_applied,
                 ..Default::default()
             };
             let Ok((hidden, pieces)) = next.pieces(record, sums, key, info) else {
