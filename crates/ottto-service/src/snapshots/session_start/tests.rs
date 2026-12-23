@@ -1963,6 +1963,46 @@ fn counted_codex_rows(session: &str, originator: &str) -> Vec<Value> {
     ]
 }
 
+/// [regress] A long opening of short pieces keeps its exact total and span.
+/// The ordinary count takes text up to the whole-text bound and refuses this
+/// one, with its own counter and no meter built for it.
+#[test]
+fn a_codex_start_over_the_text_bound_keeps_its_exact_count() {
+    use crate::local_resource_diagnostics::start_token_meter_counts_for_test as counts;
+    const BOUND: usize = 2 * 1024 * 1024;
+    let text = " hello".repeat(BOUND / 6 + 1);
+    let direct = start_token_meter::count_for_test(&text).expect("short pieces count exactly");
+    let before = counts();
+    let refused = start_token_meter::with_test_lend(|| start_token_meter::count(&text));
+    assert_eq!(refused, None);
+    assert_eq!(counts()[12], before[12] + 1, "one text over the bound");
+    assert_eq!(counts()[0], before[0], "no meter was built for it");
+    let mut open = codex_tokens::Provisional {
+        counting: true,
+        ..Default::default()
+    };
+    let line = mcp_roster::NamespaceLine {
+        block: &text,
+        span: 6..text.len(),
+        row: 0,
+    };
+    let mut within = Vec::new();
+    start_token_meter::with_test_lend(|| {
+        assert!(start_token_meter::count(&text[..BOUND]).is_some());
+        count_codex_block(
+            &mut open,
+            BlockKind::DeferredTools,
+            &text,
+            &[line],
+            &mut within,
+        );
+    });
+    assert!(!open.meter_failed);
+    assert_eq!(open.parts[codex_tokens::MCP_NAMES], direct);
+    assert_eq!(within, [(0, direct - 1)]);
+    assert_eq!(counts()[12], before[12] + 1, "the start is not refused");
+}
+
 /// [money] A proven `codex_exec` start sends the exact token group beside
 /// today's breakdown, which it keeps unchanged; a gated one sends today's
 /// breakdown and its reason; an unproven one sends the reason and no
@@ -2919,3 +2959,5 @@ impl SessionStartState {
             .collect()
     }
 }
+
+mod instruction_files;

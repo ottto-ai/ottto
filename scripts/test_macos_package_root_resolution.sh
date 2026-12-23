@@ -44,6 +44,24 @@ if grep -Eq '(ditto -c -k|ottto_release_zip) "\$OUTPUT_DIR/ottto(-service)?"' "$
   exit 1
 fi
 
+# [behaviour] The manifest's minimum protocol is the daemon's PROTOCOL_VERSION,
+# never a per-feature *_PROTOCOL_VERSION constant declared above it.
+# shellcheck disable=SC2016 # literal packager line
+proto_expr="$(grep -E '^MIN_PROTOCOL_VERSION=' "$package_script" | sed -n "s/.*sed -n '\([^']*\)'.*/\1/p")"
+if [[ -z "$proto_expr" ]]; then
+  echo "Package script must read the minimum protocol with one sed expression" >&2
+  exit 1
+fi
+printf '%s\n' \
+  'pub const TRANSCRIPT_FOLDER_CONTROL_PROTOCOL_VERSION: u16 = 16;' \
+  'pub const PROTOCOL_VERSION: u16 = 15;' \
+  'pub const LOCAL_CONTROL_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;' \
+  > "$TMP_DIR/protocol_lib.rs"
+if [[ "$(sed -n "$proto_expr" "$TMP_DIR/protocol_lib.rs" | head -n1)" != 15 ]]; then
+  echo "Package script must take the minimum protocol from PROTOCOL_VERSION only" >&2
+  exit 1
+fi
+
 repo="$TMP_DIR/public-ottto"
 mkdir -p "$repo/scripts" "$repo/crates/ottto-protocol/src"
 cp "$ROOT/scripts/macos_package.sh" "$repo/scripts/macos_package.sh"

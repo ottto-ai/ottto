@@ -5,13 +5,14 @@ use super::{
     model_usage_from_row, BucketRowAccumulator, CodexOwnershipBoundary, RowKey,
     SnapshotAccumulator,
 };
+use crate::snapshots::sources::codex::context_size;
+use crate::snapshots::sources::with_codec;
 use crate::snapshots::{
-    bounded_compaction_timestamps, bounded_tool_usage_counts, cache_wire,
-    claude_compaction_summary, claude_subagent_identity, claude_transcript_excluded_from_snapshots,
-    codex_session_id_from_path, codex_tool_usage_rows, creator_time_precedes_start,
-    read_claude_agent_meta, session_start, snapshot_fingerprint, snapshot_source_session_id,
-    ClaudeTitleMetadata, CompactionMetrics, SnapshotItem, SnapshotModelUsage, SnapshotProvenance,
-    SnapshotSource, SnapshotUsageBucket,
+    bounded_compaction_timestamps, bounded_tool_usage_counts, claude_compaction_summary,
+    claude_subagent_identity, codex_session_id_from_path, codex_tool_usage_rows,
+    creator_time_precedes_start, read_claude_agent_meta, session_start, snapshot_fingerprint,
+    snapshot_source_session_id, ClaudeTitleMetadata, CompactionMetrics, SnapshotItem,
+    SnapshotModelUsage, SnapshotProvenance, SnapshotSource, SnapshotUsageBucket,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -97,9 +98,7 @@ impl SnapshotAccumulator {
         // Defence in depth: the scan already refuses to collect the Workflow
         // journal, but the parse entry points are public, so nothing downstream
         // may mint a `<parentSessionId>_journal` session either.
-        if self.source == SnapshotSource::ClaudeCode
-            && claude_transcript_excluded_from_snapshots(path)
-        {
+        if with_codec!(self.source, S => S::excludes_transcript(path)) {
             return Vec::new();
         }
         // The same session key the head-CAS ledger answers under
@@ -112,6 +111,9 @@ impl SnapshotAccumulator {
         }
         let codex_usage_accounting_proven =
             self.source == SnapshotSource::Codex && self.codex_session_meta_seen;
+        let native_count = codex_usage_accounting_proven
+            .then(|| context_size::native_count(&self))
+            .flatten();
         let expected_path_id = self
             .codex_resolved_path_identity
             .as_deref()
@@ -373,8 +375,9 @@ impl SnapshotAccumulator {
         // `e2` (gate on): the fold's grains are this body's one per-hour store
         // until `e2::finish_page` emits them; native per-hour rows would only
         // duplicate them on the page. A withheld body never uploads.
-        let request_owned_hours =
-            self.source == SnapshotSource::ClaudeCode && self.claude_money.is_some();
+        // Only the Claude Code codec builds this fold at finish, so its
+        // presence identifies the source.
+        let request_owned_hours = self.claude_money.is_some();
         for (bucket_start, bucket) in self.usage_buckets {
             if bucket.rows.is_empty() {
                 continue;
@@ -403,11 +406,10 @@ impl SnapshotAccumulator {
         // keeps a zero-usage carrier, so its conflict disclosure publishes
         // through the literal emitter like any request-owned body. No tokens
         // are invented; gate off, nothing changes.
-        let conflict_carrier = self.source == SnapshotSource::ClaudeCode
-            && self
-                .claude_money
-                .as_deref()
-                .is_some_and(|money| money.entity.resolver_conflicts > 0);
+        let conflict_carrier = self
+            .claude_money
+            .as_deref()
+            .is_some_and(|money| money.entity.resolver_conflicts > 0);
         if session_rows.is_empty() && !conflict_carrier && !facts.pi_allow_zero {
             return Vec::new();
         }
@@ -449,14 +451,20 @@ impl SnapshotAccumulator {
         } else {
             Vec::new()
         };
-        if self.source == SnapshotSource::Codex && codex_usage_accounting_proven {
+        let mut context_size_counts = None;
+        if codex_usage_accounting_proven {
             // An incomplete physical read report cannot certify an exact
             // omitted count.
-            self.cache_observations = Some(cache_wire(
+            let (observations, sizes) = context_size::cache_and_sizes(
                 &source_session_id,
                 self.cache_requests.iter(),
                 self.cache_requests_complete,
-            ));
+                native_count,
+                compaction_count,
+                &usage_buckets,
+            );
+            self.cache_observations = Some(observations);
+            context_size_counts = sizes;
         }
         // Codex counts while it reads the owned prefix. Claude's total comes
         // from the ownership fold, which must match this tentative count for
@@ -531,6 +539,7 @@ impl SnapshotAccumulator {
             cache_observations: self.cache_observations,
             // Set at the cache site of the ownership fold, never here.
             cache_pause_counts: None,
+            context_size_counts,
             claude_subagent_builtin: claude_agent_meta.built_in,
             cache_observations_state: None,
             cache_base_head_etag: None,
@@ -566,15 +575,15 @@ impl SnapshotAccumulator {
             },
             context_request_count,
             claude_counted_request_candidates,
-            // Codex only, and each only beside its own emitted watermark.
+            // Emit each window only beside its own emitted watermark.
             first_turn_context_window_tokens: self.first_turn_context_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.first_turn_context_tokens.is_some()
+                self.source.emits_context_windows() && self.first_turn_context_tokens.is_some()
             }),
             peak_context_fill_window_tokens: self.peak_context_fill_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.peak_context_fill_tokens > 0
+                self.source.emits_context_windows() && self.peak_context_fill_tokens > 0
             }),
             last_turn_context_window_tokens: self.last_turn_context_window_tokens.filter(|_| {
-                self.source == SnapshotSource::Codex && self.last_turn_context_tokens.is_some()
+                self.source.emits_context_windows() && self.last_turn_context_tokens.is_some()
             }),
             compaction_count: self
                 .source

@@ -17,10 +17,13 @@
 //! `shell` holds the lexical shell-command parser shared with the
 //! session-start facts, so there is one parser for both.
 
+pub(crate) mod family;
+pub(crate) mod names;
 pub(crate) mod shell;
 mod v2;
 
 use crate::context_footprint::safe_text;
+pub(crate) use family::{is_provider, provider};
 use serde_json::Value;
 use std::path::Path;
 
@@ -450,6 +453,11 @@ pub(crate) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass
     v2::claude_tool(ctx, name, input)
 }
 
+/// A Bash `tool_use` block's class and command row name, from one shell pass.
+pub(crate) fn claude_bash_named(ctx: &LineCtx, input: &Value) -> (CallClass, Option<Box<str>>) {
+    v2::claude_bash_named(ctx, input)
+}
+
 /// A user record's own text (not a tool result): the whole record, so its
 /// flags (`isMeta`, `isCompactSummary`, `isSidechain`, `entrypoint`) count.
 pub(crate) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
@@ -487,8 +495,41 @@ pub(crate) fn codex_call(ctx: &LineCtx, name: Option<&str>, input: &str) -> Call
 }
 
 /// An add-on (MCP) call and its result, from its `invocation`.
-pub(crate) fn codex_mcp(ctx: &LineCtx, invocation: Option<&Value>) -> CallClass {
-    v2::codex_mcp(ctx, invocation)
+pub(crate) fn codex_mcp(invocation: &Value, meta: Option<&Value>) -> (CallClass, Option<Surface>) {
+    let server = invocation["server"].as_str().unwrap_or_default();
+    let tool = invocation["tool"].as_str().unwrap_or_default();
+    let surface = codex_surface(server, tool, meta);
+    (v2::server_call(server, tool, surface), surface)
+}
+
+pub(crate) fn codex_surface(server: &str, tool: &str, meta: Option<&Value>) -> Option<Surface> {
+    let (capability, _) = crate::snapshots::codex_tool_surface_from_meta(meta?)?;
+    if provider(&format!("{server}/{tool}")) != Some("browser_or_computer") {
+        return None;
+    }
+    match capability {
+        "browser.in_app" => Some(Surface::InApp),
+        "browser.chrome" => Some(Surface::Chrome),
+        "computer.use" => Some(Surface::Computer),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Surface {
+    InApp,
+    Chrome,
+    Computer,
+}
+
+impl Surface {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::InApp => "in_app_browser",
+            Self::Chrome => "chrome_extension",
+            Self::Computer => "computer_use",
+        }
+    }
 }
 
 /// An inner item Codex writes between a call and its output
@@ -508,6 +549,7 @@ pub(crate) enum InnerItem<'a> {
     /// `McpToolCall`; `output_chars` is the length of `result`.
     Mcp {
         server: &'a str,
+        surface: Option<Surface>,
         tool: &'a str,
         output_chars: u64,
     },
@@ -586,13 +628,7 @@ pub(crate) fn codex_cell(
     if items.is_empty() {
         add(call.share_list(), output_tokens);
     } else {
-        let lengths: Vec<u64> = items.iter().map(InnerItem::output_chars).collect();
-        let weights = if lengths.iter().all(|length| *length == 0) {
-            vec![1; items.len()]
-        } else {
-            lengths
-        };
-        for (item, tokens) in items.iter().zip(split_tokens(output_tokens, &weights)) {
+        for (item, tokens) in items.iter().zip(codex_item_tokens(items, output_tokens)) {
             add(v2::item_shares(item), tokens);
         }
     }
@@ -604,7 +640,25 @@ pub(crate) fn codex_cell(
     cells
 }
 
+/// Allocate the output across inner calls, evenly when none has a length.
+pub(crate) fn codex_item_tokens(items: &[InnerItem], total: u64) -> Vec<u64> {
+    let mut weights: Vec<_> = items.iter().map(InnerItem::output_chars).collect();
+    if weights.iter().all(|&weight| weight == 0) {
+        weights.fill(1);
+    }
+    split_tokens(total, &weights)
+}
+
 impl InnerItem<'_> {
+    pub(crate) fn class(&self, outer: &CallClass) -> CallClass {
+        let shares = v2::item_shares(self);
+        let tool = shares
+            .first()
+            .and_then(|s| s.tool.as_ref())
+            .unwrap_or(&outer.tool);
+        CallClass::from_shares(tool.clone(), shares)
+    }
+
     fn output_chars(&self) -> u64 {
         match *self {
             InnerItem::Command { output_chars, .. }
@@ -615,36 +669,8 @@ impl InnerItem<'_> {
     }
 }
 
-/// `total` split in proportion to `weights`, summing to `total` exactly
-/// (largest remainders first, earlier shares on ties). All weights zero: the
-/// first share takes everything.
-pub(crate) fn split_tokens(total: u64, weights: &[u64]) -> Vec<u64> {
-    let sum: u128 = weights.iter().map(|weight| u128::from(*weight)).sum();
-    if sum == 0 {
-        let mut even = vec![0; weights.len()];
-        if let Some(first) = even.first_mut() {
-            *first = total;
-        }
-        return even;
-    }
-    let mut shares: Vec<u64> = Vec::with_capacity(weights.len());
-    let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(weights.len());
-    for (index, weight) in weights.iter().enumerate() {
-        let exact = u128::from(total) * u128::from(*weight);
-        shares.push((exact / sum) as u64);
-        remainders.push((exact % sum, index));
-    }
-    let mut left = total - shares.iter().sum::<u64>();
-    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    for (_, index) in remainders {
-        if left == 0 {
-            break;
-        }
-        shares[index] += 1;
-        left -= 1;
-    }
-    shares
-}
+/// One proportional split, shared with the window counter.
+pub(crate) use crate::context_counter::split_tokens;
 
 /// An event's payload type, or `compacted` for a rollout checkpoint.
 pub(crate) fn codex_event(ctx: &LineCtx, event_type: &str) -> Verdict {

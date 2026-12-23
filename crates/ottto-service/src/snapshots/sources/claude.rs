@@ -84,7 +84,12 @@ impl Claude {
             || index.claude_desktop_store_sweep_had_errors;
         let mut claude_title_metadata = {
             let mut load = |facts: &mut _| {
-                ClaudeTitleMetadata::load_from_roots_reusing(roots, index, collected_at, facts)
+                ClaudeTitleMetadata::load_from_roots_reusing(
+                    index.admission.desktop(roots),
+                    index,
+                    collected_at,
+                    facts,
+                )
             };
             if let Some((cache, _)) = carry_cache {
                 cache.with_desktop_titles(load)
@@ -115,6 +120,7 @@ impl Claude {
         cwds: &Arc<CwdProjection>,
         _preludes: &Arc<CodexPreludeFeed>,
         _roots: &[PathBuf],
+        _scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> OwnedSourceScan {
         scan.with_line_observer("footprint", cwds.observer())
     }
@@ -125,8 +131,9 @@ mod native_lines {
     use crate::snapshots::{
         apply_claude_code_line, claude_code_delta_usage, claude_fork_line_provenance,
         claude_request_census, claude_request_money, claude_subagent_identity, scan,
-        ClaudeFileBirth, ClaudeForkLineProvenance, CodexTitleMetadata, FinishCapture, FinishFacts,
-        FinishInputs, NativeLines, SnapshotAccumulator, UsageEvidence, UsageShape,
+        ClaudeFileBirth, ClaudeFinish, ClaudeForkLineProvenance, FinishCapture, FinishFacts,
+        FinishInputs, NativeLines, OpenFacts, ScanIndex, SnapshotAccumulator, UsageEvidence,
+        UsageShape,
     };
     use serde_json::Value;
     use std::fs::{self, File};
@@ -137,6 +144,29 @@ mod native_lines {
     use std::time::UNIX_EPOCH;
 
     impl Claude {
+        /// The Workflow journal under Claude Code's roots is bookkeeping and never a session.
+        pub(in crate::snapshots) fn excludes_transcript(path: &Path) -> bool {
+            super::subagent_identity::claude_transcript_excluded_from_snapshots(path)
+        }
+
+        /// Withdraws what an earlier read of this file proved. The scan calls it
+        /// where a failed or refused read makes that proof invalid.
+        /// Claude Code keeps that evidence in the file's request census record.
+        pub(in crate::snapshots) fn withdraw_read_evidence(index: &mut ScanIndex, path: &Path) {
+            claude_request_census::invalidate_claude_request_census(index, path);
+        }
+
+        /// Top-level Claude sessions use their parsed session ID as the launch worker ID.
+        pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
+            id.to_owned()
+        }
+
+        /// `into_items` replaces the parent ID in a subagent file with a path-based
+        /// ID that is never a UUID. Launch events can only name workers by UUID.
+        pub(in crate::snapshots) fn skips_launch_lookup(path: &Path) -> bool {
+            claude_subagent_identity(path).is_some()
+        }
+
         pub(in crate::snapshots) fn usage_shape(value: &Value) -> UsageShape {
             let dropped = (value.pointer("/message/usage").is_some()
                 || value.pointer("/usage").is_some()
@@ -152,19 +182,23 @@ mod native_lines {
     impl NativeLines for Claude {
         const REVISION: u32 = 1;
 
+        type Open<'a> = ();
+
         fn prepare_open(
             acc: &mut SnapshotAccumulator,
             held: &File,
             path: &Path,
-            _title: Option<&CodexTitleMetadata>,
-        ) -> std::io::Result<Option<claude_request_census::ClaudeRequestBirth>> {
+            _title: Self::Open<'_>,
+        ) -> std::io::Result<OpenFacts> {
             acc.session_start.enable_mcp_roster();
             // Birth of the opened object itself; a later path lookup could
             // describe a replacement file. One read, shared by the birth rule
             // (this open only) and the ledger (first-seen birth).
             let opened = held.metadata().ok();
             acc.claude_file_birth = ClaudeFileBirth::observe(path, opened.as_ref());
-            Ok(opened.as_ref().and_then(opened_file_birth))
+            Ok(OpenFacts {
+                claude_opened_birth: opened.as_ref().and_then(opened_file_birth),
+            })
         }
 
         /// A proved inherited fork line is no evidence of this file's usage.
@@ -180,15 +214,17 @@ mod native_lines {
             apply_claude_code_line(value, acc);
         }
 
+        type Finish<'a> = ClaudeFinish<'a>;
+
         fn finish_facts(
             acc: &mut SnapshotAccumulator,
-            mut input: FinishInputs<'_>,
+            mut input: FinishInputs<'_, Self::Finish<'_>>,
         ) -> (FinishFacts, FinishCapture) {
-            let money_context = input.money_context.take();
+            let money_context = input.source.money_context.take();
             claude_request_money::e2::timed("claude.finalize", || {
                 acc.finalize_claude_responses_e2(money_context)
             });
-            if let Some(metadata) = input.claude_title_metadata {
+            if let Some(metadata) = input.source.title {
                 acc.apply_claude_title_metadata(input.path, metadata);
             }
             // A subagent transcript's "first user prompt" is the Task/Workflow
@@ -209,7 +245,8 @@ mod native_lines {
                 }
             }
             let host_dispatch = input
-                .claude_title_metadata
+                .source
+                .title
                 .and_then(|metadata| acc.t3_dispatch(input.path, metadata.t3_dispatch.as_deref()))
                 .or_else(|| acc.conductor_claude(input.path));
             (

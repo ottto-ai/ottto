@@ -1424,16 +1424,41 @@ impl StoredContribution {
         dropped
     }
 
-    /// Drop days before `floor` (their daily rows are gone).
+    /// Drop days before `floor` (their daily rows are gone), releasing
+    /// the room they held so memory estimates see what is kept.
     pub(super) fn prune(&mut self, floor: Day) {
-        self.parts.retain(|row| row.0 >= floor);
-        self.files.retain(|row| row.0 >= floor);
-        self.tools.retain(|row| row.0 >= floor);
-        self.sessions.retain(|row| row.0 >= floor);
+        fn keep<T>(rows: &mut Vec<T>, day: impl Fn(&T) -> Day, floor: Day) {
+            let before = rows.len();
+            rows.retain(|row| day(row) >= floor);
+            if rows.len() < before {
+                rows.shrink_to_fit();
+            }
+        }
+        keep(&mut self.parts, |row| row.0, floor);
+        keep(&mut self.files, |row| row.0, floor);
+        keep(&mut self.tools, |row| row.0, floor);
+        keep(&mut self.sessions, |row| row.0, floor);
     }
 }
 
 /// Merge file totals across days (for the 30-day file values).
 pub(super) fn merge_file_totals(into: &mut FileTotals, other: &FileTotals) {
     into.merge(other);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StoredContribution;
+
+    #[test]
+    fn prune_releases_the_room_of_dropped_rows() {
+        let row = |day| (day, String::new(), String::new(), String::new(), 0, 0);
+        let mut c = StoredContribution {
+            files: (0..1000).map(|_| row(1)).chain([row(5)]).collect(),
+            ..Default::default()
+        };
+        c.prune(5);
+        assert_eq!(c.files.len(), 1);
+        assert!(c.files.capacity() < 1000);
+    }
 }

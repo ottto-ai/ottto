@@ -3,6 +3,7 @@
 //! this attempt yields. Joined aliases record their credit in that scope.
 
 use super::*;
+use crate::snapshots::sources::with_codec;
 
 impl OwnedSourceScan {
     #[inline(never)]
@@ -175,12 +176,10 @@ impl OwnedSourceScan {
                     if active.cursor.is_some() {
                         sampled_scan::codex_cursor::dequeue(&mut self.index, &active.candidate);
                     }
-                    if self.source == SnapshotSource::ClaudeCode {
-                        claude_request_census::invalidate_claude_request_census(
-                            &mut self.index,
-                            &active.candidate.path,
-                        );
-                    }
+                    with_codec!(self.source, S => S::withdraw_read_evidence(
+                        &mut self.index,
+                        &active.candidate.path,
+                    ));
                     if sampled_scan::codex_cursor::requeue_refused(
                         self.source,
                         &error,
@@ -261,12 +260,10 @@ impl OwnedSourceScan {
                         return true;
                     }
                     Err(()) => {
-                        if self.source == SnapshotSource::ClaudeCode {
-                            claude_request_census::invalidate_claude_request_census(
-                                &mut self.index,
-                                &active.candidate.path,
-                            );
-                        }
+                        with_codec!(self.source, S => S::withdraw_read_evidence(
+                            &mut self.index,
+                            &active.candidate.path,
+                        ));
                         self.census.record_unreadable_file(
                             UnreadableCause::Reduction,
                             &active.candidate.path,
@@ -303,6 +300,7 @@ impl OwnedSourceScan {
             let mut cursor_certificate = None;
             let mut cursor_publication = None;
             let mut cursor_fragment = None;
+            let mut cursor_whole = true;
             // A certified job's native EOF bit for its Tail write.
             let mut cursor_eof_applied = None;
             if let Some(context) = self.sampling.as_ref().filter(|_| active.cursor.is_some()) {
@@ -365,6 +363,7 @@ impl OwnedSourceScan {
                         cursor_certificate =
                             Some((census_trusted && active.group.is_none()).then_some(checkpoint));
                         cursor_publication = Some(publication);
+                        cursor_whole = !grown && fragment.is_none();
                         cursor_fragment = fragment;
                     }
                     sampled_scan::codex_cursor::JobEnd::Uncertified {
@@ -385,6 +384,7 @@ impl OwnedSourceScan {
                             .cache
                             .cursor_note_next_generation(u64::from(next_generation));
                         cursor_certificate = Some(None);
+                        cursor_whole = false;
                         cursor_publication = Some(publication);
                         cursor_fragment = fragment;
                     }
@@ -654,6 +654,18 @@ impl OwnedSourceScan {
                 }
             }
             let parsed_file = match parsed_file.and_then(|mut parsed| {
+                // Only one whole file can certify the native request book.
+                // A group or a sealed prefix can still publish ordinary usage.
+                if group.is_some()
+                    || !cursor_whole
+                    || grown_prefix
+                    || parsed.report.over_line_cap_count != 0
+                    || parsed.terminal_loss().is_some()
+                {
+                    for item in &mut parsed.snapshots {
+                        item.context_size_counts = None;
+                    }
+                }
                 if !independent_contributions.is_empty() {
                     codex_file_join::fold_independent(
                         &mut parsed.snapshots,
@@ -680,12 +692,10 @@ impl OwnedSourceScan {
                     }
                     #[cfg(test)]
                     sampled_scan::test_hooks::record_finish_error(&_error);
-                    if self.source == SnapshotSource::ClaudeCode {
-                        claude_request_census::invalidate_claude_request_census(
-                            &mut self.index,
-                            &candidate.path,
-                        );
-                    }
+                    with_codec!(self.source, S => S::withdraw_read_evidence(
+                        &mut self.index,
+                        &candidate.path,
+                    ));
                     self.census
                         .record_unreadable_file(UnreadableCause::Reduction, &candidate.path);
                     return true;
@@ -716,10 +726,10 @@ impl OwnedSourceScan {
             // would have neither a committed prefix tag nor necessarily
             // a request-census record when the record budget is exhausted.
             if claude_grown_prefix && !parse_complete {
-                claude_request_census::invalidate_claude_request_census(
+                with_codec!(self.source, S => S::withdraw_read_evidence(
                     &mut self.index,
                     &candidate.path,
-                );
+                ));
                 self.census
                     .record_unreadable(UnreadableCause::ScopeObject, 1);
                 return true;
@@ -1602,10 +1612,10 @@ impl OwnedSourceScan {
                         return None;
                     }
                     Err(_) => {
-                        claude_request_census::invalidate_claude_request_census(
+                        with_codec!(self.source, S => S::withdraw_read_evidence(
                             &mut self.index,
                             &candidate.path,
-                        );
+                        ));
                         self.census
                             .record_unreadable_file(UnreadableCause::ScopeObject, &candidate.path);
                         return None;
@@ -1621,12 +1631,10 @@ impl OwnedSourceScan {
                         Ok(current_path.opened_object_identity == candidate.opened_object_identity)
                     },
                 ) {
-                    if self.source == SnapshotSource::ClaudeCode {
-                        claude_request_census::invalidate_claude_request_census(
-                            &mut self.index,
-                            &candidate.path,
-                        );
-                    }
+                    with_codec!(self.source, S => S::withdraw_read_evidence(
+                        &mut self.index,
+                        &candidate.path,
+                    ));
                     // Nothing of this read is kept. A changed object
                     // or scope uses the file's one same-walk retry,
                     // which holds the walk; a second refusal keeps
@@ -1648,12 +1656,10 @@ impl OwnedSourceScan {
                 match parser.retain_reduction(&acquisition.scope, sampled_scan::now_seconds()) {
                     Ok(completed) => completed,
                     Err(_) => {
-                        if self.source == SnapshotSource::ClaudeCode {
-                            claude_request_census::invalidate_claude_request_census(
-                                &mut self.index,
-                                &candidate.path,
-                            );
-                        }
+                        with_codec!(self.source, S => S::withdraw_read_evidence(
+                            &mut self.index,
+                            &candidate.path,
+                        ));
                         self.census
                             .record_unreadable_file(UnreadableCause::Reduction, &candidate.path);
                         return None;

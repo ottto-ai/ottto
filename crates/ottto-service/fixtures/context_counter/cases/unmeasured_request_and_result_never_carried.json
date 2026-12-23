@@ -1,0 +1,130 @@
+{
+ "format": 1,
+ "counting_version": 1,
+ "about": "A request with no measurement, and a result after the last request: its call counts, no request carried it.",
+ "events": [
+  {
+   "reply": [
+    1797501600000,
+    "model-a"
+   ]
+  },
+  {
+   "entered": [
+    [
+     "by_you",
+     null,
+     null,
+     null
+    ],
+    7
+   ]
+  },
+  {
+   "reply": [
+    1797501601000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    500,
+    null,
+    null
+   ]
+  },
+  {
+   "tool_result": [
+    [
+     [
+      [
+       "file_tool",
+       "Read",
+       null,
+       "none"
+      ],
+      30
+     ]
+    ],
+    "ok",
+    null,
+    false,
+    0
+   ]
+  },
+  "close"
+ ],
+ "expect": {
+  "units": [
+   {
+    "day": "2026-12-17",
+    "requests": 2,
+    "unmeasured_requests": 1,
+    "windows_started": 1,
+    "start_input_sum": 500,
+    "compactions": 0,
+    "compaction_input_sum": 0,
+    "unplaced_tokens": 0,
+    "removed_tokens": 0,
+    "suspect_requests": 0,
+    "rows": [
+     [
+      "by_you",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      0,
+      7,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      0
+     ],
+     [
+      "file_tool",
+      "Read",
+      null,
+      "none",
+      "model-a",
+      1,
+      0,
+      30,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      0
+     ],
+     [
+      "opening",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      500,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      500
+     ]
+    ],
+    "tools": []
+   }
+  ]
+ }
+}

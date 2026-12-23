@@ -441,7 +441,7 @@ fn skill_line_o200k_counts_survive_feed_and_wire() {
     });
     observer.end(&view, &DeliveryEnd::Incomplete);
 
-    let (_, prelude, selected_home, _, _, exact) =
+    let (_, prelude, selected_home, _, _, exact, _) =
         feed.snapshot(SystemTime::now()).0.pop().unwrap();
     assert_eq!(selected_home, codex_home);
     let build = |skill_tokens: Option<&SkillTokenCounts>| {
@@ -1025,7 +1025,7 @@ fn root_snapshot_registration_filter_and_ties_precede_winner_selection() {
     let all = feed.snapshot(SystemTime::now()).0;
     let expected = all
         .iter()
-        .filter(|(_, _, h, _, _, _)| h != &process)
+        .filter(|(_, _, h, _, _, _, _)| h != &process)
         .min_by_key(|r| r.0)
         .unwrap()
         .2
@@ -1892,4 +1892,48 @@ fn login_facts_require_an_unambiguous_home_and_matching_project() {
         }
         assert_eq!(request, build(None));
     }
+}
+
+#[test]
+fn appended_roots_cannot_displace_default_or_slot_preludes() {
+    use crate::snapshot_roots::confirmed::{Registry, Scope};
+    let dir = ScratchDir::canonical("prelude-long-roots");
+    let feed = Arc::new(CodexPreludeFeed::default());
+    let source = SnapshotSource::Codex;
+    let mut db = Registry::load(&dir).unwrap();
+    let mut roots = vec![dir.join(".codex/sessions"), dir.join("slot/sessions")];
+    for n in 0..10 {
+        let home = dir
+            .join(n.to_string())
+            .join("a".repeat(190))
+            .join("b".repeat(190))
+            .join("c".repeat(120));
+        for tree in ["sessions", "archived_sessions"] {
+            fs::create_dir_all(home.join(tree)).unwrap();
+        }
+        db.add(&dir, source, &home).unwrap();
+    }
+    db.save(&dir).unwrap();
+    let scope = Scope::capture(&dir, &dir, source).unwrap();
+    scope.append(&mut roots);
+    assert!(roots.iter().map(|r| r.as_os_str().len() * 2).sum::<usize>() > 16 * 1024);
+    let mut observer = feed.observer_for_folders(&roots, 2, Some(&scope));
+    for i in [0, 1, roots.len() - 1] {
+        let mut view = fixture_view(&dir.join(format!("file{i}")), DeliveryMode::Full, 0);
+        view.root = observer.root_ordinal(&roots[i], &roots);
+        assert_eq!(observer.begin_in_roots(&view, &roots), Want::Lines);
+        for (n, row) in [meta(json!({})), usage(3)].iter().enumerate() {
+            observer.line(
+                &view,
+                &PhysicalLine {
+                    end: n as u64 + 1,
+                    value: Some(row),
+                },
+            );
+        }
+        observer.end(&view, &DeliveryEnd::Complete);
+    }
+    let starts = feed.snapshot(SystemTime::now()).0;
+    assert_eq!(starts.len(), 3);
+    assert_eq!(starts.iter().filter(|s| s.6.is_some()).count(), 1);
 }

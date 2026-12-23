@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::usage::cache_pause_counts::CachePauseCounts;
+use super::usage::context_size_counts::ContextSizeCounts;
 use super::{
     claude_history_upgrade, claude_request_identity, claude_request_money, CacheObservations,
     ClaudeCompactionObservation, ClaudeFileBirth, ClaudeFileBirthVerdict,
@@ -104,6 +105,16 @@ impl SnapshotSource {
         }
     }
 
+    /// Whether this source retains file growth as debt across passes.
+    /// Unsampled reads of such files also pass through Full admission.
+    pub(super) const fn retains_growth_debt(self) -> bool {
+        match self {
+            Self::Codex => false,
+            Self::ClaudeCode => true,
+            Self::Pi => false,
+        }
+    }
+
     pub fn parser_version(self) -> &'static str {
         match self {
             SnapshotSource::Codex => CODEX_SNAPSHOT_PARSER_VERSION,
@@ -130,6 +141,48 @@ impl SnapshotSource {
         match self {
             SnapshotSource::Codex | SnapshotSource::ClaudeCode => true,
             SnapshotSource::Pi => false,
+        }
+    }
+
+    /// With no per-file evidence, only a combined prelude proves why.
+    pub(crate) const fn missing_instruction_files(self) -> &'static str {
+        match self {
+            Self::Codex => "combined",
+            Self::ClaudeCode | Self::Pi => "not_recorded",
+        }
+    }
+
+    /// Whether this source reports a context window beside a watermark when
+    /// available. Only Codex records the window from a matching observation.
+    /// A later observation that ties the peak can supply a window the first lacked.
+    pub(super) const fn emits_context_windows(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
+    /// Whether this source can report the activity summary's tool total.
+    /// Codex counts all ordinary tool calls it recognizes by name plus MCP
+    /// calls and reports web searches and subagent starts separately.
+    /// Claude Code's capability classifier covers only an allowlisted subset,
+    /// so Claude Code reports zero to avoid a partial total, while Pi omits
+    /// the summary.
+    pub(super) const fn has_complete_tool_total(self) -> bool {
+        match self {
+            Self::Codex => true,
+            Self::ClaudeCode | Self::Pi => false,
+        }
+    }
+
+    /// Whether this source reports a capability collection version.
+    /// Codex and Claude Code run a capability and skill detector and report
+    /// its version even when it counts nothing. Pi collects no capability
+    /// calls or skills.
+    pub(super) const fn emits_capability_collection_version(self) -> bool {
+        match self {
+            Self::Codex | Self::ClaudeCode => true,
+            Self::Pi => false,
         }
     }
 
@@ -669,6 +722,10 @@ pub struct SnapshotItem {
     /// outside every semantic component, the fingerprint and the body witness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cache_pause_counts: Option<CachePauseCounts>,
+    /// Complete owned usage only. Like pause counts this is wire-only,
+    /// outside the fingerprint and body witness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context_size_counts: Option<ContextSizeCounts>,
     /// Local-only: the subagent sidecar's `isBuiltIn`, read when the item is
     /// built. Never serialized; only `cache_pause_counts` carries it.
     #[serde(skip)]
@@ -1105,7 +1162,7 @@ crate::heap_layout_bound::fields!(SnapshotActivitySummary; capability_collection
 crate::heap_layout_bound::fields!(SnapshotCapabilityBucket; bucket_start, capability_id, raw_origin, call_count);
 crate::heap_layout_bound::fields!(SnapshotCapabilityCount; capability_id, raw_origin, count);
 crate::heap_layout_bound::fields!(SnapshotCost; total_cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, evidence_source);
-crate::heap_layout_bound::split_fields!(SnapshotItem; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cache_requests_complete, claude_context_curve_identity_complete, claude_context_curve_request_index_complete, claude_context_curve_owned_start_proven, claude_file_birth, tool_usage_truncated, request_identity_refusals]; heap: [host_dispatch, evidence_basis, session_account_evidence, source_session_id, snapshot_fingerprint, status, usage_accounting_contract, removed_request_count, removed_usage, telemetry_owned_complete, resolver_conflict_count, claude_money, claude_usage_request_ids, claude_usage_occurrences, request_contributions, cache_observations, cache_pause_counts, claude_subagent_builtin, cache_observations_state, cache_base_head_etag, cache_conflict_answer, cache_requests, avg_duration_ms, avg_time_to_first_token_ms, max_duration_ms, max_time_to_first_token_ms, peak_context_fill_tokens, first_turn_context_tokens, last_turn_context_tokens, context_request_count, claude_counted_request_candidates, first_turn_context_window_tokens, peak_context_fill_window_tokens, last_turn_context_window_tokens, compaction_count, compaction_timestamps, compaction_events, first_own_request_at, local_context_points, compaction_total_pre_tokens, compaction_total_post_tokens, compaction_total_cumulative_dropped_tokens, compaction_total_duration_ms, context_curve, claude_context_curve_boundaries, claude_file_birth_verdict, activity_summary, tool_usage, session_start, model_usage, usage_buckets, cost, session_display_name, session_display_name_source, source_started_at, source_ended_at, source_last_activity_at, collected_at, workspace_hash, workspace_display_label, workspace_label_source, repository_hash, repository_label, repository_label_source, repository_identity_source, workspace_kind, source_file_fingerprint, session_artifacts, provenance, origin, originator, attribution_facts, request_evidence, claude_org_markers, claude_account_withheld_reason, claude_account_display]);
+crate::heap_layout_bound::split_fields!(SnapshotItem; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cache_requests_complete, claude_context_curve_identity_complete, claude_context_curve_request_index_complete, claude_context_curve_owned_start_proven, claude_file_birth, tool_usage_truncated, request_identity_refusals]; heap: [host_dispatch, evidence_basis, session_account_evidence, source_session_id, snapshot_fingerprint, status, usage_accounting_contract, removed_request_count, removed_usage, telemetry_owned_complete, resolver_conflict_count, claude_money, claude_usage_request_ids, claude_usage_occurrences, request_contributions, cache_observations, cache_pause_counts, context_size_counts, claude_subagent_builtin, cache_observations_state, cache_base_head_etag, cache_conflict_answer, cache_requests, avg_duration_ms, avg_time_to_first_token_ms, max_duration_ms, max_time_to_first_token_ms, peak_context_fill_tokens, first_turn_context_tokens, last_turn_context_tokens, context_request_count, claude_counted_request_candidates, first_turn_context_window_tokens, peak_context_fill_window_tokens, last_turn_context_window_tokens, compaction_count, compaction_timestamps, compaction_events, first_own_request_at, local_context_points, compaction_total_pre_tokens, compaction_total_post_tokens, compaction_total_cumulative_dropped_tokens, compaction_total_duration_ms, context_curve, claude_context_curve_boundaries, claude_file_birth_verdict, activity_summary, tool_usage, session_start, model_usage, usage_buckets, cost, session_display_name, session_display_name_source, source_started_at, source_ended_at, source_last_activity_at, collected_at, workspace_hash, workspace_display_label, workspace_label_source, repository_hash, repository_label, repository_label_source, repository_identity_source, workspace_kind, source_file_fingerprint, session_artifacts, provenance, origin, originator, attribution_facts, request_evidence, claude_org_markers, claude_account_withheld_reason, claude_account_display]);
 crate::heap_layout_bound::split_fields!(SnapshotModelUsage; inline: [input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count]; heap: [model, reasoning_effort, selector_context, selector_sources, auth_mode, billing_channel, billing_provider, gateway_provider, model_provider, subscription_product, account_identifier_hash, evidence_ref, identity_parts, cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd]);
 crate::heap_layout_bound::fields!(SnapshotIdentityPart; account_identifier_hash, evidence_ref, input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, unattributed_total_tokens, request_count, cost_usd, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd);
 crate::heap_layout_bound::fields!(SnapshotRequestEvidence; identity_basis, provider_workspace_hash, account_source);

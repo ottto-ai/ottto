@@ -54,7 +54,8 @@ impl OwnedSourceScan {
         cwds: &Arc<CwdProjection>,
         preludes: &Arc<CodexPreludeFeed>,
         roots: &[PathBuf],
+        scope: &crate::snapshot_roots::confirmed::Scope,
     ) -> Self {
-        with_codec!(self.source, S => S::attach_observer(self, cwds, preludes, roots))
+        with_codec!(self.source, S => S::attach_observer(self, cwds, preludes, roots,scope))
     }
 }

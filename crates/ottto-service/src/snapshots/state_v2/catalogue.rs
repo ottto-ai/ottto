@@ -93,6 +93,7 @@ macro_rules! scan_index_fields {
             reason_reoffer_cooldowns => Misc (runtime none) [] side,
             claude_no_list_policy => Misc (runtime none) [] side,
             claude_history_emission => Misc (runtime none) [] side,
+            admission => Misc (runtime none) [] side,
             first_read_pending => Misc (runtime none) [] side,
             first_import_pending => Misc (runtime none) [] side,
             first_read_tier_cutoff => Misc (runtime none) [] side,

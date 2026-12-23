@@ -37,6 +37,35 @@ routes (`/v1/logs`, `/v1/metrics`, `/v1/traces`) refuse any request that
 carries an Origin header and store nothing from it. The exporter settings
 Ottto manages send no Origin header.
 
+## Additional transcript folders
+
+The Mac app can ask the daemon to collect from a Claude Code or Codex folder
+you select. It can suggest recent Codex homes already seen on this Mac.
+Suggestions stay local. The daemon keeps the registration, directory identity
+and a random folder id in a private file. It checks ownership, links and
+overlap before admitting a folder. Selection grants no access to sign-in
+credentials, account switching or quota checks.
+
+Normal collection settings apply. With their existing permissions, memory inventory,
+Codex session-start footprint, context composition and the MCP tool catalog
+can read confirmed folders. Confirmation supplies no account hash pair.
+Previously unseen transcripts updated
+within the last 60 days qualify for the first scan. A session or folder
+summary may include the random id. The selected path stays on the Mac except
+where Readable labels already permits a home-relative folder label.
+
+You can remove a registration only after the folder is gone from its
+saved path. A link at that path still counts as present. Until you remove
+the registration, the daemon checks for the folder and can read a valid
+replacement at the same path. An independently discovered running Codex
+process can still make a home eligible.
+
+Remove forgets the registration. It leaves uploaded data in place. Ordinary
+deletion rules apply to local records. A surviving copy of a session can
+supply a smaller usage summary. Protected Codex history can keep a scan
+incomplete. Adding a restored folder gives it a new id, and the daemon may
+read a restored transcript once in full.
+
 ## Device Details
 
 Connecting a Mac (setup, claim completion and device registration) uploads:
@@ -431,8 +460,105 @@ lists require a fresh response that asks for them. Hourly linked-worktree
 mapping uses the saved setting, which composition refreshes during each scan,
 about every eight hours.
 
+When enabled by the server, the daemon also counts daily context use per
+session. If a settings request fails, local counting continues under the last
+confirmed settings. Each upload pass requires a fresh settings check.
+When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 45 days).
+When a later pass retries an upload, the daemon rebuilds it from saved
+counts using the latest settings. Logout discards the account's
+pending counts from future uploads unless a storage error prevents the device
+from recording which counts to discard. An upload already approved can
+still go out after logout or an account switch if the upload lock fails or
+takes longer than 31 seconds.
+
+The upload includes the agent, machine ID, session ID, UTC day,
+window start time, workspace and optional repository hashes, a hashed file key,
+and a subagent flag. It includes `config_root_id` only for a uniquely matched
+registered folder when the server requests it. Delivery metadata includes
+capture time, contract and software versions, generation, starting byte offset,
+revision, piece numbers and whether names were withheld.
+
+For Claude Code, daily counts can include cache change types, reply counts
+and reported missed input tokens, with each reply counted once per file by
+the same reply key that usage counting uses. If the first qualifying reason
+omits the token count, the reply stays in a separate count of replies
+missing that number. Reply keys stay local. Skill rows may include checked
+skill names. With readable labels off, new uploads keep only bundled
+skill names. Other skills appear as `Skill`. A network retry within the
+same upload pass can still carry a name checked before labels were turned off.
+While labels are off, the server replaces custom skill names with `Skill`
+on receipt.
+
+Rows identify the context part, checked model ID, tool and approved command
+names, and a file extension from a closed list, `none` or `other`. When
+readable labels are off or a tool name is unsafe to display, a recognized
+browser or computer tool can still send a provider ID in the tool field.
+Only public product connector IDs from the
+[public connector list](../crates/ottto-service/fixtures/context_counter/lists.json),
+the source of truth, may appear where a name is hidden. Private and custom
+server names remain hidden.
+These IDs can identify the provider without sending the server or operation
+name. Codex results with a recognized surface tag use the corresponding ID
+even with readable labels on. With labels off, untagged results and call
+text use the shared Codex tool's untagged provider ID from the list.
+Call text arrives before any result tag.
+
+Other non-built-in tool names become `other` unless the line is dated
+at or after both the
+time the server says readable labels were last enabled and the time this
+Mac first confirmed that setting. To account for clock corrections, both
+products share one local file that remembers the latest time the Mac
+has seen at the start of a pass or when fetching settings. When neither
+product has a history of session-day counting or label confirmation and
+no clock file or temporary copy exists, the Mac immediately saves its
+first local reading. It saves each advance even if the pass ends without
+a server response. In other cases of a missing file, damage or an
+interrupted save, the Mac waits for server time and sets the clock file
+to at least 24 hours after it. This can hide up to a day of names.
+If the Mac cannot read the file, it leaves the file untouched.
+If any clock sample fails, including a failed save, ordinary composition
+continues. Both products defer new label confirmations and mask custom
+tool names in session-day counts and uploads, including retries, for the
+rest of that pass.
+
+When the Mac first confirms the setting, it limits the saved time for
+that decision to 24 hours after the server time in the same response.
+It uses the later of that capped time and the Mac's current time.
+The saved time itself never goes backwards. On a slow Mac, lines dated
+by that same clock before confirmation still fall before the local cutoff.
+A fast clock can raise the cutoff and hide more names. After a correction,
+the 24-hour limit bounds how far the saved reading can raise the cutoff.
+
+The Mac cannot detect a backward clock change before its first sample.
+If the clock moves backward after a line is written but before the first
+or next sample, a delayed first read can still send that line's readable
+tool name from before labels were on. A crash or storage failure between
+a clock sample and its durable save, followed by a backward clock step,
+can also expose that line's tool name on a deferred first read.
+If the clock was more than a day fast, a line dated beyond the 24-hour
+limit can also become readable after correction.
+
+Future dates according to the Mac at read time, missing or invalid times
+and disabled labels also mask those names. A result can use a name only
+if the call and any inner tool that supplied it also qualify. A change to
+either time masks pending counts.
+With readable labels on or off, the daemon sends approved command names and
+replaces other command words with `other`. Measurements are counts of
+requests (including suspected repeats),
+windows, compactions, tokens (including input by how it was charged, and output),
+images, calls and their outcomes, first-call
+request numbers, tool definition lengths and windows that loaded each tool.
+For Claude Code, the Mac estimates the size of visible text locally,
+without a network request, to divide a measured increase between parts. The measured total stays the same.
+These uploads exclude file names, command arguments and transcript text.
+
+After the server confirms daily counts for an agent and account, the next
+composition pass omits the separate seven-day detail lists. When counting
+stops or restarts, or the server refuses an entire upload, the daemon resumes
+those lists if the server still requests them.
+
 Codex session-start footprint: for each new Codex session (in `~/.codex` and
-in Ottto-managed Codex account folders) the daemon reads only the rows before
+in Ottto-managed or user-confirmed Codex folders) the daemon reads only the rows before
 its first model request, once, and uploads per repository the sizes of what
 Codex loaded, dated at that session's start. For each AGENTS.md file that is
 its loaded size in characters, its byte size (omitted above 1 MiB) and whether
@@ -599,12 +725,14 @@ Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
 from your Mac** is on, the server asks for it and the context read's local
 opt-outs above are not set, the daemon
 lists the auto memory folders (`projects/*/memory`) in `~/.claude` and in every
-Claude account folder registered with Ottto. The pass runs at most every six
+Claude account folder registered with Ottto. When the server accepts confirmed
+folders, the list also includes the Claude Code folders you confirmed. The pass runs at most every six
 hours (sooner after the destination changes or Readable labels is turned off).
 It reads file sizes and times, the line counts of `MEMORY.md` and, while
 Readable labels is explicitly on, the first 4 KiB of each note for its
 frontmatter `name`, `description` and `type`. It never starts `claude` and
-never reads sign-in tokens. From each scanned config folder's own `.claude.json`
+never reads sign-in tokens. Confirmed folders supply no account or organization hash pair. From each
+default or account folder's own `.claude.json`
 (`~/.claude.json` for `~/.claude`,
 never through a link) it reads only the account and organization ids, and
 sends them as a pair of one-way hashes (never the email address) only when they
@@ -731,6 +859,17 @@ uploaded, and no other ChatGPT endpoint is contacted. Turn it off in the same
 setting, exclude the account signed in to Codex's default sign-in there, or
 create `~/Library/Application Support/Ottto/codex-daily-aggregates-disabled` to
 stop reads on this Mac.
+
+Claude plan limits: the daemon reads the access token of each Claude Code login
+it collects from, and sends it only to Anthropic, at `api.anthropic.com`. The
+usage request (`/api/oauth/usage`) reads that login's plan limits. The profile
+request (`/api/oauth/profile`) checks which account the token belongs to, and
+runs only when the local Claude files disagree about the account; the daemon
+keeps only one-way hashes of the account and organization ids from its answer.
+The token is never stored, logged or sent to Ottto, and an expired token is not
+sent. Turning off **Keep my Claude accounts signed in** stops the scheduled
+requests; **Refresh limits**, setup and account checks still make them. Details:
+[How Ottto sees your Claude accounts](claude-accounts.md).
 
 Claude Code runs started by the daemon: while **Keep my Claude accounts signed
 in** is on (it is on until you turn it off), when a Claude login's access token

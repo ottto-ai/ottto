@@ -235,6 +235,9 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
         let Some(directory) = traversal.pending_directories.pop_front() else {
             break;
         };
+        if index.admission.excluded(&directory.path) {
+            continue;
+        }
         let relisting = !directory.census_member;
         relisted_counts = relisting.then(|| traversal.counts.clone());
         let metadata = match fs::symlink_metadata(&directory.path) {
@@ -374,9 +377,7 @@ pub(in crate::snapshots) fn advance_bounded_directory_traversal_with_budget(
             if !file_type.is_file() || !transcript_path_admitted(source, &path) {
                 continue;
             }
-            if source == SnapshotSource::ClaudeCode
-                && claude_transcript_excluded_from_snapshots(&path)
-            {
+            if sources::with_codec!(source, S => S::excludes_transcript(&path)) {
                 debt.excluded(&path);
                 continue;
             }
@@ -653,9 +654,8 @@ pub(in crate::snapshots) fn reconcile_missing_index_entries_with_side(
     let lower_bound = after
         .clone()
         .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-    let growth_roots = (source == SnapshotSource::ClaudeCode
-        && sampled_audit::growth_active(index))
-    .then(|| snapshot.scan_roots.clone());
+    let growth_roots = (source.retains_growth_debt() && sampled_audit::growth_active(index))
+        .then(|| snapshot.scan_roots.clone());
     // Restored residue whose status is unknown shares this page's limit.
     // It can lie behind a saved cursor; no separate metadata sweep runs.
     let mut page = if growth_roots.is_some() {
@@ -818,8 +818,7 @@ pub(in crate::snapshots) fn collect_recent_jsonl_files(
         }
         // Claude's Workflow-tool journal is bookkeeping, never a session. Drop
         // it before it can be fingerprinted, indexed, or parsed.
-        if source == SnapshotSource::ClaudeCode && claude_transcript_excluded_from_snapshots(&path)
-        {
+        if sources::with_codec!(source, S => S::excludes_transcript(&path)) {
             continue;
         }
         let metadata = match entry.metadata() {

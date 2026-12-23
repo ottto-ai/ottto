@@ -1,0 +1,135 @@
+{
+ "format": 1,
+ "counting_version": 1,
+ "about": "One cell with two inner outputs, each found whole in the cell's output: the measured growth is divided by their lengths and counts as exact. Each key's length is capped at the step's growth, 50.",
+ "events": [
+  {
+   "reply": [
+    1797501600000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    100,
+    null,
+    null
+   ]
+  },
+  {
+   "tool_result": [
+    [
+     [
+      [
+       "search",
+       "exec",
+       "rg",
+       null
+      ],
+      30
+     ],
+     [
+      [
+       "shell_read",
+       "exec",
+       "cat",
+       null
+      ],
+      70
+     ]
+    ],
+    "ok",
+    null,
+    true,
+    0
+   ]
+  },
+  {
+   "reply": [
+    1797501601000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    150,
+    null,
+    null
+   ]
+  },
+  "close"
+ ],
+ "expect": {
+  "units": [
+   {
+    "day": "2026-12-17",
+    "requests": 2,
+    "unmeasured_requests": 0,
+    "windows_started": 1,
+    "start_input_sum": 100,
+    "compactions": 0,
+    "compaction_input_sum": 0,
+    "unplaced_tokens": 0,
+    "removed_tokens": 0,
+    "suspect_requests": 0,
+    "rows": [
+     [
+      "opening",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      100,
+      0,
+      100,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      100
+     ],
+     [
+      "search",
+      "exec",
+      "rg",
+      null,
+      "model-a",
+      1,
+      15,
+      30,
+      0,
+      0,
+      0,
+      0,
+      0,
+      2,
+      1797501600000,
+      15
+     ],
+     [
+      "shell_read",
+      "exec",
+      "cat",
+      null,
+      "model-a",
+      0,
+      35,
+      50,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      35
+     ]
+    ],
+    "tools": []
+   }
+  ]
+ }
+}

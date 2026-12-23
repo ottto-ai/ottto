@@ -5,6 +5,7 @@ use ottto_protocol::LocalControlCommand;
 
 enum Access {
     Local,
+    Companion,
     LocalCli,
     LocalNoPoisonCheck,
     Public,
@@ -44,6 +45,9 @@ pub(super) fn policy(command: &LocalControlCommand) -> CommandPolicy {
         Command::TelemetryControl { .. } | Command::ProviderDailyReferenceControl { .. } => {
             (Access::BackendToken, false)
         }
+        Command::TranscriptFoldersList { .. }
+        | Command::TranscriptFolderAdd { .. }
+        | Command::TranscriptFolderRemove { .. } => (Access::Companion, false),
         Command::SessionLaunchPrepare { .. }
         | Command::SessionLaunchStatus { .. }
         | Command::SessionLaunchCancel { .. }
@@ -102,6 +106,13 @@ pub(super) fn admit(
 ) -> Result<(), LocalApiError> {
     match policy.access {
         Access::Local => require_authorized_local_client(daemon, authorization),
+        Access::Companion => {
+            require_authorized_local_client(daemon, authorization)?;
+            if *authorization != RequestAuthorization::TrustedCompanionApp {
+                return Err(LocalApiError::LocalClientNotTrusted);
+            }
+            Ok(())
+        }
         Access::LocalCli => {
             require_authorized_local_client(daemon, authorization)?;
             require_cli_token(cli_client, authorization)

@@ -148,7 +148,7 @@ fn single_request_context_curve(
     }
 }
 
-fn terminal_unhealthy_traversal(context_fingerprint: String) -> ScanTraversalCheckpoint {
+pub(super) fn terminal_unhealthy_traversal(context_fingerprint: String) -> ScanTraversalCheckpoint {
     ScanTraversalCheckpoint {
         context_fingerprint,
         census_window_end: "2026-07-31T00:00:00Z".to_string(),
@@ -6788,6 +6788,7 @@ pub(super) fn sample_session_artifact_item() -> SnapshotItem {
         request_contributions: Box::new([]),
         cache_observations: None,
         cache_pause_counts: None,
+        context_size_counts: None,
         claude_subagent_builtin: None,
         cache_observations_state: None,
         cache_base_head_etag: None,
@@ -7052,26 +7053,6 @@ fn codex_title_changes_affect_only_that_sessions_sidecar_identity() {
     );
 
     let _ = fs::remove_file(path);
-}
-
-#[test]
-fn codex_parser_ignores_function_call_names_as_titles() {
-    let item = parse_one_codex_jsonl(
-        "codex-tool-name",
-        concat!(
-            "{\"timestamp\":\"2026-05-14T09:19:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019e2523-aa35-7b62-a712-00c2a0fea2ff\"}}\n",
-            "{\"timestamp\":\"2026-05-14T09:20:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"call-1\",\"arguments\":\"{}\"}}\n",
-            "{\"timestamp\":\"2026-05-14T09:21:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"write_stdin\",\"call_id\":\"call-2\",\"arguments\":\"{}\"}}\n",
-            "{\"timestamp\":\"2026-05-14T09:22:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":40,\"output_tokens\":25,\"request_count\":3},\"model\":\"gpt-5.5\"}}}\n"
-        ),
-        "2026-05-14T09:23:00Z",
-        "file-fingerprint".to_string(),
-    );
-
-    assert_eq!(item.session_display_name, None);
-    assert_eq!(item.session_display_name_source, None);
-    assert_eq!(item.input_tokens, 100);
-    assert_eq!(item.model_usage[0].model, "gpt-5.5");
 }
 
 #[test]
@@ -9253,9 +9234,9 @@ fn claude_subagent_sidecar_lineage_cases() {
 
 #[test]
 fn claude_workflow_journal_is_never_collected_or_emitted() {
-    // `journal.jsonl` has no usage rows and no `sessionId`, and its stem
-    // collides across the workflow directories of one parent session. It
-    // must be dropped at collection time and refused by the parser.
+    // A real Workflow journal has no usage rows and its stem collides across
+    // workflows of one parent session. Give the fixture a usage row so only
+    // the journal exclusion can make the direct parse return no items.
     let root = temp_dir("claude-workflow-journal");
     let parent_session = "1338a80a-f36e-4cbc-a5bb-50fc66430ba5";
     let session_dir = root.join(parent_session);
@@ -9272,7 +9253,11 @@ fn claude_workflow_journal_is_never_collected_or_emitted() {
     for dir in [&first, &second] {
         fs::write(
             dir.join("journal.jsonl"),
-            "{\"type\":\"started\",\"key\":\"v2:abc\",\"agentId\":\"a1\"}\n{\"type\":\"result\"}\n",
+            format!(
+                "{{\"type\":\"started\",\"key\":\"v2:abc\",\"agentId\":\"a1\"}}\n\
+                 {{\"type\":\"result\"}}\n\
+                 {{\"timestamp\":\"2026-07-24T12:00:00.000Z\",\"type\":\"assistant\",\"sessionId\":\"{parent_session}\",\"isSidechain\":true,\"requestId\":\"req_journal\",\"message\":{{\"id\":\"msg_journal\",\"model\":\"claude-opus-4-8\",\"usage\":{{\"input_tokens\":4,\"output_tokens\":2}}}}}}\n"
+            ),
         )
         .expect("write journal");
     }
@@ -14297,6 +14282,10 @@ fn claude_desktop_all_profiles_identity_preserves_money_and_refuses_conflicts() 
             usage_totals_from_item(&item),
             usage_totals_from_item(&untagged)
         );
+        let entity =
+            |it: &SnapshotItem| format!("{:?}", it.claude_money.as_ref().expect("fold").entity);
+        // Finalize money first so the desktop login cannot set the fold's account.
+        assert_eq!(entity(&item), entity(&untagged));
         assert!(!item.model_usage.is_empty());
         assert!(item
             .model_usage
@@ -15563,6 +15552,10 @@ fn pi_parser_reads_current_nested_message_shape() {
         .next()
         .expect("snapshot");
 
+    assert!(
+        item.claude_money.is_none(),
+        "Pi must not carry the Claude fold"
+    );
     assert_eq!(
         item.source_session_id,
         "fixture-session-019e2700-1111-7000-9000-111111111111"
@@ -16708,6 +16701,10 @@ fn codex_legacy_full_fork_excludes_inherited_usage_activity_and_posture() {
         .next()
         .expect("exclusive snapshot");
 
+    assert!(
+        item.claude_money.is_none(),
+        "Codex must not carry the Claude fold"
+    );
     assert_eq!(item.source_session_id, "child-full");
     assert_eq!(
         item.origin
@@ -19708,6 +19705,7 @@ fn v6_snapshot_batch_matches_backend_contract() {
         request_contributions: Box::new([]),
         cache_observations: None,
         cache_pause_counts: None,
+        context_size_counts: None,
         claude_subagent_builtin: None,
         cache_observations_state: None,
         cache_base_head_etag: None,
@@ -21505,6 +21503,7 @@ pub(super) fn valid_v6_batch_request() -> SnapshotBatchRequest {
             request_contributions: Box::new([]),
             cache_observations: None,
             cache_pause_counts: None,
+            context_size_counts: None,
             claude_subagent_builtin: None,
             cache_observations_state: None,
             cache_base_head_etag: None,

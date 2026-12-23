@@ -855,7 +855,8 @@ fn read_shared_page(
 /// start's extension and writes it back unchanged as v2, and writes v1
 /// otherwise. The MCP servers roster accepts v1, v2 with deferred tokens,
 /// v3 with full-tool tokens bound to a sealed Codex opening, and v4 with
-/// pending counts bound to an open Codex start.
+/// pending counts bound to an open Codex start. Claude notices append
+/// per-row state and counts to v1 in v5.
 /// The head reduction revision stays unchanged. Kinds are shared by every codec; a kind
 /// its source never sets is never stored (the Codex agent label and prelude on
 /// Claude).
@@ -1010,6 +1011,7 @@ impl Fact {
                     super::session_start::MCP_SERVER_TOKENS_VERSION
                         | super::session_start::MCP_SERVER_FULL_TOKENS_VERSION
                         | super::session_start::MCP_SERVER_OPEN_TOKENS_VERSION
+                        | super::session_start::MCP_SERVER_NOTICES_VERSION
                 ))
         {
             return Err(ReconstructCause::INCOMPATIBLE);

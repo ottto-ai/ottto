@@ -8,6 +8,7 @@
 //! first read, copied history, failed reads, changed-days upload, the
 //! server's field rules and bad state.
 
+use super::super::image_size::{ImageRule, Images};
 use super::super::measure::extract_blocks_text_and_images;
 use super::super::tests::{codex_sess, sess_a, sess_b, sess_c};
 use super::aggregate::{
@@ -19,6 +20,7 @@ use super::decode::{claude_never_counted, codex_never_counted, content_chars_and
 use super::file::{new_parse_state, read_lines, LineSink, LineStats, Names, Source};
 use super::harvest::{begin_run, run_source, Run, SourceStats};
 use super::reader::{LineEvent, LineReader};
+use super::replay::ReplayWatch;
 use super::scope::{load_scope, scope_path, ScopeInfo, ScopeResolver};
 use super::upload::{UploadReceipt, UploadTarget, Uploader};
 use super::*;
@@ -29,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 use std::time::{Duration, Instant};
 use time::{Date, Month, OffsetDateTime};
 
@@ -74,6 +77,7 @@ fn wide() -> Window {
 #[derive(Default)]
 struct Reading {
     agg: Aggregate,
+    window_index: Option<Index>,
     stats: LineStats,
     contributions: BTreeMap<u32, Contribution>,
     /// Per file id: Claude records dated before this are copied history.
@@ -104,8 +108,23 @@ impl Reading {
         let mut cache = GitRootCache::v2();
         for end in cuts.iter().copied().chain([len]) {
             state = StoredParse::from_state(&state).into_state().unwrap();
+            if let Some(index) = &mut self.window_index {
+                index
+                    .begin_counts(
+                        &mut state,
+                        harvest::Mode::Forward,
+                        offset,
+                        end,
+                        Some(window_upload::FirstRead::Born(2)),
+                        1,
+                        100,
+                    )
+                    .unwrap();
+            }
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
+                replay_seed: None,
+                history_cutoff: None,
                 sink: Sink {
                     base: &base,
                     agg: &mut self.agg,
@@ -124,6 +143,10 @@ impl Reading {
                     },
                     None => Names::Raw,
                 },
+                replay: match source {
+                    Source::Claude => ReplayWatch::before(&File::open(path).unwrap(), offset).0,
+                    Source::Codex => ReplayWatch::default(),
+                },
             };
             let file = File::open(path).unwrap();
             let read = read_lines(
@@ -138,6 +161,10 @@ impl Reading {
             .unwrap();
             out.sink.session_start(&state.session, state.min_ts);
             offset = read.offset;
+            if self.window_index.is_some() {
+                window_upload::finish(&mut state.counts, 1, false);
+                state.counts.last_mut().unwrap().through = offset;
+            }
         }
         assert_eq!(offset, len, "every complete line is consumed");
     }
@@ -264,6 +291,8 @@ fn claude_fixture_paths(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn content_measure_matches_the_block_extractor() {
+    use super::super::tests::PNG;
+    let rule = ImageRule::codex(Some("gpt-6-astra"));
     let cases = [
         Value::Null,
         json!("שלום🙂 \"quoted\" \\ back\nslash"),
@@ -273,6 +302,9 @@ fn content_measure_matches_the_block_extractor() {
         json!({"type":"text","text":"one"}),
         json!({"type":"text","text":17}),
         json!({"type":"image","data":"ignored"}),
+        json!([{"type":"image","source":{"type":"base64","data":PNG}},
+            {"type":"input_image","image_url":{"url":format!("data:image/png;base64,{PNG}")}},
+            {"type":"image","data":PNG,"detail":"other"}]),
         json!(["a", null, 2, {"type":"input_text","text":"b"},
             {"type":"input_image"}, {"type":"output_image"},
             {"type":"output_text","text":"c"}, {"unknown":[1,2]},
@@ -282,20 +314,23 @@ fn content_measure_matches_the_block_extractor() {
     for case in cases {
         let text = serde_json::to_string(&case).unwrap();
         let raw: Box<serde_json::value::RawValue> = serde_json::from_str(&text).unwrap();
-        let (chars, images) = content_chars_and_images(Raw(Some(&raw)));
-        let (blocks_text, blocks_images) = extract_blocks_text_and_images(Some(&case));
+        let (chars, images) = content_chars_and_images(Raw(Some(&raw)), rule);
+        let (blocks_text, blocks_images) = extract_blocks_text_and_images(Some(&case), rule);
         assert_eq!(
             (chars, images),
             (blocks_text.chars().count(), blocks_images),
             "{text}"
         );
     }
-    assert_eq!(content_chars_and_images(Raw(None)), (0, 0));
+    assert_eq!(
+        content_chars_and_images(Raw(None), rule),
+        (0, Images::default())
+    );
     // A block with a duplicate key: the last value wins, as in `Value`.
     let raw: Box<serde_json::value::RawValue> =
         serde_json::from_str(r#"[{"type":"text","text":"short","text":"the longer one"}]"#)
             .unwrap();
-    assert_eq!(content_chars_and_images(Raw(Some(&raw))).0, 14);
+    assert_eq!(content_chars_and_images(Raw(Some(&raw)), rule).0, 14);
 }
 
 #[test]
@@ -715,6 +750,7 @@ impl Uploader for Capture {
 }
 
 struct Env {
+    clock: window_upload::PassClock,
     root: PathBuf,
     state: PathBuf,
     workspace: PathBuf,
@@ -733,10 +769,11 @@ impl Env {
     /// No state yet: the test's first run is the install.
     fn uninstalled(name: &str) -> Self {
         let root = scratch(name);
-        let state = root.join("state");
+        let state = harvest::state_dir(&root);
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         Self {
+            clock: Default::default(),
             root: root.join("transcripts"),
             state,
             workspace,
@@ -797,6 +834,8 @@ impl Env {
         resolver: &mut dyn ScopeResolver,
     ) -> SourceStats {
         let mut run = Run {
+            clock: &self.clock,
+            roster: None,
             start_verdicts: crate::snapshots::start_verdict_store::load(
                 &self.state,
                 "synthetic-destination",
@@ -820,7 +859,7 @@ impl Env {
             names_withheld: false,
         });
         fs::create_dir_all(&self.root).unwrap();
-        run_source(&mut run, source, std::slice::from_ref(&self.root), target)
+        run_source(&mut run, source, from_ref(&self.root), target, None)
     }
 
     fn scope(&self, source: Source) -> super::scope::Scope {
@@ -1125,6 +1164,8 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
         );
         let mut resolver = FolderResolver::default();
         let mut run = Run {
+            clock: &Default::default(),
+            roster: None,
             state_dir: env.state.clone(),
             now: born,
             deadline,
@@ -1135,7 +1176,7 @@ fn opening_verdict_probe_respects_expired_deadline_and_keeps_new_bytes() {
             large_set_aside: None,
             start_verdicts: Default::default(),
         };
-        let stats = run_source(&mut run, source, std::slice::from_ref(&env.root), None);
+        let stats = run_source(&mut run, source, from_ref(&env.root), None, None);
         assert!(stats.cut);
         assert_eq!(
             (
@@ -1897,6 +1938,8 @@ fn scope_key_is_stable_across_worktrees() {
     let now = base_now();
     let run = |now: OffsetDateTime, resolver: &mut dyn ScopeResolver| {
         let mut run = Run {
+            clock: &Default::default(),
+            roster: None,
             start_verdicts: Default::default(),
             state_dir: state.clone(),
             now,
@@ -1907,12 +1950,7 @@ fn scope_key_is_stable_across_worktrees() {
             large_turn: Some(Source::Claude),
             large_set_aside: None,
         };
-        run_source(
-            &mut run,
-            Source::Claude,
-            std::slice::from_ref(&env_root),
-            None,
-        )
+        run_source(&mut run, Source::Claude, from_ref(&env_root), None, None)
     };
     // Installed before the session starts, so its transcript is new bytes.
     fs::create_dir_all(&env_root).unwrap();
@@ -2370,6 +2408,8 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
     let run = |now: OffsetDateTime| {
         let mut resolver = super::scope::GitScopeResolver;
         let mut run = Run {
+            clock: &Default::default(),
+            roster: None,
             start_verdicts: Default::default(),
             state_dir: state.clone(),
             now,
@@ -2380,7 +2420,7 @@ fn worktree_removed_before_its_first_read_counts_in_its_repository() {
             large_turn: Some(Source::Claude),
             large_set_aside: None,
         };
-        run_source(&mut run, Source::Claude, std::slice::from_ref(&root), None)
+        run_source(&mut run, Source::Claude, from_ref(&root), None, None)
     };
     // Installed before the main checkout's session starts (new bytes).
     fs::create_dir_all(&root).unwrap();
@@ -2598,7 +2638,7 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
         )
     };
     for n in 4096..5000 {
-        state.open_call(format!("c{n:05}").into(), class());
+        state.open_call(format!("c{n:05}").into(), class(), false);
     }
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
     assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));
@@ -3412,6 +3452,7 @@ fn shard_write_before_manifest_commit_keeps_old_checkpoint_recoverable() {
             &manifest,
             super::scope::shard_id("s.jsonl"),
             scope.generation + 1,
+            |_, _| {},
         )
         .unwrap();
     // Simulate exit after the immutable shard write, before the manifest.
@@ -3479,8 +3520,10 @@ fn unknown_checkpoint_id_restarts_only_that_checkpoint_without_reading_history()
             .files
             .retain(|key, _| super::scope::shard_id(key) == id);
         scope.generation += 1;
-        scope.save_shard(&manifest, id, scope.generation).unwrap();
-        super::scope::save_scope(&manifest, Source::Claude, &scope).unwrap();
+        scope
+            .save_shard(&manifest, id, scope.generation, |_, _| {})
+            .unwrap();
+        super::scope::save_scope(&manifest, Source::Claude, &scope, &mut 0).unwrap();
         let members = env.scope(Source::Claude).file_sessions;
         append_records(&path, &claude_turn(&env.cwd(), now.date(), 3));
         let more = claude_turn(&env.cwd(), now.date(), 4);
@@ -4466,12 +4509,107 @@ fn shard_checkpoint_and_scope_hashes_keep_their_stored_values() {
     );
 }
 
+impl Env {
+    fn history(
+        &self,
+        source: Source,
+        now: OffsetDateTime,
+        destination: &str,
+        cutoff: checkpoint::Stamp,
+    ) -> SourceStats {
+        let mut run = Run {
+            clock: &self.clock,
+            roster: None,
+            start_verdicts: crate::snapshots::start_verdict_store::load(
+                &self.state,
+                destination,
+                now.unix_timestamp(),
+            ),
+            state_dir: self.state.clone(),
+            now,
+            deadline: Instant::now() + Duration::from_secs(120),
+            resolver: &mut FolderResolver::default(),
+            repair_left: 0,
+            repair_budget: REPAIR_BYTES_PER_DAY,
+            large_turn: None,
+            large_set_aside: None,
+        };
+        run_source(&mut run, source, from_ref(&self.root), None, Some(cutoff))
+    }
+}
+
+#[test]
+fn import_needs_a_saved_opening_here_even_after_the_ordinary_wait() {
+    for source in [Source::Claude, Source::Codex] {
+        let env = Env::uninstalled("composition-history-proof");
+        let (path, born, _) = opening_verdict_fixture(&env, source);
+        env.run(source, born, None);
+        let at = born + time::Duration::days(1);
+        let stamp = checkpoint::stamp(&fs::metadata(&path).unwrap());
+        let history = |destination, cutoff| env.history(source, at, destination, cutoff);
+        let here = "synthetic-destination";
+        assert_eq!(history(here, stamp).files_read, 0);
+        record_opening_verdict(&env, source, &path, at, false);
+        assert_eq!(history("other", stamp).files_read, 0);
+        assert_eq!(history(here, (stamp.0 + 1, 0)).bytes_head, 0);
+        assert_eq!(
+            history(here, (born.unix_timestamp(), 0)).bytes_new,
+            fs::metadata(&path).unwrap().len()
+        );
+        assert!(opening_tokens(&env.scope(source).agg) > 0);
+        assert_eq!(history(here, stamp).bytes_new, 0);
+        env.cleanup();
+    }
+}
+
+#[test]
+fn imported_prefix_and_forward_appends_match_one_read_even_with_stale_pins() {
+    let source = Source::Claude;
+    let env = Env::uninstalled("composition-history-append");
+    let now = base_now();
+    let path = env.root.join("p/s1.jsonl");
+    let turn = |n| claude_turn(&env.cwd(), now.date(), n);
+    write_records(&path, &turn(1));
+    env.run(source, now, None);
+    let original = read_index(&env.state, source);
+    record_opening_verdict(&env, source, &path, now, false);
+    let mut extra = body(&turn(2));
+    extra.push('{');
+    harvest::tests::set_grow_before_open(&path, extra.into_bytes());
+    let history = || env.history(source, now, "synthetic-destination", (0, 0));
+    assert_eq!(history().bytes_new, fs::metadata(&path).unwrap().len() - 1);
+    let mut stale = read_index(&env.state, source);
+    stale.files = original.files;
+    checkpoint::write_json(&harvest::index_path(&env.state, source), &stale).unwrap();
+    File::options()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"}\n")
+        .unwrap();
+    assert_eq!(history().bytes_new, 3);
+    append_records(&path, &turn(3));
+    assert_eq!(
+        env.run(source, now, None).bytes_new,
+        body(&turn(3)).len() as u64
+    );
+    let mut full = Reading::in_workspace(&env.workspace);
+    full.read(source, &path, 1, &[]);
+    assert_same_totals(&env.scope(source).agg, &full.agg);
+    env.cleanup();
+}
+
 mod session_ids_and_openings;
 
 mod claude_copies;
+mod claude_replays;
 mod codex_compaction;
 mod details;
 mod fixture_readings;
 mod full_reads;
+mod line_reads;
 mod runs;
 mod upload_policy_tests;
+
+mod counting;
+mod write_bytes;

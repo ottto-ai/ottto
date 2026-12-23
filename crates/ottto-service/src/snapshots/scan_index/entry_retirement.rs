@@ -10,7 +10,7 @@ impl ScanIndex {
         key: &str,
         members: &AccountMoveObservations,
     ) -> bool {
-        if !self.claude_account_deferred_holds.contains_key(key) {
+        if self.unavailable(key) || !self.claude_account_deferred_holds.contains_key(key) {
             return false;
         }
         // Reconciliation/hints may name an imported tail outside the view's
@@ -136,7 +136,7 @@ impl ScanIndex {
     pub(in crate::snapshots) fn remove_file_entry_unless_held(&mut self, key: &str) {
         // Account debt leaves only through a resolving parse or F4. Generic
         // age/removal callers cannot bypass the per-key absence sequence.
-        if self.claude_account_deferred_holds.contains_key(key) {
+        if self.unavailable(key) || self.claude_account_deferred_holds.contains_key(key) {
             return;
         }
 
@@ -155,6 +155,9 @@ impl ScanIndex {
     /// it after its own guards; dispositions, fingerprints, holds and Codex
     /// proof stay with each caller. Nothing else ends a census record.
     pub(in crate::snapshots) fn drop_file_entry(&mut self, key: &str) {
+        if self.unavailable(key) {
+            return;
+        }
         self.deleted_holders
             .insert(claude_money_birth_store::location_key(key));
         self.files.remove(key);

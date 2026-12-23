@@ -108,7 +108,7 @@ impl OpeningTools {
             } else {
                 BUILTIN_NAMESPACE_TOKENS
             };
-            let count = crate::start_token_meter::count(&text)?.checked_add(framing)?;
+            let count = super::start_token_meter::count_start(&text)?.checked_add(framing)?;
             total = total.checked_add(count)?;
             counts.push(count);
         }

@@ -9,30 +9,27 @@ impl ScanIndex {
         Ok(Self::load_for_snapshot_source_with_origin(path, source)?.0)
     }
 
+    #[cfg(test)]
     /// Load before replay preparation can advance the generation.
     pub(crate) fn load_for_snapshot_source_with_origin(
         path: &Path,
         source: SnapshotSource,
     ) -> Result<(Self, ScanIndexLoadOrigin)> {
-        Self::load_source_with_probe(path, source, None)
+        Self::load_admitted(path, source, None, |_| {})
     }
-    pub(crate) fn load_for_snapshot_source_with_custody(
-        path: &Path,
-        source: SnapshotSource,
-        custody: bool,
-    ) -> Result<(Self, ScanIndexLoadOrigin)> {
-        Self::load_source_with_probe(path, source, Some(custody))
-    }
-    fn load_source_with_probe(
+
+    pub(crate) fn load_admitted(
         path: &Path,
         source: SnapshotSource,
         custody: Option<bool>,
+        admit: impl FnOnce(&mut Self),
     ) -> Result<(Self, ScanIndexLoadOrigin)> {
         let loaded = Self::load_inner_with_probe(path, custody);
         scan_index_health::observe(source, &loaded);
         let (mut index, origin) = loaded?;
         let load_origin = ScanIndexLoadOrigin::from(&origin);
         index.settle_loaded_index(path);
+        admit(&mut index);
         let first_load_in_process = index.note_first_index_load(path);
         if first_load_in_process {
             if source == SnapshotSource::Codex {
