@@ -3,6 +3,7 @@
 //! the source-change evidence collected from it.
 
 use super::*;
+use crate::snapshots::sources::with_codec;
 
 impl OwnedSourceScan {
     #[inline(never)]
@@ -335,12 +336,10 @@ impl OwnedSourceScan {
                 ) {
                     return;
                 }
-                if self.source == SnapshotSource::ClaudeCode {
-                    claude_request_census::invalidate_claude_request_census(
-                        &mut self.index,
-                        &candidate.path,
-                    );
-                }
+                with_codec!(self.source, S => S::withdraw_read_evidence(
+                    &mut self.index,
+                    &candidate.path,
+                ));
                 self.census
                     .record_unreadable_file(UnreadableCause::Reduction, &candidate.path);
                 return;
@@ -661,12 +660,10 @@ impl OwnedSourceScan {
                         Err(_) => {
                             context.admission.prepare_failed =
                                 context.admission.prepare_failed.saturating_add(1);
-                            if self.source == SnapshotSource::ClaudeCode {
-                                claude_request_census::invalidate_claude_request_census(
-                                    &mut self.index,
-                                    &candidate.path,
-                                );
-                            }
+                            with_codec!(self.source, S => S::withdraw_read_evidence(
+                                &mut self.index,
+                                &candidate.path,
+                            ));
                             self.census.record_unreadable_file(
                                 UnreadableCause::Reduction,
                                 &candidate.path,

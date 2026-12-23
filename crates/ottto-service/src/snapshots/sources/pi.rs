@@ -847,8 +847,8 @@ mod native_lines {
     use super::Pi;
     use crate::snapshots::{
         apply_pi_line, pi_message_usage, pi_usage_event, pi_usage_value, FinishCapture,
-        FinishFacts, FinishInputs, NativeLines, OpenFacts, SnapshotAccumulator, UsageEvidence,
-        UsageShape,
+        FinishFacts, FinishInputs, NativeLines, OpenFacts, ScanIndex, SnapshotAccumulator,
+        UsageEvidence, UsageShape,
     };
     use serde_json::Value;
     use std::fs::File;
@@ -860,6 +860,11 @@ mod native_lines {
         pub(in crate::snapshots) fn excludes_transcript(_path: &Path) -> bool {
             false
         }
+
+        /// Withdraws what an earlier read of this file proved. The scan calls it
+        /// where a failed or refused read makes that proof invalid.
+        /// Pi keeps no separate request census record for the file.
+        pub(in crate::snapshots) fn withdraw_read_evidence(_index: &mut ScanIndex, _path: &Path) {}
 
         /// Pi launch workers use the session ID exactly as it appears in the header.
         pub(in crate::snapshots) fn launch_worker_id(id: &str) -> String {
