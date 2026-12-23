@@ -109,3 +109,34 @@ fn hidden_rows_count_starts_once() {
         assert_eq!(rows[0].tokens, [15, 0, 0, 15, 0]);
     }
 }
+
+/// [behaviour] Neighbours of one key are saved once; what they are charged stays.
+#[test]
+fn neighbours_of_one_key_are_one_place() {
+    let part = |kind| Key::Start(Group::YourSetup, kind, None);
+    let mut parts = Parts::default();
+    for (kind, weight) in [
+        (Kind::Hooks, 4),
+        (Kind::Hooks, 6),
+        (Kind::Memory, 5),
+        (Kind::Hooks, 5),
+    ] {
+        parts.push(part(kind), weight);
+    }
+    let places = parts.fit(20, true).unwrap();
+    let ends: Vec<_> = places.0 .0.iter().map(|(_, end)| *end).collect();
+    assert_eq!(ends, [10, 15, 20]);
+    let tally = [Tally {
+        length: 20,
+        read_end: 12,
+        write_1h_end: 12,
+        write_5m_end: 12,
+        requests: 1,
+    }];
+    let rows = places.rows(&tally, true).unwrap();
+    let charged: Vec<_> = rows.iter().map(|r| (r.size_tokens, r.tokens)).collect();
+    assert_eq!(
+        charged,
+        [(Some(15), [10, 0, 0, 5, 0]), (Some(5), [2, 0, 0, 3, 0])]
+    );
+}

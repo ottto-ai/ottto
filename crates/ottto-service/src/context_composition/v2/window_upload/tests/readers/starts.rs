@@ -383,3 +383,21 @@ fn parts_too_long_for_a_piece_leave_the_opening() {
     assert_eq!(openings(&whole), 2);
     assert_eq!(whole["requests"], divided["requests"]);
 }
+
+/// [compatibility] Starts a later build saved in words this one does not know
+/// are left whole, and the counts beside them stay.
+#[test]
+fn unknown_starts_leave_the_counts() {
+    let record = page_record(Source::Codex, &sequence(), 0, |_, _, _| {});
+    let known = json!(record);
+    let text = known.to_string();
+    assert!(text.contains("\"server_listed\""));
+    let text = text.replace("\"server_listed\"", "\"a_later_kind\"");
+    let read: Record = serde_json::from_str(&text).unwrap();
+    assert!(read.starts.is_empty());
+    let read = json!(read);
+    assert_eq!(read["units"], known["units"]);
+    assert_eq!(read["window"], known["window"]);
+    let same: Record = serde_json::from_str(&known.to_string()).unwrap();
+    assert_eq!(json!(same), known);
+}

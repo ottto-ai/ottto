@@ -503,18 +503,6 @@ even with readable labels on. With labels off, untagged results and call
 text use the shared Codex tool's untagged provider ID from the list.
 Call text arrives before any result tag.
 
-For each context window, daily counts also divide its start into parts. A
-part can be the app's own instructions, a tool definition, the tools an MCP
-server lists, an MCP server's instructions, a skill's listing line, an
-agent's listing line, an instruction file, memory, hook output, the summary
-after a compaction, or conversation kept after it. For each part the upload
-has its size in tokens, how many windows started with it, the time of the
-latest one and the tokens charged for it by type. With readable labels on, a
-part can include the checked name of the tool, MCP server, skill or agent,
-and the path of an instruction file inside its repository. An instruction
-file outside the repository is counted without a name. With readable labels
-off, parts have no names. The text of a part never leaves the Mac.
-
 Other non-built-in tool names become `other` unless the line is dated
 at or after both the
 time the server says readable labels were last enabled and the time this
@@ -554,6 +542,19 @@ Future dates according to the Mac at read time, missing or invalid times
 and disabled labels also mask those names. A result can use a name only
 if the call and any inner tool that supplied it also qualify. A change to
 either time masks pending counts.
+
+For each context window, daily counts also divide its start into parts. A
+part can be the app's own instructions, a tool definition, the tools an MCP
+server lists, an MCP server's instructions, a skill's listing line, an
+agent's listing line, an instruction file, memory, hook output, the summary
+after a compaction, or conversation kept after it. For each part the upload
+has its size in tokens, how many windows started with it, the time of the
+latest one, the checked model ID and the tokens charged for it by type. With readable labels on, a
+part can include the checked name of the tool, MCP server, skill or agent,
+and the path of an instruction file inside its repository. An instruction
+file outside the repository is counted without a name. With readable labels
+off, parts have no names. The text of a part never leaves the Mac.
+
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),

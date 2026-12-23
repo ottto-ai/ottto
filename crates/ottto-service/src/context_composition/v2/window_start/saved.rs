@@ -82,8 +82,9 @@ impl Saved {
         }
     }
 
+    /// Whether a later line can still change the start that waits.
     pub(in super::super) fn waiting(&self) -> bool {
-        self.pending.is_some()
+        self.pending.as_ref().is_some_and(|p| p.1.open())
     }
 
     pub(in super::super) fn first(&mut self, header: Raw) {

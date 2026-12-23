@@ -977,6 +977,13 @@ impl Gate {
     }
 }
 
+/// Starts only divide what is counted elsewhere. Those a later build saved in
+/// words this one does not know are left whole; the counts stay.
+fn known_starts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Saved, D::Error> {
+    let saved = Box::<RawValue>::deserialize(d)?;
+    Ok(serde_json::from_str(saved.get()).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     destination: String,
@@ -1001,7 +1008,11 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) turn_model_missing: bool,
     window: Option<Box<Window>>,
-    #[serde(default, skip_serializing_if = "Saved::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "known_starts",
+        skip_serializing_if = "Saved::is_empty"
+    )]
     starts: Saved,
     // Only older checkpoints kept excess loads outside the open window.
     #[serde(default)]

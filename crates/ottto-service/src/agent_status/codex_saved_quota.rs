@@ -722,11 +722,12 @@ fn restrict_state_dirs(support_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_saved_at(support_dir: &Path, home: &Path, saved: &SavedCodexQuota) {
+/// Whether the file was written.
+fn write_saved_at(support_dir: &Path, home: &Path, saved: &SavedCodexQuota) -> bool {
     let mut saved = saved.clone();
     saved.bound();
     let Ok(body) = serde_json::to_vec(&saved) else {
-        return;
+        return false;
     };
     let written = restrict_state_dirs(support_dir).and_then(|()| {
         crate::locked_state_dir::replace_owner_only_file_counted(
@@ -740,8 +741,12 @@ fn write_saved_at(support_dir: &Path, home: &Path, saved: &SavedCodexQuota) {
     match written {
         Ok(()) => {
             GENERATION.fetch_add(1, Ordering::SeqCst);
+            true
         }
-        Err(error) => eprintln!("saved Codex quota not written: {}", error.kind()),
+        Err(error) => {
+            eprintln!("saved Codex quota not written: {}", error.kind());
+            false
+        }
     }
 }
 
@@ -1147,6 +1152,21 @@ fn read_and_save_at(
     admit: impl FnOnce(Option<&SavedCodexQuota>, u64) -> bool,
     read: impl FnOnce() -> Result<CodexUsageProbe, String>,
 ) -> Option<Result<CodexUsageProbe, String>> {
+    read_and_save_noting_reading(support_dir, home, home_trust, now, admit, read)
+        .map(|(result, _)| result)
+}
+
+/// [`read_and_save_at`], with whether a new reading was saved: the read
+/// succeeded under one login and its file was written. A failure, a reading
+/// left unsaved by a login change, or a failed write is no new reading.
+fn read_and_save_noting_reading(
+    support_dir: &Path,
+    home: &Path,
+    home_trust: CodexHomeTrust,
+    now: u64,
+    admit: impl FnOnce(Option<&SavedCodexQuota>, u64) -> bool,
+    read: impl FnOnce() -> Result<CodexUsageProbe, String>,
+) -> Option<(Result<CodexUsageProbe, String>, bool)> {
     let lock_for_home = home_lock(home);
     let _guard = lock(&lock_for_home);
     let saved = saved_with_attempt(support_dir, home);
@@ -1199,8 +1219,9 @@ fn read_and_save_at(
             });
         }
     }
-    write_saved_at(support_dir, home, &next);
-    Some(result)
+    let written = write_saved_at(support_dir, home, &next);
+    let new_reading = written && kept && result.is_ok();
+    Some((result, new_reading))
 }
 
 /// Test only: a provider read of the managed `home` that `read` answers,
@@ -1642,15 +1663,24 @@ fn same_login_reader(support_dir: &Path, home: &Path) -> Option<(PathBuf, CodexH
     same_login_state().get(support_dir)?.get(home).cloned()
 }
 
+/// What [`read_homes`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HomeReads {
+    /// Provider reads that ran.
+    read: usize,
+    /// At least one of them saved a new reading.
+    saved: bool,
+}
+
 /// Read every home `due` selects with `read`, in parallel (one thread per
-/// home, as the collection does). Returns how many provider reads ran.
+/// home, as the collection does).
 fn read_homes(
     support_dir: &Path,
     homes: Vec<ScheduledHome>,
     now: u64,
     due: impl Fn(Option<&SavedCodexQuota>, &ScheduledHome, u64) -> bool + Sync,
     read: impl Fn(&ScheduledHome) -> Result<CodexUsageProbe, String> + Sync,
-) -> usize {
+) -> HomeReads {
     let (due, read) = (&due, &read);
     // Each read logs the reason its caller gave.
     let trigger = crate::provider_calls::current_trigger();
@@ -1660,7 +1690,7 @@ fn read_homes(
             .map(|home| {
                 scope.spawn(move || {
                     let read_home = || {
-                        read_and_save_at(
+                        read_and_save_noting_reading(
                             support_dir,
                             &home.home,
                             home.trust,
@@ -1668,7 +1698,7 @@ fn read_homes(
                             |saved, now| due(saved, &home, now),
                             || read(&home),
                         )
-                        .is_some()
+                        .map(|(_, saved)| saved)
                     };
                     match trigger {
                         Some(trigger) => crate::provider_calls::with_trigger(trigger, read_home),
@@ -1678,9 +1708,11 @@ fn read_homes(
             })
             .collect::<Vec<_>>()
             .into_iter()
-            .filter_map(|handle| handle.join().ok())
-            .filter(|read| *read)
-            .count()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .fold(HomeReads::default(), |reads, saved| HomeReads {
+                read: reads.read + 1,
+                saved: reads.saved || saved,
+            })
     })
 }
 
@@ -1765,7 +1797,7 @@ fn scheduled_round_for(
         .filter(|(home, interval)| planned_due_at(support_dir, home, **interval, now) <= now)
         .map(|(home, _)| home.clone())
         .collect();
-    let read = read_homes(
+    let reads = read_homes(
         support_dir,
         due,
         now,
@@ -1782,6 +1814,12 @@ fn scheduled_round_for(
         },
         read,
     );
+    // Every home's lock is released (its thread joined): upload the new
+    // readings now rather than with the lane's next timer pass. The lane
+    // keeps that to its own rate.
+    if reads.saved {
+        crate::agent_status_refresh::request_after_reading(&SourceKind::Codex);
+    }
     // The reads may have changed the grouping (a failed shared read ends it).
     let (_, intervals) = round_intervals(support_dir, &homes, sessions, now);
     let next_due_at = homes
@@ -1789,7 +1827,10 @@ fn scheduled_round_for(
         .zip(&intervals)
         .map(|(home, interval)| planned_due_at(support_dir, home, *interval, now))
         .min();
-    ScheduledRound { read, next_due_at }
+    ScheduledRound {
+        read: reads.read,
+        next_due_at,
+    }
 }
 
 /// Whether the schedule scans for running Codex processes itself: no scan
@@ -1925,7 +1966,8 @@ fn refresh_homes_now(
         now,
         |saved, _, now| explicit_refresh_allowed(saved, now),
         read,
-    );
+    )
+    .read;
     if read > 0 {
         crate::agent_status_refresh::request(&SourceKind::Codex);
     }
@@ -2010,8 +2052,8 @@ fn run_scheduler(scheduler: &Scheduler) {
             state.woken = false;
         }
         let started = Instant::now();
-        // New readings reach the upload with the lane's next timer pass; a
-        // status read serves them at once.
+        // A round that saves a new reading asks the status lane to upload
+        // it; a status read serves it at once.
         let next_due_at = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::provider_calls::with_trigger(trigger, || {
                 scheduled_round_due(&support_dir, current_unix_seconds()).next_due_at

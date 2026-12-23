@@ -116,10 +116,14 @@ impl Pending {
         summary.is_none().then_some(start)
     }
 
+    pub(super) fn open(&self) -> bool {
+        !self.closed && !self.incomplete
+    }
+
     /// Pass each owned response_item payload up to the accepted receipt.
     /// A malformed input invalidates the whole split, including earlier items.
     pub(in super::super) fn observe(&mut self, raw: Raw, input: &Input) {
-        if self.closed || self.incomplete {
+        if !self.open() {
             return;
         }
         self.incomplete = raw
@@ -192,14 +196,16 @@ impl Pending {
         } else {
             vec![raw]
         };
-        let labels = if matches!(
+        if matches!(
             class,
             ResponseItem::InputMessage | ResponseItem::AssistantMessage
         ) {
             self.parts.push(SYSTEM, tools::MESSAGE_TOKENS);
-            Some(content_labels(payload, blocks.len())?)
-        } else {
-            None
+        }
+        // Only an input message is divided by what its blocks are labelled.
+        let labels = match class {
+            ResponseItem::InputMessage => Some(content_labels(payload, blocks.len())?),
+            _ => None,
         };
         let role = payload.role.str();
         let ctx = LineCtx {

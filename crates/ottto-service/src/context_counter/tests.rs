@@ -1003,21 +1003,25 @@ fn a_window_another_build_measured_is_not_counted_by_type_until_it_is_compacted(
     assert!(day.types.is_empty() && day.starts.is_empty());
     assert!(!day.counted_by_type());
     assert!(!day.wire_rows().is_empty());
-    // The window after a compaction is counted from its first request. A
-    // day both windows credit stays not counted.
+    // The window after a compaction is counted from its first request. The
+    // compaction itself is the older window's: its day stays not counted,
+    // and so does a day both windows credit.
     w.compacted(None, Some(5));
-    w.reply_starts(Some(6), None);
+    let start = DAY_MS + 6;
+    w.reply_starts(Some(start), None);
     charged(&mut w, [0, 0, 40, 0], Some(2));
     w.reply_item(Key::part("reply_text"), 2);
     w.close();
-    let mut next = w.drain().remove(0);
-    assert!(next.counted_by_type());
+    let mut days = w.drain();
+    let mut next = days.pop().unwrap();
+    assert!(days.iter().all(|older| !older.counted_by_type()));
+    assert!(next.day == 1 && next.counted_by_type());
     assert_eq!(
-        *next.type_cells(6, &Key::part("opening"), &None),
+        *next.type_cells(start, &Key::part("opening"), &None),
         [0, 0, 40, 0, 0]
     );
     assert_eq!(
-        *next.type_cells(6, &Key::part("reply_text"), &None),
+        *next.type_cells(start, &Key::part("reply_text"), &None),
         [0, 0, 0, 0, 2]
     );
     next.merge(&day);
