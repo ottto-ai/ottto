@@ -186,9 +186,9 @@ pub(crate) use codex_file_join::tests::{
 };
 #[cfg(test)]
 mod claude_usage_iterations_tests;
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "used by the next change")]
 pub(crate) use codex_usage_occurrence::item_reader::CodexBilled;
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "used by the next change")]
 pub(crate) use sources::claude::billed_line::claude_billed_line;
 mod codex_usage_occurrence;
 mod context_curve;

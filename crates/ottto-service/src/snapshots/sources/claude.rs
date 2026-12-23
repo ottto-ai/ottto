@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(in crate::snapshots) mod account;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "used by the next change")]
 pub(crate) mod billed_line;
 pub(in crate::snapshots) mod census;
 pub(crate) mod context_file_birth;
