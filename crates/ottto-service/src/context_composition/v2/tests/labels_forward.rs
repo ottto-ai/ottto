@@ -568,8 +568,14 @@ fn without_the_counter_record_the_counts_go_without_names() {
 #[test]
 fn an_earlier_first_day_in_a_later_answer_names_nothing_more() {
     let mut folder = Folder::new("labels-forward-back");
-    folder.turn_on(3);
+    // Day 2 is read on its own day, while it may be named: work first seen
+    // by a later day's pass would count as copied history and prove nothing.
+    folder.turn_on(0);
     folder.work(2, "s1", SWITCH);
+    let named = folder.pass(2).unwrap().to_string();
+    assert!(named.contains(SWITCH), "{named}");
+    // Labels went off and on again on day 3.
+    folder.setting.first = Folder::after(3);
     folder.work(4, "s2", AFTER);
     let body = folder.pass(4).unwrap().to_string();
     assert!(body.contains(AFTER) && !body.contains(SWITCH), "{body}");
@@ -1068,7 +1074,9 @@ fn file_lists_under_a_start_date_hold_no_earlier_day() {
     };
     folder.setting.start = harvest::saved_start(&saved, Some("b"));
     assert_eq!(folder.setting.start, Some(day_of(Folder::day(2).date())));
+    // Each day is read by a pass of its own day, so that it is counted.
     folder.work(0, "s1", OFF);
+    assert_eq!(folder.pass(0), None);
     folder.work(1, "s2", SWITCH);
     // Before the first own day nothing goes.
     assert_eq!(folder.pass(1), None);
