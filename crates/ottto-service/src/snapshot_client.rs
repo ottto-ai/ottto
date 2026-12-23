@@ -2144,15 +2144,15 @@ impl SnapshotApiClient {
     ) -> Result<Value> {
         let (agent, request_timeout) =
             bounded_snapshot_deadline_agent(Instant::now() + Duration::from_secs(10))?;
-        match compressed_post::send_json(
+        match relay_sent(
             relay_token,
             agent
                 .post(&self.api_url("/api/v1/context-composition/run-health"))
                 .timeout(request_timeout)
                 .set("Accept", "application/json")
-                .set("Authorization", &format!("Bearer {relay_token}")),
-            body,
-        )? {
+                .set("Authorization", &format!("Bearer {relay_token}"))
+                .send_json(body),
+        ) {
             Ok(response) => bounded_response_json(response, 64 * 1024)
                 .map_err(|error| anyhow!("parse composition run health response failed: {error}"))
                 .and_then(config_upload_receipt),

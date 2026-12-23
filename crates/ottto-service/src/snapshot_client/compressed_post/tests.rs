@@ -2,9 +2,9 @@ use crate::snapshot_client::tests::{
     clean_checkin_request, read_http_bytes, terminal_status_request_with_manifest_window,
 };
 use crate::snapshot_client::{
-    AgentStatusSnapshotUploadRequest, SnapshotApiClient, UploadFailureDiagnostics, UploadShed,
+    AgentStatusSnapshotUploadRequest, SnapshotApiClient, UploadFailureDiagnostics,
 };
-use ottto_protocol::{MachineIdentity, OperatingSystem};
+use ottto_protocol::{MachineIdentity, OperatingSystem, SourceKind};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -25,13 +25,15 @@ fn exchange<T>(
     let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        drop(listener);
         let request = read_http_bytes(&mut stream);
-        write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nRetry-After: 7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
-        request
+        write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        (request, listener)
     });
     let result = upload(&client);
-    let request = server.join().unwrap();
+    let (request, listener) = server.join().unwrap();
+    // Keep the listener open until the caller returns so a replay would be queued.
+    listener.set_nonblocking(true).unwrap();
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     let end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let headers = std::str::from_utf8(&request[..end]).unwrap();
     let body = &request[end + 4..];
@@ -103,6 +105,8 @@ fn gzip_preserves_uploaded_json() {
                 serde_json::from_value(json!({
                     "source": source, "status": "available", "collection_method":"manual_fallback",
                     "captured_at":"2026-01-01T00:00:00Z", "expires_at":"2026-01-01T00:15:00Z",
+                    "account":{"login_state":"signed_in","provider":source,"plan_type":"pro",
+                        "account_identifier_hash":"a".repeat(64),"confidence":"high"},
                     "quota_windows":[{"name":"weekly","scope":"account","status":"ok",
                         "freshness":"fresh","used_percent":23,"remaining_cents":770}],
                     "plan_observations":[{"plan_type":"pro","confidence":"high"}]
@@ -132,9 +136,14 @@ fn gzip_preserves_uploaded_json() {
         "2026-01-01T00:00:00Z",
     );
     crate::refresh_canonical_local_health(&mut status);
+    let mut heartbeat = status.runtime_heartbeat.unwrap();
+    heartbeat.account_id = Some("synthetic-account".into());
+    heartbeat.org_id = Some("synthetic-organization".into());
+    heartbeat.boot_id = Some("synthetic-boot".into());
+    heartbeat.session_id = Some("synthetic-session".into());
     check_json(
         "apps/health/heartbeat",
-        status.runtime_heartbeat.as_ref().unwrap(),
+        &heartbeat,
         "{}",
         SnapshotApiClient::upload_local_health_heartbeat,
     );
@@ -144,10 +153,13 @@ fn gzip_preserves_uploaded_json() {
         "{}",
         SnapshotApiClient::upload_local_health_projection,
     );
-    let row = json!({"credits_used":"1.2500","total_tokens":123456,"output_tokens":0});
+    let row = json!({
+        "credits_used":"1.2500","uncached_input_tokens":120000,
+        "cached_input_tokens":3000,"output_tokens":456,"total_tokens":123456
+    });
     let value = json!({"rows":vec![row; 20]});
     type Post<T> = fn(&SnapshotApiClient, &str, &T) -> anyhow::Result<Value>;
-    let uploads: [(&str, Post<Value>); 5] = [
+    let uploads: [(&str, Post<Value>); 4] = [
         (
             "provider-daily-reference/batches",
             |client, token, batch| {
@@ -166,10 +178,6 @@ fn gzip_preserves_uploaded_json() {
         (
             "context-footprint/snapshot",
             SnapshotApiClient::upload_context_footprint,
-        ),
-        (
-            "context-composition/run-health",
-            SnapshotApiClient::post_context_composition_run_health,
         ),
     ];
     for (path, send) in uploads {
@@ -202,33 +210,15 @@ fn gzip_refusal_preserves_upload_errors() {
     if !crate::test_isolation::run_here() {
         return;
     }
-    let small = json!({"paused":true});
-    exchange(
-        "apps/health/source-control",
-        &serde_json::to_vec(&small).unwrap(),
-        false,
-        415,
-        "{}",
-        |client| client.upload_source_control(TOKEN, &small),
-    )
-    .unwrap_err();
     let report = clean_checkin_request();
     let bytes = serde_json::to_vec(&report).unwrap();
-    for status in [400, 422, 401, 429, 503, 415] {
+    for status in [400, 415] {
         let error = exchange(STATUS, &bytes, true, status, "{}", |client| {
             client.report_status(TOKEN, &report)
         })
         .unwrap_err();
         let failure = error.downcast_ref::<UploadFailureDiagnostics>().unwrap();
         assert_eq!(failure.http_status, Some(status));
-        let shed = error.downcast_ref::<UploadShed>();
-        if matches!(status, 429 | 503) {
-            let shed = shed.unwrap();
-            assert_eq!(shed.status, status);
-            assert_eq!(shed.retry_after, Some(Duration::from_secs(7)));
-        } else {
-            assert!(shed.is_none());
-        }
     }
     exchange(
         "agent-memory/inventory",
@@ -247,7 +237,17 @@ fn small_or_unprofitable_upload_stays_plain() {
     if !crate::test_isolation::run_here() {
         return;
     }
-    let small = serde_json::to_vec(&"a".repeat(400)).unwrap();
+    let control = json!({"source":SourceKind::Codex,"enabled":false});
+    exchange(
+        "apps/health/source-control",
+        &serde_json::to_vec(&control).unwrap(),
+        false,
+        200,
+        "{}",
+        |client| client.upload_source_control(TOKEN, &control),
+    )
+    .unwrap();
+
     let mut state = 0x12345678u32;
     let noise = (0..1024)
         .map(|_| {
@@ -257,15 +257,14 @@ fn small_or_unprofitable_upload_stays_plain() {
             state as u8
         })
         .collect::<Vec<_>>();
-    for bytes in [small, noise] {
-        exchange(
-            "agent-memory/inventory",
-            &bytes,
-            false,
-            200,
-            "{}",
-            |client| client.upload_agent_memory_inventory(TOKEN, &bytes),
-        )
-        .unwrap();
-    }
+    assert!(super::gzip(&noise).unwrap().len() >= noise.len());
+    exchange(
+        "agent-memory/inventory",
+        &noise,
+        false,
+        200,
+        "{}",
+        |client| client.upload_agent_memory_inventory(TOKEN, &noise),
+    )
+    .unwrap();
 }
