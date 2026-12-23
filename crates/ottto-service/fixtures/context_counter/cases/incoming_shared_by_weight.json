@@ -1,0 +1,144 @@
+{
+ "format": 1,
+ "counting_version": 1,
+ "about": "Two items share measured growth by estimated weight. They keep their original lengths. The next request reads both shares.",
+ "events": [
+  {
+   "reply": [
+    1797501600000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    100,
+    0,
+    null
+   ]
+  },
+  {
+   "entered_weighted": [
+    [
+     "by_you",
+     null,
+     null,
+     null
+    ],
+    30,
+    60
+   ]
+  },
+  {
+   "entered_weighted": [
+    [
+     "reminders",
+     null,
+     null,
+     null
+    ],
+    70,
+    40
+   ]
+  },
+  {
+   "reply": [
+    1797501610000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    200,
+    0,
+    null
+   ]
+  },
+  {
+   "reply": [
+    1797501620000,
+    "model-a"
+   ]
+  },
+  {
+   "measured": [
+    200,
+    0,
+    null
+   ]
+  },
+  "close"
+ ],
+ "expect": {
+  "units": [
+   {
+    "day": "2026-12-17",
+    "requests": 3,
+    "unmeasured_requests": 0,
+    "windows_started": 1,
+    "start_input_sum": 100,
+    "compactions": 0,
+    "compaction_input_sum": 0,
+    "unplaced_tokens": 0,
+    "removed_tokens": 0,
+    "suspect_requests": 0,
+    "rows": [
+     [
+      "by_you",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      60,
+      30,
+      60,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      0
+     ],
+     [
+      "opening",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      100,
+      0,
+      200,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      100
+     ],
+     [
+      "reminders",
+      null,
+      null,
+      null,
+      "model-a",
+      0,
+      40,
+      70,
+      40,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1797501600000,
+      0
+     ]
+    ],
+    "tools": []
+   }
+  ]
+ }
+}

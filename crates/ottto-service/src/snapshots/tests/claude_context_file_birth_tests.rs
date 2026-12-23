@@ -211,6 +211,7 @@ fn allowed_difference() -> BTreeSet<String> {
             "context_curve",
             "cache_observations",
             "cache_pause_counts",
+            "context_size_counts",
         ])
         .map(|key| key.to_string())
         .collect()

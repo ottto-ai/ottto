@@ -770,6 +770,7 @@ mod codex_last_known;
 pub(crate) mod codex_login_oracle_support;
 mod codex_probe_catalog;
 mod codex_saved_quota;
+pub(crate) use codex_saved_quota::recent_process_homes;
 mod codex_setup_gate;
 mod credit_amount_input;
 

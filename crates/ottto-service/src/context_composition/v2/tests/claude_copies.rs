@@ -92,6 +92,43 @@ fn fork_marked_copies_add_residency_only() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn siblings_share_neither_rendering_evidence_nor_copied_weight() {
+    let root = scratch("composition-rendered-siblings");
+    let a = root.join("PARENT/subagents/agent-alpha.jsonl");
+    let b = root.join("PARENT/subagents/agent-beta.jsonl");
+    let mut lines = [
+        turn("first", "PARENT", "one", 1),
+        json!({"type":"attachment","attachment":{"type":"task_reminder","content":"x"},
+            "rendered":[{"content":"shown"}]}),
+        json!({"type":"attachment","attachment":{"type":"hook_cancelled","command":"stop"}}),
+        json!({"type":"attachment","attachment":{"type":"queued_command",
+            "prompt":[{"type":"text","text":"work"}]}}),
+        turn("last", "PARENT", "two", 2),
+    ];
+    write_records(&a, &lines);
+    lines[1]["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"});
+    write_records(&b, &lines);
+    for paths in [[a.as_path(), b.as_path()], [b.as_path(), a.as_path()]] {
+        let agg = read_whole(Source::Claude, &paths).agg;
+        let sessions = v2_sessions(&agg);
+        assert_eq!(sessions["PARENT_agent-alpha"], 3);
+        assert_eq!(sessions["PARENT_agent-beta"], 2);
+        let part = |name| {
+            let (_, b) = agg
+                .all_parts
+                .iter()
+                .find(|(slot, _)| slot.part.as_str() == name)
+                .unwrap();
+            (b.events, b.tokens, b.residency)
+        };
+        assert_eq!(part("reminders"), (1, 2, 4));
+        assert_eq!(part("hook_output"), (1, 1, 1));
+        assert_eq!(part("by_agent"), (2, 2, 2));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// [behaviour] A record with a malformed fork marker is skipped, counted
 /// as a bad line.
 #[test]
@@ -144,9 +181,9 @@ fn store_under_earlier_key(env: &Env, key: &str, earlier: &str) {
     scope.shards.clear();
     let generation = scope.generation;
     scope
-        .save_shard(&path, shard_id(earlier), generation)
+        .save_shard(&path, shard_id(earlier), generation, |_, _| {})
         .unwrap();
-    save_scope(&path, Source::Claude, &scope).unwrap();
+    save_scope(&path, Source::Claude, &scope, &mut 0).unwrap();
     scope.clean_shards(&path);
 }
 

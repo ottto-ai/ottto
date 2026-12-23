@@ -12,6 +12,12 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 type ReaderFile = std::io::Take<File>;
 
 #[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_LINE_AT: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 struct ReaderFile(std::io::Take<File>);
 #[cfg(test)]
 impl Read for ReaderFile {
@@ -80,6 +86,11 @@ impl LineReader {
         let remaining = self.end - self.pos;
         if remaining == 0 {
             return Ok(None);
+        }
+        #[cfg(test)]
+        if FAIL_LINE_AT.get() == Some(self.pos) {
+            FAIL_LINE_AT.set(None);
+            return Err(std::io::Error::other("injected line read failure"));
         }
         let read = (&mut self.reader)
             .take(remaining)

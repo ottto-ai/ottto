@@ -10,6 +10,32 @@ use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Only the current copy is read. The earlier path comes from the same
+/// membership and traversal lookup as an ordinary Claude page.
+pub(crate) fn observe_indexed_twin(
+    folders: &mut crate::snapshot_roots::folders::Page,
+    item: &SnapshotItem,
+    read: &std::path::Path,
+    indexed: &std::path::Path,
+    stem: &str,
+) {
+    use super::super::*;
+    let mut index = ScanIndex::default();
+    let file = format!("{stem}.jsonl");
+    let key = local_index_key(&indexed.join("project").join(&file));
+    index.files.insert(key, ScanIndexEntry::default());
+    index.traversal = Some(ScanTraversalCheckpoint {
+        scan_roots: vec![read.to_owned(), indexed.to_owned()],
+        ..super::super::tests::traversal_checkpoint()
+    });
+    let members = BTreeSet::from([stem.to_owned()]);
+    let groups = claude_history_upgrade::claude_path_twin_groups(&index, &members);
+    let history = HistoryPage::with_twin_groups(groups.into(), BTreeSet::new());
+    let path = read.join("project").join(file);
+    let twins = history.indexed_twin_roots(&index, &path);
+    folders.observe(std::iter::once(Some(read)).chain(twins), item);
+}
+
 /// Apply the source-aware loader's existing Codex owed-group hook after a
 /// fixture restores custody, without exposing the private join module.
 pub(crate) fn codex_rearm_unsettled(index: &mut super::super::ScanIndex) {
@@ -1872,6 +1898,28 @@ pub(crate) mod line_restart {
             prior["snapshot_fingerprint"],
             replacement["snapshot_fingerprint"]
         );
+    }
+
+    /// The only permitted wire difference is one additional item leaf.
+    /// Strip exactly those bytes before the existing raw equality check.
+    pub(crate) fn take_default_folder(batch: &mut Vec<u8>) {
+        let wire: Value = serde_json::from_slice(batch).unwrap();
+        assert_eq!(wire["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(wire["snapshots"][0]["config_root_id"], "default");
+        let leaf = br#","config_root_id":"default""#;
+        let at = batch.windows(leaf.len()).position(|w| w == leaf).unwrap();
+        batch.drain(at..at + leaf.len());
+    }
+
+    /// [money] Compare real Full, post-upgrade Tail, retry and quiet restarts
+    /// to the same file under the opposite live capability.
+    #[test]
+    #[serial]
+    #[serial(source_cadences, source_manifests, client_report)]
+    fn folder_labels_only_add_one_leaf() {
+        for source in [SnapshotSource::ClaudeCode, SnapshotSource::Codex] {
+            Transcript::new(source).check_restart(true);
+        }
     }
 
     #[test]

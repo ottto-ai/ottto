@@ -7,7 +7,7 @@ fn publish(index: &ScanIndex, paths: &[PathBuf], support: &Path, nonce: &str) ->
         Some(nonce.into()),
     )
     .unwrap();
-    let request = closure(index, &listed).unwrap();
+    let request = closure(index, &listed).unwrap().unwrap();
     let dir = support.join("snapshots");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join(REQUEST), serde_json::to_vec(&request).unwrap()).unwrap();
@@ -526,7 +526,7 @@ fn closure_growth_refuses_preparation_before_reowing_any_member() {
         )
         .is_none());
     let request: Request = bounded_json(&support.join("snapshots").join(REQUEST)).unwrap();
-    let grown = closure(&index, &request).unwrap();
+    let grown = closure(&index, &request).unwrap().unwrap();
     assert_eq!(grown.members.len(), expected.len() + 1);
     assert!(grown.members.iter().any(|m| m.path == new));
     let before = serde_json::to_value(&index).unwrap();

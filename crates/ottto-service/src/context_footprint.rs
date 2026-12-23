@@ -21,9 +21,10 @@ mod folder_trust;
 mod memory_inventory;
 use folder_trust::{ClaudeFolderTrust, TrustedFolder, WorkspaceFolder};
 pub(crate) use memory_inventory::{
-    end_passes as end_memory_inventory_passes, erase_record as erase_memory_inventory_record,
+    checked_home_label, end_passes as end_memory_inventory_passes,
+    erase_record as erase_memory_inventory_record,
     fence_for_uninstall as fence_memory_inventory_for_uninstall,
-    forget_root as forget_memory_inventory_root,
+    forget_root as forget_memory_inventory_root, open_regular, sha256_hex_shape, volume_is_local,
 };
 
 use crate::command_env::SpawnEnv;
@@ -130,6 +131,8 @@ pub(crate) struct ContextFootprintItemInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) relative_path: Option<String>,
     pub(crate) loading_mode: String,
     #[serde(flatten)]
@@ -206,6 +209,8 @@ pub(crate) struct ContextFootprintIngestRequest {
     pub(crate) codex_skill_list: Option<CodexSkillListInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) names_withheld: Option<NamesWithheld>,
+    #[serde(flatten)]
+    pub(crate) codex_login: Option<crate::codex_prelude_footprint::LoginFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -651,7 +656,7 @@ fn harvest_recent_workspaces(
             trusted.as_ref(),
             machine_id,
             &env,
-            rules.policy.workspace(),
+            rules.policy,
             inventory_paths,
             ContextMcp {
                 sample: include_mcp_servers,
@@ -784,13 +789,14 @@ fn build_request_for_workspace(
     trusted: Option<&TrustedFolder>,
     machine_id: &str,
     env: &SpawnEnv,
-    workspace_labels_enabled: bool,
+    policy: SnapshotUploadPolicy,
     inventory_paths: Option<InventoryPaths>,
     mcp: ContextMcp,
     home: &Path,
     support_dir: &Path,
     salt: Option<&[u8; 32]>,
 ) -> Result<ContextFootprintIngestRequest> {
+    let workspace_labels_enabled = policy.workspace();
     let route = ContextRoute::of(trusted);
     let added_workspace = if trusted.is_none() {
         WorkspaceFolder::open(workspace)
@@ -860,6 +866,9 @@ fn build_request_for_workspace(
             item.file_counts = FileCounts::default();
         }
     }
+    if policy.names() {
+        annotate_skill_origins(&mut parsed.skills, home);
+    }
     let config_hash = request_content_hash(&parsed)?;
     Ok(ContextFootprintIngestRequest {
         agent_source: "claude-code".to_string(),
@@ -891,6 +900,7 @@ fn build_request_for_workspace(
         custom_agents: parsed.custom_agents,
         mcp_tools: parsed.mcp_tools,
         instruction_inventory,
+        codex_login: None,
         codex_skill_list: None,
         names_withheld: None,
     })
@@ -1637,6 +1647,7 @@ fn parse_memory_file_row(cells: &[String]) -> Option<ContextFootprintItemInput> 
     let name = name_from_path_or_text(raw_path)?;
     let tokens = parse_token_count(&cells[2])?;
     Some(ContextFootprintItemInput {
+        origin: None,
         o200k_tokens: None,
         kind: "memory_file".to_string(),
         name,
@@ -1687,6 +1698,15 @@ fn measure_memory_files(
     observed
 }
 
+fn annotate_skill_origins(skills: &mut [ContextFootprintItemInput], home: &Path) {
+    use crate::mcp_inventory::plugin_origin::{plugin_name, Origins};
+
+    let mut origins = Origins::new(home);
+    for skill in skills {
+        skill.origin = plugin_name(&skill.name).and_then(|plugin| origins.lookup(&plugin));
+    }
+}
+
 fn parse_named_item_row(cells: &[String], kind: &str) -> Option<ContextFootprintItemInput> {
     if cells.len() < 3 {
         return None;
@@ -1695,6 +1715,7 @@ fn parse_named_item_row(cells: &[String], kind: &str) -> Option<ContextFootprint
     let source = safe_text(&cells[1], 128);
     let tokens = parse_token_count(&cells[2])?;
     Some(ContextFootprintItemInput {
+        origin: None,
         o200k_tokens: None,
         kind: kind.to_string(),
         name,

@@ -314,9 +314,25 @@ pass:
   boundary (`alive_at_boundary`, report-only: the continuation worker may hold
   its own), pieces over the 1 MiB merge bound (`piece_over_bound`), merge
   scratch the allocator refused (`alloc_failed`; the count fails closed, never
-  an abort), the longest pre-tokenizer piece a count saw in bytes
+  an abort), texts over the 2 MiB whole-text bound (`text_over_bound`; a Codex
+  start's own count has none), the longest pre-tokenizer piece a count saw in bytes
   (`longest_piece_bytes`, a refused piece included), and the process's
   `alive_high_water`.
+
+The separate composition worker reports one `context_composition_meter` line
+per Codex pass in the service error log. Sum `builds` by the UTC date of
+`at` for daily builds. The line includes total native build time in
+`build_ms`, `drops`, `build_failed`, `alive_high_water`, `lent_at_boundary`
+and `alive_at_boundary`. The peak should be at most one, with both boundary
+counts zero. The main process reports its own peak separately.
+
+The same line reports total milliseconds holding built meters (`held_ms`).
+It counts overflows (`count_failed`), caught counting panics (`panicked`),
+calls without a lend (`out_of_scope`), pieces exceeding the merge limit
+(`piece_over_bound`), refused scratch allocations (`alloc_failed`) and texts
+over the 2 MiB whole-text bound (`text_over_bound`).
+A single failed build can leave multiple items using length for the rest of a read.
+
 A nonzero-only `codex_side_only_reselect_incomplete_census` record counts the
 same decisions made while the walk's side-file census is incomplete: the census
 flags are part of the binding, so every reached head moves with no real
@@ -1874,6 +1890,17 @@ walk, or `generation`; a retiring finish that exits before arming reports
 `entity_deferred`, `entity_refused` or `receipt_failed`; one whose terminal
 receipt read a zero window reports `window_zero` and clears the record).
 Counts and enum names only.
+
+A pass that starts a walk while cache heads are pending emits a second
+`walk_gate` point, whatever its `rest_veto`, with counts of those rows, one
+row per file: `pending_cache_heads_total`; `pending_cache_heads_headless` (no
+session of the row holds an accepted head yet); and
+`pending_cache_heads_oldest_unchanged_hours` (the most whole hours since any
+row's indexed file last changed; 0 when no row's file is indexed). The ledger
+keeps no pending-since time, so the hours are a clue to a row's age and not a
+measure of it: a row recorded on an old file reads old at once, and a row
+whose file changed again reads young. Hours that keep rising from one reading
+to the next while the total holds point at rows that do not settle.
 
 `bounded_traversal_transition` rows carry the walk's counts, including
 `listing_changes_without_hint`: changed files a listing queued that no watcher

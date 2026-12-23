@@ -1019,3 +1019,82 @@ fn codex_v2_staged_turn_charge_stays_within_the_stated_bound() {
     let charged = crate::heap_layout_bound::bound(counting, usize::MAX).unwrap();
     assert!(charged <= bound, "charged {charged} > stated bound {bound}");
 }
+
+/// [money] Only one-to-one native coverage qualifies. Use the final placement,
+/// even when the previous model is still on the cache slot.
+#[test]
+fn context_sizes_require_native_admission_for_every_slot_and_row() {
+    let mut first = native(POST, "turn", "one", S2_FIRST, S2_FIRST);
+    first["payload"]["model"] = json!("gpt-6.1-sol");
+    let mut second = native(POST, "turn", "two", S2_SECOND, sum(S2_FIRST, S2_SECOND));
+    second["payload"]["model"] = json!("gpt-6.1-sol");
+    let prefix = [header(POST), started(POST, "turn"), context(POST, "turn")];
+    let check = |suffix: &[Value]| {
+        let values = [prefix.as_slice(), suffix].concat();
+        let item = v2(&values).item.unwrap();
+        assert_eq!(
+            item.cache_observations,
+            Some(cache_wire(SESSION, &item.cache_requests, true))
+        );
+        serde_json::to_value(&item.context_size_counts).unwrap()
+    };
+    let expected = json!({"schema_version":1, "bust_requests":1, "cells":[{
+        "bucket_start":POST, "model":"gpt-6.1-sol","context_bucket":"short",
+        "size_band":"200_300k","requests":2,"prefix_tokens":454983,
+        "cache_read_tokens":225408,"write_5m_tokens":0,"write_1h_tokens":0,"output_tokens":1925
+    }]});
+    let both = [first.clone(), second.clone()];
+    assert_eq!(check(&both), expected);
+    assert_eq!(
+        check(&[first.clone(), ui(POST, S2_FIRST, S2_FIRST), second.clone()]),
+        expected
+    );
+    let mut no_write = first.clone();
+    no_write["payload"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_write_input_tokens");
+    let mut compacted = expected.clone();
+    compacted.as_object_mut().unwrap().remove("bust_requests");
+    assert_eq!(check(&[no_write, second.clone()]), compacted);
+    assert_eq!(
+        check(&[
+            first.clone(),
+            json!({"type":"compacted","timestamp":POST}),
+            second.clone()
+        ]),
+        compacted
+    );
+    let mut alias = second.clone();
+    alias.as_object_mut().unwrap().remove("timestamp");
+    alias["created_at"] = json!(POST);
+    let mut other_model = second.clone();
+    other_model["payload"]["model"] = json!("gpt-5.4-mini");
+    let mut duplicate = second.clone();
+    duplicate["payload"]["response_id"] = json!("one");
+    let mut bad = second.clone();
+    bad["payload"]["thread_id"] = json!("another");
+    for next in [
+        alias,
+        other_model,
+        duplicate,
+        bad,
+        first.clone(),
+        native(POST, "turn", "overlap", S2_SECOND, sum(S2_SECOND, [1; 6])),
+    ] {
+        assert_eq!(check(&[first.clone(), next]), Value::Null);
+    }
+    assert_eq!(
+        check(&[ui(POST, S1, S1), completed(POST, "turn")]),
+        Value::Null
+    );
+    let mut mixed = vec![
+        first,
+        completed(POST, "turn"),
+        started(POST, "other"),
+        ui(POST, S1, S1),
+    ];
+    assert_eq!(check(&mixed), Value::Null);
+    mixed.push(completed(POST, "other"));
+    assert_eq!(check(&mixed), Value::Null);
+}

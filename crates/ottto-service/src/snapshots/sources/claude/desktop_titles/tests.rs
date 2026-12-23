@@ -259,3 +259,21 @@ fn scheduled_task_id_stays_out_of_debug_output() {
         assert!(debug.contains("ClaudeDesktopTaskId(len=14)"), "{debug}");
     }
 }
+
+#[test]
+fn unavailable_copy_makes_parent_window_unknown_even_with_a_warm_window() {
+    let dir = crate::test_scratch::ScratchDir::new("lineage-window");
+    let mut index = ScanIndex::default();
+    let paths = ["live", "unavailable"].map(|name| {
+        let root = dir.join(name);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("parent.jsonl");
+        fs::write(&path, r#"{"timestamp":"2026-08-02T07:00:00Z"}"#).unwrap();
+        path
+    });
+    let window =
+        |index: &ScanIndex| claude_transcript_live_window(index, paths.iter().map(|p| p.as_path()));
+    assert!(window(&index).is_some());
+    index.admission.exclude_for_test(&dir.join("unavailable"));
+    assert!(window(&index).is_none());
+}

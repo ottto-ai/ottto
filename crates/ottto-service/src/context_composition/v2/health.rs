@@ -75,6 +75,10 @@ pub(super) struct HealthEntry {
     pub(super) files_quarantined: u64,
     pub(super) agent_resets: u64,
     pub(super) checkpoint_restarts: u64,
+    /// Claude requests in newly appended bytes that look written again with
+    /// an old time (`replay`). Suspects found while re-reading a file whole
+    /// stay on the pass log: a re-read of old history is not a new event.
+    pub(super) replay_suspect_requests: u64,
 }
 
 impl HealthEntry {
@@ -113,6 +117,7 @@ impl HealthEntry {
             files_quarantined: stats.files_quarantined,
             agent_resets: stats.agent_resets,
             checkpoint_restarts: stats.checkpoint_restarts,
+            replay_suspect_requests: stats.lines.replay_suspect_requests,
         }
     }
 }
@@ -237,6 +242,7 @@ pub(super) fn body(
         "checkpoint_restarts": entry.checkpoint_restarts.min(MAX_INT),
         "worker_timeouts": worker.timeouts.min(MAX_INT),
         "worker_failures": worker.failures.min(MAX_INT),
+        "replay_suspect_requests": entry.replay_suspect_requests.min(MAX_INT),
     }))
 }
 

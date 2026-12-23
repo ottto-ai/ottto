@@ -43,6 +43,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub const STATE_DIR_LOCK_FILE_NAME: &str = "ottto-service.lock";
+/// The daemon and composition worker must keep locking the same inode across cleanup.
+pub const WINDOW_SEND_LOCK_FILE_NAME: &str = "window-send.lock";
 
 /// `EX_TEMPFAIL`: another daemon owns the state directory.
 pub const STATE_DIR_HELD_EXIT_CODE: i32 = 75;

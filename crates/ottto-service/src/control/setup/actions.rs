@@ -769,7 +769,7 @@ pub(in crate::control) fn setup_action_execution_error_detail(
             "identity_mutation_in_progress",
             error.to_string(),
         ),
-        LocalApiError::InvalidRequest(_) | LocalApiError::RetiredCommand(_) => (
+        LocalApiError::InvalidRequest(_) | LocalApiError::RetiredCommand(_) | LocalApiError::TranscriptFolder(_) => (
             "invalid_setup_action",
             "Ottto could not run this setup action. Start setup again from the Ottto app.".to_string(),
         ),

@@ -33,7 +33,7 @@ fn done(cwd: String, text: usize) -> State {
             skills_body: Some("s".repeat(text / 2)),
             ..CodexPrelude::default()
         }),
-        false,
+        StartStatus::Ready,
         SkillTokenCounts {
             rows: vec![Some(10), None],
             list: None,
@@ -132,7 +132,7 @@ fn large_small_mix_has_independent_charges_and_byte_pressure_below_count_caps() 
                 rows: 2,
                 next: 42,
                 terminal: false,
-                capped: false,
+                status: StartStatus::Ready,
                 skill_tokens: SkillTokenCounts::default(),
             })),
         };

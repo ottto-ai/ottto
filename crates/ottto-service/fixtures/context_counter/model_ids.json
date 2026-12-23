@@ -1,0 +1,35 @@
+{
+ "note": "Shared model rule: pass = sent as is; refuse = sent as null by the Mac and stored as unknown by the server.",
+ "pass": [
+  "claude-opus-5-5",
+  "claude-haiku-4-5-20251001",
+  "gpt-6.3-astra",
+  "gpt-4.1",
+  "o3",
+  "claude-3.5",
+  "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+  "claude-opus-4-1@20250805",
+  "anthropic/claude-3.5-sonnet",
+  "openrouter/anthropic/claude-3.5-sonnet",
+  "models/gemini-2.5-flash",
+  "qwen2.5-coder:7b",
+  "ft:gpt-4o-mini-2024-07-18:example-org::9abcDEF0",
+  "a"
+ ],
+ "refuse": [
+  "<synthetic>",
+  "claude-opus-4-6[1m]",
+  "accounts/example/models/llama-v3",
+  "Users/x/notes",
+  "tmp/example.txt",
+  "example.txt",
+  "",
+  "with space",
+  "model-0123456789abcdef0",
+  "model-123e4567-e89b-12d3-a456-426614174000",
+  "12345",
+  "a//b",
+  "/leading",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ ]
+}

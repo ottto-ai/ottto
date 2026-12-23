@@ -111,6 +111,8 @@ use crate::local_resource_diagnostics::pass_outcomes;
 
 mod claude;
 mod steps;
+#[cfg(test)]
+pub(super) use steps::fit_host_dispatch;
 
 use self::steps::{
     fold_local_evidence, report_and_arm, retire_upload_progress, settle_pass_and_markers,
@@ -1201,11 +1203,15 @@ pub(super) fn finish_sync_source(
     };
     let state_v2_guard = crate::snapshots::state_v2_side_effect_guard(&index_path, &index);
     let recovery_save_guard = crate::snapshots::state_v2_recovery_save_guard(&index_path, &index)?;
+    let legacy_count = index.legacy_root_count();
     let ensure_destination_authority = || {
         ensure_snapshot_scan_authority(device, source, client, &account_witness, daemon)?;
         ensure_snapshot_destination_current(&upload_destination_namespace)?;
         if let Some(roots) = &claude_scan_roots {
-            crate::snapshot_roots::validate_claude_roots(home, roots)?;
+            crate::snapshot_roots::validate_claude_roots(
+                home,
+                &roots[..legacy_count.unwrap_or(roots.len())],
+            )?;
         }
         Ok(())
     };
@@ -1576,6 +1582,8 @@ pub(super) fn finish_sync_source(
     // (counted request positions never refuse a body), authority around a
     // fresh relay token, Codex joins, then the exact ACK (validated by the
     // client before it returns).
+    let page_folders = std::mem::take(&mut scan_result.folders);
+    let labels_current = std::cell::Cell::new(true);
     let upload_checked = |request: &SnapshotBatchRequest<&SnapshotItem>,
                           enforce_head_cas: bool|
      -> Result<crate::snapshot_client::SnapshotBatchResponse> {
@@ -1593,6 +1601,13 @@ pub(super) fn finish_sync_source(
                     enforce_head_cas,
                     identity_item_cap,
                     trimmed_items,
+                    || {
+                        if !labels_current.get() || !page_folders.has_labels(request.items()) {
+                            return None;
+                        }
+                        labels_current.set(page_folders.current(source, home));
+                        labels_current.get().then_some(&page_folders)
+                    },
                 )
             },
         )

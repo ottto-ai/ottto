@@ -8,6 +8,7 @@
 //! handle (duplicate keys, unusual blocks) fall back to those helpers over a
 //! `Value` of just that part.
 
+use super::super::image_size::{ImageRule, Images};
 use super::super::measure::python_json_dumps;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -49,10 +50,13 @@ impl<'a> Raw<'a> {
         if !text.starts_with('"') {
             return None;
         }
-        match serde_json::from_str::<&'a str>(text) {
-            Ok(text) => Some(Cow::Borrowed(text)),
-            Err(_) => serde_json::from_str::<String>(text).ok().map(Cow::Owned),
+        // A string with an escape cannot borrow: decode it once, owned.
+        if !text.contains('\\')
+            && let Ok(text) = serde_json::from_str::<&'a str>(text)
+        {
+            return Some(Cow::Borrowed(text));
         }
+        serde_json::from_str::<String>(text).ok().map(Cow::Owned)
     }
 
     pub(super) fn bool(self) -> Option<bool> {
@@ -134,6 +138,31 @@ macro_rules! decode_view {
 }
 pub(super) use decode_view;
 
+/// True when a typed view of this JSON reads it as a whole `Value` would.
+/// serde_json skips a field it does not keep without checking number range,
+/// `\u` surrogates or nesting depth; a `Value` parse checks all three and
+/// fails. Both treat an object keyed `$serde_json::private::RawValue`
+/// specially, each in its own way. Text with no backslash, no `$`, no
+/// exponent, no digit run of 300 or more (the largest finite number has 309
+/// digits) and fewer than 100 brackets avoids all four. Callers read other
+/// text through `Value`.
+pub(super) fn reads_like_value(text: &str) -> bool {
+    let (mut brackets, mut digits) = (0usize, 0usize);
+    for byte in text.bytes() {
+        match byte {
+            b'\\' | b'$' => return false,
+            b'e' | b'E' if digits > 0 => return false,
+            b'{' | b'[' => brackets += 1,
+            _ => {}
+        }
+        digits = if byte.is_ascii_digit() { digits + 1 } else { 0 };
+        if digits >= 300 || brackets >= 100 {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn dedup_object(text: &str) -> Option<String> {
     let value: Value = serde_json::from_str(text).ok()?;
     value
@@ -175,6 +204,14 @@ pub(super) struct ClaudeLine<'a> {
     pub(super) cwd: Raw<'a>,
     #[serde(rename = "forkedFrom", borrow)]
     pub(super) forked_from: Raw<'a>,
+    #[serde(rename = "compactMetadata", borrow)]
+    pub(super) compact_metadata: Raw<'a>,
+    #[serde(rename = "permissionDecision", borrow)]
+    pub(super) permission_decision: Raw<'a>,
+    #[serde(rename = "toolUseResult", borrow)]
+    pub(super) tool_use_result: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) shape: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -184,6 +221,12 @@ pub(super) struct MessageView<'a> {
     pub(super) id: Raw<'a>,
     #[serde(borrow)]
     pub(super) content: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) model: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) usage: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) diagnostics: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -203,6 +246,8 @@ pub(super) struct BlockView<'a> {
     pub(super) content: Raw<'a>,
     #[serde(borrow)]
     pub(super) text: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) is_error: Raw<'a>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -229,6 +274,8 @@ pub(super) struct CodexPayload<'a> {
     pub(super) role: Raw<'a>,
     #[serde(borrow)]
     pub(super) call_id: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) namespace: Raw<'a>,
     #[serde(borrow)]
     pub(super) name: Raw<'a>,
     #[serde(borrow)]
@@ -266,6 +313,51 @@ pub(super) struct CodexPayload<'a> {
     pub(super) recipient: Raw<'a>,
 }
 
+/// An `additional_tools` record, or one entry of its list: a group with its
+/// tools, or a tool.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, bound(deserialize = "'de: 'a"))]
+pub(super) struct ToolView<'a> {
+    #[serde(rename = "type")]
+    pub(super) kind: Raw<'a>,
+    pub(super) name: Raw<'a>,
+    pub(super) tools: Raw<'a>,
+    /// Listed for search only: its definition is not in the window.
+    pub(super) defer_loading: Raw<'a>,
+}
+
+/// The fields of a Claude reply's `usage` the window reads.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct UsageView<'a> {
+    #[serde(borrow)]
+    pub(super) input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) output_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) cache_read_input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) cache_creation_input_tokens: Raw<'a>,
+    #[serde(borrow)]
+    pub(super) output_tokens_details: Raw<'a>,
+}
+
+/// `usage.output_tokens_details`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct OutputDetailsView<'a> {
+    #[serde(borrow)]
+    pub(super) thinking_tokens: Raw<'a>,
+}
+
+/// A record's `permissionDecision`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct PermissionView<'a> {
+    #[serde(borrow)]
+    pub(super) decision: Raw<'a>,
+}
+
 /// The fields of a `session_meta` payload the reader needs.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -293,27 +385,28 @@ pub(super) struct SessionMetaView<'a> {
 
 /// An `item_completed` item (only the item types the reader passes on).
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, bound(deserialize = "'de: 'a"))]
 pub(super) struct ItemView<'a> {
-    #[serde(rename = "type", borrow)]
+    pub(super) id: Raw<'a>,
+    #[serde(rename = "appId")]
+    pub(super) app_id: Raw<'a>,
+    #[serde(rename = "connectorId")]
+    pub(super) connector_id: Raw<'a>,
+    pub(super) status: Raw<'a>,
+    #[serde(rename = "appName")]
+    pub(super) app_name: Raw<'a>,
+    pub(super) path: Raw<'a>,
+    #[serde(rename = "type")]
     pub(super) kind: Raw<'a>,
-    #[serde(borrow)]
     pub(super) command: Raw<'a>,
-    #[serde(borrow)]
     pub(super) cwd: Raw<'a>,
-    #[serde(borrow)]
     pub(super) parsed_cmd: Raw<'a>,
-    #[serde(borrow)]
     pub(super) aggregated_output: Raw<'a>,
-    #[serde(borrow)]
     pub(super) server: Raw<'a>,
-    #[serde(borrow)]
     pub(super) tool: Raw<'a>,
-    #[serde(borrow)]
     pub(super) result: Raw<'a>,
-    #[serde(rename = "kind", borrow)]
+    #[serde(rename = "kind")]
     pub(super) extension_kind: Raw<'a>,
-    #[serde(borrow)]
     pub(super) results: Raw<'a>,
 }
 
@@ -327,6 +420,11 @@ pub(super) fn line_timestamp(timestamp: Raw, ts: Raw) -> Option<OffsetDateTime> 
     OffsetDateTime::parse(&text, &Rfc3339)
         .ok()
         .map(|value| value.to_offset(UtcOffset::UTC))
+}
+
+pub(super) fn line_timestamp_ms(ts: OffsetDateTime) -> Option<i64> {
+    let nanos = ts.unix_timestamp_nanos();
+    i64::try_from(nanos.div_euclid(1_000_000)).ok()
 }
 
 // -------------------------------------------------------------------------
@@ -359,86 +457,164 @@ impl Joined {
     }
 }
 
+/// Only project the outer field on attachment lines. A duplicate is invalid,
+/// distinct from a missing field for cancellation eligibility.
+#[derive(Deserialize)]
+pub(super) struct Rendering<'a> {
+    #[serde(default, borrow)]
+    pub(super) rendered: Raw<'a>,
+}
+
+pub(super) fn rendered_chars(raw: Raw) -> Option<usize> {
+    if raw.raw_len() > 256 * 1024 {
+        return None;
+    }
+    let mut joined = Joined::default();
+    Fragments(&mut joined, false).read(raw)?;
+    Some(joined.chars())
+}
+
+// Stream the messages and their optional block arrays into one character count.
+struct Fragments<'a>(&'a mut Joined, bool);
+
+impl Fragments<'_> {
+    fn read(self, raw: Raw) -> Option<()> {
+        let mut de = serde_json::Deserializer::from_str(raw.text()?);
+        de.deserialize_seq(self).ok()
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Fragments<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("rendered messages or text blocks")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let Self(joined, blocks) = self;
+        let invalid = || serde::de::Error::custom("invalid rendering");
+        let before = joined.parts;
+        while let Some(raw) = seq.next_element::<Raw>()? {
+            if !raw.is_object() || joined.parts >= 1024 {
+                return Err(invalid());
+            }
+            let json = raw.text().ok_or_else(invalid)?;
+            let fragment = if blocks {
+                let block: BlockView = serde_json::from_str(json).map_err(|_| invalid())?;
+                if block.kind.str().as_deref() != Some("text") {
+                    return Err(invalid());
+                }
+                block.text
+            } else {
+                let msg: MessageView = serde_json::from_str(json).map_err(|_| invalid())?;
+                if msg.content.is_array() {
+                    Fragments(joined, true)
+                        .read(msg.content)
+                        .ok_or_else(invalid)?;
+                    continue;
+                }
+                msg.content
+            };
+            let text = fragment
+                .str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(invalid)?;
+            joined.push(&text);
+        }
+        (joined.parts > before).then_some(()).ok_or_else(invalid)
+    }
+}
+
 /// `ceil(chars / 4)` (the v1 token estimate over a character count).
 pub(super) fn tokens_for_chars(chars: usize) -> u64 {
     chars.div_ceil(super::super::CHARS_PER_TOKEN) as u64
 }
 
-/// Characters and image count of a tool result or message content, as
-/// `measure::extract_blocks_text_and_images` measures them.
-pub(super) fn content_chars_and_images(content: Raw) -> (usize, u64) {
-    let Some(first) = content.first_byte() else {
-        return (0, 0);
-    };
-    let blocks = match first {
-        b'n' => return (0, 0),
-        b'"' => return (content.str().map_or(0, |text| text.chars().count()), 0),
-        b'[' => match content.elements() {
-            Some(blocks) => blocks,
-            None => return (0, 0),
-        },
-        b'{' => vec![content],
-        _ => return (dumps_chars(content), 0),
+// Both block views project image fields only for images. Never run the
+// duplicate-key or owned-string fallback on this projection.
+#[derive(Default, Deserialize)]
+#[serde(default, bound(deserialize = "'de: 'a"))]
+struct ImageView<'a> {
+    #[serde(rename = "type")]
+    kind: Raw<'a>,
+    source: Raw<'a>,
+    data: Raw<'a>,
+    image_url: Raw<'a>,
+    url: Raw<'a>,
+    detail: Raw<'a>,
+}
+
+impl<'a> Raw<'a> {
+    fn quoted(self) -> Option<&'a str> {
+        self.text()?.strip_prefix('"')?.strip_suffix('"')
+    }
+
+    pub(super) fn image_tokens(self, rule: ImageRule) -> u64 {
+        if let ImageRule::Fallback(n) = rule {
+            return n;
+        }
+        let fields = |raw: Raw<'a>| {
+            raw.text()
+                .and_then(|s| serde_json::from_str::<ImageView>(s).ok())
+                .unwrap_or_default()
+        };
+        let block = fields(self);
+        let source = fields(block.source);
+        let data = if source.kind.quoted() == Some("base64") {
+            source.data
+        } else {
+            block.data
+        };
+        let url = block
+            .image_url
+            .quoted()
+            .or_else(|| fields(block.image_url).url.quoted());
+        let detail = block
+            .detail
+            .is_present()
+            .then(|| block.detail.quoted().unwrap_or(""));
+        rule.tokens(data.quoted(), url, detail)
+    }
+}
+
+/// Characters and image totals of a tool result or message content.
+pub(super) fn content_chars_and_images(content: Raw, rule: ImageRule) -> (usize, Images) {
+    let mut images = Images::default();
+    let blocks = match content.first_byte() {
+        None | Some(b'n') => return (0, images),
+        Some(b'"') => return (content.str().map_or(0, |text| text.chars().count()), images),
+        Some(b'[') => content.elements().unwrap_or_default(),
+        Some(b'{') => vec![content],
+        _ => return (dumps_chars(content), images),
     };
     let mut joined = Joined::default();
-    let mut images = 0u64;
     for block in blocks {
-        match block.first_byte() {
-            Some(b'{') => {}
-            Some(b'"') => {
-                joined.push(&block.str().unwrap_or_default());
-                continue;
-            }
-            _ => {
-                joined.push_chars(dumps_chars(block));
-                continue;
-            }
+        if let Some(text) = block.str() {
+            joined.push(&text);
+            continue;
         }
-        let measured = match block.text() {
-            Some(text) => {
-                let owned: Option<String>;
-                match decode_view!(text, owned, BlockKindView) {
-                    Some(view) => measure_block(&view),
-                    None => BlockMeasure::Dump,
+        let owned: Option<String>;
+        let view = if block.is_object() {
+            decode_view!(block.text().unwrap_or_default(), owned, BlockKindView)
+        } else {
+            None
+        };
+        let Some(view) = view else {
+            joined.push_chars(dumps_chars(block));
+            continue;
+        };
+        match view.kind.str().as_deref() {
+            Some("image" | "input_image" | "output_image") => images.add(block.image_tokens(rule)),
+            Some("text" | "input_text" | "output_text") => {
+                if let Some(text) = view.text.str() {
+                    joined.push(&text);
                 }
             }
-            None => BlockMeasure::Dump,
-        };
-        match measured {
-            BlockMeasure::Image => images += 1,
-            BlockMeasure::Text(chars) => joined.push_chars(chars),
-            BlockMeasure::Nothing => {}
-            BlockMeasure::Dump => joined.push_chars(dumps_chars(block)),
+            _ => joined.push_chars(dumps_chars(block)),
         }
     }
     (joined.chars(), images)
-}
-
-/// A string output counts whole; anything else measures as content.
-pub(super) fn output_chars_and_images(output: Raw) -> (usize, u64) {
-    match output.str() {
-        Some(text) => (text.chars().count(), 0),
-        None => content_chars_and_images(output),
-    }
-}
-
-fn measure_block(view: &BlockKindView) -> BlockMeasure {
-    let kind = view.kind.str();
-    match kind.as_deref().unwrap_or("") {
-        "image" | "input_image" | "output_image" => BlockMeasure::Image,
-        "text" | "input_text" | "output_text" => match view.text.str() {
-            Some(text) => BlockMeasure::Text(text.chars().count()),
-            None => BlockMeasure::Nothing,
-        },
-        _ => BlockMeasure::Dump,
-    }
-}
-
-enum BlockMeasure {
-    Image,
-    Text(usize),
-    Nothing,
-    Dump,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -505,6 +681,12 @@ pub(super) fn claude_never_counted_type(att_type: &str) -> bool {
     CLAUDE_NEVER_COUNTED
         .iter()
         .any(|kind| kind.strip_suffix(b"\"") == Some(att_type.as_bytes()))
+}
+
+/// A never-counted line that is a request's measured record.
+pub(super) fn codex_usage_record(line: &[u8]) -> bool {
+    top_level_key(line, b"\"type\":\"")
+        .is_some_and(|after| line[after..].starts_with(CODEX_NEVER_COUNTED_TYPES[1]))
 }
 
 pub(super) fn codex_never_counted(line: &[u8]) -> bool {
