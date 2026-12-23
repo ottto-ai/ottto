@@ -762,8 +762,10 @@ impl Window {
         self.current_reply_measured() && self.output_owed() == 0
     }
 
+    /// The open reply's day, while output it reported has no item to land
+    /// on yet. Sent by type now, that day would be short of it.
     pub(crate) fn unsettled_reply_day(&self) -> Option<Day> {
-        (!self.current_reply_settled()).then_some(self.day)
+        (self.output_owed() > 0).then_some(self.day)
     }
 
     /// The window's order follows its whole prompt under today's rules. A
