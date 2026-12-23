@@ -143,7 +143,7 @@ impl super::ExternalSchedulerInventory {
         let proof = query.source.detached_owner_proof()?;
         let candidates = self
             .live_scan()
-            .detached_candidates(candidates, query.source);
+            .detached_candidates(candidates, matches!(proof, OwnerProof::OpenRollout));
         let source_started_at = source_started_at?;
         if candidates.is_empty() {
             return None;

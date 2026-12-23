@@ -309,7 +309,7 @@ impl LiveScan {
     pub(super) fn detached_candidates<'a>(
         &self,
         labels: &[&'a str],
-        source: SnapshotSource,
+        requires_open_file_walk: bool,
     ) -> BTreeMap<&'a str, Option<RunningJob>> {
         if labels.iter().any(|&label| {
             self.job_open_files
@@ -322,7 +322,7 @@ impl LiveScan {
             .iter()
             .filter_map(|&label| {
                 let job = *self.jobs.get(label)?;
-                if source == SnapshotSource::Codex && job.is_some() {
+                if requires_open_file_walk && job.is_some() {
                     // A running job needs a completed tree walk to rule out
                     // ordinary ownership. An absent entry means it was skipped.
                     self.job_open_files
@@ -1768,9 +1768,9 @@ mod tests {
         assert_eq!(check(&host, SnapshotSource::Codex, born), None);
     }
 
-    /// [behaviour] Codex needs a completed tree walk for a running timer.
+    /// [behaviour] Open-file proof needs a completed tree walk for a running timer.
     #[test]
-    fn unwalked_running_timer_is_not_a_detached_codex_candidate() {
+    fn unwalked_running_timer_is_excluded_when_a_tree_walk_is_required() {
         let host = job_tree();
         let mut scan = LiveScan::default();
         let labels = [JOB, OTHER_JOB];
@@ -1778,10 +1778,10 @@ mod tests {
             (JOB.to_string(), RunningJob::anchor(&host, 500)),
             (OTHER_JOB.to_string(), None),
         ]);
-        let codex = scan.detached_candidates(&labels, SnapshotSource::Codex);
-        assert!(!codex.contains_key(JOB));
-        assert!(codex.contains_key(OTHER_JOB));
-        assert!(scan.detached_candidates(&labels, SnapshotSource::ClaudeCode)[JOB].is_some());
+        let candidates = scan.detached_candidates(&labels, true);
+        assert!(!candidates.contains_key(JOB));
+        assert!(candidates.contains_key(OTHER_JOB));
+        assert!(scan.detached_candidates(&labels, false)[JOB].is_some());
     }
 
     /// [regress] A reparented helper can outlive its link to a running launcher.
