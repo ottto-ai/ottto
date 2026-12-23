@@ -736,6 +736,13 @@ fn run_if_due(
     )
 }
 
+/// The saved state a pass reads its start from. A link to nothing opens as
+/// "no file", but something was saved here: the reader's one open decides
+/// that, and the start is then unclear.
+pub(super) fn saved_state_for_pass(support_dir: &Path) -> crate::backfill::BackfillState {
+    crate::backfill::load_backfill_state_for_send(support_dir)
+}
+
 pub(super) fn run_for_device(
     home: &Path,
     support_dir: &Path,
@@ -794,10 +801,7 @@ pub(super) fn run_for_device(
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
     let start_destination =
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
-    let mut backfill = crate::backfill::load_backfill_state(support_dir);
-    // A link to nothing opens as "no file", but something was saved here.
-    let saved = crate::backfill::backfill_state_path(support_dir);
-    backfill.prior_history_unverified |= saved.symlink_metadata().is_ok() && !saved.exists();
+    let backfill = saved_state_for_pass(support_dir);
     let history = worktrees.history.then_some(&backfill);
     let account = ottto_core::FileAccountStore::default().load().ok();
     let user = account.and_then(|account| account.user).map(|user| user.id);
@@ -908,6 +912,8 @@ pub(super) fn run_for_device(
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
         let mut stats = run_source(&mut run, source, &roots, target, cutoff);
+        // A pass that could not upload at all still says which start it had.
+        stats.upload_start = start;
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);
         let growth_days = reservation
@@ -1137,13 +1143,37 @@ pub(super) fn begin_run_for_build(
     }))
 }
 
+impl SourceStats {
+    /// The start date as the pass line shows it, when there is a clear one.
+    pub(super) fn start_day(&self) -> Option<String> {
+        let day = super::upload::ymd(self.upload_start?);
+        (!day.is_empty()).then_some(day)
+    }
+
+    /// What the daily upload did under the account's start date, for the pass
+    /// line: counts and the start day, nothing else.
+    pub(super) fn send_fields(&self) -> String {
+        let unclear = self.upload_start.is_some() && self.start_day().is_none();
+        let mut fields = format!(
+            "upload_sent={} upload_left_no_day={} upload_start_unclear={}",
+            self.uploaded,
+            self.upload_left_no_day,
+            u8::from(unclear)
+        );
+        if let Some(day) = self.start_day() {
+            fields.push_str(&format!(" upload_start_day={day}"));
+        }
+        fields
+    }
+}
+
 fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     let at = now.format(&Rfc3339).unwrap_or_default();
     let lines = &stats.lines;
     crate::local_resource_diagnostics::start_tokens::report_composition_meter(&at, source.label());
     eprintln!("{}", stats.session_days(source));
     eprintln!(
-        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={}",
+        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={} {}",
         source.label(),
         stats.bytes_new,
         stats.bytes_repair,
@@ -1202,6 +1232,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         stats.wall_micros / 1000,
         stats.peak_accounted_bytes,
         stats.state_bytes,
+        stats.send_fields(),
     );
     // The alarm: any run, so any day, above zero. Claude Code history written
     // into its transcript again counts its requests twice (`replay`). Full
@@ -1500,6 +1531,12 @@ pub(super) struct SourceStats {
     pub(super) uploaded: u64,
     pub(super) upload_unchanged: u64,
     pub(super) upload_failed: u64,
+    /// Folders the daily upload looked at and left out: no day since the
+    /// account's start. Stays 0 until the start's first day has come.
+    pub(super) upload_left_no_day: u64,
+    /// The first day the daily upload takes, when the account has a start.
+    /// A day that is no date is an unclear start: nothing goes.
+    pub(super) upload_start: Option<Day>,
     pub(super) upload_dropped_non_v2: u64,
     pub(super) upload_dropped_unsafe: u64,
     /// Request bytes of the uploads sent, and the daily rows the server

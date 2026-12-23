@@ -107,6 +107,50 @@ fn prelude_reads_world_state_and_stops_at_first_request() {
     assert_eq!(prelude.skills_body.as_deref(), Some(SKILLS_BODY));
 }
 
+/// [regress] Codex can supply instructions separately from skills before request one.
+#[test]
+fn startup_instructions_and_skills_survive_split_state() {
+    let home = ScratchDir::new("split-state");
+    let workspace = home.join("repo");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(home.join(".codex")).unwrap();
+    fs::write(workspace.join("AGENTS.md"), "project").unwrap();
+    fs::write(home.join(".codex/AGENTS.md"), "user").unwrap();
+    let text = "user\n\n--- project-doc ---\n\nproject";
+    let rendered = format!("# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{text}\n</INSTRUCTIONS>");
+    let agents = json!({"directory": workspace, "text": text});
+    let skills = json!({"body": SKILLS_BODY});
+    let full = json!({"host_skills": skills, "agents_md": agents});
+    let update = json!({"type": "world_state", "payload": {"state": {
+        "agents_md": agents, "environments": []
+    }}});
+    let output = json!({"type": "response_item", "payload": {"type": "reasoning"}});
+    let late =
+        json!({"type": "world_state", "payload": {"state": {"agents_md": {"text": "late"}}}});
+    for (first, tail) in [
+        (json!({"host_skills": skills}), vec![update]),
+        (full.clone(), vec![]),
+        (full, vec![output, late]),
+    ] {
+        let mut rows = vec![
+            meta(json!({"cwd": workspace, "timestamp": "2026-10-18T08:00:00Z"})),
+            json!({"type": "world_state", "payload": {"full": true, "state": first}}),
+            message("user", Some(AGENTS_MD_KIND), &rendered),
+        ];
+        rows.extend(tail);
+        rows.push(usage(123));
+        let prelude = observed(&rows);
+        assert_eq!(prelude.skills_body.as_deref(), Some(SKILLS_BODY));
+        assert_eq!(prelude.chars(BlockKind::AgentsMd), char_count(&rendered));
+        let body = request_json(&prelude, &home, &workspace).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let files = request["memory_files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["source"], "User");
+        assert_eq!(files[1]["source"], "Project");
+    }
+}
+
 #[test]
 fn forks_and_copied_parents_are_not_fresh_starts() {
     for extra in [
@@ -837,6 +881,28 @@ fn deliver(
     }
     observer.end(&view, &end);
     (want, offset)
+}
+/// For the account-switch cases: one fresh session per list of meta rows
+/// through the feed, then the folders one pass of `account` selects and how
+/// many session starts it left out for their day.
+pub(crate) fn folders_taken(
+    sessions: &[Vec<Value>],
+    account: &PassAccount,
+) -> (BTreeSet<PathBuf>, usize) {
+    let dir = ScratchDir::new("codex-account-switch-sessions");
+    let support = ScratchDir::new("codex-account-switch-support");
+    let roots = [dir.to_path_buf()];
+    let feed = Arc::new(CodexPreludeFeed::default());
+    for (n, metas) in sessions.iter().enumerate() {
+        let mut rows = metas.clone();
+        rows.push(usage(10));
+        write_rollout(&feed, &roots, &dir, &format!("rollout-{n}.jsonl"), &rows);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (chosen, left) =
+        select_for_account(&feed, &roots, &support, "dest", deadline, &[], account);
+    let folders = chosen.into_iter().map(|candidate| candidate.1).collect();
+    (folders, left)
 }
 /// One fresh owned session start through the feed, as snapshot sync delivers it.
 pub(crate) fn deliver_fresh_start(feed: &Arc<CodexPreludeFeed>, dir: &Path) {
