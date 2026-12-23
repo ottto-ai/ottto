@@ -102,11 +102,16 @@ fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
         server(&block(id, &calendar), Some(calendar.as_str())).as_deref(),
         Some("claude_ai_Google_Calendar")
     );
-    let odd = format!("{}.", named("A.b c-d_e"));
-    assert_eq!(
-        server(&block(id, &odd), None).as_deref(),
-        Some("claude_ai_A_b_c-d_e")
-    );
+    // Spelled as a terminal session spells it: one `_` for each run of other
+    // characters and none at the end, so `__` still only separates the tool.
+    for (name, spelled) in [
+        ("A.b c-d_e", "claude_ai_A_b_c-d_e"),
+        ("Docs  (new) ", "claude_ai_Docs_new"),
+        ("_a__b_", "claude_ai_a_b"),
+    ] {
+        let odd = format!("{}.", named(name));
+        assert_eq!(server(&block(id, &odd), None).as_deref(), Some(spelled));
+    }
     for (why, block, own) in [
         ("another id's heading", block(other, &slack), None),
         ("no heading", slack.clone(), None),
@@ -153,6 +158,11 @@ fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
             None,
         ),
         ("an empty name", block(id, &format!("{}.", named(""))), None),
+        (
+            "a name of marks only",
+            block(id, &format!("{}.", named("(._.)"))),
+            None,
+        ),
     ] {
         assert_eq!(server(&block, own.as_deref()), None, "{why}");
     }

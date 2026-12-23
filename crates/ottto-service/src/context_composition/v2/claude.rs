@@ -437,6 +437,9 @@ fn start_reply(
     if let Some(place) = &mut out.place {
         // A request's lines are earlier in the file, each read at most twice:
         // for its own text and for the fields that cut another line's text.
+        // An instruction update is read once more for its connector names;
+        // the allowance is on the sum, and a read past it only leaves a
+        // connector without a name.
         let mut left = 2 * place.at.offset;
         let read = |at: At| {
             left = left.checked_sub(at.len)?;

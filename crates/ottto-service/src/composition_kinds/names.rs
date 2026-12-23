@@ -215,8 +215,9 @@ pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {
 
 /// The server name of a claude.ai connector the Claude app logged by id, in
 /// the form a terminal session gives that server: `claude_ai_` and the
-/// display name, each character other than an ASCII letter, digit, `_` or
-/// `-` as `_`.
+/// display name, with one `_` for each run of characters other than ASCII
+/// letters, digits and `-`, and none at the end. So `__` never occurs inside
+/// it and still only separates the tool in `mcp__<server>__<tool>`.
 ///
 /// `block` is the instructions block logged for `id` and `own` the same
 /// entry of the line's server instructions, when the line has that field.
@@ -228,6 +229,7 @@ pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {
 pub(crate) fn connector_server(id: &str, block: &str, own: Option<&str>) -> Option<Box<str>> {
     const NAMED: &str = "This connector is named \"";
     const WITH_OWN: &str = ", whatever its own instructions below say.";
+    const CLAUDE_AI: &str = "claude_ai";
     if !crate::hex::is_uuid(id) {
         return None;
     }
@@ -246,13 +248,16 @@ pub(crate) fn connector_server(id: &str, block: &str, own: Option<&str>) -> Opti
         }
     }
     let name = label(name)?;
-    let server: String = (name.chars())
-        .map(|c| match c {
-            c if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') => c,
-            _ => '_',
-        })
-        .collect();
-    label(&format!("claude_ai_{server}")).map(String::into_boxed_str)
+    let mut server = String::from(CLAUDE_AI);
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    for word in name.split(|c| !plain(c)).filter(|word| !word.is_empty()) {
+        server.push('_');
+        server.push_str(word);
+    }
+    if server.len() == CLAUDE_AI.len() {
+        return None;
+    }
+    label(&server).map(String::into_boxed_str)
 }
 
 #[cfg(test)]
