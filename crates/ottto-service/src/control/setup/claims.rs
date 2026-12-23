@@ -677,6 +677,8 @@ pub(in crate::control) fn complete_pending_auth_claim(
             ),
             ClaimRelayDeviceCredential::None | ClaimRelayDeviceCredential::Prepared(_) => None,
         },
+        &account,
+        false,
     )?;
     KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
         .save(&completed.setup_run_token)
@@ -720,13 +722,39 @@ pub(in crate::control) fn complete_pending_auth_claim(
 /// backfill state (`snapshot_backfill_state.json`). An unwritable state file is
 /// a poisoned-state error for `"from"` decisions — proceeding without the
 /// cutoff would double-count the previous owner's history at org level.
+/// Also saves when `account` takes this Mac over from another one: a confirmed
+/// switch, or a different owner in the account file or the owner history.
 fn persist_claim_backfill_policy(
     policy: Option<&str>,
     cutoff_at: Option<&str>,
     user_id: &str,
     namespace: Option<String>,
+    account: &LocalAccountBinding,
+    switched: bool,
 ) -> Result<(), LocalApiError> {
     let support_dir = default_support_dir();
+    let id = |account: &LocalAccountBinding| {
+        let user = account.user.as_ref()?.id.clone();
+        let organization = account.organization.as_ref().map(|org| org.id.clone());
+        Some((user, organization.unwrap_or_default()))
+    };
+    if let Some(own) = id(account) {
+        let active = FileAccountStore::default().load().or_state_poisoned()?;
+        let known = FileOwnerSnapshotNamespaceStore::default()
+            .load()
+            .or_state_poisoned()?;
+        let known = known.into_iter().map(|row| row.key.owner);
+        let mut others = known
+            .map(|owner| (owner.user_id, owner.organization_id))
+            .chain(id(&active));
+        if switched || others.any(|other| other != own) {
+            let at = time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .or_state_poisoned()?;
+            crate::backfill::record_takeover(&support_dir, &format!("{}|{}", own.0, own.1), &at)
+                .or_state_poisoned()?;
+        }
+    }
     crate::backfill::apply_claim_backfill_policy_for_destination(
         &support_dir,
         policy,
@@ -947,6 +975,8 @@ fn install_staged_account_switch(
             .map(|(device, secret)| {
                 crate::snapshot_sync::snapshot_destination_namespace(device, secret, None)
             }),
+        &staged.new_account,
+        true,
     )?;
     KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
         .save(&staged.setup_run_token)
@@ -1735,6 +1765,8 @@ fn write_and_verify_pending_claim_commit(
             candidate_secret,
             pending_snapshot_alias(pending).as_ref(),
         )),
+        &claim.account,
+        false,
     )?;
     write_and_verify_active_device_credential(
         pending,

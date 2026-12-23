@@ -794,9 +794,9 @@ pub(super) fn run_for_device(
         crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &device_secret);
     let start_destination =
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
-    let history = worktrees
-        .history
-        .then(|| crate::backfill::load_backfill_state(support_dir));
+    let backfill = crate::backfill::load_backfill_state(support_dir);
+    let history = worktrees.history.then_some(&backfill);
+    let start = saved_start(&backfill, now);
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
@@ -901,14 +901,14 @@ pub(super) fn run_for_device(
             details_enabled,
             names_withheld: rules.names_withheld,
             labels_switched,
-            // Set by `Gate::begin_pass`.
-            account_since: None,
+            account_since: backfill.taken_over_at(),
+            start: start.map(|(_, first)| first),
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let cutoff = history
-            .as_ref()
-            .and_then(|state| history_cutoff(state, &namespace, snapshot_source));
+            .and_then(|state| history_cutoff(state, &namespace, snapshot_source))
+            .map(|since| start.map_or(since, |(at, _)| since.max(at)));
         let mut stats = run_source(&mut run, source, &roots, target, cutoff);
         clock.finish_source(&mut stats);
         reservation.source_finished(snapshot_source, &stats);
@@ -1374,6 +1374,24 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 // -------------------------------------------------------------------------
 // One run.
 // -------------------------------------------------------------------------
+
+/// Where this account starts, when another one used this Mac before and its
+/// history stays behind: the saved time and the first whole day after it. The
+/// day itself cannot be split. A start that was saved but cannot be read is
+/// `Day::MAX`, which no day reaches.
+pub(super) fn saved_start(
+    state: &crate::backfill::BackfillState,
+    now: OffsetDateTime,
+) -> Option<(Stamp, Day)> {
+    let saved = state.backfill_cutoff_at.as_deref();
+    if saved.is_none() && !state.prior_history_unverified {
+        return None;
+    }
+    let known = saved.and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
+    let at = known.unwrap_or(now).to_offset(time::UtcOffset::UTC);
+    let first = known.map_or(Day::MAX, |_| day_of(at.date()) + 1);
+    Some(((at.unix_timestamp(), at.nanosecond()), first))
+}
 
 pub(super) struct Run<'a> {
     pub(super) clock: &'a window_upload::PassClock,
@@ -1970,6 +1988,7 @@ pub(super) mod tests {
         static CUT_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FAIL_READ: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static CRASH_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
+        static AFTER_FIRST_SCOPE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static GROW: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
     }
 
@@ -1978,7 +1997,15 @@ pub(super) mod tests {
         CRASH_AFTER.with(|cell| cell.set(commits));
     }
 
+    /// Run `change` once, between the first scope's upload and the next scope.
+    pub(in super::super) fn set_after_first_scope(change: Box<dyn FnOnce()>) {
+        AFTER_FIRST_SCOPE.with(|cell| *cell.borrow_mut() = Some(change));
+    }
+
     pub(super) fn crash_now(committed: u64) -> bool {
+        if let Some(change) = AFTER_FIRST_SCOPE.with(|cell| cell.borrow_mut().take()) {
+            change();
+        }
         CRASH_AFTER.with(|cell| cell.get().is_some_and(|after| committed >= after))
     }
 

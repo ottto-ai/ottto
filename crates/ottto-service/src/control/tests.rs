@@ -16405,6 +16405,31 @@ pub(crate) fn owner_return_credential_for_test(
 }
 
 #[test]
+#[serial]
+/// [behaviour] Only another account taking this Mac over is saved, once.
+fn a_takeover_is_saved_when_another_account_signs_in() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let _env = relogin_env("takeover");
+    let mut taken = Vec::new();
+    for (n, user) in ["a", "a", "b", "b", "b", "a"].into_iter().enumerate() {
+        if n == 4 {
+            relogin_local_logout();
+        }
+        let device = relogin_device(&format!("takeover-{n}"), &["codex"]);
+        owner_return_credential_for_test(&device, &format!("takeover-secret-{n}"), user);
+        let state = crate::backfill::load_backfill_state(&default_support_dir());
+        assert_eq!(state.taken_over_at().is_some(), state.taken_over.is_some());
+        taken.push(state.taken_over);
+    }
+    let by = |n: usize| taken[n].as_ref().map(|(by, _)| by.as_str());
+    assert_eq!((by(0), by(1)), (None, None), "a first account, twice");
+    assert_eq!((by(2), by(5)), (Some("b|org"), Some("a|org")));
+    assert_eq!((&taken[3], &taken[4]), (&taken[2], &taken[2]));
+}
+
+#[test]
 /// [regress] Logout after either active write cannot publish a mixed
 /// namespace or alter already-recorded forward history before pending clear.
 fn owner_return_logout_preserves_history_at_promotion_failure_cuts() {

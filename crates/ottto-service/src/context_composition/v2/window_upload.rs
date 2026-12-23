@@ -138,7 +138,7 @@ pub(super) struct Gate {
     // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
-    /// Names of every day may go (`ALL_DAYS`), also those of late results.
+    /// Names and totals of every day may go, also the names of late results.
     #[serde(skip)]
     pub(super) names_all_days: bool,
 }
@@ -848,12 +848,17 @@ impl Gate {
         gate.restore_check(index);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
-            // `latest` keeps every account that counted here.
-            let mut accounts = gate.latest.keys();
-            target.account_since = accounts
-                .any(|account| !target.uploader.binding_current(account))
-                .then_some(gate.since_nanos.div_euclid(1_000_000_000));
-            gate.names_all_days = target.names_from() == Some(super::upload::ALL_DAYS);
+            // A start that cannot be read: the day after this counter first
+            // saw the account, or nothing.
+            if target.start == Some(super::aggregate::Day::MAX) && gate.since_nanos > 0 {
+                let since = OffsetDateTime::from_unix_timestamp_nanos(gate.since_nanos.into());
+                target.start = since
+                    .ok()
+                    .map(|at| super::aggregate::day_of(at.date()) + 1)
+                    .or(target.start);
+            }
+            gate.names_all_days =
+                target.start.is_none() && target.names_from() == Some(super::upload::ALL_DAYS);
         }
         Some(gate)
     }
@@ -862,6 +867,21 @@ impl Gate {
         self.era == pass.era
             && self.epoch == pass.epoch
             && self.current.destination == pass.current.destination
+    }
+
+    /// Post one changed-days upload, only while the account this pass began
+    /// under is still the signed-in one.
+    pub(super) fn admitted<T>(
+        &self,
+        run: &Run,
+        source: Source,
+        target: &mut UploadTarget,
+        post: impl FnOnce(&mut UploadTarget) -> T,
+    ) -> Option<T> {
+        let permitted = |saved: &InstallRecord, target: &UploadTarget| {
+            saved.gate.same_pass(self) && target.uploader.binding_current(&self.current.destination)
+        };
+        admit(run, source, target, permitted, post)
     }
 
     fn locked(run: &Run, source: Source) -> Option<(InstallRecord, File)> {
@@ -1995,6 +2015,33 @@ struct Sender<'a> {
     folders: Option<crate::snapshot_roots::folders::Page>,
 }
 
+/// Post while an account change waits: only if `permitted` still holds, read
+/// again under the lock such a change takes first.
+fn admit<T>(
+    run: &Run,
+    source: Source,
+    target: &mut UploadTarget,
+    permitted: impl FnOnce(&InstallRecord, &UploadTarget) -> bool,
+    post: impl FnOnce(&mut UploadTarget) -> T,
+) -> Option<T> {
+    let (saved, guard) = Gate::locked(run, source)?;
+    let path = admission_path(&run.state_dir).ok()?;
+    let (handle, false) = admission(&path).ok()? else {
+        return None;
+    };
+    let file = handle.file.try_lock().ok()?;
+    uninterrupted(|| file.lock_shared()).ok()?;
+    let _lease = UploadLease(file);
+    if !admission_current(&path, &handle).ok()? || !permitted(&saved, target) {
+        return None;
+    }
+    if run.roster.as_ref().is_some_and(|r| !r.current()) {
+        return None;
+    }
+    drop(guard);
+    Some(post(target))
+}
+
 impl Sender<'_> {
     // Visit all selected shards before retiring receipts or reserving a
     // revision. A damaged shard must never look like a removal.
@@ -2218,22 +2265,7 @@ impl Sender<'_> {
         target: &mut UploadTarget,
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
-        let (saved, guard) = Gate::locked(run, source)?;
-        let path = admission_path(&run.state_dir).ok()?;
-        let (handle, false) = admission(&path).ok()? else {
-            return None;
-        };
-        let file = handle.file.try_lock().ok()?;
-        uninterrupted(|| file.lock_shared()).ok()?;
-        let _lease = UploadLease(file);
-        if !admission_current(&path, &handle).ok()? || !self.permitted(&saved, target) {
-            return None;
-        }
-        if run.roster.as_ref().is_some_and(|r| !r.current()) {
-            return None;
-        }
-        drop(guard);
-        Some(post(target))
+        admit(run, source, target, |s, t| self.permitted(s, t), post)
     }
 
     fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {

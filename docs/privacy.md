@@ -374,8 +374,9 @@ file lists go by name once all their days qualify. Totals of other days, and
 all-time totals, go without names. The daemon then keeps a result's names only
 if it read the tool call in the same pass and both happened on the same UTC
 day. If the server does not say when labels were switched, the upload waits.
-When an account takes over the history another account counted on this Mac,
-those days go with their totals and without names.
+When an account takes over this Mac and its history from another account, the
+days up to the change go with their totals and without names. The Mac
+saves which account took over last, and when.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks
@@ -941,7 +942,10 @@ upload receipts all stay. Turning a source back on resumes from that kept state 
 continues forward: data uploaded before the source was turned off stays on the
 server, so nothing already sent is sent again. One exception: turning Claude off
 (or a grant that no longer names it) deletes the Claude Code memory inventory
-record at once.
+record at once. When another account starts on this Mac without its earlier
+history, the daily context composition upload sends that account only whole UTC
+days after the change. All-time totals then cover at most the last 30 of those
+days. Each of these uploads first checks that the account has not changed.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.

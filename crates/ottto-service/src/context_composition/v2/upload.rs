@@ -23,7 +23,9 @@ use super::aggregate::{
 };
 use super::checkpoint::{name_hash, read_json, write_json};
 use super::file::Source;
+use super::harvest::Run;
 use super::scope::{scope_file_stem, Scope};
+use super::window_upload::Gate;
 use super::{
     COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_STALENESS_SECS, UPLOAD_TOP_FILES,
     UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
@@ -80,9 +82,12 @@ pub(super) struct UploadTarget<'a> {
     pub(super) names_withheld: bool,
     /// Since when readable labels are on, as this pass's settings say.
     pub(super) labels_switched: LabelsSwitch,
-    /// Since when this account counts here, in unix seconds, when another one
-    /// did before (set by `Gate::begin_pass`): labels may have been off for it.
+    /// When this account took this Mac over from another one, in unix seconds:
+    /// labels may have been off for that one.
     pub(super) account_since: Option<i64>,
+    /// The first day that may go, when an earlier account's history stays
+    /// behind. Totals on this Mac keep every day.
+    pub(super) start: Option<Day>,
 }
 
 /// Names of every day may go, and so may the all-time rows, which hold no days.
@@ -273,7 +278,9 @@ pub(super) fn upload_scope(
     now: OffsetDateTime,
     window: Window,
 ) -> UploadResult {
-    upload_checked(state_dir, source, scope, target, now, window, None, None)
+    upload_checked(
+        state_dir, source, scope, target, now, window, None, None, None,
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "one upload's inputs")]
@@ -285,6 +292,7 @@ pub(super) fn upload_checked(
     now: OffsetDateTime,
     window: Window,
     roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    pass: Option<(&Run, &Gate)>,
     mut handed: Option<&mut super::scope::Handed>,
 ) -> UploadResult {
     let path = ack_path(state_dir, source, &scope.scope_id);
@@ -300,7 +308,7 @@ pub(super) fn upload_checked(
     };
     let mut disk = OnDisk::Prior;
     let result = upload_known(
-        scope, source, target, now, window, roster, &path, &mut prior, &mut disk,
+        scope, source, target, now, window, roster, pass, &path, &mut prior, &mut disk,
     );
     // The receipts as this upload leaves the file, for the same pass's send.
     let kept = match disk {
@@ -332,10 +340,15 @@ fn upload_known(
     now: OffsetDateTime,
     window: Window,
     roster: Option<&crate::snapshot_roots::confirmed::Scope>,
+    pass: Option<(&Run, &Gate)>,
     path: &Path,
     prior: &mut Option<UploadAck>,
     disk: &mut OnDisk,
 ) -> UploadResult {
+    let window = target.start.map_or(window, |first| window.starting(first));
+    if window.floor > window.today {
+        return UploadResult::only(UploadOutcome::Unchanged);
+    }
     let ack = prior
         .as_ref()
         .filter(|ack| ack.destination == target.destination);
@@ -360,6 +373,7 @@ fn upload_known(
         target.names_from(),
         target.details_enabled,
         target.names_withheld && target.names_from() != Some(ALL_DAYS),
+        target.start,
     );
     if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         if roster.is_some_and(|r| !r.current()) {
@@ -381,6 +395,23 @@ fn upload_known(
             ..UploadResult::only(UploadOutcome::Unchanged)
         };
     }
+    let mut settled = UploadAck {
+        windows: BTreeMap::new(),
+        details_enabled: target.details_enabled,
+        names_enabled: Some(target.policy.names()),
+        generation: scope.generation,
+        state_sha,
+        posted_at: now_secs,
+        destination: target.destination.to_string(),
+    };
+    if target.start.is_some() && !scope.agg.days.keys().any(|(day, _)| window.contains(*day)) {
+        // Not used since the start: settled until it is.
+        settled.windows = prior.take().unwrap_or_default().windows;
+        return UploadResult {
+            ack: save_kept(settled, path, disk),
+            ..UploadResult::only(UploadOutcome::Unchanged)
+        };
+    }
     let (request, dropped) = build_request(scope, source, target, now, window, acked_generation);
     let failed = UploadResult {
         outcome: UploadOutcome::Failed,
@@ -395,7 +426,14 @@ fn upload_known(
     if roster.is_some_and(|r| !r.current()) {
         return failed;
     }
-    let Ok(receipt) = target.uploader.upload(&payload) else {
+    // The account can change between two folders of one pass.
+    let sent = match pass {
+        Some((run, gate)) => gate.admitted(run, source, target, |target| {
+            target.uploader.upload(&payload).ok()
+        }),
+        None => Some(target.uploader.upload(&payload).ok()),
+    };
+    let Some(receipt) = sent.flatten() else {
         return failed;
     };
     let uploaded = UploadResult {
@@ -403,19 +441,11 @@ fn upload_known(
         receipt: Some(receipt),
         ..failed
     };
-    let ack = UploadAck {
-        windows: prior.take().unwrap_or_default().windows,
-        details_enabled: target.details_enabled,
-        names_enabled: Some(target.policy.names()),
-        generation: scope.generation,
-        state_sha,
-        posted_at: now_secs,
-        destination: target.destination.to_string(),
-    };
+    settled.windows = prior.take().unwrap_or_default().windows;
     // If this write fails the upload still landed; the next run sends the
     // same days again, which replaces them with the same values.
     UploadResult {
-        ack: save_kept(ack, path, disk),
+        ack: save_kept(settled, path, disk),
         ..uploaded
     }
 }
@@ -434,12 +464,13 @@ fn save_kept(mut ack: UploadAck, path: &Path, disk: &mut OnDisk) -> AckWrite {
 
 /// Hash of everything an upload is built from (not the commit generations),
 /// written straight into the hash. The same value as `sha256_hex` over the
-/// stored totals, the scope info and the first day sent by name.
+/// stored totals, the scope info, the first day sent by name and a start date.
 fn state_sha(
     scope: &Scope,
     names_from: Option<Day>,
     details_enabled: bool,
     files_withheld: bool,
+    start: Option<Day>,
 ) -> String {
     use sha2::{Digest, Sha256};
     struct Hashing(Sha256);
@@ -473,6 +504,9 @@ fn state_sha(
     }
     if files_withheld {
         hashing.0.update(b"\0top_files_withheld");
+    }
+    if let Some(first) = start {
+        hashing.0.update(format!("\0start {first}").as_bytes());
     }
     format!("{:x}", hashing.0.finalize())
 }
@@ -778,6 +812,17 @@ pub(super) fn build_request(
         (None, Some(label)) => (Some(label), Some("directory_name".to_string())),
         (None, None) => (None, None),
     };
+    // The all-time totals hold no days, so they cannot be limited to a start:
+    // the 30-day ones go in their place.
+    let recent_only = target.start.is_some();
+    let own_start = |mut rows: Vec<SessionRow>| {
+        if let Some(first) = target.start.map(ymd) {
+            for row in &mut rows {
+                row.started_at = row.started_at.take().filter(|at| *at >= first);
+            }
+        }
+        rows
+    };
     let (sessions, session_count_window, session_count_30d) = build_sessions(
         scope,
         window,
@@ -799,7 +844,7 @@ pub(super) fn build_request(
     let top_files = named(window).then(|| {
         // The server also requires each file's all-time values. Those cannot be
         // limited to the days with names, so they repeat the 30-day ones.
-        let recent_only = names_from != Some(ALL_DAYS);
+        let recent_only = recent_only || names_from != Some(ALL_DAYS);
         let days = Window {
             floor: if recent_only {
                 window.period_floor
@@ -810,7 +855,7 @@ pub(super) fn build_request(
         };
         build_files(scope, days, recent_only, &mut dropped)
     });
-    let top_files_withheld = withheld(window, false);
+    let top_files_withheld = withheld(window, recent_only);
     let (top_files_7d, top_files_withheld_7d, sessions_7d, session_count_7d) = if target
         .details_enabled
     {
@@ -830,13 +875,20 @@ pub(super) fn build_request(
         });
         let withheld = withheld(short_window, true);
         let (sessions, count, _) = build_sessions(scope, short_window, names_from, &mut dropped);
-        (files, withheld, Some(sessions), Some(count))
+        (files, withheld, Some(own_start(sessions)), Some(count))
     } else {
         (None, None, None, None)
     };
     let mut tools = Vec::new();
     if let Some(from) = names_from {
-        tools = build_tools(scope, window, from, "30d", from == ALL_DAYS, &mut dropped);
+        tools = build_tools(
+            scope,
+            window,
+            from,
+            "30d",
+            from == ALL_DAYS && !recent_only,
+            &mut dropped,
+        );
         if target.details_enabled {
             // Reuse bounded daily totals; no transcript or state-file reads.
             tools.extend(build_tools(
@@ -874,9 +926,9 @@ pub(super) fn build_request(
         daily_aggregates,
         top_files,
         top_files_withheld,
-        sessions,
+        sessions: own_start(sessions),
         kinds_version: 2,
-        parts: build_parts(scope, window, names_from, &mut dropped),
+        parts: build_parts(scope, window, names_from, recent_only, &mut dropped),
         tools,
         top_files_7d,
         top_files_withheld_7d,
@@ -884,8 +936,13 @@ pub(super) fn build_request(
         session_count_7d,
         session_count_window,
         session_count_30d,
-        retention_floor: ymd(window.floor),
-        history_reset_at: scope.history_reset_at.map(ymd),
+        // What the server may drop: age only, never a later first day.
+        retention_floor: ymd(Window::ending(window.today).floor),
+        history_reset_at: if recent_only {
+            Some(ymd(window.period_floor))
+        } else {
+            scope.history_reset_at.map(ymd)
+        },
         upload_mode: "changed_days",
     };
     (request, dropped)
@@ -895,6 +952,7 @@ fn build_parts(
     scope: &Scope,
     window: Window,
     names_from: Option<Day>,
+    recent_only: bool,
     dropped: &mut Dropped,
 ) -> Vec<PartRow> {
     let agg = &scope.agg;
@@ -909,9 +967,14 @@ fn build_parts(
             add_bucket(period.entry(slot).or_default(), bucket);
         }
     }
-    let mut rows = part_rows(&period, "30d", names_from.is_some(), dropped);
-    let all_days = names_from == Some(ALL_DAYS);
-    rows.extend(part_rows(&agg.all_parts, "all", all_days, dropped));
+    let named = names_from.is_some();
+    let mut rows = part_rows(&period, "30d", named, dropped);
+    let (all, named) = if recent_only {
+        (&period, named)
+    } else {
+        (&agg.all_parts, names_from == Some(ALL_DAYS))
+    };
+    rows.extend(part_rows(all, "all", named, dropped));
     rows
 }
 

@@ -138,6 +138,11 @@ pub struct BackfillState {
     /// unknown policy holds it (cross-org `full` move).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim_backfill_policy_full: bool,
+    /// The account that took this Mac over from another one, and when. Written
+    /// only then: a first account, or the same one signing in again, has none
+    /// or keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) taken_over: Option<(String, String)>,
     /// Set only by a well-formed protected-list read, including an empty list.
     /// Never automatically cleared by a claim, index rebuild or census.
     #[serde(default, skip_serializing_if = "ClaudeHistoryListIntent::is_absent")]
@@ -580,6 +585,29 @@ pub fn apply_claim_backfill_policy_for_destination(
             state.backfill_cutoff_destination_namespace = None;
         }
     })
+}
+
+/// Save when `account` takes this Mac over from another account. Signing in
+/// again with the account that already did changes nothing.
+pub(crate) fn record_takeover(state_dir: &Path, account: &str, at: &str) -> Result<()> {
+    update_backfill_state(state_dir, |state| {
+        if state
+            .taken_over
+            .as_ref()
+            .is_none_or(|(by, _)| by != account)
+        {
+            state.taken_over = Some((account.to_owned(), at.to_owned()));
+        }
+    })
+}
+
+impl BackfillState {
+    /// Unix seconds. A saved time that cannot be read is the last one there
+    /// is: no day counts as this account's own.
+    pub(crate) fn taken_over_at(&self) -> Option<i64> {
+        let (_, at) = self.taken_over.as_ref()?;
+        Some(parse_rfc3339(at).map_or(i64::MAX, time::OffsetDateTime::unix_timestamp))
+    }
 }
 
 /// StateMissing N2: a Claude census completed under the history gate clears
@@ -2043,7 +2071,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(BackfillState; completed_destination_replays, first_census_ends, first_read_tiers, completed_parser_versions, completed_replay_revisions, completed_destination_namespaces, last_completed_at, last_report, backfill_cutoff_at, backfill_cutoff_user_id, backfill_cutoff_destination_namespace, prior_history_unverified, claim_backfill_policy_full, claude_history_list_intent);
+crate::heap_layout_bound::fields!(BackfillState; completed_destination_replays, first_census_ends, first_read_tiers, completed_parser_versions, completed_replay_revisions, completed_destination_namespaces, last_completed_at, last_report, backfill_cutoff_at, backfill_cutoff_user_id, backfill_cutoff_destination_namespace, prior_history_unverified, claim_backfill_policy_full, taken_over, claude_history_list_intent);
 
 crate::heap_layout_bound::fields!(FirstReadTier; days, done, stopped, finished);
 

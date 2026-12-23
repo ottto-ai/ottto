@@ -15,30 +15,15 @@ const AFTER: &str = "cedar";
 struct Setting {
     on: bool,
     switched: LabelsSwitch,
-    account: &'static str,
     device: &'static str,
-    /// The server takes session days: their records name the accounts seen.
-    session_days: bool,
+    /// When it took this Mac over from another account.
+    taken_over: Option<i64>,
+    /// The first day that may go, when the history before it stays behind.
+    start: Option<Day>,
     payloads: Vec<Value>,
 }
 
 impl Uploader for Setting {
-    fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
-        if !self.session_days {
-            return Ok(Default::default());
-        }
-        Ok(window_upload::FetchedHint::from(
-            serde_json::from_value::<window_upload::Hint>(json!({
-                "destination":self.account,
-                "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                "labels_on_since":null, "folders":false
-            }))
-            .unwrap(),
-        ))
-    }
-    fn binding_current(&self, account: &str) -> bool {
-        account.is_empty() || account == self.account
-    }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         self.payloads.push(request.clone());
         Ok(UploadReceipt::default())
@@ -68,9 +53,9 @@ impl Folder {
             setting: Setting {
                 on: false,
                 switched: LabelsSwitch::Unknown,
-                account: "a",
                 device: "device-a",
-                session_days: false,
+                taken_over: None,
+                start: None,
                 payloads: Vec::new(),
             },
         }
@@ -104,6 +89,7 @@ impl Folder {
     fn pass(&mut self, n: i64) -> Option<Value> {
         let (env, now, on) = (&self.env, Self::day(n), self.setting.on);
         let (destination, labels_switched) = (self.setting.device, self.setting.switched);
+        let (account_since, start) = (self.setting.taken_over, self.setting.start);
         let sent = self.setting.payloads.len();
         let mut run = Run {
             clock: &env.clock,
@@ -134,7 +120,8 @@ impl Folder {
             details_enabled: true,
             names_withheld: true,
             labels_switched,
-            account_since: None,
+            account_since,
+            start,
         };
         run_source(&mut run, SOURCE, from_ref(&env.root), Some(target), None);
         let body = self.setting.payloads[sent..].last().cloned();
@@ -621,19 +608,15 @@ fn an_unknown_switch_time_waits_for_a_pass_that_knows() {
 #[test]
 fn days_of_an_earlier_account_go_without_names() {
     let mut folder = Folder::new("labels-forward-account");
-    folder.setting.session_days = true;
     (folder.setting.on, folder.setting.switched) = (true, LabelsSwitch::Never);
     folder.work(0, "s1", OFF);
-    // A first account keeps its names.
+    // A first account keeps its names, also on a new registration.
     assert!(folder.pass(0).unwrap().to_string().contains(OFF));
-
-    // It signs in again on a new registration: still the only one.
-    window_upload::tests::change_account(&folder.env.state);
     folder.setting.device = "device-a2";
     assert!(folder.pass(0).unwrap().to_string().contains(OFF));
 
-    window_upload::tests::change_account(&folder.env.state);
-    (folder.setting.account, folder.setting.device) = ("b", "device-b");
+    folder.setting.device = "device-b";
+    folder.setting.taken_over = Some(Folder::day(0).unix_timestamp());
     let brought = folder.pass(0).expect("the history comes along");
     assert_ne!(rows(&brought, "daily_aggregates").len(), 0);
     assert_ne!(brought["top_files_withheld"]["files"], 0);
@@ -641,15 +624,33 @@ fn days_of_an_earlier_account_go_without_names() {
         assert!(!brought.to_string().contains(word), "{word}");
     }
 
-    // The change is stamped by the real clock, which is ahead of these days.
-    let file = install_path(&folder.env.state, SOURCE.label());
-    let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
-    install["gate"]["since_nanos"] = json!(Folder::day(0).unix_timestamp_nanos() as i64);
-    checkpoint::write_json(&file, &install).unwrap();
     folder.work(1, "s2", AFTER);
     let own = folder.pass(1).unwrap().to_string();
     assert!(own.contains(AFTER) && own.contains(FOLDER));
     assert!(!own.contains(OFF));
+    folder.env.cleanup();
+}
+
+/// The history stays behind: a call the earlier account made does not name
+/// the result that arrives on a day of the next one.
+#[test]
+fn a_call_from_before_a_start_date_names_no_later_result() {
+    let mut folder = Folder::new("labels-forward-start");
+    (folder.setting.on, folder.setting.switched) = (true, LabelsSwitch::Never);
+    let (cwd, path) = (folder.env.cwd(), folder.env.root.join("p/s1.jsonl"));
+    let mut turn = claude_turn(&cwd, Folder::day(0).date(), 41);
+    turn[1]["message"]["content"][0]["name"] = json!(format!("mcp__{OFF}__lookup"));
+    let late = claude_turn(&cwd, Folder::day(2).date(), 41);
+    turn[2]["timestamp"] = late[2]["timestamp"].clone();
+    write_records(&path, &turn[..2]);
+    folder.pass(0);
+
+    folder.setting.device = "device-b";
+    folder.setting.start = Some(day_of(Folder::day(1).date()));
+    append_records(&path, &turn[2..]);
+    let body = folder.pass(2).expect("the result counts");
+    assert_ne!(rows(&body, "daily_aggregates").len(), 0);
+    assert!(!body.to_string().contains(OFF), "{body}");
     folder.env.cleanup();
 }
 

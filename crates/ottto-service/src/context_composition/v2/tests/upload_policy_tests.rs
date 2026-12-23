@@ -89,6 +89,7 @@ fn a_label_flip_alone_uploads_once_and_an_old_ack_stays_quiet() {
             names_withheld: false,
             labels_switched: crate::snapshot_client::LabelsSwitch::Never,
             account_since: None,
+            start: None,
         };
         upload_scope(&dir, Source::Claude, &scope, &mut target, now, window).outcome
     };
@@ -123,6 +124,7 @@ fn withheld_payload(scope: &Scope, names_withheld: bool, on: bool) -> Value {
         names_withheld,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
+        start: None,
     };
     let (request, _) = build_request(scope, Source::Claude, &target, now, window, 0);
     serde_json::to_value(&request).unwrap()
@@ -198,6 +200,7 @@ fn a_changed_roster_defers_a_saved_scope_without_an_ack() {
         names_withheld: false,
         labels_switched: crate::snapshot_client::LabelsSwitch::Never,
         account_since: None,
+        start: None,
     };
     confirmed::tests::change_roster(&dir, SnapshotSource::ClaudeCode);
     let result = super::super::upload::upload_checked(
@@ -208,6 +211,7 @@ fn a_changed_roster_defers_a_saved_scope_without_an_ack() {
         now,
         Window::ending(day_of(now.date())),
         Some(&roster),
+        None,
         None,
     );
     assert_eq!(result.outcome, UploadOutcome::Failed);
