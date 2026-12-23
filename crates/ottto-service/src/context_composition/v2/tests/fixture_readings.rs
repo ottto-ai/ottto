@@ -141,7 +141,6 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
             .unwrap();
         let contribution = reading.contributions.entry(1).or_default();
         let mut out = LineSink {
-            labels_since: None,
             sink: Sink {
                 base: &base,
                 agg: &mut reading.agg,

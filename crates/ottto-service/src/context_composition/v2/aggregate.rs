@@ -574,8 +574,10 @@ impl Sink<'_> {
 
     /// A tool result that may not be named: its session's tools are no longer
     /// complete, so the session names none.
-    pub(super) fn unnamed_tool(&mut self, session: &str) {
-        self.session_totals(session).tools = None;
+    pub(super) fn unnamed_tool(&mut self, day: Day, session: &str) {
+        if self.window.contains(day) {
+            self.session_totals(session).tools = None;
+        }
     }
 
     /// One tool result (or the image tokens of one) for the tools totals.

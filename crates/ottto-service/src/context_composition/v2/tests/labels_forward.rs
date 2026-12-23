@@ -1,6 +1,7 @@
 //! Readable labels apply forward in the changed-days upload: names are sent
 //! only for days after labels were turned on.
 use super::*;
+use crate::composition_kinds::Part;
 
 const SOURCE: Source = Source::Claude;
 const FOLDER: &str = "quiet-folder";
@@ -168,6 +169,8 @@ struct Bodies {
     after: Value,
     /// Day 8, seven full days after it.
     week: Value,
+    /// Day 31, thirty full days after it.
+    month: Value,
 }
 
 fn bodies(name: &str) -> Bodies {
@@ -183,6 +186,11 @@ fn bodies(name: &str) -> Bodies {
     let after = folder.pass(2).expect("the day after uploads");
     folder.work(8, "s4", AFTER);
     let week = folder.pass(8).expect("a week later uploads");
+    folder.work(30, "s5", AFTER);
+    let nearly = folder.pass(30).expect("29 full days later uploads");
+    assert!(nearly.get("top_files").is_none());
+    folder.work(31, "s6", AFTER);
+    let month = folder.pass(31).expect("30 full days later uploads");
 
     // Local totals keep every name, whatever the setting.
     let agg = folder.env.scope(SOURCE).agg;
@@ -200,7 +208,7 @@ fn bodies(name: &str) -> Bodies {
             assert!(!body.to_string().contains(word), "{word} in {body}");
         }
     }
-    for body in [&after, &week] {
+    for body in [&after, &week, &nearly, &month] {
         for word in [OFF, SWITCH] {
             assert!(!body.to_string().contains(word), "{word} in {body}");
         }
@@ -212,6 +220,7 @@ fn bodies(name: &str) -> Bodies {
         switch,
         after,
         week,
+        month,
     }
 }
 
@@ -263,8 +272,8 @@ fn tool_rows_name_only_days_after_labels_came_on() {
         .all(|row| row["window"] != "all"));
 }
 
-/// File names of the kept and 7-day lists. The totals of all files
-/// go instead until the whole list may be named.
+/// File names of the 30-day and 7-day lists. The totals of all files go
+/// instead until every day of the list may be named.
 #[test]
 fn file_rows_name_only_days_after_labels_came_on() {
     let bodies = bodies("labels-forward-files");
@@ -289,6 +298,18 @@ fn file_rows_name_only_days_after_labels_came_on() {
     assert!(bodies.week.get("top_files_withheld_7d").is_none());
     assert!(bodies.week.get("top_files").is_none());
     assert_eq!(bodies.week["top_files_withheld"]["files"], 3);
+    // All thirty days qualify: one row, and every value in it is a 30-day one.
+    assert!(bodies.month.get("top_files_withheld").is_none());
+    let month = rows(&bodies.month, "top_files");
+    assert_eq!(month.len(), 1);
+    assert_eq!(month[0]["relative_path_or_name"], format!("{AFTER}.md"));
+    assert_eq!(
+        (&month[0]["events"], &month[0]["session_count"]),
+        (&json!(5), &json!(5))
+    );
+    for field in ["events", "tokens_entered_est", "session_count"] {
+        assert_eq!(month[0][field], month[0][format!("{field}_30d")], "{field}");
+    }
 }
 
 /// Add-on server names of the 30-day and all-time part rows. Their
@@ -553,4 +574,83 @@ fn no_name_without_a_confirmed_labels_time() {
         }
     }
     folder.env.cleanup();
+}
+
+/// A result keeps its names only when its call was read in the same pass and
+/// made on the same day. Its totals never depend on that.
+fn a_result_is_named_with_its_call_only(source: Source) {
+    let start = Folder::day(0).date().midnight().assume_utc();
+    let hours = |n: i64| Some(start + time::Duration::hours(n));
+    for (case, call_at, result_at, two_passes, named) in [
+        ("together", hours(1), hours(2), false, true),
+        ("two passes", hours(1), hours(2), true, false),
+        ("over midnight", hours(-1), hours(1), false, false),
+        ("undated result", hours(1), None, false, false),
+        ("undated call", None, hours(2), false, false),
+    ] {
+        let env = Env::new(&format!("labels-forward-pair-{}", source.label()));
+        let cwd = env.cwd();
+        let (path, mut records) = match source {
+            Source::Claude => {
+                let mut records = claude_turn(&cwd, start.date(), 1);
+                records[1]["message"]["content"][0]["name"] =
+                    json!(format!("mcp__{AFTER}__lookup"));
+                (env.root.join("p/s1.jsonl"), records)
+            }
+            Source::Codex => (
+                env.root.join("2026/rollout-2026-10-22T00-00-00-s1.jsonl"),
+                vec![
+                    json!({"type":"session_meta","payload":{"id":"s1","cwd":cwd}}),
+                    json!({"type":"response_item","payload":{"type":"function_call",
+                        "name":"lookup","namespace":format!("mcp__{AFTER}__"),
+                        "call_id":"c1","arguments":"{}"}}),
+                    json!({"type":"response_item","payload":{"type":"function_call_output",
+                        "call_id":"c1","output":"several words of output"}}),
+                ],
+            ),
+        };
+        for (record, at) in records
+            .iter_mut()
+            .zip([call_at.or(hours(0)), call_at, result_at])
+        {
+            let record = record.as_object_mut().unwrap();
+            record.remove("timestamp");
+            if let Some(at) = at {
+                let at = at.format(&time::format_description::well_known::Rfc3339);
+                record.insert("timestamp".into(), json!(at.unwrap()));
+            }
+        }
+        if two_passes {
+            write_records(&path, &records[..2]);
+            env.run(source, Folder::day(0), None);
+            append_records(&path, &records[2..]);
+        } else {
+            write_records(&path, &records);
+        }
+        env.run(source, Folder::day(0), None);
+        let agg = env.scope(source).agg;
+        let stored = agg.all_tools.keys().any(|tool| tool.contains(AFTER))
+            || agg.all_parts.keys().any(|slot| slot.server.is_some());
+        assert_eq!(stored, named, "{source:?}, {case}");
+        let results = agg
+            .all_parts
+            .iter()
+            .filter(|(slot, _)| slot.part == Part::Addon);
+        assert_eq!(
+            results.map(|(_, b)| b.events).sum::<u64>(),
+            1,
+            "{source:?}, {case}"
+        );
+        env.cleanup();
+    }
+}
+
+#[test]
+fn a_claude_result_is_named_with_its_call_only() {
+    a_result_is_named_with_its_call_only(Source::Claude);
+}
+
+#[test]
+fn a_codex_result_is_named_with_its_call_only() {
+    a_result_is_named_with_its_call_only(Source::Codex);
 }

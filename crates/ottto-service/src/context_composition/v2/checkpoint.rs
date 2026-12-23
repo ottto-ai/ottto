@@ -670,8 +670,8 @@ fn status_unknown(status: &CallStatus) -> bool {
 pub(super) struct OpenCall {
     /// Permission for session-day names on the originating line only.
     pub(super) labels: bool,
-    /// The call's own time, unix seconds; known in the read that saw it.
-    pub(super) at: Option<i64>,
+    /// The day of the call's own line; known in the pass that read it.
+    pub(super) day: Option<Day>,
     pub(super) command: Option<Box<str>>,
     pub(super) skill: Option<Box<str>>,
     pub(super) view_type: Option<Box<str>>,
@@ -761,7 +761,7 @@ impl ParseState {
         id: Box<str>,
         class: CallClass,
         labels: bool,
-        at: Option<i64>,
+        day: Option<Day>,
     ) {
         let seq = self.call_seq;
         self.call_seq += 1;
@@ -769,7 +769,7 @@ impl ParseState {
             id,
             OpenCall {
                 labels,
-                at,
+                day,
                 command: None,
                 skill: None,
                 view_type: None,
@@ -1083,7 +1083,7 @@ impl StoredParse {
                 call.id.into(),
                 OpenCall {
                     labels: call.labels,
-                    at: None,
+                    day: None,
                     command: call.command,
                     skill: call.skill,
                     view_type: call.view_type,

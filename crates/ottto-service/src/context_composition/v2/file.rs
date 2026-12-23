@@ -102,9 +102,6 @@ pub(super) struct LineSink<'a> {
     /// Day for lines without a timestamp: the day they are read.
     pub(super) fallback_day: Day,
     pub(super) history_cutoff: Option<super::checkpoint::Stamp>,
-    /// Readable labels are on since then (`Gate::labels_boundary`): a line
-    /// that cannot show it came later is counted without a name.
-    pub(super) labels_since: Option<i64>,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
@@ -258,6 +255,13 @@ pub(super) fn result_key(
     key
 }
 
+/// Whether a result's names may be stored under its day: its call was made on
+/// that day too, and was read in this pass. Uploads name whole days only, so a
+/// name has to belong to the day it is stored under.
+pub(super) fn one_day(day: Day, ts: Option<i64>, call: Option<&OpenCall>) -> bool {
+    ts.is_some() && call.is_some_and(|call| call.day == Some(day))
+}
+
 impl LineSink<'_> {
     // Filter before either daily totals or session days consume this line.
     pub(super) fn before_import(&mut self, at: Option<time::OffsetDateTime>) -> bool {
@@ -292,17 +296,6 @@ impl LineSink<'_> {
         )
     }
 
-    fn may_name(&self, at: Option<i64>) -> bool {
-        self.labels_since
-            .is_none_or(|since| at.is_some_and(|at| at >= since))
-    }
-
-    /// Whether the call behind a result may be named too: it can be older
-    /// than the day its result counts on.
-    pub(super) fn may_name_call(&self, call: Option<&OpenCall>) -> bool {
-        call.is_none_or(|call| (call.at.is_none() && call.labels) || self.may_name(call.at))
-    }
-
     /// One tool call's result, split into the call's shares (`cells`, from
     /// `codex_cell`). Each share counts under its own kind, part and file;
     /// the tool totals count it under the add-on tool behind it, else the
@@ -323,7 +316,6 @@ impl LineSink<'_> {
         images: Images,
         named: bool,
     ) {
-        let named = named && self.may_name(ts);
         let slot = |kind, part, tool: &str| Slot::new(kind, part, if named { tool } else { "" });
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
@@ -366,7 +358,7 @@ impl LineSink<'_> {
             return;
         }
         if !named {
-            self.sink.unnamed_tool(&state.session);
+            self.sink.unnamed_tool(day, &state.session);
             return;
         }
         for (tool, tokens, kind, _) in tools {
@@ -427,7 +419,8 @@ impl LineSink<'_> {
         if !self.sink.window.contains(day) {
             return;
         }
-        if !self.may_name(ts) {
+        // Counted on the day it is read, which is not known to be its own.
+        if ts.is_none() {
             slot.server = None;
             file = None;
         }

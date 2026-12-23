@@ -59,7 +59,7 @@ fn names_off_omits_file_rows_and_keeps_the_same_body_otherwise() {
     let scope = scope_with_file();
     let on = super::details::payload(&scope, true, true);
     assert!(on.to_string().contains(FILE));
-    assert!(on.get("top_files").is_none());
+    assert!(on["top_files"].is_array());
     assert!(on["top_files_7d"].is_array());
 
     let off = super::details::payload(&scope, true, false);
@@ -176,11 +176,12 @@ fn top_files_withheld_sums_every_file_before_the_top_cut() {
     for key in ["top_files_withheld", "top_files_withheld_7d"] {
         assert!(withheld_payload(&scope, false, false).get(key).is_none());
     }
-    // With names on, the 7-day list goes by name. The kept list never does.
+    // Names or withheld totals, never both.
     let on = withheld_payload(&scope, true, true);
-    assert!(on.get("top_files_withheld_7d").is_none());
-    assert!(on["top_files_7d"].is_array());
-    assert_eq!(on["top_files_withheld"], off["top_files_withheld"]);
+    for list in ["top_files", "top_files_7d"] {
+        assert!(on[list].is_array());
+        assert!(on.get(list.replace("files", "files_withheld")).is_none());
+    }
 }
 
 #[test]

@@ -369,10 +369,11 @@ Daily context composition uploads name tools, MCP servers and files only for
 whole UTC days after readable labels were turned on and this Mac confirmed it.
 A folder's label goes only once a tool was used there on such a day, and a
 session's largest tool only when all its uploaded days qualify. The seven-day
-file list goes by name once all seven days qualify. Totals of other days, and
-all-time totals, go without names. If either time, or the time of a line or of
-the call behind it, is not known, its name does not go.
-Turning labels off and on again starts this over.
+and 30-day file lists go by name once all their days qualify. Totals of other
+days, and all-time totals, go without names. The daemon keeps a result's names
+only if it read the tool call in the same pass and both happened on the same UTC
+day. If a time is not known, the name does not go. Turning labels off and on
+again starts this over.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks

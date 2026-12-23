@@ -760,14 +760,11 @@ impl Gate {
     }
 
     /// The time `counter_labels` starts naming lines from, in unix seconds.
-    pub(super) fn labels_boundary(&self) -> Option<i64> {
+    fn labels_since(&self) -> Option<i64> {
         let since = self.current.labels_on_since?;
         let boundary = since.max(self.labels_confirmed_at?.into());
-        i64::try_from(boundary.div_euclid(1_000_000_000)).ok()
-    }
-
-    fn labels_since(&self) -> Option<i64> {
-        self.labels_boundary()
+        i64::try_from(boundary.div_euclid(1_000_000_000))
+            .ok()
             .filter(|_| self.active() && !self.clock_unreadable)
     }
 
@@ -1168,19 +1165,13 @@ impl Index {
     ) -> Result<()> {
         let gate = &self.gate;
         let records = &mut s.counts;
-        let mut labels_changed = false;
         for record in &mut *records {
-            labels_changed |= record.apply_labels(gate);
+            record.apply_labels(gate);
             if record.extra_other_loads > 0
                 && let Some(w) = &mut record.window
             {
                 let loads = std::mem::take(&mut record.extra_other_loads);
                 w.legacy_loads = Some(("other".into(), loads));
-            }
-        }
-        if labels_changed {
-            for call in s.open_calls.values_mut() {
-                call.labels = false;
             }
         }
         let forward = mode == Mode::Forward && gate.counting();

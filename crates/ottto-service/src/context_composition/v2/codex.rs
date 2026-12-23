@@ -19,7 +19,7 @@ use super::decode::{
     line_timestamp_ms, tokens_for_chars, BlockView, CodexLine, CodexPayload, ItemView, Joined, Raw,
     SessionMetaView,
 };
-use super::file::{result_key, tool_list, LineSink, Source};
+use super::file::{one_day, result_key, tool_list, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
@@ -345,7 +345,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     reply(w, ts_ms, model.as_deref()).reply_item(key, weight);
                 }
                 let id: Box<str> = call_id.as_ref().into();
-                state.open_call(id.clone(), class, labels, ts_secs);
+                state.open_call(id.clone(), class, labels, ts_secs.map(|_| day));
                 state.open_calls.get_mut(&id).unwrap().command = command;
                 state.last_call = Some(id);
             }
@@ -402,7 +402,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             }
             // A result can restrict the saved permission, never restore it.
             let labels = labels && call.as_ref().is_none_or(|call| call.labels);
-            let may_name = out.may_name_call(call.as_ref());
+            let may_name = one_day(day, ts_secs, call.as_ref());
             let (class, items, command, view_type) = match call {
                 Some(call) => (call.class, call.items, call.command, call.view_type),
                 // A result whose call is not in the file: the classifier's
@@ -535,7 +535,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         "mcp_tool_call_end" => {
             let call_id = payload.call_id.str();
             let call = call_id.and_then(|id| state.open_calls.get(id.as_ref()));
-            let may_name = out.may_name_call(call);
+            let may_name = one_day(day, ts_secs, call);
             let invocation = payload.invocation.value().unwrap_or_default();
             let result = payload.result.value();
             let meta = result.as_ref().and_then(|r| r.pointer("/Ok/_meta"));

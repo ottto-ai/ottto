@@ -487,6 +487,29 @@ pub(super) struct SessionTool {
     pub(super) tokens_entered_est: u64,
 }
 
+/// A file's 30-day totals. The server also requires the values without
+/// `_30d`, meant for all history; those cannot be split at the day names may
+/// be sent from, so they repeat the 30-day ones.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(super) struct FileRow {
+    #[serde(flatten)]
+    pub(super) totals: FileWindowRow,
+    pub(super) events_30d: u64,
+    pub(super) tokens_entered_est_30d: u64,
+    pub(super) session_count_30d: u64,
+}
+
+impl From<FileWindowRow> for FileRow {
+    fn from(totals: FileWindowRow) -> Self {
+        Self {
+            events_30d: totals.events,
+            tokens_entered_est_30d: totals.tokens_entered_est,
+            session_count_30d: totals.session_count,
+            totals,
+        }
+    }
+}
+
 /// A file's actual totals in the seven UTC calendar days ending at scan day.
 /// A subagent's transcript counts as its parent session.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -562,8 +585,9 @@ pub(super) struct RequestV2 {
     pub(super) collector_version: String,
     pub(super) counter_source: String,
     pub(super) daily_aggregates: Vec<DailyRow>,
-    /// Every kept file's totals. Its file rows (`top_files`) are never sent:
-    /// they also carry all-time values, which cannot be split at a day.
+    /// Omitted, not empty, while names are hidden: `[]` means measured empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) top_files: Option<Vec<FileRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) top_files_withheld: Option<TopFilesWithheld>,
     pub(super) sessions: Vec<SessionRow>,
@@ -748,15 +772,27 @@ pub(super) fn build_request(
         period_floor: window.floor.max(window.today - 6),
         today: window.today,
     };
+    // The server takes file names or withheld totals, not both: a list goes by
+    // name once every day it covers may be named.
+    let named = |window: Window| names_from.is_some_and(|from| from <= window.period_floor);
+    let withheld = |window: Window, recent_only: bool| {
+        (!named(window) && target.names_withheld)
+            .then(|| files_withheld(scope, window, recent_only))
+    };
+    let month = Window {
+        floor: window.period_floor,
+        ..window
+    };
+    let top_files = named(month).then(|| {
+        let rows = build_files(scope, month, &mut dropped).into_iter();
+        rows.map(FileRow::from).collect()
+    });
+    let top_files_withheld = withheld(window, false);
     let (top_files_7d, top_files_withheld_7d, sessions_7d, session_count_7d) = if target
         .details_enabled
     {
-        // The server takes file names or withheld totals, not both: names
-        // wait until all seven days may be named.
-        let named = names_from.is_some_and(|from| from <= short_window.period_floor);
-        let files = named.then(|| build_files(scope, short_window, &mut dropped));
-        let withheld =
-            (!named && target.names_withheld).then(|| files_withheld(scope, short_window, true));
+        let files = named(short_window).then(|| build_files(scope, short_window, &mut dropped));
+        let withheld = withheld(short_window, true);
         let (sessions, count, _) = build_sessions(scope, short_window, names_from, &mut dropped);
         (files, withheld, Some(sessions), Some(count))
     } else {
@@ -793,9 +829,8 @@ pub(super) fn build_request(
         collector_version: COLLECTOR_VERSION.to_string(),
         counter_source: COUNTER_SOURCE.to_string(),
         daily_aggregates,
-        top_files_withheld: target
-            .names_withheld
-            .then(|| files_withheld(scope, window, false)),
+        top_files,
+        top_files_withheld,
         sessions,
         kinds_version: 2,
         parts: build_parts(scope, window, names_from, &mut dropped),
@@ -936,7 +971,7 @@ fn build_tools(
     }
     let mut period_sessions: BTreeMap<&str, u64> = BTreeMap::new();
     for ((tool, _), last) in &agg.tool_sessions {
-        if (floor..=window.today).contains(last) {
+        if *last >= floor {
             *period_sessions.entry(tool).or_default() += 1;
         }
     }

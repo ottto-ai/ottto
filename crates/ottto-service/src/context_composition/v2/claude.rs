@@ -18,7 +18,7 @@ use super::decode::{
     tokens_for_chars, BlockView, ClaudeLine, Joined, MessageView, OutputDetailsView,
     PermissionView, Raw, Rendering, UsageView, Visible,
 };
-use super::file::{result_key, LineSink, Source};
+use super::file::{one_day, result_key, LineSink, Source};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
@@ -544,7 +544,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         if reply {
             state.skill_links.remove(id.as_ref());
         }
-        state.open_call(id.as_ref().into(), class, labels, ts_secs);
+        state.open_call(id.as_ref().into(), class, labels, ts_secs.map(|_| day));
         if reply
             && name == "Skill"
             && let Some(call) = state.open_calls.get_mut(id.as_ref())
@@ -596,7 +596,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         window || state.open_calls.get(*id).is_none_or(|c| c.skill.is_none())
                     })
                     .and_then(|id| state.open_calls.remove(id));
-                let may_name = out.may_name_call(open.as_ref());
+                let may_name = one_day(day, ts_secs, open.as_ref());
                 let (call, command, origin_labels, skill) = open
                     .map(|call| (call.class, call.command, call.labels, call.skill))
                     .unwrap_or_else(|| {

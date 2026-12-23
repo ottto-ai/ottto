@@ -123,7 +123,6 @@ impl Reading {
             }
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
-                labels_since: None,
                 replay_seed: None,
                 history_cutoff: None,
                 sink: Sink {
@@ -3151,6 +3150,11 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
     };
     scope.agg.days.insert((today, Kind::FilesRead), bucket);
     scope.agg.day_generation.insert(today, 1);
+    let used = aggregate::SessionTotals {
+        tools: Some([((today, "Read".into()), (Kind::FilesRead, 10))].into()),
+        ..Default::default()
+    };
+    scope.agg.sessions.insert("s1".into(), used);
     let payload = |policy: SnapshotUploadPolicy| {
         let mut capture = Capture::default();
         let target = UploadTarget {
