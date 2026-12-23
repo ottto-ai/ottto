@@ -214,15 +214,27 @@ impl TailSource for Claude {
 
     /// Request boundaries and marker order: response sequences rise by slot
     /// and stay below the file's response count, and every marker or
-    /// compaction position is at most that count.
+    /// compaction position is at most that count. An advisor part carries the
+    /// sequence of a response retained in an earlier slot, at any distance.
     fn facts(acc: &SnapshotAccumulator) -> Result<(), ReconstructCause> {
         let total = acc.claude_response_sequence;
         let mut next = 0;
-        for response in acc.claude_responses.values() {
+        let advisor = acc.claude_responses.advisor_slots();
+        let mut responses = Vec::new();
+        for (slot, response) in acc.claude_responses.values().enumerate() {
+            if advisor.get(slot).copied().unwrap_or(false) {
+                if responses.binary_search(&response.sequence).is_err() {
+                    return Err(ReconstructCause::Corrupt);
+                }
+                continue;
+            }
             if response.sequence < next || response.sequence >= total {
                 return Err(ReconstructCause::Corrupt);
             }
             next = response.sequence + 1;
+            if !advisor.is_empty() {
+                responses.push(response.sequence);
+            }
         }
         let markers_in_order = match acc.claude_org_markers.as_ref() {
             Some(markers) => markers.positions().all(|position| position <= total),

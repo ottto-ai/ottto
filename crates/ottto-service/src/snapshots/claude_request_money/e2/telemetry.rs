@@ -156,9 +156,31 @@ fn attach_one(
     };
     let tokens = ClaudeMoneyTokens::from_usage(&occurrence.usage);
     let requests = occurrence.usage.request_count;
-    if !fold.entity.take_estimated(estimated, &tokens, requests) {
+    // A reported cost is the whole request's: its advisor parts join
+    // the reported slot and are never priced a second time. Without one, the
+    // parts stay on their own model's estimated slot.
+    let parts = match row.cost_usd_micros {
+        Some(_) => fold.advisor_slots(occurrence, &estimated.2),
+        None => Some(Vec::new()),
+    };
+    let Some(parts) = parts else {
+        return false;
+    };
+    let taken = if parts.is_empty() {
+        fold.entity.take_estimated(estimated, &tokens, requests)
+    } else {
+        let mut slots = vec![(estimated.clone(), tokens, requests)];
+        slots.extend(parts);
+        fold.entity.take_estimated_all(&slots)
+    };
+    if !taken {
         return false;
     }
+    let tokens = ClaudeMoneyTokens::from_usage(&if row.cost_usd_micros.is_some() {
+        occurrence.usage_with_advisor()
+    } else {
+        occurrence.usage.clone()
+    });
     // Keep the existing wire bucket activity clock. Identity independently
     // folds own-request clocks after attachment; observer time never decides
     // the local current account.
@@ -333,8 +355,19 @@ pub(crate) fn place_request_identity(
     };
     let (key, origin, cost) = reported.unwrap_or((estimated, None, None));
     let slot = (key.clone(), origin, from);
-    let tokens = ClaudeMoneyTokens::from_usage(&occurrence.usage);
+    // A priced reported slot holds the whole request (attach moved its
+    // advisor parts in); otherwise each part keeps its own estimated slot.
+    let tokens = ClaudeMoneyTokens::from_usage(&if cost.is_some() {
+        occurrence.usage_with_advisor()
+    } else {
+        occurrence.usage.clone()
+    });
     let requests = occurrence.usage.request_count;
+    let parts = if cost.is_some() {
+        Some(Vec::new())
+    } else {
+        fold.advisor_slots(occurrence, &slot.2)
+    };
     let at = occurrence.timestamp.as_deref().and_then(rfc3339_unix_nanos);
     if slot.2 == to {
         if let Some(grain) = fold.entity.grains.get_mut(&slot) {
@@ -356,6 +389,26 @@ pub(crate) fn place_request_identity(
         return;
     };
     let unpriced = grain.unpriced;
+    let Some(parts) = parts else {
+        fold.entity
+            .fail_certificate(CertificateFailure::IdentityUsage);
+        return;
+    };
+    if !parts.is_empty() {
+        // No cost moves: the request's slot and its parts move, all or none.
+        let mut slots = vec![(slot, tokens, requests)];
+        slots.extend(parts);
+        if !fold.entity.take_estimated_all(&slots) {
+            fold.entity
+                .fail_certificate(CertificateFailure::IdentityUsage);
+            return;
+        }
+        for ((key, origin, _), tokens, requests) in slots {
+            fold.entity
+                .add(key, &tokens, requests, None, origin, at, to.clone());
+        }
+        return;
+    }
     if !fold.entity.take_estimated(&slot, &tokens, requests) {
         fold.entity
             .fail_certificate(CertificateFailure::IdentityUsage);
