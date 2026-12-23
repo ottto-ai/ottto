@@ -2,8 +2,11 @@
 //! a new sign-in, and nothing else changes.
 use super::*;
 
-fn waits(stats: &SourceStats) -> bool {
-    format!("{:?}", stats.windows).contains("uploads_start_lost")
+/// How many folders waited in a pass, and how many went through the upload
+/// step and were found unchanged.
+fn waits(stats: &SourceStats) -> (usize, u64) {
+    let waited = stats.windows.get("uploads_start_lost").copied();
+    (waited.unwrap_or(0), stats.upload_unchanged)
 }
 
 fn receipt(env: &Env, source: Source) -> upload::UploadAck {
@@ -13,33 +16,41 @@ fn receipt(env: &Env, source: Source) -> upload::UploadAck {
     ack.expect("the folder has a receipt")
 }
 
-/// One pass of "b" on day `n`: what it sent, and whether a folder waited.
-fn pass(handover: &Handover, n: i64) -> (Vec<Sent>, bool) {
+/// One pass of "b" on day `n` from `device`: what it sent, and `waits`.
+fn pass_from(handover: &Handover, n: i64, device: &str) -> (Vec<Sent>, (usize, u64)) {
     let mut pass = pass_for("b", &handover.signed_in);
-    let stats = run_pass(&handover.env, handover.source, n, "device-b", &mut pass);
+    let stats = run_pass(&handover.env, handover.source, n, device, &mut pass);
     (pass.sent, waits(&stats))
+}
+
+fn pass(handover: &Handover, n: i64) -> (Vec<Sent>, (usize, u64)) {
+    pass_from(handover, n, "device-b")
 }
 
 /// The saved sign-in state is gone completely, which reads like a first
 /// install. A folder uploaded under the start sends nothing more: not new
-/// work, not the unchanged folder, not the weekly refresh. Its receipt stays.
-/// A folder first used afterwards holds no earlier day and goes.
+/// work, not the unchanged folder, not the weekly refresh. Its receipt stays
+/// as it is. A folder first used afterwards holds no earlier day and goes.
 fn a_lost_start_sends_nothing_from_a_folder_it_covered(source: Source) {
     let handover = Handover::new("start-lost", source, Some(1));
     let env = &handover.env;
     append_records(&handover.path, &handover.work(2, AFTER));
     assert_eq!(pass(&handover, 2).0.len(), 1);
-    let before = receipt(env, source);
-    assert!(before.destination.starts_with("device-b|from "));
+    let before = serde_json::to_value(receipt(env, source)).unwrap();
+    assert!(before["destination"]
+        .as_str()
+        .is_some_and(|key| key.starts_with("device-b|from ")));
 
     fs::remove_file(crate::backfill::backfill_state_path(&env.state)).unwrap();
     append_records(&handover.path, &handover.work(3, AFTER));
-    for n in [3, 3, 12] {
-        let (sent, waited) = pass(&handover, n);
+    // Read in the pass and held at the upload; then not read, and held before
+    // it is loaded; then the weekly refresh, seven days after the receipt.
+    for (n, waited) in [(3, (1, 1)), (3, (1, 0)), (9, (1, 0))] {
+        let (sent, counted) = pass(&handover, n);
         assert!(sent.is_empty(), "day {n}: {}", sent[0].body);
-        assert!(waited, "day {n}");
+        assert_eq!(counted, waited, "day {n}");
     }
-    assert_eq!(receipt(env, source).destination, before.destination);
+    assert_eq!(serde_json::to_value(receipt(env, source)).unwrap(), before);
 
     let other = env.workspace.with_file_name("other");
     fs::create_dir_all(&other).unwrap();
@@ -48,32 +59,43 @@ fn a_lost_start_sends_nothing_from_a_folder_it_covered(source: Source) {
         &transcript(env, source, "second"),
         &work(source, &other, 12, AGAIN),
     );
-    let (sent, waited) = pass(&handover, 12);
+    let (sent, counted) = pass(&handover, 12);
     assert_eq!(sent.len(), 1);
     assert_eq!(has(&sent[0].body, 12, AGAIN), (true, true));
     assert!(!sent[0].body.to_string().contains(BEFORE));
-    assert!(waited, "the first folder still waits");
+    assert_eq!(counted.0, 1, "the first folder still waits");
 
-    // Signing in again with a new start: the folder goes on from that day.
-    handover.sign_in("b", Some(12));
-    append_records(&handover.path, &handover.work(13, AFTER));
-    let (sent, waited) = pass(&handover, 13);
-    assert!(!waited);
-    assert_eq!(sent.len(), 1);
-    assert!(has(&sent[0].body, 13, AFTER).0);
-    for n in [0, 1, 2, 3] {
-        assert!(!has(&sent[0].body, n, BEFORE).0, "day {n}");
-    }
-    assert!(!sent[0].body.to_string().contains(BEFORE));
-
-    // Signing in and bringing the history along: every kept day goes.
+    // The saved state put back from an older copy that says "bring the
+    // history", with the same connection: nothing saved beside the receipt
+    // opens the hold.
     let brought = crate::backfill::BackfillState {
         claim_backfill_policy_full: true,
         ..Default::default()
     };
     crate::backfill::save_backfill_state(&env.state, &brought).unwrap();
-    let (sent, waited) = pass(&handover, 13);
-    assert!(!waited);
+    let (sent, counted) = pass(&handover, 12);
+    assert!(sent.is_empty(), "{}", sent[0].body);
+    assert_eq!(counted.0, 1);
+
+    // A new sign-in uploads to a destination of its own. Starting fresh, the
+    // folder goes on from the new start.
+    handover.sign_in("b", Some(12));
+    append_records(&handover.path, &handover.work(13, AFTER));
+    let (sent, counted) = pass_from(&handover, 13, "device-c");
+    assert_eq!(counted.0, 0);
+    assert!(sent.iter().any(|sent| has(&sent.body, 13, AFTER).0));
+    for sent in &sent {
+        for n in [0, 1, 2, 3] {
+            assert!(!has(&sent.body, n, BEFORE).0, "day {n}");
+        }
+        assert!(!sent.body.to_string().contains(BEFORE));
+    }
+
+    // Bringing the history along, again on its own destination: every kept
+    // day goes.
+    crate::backfill::save_backfill_state(&env.state, &brought).unwrap();
+    let (sent, counted) = pass_from(&handover, 13, "device-d");
+    assert_eq!(counted.0, 0);
     assert!(sent
         .iter()
         .any(|sent| has(&sent.body, 0, BEFORE) == (true, true)));
@@ -95,16 +117,16 @@ fn a_start_lost_in_a_rebuild_sends_nothing_either(source: Source) {
     .unwrap();
     append_records(&handover.path, &handover.work(3, AFTER));
     // Unclear: no day is reached, and nothing is counted as waiting yet.
-    let (sent, waited) = pass(&handover, 3);
-    assert_eq!((sent.len(), waited), (0, false));
+    let (sent, counted) = pass(&handover, 3);
+    assert_eq!((sent.len(), counted.0), (0, 0));
 
     crate::backfill::clear_prior_history_unverified(&env.state).unwrap();
     let rebuilt = crate::backfill::load_backfill_state(&env.state);
     assert_eq!(harvest::saved_start(&rebuilt, Some("b")), None);
-    for n in [3, 12] {
-        let (sent, waited) = pass(&handover, n);
+    for n in [3, 9] {
+        let (sent, counted) = pass(&handover, n);
         assert!(sent.is_empty(), "day {n}: {}", sent[0].body);
-        assert!(waited, "day {n}");
+        assert_eq!(counted.0, 1, "day {n}");
     }
     handover.env.cleanup();
 }
@@ -113,13 +135,13 @@ fn a_start_lost_in_a_rebuild_sends_nothing_either(source: Source) {
 /// name no start, and those of the account before it are for another device.
 fn an_account_without_a_start_never_waits(source: Source) {
     let handover = Handover::new("start-none", source, None);
-    let (sent, waited) = pass(&handover, 1);
+    let (sent, counted) = pass(&handover, 1);
     assert_eq!(sent.len(), 1);
     assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
-    assert!(!waited);
+    assert_eq!(counted.0, 0);
     append_records(&handover.path, &handover.work(2, AFTER));
-    let (sent, waited) = pass(&handover, 2);
-    assert_eq!((sent.len(), waited), (1, false));
+    let (sent, counted) = pass(&handover, 2);
+    assert_eq!((sent.len(), counted.0), (1, 0));
     handover.env.cleanup();
 }
 

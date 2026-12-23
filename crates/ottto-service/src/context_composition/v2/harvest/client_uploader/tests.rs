@@ -36,7 +36,6 @@ fn composition_reply(body: &'static str) -> (UploadResult, bool) {
         details_enabled: false,
         names_withheld: false,
         start: None,
-        history_brought: false,
     };
     let result = upload_scope(
         &state,

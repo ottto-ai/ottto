@@ -133,7 +133,6 @@ fn run_pass(
         details_enabled: true,
         names_withheld: true,
         start,
-        history_brought: saved.claim_backfill_policy_full,
     };
     let snapshots = match source {
         Source::Claude => crate::snapshots::SnapshotSource::ClaudeCode,

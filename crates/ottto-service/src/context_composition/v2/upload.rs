@@ -82,8 +82,6 @@ pub(super) struct UploadTarget<'a> {
     /// The first day that may go, when an earlier account's history stays
     /// behind. Totals on this Mac keep every day.
     pub(super) start: Option<Day>,
-    /// The last sign-in was told to bring this Mac's earlier history along.
-    pub(super) history_brought: bool,
 }
 
 impl UploadTarget<'_> {
@@ -97,15 +95,17 @@ impl UploadTarget<'_> {
     }
 
     /// A start was saved for this destination, as a folder's receipt shows,
-    /// and is no longer: the saved sign-in state was lost and rebuilt. Which
-    /// days are this account's own is then not known, so the folder waits for
-    /// a new sign-in. A sign-in that brings the history along has no start.
+    /// and is no longer: the saved sign-in state was lost, rebuilt or put
+    /// back from an older copy. Which days are this account's own is then not
+    /// known, so the folder waits for a new sign-in, which uploads to a
+    /// destination of its own. Nothing saved beside the receipt is trusted to
+    /// say otherwise.
     pub(super) fn start_lost(&self, receipt: Option<&UploadAck>) -> bool {
         let from_a_start = |ack: &UploadAck| {
             let rest = ack.destination.strip_prefix(self.destination);
             rest.is_some_and(|rest| rest.starts_with("|from "))
         };
-        self.start.is_none() && !self.history_brought && receipt.is_some_and(from_a_start)
+        self.start.is_none() && receipt.is_some_and(from_a_start)
     }
 
     /// Whether this upload replaces its file rows with withheld totals.

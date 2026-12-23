@@ -903,7 +903,6 @@ pub(super) fn run_for_device(
             details_enabled,
             names_withheld: rules.names_withheld,
             start,
-            history_brought: backfill.claim_backfill_policy_full,
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
