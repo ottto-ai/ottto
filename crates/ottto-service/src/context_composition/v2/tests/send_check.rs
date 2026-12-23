@@ -699,3 +699,5 @@ fn claude_starts_again_when_switched_back() {
 fn codex_starts_again_when_switched_back() {
     starts_again_when_switched_back(Source::Codex);
 }
+
+mod counts;

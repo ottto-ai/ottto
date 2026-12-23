@@ -273,6 +273,7 @@ pub(super) fn run_source_inner(
     let started = Instant::now();
     let cpu_started = thread_cpu_micros();
     let mut stats = SourceStats::default();
+    stats.upload_start = target.as_ref().and_then(|target| target.start);
     let today = day_of(run.now.date());
     let window = Window::ending(today);
     let now_secs = run.now.unix_timestamp();
@@ -1664,6 +1665,8 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
         UploadOutcome::Unchanged => stats.upload_unchanged += 1,
         UploadOutcome::Failed => stats.upload_failed += 1,
     }
+    // An unclear start leaves every folder out: the pass says that once.
+    stats.upload_left_no_day += u64::from(result.left_no_day && stats.start_day().is_some());
     stats.upload_dropped_non_v2 += result.dropped_non_v2;
     stats.upload_dropped_unsafe += result.dropped_unsafe;
 }
