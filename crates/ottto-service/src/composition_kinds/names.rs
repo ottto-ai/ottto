@@ -223,13 +223,14 @@ pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {
 const CONNECTOR_SENTENCE_SINCE: [u64; 3] = [2, 1, 341];
 
 /// Whether a line logged by `version` can name a claude.ai connector: three
-/// plain numbers, at or after the first version that writes the sentence.
-/// Anything else names nothing.
+/// numbers of digits only, at or after the first version that writes the
+/// sentence. Anything else names nothing.
 pub(crate) fn names_connectors(version: &str) -> bool {
     let mut numbers = [0u64; 3];
     let mut parts = version.split('.');
     for number in &mut numbers {
-        let Some(Ok(part)) = parts.next().map(str::parse::<u64>) else {
+        let digits = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let Some(Ok(part)) = parts.next().filter(digits).map(str::parse::<u64>) else {
             return false;
         };
         *number = part;

@@ -18,8 +18,9 @@
 //! is one more read of one request's lines per start.
 //!
 //! A claude.ai connector is logged by id. Its parts hold the id until the
-//! walk ends and take a name only when the request's own text opens the
-//! connector's block as the app wrote it; the id never leaves the walk
+//! walk ends. Each place where the request's own text opens the connector's
+//! block as the app wrote it settles the name from the very line that text
+//! is cut by (`Walk::settle`); the id never leaves the walk
 //! (`Walk::name_connectors`).
 
 use super::super::decode::{decode_view, Raw, ToolView};
@@ -412,7 +413,8 @@ impl Starts {
             path,
             parts: Parts::default(),
             labels: false,
-            updates: Vec::new(),
+            shown: Vec::new(),
+            servers: BTreeMap::new(),
         };
         walk.request(&self.shapes)?;
         walk.name_connectors();
@@ -481,9 +483,12 @@ struct Walk<'w, R, P> {
     parts: Parts,
     /// Every line that names something here was read with consent.
     labels: bool,
-    /// The fields of the instruction updates this request's text was cut by,
-    /// from lines that may name a connector.
-    updates: Vec<String>,
+    /// The connector ids whose blocks the text being cut opened; `fields`
+    /// settles them against the line that text is cut by.
+    shown: Vec<Box<str>>,
+    /// What each connector this request shows is called. No name once any
+    /// place that shows it gives none or another.
+    servers: BTreeMap<Box<str>, Option<Box<str>>>,
 }
 
 impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_, R, P> {
@@ -563,6 +568,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                             None => loaded_name(raw, true),
                         });
                     }
+                    Kind::ServerInstructions => {
+                        let id = name.as_deref().filter(|name| crate::hex::is_uuid(name));
+                        self.shown.extend(id.map(Box::<str>::from));
+                    }
                     _ => {}
                 }
             }
@@ -633,12 +642,11 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     /// Give each claude.ai connector its name, or none, and drop its id.
     /// Every part passes here before it leaves the walk.
     ///
-    /// A connector is named only when this request's own text opens its
-    /// block as the app wrote it (an instructions part was cut for its id)
-    /// and the updates that text was cut by give the id one name. Its listed
-    /// tools and its loaded tools then go by that name too. Anything else
-    /// leaves the rows without a name and a loaded tool as the rows of its
-    /// calls have it.
+    /// A connector has a name only when every place of this request that
+    /// shows its block settled the same one (`settle`). Its listed tools and
+    /// its loaded tools then go by that name too. Anything else leaves the
+    /// rows without a name and a loaded tool as the rows of its calls have
+    /// it.
     fn name_connectors(&mut self) {
         let held = |key: &Key| match key {
             Key::Start(_, Kind::ServerListed | Kind::ServerInstructions, Some(name)) => {
@@ -650,15 +658,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         if !self.parts.0.iter().any(|(key, _)| held(key)) {
             return;
         }
-        let opened: BTreeSet<&str> = (self.parts.0.iter())
-            .filter_map(|(key, _)| match key {
-                Key::Start(_, Kind::ServerInstructions, Some(id)) if crate::hex::is_uuid(id) => {
-                    Some(&**id)
-                }
-                _ => None,
-            })
-            .collect();
-        let servers = self.logged_servers(&opened);
+        let servers = std::mem::take(&mut self.servers);
         let named = |id: &str| servers.get(id).cloned().flatten();
         let parts = std::mem::take(&mut self.parts);
         for (key, weight) in parts.0 {
@@ -683,30 +683,35 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         }
     }
 
-    /// The one name each opened connector has in this request's updates. An
-    /// entry that fails the naming rule, or two that differ, leave none.
-    fn logged_servers(&self, opened: &BTreeSet<&str>) -> BTreeMap<Box<str>, Option<Box<str>>> {
-        let mut servers = BTreeMap::new();
-        for raw in &self.updates {
-            let Ok(fields) = serde_json::from_str::<Value>(raw) else {
-                continue;
-            };
-            let ids = fields["addedNames"].as_array().into_iter().flatten();
-            for (index, id) in ids.enumerate() {
-                let Some(id) = id.as_str().filter(|id| opened.contains(id)) else {
-                    continue;
-                };
-                let entry = |field: &str| fields[field][index].as_str().unwrap_or("");
-                let name =
-                    names::connector_server(id, entry("addedBlocks"), entry(SERVER_INSTRUCTIONS));
-                let known: &mut Option<Box<str>> =
-                    servers.entry(Box::from(id)).or_insert_with(|| name.clone());
-                if *known != name {
-                    *known = None;
-                }
+    /// Settle what the connectors the last cut text showed are called, from
+    /// the fields `raw` of the line that text was cut by. The line must be
+    /// one that can name (`can_name`), and every entry it has for the id
+    /// must give the same name (`names::connector_server`). Anything else,
+    /// or an earlier place of this request that settled otherwise, leaves
+    /// the id without a name.
+    fn settle(&mut self, raw: &str, can_name: bool) {
+        let shown = std::mem::take(&mut self.shown);
+        if shown.is_empty() {
+            return;
+        }
+        let fields = can_name.then(|| serde_json::from_str::<Value>(raw).ok());
+        let fields = fields.flatten().unwrap_or_default();
+        for id in shown {
+            let logged = fields["addedNames"].as_array().into_iter().flatten();
+            let mut given = logged
+                .enumerate()
+                .filter(|(_, logged)| logged.as_str() == Some(&*id))
+                .map(|(index, _)| {
+                    let entry = |field: &str| fields[field][index].as_str().unwrap_or("");
+                    names::connector_server(&id, entry("addedBlocks"), entry(SERVER_INSTRUCTIONS))
+                });
+            let first = given.next().flatten();
+            let name = first.filter(|name| given.all(|other| other.as_ref() == Some(name)));
+            let known = self.servers.entry(id).or_insert_with(|| name.clone());
+            if *known != name {
+                *known = None;
             }
         }
-        servers
     }
 
     fn message(&mut self, message: Raw) -> Option<()> {
@@ -894,6 +899,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     fn fields(&mut self, att: Att, at: Option<At>, text: &str) -> Option<()> {
         let line;
         let owned: Option<String>;
+        let mut can_name = false;
         let raw = match at {
             Some(at) => {
                 line = self.line(at)?;
@@ -901,18 +907,11 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 if view.kind.str()? != "attachment" {
                     return None;
                 }
-                let raw = view.attachment.text()?;
-                // Only a client that writes the naming sentence, and only
-                // where names are allowed, can name a connector.
+                // Only a client that writes the naming sentence can name a
+                // connector.
                 let version = view.version.str();
-                if att == Att::Notes
-                    && self.labels
-                    && version.is_some_and(|version| names::names_connectors(&version))
-                    && !self.updates.iter().any(|seen| seen == raw)
-                {
-                    self.updates.push(raw.to_owned());
-                }
-                raw
+                can_name = version.is_some_and(|version| names::names_connectors(&version));
+                view.attachment.text()?
             }
             None => "null",
         };
@@ -920,6 +919,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             Att::Instructions | Att::Nested => (raw, text),
             _ => (text, raw),
         };
+        self.shown.clear();
         self.cached(att as u8, names, other, |walk| {
             let fields = serde_json::from_str(raw).ok()?;
             match att {
@@ -931,7 +931,9 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 Att::Notes => walk.notes(text, &fields),
                 Att::Skills | Att::Agents | Att::Listed => walk.list(att, text, &fields),
             }
-        })
+        })?;
+        self.settle(raw, can_name);
+        Some(())
     }
 
     /// Each file's content where it occurs, in order; labels and wrappers
@@ -1102,9 +1104,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             let block = added.iter().find(|(_, known)| *known == name);
             let labels = self.labels && block.is_some();
             let name = if crate::hex::is_uuid(name) {
-                let opens = block
-                    .zip(text.get(at..end))
-                    .is_some_and(|((block, _), span)| opens_as(span, block));
+                let opens = block.is_some_and(|(block, _)| opens_as(text, at, end, block));
                 (labels && opens).then(|| name.into())
             } else {
                 checked_name(name, labels)
@@ -1239,14 +1239,30 @@ fn by_id(raw_tool: &str) -> Option<(&str, &str)> {
     split_mcp_name(raw_tool).filter(|(id, _)| crate::hex::is_uuid(id))
 }
 
-/// Whether `span` opens as `block` does: its heading and the line after it,
-/// where the app names the connector.
-fn opens_as(span: &str, block: &str) -> bool {
+/// Whether `text[at..end]` opens as `block` does: from the start of a line,
+/// the block's heading and the whole line after it, where the app names the
+/// connector.
+fn opens_as(text: &str, at: usize, end: usize, block: &str) -> bool {
     let mut lines = block.split_inclusive('\n');
-    match (lines.next(), lines.next()) {
-        (Some(heading), Some(named)) => span.starts_with(&block[..heading.len() + named.len()]),
-        _ => false,
-    }
+    let (Some(heading), Some(named)) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    let opening = &block[..heading.len() + named.len()];
+    let Some(after) = text
+        .get(at..end)
+        .and_then(|span| span.strip_prefix(opening))
+    else {
+        return false;
+    };
+    // A short block ends with its line: the text's line must end there too.
+    let rest = if after.is_empty() {
+        text.get(end..).unwrap_or("")
+    } else {
+        after
+    };
+    let whole_line = named.ends_with('\n') || rest.is_empty() || rest.starts_with('\n');
+    let line_start = at == 0 || text.as_bytes().get(at - 1) == Some(&b'\n');
+    line_start && whole_line
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {

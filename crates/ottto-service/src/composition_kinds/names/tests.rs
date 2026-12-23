@@ -193,6 +193,10 @@ fn only_a_client_that_writes_the_sentence_names_a_connector() {
         "v2.1.341",
         " 2.1.341",
         "2.1.-1",
+        "2.1.+341",
+        "+2.1.341",
+        "2..341",
+        "2.1.341.",
     ] {
         assert!(!names_connectors(version), "{version}");
     }

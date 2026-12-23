@@ -1145,17 +1145,20 @@ saved. A checkout that appears while a scan runs is seen by the next one.
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session
 gives it (`claude_ai_<Name>`, one `_` for each run of other characters) only
-when the request's own text opens the connector's block as the app wrote it
-and the instruction update that text is cut by names the id: the entry at
-the id's position opens with the id's heading and then the app's own
-sentence with the name, and the line's other copy of the block agrees
-(`names::connector_server`). A client older than that sentence names nothing
+when the request's own text opens the connector's block as the app wrote it,
+from a line start and to the end of the naming line, and the instruction
+update that very text is cut by names the id: every entry the line has for
+the id opens with the id's heading and then the app's own sentence with the
+name, and the line's other copy of the block agrees
+(`names::connector_server`). The name is settled at that place, from that
+line (`Walk::settle`). A client older than the sentence settles no name
 (`names::names_connectors`), because there the same words would be the
-connector's own. Only the update lines the request's text is cut by count,
-and they are read once, with the rest of the start. An update from an
-earlier start or another file is not used, two that disagree name nothing,
-and the id is neither saved nor sent: the parts hold it only until the walk
-ends, where every one takes its name or none (`Walk::name_connectors`).
+connector's own. An id that two places of one request settle differently, or
+that any place settles without a name, has none. An update the request does
+not show, an earlier start and another file are never used, and the lines
+are read once, with the rest of the start. The id is neither saved nor
+sent: the parts hold it only until the walk ends, where every one takes its
+name or none (`Walk::name_connectors`).
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

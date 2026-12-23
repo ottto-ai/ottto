@@ -801,14 +801,15 @@ fn a_listed_row_goes_by_the_name_it_carries() {
 }
 
 /// [privacy] A claude.ai connector is logged by id. Where the request's own
-/// text opens the connector's block as the app wrote it, and the update that
-/// text was cut by gives the id one name, its parts take the name a terminal
-/// session gives that server: its listed tools, its instructions and its
-/// loaded tools. An older client, an entry that is not the app's block for
-/// its id, a prompt that differs from the line, two updates that disagree or
-/// a line that may not be named name nothing. All starts here share one
-/// pass, so a remembered cut never carries a name from one start into
-/// another. No id is saved or leaves as a name.
+/// text opens the connector's block as the app wrote it, from a line start
+/// and to the end of the naming line, and the update that very text is cut
+/// by names the id, its parts take the name a terminal session gives that
+/// server: its listed tools, its instructions and its loaded tools. An older
+/// client, an entry that is not the app's block for its id, a prompt that
+/// differs from the line, two places that disagree or a line that may not be
+/// named name nothing. All starts here share one pass, so a remembered cut
+/// never carries a name from one start into another. No id is saved or
+/// leaves as a name.
 #[test]
 fn connectors_take_the_name_their_own_start_logged() {
     const A: &str = "11111111-2222-4333-8444-555555555555";
@@ -923,12 +924,19 @@ fn connectors_take_the_name_their_own_start_logged() {
         file.feed(&[listed.clone(), logged(update(blocks), "update")]);
         assert_eq!(start(&mut file, "1", shown, &[], true), expect(None, b));
     }
-    // The prompt must open the block as the line has it.
+    // The prompt must open the block as the line has it,
     let renamed = update([mail, calendar]);
     assert_eq!(
         one(logged(renamed.clone(), "update"), true),
         expect(None, b)
     );
+    // from the start of a line and to the end of the naming line.
+    for first in [format!("Note: {slack}"), format!("{slack} And more.")] {
+        let shown: &str = &prompt_of(&[first.as_str(), calendar]);
+        let mut file = file(shown, &[]);
+        file.feed(&[listed.clone(), logged(good.clone(), "update")]);
+        assert_eq!(start(&mut file, "1", shown, &[], true), expect(None, b));
+    }
     // The line's other field must be the block without its heading.
     let edited = |field: &str, value: Value| {
         let mut fields = good.clone();
@@ -960,6 +968,10 @@ fn connectors_take_the_name_their_own_start_logged() {
     let mut agreed = expect(a, b);
     agreed.push("ServerInstructions claude_ai_Slack".to_string());
     assert_eq!(two(logged(good.clone(), slack), &[slack]), agreed);
+    // Shown by an older client's line, the same block settles no name, and
+    // the newer line cannot give the id one elsewhere in the request.
+    let by_older = logged_by("2.1.340", good.clone(), slack);
+    assert_eq!(two(by_older, &[slack]), expect(None, b));
 
     // Two ids with one name are one server.
     let same: &str = &named(B, "Slack");
