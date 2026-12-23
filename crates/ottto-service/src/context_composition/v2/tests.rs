@@ -3118,7 +3118,7 @@ fn check_server_rules(payload: &Value) -> Result<(), String> {
     }
     for ((window, list), count) in per_period {
         let cap = if list == "parts" { 48 } else { 20 };
-        if count > cap || !["30d", "all"].contains(&window.as_str()) {
+        if count > cap || !["7d", "30d", "all"].contains(&window.as_str()) {
             return Err(format!("{list} in {window}: {count}"));
         }
     }

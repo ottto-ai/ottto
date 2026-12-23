@@ -679,7 +679,7 @@ fn a_result_is_named_with_its_call_only(source: Source) {
                 vec![
                     json!({"type":"session_meta","payload":{"id":"s1","cwd":cwd}}),
                     json!({"type":"response_item","payload":{"type":"function_call",
-                        "name":"lookup","namespace":format!("mcp__{AFTER}__"),
+                        "name":format!("mcp__{AFTER}__lookup"),
                         "call_id":"c1","arguments":"{}"}}),
                     json!({"type":"response_item","payload":{"type":"function_call_output",
                         "call_id":"c1","output":"several words of output"}}),
