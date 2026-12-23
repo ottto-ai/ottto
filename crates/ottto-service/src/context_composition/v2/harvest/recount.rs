@@ -697,6 +697,13 @@ enum Held {
 }
 
 impl Ready {
+    fn open(&self) -> Result<(fs::File, fs::Metadata), Held> {
+        let file = fs::File::open(&self.path).map_err(|_| Held::Wait)?;
+        let metadata = file.metadata().map_err(|_| Held::Wait)?;
+        self.verify(&file, &metadata)?;
+        Ok((file, metadata))
+    }
+
     fn verify(&self, file: &fs::File, metadata: &fs::Metadata) -> Result<(), Held> {
         if file_identity(metadata) != self.identity
             || metadata.len() < self.end
@@ -757,10 +764,7 @@ impl Repairs<'_, '_> {
         }
         scope.load_shard(&manifest, shard).map_err(|_| Held::Wait)?;
         let cp = scope.files.get_mut(key).ok_or(Held::Wait)?;
-        if cp.path != pin.path
-            || file_identity(&metadata) != (cp.dev, cp.ino)
-            || metadata.len() < cp.offset
-        {
+        if cp.path != pin.path {
             return Err(Held::Ended("rewritten"));
         }
         if cp.parse.counts.last().and_then(|r| r.live_in(gate)) != entry.live
@@ -815,12 +819,10 @@ impl Repairs<'_, '_> {
         index: &mut Index,
         key: &str,
         ready: Ready,
+        (file, metadata): (fs::File, fs::Metadata),
         posted: Day,
         first: Day,
     ) -> Result<NewCount, Held> {
-        let file = fs::File::open(&ready.path).map_err(|_| Held::Again)?;
-        let metadata = file.metadata().map_err(|_| Held::Again)?;
-        ready.verify(&file, &metadata)?;
         let (mut state, mut bytes) = new_parse_state_through(
             self.source,
             &ready.path,
@@ -1035,6 +1037,15 @@ impl Repairs<'_, '_> {
                     if self.run.deadline.saturating_duration_since(Instant::now()) <= LAST_START {
                         break;
                     }
+                    let opened = match ready.open() {
+                        Ok(opened) => opened,
+                        Err(Held::Ended(reason)) => {
+                            journal.end_repair(key, reason, self.today);
+                            journal.save_selection(&self.path, &mut report.stats)?;
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
                     let mut clock = index.last_window_ms;
                     let generation = next_generation(
                         &mut clock,
@@ -1052,7 +1063,7 @@ impl Repairs<'_, '_> {
                     #[cfg(test)]
                     stop("active")?;
                     report.reads += 1;
-                    let result = self.read_whole(index, pin, ready, posted, first);
+                    let result = self.read_whole(index, pin, ready, opened, posted, first);
                     if matches!(result, Err(Held::Wait)) {
                         journal.files.get_mut(key).ok_or(())?.wait_until =
                             Some(self.today.saturating_add(2));

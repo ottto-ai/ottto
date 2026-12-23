@@ -1201,7 +1201,11 @@ fn a_changed_prefix_cannot_replace_the_saved_count() {
     bytes[0] = b' ';
     fs::write(&c.path, bytes).unwrap();
     let line = c.step();
-    assert!(line.contains(r#"left={"rewritten": 1} tries=1"#));
+    assert!(line.contains(r#"left={"rewritten": 1} tries=0"#));
+    assert_eq!(
+        c.saved()["files"][window_upload::file_key(&c.key)]["tries"],
+        0
+    );
     assert!(c.server.posts.is_empty());
     assert_eq!(c.generation(), c.live);
     c.env.cleanup();
