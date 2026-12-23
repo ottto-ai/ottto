@@ -1266,6 +1266,12 @@ impl LineSink<'_> {
         (!copied && r.limit.is_some()).then_some(())?;
         r.window.as_deref_mut()
     }
+    /// Weighs the text a read still holds, before its state is saved.
+    pub(super) fn settle_text(&mut self, state: &mut ParseState) {
+        if let Some(w) = self.counter(state, false) {
+            w.settle();
+        }
+    }
     pub(super) fn compacted(
         &mut self,
         state: &mut ParseState,
