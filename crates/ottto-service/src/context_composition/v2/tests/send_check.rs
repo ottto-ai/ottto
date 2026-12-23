@@ -157,6 +157,16 @@ fn change_during_a_pass(source: Source) {
     );
     write_records(&second, &work(source, &other, 0, BEFORE));
     write_records(&first, &work(source, &env.cwd(), 0, BEFORE));
+    let signed_in = Rc::new(Cell::new("a"));
+    run_pass(
+        &env,
+        source,
+        0,
+        "device-a|machine|api",
+        &mut pass_for("a", &signed_in),
+    );
+    append_records(&second, &work(source, &other, 1, BEFORE));
+    append_records(&first, &work(source, &env.cwd(), 1, BEFORE));
     // The newest folder is read first.
     fs::File::options()
         .write(true)
@@ -165,23 +175,22 @@ fn change_during_a_pass(source: Source) {
         .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
         .unwrap();
 
-    let signed_in = Rc::new(Cell::new("a"));
     let mut pass = pass_for("a", &signed_in);
     let (state, account) = (env.state.clone(), signed_in.clone());
     pass.during_first = Some(Box::new(move || {
         window_upload::tests::change_account(&state);
         account.set("b");
-        append_records(&second, &work(source, &other, 1, AFTER));
+        append_records(&second, &work(source, &other, 2, AFTER));
     }));
     run_pass(&env, source, 2, "device-a|machine|api", &mut pass);
 
     assert_eq!(pass.sent[0].signed_in, "a");
-    assert_eq!(has(&pass.sent[0].body, 0, BEFORE), (true, true));
+    assert_eq!(has(&pass.sent[0].body, 1, BEFORE), (true, true));
     assert_eq!(pass.session_days, 0, "session days check the account again");
     let late: Vec<_> = pass.sent[1..]
         .iter()
         .map(|sent| {
-            let (totals, names) = has(&sent.body, 1, AFTER);
+            let (totals, names) = has(&sent.body, 2, AFTER);
             (sent.credential, sent.signed_in, totals, names)
         })
         .collect();
