@@ -128,6 +128,11 @@ mod tests {
         ];
         for table in Table::ALL {
             let name = table.name();
+            let (value, after) = match table {
+                Table::Meta => ("value", "name>?"),
+                Table::Records => ("inline_value", "(kind,key_bytes,position)>(?,?,?)"),
+                Table::RequestSets => ("inline_value", "(class,id)>(?,?)"),
+            };
             let key = table
                 .keys()
                 .iter()
@@ -136,12 +141,13 @@ mod tests {
                 .join(" AND ");
             let whole = format!("SEARCH {name} USING PRIMARY KEY ({key})");
             cases.push((row(projection(table), table), whole.clone()));
+            cases.push((row(value, table), whole.clone()));
             cases.push((delete(table), whole));
             // The first page walks the table in key order and stops at its limit.
             cases.push((page(table, false), format!("SCAN {name}")));
             cases.push((
                 page(table, true),
-                format!("SEARCH {name} USING PRIMARY KEY ("),
+                format!("SEARCH {name} USING PRIMARY KEY ({after})"),
             ));
         }
         for (sql, expected) in cases {
