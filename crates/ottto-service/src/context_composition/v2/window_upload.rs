@@ -881,8 +881,11 @@ impl Gate {
         target: &mut UploadTarget,
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
-        let permitted = |saved: &InstallRecord, target: &UploadTarget| {
-            saved.gate.same_pass(self) && target.uploader.binding_current(&self.current.destination)
+        let permitted = |saved: Option<&InstallRecord>, target: &UploadTarget| {
+            // No install record: the counter is closed, and the pass must have
+            // begun that way. Then only the device is checked, as before.
+            saved.map_or(self.era.is_none(), |saved| saved.gate.same_pass(self))
+                && target.uploader.binding_current(&self.current.destination)
         };
         admit(run, source, target, permitted, post)
     }
@@ -2046,10 +2049,13 @@ fn admit<T>(
     run: &Run,
     source: Source,
     target: &mut UploadTarget,
-    permitted: impl FnOnce(&InstallRecord, &UploadTarget) -> bool,
+    permitted: impl FnOnce(Option<&InstallRecord>, &UploadTarget) -> bool,
     post: impl FnOnce(&mut UploadTarget) -> T,
 ) -> Option<T> {
-    let (saved, guard) = Gate::locked(run, source)?;
+    let guard = lock(&run.state_dir).ok()?;
+    // An unreadable record permits nothing. A missing one is for `permitted`.
+    let install = install_path(&run.state_dir, source.label());
+    let saved = read_json::<InstallRecord>(&install).ok()?;
     let path = admission_path(&run.state_dir).ok()?;
     let (handle, false) = admission(&path).ok()? else {
         return None;
@@ -2057,7 +2063,7 @@ fn admit<T>(
     let file = handle.file.try_lock().ok()?;
     uninterrupted(|| file.lock_shared()).ok()?;
     let _lease = UploadLease(file);
-    if !admission_current(&path, &handle).ok()? || !permitted(&saved, target) {
+    if !admission_current(&path, &handle).ok()? || !permitted(saved.as_ref(), target) {
         return None;
     }
     if run.roster.as_ref().is_some_and(|r| !r.current()) {
@@ -2290,7 +2296,10 @@ impl Sender<'_> {
         target: &mut UploadTarget,
         post: impl FnOnce(&mut UploadTarget) -> T,
     ) -> Option<T> {
-        admit(run, source, target, |s, t| self.permitted(s, t), post)
+        let permitted = |saved: Option<&InstallRecord>, target: &UploadTarget| {
+            saved.is_some_and(|saved| self.permitted(saved, target))
+        };
+        admit(run, source, target, permitted, post)
     }
 
     fn permitted(&self, saved: &InstallRecord, target: &UploadTarget) -> bool {

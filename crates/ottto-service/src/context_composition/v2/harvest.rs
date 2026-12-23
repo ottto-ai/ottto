@@ -796,7 +796,9 @@ pub(super) fn run_for_device(
         crate::snapshots::start_verdict_store::destination(&namespace, &api_base_url, &machine_id);
     let backfill = crate::backfill::load_backfill_state(support_dir);
     let history = worktrees.history.then_some(&backfill);
-    let start = saved_start(&backfill, now);
+    let account = ottto_core::FileAccountStore::default().load().ok();
+    let user = account.and_then(|account| account.user).map(|user| user.id);
+    let start = saved_start(&backfill, user.as_deref(), now);
     let repair_used = reservation.record.repair_used;
     let mut run = Run {
         clock,
@@ -1388,17 +1390,22 @@ fn scope_retired(index: &Index, scope: &str, today: Day) -> bool {
 
 /// Where this account starts, when another one used this Mac before and its
 /// history stays behind: the saved time and the first whole day after it. The
-/// day itself cannot be split. A start that was saved but cannot be read is
-/// `Day::MAX`, which no day reaches.
+/// day itself cannot be split. A start that was saved but cannot be read, or
+/// was not saved for `user` (the signed-in one), is `Day::MAX`, which no day
+/// reaches.
 pub(super) fn saved_start(
     state: &crate::backfill::BackfillState,
+    user: Option<&str>,
     now: OffsetDateTime,
 ) -> Option<(Stamp, Day)> {
     let saved = state.backfill_cutoff_at.as_deref();
     if saved.is_none() && !state.prior_history_unverified {
         return None;
     }
-    let known = saved.and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
+    let own = user.is_some() && state.backfill_cutoff_user_id.as_deref() == user;
+    let known = saved
+        .filter(|_| own)
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
     let at = known.unwrap_or(now).to_offset(time::UtcOffset::UTC);
     let first = known.map_or(Day::MAX, |_| day_of(at.date()) + 1);
     Some(((at.unix_timestamp(), at.nanosecond()), first))

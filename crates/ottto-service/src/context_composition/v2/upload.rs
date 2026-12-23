@@ -859,7 +859,10 @@ pub(super) fn build_request(
         // What the server may drop: age only, never a later first day.
         retention_floor: ymd(Window::ending(window.today).floor),
         history_reset_at: if recent_only {
-            Some(ymd(window.period_floor))
+            // A folder that restarted later than that covers less.
+            Some(ymd(window
+                .period_floor
+                .max(scope.history_reset_at.unwrap_or(Day::MIN))))
         } else {
             scope.history_reset_at.map(ymd)
         },
@@ -884,7 +887,23 @@ fn build_parts(
     }
     let mut rows = part_rows(&period, "30d", labels, dropped);
     let all = if recent_only { &period } else { &agg.all_parts };
-    rows.extend(part_rows(all, "all", labels, dropped));
+    let all = part_rows(all, "all", labels, dropped);
+    if recent_only && all.is_empty() {
+        // Known empty: one zero row, always of the same part. Without a row
+        // the server keeps the totals it has.
+        let part = Part::OtherCommands;
+        rows.extend(part.kind().map(|kind| PartRow {
+            kind: kind.as_str().to_string(),
+            part: part.as_str().to_string(),
+            server: None,
+            window: "all",
+            events: 0,
+            tokens_entered_est: 0,
+            residency_weighted_tokens_est: 0,
+            image_count: 0,
+        }));
+    }
+    rows.extend(all);
     rows
 }
 
