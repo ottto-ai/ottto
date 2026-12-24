@@ -124,7 +124,6 @@ impl Reading {
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
                 replay_seed: None,
-                history_cutoff: None,
                 sink: Sink {
                     base: &base,
                     agg: &mut self.agg,
@@ -4545,13 +4544,18 @@ impl Env {
 fn import_needs_a_saved_opening_here_even_after_the_ordinary_wait() {
     for source in [Source::Claude, Source::Codex] {
         let env = Env::uninstalled("composition-history-proof");
-        let (path, born, _) = opening_verdict_fixture(&env, source);
+        let (path, born, records) = opening_verdict_fixture(&env, source);
         env.run(source, born, None);
+        // The session goes on before its import. Unanswered, it is left
+        // untouched: reading the new lines would give up its start.
+        append_records(&path, &records[records.len() - 1..]);
         let at = born + time::Duration::days(1);
         let stamp = checkpoint::stamp(&fs::metadata(&path).unwrap());
         let history = |destination, cutoff| env.history(source, at, destination, cutoff);
         let here = "synthetic-destination";
-        assert_eq!(history(here, stamp).files_read, 0);
+        let held = history(here, stamp);
+        assert_eq!((held.files_read, held.bytes_new), (0, 0));
+        assert_eq!(held.windows["history_files_waiting"], 1);
         record_opening_verdict(&env, source, &path, at, false);
         assert_eq!(history("other", stamp).files_read, 0);
         assert_eq!(history(here, (stamp.0 + 1, 0)).bytes_head, 0);

@@ -871,15 +871,10 @@ fn claude_lost_interval_omits_only_the_next_charged_day() {
         ("declined", vec![declined.to_string()]),
         ("no usage", vec![without_usage.to_string()]),
         ("malformed", vec!["{".to_owned()]),
-        (
-            "cutoff",
-            vec![assistant("b", "06:00:00", 0, 50, 0).to_string()],
-        ),
     ] {
         let (_, mut state) = enabled();
         state.counts[0].window.as_mut().unwrap().limit_day(21000);
         with_sink(|out| {
-            out.history_cutoff = Some((money::birth(), 0));
             let first = assistant("a", "10:00:00", 0, 100, 0);
             claude::handle_line(out, &mut state, first.to_string().as_bytes());
             finish(&mut state.counts, 1, false);
@@ -887,10 +882,6 @@ fn claude_lost_interval_omits_only_the_next_charged_day() {
                 claude::handle_line(out, &mut state, line.as_bytes());
             }
             assert_eq!(out.stats.bad_lines, u64::from(kind == "malformed"));
-            assert_eq!(
-                out.stats.history_lines_skipped,
-                usize::from(kind == "cutoff")
-            );
             for (id, date) in [("c", "2026-08-03"), ("d", "2026-08-04")] {
                 let mut line = assistant(id, "10:00:00", 100, 0, 0);
                 line["timestamp"] = json!(format!("{date}T10:00:00Z"));
