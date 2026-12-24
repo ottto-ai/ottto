@@ -38,3 +38,28 @@ fn a_receipt_that_remembers_a_lost_start_holds_both_repair_and_recount() {
         c.env.cleanup();
     }
 }
+
+#[test]
+fn a_pause_spends_only_a_read_already_started_and_never_marks_a_post() {
+    for pause in [2, 3] {
+        let mut c = Case::fresh(1);
+        let marker = scope_path(&c.env.state, SOURCE, &c.env.scope(SOURCE).scope_id)
+            .with_extension("committed");
+        let before = fs::read(&marker).unwrap();
+        let bytes = checkpoint::TRANSCRIPT_BYTES.get();
+        c.server.checks.set(0);
+        c.server.pause_at = Some(pause);
+        let line = c.step();
+        assert!(line.contains("recount_stopped"));
+        assert_eq!(checkpoint::TRANSCRIPT_BYTES.get() > bytes, pause == 3);
+        assert_eq!(c.entry()["tries"], pause - 2);
+        assert_eq!(c.entry()["posted_day"], Value::Null);
+        assert_eq!(fs::read(&marker).unwrap(), before);
+        assert!(c.server.marked.is_empty() && c.server.posts.is_empty());
+        assert_eq!(c.generation(), c.live);
+        c.server.pause_at = None;
+        assert!(c.step().contains("done=1 "));
+        assert_eq!(c.server.marked.len(), 1);
+        c.env.cleanup();
+    }
+}

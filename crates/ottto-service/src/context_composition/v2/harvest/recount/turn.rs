@@ -452,6 +452,7 @@ impl Pass<'_, '_> {
                     let guard = self
                         .sender
                         .allowed(self.run, self.source, target)
+                        .filter(|_| target.uploader.source_on())
                         .ok_or_else(|| report.stats.count("fenced", 1))?;
                     if self.run.deadline.saturating_duration_since(Instant::now()) <= LAST_START {
                         break;

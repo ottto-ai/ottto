@@ -169,6 +169,7 @@ struct Server {
     others: BTreeMap<String, (u64, BTreeMap<String, Value>)>,
     next: Option<receiver::Turn>,
     deny_at: Option<usize>,
+    pause_at: Option<usize>,
     checks: std::cell::Cell<usize>,
     seconds: u64,
     history: Option<checkpoint::Stamp>,
@@ -193,6 +194,10 @@ impl Uploader for Server {
     fn binding_current(&self, _: &str) -> bool {
         self.checks.set(self.checks.get() + 1);
         self.deny_at != Some(self.checks.get())
+    }
+
+    fn source_on(&self) -> bool {
+        self.pause_at.is_none_or(|at| self.checks.get() < at)
     }
 
     fn post_windows(
