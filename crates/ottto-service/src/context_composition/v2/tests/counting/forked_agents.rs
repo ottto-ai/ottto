@@ -253,6 +253,31 @@ fn a_reply_as_old_as_its_file_is_the_agents_own() {
     assert_eq!(counted(&[NAMES_PARENT, &reply]), [3, 900]);
 }
 
+/// The parent's reply can stand on several lines. Only the first is skipped.
+/// The others add no request, charge or opening; their lengths count.
+#[test]
+fn a_copied_replys_later_lines_add_only_their_lengths() {
+    let first = launching().to_string();
+    let mut later = launching();
+    later["message"]["content"] = json!([{"type":"text","text":"another short answer"}]);
+    let count = |lines: &[&str]| days(&file(lines), &[]);
+    let one = count(&[NAMES_PARENT, &first]);
+    let two = count(&[NAMES_PARENT, &first, &later.to_string()]);
+    assert_eq!(two[0]["head"], one[0]["head"]);
+    assert_eq!(by_type(&two), by_type(&one));
+    let reply = |days: &[Value]| {
+        let rows = days[0]["windows"][0][1].as_array().unwrap();
+        rows.iter().find(|row| row[0][0] == "reply_text").unwrap()[2].clone()
+    };
+    assert_eq!(
+        [reply(&one), reply(&two)],
+        [
+            json!([0, 10, 8, 0, 0, 0, 0, 0, 0, 10, 0]),
+            json!([0, 10, 13, 0, 0, 0, 0, 0, 0, 10, 0]),
+        ]
+    );
+}
+
 /// A first line that names no parent, as long as the one that does. The copy
 /// after it is counted, as builds before the rule counted every copy.
 fn names_no_parent() -> String {
