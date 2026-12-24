@@ -641,18 +641,25 @@ Codex it also reports whether the bundled browser, Chrome and computer-use
 plugins are enabled. Server commands, arguments, working directories,
 environment values and URLs are not sent. HTTP and SSE servers are not
 contacted and upload no tools, and disabled servers are not started. An
-unchanged inventory is uploaded again at most weekly. The Ottto server can send the
-name, description and input schema of the Claude Code tools in an inventory upload
-to Anthropic's token-count API, only to count the tokens in those tool definitions.
-Anthropic's commercial terms do not allow it to train models on data sent to its
-API. Setting
+unchanged inventory is uploaded again at most weekly. Before it stores an inventory
+upload, the Ottto server can send the name, description and input schema of the
+Claude Code tools in it to Anthropic's token-count API, only to count the tokens in
+those tool definitions. It does not do this for an upload that it refuses because
+Readable labels is off when the upload arrives. If Readable labels is turned off
+while a count is running, the definitions can already have been sent for that
+count, and the inventory is not stored. Anthropic's commercial terms do not allow
+it to train models on data sent to its API. Setting
 `OTTTO_MCP_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/mcp_inventory/disabled` turns this off on
 the Mac. The inventory waits for a successful server settings check when it has
 no saved decision for the current destination and uses its last known settings
-when a later check fails. The Ottto server can send the name, description and input
-schema of the Codex tools in an inventory upload to OpenAI's input-token count API,
-only to count the tokens in those tool definitions. OpenAI's
+when a later check fails. Before it stores an inventory upload, the Ottto server
+can send the name, description and input schema of the Codex tools in it to
+OpenAI's input-token count API, only to count the tokens in those tool definitions.
+It does not do this for an upload that it refuses because Readable labels is off
+when the upload arrives. If Readable labels is turned off while a count is running,
+the definitions can already have been sent for that count, and the inventory is not
+stored. OpenAI's
 [API data guide](https://developers.openai.com/api/docs/guides/your-data) says
 data sent to its API is not used to train models unless you opt in.
 
