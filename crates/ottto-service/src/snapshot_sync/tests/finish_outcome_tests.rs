@@ -243,6 +243,97 @@ fn receipt_send_failure_at_each_exit() {
     reset_shed_state(source);
 }
 
+/// [regress] A pause during the gzip POST leaves the batch owed until Resume.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn pause_before_plain_resend_keeps_batch_owed() {
+    // Keep the process-wide gzip refusal inside this test's child.
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let source = SnapshotSource::ClaudeCode;
+    let server = AckScriptedServer::new();
+    let mut home = AckFinishHome::new(&server);
+    let receipts = crate::test_scratch::ScratchDir::canonical("pause-receipts");
+    home.client = home.client.clone().with_receipt_state_dir(receipts.to_path_buf());
+    let support = home.support.clone();
+    *server.observer.lock().unwrap() = Some(AckBatchObserver {
+        before_ack: Some(Box::new(move || {
+            crate::snapshot_sync::disable_snapshot_source(&support, source).unwrap();
+        })),
+        ..Default::default()
+    });
+    server
+        .script
+        .lock()
+        .unwrap()
+        .push_back(AckScriptedPost::RefuseEncoding("415 Unsupported Media Type"));
+    let encodings = || server.observer.lock().unwrap().as_ref().unwrap().gzip.clone();
+    let (prep, index, scan) = home.prepare_raw();
+    let index_path = prep.index_path.clone();
+    let progress_path = prep.upload_progress_path.clone();
+    let error = home.finish(prep, index, scan).unwrap_err();
+    assert_eq!(encodings(), [true], "only the refused gzip POST");
+    assert!(error.downcast_ref::<SnapshotLocalStateRejected>().is_some());
+    assert!(!crate::snapshot_client::snapshot_upload_gzip_enabled());
+    assert!(crate::upload_receipts::private_rows_for_test(&receipts).is_empty());
+    let fingerprint = server.offered.lock().unwrap()[0]["snapshot_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(reload_progress(&home, &index_path, &progress_path)
+        .accepted_fingerprints
+        .is_empty());
+    assert!(!ScanIndex::load(&index_path)
+        .unwrap()
+        .accepted_snapshot_fingerprint_recorded(&fingerprint));
+
+    crate::snapshot_sync::reconnect_snapshot_source(&home.support, source).unwrap();
+    crate::snapshot_sync::resume_reconnected_sources(&home.support);
+    let (prep, index, scan) = home.prepare_raw();
+    home.finish(prep, index, scan).unwrap();
+    assert_eq!(encodings(), [true, false], "one plain POST after Resume");
+    assert_eq!(
+        server.offered.lock().unwrap()[1]["snapshot_fingerprint"],
+        fingerprint
+    );
+    assert!(ScanIndex::load(&index_path)
+        .unwrap()
+        .accepted_snapshot_fingerprint_recorded(&fingerprint));
+    assert_eq!(
+        crate::upload_receipts::private_rows_for_test(&receipts).len(),
+        1
+    );
+
+    let (prep, index, scan) = home.prepare_raw();
+    home.finish(prep, index, scan).unwrap();
+    assert_eq!(encodings(), [true, false], "the ACK settled the batch");
+}
+
+/// [behaviour] An enabled source retries a refused gzip batch once with identical JSON.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn enabled_source_retries_refused_gzip_batch_in_plain() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let server = AckScriptedServer::new();
+    let mut home = AckFinishHome::new(&server);
+    *server.observer.lock().unwrap() = Some(AckBatchObserver::default());
+    server
+        .script
+        .lock()
+        .unwrap()
+        .push_back(AckScriptedPost::RefuseEncoding("400 Bad Request"));
+    let (prep, index, scan) = home.prepare_raw();
+    home.finish(prep, index, scan).unwrap();
+    let observed = server.observer.lock().unwrap().take().unwrap();
+    assert_eq!(observed.gzip, [true, false]);
+    assert_eq!(observed.requests[0], observed.requests[1]);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     Post(AckScriptedPost),

@@ -286,6 +286,10 @@ fn http_request_json(request: &str) -> serde_json::Value {
 }
 
 fn read_complete_http_request(stream: &mut std::net::TcpStream) -> String {
+    read_http_request_with_encoding(stream).0
+}
+
+fn read_http_request_with_encoding(stream: &mut std::net::TcpStream) -> (String, bool) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
     let mut request = Vec::new();
     let mut buffer = [0_u8; 1024];
@@ -309,20 +313,25 @@ fn read_complete_http_request(stream: &mut std::net::TcpStream) -> String {
             Err(_) => break,
         }
     }
-    decoded_http_request(&request)
+    decode_http_request_with_encoding(&request)
 }
 
 // For server fixtures that inspect decoded JSON.
 pub(crate) fn decoded_http_request(request: &[u8]) -> String {
+    decode_http_request_with_encoding(request).0
+}
+
+// Keep the original gzip flag alongside the decoded request for retry assertions.
+fn decode_http_request_with_encoding(request: &[u8]) -> (String, bool) {
     let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return String::from_utf8_lossy(request).into_owned();
+        return (String::from_utf8_lossy(request).into_owned(), false);
     };
     let headers = std::str::from_utf8(&request[..header_end]).unwrap();
     if !headers
         .lines()
         .any(|line| line.eq_ignore_ascii_case("Content-Encoding: gzip"))
     {
-        return String::from_utf8_lossy(request).into_owned();
+        return (String::from_utf8_lossy(request).into_owned(), false);
     }
     let mut body = String::new();
     flate2::read::GzDecoder::new(&request[header_end + 4..])
@@ -338,7 +347,10 @@ pub(crate) fn decoded_http_request(request: &[u8]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\r\n");
-    format!("{headers}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    (
+        format!("{headers}\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+        true,
+    )
 }
 
 fn http_request_complete(request: &[u8]) -> bool {
