@@ -68,7 +68,6 @@ fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
         replay: Default::default(),
         replay_seed: None,
         place: None,
-        history_cutoff: None,
         sink: Sink {
             base: &Default::default(),
             agg: &mut Default::default(),

@@ -125,7 +125,6 @@ impl Reading {
             let mut out = LineSink {
                 replay_seed: None,
                 place: None,
-                history_cutoff: None,
                 sink: Sink {
                     base: &base,
                     agg: &mut self.agg,

@@ -64,7 +64,8 @@ const WAKE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// A day holds exactly three, so no slot crosses midnight.
 const RUN_SLOT_SECS: i64 = 8 * 60 * 60;
 /// The daemon must have been up this long before a run, so a start-up burst
-/// never stacks on other start-up work.
+/// never stacks on other start-up work. With no saved run, the first import
+/// step ends the wait sooner.
 const MIN_UPTIME: Duration = Duration::from_secs(15 * 60);
 /// Wall-clock cap for one run. A cut run commits the scopes it finished; the
 /// rest continues the next run.
@@ -80,6 +81,8 @@ const REPAIR_BYTES_PER_DAY: u64 = 1024 * 1024 * 1024;
 const KEEP_DAYS: i32 = 92;
 /// Days of per-day file, tool and part maps (the 30-day period).
 const PERIOD_DAYS: i32 = 30;
+/// Session days the server keeps, today included.
+const SESSION_DAYS: i32 = 14;
 /// A Claude record with no `forkedFrom` marker dated more than this before
 /// its transcript was born (or first seen) was copied from an earlier
 /// transcript (a resume, a restored file): it adds residency only. Copies

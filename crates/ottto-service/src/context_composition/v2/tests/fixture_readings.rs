@@ -155,7 +155,6 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
             replay: Default::default(),
             replay_seed: None,
             place: None,
-            history_cutoff: None,
         };
         let read = read_lines(
             File::open(path).unwrap(),
