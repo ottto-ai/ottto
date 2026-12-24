@@ -1,6 +1,6 @@
 //! Display names for window rows and tool definitions.
 
-use super::{is_provider, provider, safe_text, shell, split_mcp_name};
+use super::{is_provider, plain_text, provider, safe_text, shell, split_mcp_name};
 
 fn sorted(names: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
     let mut names: Vec<_> = names.into_iter().collect();
@@ -173,7 +173,9 @@ fn label(raw: &str) -> Option<String> {
     {
         return None;
     }
-    safe_text(raw, usize::MAX)
+    // The receiver refuses a control or direction character in a name, and
+    // the whole unit with it.
+    safe_text(raw, usize::MAX).filter(|name| plain_text(name))
 }
 
 pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {

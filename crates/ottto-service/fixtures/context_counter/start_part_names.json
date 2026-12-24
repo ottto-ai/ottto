@@ -1,5 +1,5 @@
 {
- "note": "Shared start part name rule. Each case is [kinds, raw name, sent name]. For a start part of any of the kinds the Mac sends the third value as its name; null means the part goes without a name (tool_full then goes by a general label). The server must take every sent name for each of the kinds and store it unchanged.",
+ "note": "Shared start part name rule. Each case is [kinds, raw name, sent name]. For a start part of any of the kinds the Mac sends the third value as its name; null means the part goes without a name (tool_full then goes by a general label). The server must take every sent name for each of the kinds and store it unchanged. A name with a control or direction character goes unsent; other format characters pass.",
  "cases": [
   [["server_listed", "server_instructions", "agent"], "github", "github"],
   [["server_listed", "server_instructions", "agent"], "codex_apps__github", "codex_apps/github"],
@@ -17,6 +17,9 @@
   [["server_listed", "server_instructions", "agent"], "0f8fad5b-d9cb-469f-a165-70867728950e", null],
   [["server_listed", "server_instructions", "agent"], "0123456789abcdef0123456789abcdef", null],
   [["server_listed", "server_instructions", "agent"], "otel_collector", null],
+  [["server_listed", "server_instructions", "agent"], "turned\u202earound", null],
+  [["server_listed", "server_instructions", "agent"], "nul\u0000inside", null],
+  [["server_listed", "server_instructions", "agent"], "joined\u200dname", "joined\u200dname"],
   [["tool_listed", "tool_full"], "Bash", "Bash"],
   [["tool_listed", "tool_full"], "web.run", "web.run"],
   [["tool_listed", "tool_full"], "mcp__github__search", "github/search"],
@@ -24,9 +27,13 @@
   [["tool_listed", "tool_full"], "mcp__codex_apps__github__search", "codex_apps/github__search"],
   [["tool_listed", "tool_full"], "mcp__codex_apps__github/search", null],
   [["tool_listed", "tool_full"], "mcp__github__a/b", null],
+  [["tool_listed", "tool_full"], "bell\u0007name", null],
+  [["tool_listed", "tool_full"], "mcp__github__esc\u001bape", null],
+  [["tool_listed", "tool_full"], "tab\tname", "tab name"],
   [["skill"], "pack:one", "pack:one"],
   [["skill"], "my__skill", "my__skill"],
   [["skill"], "apps/web:deploy", null],
-  [["skill"], "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", null]
+  [["skill"], "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", null],
+  [["skill"], "bell\u0007skill", null]
  ]
 }

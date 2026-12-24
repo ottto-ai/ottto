@@ -22,7 +22,7 @@ pub(crate) mod names;
 pub(crate) mod shell;
 mod v2;
 
-use crate::context_footprint::safe_text;
+use crate::context_footprint::{plain_text, safe_text};
 pub(crate) use family::{is_provider, provider};
 use serde_json::Value;
 use std::path::Path;
