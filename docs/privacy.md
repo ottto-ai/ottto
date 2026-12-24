@@ -166,10 +166,10 @@ timestamps, usage totals, model usage, hashed workspace identity, and
 display-safe account or plan evidence.
 
 Snapshots also carry per-session activity counts, whatever the Readable labels
-setting: tool calls, shell commands, patch operations, files changed, lines
-added and removed, web searches, MCP calls and subagent starts. These are
-numbers only; the commands, arguments, paths, patches and tool output behind
-them stay local.
+setting: tool calls, shell commands, patch operations, files changed, lines added
+and removed, web searches, MCP calls and subagent starts. Tool calls are counted
+per tool name; the rest are numbers only. The commands, arguments, patches and tool
+output behind them stay local.
 
 Session links are off by default. When they are on, each session can upload up
 to 50 links to pull requests, issues or merge requests (the URL's host,
@@ -952,15 +952,17 @@ read the setting:
   instruction files, MCP servers and tools, and the files that entered a session's
   context. Some fixed names still are: bundled skill names, instruction file names
   such as `CLAUDE.md` and `AGENTS.md`, and the public connector IDs described
-  above. Token totals per category still upload, so "MCP tools use 12k tokens"
-  stays visible without naming a tool. Once the server accepts them, unnamed counts
-  and token totals per kind upload too: sizes and counts, not names, and not
-  anonymity.
+  above. Tool names are also still uploaded for tools that Ottto does not recognize
+  as MCP tools. That includes the apps' built-in tools and can include tools you
+  added yourself. Token totals per category still upload, so "MCP tools use 12k
+  tokens" stays visible without naming a tool. Once the server accepts them,
+  unnamed counts and token totals per kind upload too: sizes and counts, not names,
+  and not anonymity.
 - Per-skill attribution identifiers are not uploaded. Prompt and template grouping
   identifiers still are, so repeated workflows keep grouping.
-- A session's tool activity keeps its call counts, with every MCP tool counted
-  under one hidden name. Agent roles outside the providers' built-in set are sent
-  as `custom`.
+- A session's tool activity keeps its call counts, with every tool recognized as an
+  MCP tool counted under one hidden name. Agent roles outside the providers'
+  built-in set are sent as `custom`.
 - The MCP inventory (server and plugin names, tool names, descriptions and
   input schemas) is not collected, so no MCP server is started for it. Lists
   of MCP tool names at session start are not uploaded either.
@@ -999,11 +1001,11 @@ the upload:
 
 An ended session keeps what it uploaded before. If Ottto reads that session again
 later, for example because you continue it, its transcript file changes or an Ottto
-update needs to read it once more, or for another reason, the upload follows the
-setting as it is at that time. If the setting has been turned on since, names or
-links of that older session can still be uploaded. If it has been turned off, the
-Mac leaves them out from its next round of uploads. A round that is already running
-can still send them.
+update needs to read it once more, or for another reason, the session upload
+follows the setting as it is at that time. If the setting has been turned on since,
+that upload can still include names or links of the older session. If it has been
+turned off, the Mac leaves them out from its next round of uploads. A round that is
+already running can still send them.
 
 Turning labels off does not delete names the Ottto server already has. That
 includes any it stored earlier from uploads that arrived while labels were off.
