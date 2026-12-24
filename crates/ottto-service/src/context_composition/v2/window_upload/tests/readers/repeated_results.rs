@@ -61,7 +61,6 @@ fn composition_totals(lines: Vec<Value>, type_first: bool) -> (u64, u64, u64, u6
         place: None,
         replay: Default::default(),
         replay_seed: None,
-        history_cutoff: None,
         sink: Sink {
             base: &Default::default(),
             agg: &mut agg,

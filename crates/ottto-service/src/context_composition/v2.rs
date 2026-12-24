@@ -80,6 +80,8 @@ const REPAIR_BYTES_PER_DAY: u64 = 1024 * 1024 * 1024;
 const KEEP_DAYS: i32 = 92;
 /// Days of per-day file, tool and part maps (the 30-day period).
 const PERIOD_DAYS: i32 = 30;
+/// Session days the server keeps, today included.
+const SESSION_DAYS: i32 = 14;
 /// A Claude record with no `forkedFrom` marker dated more than this before
 /// its transcript was born (or first seen) was copied from an earlier
 /// transcript (a resume, a restored file): it adds residency only. Copies

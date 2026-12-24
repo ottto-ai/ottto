@@ -22,8 +22,9 @@
 //!
 //! First run (no pins yet) is strictly forward-only: every file it finds,
 //! even one still being written, starts at its current size (counted as
-//! `install_forward_only`); only an import wake can later read the pinned prefix
-//! of an accepted session with no checkpoint. An
+//! `install_forward_only`); a later pass can read the pinned prefix of an
+//! accepted session with no checkpoint, whole: an import wake by its step, any
+//! pass in the index's first `PERIOD_DAYS` for a file changed in them. An
 //! install record is saved before any scope commits. If the first run stops
 //! before its pins are saved, the next run finds the record without pins and
 //! resets the agent the same way (counted). Later, a file with no pin that
@@ -56,8 +57,8 @@ use super::scope::{linked_worktrees, resolved_missing, GitScopeResolver, ScopeRe
 use super::upload::{self, UploadTarget, Uploader};
 use super::window_upload::{self, Gate};
 use super::{
-    KEEP_DAYS, MIN_UPTIME, REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP, STATE_DIR,
-    STATE_SCHEMA, UPLOAD_STALENESS_SECS, WAKE_INTERVAL,
+    KEEP_DAYS, MIN_UPTIME, PERIOD_DAYS, REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP,
+    STATE_DIR, STATE_SCHEMA, UPLOAD_STALENESS_SECS, WAKE_INTERVAL,
 };
 use crate::local_resource_diagnostics::StageWindow;
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
@@ -136,8 +137,8 @@ thread_local! {
 }
 
 impl crate::LocalDaemon {
-    // A later tier offers untouched pins again. A restart after the last
-    // wake or a final pass cut by the 30-minute deadline can leave gaps.
+    // A later tier offers untouched pins again. After a lost wake an ordinary
+    // pass offers those changed in the last `PERIOD_DAYS`; older ones stay unread.
     pub(crate) fn wake_composition_history(&self) {
         #[cfg(test)]
         HISTORY_WAKES.set(HISTORY_WAKES.get() + 1);
@@ -1610,7 +1611,7 @@ struct Found {
     /// file with no pin is new.
     born: Option<i64>,
     // Original installation boundary, before discovery can adopt a replacement.
-    history: Option<(u64, Stamp)>,
+    history: Option<u64>,
 }
 
 impl Found {
@@ -1706,6 +1707,13 @@ fn walk(
     let mut found: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     let mut archived = BTreeSet::new();
     let mut seen = BTreeSet::new();
+    // An ordinary pass offers a file this counter never read, so a lost wake
+    // or a restart leaves no gap. An older index keeps the forward-only rule.
+    let recent = aggregate::date_of(today - (PERIOD_DAYS - 1))
+        .map(|day| (day.midnight().assume_utc().unix_timestamp(), 0))
+        .filter(|&(since, _)| {
+            index.gate.counting() && index.gate.epoch == 1 && index.created >= since
+        });
     let mut callback = |path: PathBuf, metadata: Metadata, compressed: bool| {
         if source == Source::Claude
             && crate::snapshots::claude_transcript_excluded_from_snapshots(&path)
@@ -1731,11 +1739,18 @@ fn walk(
                 return;
             }
             pin.last_seen = today;
-            if (pin.dev, pin.ino) == identity && pin.path != path.to_string_lossy() {
+            let elsewhere = (pin.dev, pin.ino) == identity && pin.path != path.to_string_lossy();
+            // A never-read pin keeps its first-seen path while that path still names
+            // the file, and for good once it is outside the confirmed folders.
+            let stays = elsewhere
+                && pin.head.len == 0
+                && (!admitted
+                    || fs::metadata(&pin.path).is_ok_and(|old| file_identity(&old) == identity));
+            if elsewhere && !stays {
                 pin.path = path.to_string_lossy().into_owned();
                 stats.moved += 1;
             }
-            if let Some(since) = cutoff
+            if let Some(since) = cutoff.or(recent.filter(|_| admitted))
                 && stamp(&metadata) >= since
                 && (pin.dev, pin.ino) == identity
                 && pin.first_seen == index.created
@@ -1749,7 +1764,7 @@ fn walk(
                 && !pin.quarantined
                 && !pin.done
             {
-                history = Some((pin.start, since));
+                history = Some(pin.start);
             }
             if history.is_none()
                 && (pin.dev, pin.ino) == identity
