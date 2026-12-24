@@ -35,6 +35,7 @@ fn a_filter_behind_a_group_or_a_line_end_never_names() {
         ("if true; then ls; fi | sort", "ls"),
         ("cat f |\n  grep x", "cat"),
         ("cat f |\n  grep x\nls", "cat + ls"),
+        ("(cat f) |\n  grep x", "cat"),
         ("cat f |\n\n  # why\n  grep x", "cat"),
     ]);
 }
@@ -167,5 +168,8 @@ fn a_line_limit_is_read_from_its_own_forms_only() {
         ),
         ("while read f; do ls; done; cat f | head -1", "ls"),
         ("rg -m1 x; ls; cargo test", "other + rg"),
+        // A limit behind a group is not read: `cat` alone would give way.
+        ("cat f | head -1; ls; cargo test", "ls + other"),
+        ("(cat f) | head -1; ls; cargo test", "cat + other"),
     ]);
 }

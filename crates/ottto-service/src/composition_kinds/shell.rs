@@ -743,7 +743,7 @@ fn eval_pipeline(
 ) {
     let mut filters = false;
     // An empty line or a comment changes nothing.
-    let empty = stages.iter().all(|stage| stage.words.is_empty());
+    let empty = matches!(&stages[..], [only] if only.words.is_empty());
     if let Some(naming) = state.naming.as_mut().filter(|_| !empty) {
         // `(a; b) | tail`, `done | tail`: the group before the pipe prints.
         // Such a filter never names, and its limit is not read.
