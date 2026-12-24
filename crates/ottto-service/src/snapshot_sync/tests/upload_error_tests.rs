@@ -159,3 +159,117 @@ fn source_collection_latches_the_effective_shed_deadline_at_the_setter() {
         }
     });
 }
+
+/// [behaviour] A failed status round names each app's cause in fixed words: a
+/// running upload backoff, a refused relay token or a refused status upload.
+/// The two requests add their status family and whether a retry can help, and
+/// refused content adds the rows sent, the rows the server named, the field and
+/// the check.
+#[test]
+fn a_failed_status_round_names_each_apps_cause() {
+    use std::net::TcpListener;
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let root = test_dir("agent-status-failure-causes");
+    let (support_dir, secrets_dir) = (root.join("support"), root.join("secrets"));
+    std::fs::create_dir_all(&support_dir).unwrap();
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    let _support = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support_dir);
+    let _secrets = EnvVarGuard::set_path(OTTTO_SECRET_FALLBACK_DIR_ENV, &secrets_dir);
+    FileDeviceStore::default()
+        .save(&LocalDeviceBinding {
+            device_id: "device_test".into(),
+            machine_id: Some("otm_test".into()),
+            sources: vec!["codex".into(), "claude_code".into(), "pi".into()],
+        })
+        .unwrap();
+    std::fs::write(
+        secrets_dir.join(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT),
+        "device-secret",
+    )
+    .unwrap();
+
+    // Codex waits, Pi's token is refused, and Claude Code's two status rows are
+    // refused for one row, then as a whole, then for now.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let _api = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &format!("http://{address}"));
+    let server = std::thread::spawn(move || {
+        let mut status_posts = 0;
+        for _ in 0..7 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_complete_http_request(&mut stream);
+            assert!(!request.contains("\"source\":\"codex\""), "Codex waits");
+            let (status, body) = if !request.contains("/relay-token") {
+                status_posts += 1;
+                match status_posts {
+                    1 => (
+                        "422 Unprocessable Entity",
+                        r#"{"errors":[{"loc":["body","snapshots",1,"account","private_key"],"type":"extra_forbidden","msg":"private reply"}]}"#,
+                    ),
+                    2 => (
+                        "422 Unprocessable Entity",
+                        r#"{"errors":[{"loc":["body","snapshots"],"type":"private_kind","msg":"private reply"}]}"#,
+                    ),
+                    _ => ("503 Service Unavailable", r#"{"detail":"private reply"}"#),
+                }
+            } else if request.contains("\"source\":\"pi\"") {
+                ("403 Forbidden", r#"{"detail":"private reply"}"#)
+            } else {
+                (
+                    "200 OK",
+                    r#"{"token":"private-token","expires_at":"2026-06-01T10:15:00Z"}"#,
+                )
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nRetry-After: 60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let failed = |sources: &[SourceKind]| {
+        let snapshots = sources
+            .iter()
+            .cloned()
+            .map(test_agent_status)
+            .collect::<Vec<_>>();
+        let text = safe_error(&upload_agent_status_snapshots(&snapshots).unwrap_err());
+        let mut parts = text.split("; ").map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(parts.remove(0), "agent status upload failed");
+        parts.sort();
+        parts
+    };
+
+    defer_source_uploads(SnapshotSource::Codex, Duration::from_secs(600));
+    assert_eq!(
+        failed(&[
+            SourceKind::Codex,
+            SourceKind::ClaudeCode,
+            SourceKind::ClaudeCode,
+            SourceKind::Pi
+        ]),
+        [
+            "claude_code: cause=status_upload, status_family=http_4xx, http_status=422, retryable=false, rows=2, refused_rows=1, field=account, check=extra_forbidden",
+            "codex: cause=upload_backoff",
+            "pi: cause=relay_token, status_family=http_4xx, http_status=403, retryable=false",
+        ]
+    );
+    assert_eq!(
+        failed(&[SourceKind::ClaudeCode, SourceKind::ClaudeCode]),
+        ["claude_code: cause=status_upload, status_family=http_4xx, http_status=422, retryable=false, rows=2, refused_rows=not_named, field=none, check=other"]
+    );
+    assert_eq!(
+        failed(&[SourceKind::ClaudeCode]),
+        ["claude_code: cause=status_upload, status_family=http_5xx, http_status=503, retryable=true"]
+    );
+    assert_eq!(
+        failed(&[SourceKind::ClaudeCode]),
+        ["claude_code: cause=upload_backoff"],
+        "the refusal for now started the wait"
+    );
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
