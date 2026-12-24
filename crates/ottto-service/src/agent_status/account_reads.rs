@@ -373,16 +373,25 @@ fn lacks_reason(snapshot: &AgentStatusSnapshot) -> bool {
         && !marked_account_reads_off(snapshot)
 }
 
-fn withholds_limits(snapshot: &AgentStatusSnapshot) -> bool {
-    (has_provider_limits(snapshot) || lacks_reason(snapshot)) && account_reads_off()
+fn off_changes(snapshot: &AgentStatusSnapshot) -> bool {
+    has_provider_limits(snapshot) || lacks_reason(snapshot)
 }
 
 /// While the setting is off, a status loses the limits a provider gave,
-/// whenever they were read. Every status leaves the daemon through here.
-pub(crate) fn without_withheld_limits(mut snapshot: AgentStatusSnapshot) -> AgentStatusSnapshot {
-    if !withholds_limits(&snapshot) {
-        return snapshot;
+/// whenever they were read. Every status leaves the daemon through here. The
+/// setting is read once, so the statuses of one body never mix two answers.
+pub(crate) fn withheld_limits_filter() -> impl Fn(AgentStatusSnapshot) -> AgentStatusSnapshot {
+    let off = account_reads_off();
+    move |snapshot| {
+        if off && off_changes(&snapshot) {
+            without_provider_limits(snapshot)
+        } else {
+            snapshot
+        }
     }
+}
+
+fn without_provider_limits(mut snapshot: AgentStatusSnapshot) -> AgentStatusSnapshot {
     if has_provider_limits(&snapshot) {
         snapshot.quota_windows = vec![unsupported_quota_window("usage")];
         snapshot.credit_balances.clear();
@@ -398,15 +407,18 @@ pub(crate) fn without_withheld_limits(mut snapshot: AgentStatusSnapshot) -> Agen
     snapshot
 }
 
-/// [`without_withheld_limits`] for every status of a collection.
+/// [`withheld_limits_filter`] for every status of a collection.
 pub(super) fn withhold_collection_limits(collection: &mut AgentStatusCollection) {
+    if !account_reads_off() {
+        return;
+    }
     for snapshot in collection
         .snapshots
         .iter_mut()
         .chain(std::iter::once(&mut collection.source_health_snapshot))
     {
-        if withholds_limits(snapshot) {
-            *snapshot = without_withheld_limits(snapshot.clone());
+        if off_changes(snapshot) {
+            *snapshot = without_provider_limits(snapshot.clone());
         }
     }
 }
@@ -428,9 +440,9 @@ pub(crate) fn without_withheld_codex_limits(
 pub(crate) fn collection_without_withheld_limits(
     collection: std::sync::Arc<AgentStatusCollection>,
 ) -> std::sync::Arc<AgentStatusCollection> {
-    if !withholds_limits(&collection.source_health_snapshot)
-        && !collection.snapshots.iter().any(withholds_limits)
-    {
+    let changes = off_changes(&collection.source_health_snapshot)
+        || collection.snapshots.iter().any(off_changes);
+    if !changes || !account_reads_off() {
         return collection;
     }
     let mut collection = (*collection).clone();

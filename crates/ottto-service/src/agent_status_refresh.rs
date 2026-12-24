@@ -740,7 +740,7 @@ fn cached_from_owner(
         .filter(|candidate| source.map_or(true, |source| source == *candidate))
         .filter_map(|source| owner.lanes[index(source)].cached())
         .flat_map(|collection| collection.snapshots.clone())
-        .map(crate::agent_status::without_withheld_limits)
+        .map(crate::agent_status::withheld_limits_filter())
         .collect::<Vec<_>>()
 }
 

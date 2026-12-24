@@ -7,6 +7,7 @@ use super::super::account_reads::{
     ReadHeld,
 };
 use super::*;
+use crate::claude_refresher::{ConsentGate, SettingsConsentGate};
 use crate::snapshots::SnapshotSource;
 
 const DEVICE: &str = "synthetic-device";
@@ -288,11 +289,11 @@ fn off_clears_every_copy_of_a_provider_limit() {
         CLAUDE_ACCOUNT_WEEKLY_NOT_OFFERED_CAPABILITY,
         "synthetic",
     )];
-    let claude = crate::agent_status::without_withheld_limits(claude);
+    let claude = withheld_limits_filter()(claude);
     assert!(claude.capabilities.is_empty());
 
     // A kept status that had no limits to lose says why it has none.
-    let bare = crate::agent_status::without_withheld_limits(codex_no_limits());
+    let bare = withheld_limits_filter()(codex_no_limits());
     assert!(bare
         .diagnostics
         .iter()
@@ -407,9 +408,15 @@ fn codex_off_reads_nothing_hides_limits_and_keeps_the_account() {
 
     answer(Some(false));
     // A status from before the change loses its limits at every way out.
-    let withheld = crate::agent_status::without_withheld_limits(on.snapshots[0].clone());
+    let withheld = withheld_limits_filter()(on.snapshots[0].clone());
     assert!(!has_limits(&withheld));
     assert_eq!(withheld.account, on.snapshots[0].account);
+    // One body has one answer, also when the setting changes in between.
+    answer(Some(true));
+    let filter = withheld_limits_filter();
+    let first = filter(on.snapshots[0].clone());
+    answer(Some(false));
+    assert_eq!(filter(on.snapshots[0].clone()), first);
     assert!(
         !crate::snapshot_sync::backend_agent_status_rows(&on.snapshots)
             .iter()
@@ -486,9 +493,20 @@ fn claude_off_reads_nothing_hides_limits_and_keeps_the_account() {
     assert!(fixture.slot(&slot_id).collection.quota_snapshot.is_some());
     let owner = |token| claude_token_owner::proven_owner(&slot_id, token, true);
     assert!(owner("synthetic-token-one").is_some());
+    // The last step before a `claude` run that renews a login.
+    ottto_core::FileClaudeConfigSlotSettingsStore::default()
+        .set_upkeep_consent(1, true)
+        .expect("consent");
+    let renewal_starts = || {
+        SettingsConsentGate
+            .spawn_if_consented(&mut || std::process::Command::new("/usr/bin/true").spawn())
+            .is_some_and(|child| child.expect("spawn").wait().is_ok())
+    };
+    assert!(renewal_starts());
 
     answer(Some(false));
     assert!(owner("synthetic-token-two").is_none());
+    assert!(!renewal_starts());
     // Before the next pass, from the saved state of the last one.
     assert!(fixture.slot(&slot_id).collection.quota_snapshot.is_none());
     let calls = CLAUDE_OAUTH_PROVIDER_CALLS.load(std::sync::atomic::Ordering::SeqCst);

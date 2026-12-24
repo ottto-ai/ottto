@@ -310,7 +310,7 @@ pub(crate) trait ConsentGate {
 /// the read (nothing starts) or waits until the spawn has returned. The lock
 /// is released as soon as `spawn()` returns; nothing waits on the child under
 /// it. A failed read counts as off.
-struct SettingsConsentGate;
+pub(crate) struct SettingsConsentGate;
 
 impl ConsentGate for SettingsConsentGate {
     fn spawn_if_consented(

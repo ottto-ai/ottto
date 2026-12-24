@@ -548,7 +548,7 @@ pub(crate) fn withhold_limits(health: &mut SourceHealth) {
         detected.quota_resets_at = None;
     }
     if let Some(snapshot) = health.agent_status.take() {
-        let snapshot = crate::agent_status::without_withheld_limits(snapshot);
+        let snapshot = crate::agent_status::withheld_limits_filter()(snapshot);
         merge_current_plan_quota(&mut health.detected_uses, &snapshot);
         health.agent_status = Some(snapshot);
     }

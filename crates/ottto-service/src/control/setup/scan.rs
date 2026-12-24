@@ -505,11 +505,9 @@ fn publish_scan_result(
             );
             // Read again for each attempt: the setting may have changed since.
             let mut scan = scan.clone();
+            let withheld = crate::agent_status::withheld_limits_filter();
             for source in &mut scan.sources {
-                source.agent_status = source
-                    .agent_status
-                    .take()
-                    .map(crate::agent_status::without_withheld_limits);
+                source.agent_status = source.agent_status.take().map(&withheld);
             }
             backend_post_json_with_timeout(
                 &url,

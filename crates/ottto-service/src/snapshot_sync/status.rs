@@ -695,7 +695,7 @@ pub(crate) fn backend_agent_status_rows(
     snapshots
         .iter()
         .cloned()
-        .map(crate::agent_status::without_withheld_limits)
+        .map(crate::agent_status::withheld_limits_filter())
         .map(AgentStatusSnapshot::redacted_for_backend)
         .filter(|snapshot| !snapshot.is_unproved_claude_degraded_identity())
         .collect()

@@ -342,7 +342,7 @@ impl LocalDaemon {
         // The setting may have changed while a later source was read.
         Ok(snapshots
             .into_iter()
-            .map(crate::agent_status::without_withheld_limits)
+            .map(crate::agent_status::withheld_limits_filter())
             .collect())
     }
 
