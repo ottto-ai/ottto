@@ -866,7 +866,7 @@ impl Gate {
         )?;
         gate.restore_check(index);
         gate.first_day = match target.as_deref() {
-            Some(t) if t.start.is_some() || t.uploader.start_known() => t.start.unwrap_or_default(),
+            Some(t) if t.uploader.start_known() => t.start.unwrap_or_default(),
             // Only days after counting began here are surely this account's.
             _ => {
                 let began =
