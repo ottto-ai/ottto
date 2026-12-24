@@ -157,6 +157,11 @@ pub(super) fn first_named_day(answered: NamesFrom) -> Option<Day> {
     }
 }
 
+fn day_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Day>, D::Error> {
+    let saved = Value::deserialize(d)?;
+    Ok(saved.as_i64().and_then(|day| day.try_into().ok()))
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct UploadAck {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -169,8 +174,13 @@ pub(super) struct UploadAck {
     #[serde(default)]
     pub(super) names_enabled: Option<bool>,
     /// The first day with names this upload was built with. None when it went
-    /// without names, and on a receipt from before this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// without names, on a receipt from before this field, and for a value
+    /// that is no day: the rest of the receipt still counts.
+    #[serde(
+        default,
+        deserialize_with = "day_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(super) names_from: Option<Day>,
     pub(super) generation: u64,
     pub(super) state_sha: String,
@@ -324,6 +334,23 @@ pub(super) fn ack_path(state_dir: &Path, source: Source, scope_id: &str) -> Path
     state_dir
         .join("scopes")
         .join(format!("{}.upload.json", scope_file_stem(source, scope_id)))
+}
+
+/// Write the account's start on a folder's receipt in a pass that sends
+/// nothing yet, as an upload would: `start_lost` then still finds it. Nothing
+/// counts as sent, so the first pass that uploads sends every day since.
+pub(super) fn note_start(path: &Path, target: &UploadTarget) -> std::io::Result<AckWrite> {
+    let prior = UploadAck::load(path)?.unwrap_or_default();
+    let destination = target.receipt_key();
+    if target.start.is_none() || prior.destination == destination {
+        return Ok(AckWrite::default());
+    }
+    let noted = UploadAck {
+        windows: prior.windows,
+        destination,
+        ..Default::default()
+    };
+    noted.save(path)
 }
 
 /// Upload one scope if it changed (or is stale), and record the ack.

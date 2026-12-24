@@ -29,6 +29,8 @@ struct Pass {
     attempts: usize,
     /// The pass's own time: the server answers no earlier than that.
     now: Option<OffsetDateTime>,
+    /// The first day whose names may go, as answered in this pass.
+    names_first: Option<aggregate::Day>,
 }
 
 impl Uploader for Pass {
@@ -127,6 +129,7 @@ fn run_pass(
         large_turn: None,
         large_set_aside: None,
     };
+    let names_first = uploader.names_first;
     let target = UploadTarget {
         uploader,
         machine_id: "machine-test",
@@ -138,7 +141,7 @@ fn run_pass(
         },
         details_enabled: true,
         names_withheld: true,
-        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+        names_first,
         start,
     };
     let snapshots = match source {
@@ -158,6 +161,7 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         refuse: false,
         attempts: 0,
         now: None,
+        names_first: Some(upload::ALL_DAYS),
     }
 }
 

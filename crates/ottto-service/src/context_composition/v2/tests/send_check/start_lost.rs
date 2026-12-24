@@ -193,6 +193,96 @@ fn a_lost_start_and_an_account_change_send_nothing_old(source: Source) {
     handover.env.cleanup();
 }
 
+/// One pass of "b" on day `n` that does not learn from which day names go.
+fn waiting_pass(handover: &Handover, n: i64) {
+    let mut pass = pass_for("b", &handover.signed_in);
+    pass.names_first = None;
+    let stats = run_pass(&handover.env, handover.source, n, "device-b", &mut pass);
+    assert_eq!(pass.attempts, 0, "day {n}");
+    assert_eq!(stats.windows["uploads_wait_labels_time"], 1);
+    assert_eq!(stats.windows.get("starts_not_noted"), None);
+}
+
+/// The account has a start, and for several passes the server does not say
+/// from which day names go, so nothing is sent. The start lost then holds the
+/// folder as it does after an upload, also one without work since the start.
+fn a_start_lost_while_names_wait_sends_nothing(source: Source) {
+    for used_since in [true, false] {
+        let handover = Handover::new("start-lost-waiting", source, Some(1));
+        let env = &handover.env;
+        for n in [2, 3, 4] {
+            if used_since {
+                append_records(&handover.path, &handover.work(n, AFTER));
+            }
+            waiting_pass(&handover, n);
+        }
+        let noted = receipt(env, source);
+        assert!(noted.destination.starts_with("device-b|from "));
+        assert_eq!((noted.generation, noted.posted_at), (0, 0));
+
+        fs::remove_file(crate::backfill::backfill_state_path(&env.state)).unwrap();
+        waiting_pass(&handover, 4);
+        for n in [5, 13] {
+            let (sent, counted) = pass(&handover, n);
+            assert!(sent.is_empty(), "day {n}: {}", sent[0].body);
+            assert_eq!(counted.0, 1, "day {n}");
+        }
+        assert_eq!(receipt(env, source).destination, noted.destination);
+        handover.env.cleanup();
+    }
+}
+
+/// With the start still there, the first pass that learns the day sends every
+/// day since the start, once, and no earlier one.
+fn waiting_for_names_loses_no_day(source: Source) {
+    let handover = Handover::new("start-names-wait", source, Some(1));
+    for n in [2, 3] {
+        append_records(&handover.path, &handover.work(n, AFTER));
+        waiting_pass(&handover, n);
+    }
+    let (sent, counted) = pass(&handover, 3);
+    assert_eq!((sent.len(), counted.0), (1, 0));
+    for n in [2, 3] {
+        assert_eq!(has(&sent[0].body, n, AFTER), (true, true), "day {n}");
+    }
+    for n in [0, 1] {
+        assert!(!has(&sent[0].body, n, BEFORE).0, "day {n}");
+    }
+    assert!(!sent[0].body.to_string().contains(BEFORE));
+    assert!(pass(&handover, 3).0.is_empty(), "sent once");
+    handover.env.cleanup();
+}
+
+/// A receipt's first day with names that is no day counts as not known. The
+/// start the same receipt names still holds the folder.
+fn a_damaged_names_day_hides_no_start(source: Source) {
+    for damaged in [json!("2026-12-24"), json!({"day": 3}), json!(1u64 << 40)] {
+        let handover = Handover::new("start-names-damaged", source, Some(1));
+        let env = &handover.env;
+        append_records(&handover.path, &handover.work(2, AFTER));
+        assert_eq!(pass(&handover, 2).0.len(), 1);
+        let scope = env.scope(source);
+        let file = upload::ack_path(&env.state, source, &scope.scope_id);
+        let damage = || {
+            let mut saved = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+            saved["names_from"] = damaged.clone();
+            checkpoint::write_json(&file, &saved).unwrap();
+            assert_eq!(receipt(env, source).names_from, None);
+        };
+        damage();
+        // Not known: the pass looks again, finds the rows it sent, and mends it.
+        assert!(pass(&handover, 2).0.is_empty());
+        assert_eq!(receipt(env, source).names_from, Some(upload::ALL_DAYS));
+
+        damage();
+        fs::remove_file(crate::backfill::backfill_state_path(&env.state)).unwrap();
+        let (sent, counted) = pass(&handover, 3);
+        assert!(sent.is_empty(), "{damaged}: {}", sent[0].body);
+        assert_eq!(counted.0, 1);
+        handover.env.cleanup();
+    }
+}
+
 /// An account that never had a start is not held back by this: its receipts
 /// name no start, and those of the account before it are for another device.
 fn an_account_without_a_start_never_waits(source: Source) {
@@ -255,4 +345,34 @@ fn claude_without_a_start_never_waits() {
 #[test]
 fn codex_without_a_start_never_waits() {
     an_account_without_a_start_never_waits(Source::Codex);
+}
+
+#[test]
+fn claude_sends_nothing_when_the_start_is_lost_while_names_wait() {
+    a_start_lost_while_names_wait_sends_nothing(Source::Claude);
+}
+
+#[test]
+fn codex_sends_nothing_when_the_start_is_lost_while_names_wait() {
+    a_start_lost_while_names_wait_sends_nothing(Source::Codex);
+}
+
+#[test]
+fn claude_loses_no_day_while_names_wait() {
+    waiting_for_names_loses_no_day(Source::Claude);
+}
+
+#[test]
+fn codex_loses_no_day_while_names_wait() {
+    waiting_for_names_loses_no_day(Source::Codex);
+}
+
+#[test]
+fn claude_keeps_the_start_when_the_names_day_is_damaged() {
+    a_damaged_names_day_hides_no_start(Source::Claude);
+}
+
+#[test]
+fn codex_keeps_the_start_when_the_names_day_is_damaged() {
+    a_damaged_names_day_hides_no_start(Source::Codex);
 }

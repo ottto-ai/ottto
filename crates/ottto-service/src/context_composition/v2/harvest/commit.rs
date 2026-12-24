@@ -893,6 +893,7 @@ pub(super) fn run_source_inner(
     if let Some(target) = target.as_mut() {
         if target.names_unknown() {
             stats.count("uploads_wait_labels_time", 1);
+            note_starts(run, source, &index, target, window, &mut stats);
         } else {
             upload_other_scopes(
                 run, source, &mut index, &uploaded, target, window, &mut stats,
@@ -1697,6 +1698,33 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
     stats.upload_left_no_day += u64::from(result.left_no_day);
     stats.upload_dropped_non_v2 += result.dropped_non_v2;
     stats.upload_dropped_unsafe += result.dropped_unsafe;
+}
+
+/// A pass that waits for the first day with names sends nothing. The scopes an
+/// upload would have looked at still remember the account's start.
+fn note_starts(
+    run: &Run,
+    source: Source,
+    index: &Index,
+    target: &UploadTarget,
+    window: Window,
+    stats: &mut SourceStats,
+) {
+    if target.start.is_none_or(|first| first > window.today) {
+        return;
+    }
+    for scope_id in index.scope_generations.keys() {
+        if scope_retired(index, scope_id, window.today)
+            || index.quarantined_scopes.contains_key(scope_id)
+        {
+            continue;
+        }
+        let path = super::upload::ack_path(&run.state_dir, source, scope_id);
+        match super::upload::note_start(&path, target) {
+            Ok(write) => stats.record_ack(write),
+            Err(_) => stats.count("starts_not_noted", 1),
+        }
+    }
 }
 
 /// Scopes not read in this run: retry an unacknowledged change, or refresh
