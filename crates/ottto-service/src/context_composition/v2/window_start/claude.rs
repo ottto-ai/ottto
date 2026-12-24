@@ -889,19 +889,15 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         .collect();
         let labels = self.labels;
         let labels = |name: &str| labels && logged.contains(name);
-        // The client lists a row for most names, not for all, so a row goes
-        // by the name it carries, never by the name at its position.
-        let added: BTreeMap<&str, (&str, bool)> = strs(fields, "addedLines")
-            .into_iter()
-            .filter_map(|line| Some((line.trim(), carried(&logged, line)?)))
-            .collect();
         let built_in = strs(fields, "builtInTypes");
         let mut end = 0;
         let mut ends = Vec::new();
         for line in text.split_inclusive('\n') {
             end += line.len();
             let row = line.trim();
-            let named = added.get(row).copied();
+            // The client lists a row for most names, not for all, so a row
+            // goes by the name it carries, never by its position.
+            let named = carried(&logged, row);
             let sure = named.is_none_or(|(_, only)| only);
             let named = named.map(|(name, _)| name);
             let labels = |name: &str| sure && labels(name);
@@ -1054,8 +1050,8 @@ fn find_block(text: &str, block: &str) -> Option<usize> {
 /// row fits: the whole row, or what stands before a colon that ends the row
 /// or has a space after it. A name may hold a colon itself. Of several names
 /// the shortest gives the row its group, and the row goes without a name.
-fn carried<'v>(logged: &BTreeSet<&'v str>, line: &str) -> Option<(&'v str, bool)> {
-    let row = line.trim();
+fn carried<'v>(logged: &BTreeSet<&'v str>, row: &str) -> Option<(&'v str, bool)> {
+    let row = row.trim();
     let row = row.strip_prefix("- ").unwrap_or(row).trim_start();
     if let Some(name) = logged.get(row).copied() {
         return Some((name, true));
@@ -1119,14 +1115,17 @@ thread_local! {
 /// The run of the file's first lines that ends with `line`, when `run` of
 /// them end with the row before it. `run` is less than the whole file.
 fn follow(file: &[&str], back: &[usize], mut run: usize, line: &str) -> usize {
-    #[cfg(test)]
-    STEPS.with(|steps| steps.set(steps.get() + 1));
-    while run > 0 && file[run] != line {
+    loop {
         #[cfg(test)]
         STEPS.with(|steps| steps.set(steps.get() + 1));
+        if file[run] == line {
+            return run + 1;
+        }
+        if run == 0 {
+            return 0;
+        }
         run = back[run - 1];
     }
-    run + usize::from(file[run] == line)
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {
