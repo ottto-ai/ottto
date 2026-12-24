@@ -904,6 +904,17 @@ pub(crate) fn folders_taken(
     let folders = chosen.into_iter().map(|candidate| candidate.1).collect();
     (folders, left)
 }
+/// One fresh session start in `workspace`, in the sessions folder of `codex_home`.
+pub(crate) fn deliver_start_in(feed: &Arc<CodexPreludeFeed>, codex_home: &Path, workspace: &Path) {
+    let sessions = codex_home.join("sessions");
+    let started = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    let rows = [
+        meta(json!({"cwd": workspace, "timestamp": started})),
+        usage(3),
+    ];
+    let roots = [sessions.clone()];
+    write_rollout(feed, &roots, &sessions, "rollout-start.jsonl", &rows);
+}
 /// One fresh owned session start through the feed, as snapshot sync delivers it.
 pub(crate) fn deliver_fresh_start(feed: &Arc<CodexPreludeFeed>, dir: &Path) {
     let roots = [dir.join("sessions")];

@@ -1,0 +1,270 @@
+//! A pass whose settings request fails: names wait for the next pass, and a
+//! saved "names off" still sends the sizes. Each case runs a whole pass of
+//! Claude Code and of Codex against a local server.
+use super::*;
+use crate::codex_prelude_footprint::{self, CodexPreludeFeed};
+use crate::snapshot_client::{decode_activity_hint, read_http_bytes};
+use crate::upload_policy::remembered_policy;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const APPS: [SnapshotSource; 2] = [SnapshotSource::ClaudeCode, SnapshotSource::Codex];
+const WORKSPACE: &str = "synthetic-workspace";
+
+fn settings(app: SnapshotSource, titles: bool, folders: bool) -> Value {
+    json!({
+        "source": app.api_slug(), "server_time": "2026-12-20T00:00:00Z",
+        "record_count_15m": 0, "record_count_24h": 0,
+        "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
+        "recommended_scan_after": "2026-12-20T00:05:00Z",
+        "session_titles_enabled": titles, "workspace_labels_enabled": folders,
+    })
+}
+
+/// Answers the settings request with names on, or with an error while `down`,
+/// and accepts everything else. Counts the errors and keeps the start sizes.
+struct Backend {
+    base: String,
+    down: Arc<AtomicBool>,
+    failed: Arc<AtomicUsize>,
+    sent: Arc<Mutex<Vec<String>>>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Backend {
+    fn new(app: SnapshotSource) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let down = Arc::new(AtomicBool::new(true));
+        let failed = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (failing, failures, bodies) = (down.clone(), failed.clone(), sent.clone());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let bytes = read_http_bytes(&mut stream);
+                if bytes.is_empty() {
+                    return; // `drop` connects without a request.
+                }
+                let request = crate::snapshot_sync::decoded_http_request(&bytes);
+                let line = request.lines().next().unwrap_or_default();
+                let (status, body) = if line.contains("/relay-token") {
+                    (200, json!({"token": "synthetic-relay"}))
+                } else if line.contains("/activity-hints") {
+                    if failing.load(Ordering::SeqCst) {
+                        failures.fetch_add(1, Ordering::SeqCst);
+                        (500, json!({}))
+                    } else {
+                        (200, settings(app, true, true))
+                    }
+                } else {
+                    assert!(line.starts_with("POST /api/v1/context-footprint/snapshot "));
+                    bodies.lock().unwrap().push(request.clone());
+                    (200, json!({"accepted": true}))
+                };
+                let body = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        Self {
+            base,
+            down,
+            failed,
+            sent,
+            server: Some(server),
+        }
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        if TcpStream::connect(self.base.trim_start_matches("http://")).is_err() {
+            return; // Nothing would wake the server for the join.
+        }
+        let ended = self.server.take().unwrap().join();
+        if !std::thread::panicking() {
+            ended.unwrap();
+        }
+    }
+}
+
+/// One Mac with one recently used folder and a saved setting.
+struct Case {
+    app: SnapshotSource,
+    fake: crate::claude_spawn_gate::test_support::FakeClaudeEnv,
+    backend: Backend,
+    device: LocalDeviceBinding,
+    home: PathBuf,
+    support: PathBuf,
+    cwds: Arc<CwdProjection>,
+    starts: Arc<CodexPreludeFeed>,
+}
+
+impl Case {
+    fn new(app: SnapshotSource, titles: bool, folders: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("settings-unread");
+        fake.default_login_expires_in(time::Duration::hours(1));
+        fixed_folder_fake(
+            &fake,
+            &json!({"result": "**Model:** claude\n**Tokens:** 10k / 200k (5%)", "is_error": false})
+                .to_string(),
+        );
+        let root = fake.root.canonicalize().unwrap();
+        let (home, support) = (root.join("home"), root.join("support"));
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let workspace = root.join(WORKSPACE);
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir_all(home.join(".codex/sessions")).unwrap();
+        let device = LocalDeviceBinding {
+            device_id: "device-synthetic".to_string(),
+            machine_id: Some("otm_test".to_string()),
+            sources: vec!["claude_code".to_string(), "codex".to_string()],
+        };
+        ottto_core::FileDeviceStore::default()
+            .save(&device)
+            .unwrap();
+
+        let backend = Backend::new(app);
+        let identity = destination_identity(&device, "otm_test", &backend.base);
+        let claude = org_disabled_marker_path(&support);
+        let codex = support
+            .join(codex_prelude_footprint::STATE_DIR)
+            .join("org_disabled");
+        let quoted = serde_json::to_string(&identity).unwrap();
+        // Allowed now, and still allowed when an answer is missing.
+        for answer in [Some(true), None] {
+            assert!(harvest_allowed(&claude, &identity, answer));
+            assert!(harvest_allowed(&codex, &quoted, answer));
+        }
+        let saved = decode_activity_hint(settings(app, titles, folders)).unwrap();
+        remembered_policy(&support, &identity, Some(&saved));
+        let read = remembered_policy(&support, &identity, None);
+        assert_eq!(
+            (read.workspace(), read.names()),
+            (folders, titles && folders)
+        );
+
+        let cwds = Arc::new(CwdProjection::default());
+        let transcript = root.join("session.jsonl");
+        let now = SystemTime::now();
+        let line = json!({
+            "type": "user", "cwd": workspace,
+            "timestamp": OffsetDateTime::from(now).format(&Rfc3339).unwrap(),
+        });
+        fs::write(&transcript, format!("{line}\n")).unwrap();
+        project_transcripts(&cwds, &[(transcript, now)]);
+        let starts = Arc::new(CodexPreludeFeed::default());
+        let codex_home = home.join(".codex");
+        codex_prelude_footprint::tests::deliver_start_in(&starts, &codex_home, &workspace);
+        Self {
+            app,
+            fake,
+            backend,
+            device,
+            home,
+            support,
+            cwds,
+            starts,
+        }
+    }
+
+    fn pass(&self) {
+        let base = &self.backend.base;
+        let client = SnapshotApiClient::new(base.clone());
+        let (device, home, support) = (&self.device, &self.home, &self.support);
+        if self.app == SnapshotSource::Codex {
+            codex_prelude_footprint::harvest_source(
+                &client,
+                device,
+                "device-secret",
+                "otm_test",
+                base,
+                home,
+                support,
+                &self.starts,
+            )
+            .unwrap();
+        } else {
+            harvest_source(
+                &client,
+                device,
+                "device-secret",
+                "otm_test",
+                base,
+                home,
+                support,
+                &self.cwds,
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// Every file below `dir` with its content.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+/// [regress] A pass whose settings request failed sent start sizes under the
+/// saved setting, so names could go out after Readable labels were turned off.
+/// It now sends nothing, starts no Claude and changes no file; the next pass
+/// sends the folder. Folder names alone are enough to wait.
+#[test]
+#[serial_test::serial]
+fn a_failed_settings_request_holds_names_for_the_next_pass() {
+    for app in APPS {
+        for titles in [true, false] {
+            let case = Case::new(app, titles, true);
+            let before = files(&case.support);
+            case.pass();
+            assert_eq!(case.backend.failed.load(Ordering::SeqCst), 1, "{app:?}");
+            assert!(case.backend.sent().is_empty(), "{app:?} {titles}");
+            assert_eq!(files(&case.support), before, "{app:?}");
+            assert!(fixed_folder_runs(&case.fake).is_empty(), "{app:?}");
+
+            case.backend.down.store(false, Ordering::SeqCst);
+            case.pass();
+            let sent = case.backend.sent();
+            assert_eq!(sent.len(), 1, "{app:?}");
+            assert!(sent[0].contains(WORKSPACE), "{app:?}");
+        }
+    }
+}
+
+/// [behaviour] With names off in the saved setting there is nothing to hold:
+/// the sizes go, without the folder's name.
+#[test]
+#[serial_test::serial]
+fn a_failed_settings_request_still_sends_sizes_when_names_were_off() {
+    for app in APPS {
+        for titles in [true, false] {
+            let case = Case::new(app, titles, false);
+            case.pass();
+            assert_eq!(case.backend.failed.load(Ordering::SeqCst), 1, "{app:?}");
+            let sent = case.backend.sent();
+            assert_eq!(sent.len(), 1, "{app:?}");
+            assert!(!sent[0].contains(WORKSPACE), "{app:?}");
+            assert!(sent[0].contains("\"categories\""), "{app:?}");
+        }
+    }
+}
