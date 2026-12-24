@@ -134,6 +134,22 @@ struct Report {
     posts: usize,
     start_unclear: bool,
     caught_up: BTreeSet<String>,
+    stage: Option<crate::local_resource_diagnostics::StageWindow>,
+}
+
+impl Report {
+    /// The read stage of the ordinary pass has closed. From the first file a
+    /// step reads, its time and peak memory go into a stage row of their own,
+    /// in the same shape; a step that reads no file writes none.
+    fn read_begins(&mut self, source: Source) {
+        self.reads += 1;
+        self.stage.get_or_insert_with(|| {
+            crate::local_resource_diagnostics::StageWindow::begin_jsonl(
+                super::stage_source(source),
+                "context_composition_recount",
+            )
+        });
+    }
 }
 
 struct Pass<'a, 'r> {
@@ -319,9 +335,13 @@ pub(in crate::context_composition::v2) fn step(
     let path = journal_path(&run.state_dir, source);
     let (today, cut) = index.gate.recount_range(cut)?;
     report.start_unclear = first_kept_day(target, cut.unwrap_or(today), today).is_none();
+    let waits = cut.is_none() && index.gate.recount_waits_for_labels();
+    if waits {
+        report.stats.count("labels_off", 1);
+    }
     let mut journal = match load(&path).ok()? {
         Saved::Known(j) => j,
-        Saved::Missing if cut.is_some() => Box::new(Journal {
+        Saved::Missing if cut.is_some() || waits => Box::new(Journal {
             schema: SCHEMA,
             rule: if report.start_unclear { TYPE_RULES } else { 0 },
             ..Default::default()
@@ -329,8 +349,7 @@ pub(in crate::context_composition::v2) fn step(
         _ => return None,
     };
     if cut.is_none() && !journal.needs_repair() {
-        return journal
-            .has_history()
+        return (waits || journal.has_history())
             .then(|| journal.line(run.now, source, today, report));
     }
     if !report.start_unclear {

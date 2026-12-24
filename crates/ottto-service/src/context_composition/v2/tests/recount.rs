@@ -6,6 +6,7 @@ use crate::snapshot_roots::confirmed;
 mod admission;
 mod counts;
 mod folders;
+mod labels;
 mod post;
 mod receiver;
 mod restart;
@@ -174,6 +175,8 @@ struct Server {
     pause_at: Option<usize>,
     asked: std::cell::Cell<usize>,
     withdraw_after_hint: Option<fn(&mut Server)>,
+    labels_off: bool,
+    no_answer: bool,
     checks: std::cell::Cell<usize>,
     seconds: u64,
     history: Option<checkpoint::Stamp>,
@@ -182,7 +185,8 @@ struct Server {
 
 impl Uploader for Server {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
-        let hint = window_upload::tests::recount::fetched(
+        anyhow::ensure!(!self.no_answer, "no answer");
+        let mut hint = window_upload::tests::recount::fetched(
             self.day,
             self.typed,
             self.days,
@@ -190,6 +194,9 @@ impl Uploader for Server {
             self.folders,
             self.instruction_paths,
         );
+        if self.labels_off {
+            window_upload::tests::recount::labels_off(&mut hint);
+        }
         if let Some(withdraw) = self.withdraw_after_hint {
             withdraw(self);
         }

@@ -1892,6 +1892,14 @@ fn retire_install_backlog(
 
 /// Every index, shard, name cache and upload buffer belongs to this source
 /// invocation. Allocator relief runs once after the worker process has exited.
+/// The source name on this app's stage rows.
+fn stage_source(source: Source) -> &'static str {
+    match source {
+        Source::Claude => "claude_code",
+        Source::Codex => "codex",
+    }
+}
+
 pub(super) fn run_source(
     run: &mut Run,
     source: Source,
@@ -1900,10 +1908,7 @@ pub(super) fn run_source(
     cutoff: Option<Stamp>,
 ) -> SourceStats {
     let _read_window = crate::local_resource_diagnostics::StageWindow::begin_jsonl(
-        match source {
-            Source::Claude => "claude_code",
-            Source::Codex => "codex",
-        },
+        stage_source(source),
         "context_composition_read",
     );
     let started = Instant::now();

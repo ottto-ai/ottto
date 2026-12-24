@@ -296,3 +296,66 @@ fn a_recounted_claude_day_gains_its_start_parts_and_keeps_its_tokens_by_type() {
     assert_eq!(starts["claude"], index);
     c.env.cleanup();
 }
+
+// The stage rows a recount step writes, and its log line if it wrote one.
+fn stage_rows(c: &mut Case) -> (Option<String>, Vec<Value>) {
+    let (line, rows) = crate::local_resource_diagnostics::capture(|| {
+        c.server.step(&c.env, SOURCE, None, &mut None)
+    });
+    let own = |row: &Value| row["stage"] == "context_composition_recount";
+    (line, rows.into_iter().filter(own).collect())
+}
+
+#[test]
+fn only_a_step_that_reads_a_file_writes_a_stage_row() {
+    let mut c = Case::import_with("recount-stage-row", SOURCE, 2, |_| {});
+    c.reset_selection();
+
+    // The receiver does not ask for a recount.
+    let asked = std::mem::take(&mut c.server.days);
+    let (line, rows) = stage_rows(&mut c);
+    assert!(line.is_none() && rows.is_empty());
+    c.server.days = asked;
+
+    // One file is chosen and read: one row, shaped like the read stage's.
+    let (line, rows) = stage_rows(&mut c);
+    assert!(line.unwrap().contains("reads=1 "));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["source"], "claude_code");
+    assert!(rows[0]["observation"]["wall_elapsed_us"].is_u64());
+
+    // Nothing is left to read.
+    let (line, rows) = stage_rows(&mut c);
+    assert!(line.unwrap().contains("todo=0 "));
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn a_step_that_waits_for_labels_writes_no_stage_row() {
+    let mut c = Case::import_with("recount-stage-row-labels", SOURCE, 2, |_| {});
+    c.reset_selection();
+    c.server.labels_off = true;
+    let (line, rows) = stage_rows(&mut c);
+    assert!(line.unwrap().contains(r#""labels_off": 1"#));
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn a_step_whose_chosen_file_waits_writes_no_stage_row() {
+    let mut c = Case::fresh(1);
+    // Too little time is left to start the file: it is chosen and not read.
+    c.server.seconds = 300;
+    let (line, rows) = stage_rows(&mut c);
+    assert!(line.unwrap().contains("todo=1 "));
+    assert!(rows.is_empty());
+    c.server.seconds = 600;
+    let mut index = read_index(&c.env.state, SOURCE);
+    index.files.get_mut(&c.key).unwrap().waiting = true;
+    checkpoint::write_json(&harvest::index_path(&c.env.state, SOURCE), &index).unwrap();
+    let (line, rows) = stage_rows(&mut c);
+    let line = line.unwrap();
+    assert!(line.contains("todo=1 done=0 ") && line.contains("reads=0 posts=0"));
+    assert!(line.contains(r#""held_full_read": 1"#));
+    assert!(rows.is_empty());
+    c.env.cleanup();
+}

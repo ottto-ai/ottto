@@ -29,6 +29,8 @@ use std::{fs, io};
 pub(super) const MAX_READS: u8 = 3;
 const MAX_REPAIRS: u8 = 3;
 const LAST_START: Duration = Duration::from_secs(5 * 60);
+// The folder's saved state is missing, unreadable or of another generation.
+const STATE: Held = Held::Wait("held_state");
 
 pub(in crate::context_composition::v2) struct Ready {
     pub(in crate::context_composition::v2) key: String,
@@ -56,14 +58,15 @@ pub(in crate::context_composition::v2) struct NewCount {
 enum Held {
     StartLost,
     Ended(&'static str),
-    Wait,
+    // Why the file waits, for the pass line. A wait before the read spends no try.
+    Wait(&'static str),
     Again,
 }
 
 impl Ready {
     fn open(&self) -> Result<(fs::File, fs::Metadata), Held> {
-        let file = fs::File::open(&self.path).map_err(|_| Held::Wait)?;
-        let metadata = file.metadata().map_err(|_| Held::Wait)?;
+        let file = fs::File::open(&self.path).map_err(|_| Held::Wait("held_file"))?;
+        let metadata = file.metadata().map_err(|_| Held::Wait("held_file"))?;
         self.verify(&file, &metadata)?;
         Ok((file, metadata))
     }
@@ -93,7 +96,7 @@ impl Pass<'_, '_> {
         let id = self
             .admitted_scope(index, pin, true)
             .map_err(|reason| match reason {
-                "waiting" => Held::Wait,
+                "waiting" => Held::Wait("held_full_read"),
                 "no_folder" => Held::Ended(reason),
                 _ => Held::Ended("not_allowed"),
             })?;
@@ -102,24 +105,24 @@ impl Pass<'_, '_> {
             || index.initializing_windows.contains(id)
             || gate.masking_due(index, id)
         {
-            return Err(Held::Wait);
+            return Err(Held::Wait("held_folder"));
         }
         let metadata = self.metadata(path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => Held::Ended("gone"),
-            _ => Held::Wait,
+            _ => Held::Wait("held_file"),
         })?;
         let first = gate.first(&metadata).ok_or(Held::Ended("not_allowed"))?;
         let dir = &self.run.state_dir;
         let manifest = scope_path(dir, self.source, id);
         let mut scope = load_manifest(&manifest, self.source, id, false)
-            .map_err(|_| Held::Wait)?
-            .ok_or(Held::Wait)?;
+            .map_err(|_| STATE)?
+            .ok_or(STATE)?;
         let shard = shard_id(key);
         if index.scope_generations.get(id) != Some(&scope.generation) {
-            return Err(Held::Wait);
+            return Err(STATE);
         }
-        scope.load_shard(&manifest, shard).map_err(|_| Held::Wait)?;
-        let cp = scope.files.get_mut(key).ok_or(Held::Wait)?;
+        scope.load_shard(&manifest, shard).map_err(|_| STATE)?;
+        let cp = scope.files.get_mut(key).ok_or(STATE)?;
         if cp.path != pin.path {
             return Err(Held::Ended("rewritten"));
         }
@@ -140,10 +143,10 @@ impl Pass<'_, '_> {
             )
             .is_none()
         {
-            return Err(Held::Wait);
+            return Err(Held::Wait("held_start"));
         }
         let ack = read_json::<UploadAck>(&ack_path(dir, self.source, id))
-            .map_err(|_| Held::Wait)?
+            .map_err(|_| STATE)?
             .unwrap_or_default();
         if target.start_lost(Some(&ack)) {
             return Err(Held::StartLost);
@@ -151,21 +154,26 @@ impl Pass<'_, '_> {
         let mut hide = false;
         for record in &mut cp.parse.counts {
             if record.live_in(gate).is_some() {
-                if record.inherit_mask(&ack.windows) && repair.is_none() {
-                    return Err(Held::Ended("names_held"));
-                }
+                record.inherit_mask(&ack.windows);
                 hide |= record.hidden();
             }
         }
-        if entry.wait_until.is_some_and(|day| self.today < day)
-            || gate.holds_posted(cp.parse.counts.last(), repair)
-        {
-            return Err(Held::Wait);
+        // Hidden names stay hidden for the life of a saved count, so its
+        // replacement would remove the names of days sent before they were
+        // hidden. Only a repair goes on: its old count is already stale.
+        if hide && repair.is_none() {
+            return Err(Held::Ended("names_held"));
+        }
+        if entry.wait_until.is_some_and(|day| self.today < day) {
+            return Err(Held::Wait("held_days"));
+        }
+        if gate.holds_posted(cp.parse.counts.last(), repair) {
+            return Err(Held::Wait("held_posted"));
         }
         Ok(Ready {
             key: key.into(),
             scope: id.into(),
-            prior: scope.shards.get(&shard).ok_or(Held::Wait)?.clone(),
+            prior: scope.shards.get(&shard).ok_or(STATE)?.clone(),
             revision: scope.generation,
             info: scope.info,
             path: path.into(),
@@ -264,7 +272,7 @@ impl Pass<'_, '_> {
         }
         window_upload::finish(&mut state.counts, revision, false);
         if index.gate.holds_posted(state.counts.last(), repair) {
-            return Err(Held::Wait);
+            return Err(Held::Wait("held_posted"));
         }
         let modified = stamp(&after).0;
         if after.len() == ready.end
@@ -493,7 +501,12 @@ impl Pass<'_, '_> {
                             journal.save(&self.path, &mut report.stats)?;
                             continue;
                         }
-                        Err(_) => continue,
+                        Err(held) => {
+                            if let Held::Wait(why) = held {
+                                report.stats.count(why, 1);
+                            }
+                            continue;
+                        }
                     };
                     let mut clock = index.last_window_ms;
                     let generation = next_generation(
@@ -508,11 +521,12 @@ impl Pass<'_, '_> {
                     journal.active = Some(key.clone());
                     journal.save(&self.path, &mut report.stats)?;
                     drop(guard);
-                    report.reads += 1;
+                    report.read_begins(self.source);
                     #[cfg(test)]
                     stop("active")?;
                     let result = self.read_whole(index, ready, opened, posted, first);
-                    if matches!(result, Err(Held::Wait)) {
+                    if let Err(Held::Wait(why)) = result {
+                        report.stats.count(why, 1);
                         journal.files.get_mut(key).ok_or(())?.wait_until =
                             Some(self.today.saturating_add(2));
                     }
@@ -521,7 +535,10 @@ impl Pass<'_, '_> {
                     stop("read")?;
                     result
                 }
-                Err(Held::Wait) => continue,
+                Err(Held::Wait(why)) => {
+                    report.stats.count(why, 1);
+                    continue;
+                }
                 Err(other) => Err(other),
             };
             journal.active = None;
@@ -539,7 +556,7 @@ impl Pass<'_, '_> {
                 }
                 Err(Held::StartLost) => report.start_unclear = true,
                 Err(Held::Ended(reason)) => journal.end(key, reason),
-                Err(Held::Wait | Held::Again) => {
+                Err(Held::Wait(_) | Held::Again) => {
                     if journal.files[key].tries >= limit {
                         journal.end(key, end);
                     }

@@ -1166,8 +1166,17 @@ replacements. Each replacement covers one file's session
 days from the requested date, limited to the days the account brought
 to this Mac. Daily totals stay unchanged.
 
+A recount needs Readable labels on in the settings answer of its own step.
+While they are off it selects nothing, counts `labels_off` on the pass line
+and leaves the rule number, so the request stays open. A file whose saved
+count has hidden names ends as `names_held`, because its replacement would
+remove the names of days sent before. Only a repair, whose old count is
+already stale, sends such a file again, without names.
+
 Each file gets up to three tries for a recount, and up to three more for a
-repair after a lost answer. The journal records each try before
+repair after a lost answer. A file that cannot be read yet waits without
+spending a try, and the pass line counts it under its reason (`held_*`).
+The journal records each try before
 a read from byte zero through the saved offset. Before posting, it records
 which old count might fall behind. A stop before publication leaves that
 count in place. If the answer was lost and the server later calls the old
