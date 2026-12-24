@@ -9462,17 +9462,84 @@ fn claude_desktop_scan_reads_every_session_file_of_a_full_folder() {
                 })
         };
         let (current_org, session) = reading(&current).expect("current account");
-        assert_eq!(session.as_deref(), Some("copied"), "{store}");
         assert_eq!(
             reading(&other),
             Some((Some(other_org.clone()), None)),
             "{store}"
         );
-        // Only a code session names the current workspace.
-        if store == code {
-            assert_eq!(current_org.as_deref(), Some(full_org.as_str()));
-        }
+        // Only a code session names the current workspace, and the reading names
+        // a session of that workspace.
+        let named = if store == code {
+            (full_org.as_str(), "copied")
+        } else {
+            (small_org.as_str(), "small")
+        };
+        assert_eq!(
+            (current_org.as_deref(), session.as_deref()),
+            (Some(named.0), Some(named.1)),
+            "{store}"
+        );
     }
+}
+
+/// [behaviour] The current account's readings name only sessions of the
+/// workspace they name: its newest session there, and of the sessions copied
+/// from another account only those there.
+#[test]
+fn claude_desktop_current_account_names_sessions_of_the_current_workspace() {
+    let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let (current, other) = (uuid(1), uuid(2));
+    let (current_org, second_org, other_org) = (uuid(11), uuid(12), uuid(13));
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-own-sessions");
+    let root = scratch_dir.to_path_buf();
+    std::fs::write(
+        root.join("config.json"),
+        format!(r#"{{"lastKnownAccountUuid":"{current}"}}"#),
+    )
+    .expect("write config");
+    let write = |store: &str, account: &str, org: &str, id: &str, activity: i64| {
+        let folder = root.join(store).join(account).join(org);
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let body = format!(r#"{{"cliSessionId":"{id}","lastActivityAt":{activity}}}"#);
+        write_desktop_file(
+            &folder.join(format!("local_{id}.json")),
+            &body,
+            1_780_000_000,
+        );
+    };
+    let (code, agent_mode) = ("claude-code-sessions", "local-agent-mode-sessions");
+    // The newest code session names the workspace; newer sessions are elsewhere.
+    write(code, &current, &current_org, "own", 300);
+    write(code, &current, &current_org, "own-older", 250);
+    write(agent_mode, &current, &second_org, "newest", 500);
+    // An older copy in the current workspace does not make it that session's.
+    write(code, &current, &current_org, "moved", 200);
+    write(agent_mode, &current, &second_org, "moved", 400);
+    // Copies of another account's sessions, one in each workspace.
+    write(code, &current, &current_org, "copied-here", 280);
+    write(agent_mode, &current, &second_org, "copied-there", 450);
+    write(code, &other, &other_org, "copied-here", 100);
+    write(code, &other, &other_org, "copied-there", 100);
+
+    let readings = claude_desktop_plan_observations_from_root(&root, "2026-08-12T08:00:00Z")
+        .into_iter()
+        .filter(|reading| reading.account_id.as_deref() == Some(current.as_str()))
+        .map(|reading| {
+            (
+                reading.organization_id,
+                reading.source_session_id,
+                reading.observed_at,
+            )
+        })
+        .collect::<Vec<_>>();
+    let named = |id: &str, seconds: u64| {
+        (
+            Some(current_org.clone()),
+            Some(id.to_string()),
+            rfc3339_from_unix_seconds(seconds),
+        )
+    };
+    assert_eq!(readings, [named("own", 300), named("copied-here", 280)]);
 }
 
 #[test]
