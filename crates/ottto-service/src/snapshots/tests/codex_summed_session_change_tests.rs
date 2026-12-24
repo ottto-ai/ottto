@@ -361,7 +361,14 @@ fn resumed_priority_session_completes_and_counts_after_compression() {
     let (_, cold, _, _, _) = page(&c, ScanIndex::default(), Arc::default());
     let counted = route(&index, &scan, posts);
     money_oracle::assert_equivalent(&emitted(&index, &cold), &counted);
-    assert_quiet(&c, ScanIndex::load(session.path()).unwrap(), &counted);
+    let mut index = ScanIndex::load(session.path()).unwrap();
+    e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+    let (_, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
+    assert_eq!(
+        (posts.len(), consumed, scan.census_complete),
+        (0, 0, true),
+        "nothing is counted or sent again"
+    );
 }
 
 /// [money] A plain file under the old name excuses nothing by its name alone:
