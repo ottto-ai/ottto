@@ -1014,6 +1014,8 @@ session under the same name, replies written after the later file's
 creation can count twice, once in each file. The pass log's
 `replies_before_birth` counts only declined replies dated within 60 seconds
 before file creation because the reader treats older lines as copies.
+`reply_lines_older_than_file` counts those older reply lines as a pass
+reads them: lines, not replies, so it is high at a file's first read.
 The replay age check remains a diagnostic and guards the first charge.
 A record summing several prompts cannot supply one order.
 
@@ -1062,7 +1064,9 @@ Pieces are split and packed with text inline. At assembly the sender
 replaces text cells with positions in one `names` list per body.
 Item tables always include exact tokens and images, giving 17 columns.
 Days counted under this build's rules have 22, adding the five totals
-in the order above. After masking and merging, rows join on window start,
+in the order above. A day with requests, none of them unmeasured,
+and no credited token of any type is sent with 17 and without a start
+table, because a zero would read as a count. After masking and merging, rows join on window start,
 key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
 A reply crossing midnight can leave only type totals on its last day.
@@ -1077,13 +1081,15 @@ openings whole. Claude Code always sends whole openings without this table.
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
 window and prompt order stay available until more than fourteen idle
-days have passed. A session resumed after up to fourteen idle days continues
-the same window, so ordinary counts also grow where counting previously
-stopped until the next compaction. If only settled keys remain, they share
-growth equally. A restart that skips bytes drops the window
+days have passed. A quiet shard keeps its windows until it is loaded, so
+fourteen days is when a window may go, not when it goes. A session resumed
+after up to fourteen idle days continues the same window, so ordinary
+counts also grow where counting previously stopped until the next
+compaction. If only settled keys remain, they share growth equally. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
-Only a day due to send 22 columns waits for its open reply to settle.
+Only a day counted under this build's rules waits for its open reply to
+settle, whichever width it would be sent in.
 For a pending charge on day D, the sender holds the day through server
 day D+2 in UTC. From D+3 it tries to settle the counts in an already
 selected checkpoint, even on a late first visit or after a recent touch.

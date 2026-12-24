@@ -3,8 +3,13 @@ use super::*;
 
 /// The fields of one pass by "b" on day `n`, and each one's value.
 fn fields(handover: &Handover, n: i64) -> (String, BTreeMap<String, String>) {
+    fields_from(handover, n, "device-b")
+}
+
+/// The same from another connection of "b".
+fn fields_from(handover: &Handover, n: i64, device: &str) -> (String, BTreeMap<String, String>) {
     let mut pass = pass_for("b", &handover.signed_in);
-    let stats = run_pass(&handover.env, handover.source, n, "device-b", &mut pass);
+    let stats = run_pass(&handover.env, handover.source, n, device, &mut pass);
     let line = stats.send_fields();
     let values = line
         .split(' ')
@@ -60,9 +65,18 @@ fn the_pass_line_tells_a_start_date_from_an_unclear_one() {
             "upload_sent=0 upload_left_no_day=0 upload_start_unclear=1"
         );
 
-        // No start date at all: sent, and nothing about a start.
+        // The start is gone on the connection that uploaded under it: the
+        // folder waits, and the line shows neither an upload nor a start.
         save_start(&handover.env, "b", None);
-        let (line, values) = fields(&handover, 3);
+        let (line, _) = fields(&handover, 3);
+        assert_eq!(
+            line,
+            "upload_sent=0 upload_left_no_day=0 upload_start_unclear=0"
+        );
+
+        // No start date at all, on a connection of its own: sent, and nothing
+        // about a start.
+        let (line, values) = fields_from(&handover, 3, "device-c");
         assert!(count(&values, "upload_sent") >= 1, "{line}");
         assert_eq!(values["upload_left_no_day"], "0", "{line}");
         assert_eq!(values["upload_start_unclear"], "0", "{line}");
