@@ -1,5 +1,6 @@
 //! Synthetic lines through both handlers, with a checkpoint after each line.
 mod content;
+mod repeated_results;
 mod starts;
 
 use super::*;

@@ -698,7 +698,6 @@ fn progress_rows_restart_between_pages_equals_in_ram_pages() {
                     || Ok(()),
                     None,
                     None,
-                    Default::default(),
                 )
                 .unwrap();
                 if restart {
@@ -1046,7 +1045,6 @@ fn progress_rows_own_graph_saves_never_reload_the_next_page() {
                     || Ok(()),
                     None,
                     None,
-                    Default::default(),
                 )
                 .unwrap(),
                 "growth" => {

@@ -302,12 +302,6 @@ fn trace_keys_choose_the_most_specific_root() {
 impl ScanIndex {
     pub(crate) fn oracle_schedule_debt(&self, roots: &[PathBuf]) -> Value {
         let mut holds = BTreeMap::<String, Vec<&str>>::new();
-        for root in self.claude_usage_authority_quarantine.keys() {
-            holds
-                .entry(root.clone())
-                .or_default()
-                .push("usage_authority");
-        }
         for key in self.claude_account_deferred_holds.keys() {
             let (root, _) = claude_index_path_family_member(Path::new(key)).expect("Claude hold");
             holds.entry(root).or_default().push("account_ownership");

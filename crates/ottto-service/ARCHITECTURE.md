@@ -950,8 +950,9 @@ Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
 A later verification failure leaves those writes counted. For each ordinary
 shard save the estimate includes only `counts_shared_uncompressed`, the
-JSON length of its nonempty counts arrays. For each masking or consent
-rewrite it includes only the packed shard size in `session_shards`. It also
+JSON length of its nonempty counts arrays. For each sender settlement,
+masking or consent rewrite it includes only the packed shard size in
+`session_shards`. It also
 includes `receipts_uncompressed` (the JSON in the acknowledgement's windows
 map), plus install and clock file lengths. `frozen_uncompressed` stays zero
 because projected pieces live only in memory. Shared zstd frames have no
@@ -1013,6 +1014,8 @@ session under the same name, replies written after the later file's
 creation can count twice, once in each file. The pass log's
 `replies_before_birth` counts only declined replies dated within 60 seconds
 before file creation because the reader treats older lines as copies.
+`reply_lines_older_than_file` counts those older reply lines as a pass
+reads them: lines, not replies, so it is high at a file's first read.
 The replay age check remains a diagnostic and guards the first charge.
 A record summing several prompts cannot supply one order.
 
@@ -1061,8 +1064,10 @@ Pieces are split and packed with text inline. At assembly the sender
 replaces text cells with positions in one `names` list per body.
 Item tables always include exact tokens and images, giving 17 columns.
 Days counted under this build's rules have 22, adding the five totals
-in the order above. After masking and merging, rows join on window start,
-key and model. Either set of counts can keep a row, including `not_placed`
+in the order above. A day with requests, none of them unmeasured,
+and no credited token of any type is sent with 17 and without `wake_ups`
+or a start table, because a zero would read as a count. After masking
+and merging, rows join on window start, key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
 A reply crossing midnight can leave only type totals on its last day.
 Layouts that omit those totals skip the empty unit. A later hint can
@@ -1084,25 +1089,68 @@ proven arrival the reason is `unknown`, including every Codex request.
 
 For Codex days with 22-column rows, the first piece also carries
 `start_parts`, with `[0]` when no start could be divided. If the table
-would exceed the piece size limit, the sender omits it and keeps the
-openings whole. Claude Code always sends whole openings without this table.
+would exceed the piece size limit, or would leave the first piece without
+a row, the sender omits it and keeps the openings whole. The receiver takes
+the table only beside rows of its own piece. Claude Code always sends whole
+openings without this table.
+
+A server's name in that table is one label, or the two labels its first
+double underscore or its slash separates (`codex_apps__github` is sent as
+`codex_apps/github`). A name of any other form goes unsent, because a name
+the receiver refuses costs the whole unit. The names each kind can carry are
+listed in `fixtures/context_counter/start_part_names.json`, which a test
+here and the receiver's own name rule are both held to; each side pins the
+file's SHA-256.
+
+A tool, server, agent or skill name the name rule refuses goes unsent: its
+tokens stay under the general label, or its start part under no name. Each
+such use adds one to `names_refused` on the source's
+`context_composition_v2_metrics` line, or to `server_names_ambiguous` when
+the reason is a server whose own name holds a double underscore (the tools
+of such a connector go by the general label today). The counts are per pass
+and are neither saved nor sent.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
 window and prompt order stay available until more than fourteen idle
-days have passed. A session resumed after up to fourteen idle days continues
-the same window, so ordinary counts also grow where counting previously
-stopped until the next compaction. If only settled keys remain, they share
-growth equally. A restart that skips bytes drops the window
+days have passed. A quiet shard keeps its windows until it is loaded, so
+fourteen days is when a window may go, not when it goes. A session resumed
+after up to fourteen idle days continues the same window, so ordinary
+counts also grow where counting previously stopped until the next
+compaction. If only settled keys remain, they share growth equally. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
-Only a day due to send 22 columns waits for its open reply to settle.
-A last Claude Code reply without a stop reason holds that day until the
-third UTC day unless the reply settles sooner.
-The hold expires when the server reaches the third UTC day after that day,
-48 to 72 hours after the last usage line. The next upload includes ordinary
-counts and any type totals already credited. The pending charge stays with
-the window. If it settles later, a new revision includes its totals.
+Only a day counted under this build's rules waits for its open reply to
+settle, whichever width it would be sent in.
+For a pending charge on day D, the sender holds the day through server
+day D+2 in UTC. From D+3 it tries to settle the counts in an already
+selected checkpoint, even on a late first visit or after a recent touch.
+This uses the same settlement as an idle read and leaves the window and
+repair data intact. Before posting, the sender verifies and publishes the
+replacement shards together with any masking changes under the account
+and label fence.
+
+If a save or verification fails after settlement starts, the sender
+prepares the scope once more from disk with settlement disabled. This
+second preparation holds only days with a still-pending charge through
+D+5. From D+6 those days can go out with the charge still pending.
+Other days follow the usual delivery rules. If preparation fails again,
+the sender skips the scope for this pass. An account or label fence
+failure stops publication and delivery for that scope.
+
+Settlement needs a matching, caught-up pin and checkpoint. A file selected
+for reading, awaiting repair or restart, quarantined or with a failed read
+normally sends its day after the two-day hold with the charge still pending.
+A later visit to the shard by the reader can still settle an idle
+quarantined file. The reader skips a pending charge with unread data,
+a failed read this pass or a pending repair or restart.
+`charge_left_waiting` counts a typed day once when the sender saves
+acceptance of all its pieces with the charge still pending. Later
+settlement can send a revised day.
+`charge_days_held` counts the days a pass held past the two-day hold
+because the save of a settled charge failed. It counts per pass, so a day
+held on three passes counts three times.
+
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an

@@ -177,7 +177,6 @@ impl ScanIndex {
                 &progress,
                 &LocalHoldSettlement {
                     held_entity_count: 0,
-                    retry_pending_family_count: 0,
                     held_fingerprints: BTreeSet::new(),
                     account_deferred_fingerprints: BTreeSet::new(),
                     progress_blocking: false,

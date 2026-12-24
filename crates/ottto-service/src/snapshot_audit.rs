@@ -338,7 +338,7 @@ fn audit_page(
                 index,
                 &options.machine_id,
             );
-            let (disposition, _, stats) = crate::snapshot_sync::apply_claude_local_evidence_to_scan(
+            let (disposition, stats) = crate::snapshot_sync::apply_claude_local_evidence_to_scan(
                 support_dir,
                 &mut scan,
                 index,

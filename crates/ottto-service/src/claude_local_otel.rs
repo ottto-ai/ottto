@@ -3414,14 +3414,13 @@ mod tests {
     }
 
     /// [behaviour] The evidence_read record carries its memory checkpoints:
-    /// the kept rows, the largest root with its actual keep bit, and the
-    /// legacy owners; allocator in-use bytes only where the system reports them.
+    /// kept rows, the largest root with its actual keep bit, and allocator
+    /// in-use bytes where the system reports them.
     #[cfg(unix)]
     #[test]
     fn evidence_read_reports_memory_checkpoints() {
         let (dir, _, mut index, mut scan) = mixed_scan_fixture("ottto-evidence-mem");
-        // Canonical trace fingerprints, so the legacy owner graph takes both
-        // requests instead of refusing the root.
+        // Use valid fingerprints so the strict reader retains both traces.
         let traces = load_claude_trace_ownership_evidence(&dir, ["sess-mixed".into()])
             .evidence
             .remove("sess-mixed")
@@ -3447,7 +3446,6 @@ mod tests {
         assert_eq!(mem["kept_rows"], 4);
         assert_eq!(mem["largest_root_rows"], 4);
         assert_eq!(mem["largest_root_kept"], true);
-        assert_eq!(mem["legacy_owners"], 2);
         assert_eq!(mem["groups"], 1);
         assert!(mem["side_file_bytes"].as_u64().unwrap() > 0);
         let in_use = mem["in_use_bytes"].as_array().unwrap();
@@ -3505,11 +3503,10 @@ mod tests {
         let reference_receipt = API_READ_RECEIPT.with(|r| r.get());
         assert_eq!(reference_receipt.0, 2);
         API_READ_RECEIPT.with(|r| r.set((0, 0, false)));
-        let (disposition, withheld, stats) =
+        let (disposition, stats) =
             crate::snapshot_sync::apply_claude_local_evidence_to_scan(&dir, &mut scan, &mut index);
         assert_eq!(disposition, reference.0);
-        assert_eq!(withheld, reference.1);
-        assert_eq!(stats, reference.2);
+        assert_eq!(stats, reference.1);
         assert_eq!(
             serde_json::to_value(&scan.snapshots).unwrap(),
             serde_json::to_value(&reference_scan.snapshots).unwrap()
@@ -3604,7 +3601,7 @@ mod tests {
             .remove(0);
         bad_trace.session_id = "bad-root".into();
         append_trace_ownership_evidence(&dir, &bad_trace).unwrap();
-        let (_, _, stats) =
+        let (_, stats) =
             crate::snapshot_sync::apply_claude_local_evidence_to_scan(&dir, &mut scan, &mut index);
         assert_eq!(stats.candidate_root_count, 2);
         assert_eq!(stats.paired_sidecar_root_count, 2);

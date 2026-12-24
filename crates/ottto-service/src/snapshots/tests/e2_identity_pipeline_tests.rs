@@ -87,7 +87,7 @@ fn e2_page_with(
             index,
             "e2-identity-machine",
         );
-        let (disposition, _, stats) = match accepted {
+        let (disposition, stats) = match accepted {
             None => {
                 crate::snapshot_sync::apply_claude_local_evidence_to_scan(support, &mut scan, index)
             }
@@ -860,7 +860,7 @@ fn e2_page_with_stats(
             &index,
             "e2-identity-machine",
         );
-        let (disposition, _, stats) = crate::snapshot_sync::apply_claude_local_evidence_to_scan(
+        let (disposition, stats) = crate::snapshot_sync::apply_claude_local_evidence_to_scan(
             support, &mut scan, &mut index,
         );
         (scan.snapshots, disposition, stats)
@@ -1043,7 +1043,7 @@ fn e2_bound_trace_page(
             );
         }
         assert_eq!(index.claude_history_emission.files.len(), 2);
-        let (disposition, _, stats) =
+        let (disposition, stats) =
             crate::snapshot_sync::apply_claude_local_evidence_to_scan_with_accepted_for_test(
                 support, &mut scan, index, accepted,
             );

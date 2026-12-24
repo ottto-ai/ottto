@@ -418,18 +418,26 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());
     let line_type = view.kind.str();
     let line_type = line_type.as_deref().unwrap_or("");
+    // A copy of messages already read, with its keys in another order.
+    if line_type == "api-request-blob" {
+        return;
+    }
 
     // A branch or fork stamps each record it copies with `forkedFrom`. A
     // copy without the marker (a resume, a restored file) keeps its original
     // timestamp: a record dated before this transcript was born entered
     // context where it was first written.
-    let copied = fork == ClaudeForkLineProvenance::Inherited
-        || matches!(
-            (ts_secs, out.copied_before),
-            (Some(ts), Some(before)) if ts < before
-        );
+    let older = matches!(
+        (ts_secs, out.copied_before),
+        (Some(ts), Some(before)) if ts < before
+    );
+    let copied = fork == ClaudeForkLineProvenance::Inherited || older;
     if copied {
         state.copied_lines += 1;
+        // Counted only: how much of a file predates it shows on the pass line.
+        if older && line_type == "assistant" {
+            out.stats.reply_lines_older_than_file += 1;
+        }
     } else {
         state.own_lines += 1;
     }
@@ -443,8 +451,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let synthetic = line_type == "assistant"
         && message.as_ref().and_then(|m| m.model.str()).as_deref() == Some("<synthetic>");
     let labels = out.counter_labels(state, ts);
-    let window =
-        !synthetic && line_type != "api-request-blob" && out.counter(state, copied).is_some();
+    let window = !synthetic && out.counter(state, copied).is_some();
     let ts_ms = ts.and_then(line_timestamp_ms);
     if window && let Some(w) = out.counter(state, copied) {
         w.note_time(ts_ms);
@@ -645,7 +652,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             w.reply_item(key, tokens_for_chars(chars));
         }
         let Some(id) = id else { continue };
-        if (copied || synthetic || line_type == "api-request-blob" || (window && !reply))
+        if (copied || synthetic || (window && !reply))
             && state
                 .open_calls
                 .get(id.as_ref())

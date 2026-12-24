@@ -838,7 +838,6 @@ fn indexed_refusal_settles_unsent_siblings_without_a_reread() {
 
     let no_holds = LocalHoldSettlement {
         held_entity_count: 0,
-        retry_pending_family_count: 0,
         held_fingerprints: BTreeSet::new(),
         account_deferred_fingerprints: BTreeSet::new(),
         progress_blocking: false,
@@ -915,7 +914,6 @@ fn local_hold_settles_unsent_siblings_without_a_reread() {
 
     let holds = |held_fingerprints: &BTreeSet<String>| LocalHoldSettlement {
         held_entity_count: held_fingerprints.len(),
-        retry_pending_family_count: 0,
         held_fingerprints: held_fingerprints.clone(),
         account_deferred_fingerprints: BTreeSet::new(),
         progress_blocking: true,

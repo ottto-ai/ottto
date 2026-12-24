@@ -1,22 +1,26 @@
 //! Claude usage authority covers the fold's quarantined and account-deferred
-//! sessions, family authority records, and accepted-body checks.
+//! sessions and accepted-body checks.
 
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use crate::snapshots::scan_index::file_set_digest::update_length_prefixed;
 #[cfg(test)]
 use crate::snapshots::sources::claude::context_file_birth::ClaudeFileBirthVerdict;
 use crate::snapshots::wire::SnapshotItem;
 use crate::snapshots::{
-    claude_authority_record_contract_is_valid, claude_request_accounts, claude_request_identity,
-    claude_snapshot_family_root, usage_totals_from_item, ClaudeContextFileBirthCounts,
+    claude_request_accounts, claude_request_identity, usage_totals_from_item,
+    ClaudeContextFileBirthCounts, ScanIndex, ScanIndexEntry,
+};
+#[cfg(test)]
+use crate::snapshots::{
     ClaudeTranscriptUsageOccurrence, ClaudeUsageAuthorityQuarantineDisposition,
-    ClaudeUsageAuthorityQuarantineRecord, ClaudeUsageFamilyWitness, ScanIndex, ScanIndexEntry,
-    SourceScanResult, CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS, MAX_CLAUDE_USAGE_AUTHORITY_FAILURES,
+    ClaudeUsageFamilyWitness,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,9 +37,6 @@ pub struct ClaudeUsageAuthorityDisposition {
     /// never serialized, persisted, or used to decide upload eligibility.
     pub(crate) request_owned_hold_reasons: BTreeMap<&'static str, u64>,
     pub(crate) mixed_uploads: claude_request_accounts::MixedUploads,
-    /// Contract-5 only: each rebuilt item's requests, classified and folded
-    /// into bounded row x authority-key groups during the rebuild.
-    pub(crate) request_groupings: BTreeMap<String, claude_request_identity::Grouping>,
     /// Copy-derived rows: the accepted rows this
     /// pass's bodies treat as never accepted. The sync loop tombstones them
     /// through `AcceptedBuckets` and saves before any upload.
@@ -47,6 +48,7 @@ pub struct ClaudeUsageAuthorityDisposition {
     pub(crate) posture_admissions: BTreeMap<String, ClaudePostureAdmission>,
 }
 
+#[cfg(test)]
 pub(in crate::snapshots) fn claude_usage_family_witness_fingerprint(
     witness: &ClaudeUsageFamilyWitness,
 ) -> String {
@@ -91,6 +93,7 @@ pub(in crate::snapshots) fn claude_usage_family_witness_fingerprint(
     format!("{:x}", digest.finalize())
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::snapshots) struct ClaudeTranscriptUsageOccurrenceWitness {
     #[serde(default)]
@@ -106,6 +109,7 @@ pub(in crate::snapshots) struct ClaudeTranscriptUsageOccurrenceWitness {
     pub(in crate::snapshots) reasoning_effort: Option<String>,
 }
 
+#[cfg(test)]
 impl From<&ClaudeTranscriptUsageOccurrence> for ClaudeTranscriptUsageOccurrenceWitness {
     fn from(occurrence: &ClaudeTranscriptUsageOccurrence) -> Self {
         Self {
@@ -121,29 +125,6 @@ impl From<&ClaudeTranscriptUsageOccurrence> for ClaudeTranscriptUsageOccurrenceW
             reasoning_effort: occurrence.reasoning_effort.clone(),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub(in crate::snapshots) struct ProvenClaudeUsageFamily {
-    pub(in crate::snapshots) witness: ClaudeUsageFamilyWitness,
-    pub(in crate::snapshots) rows_by_member:
-        BTreeMap<String, Vec<crate::claude_local_otel::ClaudeLocalOtelEvidence>>,
-}
-
-/// Test-only, content-free copy of one family authority record and its
-/// binding to the retained witness.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ClaudeAuthorityRecordForTest {
-    pub(crate) contract: String,
-    pub(crate) proven_witness_fingerprint: String,
-    pub(crate) member_source_file_fingerprints: BTreeMap<String, String>,
-    pub(crate) failed_reconstruction_count: u8,
-    pub(crate) terminal: bool,
-    pub(crate) retry_after_unix_seconds: u64,
-    /// The pending correction's proof digest and owed members.
-    pub(crate) correction: Option<(String, BTreeSet<String>)>,
-    pub(crate) bound_to_retained_witness: bool,
 }
 
 /// The rule that admitted or withheld one Claude item's first/peak/last
@@ -200,7 +181,6 @@ impl ClaudeUsageAuthorityDisposition {
             account_deferred_source_session_ids,
             request_owned_hold_reasons,
             mixed_uploads,
-            request_groupings,
             copy_invalidated,
             #[cfg(test)]
             posture_admissions,
@@ -215,7 +195,6 @@ impl ClaudeUsageAuthorityDisposition {
             *self.request_owned_hold_reasons.entry(reason).or_default() += count;
         }
         self.mixed_uploads.absorb(mixed_uploads);
-        self.request_groupings.extend(request_groupings);
         self.copy_invalidated.extend(copy_invalidated);
         #[cfg(test)]
         self.posture_admissions.extend(posture_admissions);
@@ -258,27 +237,11 @@ impl ClaudeUsageAuthorityDisposition {
             .collect()
     }
 
-    /// Held revisions that owe the traversal a clean follow-up. Two hold
-    /// classes do not:
-    ///
-    /// - an authority demotion whose root carries a bounded record bound to
-    ///   the retained witness and to this exact revision: `UnprovenTerminal`,
-    ///   or `RetryPending` without a correction grant (the path-(a) bridge).
-    ///   The record keeps the family's retry clock and quarantine, and the
-    ///   candidate gate selects the family again only when it changes or its
-    ///   retry is due; the held key keeps its committed revision;
-    /// - an account deferral, whose verdict depends on the body and the local
-    ///   request evidence rather than on traversal completeness. Its key keeps
-    ///   the committed revision and is reparsed once per process and when its
-    ///   content or account evidence changes (`withheld_account`).
-    ///
-    /// Everything else stays progress-blocking. Without a durable disclosure
-    /// for every account deferral (`account_holds_recorded == false`), account
-    /// deferrals stay progress-blocking too.
+    /// Held revisions that require another traversal. Only a recorded
+    /// account deferral can wait for a change in content or account evidence.
     pub(crate) fn progress_blocking_held_fingerprints(
         &self,
         snapshots: &[SnapshotItem],
-        index: &ScanIndex,
         account_holds_recorded: bool,
     ) -> BTreeSet<String> {
         snapshots
@@ -299,7 +262,10 @@ impl ClaudeUsageAuthorityDisposition {
                     }
                     return !account_holds_recorded;
                 }
-                !claude_authority_hold_is_bound(snapshot, index)
+                crate::local_resource_diagnostics::claude_reread::held_reason(
+                    crate::local_resource_diagnostics::claude_reread::HeldReason::AuthorityUnboundRevision,
+                );
+                true
             })
             .map(|snapshot| snapshot.snapshot_fingerprint.clone())
             .collect()
@@ -329,38 +295,6 @@ impl ClaudeUsageAuthorityDisposition {
     }
 }
 
-pub(in crate::snapshots) fn claude_usage_authority_retry_deadline(
-    root_session_id: &str,
-    proven_witness_fingerprint: &str,
-) -> u64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
-    let digest = Sha256::digest(
-        [
-            root_session_id.as_bytes(),
-            proven_witness_fingerprint.as_bytes(),
-        ]
-        .concat(),
-    );
-    let jitter = u64::from_be_bytes(
-        digest[..8]
-            .try_into()
-            .expect("sha256 prefix is exactly eight bytes"),
-    ) % CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS;
-    now.saturating_add(CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS)
-        .saturating_add(jitter)
-}
-
-pub(in crate::snapshots) fn claude_usage_authority_preserves_pending(
-    quarantine: &ClaudeUsageAuthorityQuarantineRecord,
-    witness: &ClaudeUsageFamilyWitness,
-) -> bool {
-    claude_usage_authority_deadline_is_bounded(quarantine)
-        && quarantine.proven_witness_fingerprint == claude_usage_family_witness_fingerprint(witness)
-}
-
 /// Whether an indexed file's committed body is server-accepted: it has a
 /// committed snapshot, and every current entity fingerprint is in the
 /// persisted accepted ledger and not snapshot-quarantined. A settled
@@ -387,84 +321,12 @@ pub(in crate::snapshots) fn claude_index_file_body_accepted(
             })
 }
 
-/// A demoted revision owes no clean follow-up only while its family quarantine
-/// is bounded, bound to the retained witness, and records exactly this
-/// revision: the candidate gate then skips it until the family changes (or,
-/// for RetryPending, its retry is due). A terminal record always qualifies. A
-/// RetryPending record qualifies only without a correction grant (path-(a)
-/// bridge): its hold, quarantine and retry clock are unchanged, and its
-/// pending count keeps the census withheld. Every other shape still blocks.
-fn claude_authority_hold_is_bound(snapshot: &SnapshotItem, index: &ScanIndex) -> bool {
-    use crate::local_resource_diagnostics::claude_reread::{held_reason, HeldReason};
-    let Some(revision) = snapshot.source_file_fingerprint.as_ref() else {
-        held_reason(HeldReason::AuthorityUnboundRevision);
-        return false;
-    };
-    let mut reason = HeldReason::AuthorityUnboundRevision;
-    let root_session_id = claude_snapshot_family_root(snapshot);
-    let bound = index
-        .claude_usage_authority_quarantine
-        .get(&root_session_id)
-        .zip(index.claude_usage_family_witnesses.get(&root_session_id))
-        .is_some_and(|(record, witness)| {
-            let bounded_disposition = match record.disposition {
-                ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal => true,
-                ClaudeUsageAuthorityQuarantineDisposition::RetryPending => {
-                    if record.proof_correction.is_some() {
-                        reason = HeldReason::AuthorityCorrectionPending;
-                    }
-                    record.proof_correction.is_none()
-                }
-            };
-            bounded_disposition
-                && claude_usage_authority_preserves_pending(record, witness)
-                && record
-                    .member_source_file_fingerprints
-                    .get(&snapshot.source_session_id)
-                    == Some(revision)
-        });
-    if !bound {
-        held_reason(reason);
-    }
-    bound
-}
-
-pub(in crate::snapshots) fn claude_usage_authority_deadline_is_bounded(
-    record: &ClaudeUsageAuthorityQuarantineRecord,
-) -> bool {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
-    claude_authority_record_contract_is_valid(record)
-        && sha256_hex_is_well_formed(&record.proven_witness_fingerprint)
-        && !record.member_source_file_fingerprints.is_empty()
-        && (1..=MAX_CLAUDE_USAGE_AUTHORITY_FAILURES).contains(&record.failed_reconstruction_count)
-        && match record.disposition {
-            ClaudeUsageAuthorityQuarantineDisposition::RetryPending => {
-                record.failed_reconstruction_count < MAX_CLAUDE_USAGE_AUTHORITY_FAILURES
-            }
-            ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal => {
-                record.failed_reconstruction_count == MAX_CLAUDE_USAGE_AUTHORITY_FAILURES
-            }
-        }
-        && record
-            .member_source_file_fingerprints
-            .values()
-            .all(|fingerprint| sha256_hex_is_well_formed(fingerprint))
-        && record.retry_after_unix_seconds
-            <= now.saturating_add(CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS.saturating_mul(2))
-}
-
-pub(in crate::snapshots) fn sha256_hex_is_well_formed(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 // Account-deferred holds are disclosed from a durable map. A cycle that cannot
 // record one keeps every account deferral progress-blocking: overflow costs a
 // clean follow-up generation and never settles a traversal undisclosed.
 pub(in crate::snapshots) const MAX_CLAUDE_ACCOUNT_DEFERRED_HOLDS: usize = 4_096;
 
+#[cfg(test)]
 impl ScanIndex {
     pub(crate) fn claude_usage_authority_pending_count(&self) -> usize {
         self.claude_usage_authority_quarantine
@@ -484,28 +346,7 @@ impl ScanIndex {
             .map(|record| record.member_source_file_fingerprints.len())
             .fold(0_usize, usize::saturating_add)
     }
-
-    pub(crate) fn account_claude_usage_authority_census_health(
-        &self,
-        scan_result: &mut SourceScanResult,
-    ) -> bool {
-        let terminal_entity_count = self.claude_usage_authority_terminal_entity_count();
-        scan_result.ownership_incomplete_file_count = scan_result
-            .ownership_incomplete_file_count
-            .saturating_add(terminal_entity_count);
-        scan_result.terminal_ownership_incomplete_file_count = scan_result
-            .terminal_ownership_incomplete_file_count
-            .saturating_add(terminal_entity_count);
-        let pending_count = self.claude_usage_authority_pending_count();
-        crate::local_resource_diagnostics::stored_proof::census(
-            (pending_count as u64)
-                .saturating_add(terminal_entity_count as u64)
-                .saturating_add(self.stored_proof_decode_hold_count() as u64),
-            self.claude_usage_family_witnesses.len(),
-        );
-        pending_count > 0
-    }
 }
 
+#[cfg(test)]
 crate::heap_layout_bound::fields!(ClaudeTranscriptUsageOccurrenceWitness; sequence, input_tokens, output_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_output_tokens, model, speed_mode, reasoning_effort);
-crate::heap_layout_bound::fields!(ProvenClaudeUsageFamily; witness, rows_by_member);
