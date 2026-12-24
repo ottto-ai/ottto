@@ -406,7 +406,8 @@ impl HealthPoster for ClientHealthPoster {
             source,
             std::time::Duration::from_secs(10),
         )?;
-        // Paused since the run: dropped, as when the server refuses it.
+        // Paused since the run: dropped, as when the server refuses it. The
+        // next run after Resume reports its own counts.
         if !crate::snapshot_sync::snapshot_source_on(
             &self.device,
             &ottto_core::default_support_dir(),

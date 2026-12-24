@@ -427,16 +427,15 @@ fn upload_known(
     if roster.is_some_and(|r| !r.current()) {
         return failed;
     }
-    // The app can be paused, and the account can change, between two folders
-    // of one pass.
-    if !target.uploader.source_on() {
-        return failed;
-    }
+    // The account can change, and the app can be paused, between two folders
+    // of one pass. The pause is read last, after any wait for an account change.
+    let send = |target: &mut UploadTarget| {
+        let on = target.uploader.source_on();
+        on.then(|| target.uploader.upload(&payload).ok()).flatten()
+    };
     let sent = match pass {
-        Some((run, gate)) => gate.admitted(run, source, target, |target| {
-            target.uploader.upload(&payload).ok()
-        }),
-        None => Some(target.uploader.upload(&payload).ok()),
+        Some((run, gate)) => gate.admitted(run, source, target, send),
+        None => Some(send(target)),
     };
     let Some(receipt) = sent.flatten() else {
         return failed;

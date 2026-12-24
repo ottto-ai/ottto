@@ -25,8 +25,10 @@ struct Pass {
     session_days: usize,
     /// Uploads fail.
     refuse: bool,
-    /// The app is paused once this many uploads went out.
+    /// The app is paused once this many uploads went out, while the next one
+    /// waits for its turn.
     pause_after: Option<usize>,
+    paused: Cell<bool>,
     /// Uploads tried, failed ones too.
     attempts: usize,
 }
@@ -43,10 +45,13 @@ impl Uploader for Pass {
         ))
     }
     fn binding_current(&self, _destination: &str) -> bool {
+        if self.pause_after.is_some_and(|n| self.sent.len() >= n) {
+            self.paused.set(true);
+        }
         self.signed_in.get() == self.credential
     }
     fn source_on(&self) -> bool {
-        self.pause_after.is_none_or(|n| self.sent.len() < n)
+        !self.paused.get()
     }
     fn post_windows(&mut self, _body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         self.session_days += 1;
@@ -155,6 +160,7 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         session_days: 0,
         refuse: false,
         pause_after: None,
+        paused: Cell::new(false),
         attempts: 0,
     }
 }
