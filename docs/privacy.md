@@ -366,31 +366,16 @@ can use it to confirm a task it already knows.
 Upload settings apply going forward. Turning a setting on applies to sessions that
 are active after it is turned on. Changing a setting does not by itself make Ottto
 read a transcript again. What happens when Ottto reads an ended session again is
-under **Readable Labels** below. The next paragraph says which days the daily
-context can name. Codex cloud tasks are different: with Readable labels on again, a
-finished task that is listed again can get its title and environment name.
+under **Readable Labels** below. Daily context is different. Its names are sent only
+for days when readable labels were on and this account was the one connected,
+starting within about two days. Other days are sent as totals without names. After a
+change, a quiet folder can keep its earlier names for about a week. In rare cases, a
+name from an earlier day can still be sent. Codex cloud tasks are different too: with
+Readable labels on again, a finished task that is listed again can get its title and
+environment name.
 Turning a setting off takes effect on the Mac when an upload pass next reads the
 setting. Turning Readable labels off also hides names already uploaded. Turning
 session links off stops new links; links already uploaded stay stored.
-
-Daily context composition uploads name tools, MCP servers, files and folders
-only from a first UTC day on, which the server gives in each settings answer.
-Names go from the second UTC day after readable labels were last switched on. If
-the server cannot rule out that another account was once connected on this Mac,
-they also go only from the second UTC day after this account last connected it.
-The day in between goes without names, because a tool result counts on the day
-it arrives and its call may be from the day before. If neither applies, names go
-for every day. A folder's label goes once the folder was used on a day with
-names, and a session row names its largest tool only when every day in that row
-has names. The seven-day and 30-day file lists go by name once all their days
-do. While there is a first day, totals of earlier days and all-time add-on
-totals go without names, and the all-time tool list is not sent. A file's
-all-time values then repeat its 30-day ones. If the first day moves later, a
-folder with new work uploads without the earlier names in the next pass, and a
-quiet folder within about a week. If an answer gives no first day, the totals go
-without names. A call from before names could go can still be named if its
-result is dated on or after the first day with names, or if its result has no
-usable date and is read on or after that day.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks
@@ -1007,11 +992,9 @@ from the server, normally at the start of the next pass, so:
 - A pass that is already running when you turn labels off can still send names in
   the requests it has left.
 - If the daemon cannot read the setting when a pass starts, no upload sends names
-  based on the last setting it read. The daily context upload waits for a pass that
-  can read it; if the last setting was off, or none is saved, it goes without names.
-  The context footprint goes without names, or waits for the next pass if the last
-  setting was on. The MCP inventory waits too. Session-day counts need their own
-  successful check before they are sent.
+  based on the last setting it read. The daily context, the context footprint and
+  the MCP inventory go without names or wait for a later pass. Session-day counts
+  need their own successful check before they are sent.
 
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
@@ -1052,7 +1035,7 @@ tool and file lists of the daily context, the memory folder inventory, the
 scheduled task lists, the title and environment name of a Codex cloud task, and the
 counts of a session day the server accepts as an update. The lists and cloud tasks
 can get names back with later uploads made with labels on, the daily context only
-for the days it can name then.
+for the days named above.
 Session days from before you turned labels back on can stay without them. To have
 stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
