@@ -80,6 +80,8 @@ part of any of the kinds, the sender gives the third value as the name; null
 means the part goes without a name. The receiver must take every sent name
 for each of its kinds and store it unchanged. A name the receiver refuses
 costs the whole unit, so add a case here before a new kind of name is sent.
+For `instructions` the name is the file's path inside its repository; only
+Claude Code sends it.
 
 The receiver's repository keeps a copy of this file, byte for byte. A test on
 each side holds its copy to the same SHA-256 (`START_PART_NAMES_SHA256` here),

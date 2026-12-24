@@ -93,7 +93,7 @@ fn names_need_readable_labels() {
 /// holds its copy to the same digest, so the list changes on both sides or
 /// on neither.
 const START_PART_NAMES_SHA256: &str =
-    "199e08c055cd865503cad3f79041cdf52139ef888df08ed60327c703c995bacb";
+    "727a4a7845363061df2d70639dd436923e914491fc9b29f70e690f92f930cd81";
 
 /// [format] Every name a start part can carry follows the shared list. The
 /// receiver's own name rule is held to the same list, so a name it would
@@ -123,6 +123,7 @@ fn part_names_follow_the_shared_list() {
                     .as_deref()
                     .and_then(|name| name.strip_prefix("Skill/"))
                     .map(Into::into),
+                "instructions" => crate::context_composition::v2::file::instruction_name(raw),
                 other => panic!("unknown kind {other}"),
             };
             assert_eq!(sent.as_deref(), case[2].as_str(), "{kind}: {raw}");

@@ -1080,7 +1080,9 @@ double underscore or its slash separates (`codex_apps__github` is sent as
 the receiver refuses costs the whole unit. The names each kind can carry are
 listed in `fixtures/context_counter/start_part_names.json`, which a test
 here and the receiver's own name rule are both held to; each side pins the
-file's SHA-256.
+file's SHA-256. An instruction file's path goes unsent when it holds a
+character the receiver does not print (a control, format or private use
+character), such as the joiner inside some emoji.
 
 A tool, server, agent or skill name the name rule refuses goes unsent: its
 tokens stay under the general label, or its start part under no name. Each
@@ -1088,7 +1090,8 @@ such use adds one to `names_refused` on the source's
 `context_composition_v2_metrics` line, or to `server_names_ambiguous` when
 the reason is a server whose own name holds a double underscore (the tools
 of such a connector go by the general label today). The counts are per pass
-and are neither saved nor sent.
+and are neither saved nor sent. A path of an instruction file inside the
+repository that goes unsent for its form counts in `names_refused` too.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its

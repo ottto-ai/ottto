@@ -182,7 +182,7 @@ pub(crate) fn take_refused() -> (u64, u64) {
     REFUSED.with(|count| count.replace((0, 0)))
 }
 
-fn refused<T>() -> Option<T> {
+pub(crate) fn refused<T>() -> Option<T> {
     REFUSED.with(|count| count.set((count.get().0, count.get().1 + 1)));
     None
 }

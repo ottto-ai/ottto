@@ -21,7 +21,7 @@ use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::loaded_name;
 use super::memory::Cut;
 use super::saved::Origin;
-use super::{checked_name, identifier, Group, Key, Kind, Parts, Places};
+use super::{checked_name, identifier, owner_name, Group, Key, Kind, Parts, Places};
 use crate::composition_kinds::{
     self as kinds, names, split_mcp_name, ClaudeAttachment, LineCtx, Part, Request1, Verdict,
 };
@@ -911,7 +911,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                         Some((server, _)) => Key::Start(
                             YourSetup,
                             Kind::ServerListed,
-                            checked_name(server, labels(name)),
+                            owner_name(server, labels(name)),
                         ),
                         None => Key::Start(
                             FixedFront,
@@ -925,7 +925,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                     } else {
                         YourSetup
                     };
-                    Key::Start(group, Kind::Agent, checked_name(name, labels(name)))
+                    Key::Start(group, Kind::Agent, owner_name(name, labels(name)))
                 }),
                 _ => bullet(row).map(|raw| {
                     let checked = labels(raw).then(|| names::skill_name(raw, true)).flatten();
@@ -979,7 +979,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 continue;
             }
             let logged = added.iter().any(|(_, known)| *known == name);
-            let name = checked_name(name, self.labels && logged);
+            let name = owner_name(name, self.labels && logged);
             ends.extend([
                 (OTHER, at),
                 (Key::Start(YourSetup, Kind::ServerInstructions, name), end),
