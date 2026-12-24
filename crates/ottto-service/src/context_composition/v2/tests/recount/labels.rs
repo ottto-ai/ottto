@@ -1,5 +1,6 @@
 //! A recount never replaces a stored day that has names by one without.
 
+use super::receiver::Turn;
 use super::*;
 
 const NAME: &str = "garden";
@@ -71,19 +72,46 @@ fn labels_turned_off_after_the_choice_stop_before_the_next_file() {
 // which removed the names of the days the receiver already held.
 #[test]
 fn a_file_with_hidden_names_keeps_its_stored_days() {
-    let (mut c, day) = named_case("recount-hidden");
-    let stored = c.server.served.clone();
-    c.edit_checkpoint(&c.key, |cp| {
-        window_upload::tests::recount::hide_names(&mut cp.parse.counts[0], true);
-    });
+    // Labels turned off, an unreadable clock, a count begun before this Mac
+    // had confirmed labels.
+    for shape in [(true, false), (true, true), (false, true)] {
+        let (mut c, day) = named_case("recount-hidden");
+        let stored = c.server.served.clone();
+        c.edit_checkpoint(&c.key, |cp| {
+            window_upload::tests::recount::hide_names(&mut cp.parse.counts[0], true, shape);
+        });
+        let line = c.step();
+        assert!(line.contains("reads=0 posts=0"), "{shape:?} {line}");
+        assert!(
+            line.contains(r#"left={"names_held": 1}"#),
+            "{shape:?} {line}"
+        );
+        assert_eq!(c.entry()["ended"], "names_held");
+        assert_eq!(c.entry()["tries"], 0);
+        assert!(c.server.posts.is_empty() && c.server.marked.is_empty());
+        assert_eq!(c.server.served, stored);
+        assert!(named(&c.server.served[&day]));
+        assert_eq!(c.generation(), c.live);
+        c.env.cleanup();
+    }
+}
+
+// The receiver's answer to a replacement it does not store, as while labels
+// are off for the account: the old count stays, and no second read follows.
+#[test]
+fn a_replacement_the_receiver_holds_back_keeps_the_old_count() {
+    let mut c = Case::fresh(2);
+    c.server.next = Some(Turn::Words(vec!["not_applied", "not_applied"]));
     let line = c.step();
+    assert!(line.contains("todo=1 done=0 "), "{line}");
+    assert!(line.contains("reads=1 posts=1"), "{line}");
+    assert_eq!(c.entry()["tries"], 1);
+    assert_eq!(c.generation(), c.live);
+    c.server.labels_off = true;
+    let line = c.step();
+    assert!(line.contains("todo=1 done=0 "), "{line}");
     assert!(line.contains("reads=0 posts=0"), "{line}");
-    assert!(line.contains(r#"left={"names_held": 1}"#), "{line}");
-    assert_eq!(c.entry()["ended"], "names_held");
-    assert_eq!(c.entry()["tries"], 0);
-    assert!(c.server.posts.is_empty() && c.server.marked.is_empty());
-    assert_eq!(c.server.served, stored);
-    assert!(named(&c.server.served[&day]));
+    assert_eq!(c.entry()["tries"], 1);
     assert_eq!(c.generation(), c.live);
     c.env.cleanup();
 }

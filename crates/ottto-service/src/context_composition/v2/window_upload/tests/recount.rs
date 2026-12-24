@@ -63,10 +63,18 @@ pub(in crate::context_composition::v2) fn labels_off(hint: &mut FetchedHint) {
     hint.settings.as_mut().unwrap().labels_on_since = None;
 }
 
-// Model a saved count whose names were hidden when labels went off.
-pub(in crate::context_composition::v2) fn hide_names(r: &mut super::Record, claude: bool) {
+// Model a saved count with hidden names: withheld after labels went off or
+// the clock could not be read, unconfirmed while labels were not yet confirmed.
+pub(in crate::context_composition::v2) fn hide_names(
+    r: &mut super::Record,
+    claude: bool,
+    (withheld, unconfirmed): (bool, bool),
+) {
     omit_names(r, claude);
-    r.withheld = true;
+    r.withheld = withheld;
+    if unconfirmed {
+        r.labels_confirmed_at = None;
+    }
 }
 
 // Model a counter that missed names on otherwise eligible lines.
