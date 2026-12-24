@@ -696,7 +696,8 @@ impl Case {
         }
         record_opening_verdict(&env, source, &path, now, false);
         let imported = env.history(source, now, "synthetic-destination", (0, 0));
-        assert_eq!(imported.bytes_new, fs::metadata(&path).unwrap().len());
+        // The lines of a divided start are read once more.
+        assert!(imported.bytes_new >= fs::metadata(&path).unwrap().len());
         env.run(source, now, Some(&mut server));
         assert!(!server.served.is_empty());
         let live = server.generation;

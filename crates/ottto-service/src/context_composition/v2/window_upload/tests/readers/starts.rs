@@ -99,7 +99,7 @@ fn assert_groups_add_up(items: &DaySums, parts: &[Value]) {
 
 /// A logged first request, a compaction that keeps the request shape and a
 /// second request, with prompts the size the client's text comes to.
-fn claude_sequence() -> Vec<String> {
+pub(in crate::context_composition::v2) fn claude_sequence() -> Vec<String> {
     use crate::start_token_meter::{count_claude, with_test_lend};
     let system = "Follow the project's rules and answer in plain words.";
     let tool = json!({"name":"mcp__blue__run","description":"Runs one named check.",

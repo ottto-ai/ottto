@@ -237,3 +237,45 @@ fn a_recounted_day_counts_the_first_reply_after_a_compaction_apart() {
     assert_eq!(c.server.served[&day]["cache_changes"], expected);
     c.env.cleanup();
 }
+
+#[test]
+fn a_recounted_claude_day_gains_its_start_parts_and_keeps_its_tokens_by_type() {
+    let first = (OffsetDateTime::now_utc().unix_timestamp() / 86_400) as i32 + 1;
+    let day = midnight(first).date().to_string();
+    let mut c = Case::import_at("recount-claude-start", SOURCE, first, 1, None, |lines| {
+        let cwd = lines[0]["cwd"].clone();
+        let logged = window_upload::tests::recount::claude_sequence();
+        *lines = logged
+            .iter()
+            .map(|line| {
+                let line = line.replace("1970-01-11T23:59", &format!("{day}T00:00"));
+                let mut line: Value = serde_json::from_str(&line).unwrap();
+                if line["type"] != "api-request-blob" {
+                    line["cwd"] = cwd.clone();
+                    line["sessionId"] = json!("s1");
+                }
+                line
+            })
+            .collect();
+        lines.extend(turn(cwd.as_str().unwrap(), first, 20));
+    });
+    let whole = content(c.server.served[&day].clone());
+    c.reset_selection();
+    let mut saved = [0; 5];
+    c.edit_checkpoint(&c.key, |cp| {
+        saved = window_upload::tests::recount::forget_starts(&mut cp.parse.counts[0]);
+    });
+    assert!(saved[3] > 0);
+    c.server.day += 3;
+    assert!(c.step().contains("reads=1 posts=1"));
+    for unit in [&c.server.marked[0]["units"][0], &c.server.served[&day]] {
+        let parts = unit["start_parts"].as_array().unwrap();
+        for origin in ["session_start", "after_compaction"] {
+            assert!(parts.iter().any(|part| part[1] == origin), "{origin}");
+        }
+        assert_eq!(tokens(unit), saved);
+        assert_eq!(content(unit.clone()), whole);
+    }
+    assert!(!c.checkpoint().parse.counts[0].starts.is_empty());
+    c.env.cleanup();
+}

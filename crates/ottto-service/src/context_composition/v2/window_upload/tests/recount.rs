@@ -1,7 +1,7 @@
 //! Live settings that never survive a JSON round trip.
 
 pub(in crate::context_composition::v2) use super::super::columns::tests::decode;
-pub(in crate::context_composition::v2) use super::readers::starts::sequence;
+pub(in crate::context_composition::v2) use super::readers::starts::{claude_sequence, sequence};
 use super::{hint, FetchedHint, Hint};
 
 pub(in crate::context_composition::v2) fn fetched(
@@ -77,4 +77,16 @@ pub(in crate::context_composition::v2) fn reported_type(r: &mut super::Record) {
         tokens,
         missing,
     ));
+}
+
+// Model a day saved by a build that divided no Claude Code start, and give
+// the tokens by type it was saved with.
+pub(in crate::context_composition::v2) fn forget_starts(r: &mut super::Record) -> [u64; 5] {
+    assert!(!std::mem::take(&mut r.starts).is_empty());
+    let types = r.units.values().flat_map(|(_, sums)| &sums.types);
+    types
+        .flat_map(|(_, rows)| rows)
+        .fold([0; 5], |sum, (.., row)| {
+            std::array::from_fn(|i| sum[i] + row[i])
+        })
 }
