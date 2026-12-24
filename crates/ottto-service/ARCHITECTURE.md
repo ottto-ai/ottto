@@ -1033,6 +1033,13 @@ creation can count twice, once in each file. The pass log's
 before file creation because the reader treats older lines as copies.
 `reply_lines_older_than_file` counts those older reply lines as a pass
 reads them: lines, not replies, so it is high at a file's first read.
+A forked agent's file opens with a `fork-context-ref` line that names its
+parent, then repeats the parent's reply that launched the agent. The reader
+treats that reply as a copy when it is the file's first, follows no other
+counted line and is dated before the file. To know the opening line after a
+resume it reads the file's first bytes again, only when the rest holds. A
+copy that does not match counts as a request, like any recent copy without
+a marker. If the line is ever renamed, `replies_before_birth` rises.
 The replay age check remains a diagnostic and guards the first charge.
 A record summing several prompts cannot supply one order.
 
@@ -1047,6 +1054,9 @@ totals.
 A restatement, partial overlap or out-of-turn record gets no charge.
 Declined requests leave the order alone. If their ordinary measurements
 put growth out of step with the order, missing growth goes to `not_placed`.
+A Codex reply cut off before its usage was written, at the very end of a
+session that then stays idle, is counted as a request and is not marked as
+unmeasured.
 A compaction size can add ordinary unplaced growth without a type charge.
 When a prompt gets smaller and nothing says what left, the part the request
 read from the cache keeps its keys and the rest goes to the key `not_placed`,
@@ -1066,6 +1076,10 @@ Until compaction it adds no type totals and marks every day it credits zero.
 Rules 2 use the request checks above. Two items entering on the same request can
 share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
+Skipping a forked agent's copied reply did not raise the number. That reply
+was never charged, so a day's tokens by type stay the same. Two details can
+differ: the agent's opening can now be divided into start parts, and a
+rounding tie in output can move one token between items.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
