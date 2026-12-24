@@ -26,6 +26,8 @@ pub(crate) use activity_hint::decode_activity_hint;
 mod compressed_post;
 mod relay_inventory_uploads;
 mod session_days;
+mod status_refusal;
+pub(crate) use status_refusal::StatusRowsRefused;
 
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_SESSION_ACCOUNT_VERSION: u64 = 7;
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_EXCLUSIVE_SESSION_ACCOUNT_VERSION: u64 = 8;
@@ -619,9 +621,9 @@ pub struct UploadFailureDiagnostics {
     operation: &'static str,
     endpoint: &'static str,
     status_family: &'static str,
-    // Retain the exact HTTP status only for in-process retry policy. It never
-    // appears in the redacted field diagnostic, so log cardinality and the
-    // privacy-safe public error surface remain unchanged.
+    // The exact HTTP status serves in-process retry policy and the cause line
+    // of a failed status upload. `safe_message` never shows it, so its log
+    // cardinality and public error surface remain unchanged.
     http_status: Option<u16>,
     retryable: bool,
     request_id_present: bool,
@@ -663,6 +665,16 @@ impl UploadFailureDiagnostics {
     /// `net_resilience` keys the transport-layer outage streak on this.
     pub(crate) fn status_family(&self) -> &'static str {
         self.status_family
+    }
+
+    /// The answer's exact status; `None` when no HTTP answer came.
+    pub(crate) fn http_status(&self) -> Option<u16> {
+        self.http_status
+    }
+
+    /// Whether a later attempt of the same request may succeed.
+    pub(crate) fn retryable(&self) -> bool {
+        self.retryable
     }
 
     /// A batch HTTP response proves a send; transport/token failures do not.
@@ -1951,6 +1963,19 @@ impl SnapshotApiClient {
                 });
                 crate::account_nicknames::apply_upload(generation.as_ref(), admitted.as_deref());
                 Ok(response)
+            }
+            Err(ureq::Error::Status(422, response)) => {
+                let diagnostics = UploadFailureDiagnostics::http(
+                    "agent status upload",
+                    "agent_status",
+                    422,
+                    &response,
+                );
+                let refused = StatusRowsRefused::from_response(
+                    response.into_reader(),
+                    request.snapshots.len(),
+                );
+                Err(anyhow::Error::new(refused).context(diagnostics))
             }
             Err(error) => Err(small_upload_error(
                 error,
