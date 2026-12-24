@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) mod history;
 mod maintenance;
 mod migrations;
+mod queries;
 mod references;
 use crate::local_resource_diagnostics::cache_lifecycle::{add, add_logical_writes, Event};
 use maintenance::{MaintenanceStats, PurgePolicy, TRUNCATE_INTERVAL, TRUNCATE_RETRY};
@@ -242,14 +243,8 @@ fn predicate(table: Table) -> String {
 }
 fn get(conn: &Connection, key: &RowKey) -> Result<Option<Header>> {
     let table = key.table();
-    let sql = format!(
-        "SELECT {} FROM {} WHERE {}",
-        projection(table),
-        table.name(),
-        predicate(table)
-    );
     Ok(conn
-        .prepare_cached(&sql)?
+        .prepare_cached(&queries::row(projection(table), table))?
         .query_row(params_from_iter(key.values()?), |r| header(table, r))
         .optional()?)
 }
@@ -307,7 +302,10 @@ fn owner_key_bytes(key: &RowKey) -> Result<Vec<u8>> {
 fn delete_chunks(conn: &Connection, key: &RowKey) -> Result<()> {
     if !matches!(key, RowKey::Meta(_)) {
         let o = chunk_owner(key)?;
-        conn.execute("DELETE FROM value_chunks WHERE owner_table=?1 AND owner_kind=?2 AND owner_key=?3 AND position=?4",params![o.table,o.kind,o.key,o.position])?;
+        conn.execute(
+            queries::DELETE_PARTS,
+            params![o.table, o.kind, o.key, o.position],
+        )?;
     }
     Ok(())
 }
@@ -319,13 +317,9 @@ fn read_piece(conn: &Connection, h: &Header, part: u64) -> Result<Vec<u8>> {
         } else {
             "inline_value"
         };
-        Ok(conn
-            .prepare_cached(&format!(
-                "SELECT {col} FROM {} WHERE {}",
-                table.name(),
-                predicate(table)
-            ))?
-            .query_row(params_from_iter(h.key.values()?), |r| {
+        Ok(conn.prepare_cached(&queries::row(col, table))?.query_row(
+            params_from_iter(h.key.values()?),
+            |r| {
                 let b = r.get_ref(0)?.as_blob()?;
                 if b.len()
                     > if table == Table::Meta {
@@ -337,11 +331,20 @@ fn read_piece(conn: &Connection, h: &Header, part: u64) -> Result<Vec<u8>> {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 Ok(b.to_vec())
-            })?)
+            },
+        )?)
     } else {
         let o = chunk_owner(&h.key)?;
-        Ok(conn.prepare_cached("SELECT chunk FROM value_chunks WHERE owner_table=?1 AND owner_kind=?2 AND owner_key=?3 AND position=?4 AND chunk_no=?5")?
-        .query_row(params![o.table,o.kind,o.key,o.position,part],|r|{let b=r.get_ref(0)?.as_blob()?;if b.len()>PART_BYTES{return Err(rusqlite::Error::InvalidQuery);}Ok(b.to_vec())}).inspect(|_| super::telemetry::decoded(0, 0, 1))?)
+        Ok(conn
+            .prepare_cached(queries::PART)?
+            .query_row(params![o.table, o.kind, o.key, o.position, part], |r| {
+                let b = r.get_ref(0)?.as_blob()?;
+                if b.len() > PART_BYTES {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                Ok(b.to_vec())
+            })
+            .inspect(|_| super::telemetry::decoded(0, 0, 1))?)
     }
 }
 
@@ -1088,25 +1091,9 @@ fn scan(
         after.map_or(true, |key| key.table() == table),
         "state_v2_prefix_key"
     );
-    let keys = table.keys().join(",");
     let mut values = after.map(RowKey::values).transpose()?.unwrap_or_default();
-    let filter = if after.is_some() {
-        let placeholders = (1..=values.len())
-            .map(|n| format!("?{n}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(" WHERE ({keys}) > ({placeholders})")
-    } else {
-        String::new()
-    };
     values.push(SqlValue::Integer(limit as i64));
-    let sql = format!(
-        "SELECT {} FROM {}{filter} ORDER BY {keys} LIMIT ?{}",
-        projection(table),
-        table.name(),
-        values.len()
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare_cached(&queries::page(table, after.is_some()))?;
     let mut rows = stmt.query(params_from_iter(values))?;
     let mut page = Vec::with_capacity(limit);
     while let Some(row) = rows.next()? {
@@ -1124,7 +1111,6 @@ fn scan_record_range(
 ) -> Result<Vec<Header>> {
     ensure!(limit <= PAGE_HEADERS, "state_v2_header_page_admission");
     let mut values = vec![SqlValue::Text(kind.name().into())];
-    let mut filter = String::from("kind=?1");
     if let Some(after) = after {
         let RowKey::Record {
             kind: k,
@@ -1138,12 +1124,10 @@ fn scan_record_range(
             k == kind && key_bytes.len() <= KEY_BYTES,
             "state_v2_prefix_key"
         );
-        let n = values.len() + 1;
         values.push(SqlValue::Blob(key_bytes.clone()));
         values.push(SqlValue::Integer(i64::try_from(*position)?));
-        filter.push_str(&format!(" AND (key_bytes,position)>(?{n},?{})", n + 1));
     }
-    record_headers(conn, &filter, values, "key_bytes,position", limit)
+    record_headers(conn, &queries::kind_page(after.is_some()), values, limit)
 }
 fn scan_record_key(
     conn: &Connection,
@@ -1157,26 +1141,24 @@ fn scan_record_key(
         SqlValue::Text(kind.name().into()),
         SqlValue::Blob(key_bytes.to_vec()),
     ];
-    let mut filter = String::from("kind=?1 AND key_bytes=?2");
     if let Some(position) = after_position {
         values.push(SqlValue::Integer(i64::try_from(position)?));
-        filter.push_str(" AND position>?3");
     }
-    record_headers(conn, &filter, values, "position", limit)
+    record_headers(
+        conn,
+        &queries::key_page(after_position.is_some()),
+        values,
+        limit,
+    )
 }
 fn record_headers(
     conn: &Connection,
-    filter: &str,
+    sql: &str,
     mut values: Vec<SqlValue>,
-    order: &str,
     limit: usize,
 ) -> Result<Vec<Header>> {
     values.push(SqlValue::Integer(limit as i64));
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {} FROM records WHERE {filter} ORDER BY {order} LIMIT ?{}",
-        projection(Table::Records),
-        values.len()
-    ))?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(params_from_iter(values), |r| header(Table::Records, r))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -1231,7 +1213,7 @@ fn verified_value(conn: &Connection, h: &Header) -> Result<(Vec<u8>, Option<Vec<
     let o = chunk_owner(&h.key)?;
     // Even inline owners must have zero external pieces. Count is bounded by
     // the owner PK prefix; no whole-history integrity sweep is needed.
-    let mut stmt=conn.prepare_cached("SELECT chunk_no,chunk FROM value_chunks WHERE owner_table=?1 AND owner_kind=?2 AND owner_key=?3 AND position=?4 ORDER BY chunk_no")?;
+    let mut stmt = conn.prepare_cached(queries::PARTS)?;
     let mut rows = stmt.query(params![o.table, o.kind, o.key, o.position])?;
     if h.parts == 0 {
         ensure!(
@@ -1691,10 +1673,7 @@ impl Transaction for Txn<'_> {
             let conn = self.store.conn()?;
             delete_chunks(conn, key)?;
             let table = key.table();
-            let count = conn.execute(
-                &format!("DELETE FROM {} WHERE {}", table.name(), predicate(table)),
-                params_from_iter(key.values()?),
-            )?;
+            let count = conn.execute(&queries::delete(table), params_from_iter(key.values()?))?;
             if count != 0 && self.original_paths.contains_key(key) {
                 self.removed_keys.insert(key.clone());
             }
