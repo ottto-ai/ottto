@@ -699,26 +699,41 @@ pub(crate) fn backend_agent_status_rows(
         .collect()
 }
 
+/// The backend accepts at most this many status rows in one request.
+const AGENT_STATUS_ROWS_PER_REQUEST: usize = 10;
+
+/// Send one app's rows, in as many requests as they need. The backend stores
+/// each row by itself, so a later request replaces no row of an earlier one. A
+/// failure ends the round, and the next one sends every row again.
 pub(super) fn upload_agent_status(
     client: &SnapshotApiClient,
     relay_token: &str,
     machine_id: &str,
     snapshots: &[AgentStatusSnapshot],
+    source_on: impl Fn() -> bool,
 ) -> Result<usize> {
     let backend_snapshots = backend_agent_status_rows(snapshots);
-    if backend_snapshots.is_empty() {
-        return Ok(0);
+    let mut accepted = 0;
+    for (index, rows) in backend_snapshots
+        .chunks(AGENT_STATUS_ROWS_PER_REQUEST)
+        .enumerate()
+    {
+        // Paused while the request before was sent.
+        if index > 0 && !source_on() {
+            break;
+        }
+        let request = AgentStatusSnapshotUploadRequest {
+            machine_id: machine_id.to_string(),
+            snapshots: rows.to_vec(),
+        };
+        let response = small_source_upload(snapshot_source_of_kind(&rows[0].source), || {
+            client.upload_agent_status(relay_token, &request)
+        })?;
+        persist_machine_icon(&response);
+        crate::net_resilience::note_upstream_upload_succeeded("agent_status");
+        accepted += response.accepted as usize;
     }
-    let request = AgentStatusSnapshotUploadRequest {
-        machine_id: machine_id.to_string(),
-        snapshots: backend_snapshots,
-    };
-    let response = small_source_upload(snapshot_source_of_kind(&snapshots[0].source), || {
-        client.upload_agent_status(relay_token, &request)
-    })?;
-    persist_machine_icon(&response);
-    crate::net_resilience::note_upstream_upload_succeeded("agent_status");
-    Ok(response.accepted as usize)
+    Ok(accepted)
 }
 
 pub(crate) fn snapshot_source_of_kind(kind: &SourceKind) -> SnapshotSource {

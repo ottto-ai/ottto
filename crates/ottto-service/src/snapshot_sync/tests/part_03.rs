@@ -1670,7 +1670,7 @@ fn per_source_agent_status_upload_batches_two_claude_accounts() {
     let mut second = test_agent_status(SourceKind::ClaudeCode);
     second.account = Some(test_agent_account("account-hash-b", "organization-hash-b"));
 
-    upload_agent_status(&client, "relay-token-claude", "otm_test", &[first, second])
+    upload_agent_status(&client, "relay-token-claude", "otm_test", &[first, second], || true)
         .expect("upload two-account batch");
 
     let requests = captured.lock().expect("captured batch requests");
@@ -1689,10 +1689,75 @@ fn per_source_agent_status_upload_batches_two_claude_accounts() {
     );
 }
 
+/// [behaviour] Ten logins and the row of the other Claude Desktop accounts, which
+/// names no account, go in two requests, in order and each once. Paused between
+/// the two, the second is not sent. A refused second request is an error of the
+/// whole round.
+#[test]
+fn agent_status_rows_past_one_request_go_in_the_next_unless_paused() {
+    let mut rows = (0..10)
+        .map(|n| {
+            let mut row = test_agent_status(SourceKind::ClaudeCode);
+            row.account = Some(test_agent_account(&format!("account-{n}"), "organization"));
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut desktop_accounts = test_agent_status(SourceKind::ClaudeCode);
+    desktop_accounts.account = None;
+    rows.push(desktop_accounts);
+    let logins = (0..10)
+        .map(|n| serde_json::json!(format!("account-{n}")))
+        .collect::<Vec<_>>();
+    let no_account = vec![serde_json::Value::Null];
+    for (paused, second_answer, accepted) in [
+        (false, "200 OK", Some(11)),
+        (true, "200 OK", Some(10)),
+        (false, "422 Unprocessable Entity", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind status backend");
+        let address = listener.local_addr().expect("local address");
+        let requests = if paused { 1 } else { 2 };
+        let server = std::thread::spawn(move || {
+            (0..requests)
+                .map(|index| {
+                    let (mut stream, _) = listener.accept().expect("accept status request");
+                    let request = read_complete_http_request(&mut stream);
+                    let body = request.split("\r\n\r\n").nth(1).expect("request body");
+                    let body: serde_json::Value = serde_json::from_str(body).expect("request JSON");
+                    let accounts = body["snapshots"]
+                        .as_array()
+                        .expect("rows")
+                        .iter()
+                        .map(|row| row["account"]["account_identifier_hash"].clone())
+                        .collect::<Vec<_>>();
+                    let status = if index == 0 { "200 OK" } else { second_answer };
+                    let answer = serde_json::json!({
+                        "accepted": accounts.len(),
+                        "machine_id": "otm_test",
+                        "sources": ["claude_code"],
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    stream.write_all(response.as_bytes()).expect("answer");
+                    accounts
+                })
+                .collect::<Vec<_>>()
+        });
+        let client = SnapshotApiClient::new(format!("http://{address}"));
+        let sent = upload_agent_status(&client, "relay-token", "otm_test", &rows, || !paused);
+        assert_eq!(sent.ok(), accepted);
+        let expected = [logins.clone(), no_account.clone()];
+        assert_eq!(server.join().expect("server"), expected[..requests]);
+    }
+}
+
 #[test]
 fn empty_agent_status_upload_is_a_noop_and_reconciliation_keeps_default_owner() {
     let client = SnapshotApiClient::new("http://127.0.0.1:1".to_string());
-    upload_agent_status(&client, "unused", "otm_test", &[])
+    upload_agent_status(&client, "unused", "otm_test", &[], || true)
         .expect("empty upload must not touch the network or abort scanning");
 
     let mut default_health = test_agent_status(SourceKind::ClaudeCode);

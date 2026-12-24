@@ -9726,10 +9726,11 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
         .any(|observation| observation.source_session_id.as_deref() == Some("duplicate-0")));
     assert!(codes(mixed).contains(&"claude_desktop_uncovered_pairs".to_string()));
 
-    // A full upload batch is never pushed past the backend's limit.
-    let mut full = vec![metered; AGENT_STATUS_UPLOAD_SNAPSHOT_MAX];
+    // Beside ten logins it is the eleventh row; the upload sends it by itself.
+    let mut full = vec![metered; 10];
     append_claude_desktop_pairs_snapshot(&mut full, &desktop, at, until);
-    assert_eq!(full.len(), AGENT_STATUS_UPLOAD_SNAPSHOT_MAX);
+    assert_eq!(full.len(), 11);
+    assert!(full[10].account.is_none());
 
     // Every pair covered: no Desktop status at all.
     let mut covered = vec![uploads[1].clone()];
