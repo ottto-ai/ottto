@@ -9548,6 +9548,62 @@ fn claude_desktop_current_account_names_sessions_of_the_current_workspace() {
     assert_eq!(readings, [named("own", 300), named("copied-here", 280)]);
 }
 
+/// [behaviour] Copied sessions whose newest copy is in an account without a
+/// reading use up none of the places for copied sessions, and a session
+/// without a time does not get the time of the one it replaces.
+#[test]
+fn claude_desktop_copied_sessions_no_reading_can_name_take_no_place() {
+    let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-places");
+    let root = scratch_dir.to_path_buf();
+    std::fs::write(
+        root.join("config.json"),
+        format!(r#"{{"lastKnownAccountUuid":"{}"}}"#, uuid(1)),
+    )
+    .expect("write config");
+    let write = |store: &str, account: u32, org: u32, id: &str, activity: i64| {
+        let folder = root.join(store).join(uuid(account)).join(uuid(org));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let body = format!(r#"{{"cliSessionId":"{id}","lastActivityAt":{activity}}}"#);
+        write_desktop_file(
+            &folder.join(format!("local_{id}.json")),
+            &body,
+            1_780_000_000,
+        );
+    };
+    let (code, agent_mode) = ("claude-code-sessions", "local-agent-mode-sessions");
+    write(code, 1, 11, "own", 500);
+    write(code, 1, 11, "copied", 200);
+    write(code, 2, 12, "copied", 100);
+    for n in 0..64 {
+        write(code, 1, 11, &format!("elsewhere-{n}"), 250);
+        write(agent_mode, 3, 13, &format!("elsewhere-{n}"), 300);
+    }
+    let named = |account: u32| {
+        claude_desktop_plan_observations_from_root(&root, "2026-08-12T08:00:00Z")
+            .into_iter()
+            .filter(|reading| reading.account_id == Some(uuid(account)))
+            .map(|reading| (reading.source_session_id, reading.observed_at))
+            .collect::<Vec<_>>()
+    };
+    let at = |id: &str, seconds: u64| (Some(id.to_string()), rfc3339_from_unix_seconds(seconds));
+    assert_eq!(named(1), [at("own", 500), at("copied", 200)]);
+
+    std::fs::remove_dir_all(root.join(code)).expect("clear sessions");
+    std::fs::remove_dir_all(root.join(agent_mode)).expect("clear sessions");
+    write(agent_mode, 1, 14, "there", 600);
+    let folder = root.join(code).join(uuid(1)).join(uuid(11));
+    std::fs::create_dir_all(&folder).expect("create folder");
+    let path = folder.join("local_untimed.json");
+    std::fs::write(&path, r#"{"cliSessionId":"untimed"}"#).expect("write metadata");
+    File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(std::time::UNIX_EPOCH - Duration::from_secs(60)))
+        .expect("set a time before 1970");
+    assert_eq!(named(1), [(Some("untimed".to_string()), None)]);
+}
+
 #[test]
 fn claude_desktop_pairs_are_exact_native_uuid_folders() {
     let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-pairs");
@@ -13982,17 +14038,20 @@ fn pi_reports_each_subscription_once_whatever_the_model_order() {
     );
 }
 
-/// [behaviour] Above the limit a reading that names an account stays, wherever
-/// its model stands in the list: the backend can refuse a list without one.
+/// [behaviour] Above the limit a reading with an identity stays, wherever its
+/// model stands in the list: the backend can refuse a list without one.
 #[test]
-fn pi_keeps_the_reading_that_names_an_account_above_the_limit() {
+fn pi_keeps_the_readings_with_an_identity_above_the_limit() {
     let enabled = (0..25)
         .map(|n| format!("github-copilot/p{n:02}.model"))
         .collect::<Vec<_>>();
     let settings = serde_json::json!({ "enabledModels": enabled });
     for place in [0, 19, 24] {
         let mut model = collect_pi_model_status_from_settings(&settings, None);
-        model.available_model_details[place].account_identifier_hash = Some("account".to_string());
+        let details = &mut model.available_model_details;
+        details[place].account_identifier_hash = Some("account".to_string());
+        details[(place + 1) % 25].organization_identifier_hash = Some("project".to_string());
+        details[(place + 2) % 25].credential_fingerprint_hash = Some("key".to_string());
         let mut snapshot = base_snapshot(
             SourceKind::Pi,
             AgentStatusState::Available,
@@ -14004,10 +14063,25 @@ fn pi_keeps_the_reading_that_names_an_account_above_the_limit() {
         pi::append_pi_route_plan_observations(&mut snapshot);
         let readings = &snapshot.plan_observations;
         assert_eq!(readings.len(), 19, "{place}");
-        assert!(
+        let named = |hash: fn(&AgentStatusPlanObservation) -> &Option<String>| {
             readings
                 .iter()
-                .any(|reading| reading.account_identifier_hash.as_deref() == Some("account")),
+                .filter_map(|reading| hash(reading).as_deref())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(|r| &r.account_identifier_hash),
+            ["account"],
+            "{place}"
+        );
+        assert_eq!(
+            named(|r| &r.organization_identifier_hash),
+            ["project"],
+            "{place}"
+        );
+        assert_eq!(
+            named(|r| &r.credential_fingerprint_hash),
+            ["key"],
             "{place}"
         );
     }

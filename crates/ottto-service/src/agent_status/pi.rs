@@ -174,14 +174,22 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
             observations.remove(same);
         }
         observations.push(observation);
-        // Over the limit, a reading that names an account goes last: without
-        // one the backend can refuse the whole list of a status.
+        // Over the limit, readings without any identity go first, then those
+        // without an account, the last one each time: without an identity in
+        // it the backend can refuse the whole list of a status.
         if observations.len() > PI_ROUTE_PLAN_OBSERVATION_MAX {
+            let identity = |kept: &AgentStatusPlanObservation| {
+                (
+                    kept.account_identifier_hash.is_some(),
+                    kept.organization_identifier_hash.is_some()
+                        || kept.credential_fingerprint_hash.is_some(),
+                )
+            };
+            let weakest = observations.iter().map(identity).min();
             let dropped = observations
                 .iter()
-                .rposition(|kept| kept.account_identifier_hash.is_none())
-                .unwrap_or(PI_ROUTE_PLAN_OBSERVATION_MAX);
-            observations.remove(dropped);
+                .rposition(|kept| Some(identity(kept)) == weakest);
+            observations.remove(dropped.unwrap_or(PI_ROUTE_PLAN_OBSERVATION_MAX));
         }
     }
     snapshot.plan_observations.extend(observations);

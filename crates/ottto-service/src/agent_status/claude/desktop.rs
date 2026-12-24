@@ -221,8 +221,8 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
             .map(|(session_id, activity)| (*activity, session_id.clone()))
             .max();
         builder.latest_session_id = newest.as_ref().map(|(_, session_id)| session_id.clone());
-        if let Some((Some(activity), _)) = newest {
-            builder.latest_activity_epoch_seconds = Some(activity);
+        if let Some((activity, _)) = newest {
+            builder.latest_activity_epoch_seconds = activity;
         }
     }
 
@@ -258,16 +258,19 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
         .collect::<Vec<_>>();
     resolved_duplicate_sessions
         .sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
-    for (session_id, account_uuid, activity) in resolved_duplicate_sessions
-        .into_iter()
-        .take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
+    // Only sessions a reading can name count against the limit.
+    let nameable = resolved_duplicate_sessions.into_iter().filter_map(
+        |(session_id, account_uuid, activity)| {
+            let builder = builders.iter().find(|builder| {
+                builder.account_uuid == account_uuid
+                    && claude_desktop_reading_may_name(builder, &pair_builders, &session_id)
+            })?;
+            Some((session_id, builder, activity))
+        },
+    );
+    for (session_id, builder, activity) in
+        nameable.take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
     {
-        let Some(builder) = builders.iter().find(|builder| {
-            builder.account_uuid == account_uuid
-                && claude_desktop_reading_may_name(builder, &pair_builders, &session_id)
-        }) else {
-            continue;
-        };
         if builder.latest_session_id.as_deref() == Some(session_id.as_str()) {
             continue;
         }
