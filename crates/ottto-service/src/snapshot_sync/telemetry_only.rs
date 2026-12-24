@@ -865,7 +865,13 @@ pub(crate) fn status_round_outcome(result: &Result<usize>) -> (&'static str, boo
     }
 }
 
-pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Result<usize> {
+/// Status readings are tied to the account they were read for: `read_for` is
+/// [`crate::account_nicknames::account_epoch`] from before they were read, and
+/// nothing goes out once the account is another one.
+pub(crate) fn upload_agent_status_snapshots(
+    snapshots: &[AgentStatusSnapshot],
+    read_for: Option<u64>,
+) -> Result<usize> {
     let (device, device_secret) = load_snapshot_device_credentials()?;
     let Some(machine_id) = snapshot_machine_id(&device)? else {
         return Err(anyhow!("machine identity is missing"));
@@ -908,9 +914,12 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
                 continue;
             }
         };
-        // Paused while an earlier app was sent: not a failure, and the next
-        // round after Resume reads and sends its status again.
-        if !snapshot_source_on(&device, &default_support_dir(), source) {
+        // Paused while an earlier app was sent, or the account changed: not a
+        // failure, and the next round reads and sends its status again.
+        if !snapshot_source_on(&device, &default_support_dir(), source)
+            || read_for.is_none()
+            || crate::account_nicknames::account_epoch() != read_for
+        {
             continue;
         }
         match upload_agent_status(&client, &relay_token, &machine_id, &source_snapshots) {

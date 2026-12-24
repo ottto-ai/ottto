@@ -710,6 +710,8 @@ fn pass_with(
 /// after the first record write), the verified owners, a step run while the
 /// relay token is minted, and one the receiver runs before it answers.
 struct Hooks<'a> {
+    identity: &'a str,
+    whole_history: bool,
     cwds: Box<dyn FnOnce() -> BTreeMap<String, SystemTime> + 'a>,
     verified: &'a dyn Fn() -> BTreeMap<String, OwnerPair>,
     during_mint: &'a dyn Fn(),
@@ -719,6 +721,8 @@ struct Hooks<'a> {
 impl Default for Hooks<'_> {
     fn default() -> Self {
         Self {
+            identity: "synthetic-destination",
+            whole_history: false,
             cwds: Box::new(no_cwds),
             verified: &no_owners,
             during_mint: &nothing,
@@ -773,11 +777,12 @@ fn pass_hooked(
         mint_relay_token: mint,
         eligible,
         support_dir: &tree.support,
-        identity: "synthetic-destination",
+        identity: hooks.identity,
         home: &tree.home,
         machine_id: "machine-a",
         hint,
         policy: SnapshotUploadPolicy::from_hint(hint),
+        whole_history: hooks.whole_history,
     };
     let outcome = run(
         &pass,
@@ -1003,6 +1008,7 @@ fn a_pause_while_the_token_is_minted_sends_nothing() {
         machine_id: "machine-a",
         hint: &on,
         policy: SnapshotUploadPolicy::from_hint(&on),
+        whole_history: false,
     };
     let outcome = run(
         &pass,
@@ -1826,6 +1832,49 @@ fn run_git(repo: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+/// [regress] The saved repository record was used for every account. It is used
+/// for the account it was saved under, and for one that takes this Mac's whole
+/// history; any other gets a repository once its folder is used again.
+#[test]
+fn the_saved_repository_is_used_only_for_the_account_it_was_saved_under() {
+    let tree = Tree::new("binding-account");
+    let repo = tree.home.join("work").join("example-repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    let main = repository_main_checkout(&repo).unwrap();
+    let folder = claude_project_folder(&main).unwrap();
+    let memory = tree.store(&tree.default_root(), &folder);
+    note(&memory, "a.md", "name: a");
+    let specs = [spec("default", RootKind::Default, &tree.default_root())];
+    let on = hint(true, true);
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let cwds = || BTreeMap::from([(repo.to_string_lossy().to_string(), t0)]);
+    let (first, _) = pass_once(&tree, &on, &specs, cwds(), t0, true);
+    assert_eq!(first.status, "uploaded");
+    let saved = fs::read(record_path(&tree.support)).unwrap();
+
+    for (whole_history, used_again) in [(false, false), (false, true), (true, false)] {
+        fs::write(record_path(&tree.support), &saved).unwrap();
+        let hooks = Hooks {
+            identity: "next-destination",
+            whole_history,
+            cwds: Box::new(move || if used_again { cwds() } else { no_cwds() }),
+            ..Hooks::default()
+        };
+        let later = t0 + 7 * HOUR;
+        let (outcome, request) =
+            pass_hooked(&tree, &on, &specs, hooks, later, Some(ACCEPTED), &|| true);
+        assert_eq!(outcome.status, "uploaded");
+        let request = request.unwrap();
+        let repository = &request["stores"][0]["repository"];
+        assert_eq!(
+            repository["workspace_hash"].is_string(),
+            whole_history || used_again,
+            "{repository}"
+        );
+    }
+}
+
 /// [behaviour] A store binds to its repository from recent cwd evidence; the
 /// record keeps the binding through a restart (no cwds) so nothing is
 /// re-sent; names off keeps the hash only; forgetting the folder drops its
@@ -1972,6 +2021,7 @@ fn a_large_scan_is_bounded_and_keeps_nothing() {
         machine_id: "machine-a",
         hint: &on,
         policy: SnapshotUploadPolicy::from_hint(&on),
+        whole_history: false,
     };
     let managed = tree.base.join("managed.json");
     let (outcome, stats) = crate::retry_allocation_probe::measure(|| {
@@ -2870,6 +2920,7 @@ fn a_roster_change_during_mint_defers_the_whole_inventory() {
         machine_id: "machine-a",
         hint: &on,
         policy: SnapshotUploadPolicy::from_hint(&on),
+        whole_history: false,
     };
     let outcome = run(
         &pass,

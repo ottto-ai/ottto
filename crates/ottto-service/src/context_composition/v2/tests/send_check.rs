@@ -23,6 +23,8 @@ struct Pass {
     signed_in: Rc<Cell<&'static str>>,
     sent: Vec<Sent>,
     session_days: usize,
+    /// The days of every session day body, in the order sent.
+    days_sent: Vec<String>,
     /// Uploads fail.
     refuse: bool,
     /// The app is paused once this many uploads went out, while the next one
@@ -53,8 +55,12 @@ impl Uploader for Pass {
     fn source_on(&self) -> bool {
         !self.paused.get()
     }
-    fn post_windows(&mut self, _body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+    fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         self.session_days += 1;
+        let body: Value = serde_json::from_slice(body)?;
+        let units = body["units"].as_array().unwrap().iter();
+        self.days_sent
+            .extend(units.map(|unit| unit["day"].as_str().unwrap().to_owned()));
         anyhow::bail!("not answered")
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
@@ -158,6 +164,7 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         signed_in: signed_in.clone(),
         sent: Vec::new(),
         session_days: 0,
+        days_sent: Vec::new(),
         refuse: false,
         pause_after: None,
         paused: Cell::new(false),
@@ -618,6 +625,37 @@ fn claude_limited_rows_cover_the_same_days() {
     );
     assert_ne!(all_time(&sent[0].body), 0);
     handover.env.cleanup();
+}
+
+/// [regress] A session begun before the start and first counted after it went
+/// out from its first day. Context days before the start are left out.
+#[test]
+fn session_days_before_the_start_are_left_out() {
+    for start in [Some(0), None] {
+        let env = Env::uninstalled("send-check-session-days");
+        let source = Source::Claude;
+        let signed_in = Rc::new(Cell::new("b"));
+        // Saved at noon of day 0: the first whole day is day 1.
+        save_start(&env, "b", start);
+        let path = transcript(&env, source, "session");
+        write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
+        run_pass(&env, source, 0, "device-b", &mut pass_for("b", &signed_in));
+        append_records(&path, &work(source, &env.cwd(), 1, AFTER));
+        record_opening_verdict(&env, source, &path, day(1), false);
+        let mut pass = pass_for("b", &signed_in);
+        for _ in 0..2 {
+            run_pass(&env, source, 1, "device-b", &mut pass);
+        }
+        let (first, second) = (day(0).date().to_string(), day(1).date().to_string());
+        assert!(pass.days_sent.contains(&second), "{:?}", pass.days_sent);
+        assert_eq!(
+            pass.days_sent.contains(&first),
+            start.is_none(),
+            "{:?}",
+            pass.days_sent
+        );
+        env.cleanup();
+    }
 }
 
 /// The next account takes the history over: every day goes, as before.

@@ -2109,6 +2109,10 @@ impl Projections {
             CHARGE_HOLD_DAYS
         };
         let today = gate.day(&record.destination);
+        // Session days count from 1970, the start is a Julian day.
+        let first_day = stats
+            .upload_start
+            .map(|first| first.saturating_sub(OffsetDateTime::UNIX_EPOCH.date().to_julian_day()));
         for (&day, &(revision, ref sums)) in record.units.range(today + 1 - super::SESSION_DAYS..) {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
@@ -2141,7 +2145,9 @@ impl Projections {
             let typed = by_column && sums.counted_by_type();
             let waiting = typed && pending_day == Some(day);
             let age = today.saturating_sub(day);
+            // Days before the account's start are left out, in every count.
             let owed = record.destination == gate.current.destination
+                && first_day.is_none_or(|first| day >= first)
                 && day <= today
                 && receipt.owed(revision, sender.build, by_column);
             if !owed || (waiting && age <= hold_days) {

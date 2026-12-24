@@ -1551,7 +1551,7 @@ fn manual_agent_status_upload_posts_granted_refreshed_snapshots() {
     )
     .expect("save device secret");
 
-    let uploaded = upload_agent_status_snapshots(&[
+    let uploaded = upload_status_now(&[
         test_agent_status(SourceKind::Codex),
         test_agent_status(SourceKind::ClaudeCode),
     ])
@@ -1575,6 +1575,76 @@ fn manual_agent_status_upload_posts_granted_refreshed_snapshots() {
     assert!(!requests[1].contains("claude_code"));
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// [regress] A status round went on with a reading after the account changed,
+/// before the round or while its token was made.
+#[test]
+#[serial]
+fn status_readings_go_out_only_for_the_account_they_were_read_for() {
+    for during_token in [false, true] {
+        let root = test_dir("agent-status-account");
+        let support_dir = root.join("support");
+        let secrets_dir = root.join("secrets");
+        std::fs::create_dir_all(&support_dir).expect("create support dir");
+        std::fs::create_dir_all(&secrets_dir).expect("create secrets dir");
+        let _support = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support_dir);
+        let _secrets = EnvVarGuard::set_path(OTTTO_SECRET_FALLBACK_DIR_ENV, &secrets_dir);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind status backend");
+        let address = listener.local_addr().expect("local address");
+        // The first round: the token only. The next, read again: both.
+        let server = std::thread::spawn(move || {
+            let mut posts = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept status request");
+                let request = read_complete_http_request(&mut stream);
+                if index == 0 && during_token {
+                    crate::account_nicknames::invalidate_locked();
+                }
+                let body = if request.contains("/relay-token") {
+                    r#"{"token":"relay-token-codex","expires_at":"2026-06-01T10:15:00Z"}"#
+                } else {
+                    posts.push(index);
+                    r#"{"accepted":1,"machine_id":"otm_test","sources":["codex"]}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).expect("answer");
+            }
+            posts
+        });
+        let _api = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &format!("http://{address}"));
+        FileDeviceStore::default()
+            .save(&LocalDeviceBinding {
+                device_id: "device_account_test".to_string(),
+                machine_id: Some("otm_test".to_string()),
+                sources: vec!["codex".to_string()],
+            })
+            .expect("save device");
+        std::fs::write(
+            secrets_dir.join(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT),
+            "device-secret",
+        )
+        .expect("save device secret");
+
+        let status = [test_agent_status(SourceKind::Codex)];
+        let read_for = crate::account_nicknames::account_epoch();
+        if !during_token {
+            crate::account_nicknames::invalidate_locked();
+        }
+        let sent = upload_agent_status_snapshots(&status, read_for).expect("not a failure");
+        assert_eq!(sent, 0);
+        assert_eq!(upload_status_now(&status).expect("read again"), 1);
+        assert_eq!(server.join().expect("server"), [2]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// Readings of the account signed in now.
+pub(super) fn upload_status_now(snapshots: &[AgentStatusSnapshot]) -> Result<usize> {
+    upload_agent_status_snapshots(snapshots, crate::account_nicknames::account_epoch())
 }
 
 /// [regress] The round read which apps are on once, so an app paused while an
@@ -1631,12 +1701,12 @@ fn a_pause_during_a_status_round_holds_the_status_until_resume() {
     .expect("save device secret");
 
     let status = [test_agent_status(SourceKind::Codex)];
-    let paused = upload_agent_status_snapshots(&status).expect("a pause is not a failure");
+    let paused = upload_status_now(&status).expect("a pause is not a failure");
     assert_eq!(paused, 0);
     crate::snapshot_sync::reconnect_snapshot_source(&support_dir, SnapshotSource::Codex)
         .expect("resume");
     crate::snapshot_sync::resume_reconnected_sources(&support_dir);
-    assert_eq!(upload_agent_status_snapshots(&status).expect("resumed"), 1);
+    assert_eq!(upload_status_now(&status).expect("resumed"), 1);
     assert_eq!(server.join().expect("server"), [2]);
 
     let _ = std::fs::remove_dir_all(root);
@@ -1752,7 +1822,7 @@ fn manual_agent_status_upload_attempts_remaining_sources_after_failure() {
     )
     .expect("save device secret");
 
-    let error = upload_agent_status_snapshots(&[
+    let error = upload_status_now(&[
         test_agent_status(SourceKind::Codex),
         test_agent_status(SourceKind::ClaudeCode),
     ])
