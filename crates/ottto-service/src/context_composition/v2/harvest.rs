@@ -1543,6 +1543,12 @@ pub(super) struct SourceStats {
     /// The first day the daily upload takes, when the account has a start.
     /// A day that is no date is an unclear start: nothing goes.
     pub(super) upload_start: Option<Day>,
+    /// Folders whose daily upload waits because the account's start is lost.
+    /// `None` when the pass did not look at every folder: an unclear start, a
+    /// day before the start's first, a folder list or receipt it cannot read.
+    pub(super) uploads_start_lost: Option<u64>,
+    /// A folder's receipts could not be read, so whether it waits is not known.
+    pub(super) receipt_unread: bool,
     pub(super) upload_dropped_non_v2: u64,
     pub(super) upload_dropped_unsafe: u64,
     /// Request bytes of the uploads sent, and the daily rows the server
