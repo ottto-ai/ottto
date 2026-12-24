@@ -344,6 +344,30 @@ fn an_ordinary_pass_reads_a_never_read_file_whole_once_its_opening_is_answered()
 }
 
 #[test]
+fn an_index_older_than_thirty_days_keeps_the_forward_only_rule() {
+    let env = Env::uninstalled("counting-old-index");
+    let source = Source::Claude;
+    let first = base_now();
+    let now = first + time::Duration::days(31);
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), first.date(), 1));
+    let pinned = fs::metadata(&path).unwrap().len();
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, first, Some(&mut uploader));
+    record_opening_verdict(&env, source, &path, now, false);
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    let size = fs::metadata(&path).unwrap().len();
+    // Answered and changed today, but the install is old: only the new lines are read.
+    let read = env.run(source, now, Some(&mut uploader)).bytes_new;
+    assert_eq!(read, size - pinned);
+    env.cleanup();
+}
+
+#[test]
 fn imported_prefix_cannot_cross_a_counting_epoch() {
     let env = Env::uninstalled("counting-import-switch");
     let source = Source::Claude;

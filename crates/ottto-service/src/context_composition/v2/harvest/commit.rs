@@ -555,8 +555,12 @@ pub(super) fn run_source_inner(
         let history = file.history.is_some()
             && match super::probe_opening(run, source, file, &mut stats) {
                 Some(accepted) => {
-                    if !accepted {
+                    if !accepted && needs {
                         stats.count("history_files_waiting", 1);
+                        pending_openings = true; // its folder can go while it waits
+                        if let Ok((cwds, _)) = head_cwds(&file.path, run.deadline) {
+                            find_scope(run.resolver, &mut index, &cwds, today);
+                        }
                     }
                     accepted
                 }
