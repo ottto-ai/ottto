@@ -11,7 +11,7 @@ use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
-use super::window_start::Saved;
+use super::window_start::{NameRules, Saved};
 use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window, TYPE_RULES};
 use crate::snapshot_client::{
@@ -47,6 +47,9 @@ pub(super) struct Hint {
     token_types: bool,
     #[serde(skip)]
     recount_days: u64,
+    // Only a live response can let an instruction file be named by its path.
+    #[serde(skip)]
+    instruction_paths: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -119,6 +122,7 @@ impl FetchedHint {
             // build under them sends no tokens by type.
             token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
             recount_days: h.session_days_recount_days,
+            instruction_paths: h.workspace_labels_explicit == Some(true),
         });
         Ok(fetched)
     }
@@ -1305,7 +1309,10 @@ impl Index {
                 call.skill = None;
             }
             finish(records, revision, true);
-            records.retain(|r| !r.units.is_empty());
+            records.retain_mut(|r| {
+                r.starts.forget_lines();
+                !r.units.is_empty()
+            });
             if !gate.counting() || !plain_session_id(&s.session) {
                 return Ok(());
             }
@@ -1530,6 +1537,8 @@ pub(super) struct Receipt {
     // Freeze the whole unit's layout, including pieces rebuilt from the shard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     by_column: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    instruction_paths: bool,
     #[serde(skip)]
     claude: bool,
     #[serde(skip)]
@@ -1777,16 +1786,14 @@ impl Receipt {
         key: &str,
         info: &ScopeInfo,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
-        // Only Codex measures starts. Even an empty result reports that
-        // measurement, unless the table is too long for the first piece.
+        // Parts too long for the first piece must not hold back the counts.
         if self.by_column
             && s.sends_types()
-            && !self.claude
-            && let Ok(pieces) = self.pieces_of(r, s, key, info, Some(&r.starts))
+            && let Ok(pieces) = self.pieces_of(r, s, key, info, true)
         {
             return Ok(pieces);
         }
-        self.pieces_of(r, s, key, info, None)
+        self.pieces_of(r, s, key, info, false)
     }
 
     fn pieces_of(
@@ -1795,16 +1802,18 @@ impl Receipt {
         s: &DaySums,
         key: &str,
         info: &ScopeInfo,
-        starts: Option<&Saved>,
+        divided: bool,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
-        let (s, hidden) = self.project(s);
-        let (s, start_parts) = match starts {
-            Some(starts) => {
-                let (divided, parts) = starts.divide_openings(s, !self.withheld);
-                (divided, Some(parts))
-            }
-            None => (s, None),
-        };
+        let (mut s, hidden) = self.project(s);
+        let start_parts = divided.then(|| {
+            let names = NameRules {
+                labels: !self.withheld,
+                paths: self.instruction_paths,
+            };
+            let (divided, parts) = r.starts.divide_openings(std::mem::take(&mut s), names);
+            s = divided;
+            parts
+        });
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
             "session_id": r.session,
@@ -2386,6 +2395,7 @@ impl Sender<'_> {
             claude: gate.claude,
             skills_cache,
             by_column,
+            instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
             shard: prior.shard,
             withheld: gate.clock_unreadable || record.withheld || prior.withheld,
             folder: self.folders.as_ref().and_then(|p| p.transcript_id(file)),
@@ -2713,10 +2723,10 @@ impl Opened {
             return None;
         }
         // A same-day hint can be newer in the pass than in the install record.
-        gate.current.token_types &= pass
-            .latest
-            .get(&gate.current.destination)
-            .is_none_or(|&at| gate.current.at >= at);
+        let newest =
+            (pass.latest.get(&gate.current.destination)).is_none_or(|&at| gate.current.at >= at);
+        gate.current.token_types &= newest;
+        gate.current.instruction_paths &= newest;
         Some(Self::from_gate(source, gate))
     }
 

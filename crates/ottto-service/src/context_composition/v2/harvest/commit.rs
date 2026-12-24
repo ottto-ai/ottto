@@ -1417,6 +1417,7 @@ pub(super) fn line_sink<'a>(
     LineSink {
         history_cutoff: history,
         replay: Default::default(),
+        place: None,
         replay_seed: seed,
         fallback_day: sink.window.today,
         sink,
