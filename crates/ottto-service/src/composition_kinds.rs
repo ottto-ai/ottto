@@ -709,8 +709,8 @@ pub(crate) fn codex_message(ctx: &LineCtx, role: &str, label: ContentLabel, text
 
 /// Most folders remembered by one cache.
 pub(crate) const MAX_CACHED_FOLDERS: usize = 4096;
-/// Paths of files read that one scan checks. Instruction files have their
-/// own `MAX_CACHED_FOLDERS` beside them.
+/// Once one scan has checked this many paths, new files read get none.
+/// Instruction files can add `MAX_CACHED_FOLDERS` more.
 pub(crate) const READ_PATHS: usize = 3072;
 
 /// Folder-to-repository lookups shared across one workspace's files. The
@@ -722,7 +722,7 @@ pub(crate) const READ_PATHS: usize = 3072;
 /// repository keeps its repo-relative path. Once a map holds
 /// `MAX_CACHED_FOLDERS` entries, new folders and roots are not looked up
 /// (the file keeps its basename) and `skipped` counts them. The same holds
-/// for instruction file paths: past that many in one scan, a file is counted
+/// for file paths: past the caller's limit in one scan, a file is counted
 /// without a name.
 #[derive(Debug)]
 pub(crate) struct GitRootCache {
