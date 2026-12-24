@@ -118,13 +118,18 @@ fn no_path_sends_a_recount_body_without_the_servers_request() {
 
     // A refresh during repair delivery can withdraw the request in this very
     // step, or a permission that the next group would still have used.
-    let withdrawals: [fn(&mut Server); 2] = [|s| s.days = 0, |s| s.skills_cache = false];
+    let withdrawals: [fn(&mut Server); 3] = [
+        |s| s.days = 0,
+        |s| s.skills_cache = false,
+        |s| s.instruction_paths = false,
+    ];
     for withdraw in withdrawals {
         let mut c = Case::new("recount-withdraw");
         c.behind();
         let other = window_upload::file_key(&c.sibling());
         c.change(|j, _| j["files"][&other] = json!({"tries":0}));
         c.server.skills_cache = true;
+        c.server.instruction_paths = true;
         c.server.withdraw_after_hint = Some(withdraw);
         let line = c.step();
         assert!(line.contains("todo=1 done=1 repaired=1 watched=0 behind=0 reads=1 posts=0"));
