@@ -5,13 +5,16 @@
 //! wrote, with the transcript it had read and the lines that arrive after the
 //! update. The README there says how they were made.
 //!
-//! Two small fixed checks look before the saved place and are not a read of
-//! older data: the check that the file is still the same file (its first
-//! bytes and the bytes that end at the saved place, `FINGERPRINT_BYTES` each),
-//! and for Claude Code a look at up to `FINGERPRINT_BYTES` before the place,
-//! counted as `bytes_head`.
+//! Bytes read from a transcript are counted two ways: by the pass's own
+//! sums, and by the reader's test counter of every byte taken from a
+//! transcript file. Two fixed checks do look before the saved place and are
+//! not a read of older data. The check that the file is still the same file
+//! reads its first bytes and the bytes that end at a place, `FINGERPRINT_BYTES`
+//! each, once for the saved place and once for the place saved after the
+//! read. For Claude Code a look at up to `FINGERPRINT_BYTES` before the saved
+//! place is counted as `bytes_head`.
 
-use super::super::super::checkpoint::FINGERPRINT_BYTES;
+use super::super::super::checkpoint::{FINGERPRINT_BYTES, TRANSCRIPT_BYTES};
 use super::super::counting::enabled;
 use super::*;
 use sha2::{Digest, Sha256};
@@ -82,20 +85,29 @@ impl Updated {
             .unwrap();
     }
 
-    fn pass(&self, source: Source) -> SourceStats {
-        self.env.run(source, pass_time(), Some(&mut enabled()))
+    /// One pass, with every byte it took from a transcript file.
+    fn pass(&self, source: Source) -> (SourceStats, u64) {
+        TRANSCRIPT_BYTES.set(0);
+        let stats = self.env.run(source, pass_time(), Some(&mut enabled()));
+        (stats, TRANSCRIPT_BYTES.get())
     }
 
-    /// The saved place of the transcript and its daily rows, from the state
-    /// on disk.
-    fn saved(&self, source: Source) -> (u64, Rows) {
+    /// From the state on disk: the saved place of the transcript, its daily
+    /// rows, and whether its counting record holds starts and one that waits.
+    fn saved(&self, source: Source) -> (u64, Rows, (bool, bool)) {
         let scope_id = sha256_hex(&[FOLDER]);
         let path = scope_path(&self.env.state, source, &scope_id);
         let mut scope = load_scope(&path, source, &scope_id).unwrap().unwrap();
         scope.load_all_shards(&path).unwrap();
         assert_eq!(scope.files.len(), 1);
         let checkpoint = scope.files.values().next().unwrap();
-        (checkpoint.offset, v2_rows(&scope.agg))
+        assert_eq!(checkpoint.parse.counts.len(), 1);
+        let starts = &checkpoint.parse.counts[0].starts;
+        (
+            checkpoint.offset,
+            v2_rows(&scope.agg),
+            (!starts.is_empty(), starts.waiting()),
+        )
     }
 }
 
@@ -162,8 +174,9 @@ fn lay_down(from: &Path, to: &Path, transcript: &Path, damage: &dyn Fn(String) -
 }
 
 /// A pass read `new` bytes of one changed file, all of them after its saved
-/// place, or no file when nothing was new.
-fn read_only_new(stats: &SourceStats, new: u64) -> Result<(), String> {
+/// place, or no file when nothing was new. `taken` is every byte the pass
+/// took from a transcript file.
+fn read_only_new(source: Source, stats: &SourceStats, taken: u64, new: u64) -> Result<(), String> {
     let read = (stats.files_read, stats.bytes_new, stats.bytes_repair);
     let again = [
         stats.checkpoint_restarts,
@@ -173,14 +186,21 @@ fn read_only_new(stats: &SourceStats, new: u64) -> Result<(), String> {
         stats.pins_rebuilt,
         stats.scan_errors,
     ];
+    // The two fixed checks of the module's header, for a file that is read.
+    let same_file = if new > 0 { 4 * FINGERPRINT_BYTES } else { 0 };
+    let before = match source {
+        Source::Claude if new > 0 => FINGERPRINT_BYTES,
+        _ => 0,
+    };
     if read == (u64::from(new > 0), new, 0)
         && again == [0; 6]
-        && stats.bytes_head <= FINGERPRINT_BYTES
+        && stats.bytes_head <= before
+        && (new..=new + same_file + stats.bytes_head).contains(&taken)
     {
         return Ok(());
     }
     Err(format!(
-        "read (files, new, again) = {read:?}, before the place {}, restarts {again:?}; {new} bytes were new",
+        "read (files, new, again) = {read:?}, before the place {}, taken from the file {taken}, restarts {again:?}; {new} bytes were new",
         stats.bytes_head
     ))
 }
@@ -193,14 +213,20 @@ fn state_of_the_previous_release_loads_and_the_first_pass_reads_only_what_is_new
     {
         // Nothing was written since: no file is read.
         let idle = Updated::new(case, source, |text| text);
-        let (place, before) = idle.saved(source);
+        let (place, before, starts) = idle.saved(source);
         assert_eq!(place, idle.place, "{case} {source:?}");
         assert!(place > 2 * FINGERPRINT_BYTES && !before.is_empty());
-        let stats = idle.pass(source);
-        read_only_new(&stats, 0).unwrap_or_else(|e| panic!("{case} {source:?} idle: {e}"));
+        // The release divided starts for Codex only. A start that waited
+        // for its first reply still waits: one this code could not read
+        // would load as none.
+        let (kept, waits) = (source == Source::Codex, case == "window_start");
+        assert_eq!(starts, (kept, kept && waits), "{case} {source:?}");
+        let (stats, taken) = idle.pass(source);
+        read_only_new(source, &stats, taken, 0)
+            .unwrap_or_else(|e| panic!("{case} {source:?} idle: {e}"));
         assert_eq!(
             idle.saved(source),
-            (place, before.clone()),
+            (place, before.clone(), starts),
             "{case} {source:?}"
         );
         idle.env.cleanup();
@@ -208,10 +234,11 @@ fn state_of_the_previous_release_loads_and_the_first_pass_reads_only_what_is_new
         // The session went on: only its new lines are read.
         let updated = Updated::new(case, source, |text| text);
         updated.append_later();
-        let stats = updated.pass(source);
+        let (stats, taken) = updated.pass(source);
         let new = updated.later.len() as u64;
-        read_only_new(&stats, new).unwrap_or_else(|e| panic!("{case} {source:?}: {e}"));
-        let (now_at, after) = updated.saved(source);
+        read_only_new(source, &stats, taken, new)
+            .unwrap_or_else(|e| panic!("{case} {source:?}: {e}"));
+        let (now_at, after, _) = updated.saved(source);
         assert_eq!(now_at, place + new, "{case} {source:?}");
         // What the release had counted stays; time in context may grow.
         for (key, was) in &before {
@@ -247,11 +274,12 @@ fn a_read_from_the_start_after_the_update_is_reported() {
         // The file's record in the index and its record in the scope.
         assert_eq!(seen.get(), 2, "{source:?}");
         updated.append_later();
-        let stats = updated.pass(source);
+        let (stats, taken) = updated.pass(source);
         let new = updated.later.len() as u64;
-        let report = read_only_new(&stats, new).unwrap_err();
+        let report = read_only_new(source, &stats, taken, new).unwrap_err();
+        let whole = updated.place + new;
         assert!(
-            stats.bytes_repair + stats.bytes_new >= updated.place + new,
+            stats.bytes_repair + stats.bytes_new >= whole && taken >= whole,
             "{source:?}: {report}"
         );
         updated.env.cleanup();
