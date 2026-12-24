@@ -232,6 +232,84 @@ fn a_start_lost_while_names_wait_sends_nothing(source: Source) {
     }
 }
 
+/// The start is noted for each folder as it is read, so a waiting pass that
+/// is cut short after one folder leaves it noted. A folder no pass read since
+/// the account came is noted too.
+fn a_waiting_pass_notes_the_start_at_once(source: Source) {
+    let handover = Handover::new("start-noted-at-once", source, Some(1));
+    let env = &handover.env;
+    let scope = env.scope(source);
+    let file = upload::ack_path(&env.state, source, &scope.scope_id);
+    let earlier = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+    assert_eq!(earlier["destination"], json!("device-a"));
+    let noted = || {
+        receipt(env, source)
+            .destination
+            .starts_with("device-b|from ")
+    };
+
+    harvest::tests::set_crash_after(Some(1));
+    let mut cut = pass_for("b", &handover.signed_in);
+    cut.names_first = None;
+    run_pass(env, source, 2, "device-b", &mut cut);
+    harvest::tests::set_crash_after(None);
+    assert!(noted(), "cut short");
+    waiting_pass(&handover, 2);
+
+    // Nothing new in the folder, and the receipt is the earlier account's.
+    checkpoint::write_json(&file, &earlier).unwrap();
+    waiting_pass(&handover, 2);
+    assert!(noted(), "not read");
+
+    fs::remove_file(crate::backfill::backfill_state_path(&env.state)).unwrap();
+    let (sent, counted) = pass(&handover, 3);
+    assert_eq!((sent.len(), counted.0), (0, 1));
+    handover.env.cleanup();
+}
+
+/// The note keeps a receipt's session-day entries, changes nothing on a
+/// receipt of the same start, and is only for an account that has one.
+#[test]
+fn a_noted_start_keeps_the_rest_of_the_receipt() {
+    let dir = crate::test_scratch::ScratchDir::new("start-note");
+    let path = dir.join("folder.upload.json");
+    let earlier = upload::UploadAck {
+        windows: [("synthetic".into(), Default::default())].into(),
+        generation: 4,
+        destination: "device-a".into(),
+        ..Default::default()
+    };
+    earlier.save(&path).unwrap();
+    let saved = || {
+        let ack = checkpoint::read_json::<upload::UploadAck>(&path).unwrap();
+        let ack = ack.unwrap();
+        (ack.destination, ack.generation, ack.windows.len())
+    };
+    let mut pass = pass_for("b", &Rc::new(Cell::new("b")));
+    let mut target = UploadTarget {
+        uploader: &mut pass,
+        machine_id: "machine-test",
+        destination: "device-b",
+        policy: Default::default(),
+        details_enabled: true,
+        names_withheld: true,
+        names_first: None,
+        start: None,
+    };
+    upload::note_start(&path, &target).unwrap();
+    assert_eq!(saved(), ("device-a".into(), 4, 1));
+    target.start = Some(20_000);
+    upload::note_start(&path, &target).unwrap();
+    assert_eq!(saved(), ("device-b|from 20000".into(), 0, 1));
+    let sent = upload::UploadAck {
+        destination: target.receipt_key(),
+        ..earlier
+    };
+    sent.save(&path).unwrap();
+    upload::note_start(&path, &target).unwrap();
+    assert_eq!(saved(), ("device-b|from 20000".into(), 4, 1));
+}
+
 /// With the start still there, the first pass that learns the day sends every
 /// day since the start, once, and no earlier one.
 fn waiting_for_names_loses_no_day(source: Source) {
@@ -256,7 +334,8 @@ fn waiting_for_names_loses_no_day(source: Source) {
 /// A receipt's first day with names that is no day counts as not known. The
 /// start the same receipt names still holds the folder.
 fn a_damaged_names_day_hides_no_start(source: Source) {
-    for damaged in [json!("2026-12-24"), json!({"day": 3}), json!(1u64 << 40)] {
+    let deep = (0..130).fold(json!(3), |inner, _| json!([inner]));
+    for damaged in [json!("2026-12-24"), json!(1u64 << 40), deep] {
         let handover = Handover::new("start-names-damaged", source, Some(1));
         let env = &handover.env;
         append_records(&handover.path, &handover.work(2, AFTER));
@@ -264,7 +343,8 @@ fn a_damaged_names_day_hides_no_start(source: Source) {
         let scope = env.scope(source);
         let file = upload::ack_path(&env.state, source, &scope.scope_id);
         let damage = || {
-            let mut saved = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+            let ack = receipt(env, source);
+            let mut saved = serde_json::to_value(ack).unwrap();
             saved["names_from"] = damaged.clone();
             checkpoint::write_json(&file, &saved).unwrap();
             assert_eq!(receipt(env, source).names_from, None);
@@ -375,4 +455,14 @@ fn claude_keeps_the_start_when_the_names_day_is_damaged() {
 #[test]
 fn codex_keeps_the_start_when_the_names_day_is_damaged() {
     a_damaged_names_day_hides_no_start(Source::Codex);
+}
+
+#[test]
+fn claude_notes_the_start_at_once_while_names_wait() {
+    a_waiting_pass_notes_the_start_at_once(Source::Claude);
+}
+
+#[test]
+fn codex_notes_the_start_at_once_while_names_wait() {
+    a_waiting_pass_notes_the_start_at_once(Source::Codex);
 }

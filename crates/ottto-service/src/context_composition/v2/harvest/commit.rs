@@ -850,20 +850,25 @@ pub(super) fn run_source_inner(
         ) else {
             continue;
         };
-        if let Some(target) = target.as_mut().filter(|t| !t.names_unknown()) {
-            crate::start_token_meter::assert_no_meter("composition upload");
-            let result = upload_checked(
-                &run.state_dir,
-                source,
-                &scope,
-                target,
-                run.now,
-                window,
-                run.roster.as_ref(),
-                Some((&*run, &index.gate)),
-                Some(&mut handed),
-            );
-            count_upload(source, result, &mut stats);
+        if let Some(target) = target.as_mut() {
+            if target.names_unknown() {
+                // Here as an upload would, before the pass can be cut short.
+                note_start(run, source, &scope_id, target, window, &mut stats);
+            } else {
+                crate::start_token_meter::assert_no_meter("composition upload");
+                let result = upload_checked(
+                    &run.state_dir,
+                    source,
+                    &scope,
+                    target,
+                    run.now,
+                    window,
+                    run.roster.as_ref(),
+                    Some((&*run, &index.gate)),
+                    Some(&mut handed),
+                );
+                count_upload(source, result, &mut stats);
+            }
             uploaded.insert(scope_id);
         }
         #[cfg(test)]
@@ -893,7 +898,15 @@ pub(super) fn run_source_inner(
     if let Some(target) = target.as_mut() {
         if target.names_unknown() {
             stats.count("uploads_wait_labels_time", 1);
-            note_starts(run, source, &index, target, window, &mut stats);
+            // The scopes this run did not read, chosen as for an upload.
+            for scope_id in index.scope_generations.keys() {
+                if !uploaded.contains(scope_id)
+                    && !scope_retired(&index, scope_id, window.today)
+                    && !index.quarantined_scopes.contains_key(scope_id)
+                {
+                    note_start(run, source, scope_id, target, window, &mut stats);
+                }
+            }
         } else {
             upload_other_scopes(
                 run, source, &mut index, &uploaded, target, window, &mut stats,
@@ -1700,12 +1713,12 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
     stats.upload_dropped_unsafe += result.dropped_unsafe;
 }
 
-/// A pass that waits for the first day with names sends nothing. The scopes an
-/// upload would have looked at still remember the account's start.
-fn note_starts(
+/// A pass that waits for the first day with names sends nothing. The scope
+/// still remembers the account's start, once its first day has come.
+fn note_start(
     run: &Run,
     source: Source,
-    index: &Index,
+    scope_id: &str,
     target: &UploadTarget,
     window: Window,
     stats: &mut SourceStats,
@@ -1713,17 +1726,10 @@ fn note_starts(
     if target.start.is_none_or(|first| first > window.today) {
         return;
     }
-    for scope_id in index.scope_generations.keys() {
-        if scope_retired(index, scope_id, window.today)
-            || index.quarantined_scopes.contains_key(scope_id)
-        {
-            continue;
-        }
-        let path = super::upload::ack_path(&run.state_dir, source, scope_id);
-        match super::upload::note_start(&path, target) {
-            Ok(write) => stats.record_ack(write),
-            Err(_) => stats.count("starts_not_noted", 1),
-        }
+    let path = super::upload::ack_path(&run.state_dir, source, scope_id);
+    match super::upload::note_start(&path, target) {
+        Ok(write) => stats.record_ack(write),
+        Err(_) => stats.count("starts_not_noted", 1),
     }
 }
 

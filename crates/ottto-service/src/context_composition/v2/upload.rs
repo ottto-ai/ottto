@@ -36,7 +36,7 @@ use crate::snapshot_client::NamesFrom;
 use crate::snapshots::SnapshotUploadPolicy;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -158,8 +158,8 @@ pub(super) fn first_named_day(answered: NamesFrom) -> Option<Day> {
 }
 
 fn day_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Day>, D::Error> {
-    let saved = Value::deserialize(d)?;
-    Ok(saved.as_i64().and_then(|day| day.try_into().ok()))
+    let saved = Box::<RawValue>::deserialize(d)?;
+    Ok(serde_json::from_str(saved.get()).ok())
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
