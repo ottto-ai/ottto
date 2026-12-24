@@ -521,11 +521,12 @@ built-in provider may use the default Codex account (`account` is
 omit the account hint. The reader never opens a login or assigns usage.
 
 The optional `last_session_at` is the latest start observed on this machine
-for a session with host sender evidence. It is independent of the settings
+for a session with a recognized launcher or host marker. It is independent of the settings
 file time. Conductor has only the app name, start time and an ordered
 `agents` list (Claude Code, Codex or both). No Conductor settings are read.
 Only enabled sources contribute. Older sessions can be missing until a normal
-scan sees them with sender attribution enabled and receiver support.
+scan sees them. Conductor requires existing sender attribution support.
+A native T3 Code launcher also works without sender attribution.
 
 ## Tips
 

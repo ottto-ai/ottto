@@ -407,4 +407,14 @@ fn t3_settings_never_decode_secrets() {
     let wire = row.to_string();
     assert!(!wire.contains("SENTINEL"), "{wire}");
     assert!(!wire.contains("claudeAgent_work"), "no provider id: {wire}");
+    write(
+        &home,
+        SETTINGS,
+        r#"{"providerInstances":{"codex":{"driver":"codex","config":{"homePath":"other"}}}}"#,
+    );
+    let output = host_app_settings(&status(&home), &home, true, None).unwrap();
+    assert_eq!(
+        json!(output)["codex_providers"],
+        json!([{"label":"Codex","enabled":true}])
+    );
 }

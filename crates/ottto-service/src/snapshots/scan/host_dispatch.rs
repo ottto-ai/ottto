@@ -47,12 +47,39 @@ pub(crate) struct HostDispatch {
     followups: [bool; 3],
 }
 
-impl HostDispatch {
-    pub(crate) fn local_app(self) -> ottto_protocol::HostAppV1 {
-        match self.app {
-            App::T3Code => ottto_protocol::HostAppV1::T3Code,
-            App::Conductor { .. } => ottto_protocol::HostAppV1::Conductor,
+const T3_ENTRYPOINT: &str = "t3-code";
+const T3_ORIGINATOR: &str = "T3 Code";
+
+impl crate::snapshots::SnapshotItem {
+    /// A native T3 launcher is sufficient for local display even when sender
+    /// attribution is off. Conductor always requires its existing marker.
+    pub(crate) fn local_host_app(
+        &self,
+        source: SnapshotSource,
+    ) -> Option<ottto_protocol::HostAppV1> {
+        use ottto_protocol::HostAppV1;
+        if let Some(dispatch) = self.host_dispatch {
+            return Some(match dispatch.app {
+                App::T3Code => HostAppV1::T3Code,
+                App::Conductor { .. } => HostAppV1::Conductor,
+            });
         }
+        let origin = self.origin.as_ref()?;
+        let launched = match source {
+            SnapshotSource::ClaudeCode => {
+                origin.entrypoint.as_deref() == Some(T3_ENTRYPOINT)
+                    && origin.entrypoint_inherited != Some(true)
+                    && origin.is_sidechain != Some(true)
+                    && origin.session_kind.as_deref() != Some("bg")
+            }
+            SnapshotSource::Codex => {
+                origin.originator.as_deref() == Some(T3_ORIGINATOR)
+                    && origin.thread_source.as_deref() != Some("subagent")
+                    && origin.source_subagent != Some(true)
+            }
+            SnapshotSource::Pi => false,
+        };
+        launched.then_some(HostAppV1::T3Code)
     }
 }
 
@@ -216,7 +243,7 @@ impl SnapshotAccumulator {
         let id = self.source_session_id.as_deref()?;
         let root = match self.source {
             SnapshotSource::ClaudeCode => {
-                self.origin.entrypoint.as_deref() == Some("t3-code")
+                self.origin.entrypoint.as_deref() == Some(T3_ENTRYPOINT)
                     && self.claude_owned_session_id_observed
                     && !self.claude_owned_session_id_conflicted
                     && path.file_stem().and_then(|s| s.to_str()) == Some(id)
@@ -224,7 +251,7 @@ impl SnapshotAccumulator {
                     && claude_subagent_identity(path).is_none()
             }
             SnapshotSource::Codex => {
-                self.origin.originator.as_deref() == Some("T3 Code")
+                self.origin.originator.as_deref() == Some(T3_ORIGINATOR)
                     && self.origin.thread_source.as_deref() != Some("subagent")
                     && self.origin.source_subagent != Some(true)
                     && !self.codex_sidecar_identity_ambiguous

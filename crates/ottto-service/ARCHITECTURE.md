@@ -630,8 +630,8 @@ enter the existing optional member.
 
 ## Local host app activity
 
-Active-session reconciliation folds the existing host marker and session
-start into two optional latest starts per source in its local JSON file.
+Active-session reconciliation folds a native T3 Code launcher or existing
+host marker and the session start into two optional latest starts per source in its local JSON file.
 A quiet pass keeps those observations independently of the active window.
 The stamped status view shares the reconciliation so an account request
 can read the starts without cloning sessions or retaining watermarks.

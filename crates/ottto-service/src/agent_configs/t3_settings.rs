@@ -430,7 +430,9 @@ fn resolve(settings: Settings, observed_at: Option<String>, codex_allowed: bool)
             CODEX_DRIVER if codex_allowed => {
                 codex_providers.push(HostAppCodexProviderV1 {
                     label: instance.label("Codex"),
-                    account: (id == CODEX_DRIVER)
+                    // A folder override already seen by the settings reader
+                    // rules out suggesting the default. Never resolve the path.
+                    account: (id == CODEX_DRIVER && instance.default_folder_possible())
                         .then_some(HostAppCodexAccountV1::DefaultUnconfirmed),
                     enabled: instance.enabled(),
                 });
@@ -455,6 +457,14 @@ impl Instance {
         match &self.display_name {
             Scalar::Text(name) if !name.trim().is_empty() => name.trim().to_owned(),
             _ => fallback.to_owned(),
+        }
+    }
+
+    fn default_folder_possible(&self) -> bool {
+        match self.config.0.as_ref().map(|config| &config.home_path) {
+            None | Some(Scalar::Absent) => true,
+            Some(Scalar::Text(value)) => value.trim().is_empty(),
+            _ => false,
         }
     }
 

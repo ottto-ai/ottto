@@ -84,6 +84,20 @@ impl<'de> Deserialize<'de> for HostStarts {
     }
 }
 
+fn valid_session_start(source: SnapshotSource, item: &SnapshotItem, start: OffsetDateTime) -> bool {
+    match source {
+        SnapshotSource::ClaudeCode => {
+            start >= OffsetDateTime::UNIX_EPOCH
+                && item
+                    .source_last_activity_at
+                    .as_deref()
+                    .and_then(|last| OffsetDateTime::parse(last, &Rfc3339).ok())
+                    .is_some_and(|last| start <= last)
+        }
+        SnapshotSource::Codex | SnapshotSource::Pi => true,
+    }
+}
+
 impl HostStarts {
     fn is_empty(&self) -> bool {
         self.t3_code.is_none() && self.conductor.is_none()
@@ -96,8 +110,8 @@ impl HostStarts {
         self
     }
 
-    fn observe(&mut self, item: &SnapshotItem, now: OffsetDateTime) {
-        let Some(dispatch) = item.host_dispatch else {
+    fn observe(&mut self, source: SnapshotSource, item: &SnapshotItem, now: OffsetDateTime) {
+        let Some(app) = item.local_host_app(source) else {
             return;
         };
         let Some((start, true)) = item
@@ -107,7 +121,10 @@ impl HostStarts {
         else {
             return;
         };
-        let latest = match dispatch.local_app() {
+        if !valid_session_start(source, item, start) {
+            return;
+        }
+        let latest = match app {
             ottto_protocol::HostAppV1::T3Code => &mut self.t3_code,
             ottto_protocol::HostAppV1::Conductor => &mut self.conductor,
         };
@@ -292,7 +309,7 @@ pub(crate) fn reconcile_with_registrations(
     let observed_at = OffsetDateTime::now_utc();
     cache.host_starts = cache.host_starts.through(observed_at);
     for snapshot in snapshots {
-        cache.host_starts.observe(snapshot, observed_at);
+        cache.host_starts.observe(source, snapshot, observed_at);
         let Some(last_activity) = snapshot.source_last_activity_at.as_deref() else {
             continue;
         };
@@ -545,19 +562,10 @@ fn active_session_from_snapshot(
         source_started_at: snapshot
             .source_started_at
             .as_deref()
-            .filter(|started| {
-                if source != SnapshotSource::ClaudeCode {
-                    return true;
-                }
-                let Ok(started) = OffsetDateTime::parse(started, &Rfc3339) else {
-                    return false;
-                };
-                started >= OffsetDateTime::UNIX_EPOCH
-                    && snapshot
-                        .source_last_activity_at
-                        .as_deref()
-                        .and_then(|last| OffsetDateTime::parse(last, &Rfc3339).ok())
-                        .is_some_and(|last| started <= last)
+            .filter(|started| match source {
+                SnapshotSource::ClaudeCode => OffsetDateTime::parse(started, &Rfc3339)
+                    .is_ok_and(|start| valid_session_start(source, snapshot, start)),
+                SnapshotSource::Codex | SnapshotSource::Pi => true,
             })
             .map(str::to_string),
         source_last_activity_at: snapshot
