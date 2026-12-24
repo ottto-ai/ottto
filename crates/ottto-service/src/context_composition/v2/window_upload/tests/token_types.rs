@@ -112,11 +112,14 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
         for fresh in [true, false] {
             index.gate.fresh_hint = fresh;
             let sender = Sender {
+                start: None,
+                destination: "",
                 gate: &index.gate,
                 build: "test",
                 folders: None,
             };
             let mut staged = Projections {
+                first_day: None,
                 prior: BTreeMap::new(),
                 sequence: 7,
                 bad_days: BTreeSet::new(),

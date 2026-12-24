@@ -539,6 +539,7 @@ fn harvest_source(
                     machine_id,
                     hint: &hint,
                     policy: rules.policy,
+                    whole_history: account.takes_whole_history(),
                 },
                 projection,
                 &account,
