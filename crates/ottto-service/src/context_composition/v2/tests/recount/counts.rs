@@ -248,7 +248,7 @@ fn stage_rows(c: &mut Case) -> (Option<String>, Vec<Value>) {
 }
 
 #[test]
-fn only_a_step_with_a_file_to_read_writes_a_stage_row() {
+fn only_a_step_that_reads_a_file_writes_a_stage_row() {
     let mut c = Case::import_with("recount-stage-row", SOURCE, 2, |_| {});
     c.reset_selection();
 
@@ -279,4 +279,24 @@ fn a_step_that_waits_for_labels_writes_no_stage_row() {
     let (line, rows) = stage_rows(&mut c);
     assert!(line.unwrap().contains(r#""labels_off": 1"#));
     assert!(rows.is_empty());
+}
+
+#[test]
+fn a_step_whose_chosen_file_waits_writes_no_stage_row() {
+    let mut c = Case::fresh(1);
+    // Too little time is left to start the file: it is chosen and not read.
+    c.server.seconds = 300;
+    let (line, rows) = stage_rows(&mut c);
+    assert!(line.unwrap().contains("todo=1 "));
+    assert!(rows.is_empty());
+    c.server.seconds = 600;
+    let mut index = read_index(&c.env.state, SOURCE);
+    index.files.get_mut(&c.key).unwrap().waiting = true;
+    checkpoint::write_json(&harvest::index_path(&c.env.state, SOURCE), &index).unwrap();
+    let (line, rows) = stage_rows(&mut c);
+    let line = line.unwrap();
+    assert!(line.contains("todo=1 done=0 ") && line.contains("reads=0 posts=0"));
+    assert!(line.contains(r#""held_full_read": 1"#));
+    assert!(rows.is_empty());
+    c.env.cleanup();
 }

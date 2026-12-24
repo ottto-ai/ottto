@@ -134,6 +134,22 @@ struct Report {
     posts: usize,
     start_unclear: bool,
     caught_up: BTreeSet<String>,
+    stage: Option<crate::local_resource_diagnostics::StageWindow>,
+}
+
+impl Report {
+    /// The read stage of the ordinary pass has closed. From the first file a
+    /// step reads, its time and peak memory go into a stage row of their own,
+    /// in the same shape; a step that reads no file writes none.
+    fn read_begins(&mut self, source: Source) {
+        self.reads += 1;
+        self.stage.get_or_insert_with(|| {
+            crate::local_resource_diagnostics::StageWindow::begin_jsonl(
+                super::stage_source(source),
+                "context_composition_recount",
+            )
+        });
+    }
 }
 
 struct Pass<'a, 'r> {
@@ -367,14 +383,6 @@ pub(in crate::context_composition::v2) fn step(
         };
         journal.choose(&pass, &index, binding, &mut report);
         if journal.save(&pass.path, &mut report.stats).is_ok() {
-            // The read stage of the ordinary pass has closed. A step with a
-            // file to read writes a stage row of its own, in the same shape.
-            let _stage = (journal.todo() != 0).then(|| {
-                crate::local_resource_diagnostics::StageWindow::begin_jsonl(
-                    super::stage_source(source),
-                    "context_composition_recount",
-                )
-            });
             if let Err(reason) = pass.process(&mut journal, &mut index, target, &mut report) {
                 report.stats.count(reason, 1);
             }

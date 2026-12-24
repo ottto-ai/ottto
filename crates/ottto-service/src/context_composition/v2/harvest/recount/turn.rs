@@ -521,7 +521,7 @@ impl Pass<'_, '_> {
                     journal.active = Some(key.clone());
                     journal.save(&self.path, &mut report.stats)?;
                     drop(guard);
-                    report.reads += 1;
+                    report.read_begins(self.source);
                     #[cfg(test)]
                     stop("active")?;
                     let result = self.read_whole(index, ready, opened, posted, first);
