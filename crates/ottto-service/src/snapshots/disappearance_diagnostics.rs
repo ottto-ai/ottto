@@ -10,14 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(super) enum Cause {
     NotFound,
     RootResolutionUnresolved,
-    PreflightFingerprintChanged,
 }
 impl Cause {
     fn index(self) -> usize {
         match self {
             Self::NotFound => 0,
             Self::RootResolutionUnresolved => 1,
-            Self::PreflightFingerprintChanged => 2,
         }
     }
 }

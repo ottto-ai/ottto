@@ -51,16 +51,26 @@ fn apply(w: &mut Window, event: &Event) {
         Event::SuspectRequest => w.suspect_request(),
         Event::Measured(input, output, thinking) => w.measured(Usage {
             input: *input,
-            types: None,
             output: *output,
             thinking: *thinking,
         }),
-        Event::Charged(types, output, thinking) => w.measured(Usage {
-            input: None,
-            types: Some(*types),
-            output: *output,
-            thinking: *thinking,
-        }),
+        Event::Charged(types, output, thinking) => {
+            let bill = Charge {
+                types: *types,
+                output: output.unwrap_or_default(),
+                thinking: thinking.unwrap_or_default(),
+                done: true,
+                at: None,
+            };
+            w.measured_with_charge(
+                Usage {
+                    input: Some(bill.input()),
+                    output: *output,
+                    thinking: *thinking,
+                },
+                Some(bill),
+            );
+        }
         Event::Entered(key, length) => w.entered(key.clone(), *length),
         Event::EnteredWeighted(key, length, weight) => {
             w.entered_weighted(key.clone(), *length, *weight)
@@ -834,11 +844,7 @@ fn split_tokens_matches_the_sorted_128_bit_split() {
 }
 
 fn charged(w: &mut Window, types: InputTypes, output: Option<u64>) {
-    w.measured(Usage {
-        types: Some(types),
-        output,
-        ..Usage::default()
-    });
+    apply(w, &Event::Charged(types, output, None));
 }
 
 /// A key's tokens by type in the window that started at 1.
@@ -846,11 +852,12 @@ fn typed(day: &mut DaySums, part: &str) -> TypeCells {
     *day.type_cells(1, &Key::part(part), &None)
 }
 
-/// What a build without these rules saved: no order and no rules.
+/// A build without these rules saved no order, number or charge.
 fn saved_by_an_older_build(w: &Window) -> Window {
     let mut saved = json!(w);
     let fields = saved.as_object_mut().unwrap();
     assert!(fields.remove("order").is_some() && fields.remove("type_rules").is_some());
+    fields.remove("charge");
     serde_json::from_value(saved).unwrap()
 }
 
@@ -859,7 +866,7 @@ fn a_window_another_build_measured_is_not_counted_by_type_until_it_is_compacted(
     let mut w = opened_window();
     w.entered(Key::part("a"), 50);
     w.reply_starts(None, None);
-    apply(&mut w, &Event::Measured(Some(150), Some(9), None));
+    charged(&mut w, [100, 0, 50, 0], Some(9));
     w.idle();
     w.drain();
     let mut w = saved_by_an_older_build(&w);
@@ -874,25 +881,24 @@ fn a_window_another_build_measured_is_not_counted_by_type_until_it_is_compacted(
     assert!(day.types.is_empty() && day.starts.is_empty());
     assert!(!day.counted_by_type());
     assert!(!day.wire_rows().is_empty());
-    // The window after a compaction is counted from its first request. The
-    // compaction itself is the older window's: its day stays not counted,
-    // and so does a day both windows credit.
+    // The window after a compaction is counted from its first request. A
+    // day both windows credit stays not counted.
     w.compacted(None, Some(5));
-    let start = DAY_MS + 6;
-    w.reply_starts(Some(start), None);
+    let end = w.drain().remove(0);
+    assert_eq!(end.type_rules, 0);
+    assert!(end.types.is_empty() && end.starts.is_empty());
+    w.reply_starts(Some(6), None);
     charged(&mut w, [0, 0, 40, 0], Some(2));
     w.reply_item(Key::part("reply_text"), 2);
     w.close();
-    let mut days = w.drain();
-    let mut next = days.pop().unwrap();
-    assert!(days.iter().all(|older| !older.counted_by_type()));
-    assert!(next.day == 1 && next.counted_by_type());
+    let mut next = w.drain().remove(0);
+    assert!(next.counted_by_type());
     assert_eq!(
-        *next.type_cells(start, &Key::part("opening"), &None),
+        *next.type_cells(6, &Key::part("opening"), &None),
         [0, 0, 40, 0, 0]
     );
     assert_eq!(
-        *next.type_cells(start, &Key::part("reply_text"), &None),
+        *next.type_cells(6, &Key::part("reply_text"), &None),
         [0, 0, 0, 0, 2]
     );
     next.merge(&day);
@@ -907,40 +913,108 @@ fn a_day_saved_without_rules_or_under_other_rules_is_not_counted_by_type() {
     let older = json!({ "day": 0, "head": head, "windows": [], "tools": [] });
     let older: DaySums = serde_json::from_value(older).unwrap();
     assert_eq!(older.type_rules, 0);
-    let mut other = DaySums {
-        type_rules: TYPE_RULES + 1,
-        ..DaySums::default()
-    };
-    assert!(!other.counted_by_type());
     // A day two rule numbers counted is counted under neither.
-    other.merge(&day);
-    assert_eq!(other.type_rules, 0);
+    for type_rules in [1, TYPE_RULES + 1] {
+        let mut other = DaySums {
+            type_rules,
+            ..DaySums::default()
+        };
+        assert!(!other.counted_by_type());
+        let mut current = DaySums::default();
+        current.merge(&other);
+        other.merge(&day);
+        assert_eq!(current.type_rules, 0);
+        assert_eq!(other.type_rules, 0);
+    }
     day.merge(&older);
-    assert!(!day.counted_by_type());
+    assert_eq!(day.type_rules, 0);
+}
+
+fn waiting_under_newer_rules(input: Option<u64>) -> Window {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    w.measured_with_charge(
+        Usage {
+            input,
+            output: Some(1),
+            thinking: None,
+        },
+        Some(Charge {
+            types: [0, 0, 100, 0],
+            output: 1,
+            done: true,
+            ..Default::default()
+        }),
+    );
+    w.idle();
+    let day = w.drain().remove(0);
+    assert!(day.counted_by_type() && day.types.is_empty());
+    let mut saved = json!(w);
+    assert!(saved.get("order").is_some() && saved.get("charge").is_some());
+    assert_eq!(saved["type_rules"], TYPE_RULES);
+    saved["type_rules"] = json!(TYPE_RULES + 1);
+    serde_json::from_value(saved).unwrap()
+}
+
+fn assert_disowned(w: &Window) {
+    let saved = json!(w);
+    for field in ["order", "type_rules", "charge"] {
+        assert!(saved.get(field).is_none(), "{field}");
+    }
 }
 
 #[test]
 fn a_window_a_newer_build_measured_is_not_counted_by_type_either() {
-    let mut w = opened_window();
-    w.reply_starts(None, None);
-    charged(&mut w, [0, 0, 100, 0], Some(1));
+    let mut w = waiting_under_newer_rules(Some(100));
+    // The first of these requests never gets measured. The second is
+    // still waiting for its measurement at the end of the pass.
+    w.reply_starts(Some(DAY_MS + 1), None);
+    w.reply_starts(Some(2 * DAY_MS + 1), None);
     w.idle();
-    assert!(w.drain().remove(0).counted_by_type());
-    let mut saved = json!(w);
-    assert!(saved.get("order").is_some());
-    saved["type_rules"] = json!(TYPE_RULES + 1);
-    let mut w: Window = serde_json::from_value(saved).unwrap();
-    // A request not measured before the pass ends still marks its day.
-    w.reply_starts(None, None);
-    w.idle();
-    assert!(!w.drain().remove(0).counted_by_type());
+    let days = w.drain();
+    assert_eq!(days.len(), 2);
+    assert_eq!((days[0].day, days[1].day), (1, 2));
+    assert_eq!(days[0].head[UNMEASURED], 1);
+    for day in days {
+        assert_eq!(day.type_rules, 0);
+        assert!(day.types.is_empty() && day.starts.is_empty());
+    }
+    assert_disowned(&w);
     charged(&mut w, [100, 0, 10, 0], Some(5));
     w.idle();
     let day = w.drain().remove(0);
-    assert!(day.types.is_empty() && !day.counted_by_type());
-    // Nothing is left that the newer build could take for its own order.
-    let saved = json!(w);
-    assert_eq!((saved.get("order"), saved.get("type_rules")), (None, None));
+    assert_eq!(day.type_rules, 0);
+    assert!(day.types.is_empty() && day.starts.is_empty());
+    assert_disowned(&w);
+}
+
+#[test]
+fn a_foreign_charge_without_a_prompt_size_cannot_settle_or_be_replaced() {
+    let mut w = waiting_under_newer_rules(None);
+    let mut later = w.clone();
+    later.recharged(Charge {
+        types: [0, 0, 100, 0],
+        output: 2,
+        ..Default::default()
+    });
+    assert_disowned(&later);
+
+    // A saved row can also hold input awaiting credit to its day.
+    w.rows[0].t = [0, 0, 1, 0];
+    w.settle_idle();
+    let day = w.drain().remove(0);
+    assert_eq!(day.head[UNMEASURED], 1);
+    assert_eq!(day.type_rules, 0);
+    assert!(day.types.is_empty() && day.starts.is_empty());
+    assert_disowned(&w);
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    w.reply_starts(Some(DAY_MS + 1), None);
+    charged(&mut w, [0, 0, 0, 10], Some(2));
+    w.close();
+    let day = w.drain().remove(0);
+    assert_eq!(day.type_rules, 0);
+    assert!(day.types.is_empty() && day.starts.is_empty());
+    assert_disowned(&w);
 }
 
 #[test]
@@ -965,30 +1039,45 @@ fn a_pass_that_ends_inside_a_reply_still_credits_its_output_once() {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);
     charged(&mut w, [0, 0, 0, 10], Some(40));
+    w.charge.as_mut().unwrap().done = false;
     // The pass ends before the reply's items are read: its output waits,
     // and its day is not finished.
     w.idle();
     assert!(w.current_reply_measured() && !w.current_reply_settled());
     w.reply_item(Key::part("tool_call_text"), 30);
     w.idle();
-    assert!(w.current_reply_settled());
+    assert!(!w.current_reply_settled());
     w.reply_item(Key::part("reply_text"), 10);
     // A later line of the same reply reports more output.
-    charged(&mut w, [0, 0, 0, 10], Some(60));
+    w.recharged(Charge {
+        types: [0, 0, 0, 10],
+        output: 60,
+        done: true,
+        ..Default::default()
+    });
     w.idle();
+    assert!(w.current_reply_settled());
     w.close();
     let mut day = w.drain().remove(0);
-    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 40 + 15]);
-    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 5]);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 45]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 15]);
     assert_eq!(typed(&mut day, "opening"), [0, 0, 0, 10, 0]);
 }
 
 #[test]
 fn a_request_that_repeats_an_earlier_one_is_not_charged_again() {
-    let mut w = opened_window();
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(0));
+    w.idle();
+    w.drain();
     w.reply_starts(Some(2), None);
     w.suspect_request();
-    charged(&mut w, [100, 0, 20, 0], Some(7));
+    w.measured(Usage {
+        input: Some(120),
+        output: Some(7),
+        thinking: None,
+    });
     w.reply_item(Key::part("reply_text"), 7);
     w.reply_starts(Some(3), None);
     charged(&mut w, [120, 0, 7, 0], Some(1));
@@ -997,8 +1086,8 @@ fn a_request_that_repeats_an_earlier_one_is_not_charged_again() {
     assert_eq!(day.head[8], 1);
     // Only the last request is charged; the order still follows the prompt.
     assert_eq!(typed(&mut day, "opening"), [100, 0, 0, 0, 0]);
-    assert_eq!(typed(&mut day, "not_placed"), [20, 0, 0, 0, 0]);
-    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 7, 0, 1]);
+    assert_eq!(typed(&mut day, "not_placed"), [20, 0, 7, 0, 0]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 1]);
 }
 
 #[test]
@@ -1006,19 +1095,62 @@ fn thinking_reported_late_never_credits_more_than_the_output() {
     let mut w = Window::default();
     w.reply_starts(Some(1), None);
     charged(&mut w, [0, 0, 0, 10], Some(100));
+    w.charge.as_mut().unwrap().done = false;
     w.reply_item(Key::part("reply_text"), 10);
     w.idle();
-    w.measured(Usage {
-        output: Some(100),
-        thinking: Some(60),
-        ..Usage::default()
+    assert_eq!(w.unsettled_reply_day(), Some(0));
+    let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+    w.recharged(Charge {
+        types: [0, 0, 0, 10],
+        output: 100,
+        thinking: 60,
+        done: true,
+        at: Some(2),
     });
     w.close();
     let mut day = w.drain().remove(0);
-    // Known limit: output a pass already credited to what the reply wrote
-    // is not moved to thinking afterwards. The reply's total holds.
-    let credited = typed(&mut day, "reply_text")[OUTPUT] + typed(&mut day, "thinking")[OUTPUT];
-    assert_eq!(credited, 100);
+    assert_eq!(typed(&mut day, "thinking")[OUTPUT], 60);
+    assert_eq!(typed(&mut day, "reply_text")[OUTPUT], 40);
+}
+
+#[test]
+fn a_line_written_again_is_compared_in_the_order_of_its_own_time() {
+    let charge = |at, output, thinking| Charge {
+        types: [0, 0, 0, 10],
+        output,
+        thinking,
+        done: false,
+        at: Some(at),
+    };
+    // What waits after a first line at time 5 and then `next`.
+    let after = |next: Charge| {
+        let mut w = Window::default();
+        w.reply_starts(Some(1), None);
+        let usage = Usage {
+            input: Some(10),
+            output: Some(100),
+            thinking: Some(60),
+        };
+        w.measured_with_charge(usage, Some(charge(5, 100, 60)));
+        w.recharged(next);
+        w.charge.as_ref().map(|c| (c.at, c.output, c.thinking))
+    };
+    let unchanged = Some((Some(5), 100, 60));
+    // Lower at the same time or before it changes nothing.
+    assert_eq!(after(charge(5, 100, 0)), unchanged);
+    assert_eq!(after(charge(4, 40, 0)), unchanged);
+    // Higher at the same time or later replaces it.
+    assert_eq!(after(charge(5, 120, 60)), Some((Some(5), 120, 60)));
+    assert_eq!(after(charge(6, 120, 80)), Some((Some(6), 120, 80)));
+    // A fall at a later time, a higher line before it, and two lines of
+    // one time that disagree each cancel the charge.
+    assert_eq!(after(charge(6, 100, 0)), None);
+    assert_eq!(after(charge(4, 120, 60)), None);
+    assert_eq!(after(charge(5, 120, 0)), None);
+    // Without a time only the written order is left.
+    let mut untimed = charge(5, 100, 0);
+    untimed.at = None;
+    assert_eq!(after(untimed), None);
 }
 
 #[test]
@@ -1081,6 +1213,132 @@ fn hidden_models_are_cleared_in_cells_and_types_alike() {
     assert_eq!(typed(&mut day, "opening"), [0, 0, 0, 10, 0]);
     assert_eq!(typed(&mut day, "reply_text")[OUTPUT], 4);
     assert_eq!(day.hide_models(|model| model == "secret"), 0);
+}
+
+#[test]
+fn previous_rules_wait_for_a_new_window_and_a_new_day() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(0));
+    w.idle();
+    let mut day = w.drain().remove(0);
+    day.type_rules = 1;
+    let mut saved = json!(w);
+    saved["type_rules"] = json!(1);
+    saved["output_credited"] = json!([0, 0]);
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    w.reply_starts(Some(2), None);
+    charged(&mut w, [100, 0, 10, 0], Some(1));
+    w.compacted(None, Some(3));
+    let delta = w.drain().remove(0);
+    assert!(delta.types.is_empty() && !delta.counted_by_type());
+    day.merge(&delta);
+    assert_eq!(day.type_rules, 0);
+    w.reply_starts(Some(DAY_MS + 1), None);
+    charged(&mut w, [0, 0, 10, 0], Some(0));
+    w.close();
+    let next = w.drain().remove(0);
+    assert!(next.counted_by_type() && !next.types.is_empty());
+}
+
+#[test]
+fn idle_settlement_preserves_growth_without_recrediting_lengths_calls_or_reads() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(7));
+    w.charge.as_mut().unwrap().done = false;
+    w.reply_item(Key::part("tool_call_text"), 7);
+    w.tool_result(
+        [(Key::part("file_tool"), 12)],
+        CallStatus::Failed,
+        None,
+        false,
+        0,
+    );
+    w.idle();
+    let mut day = w.drain().remove(0);
+    let mut closed = w.clone();
+    closed.close();
+    w.settle_idle();
+    let settled = w.drain();
+    assert_eq!(settled, closed.drain());
+    day.merge(&settled[0]);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 0, 0, 7]);
+
+    let saved = json!(w);
+    assert!(saved.get("charge").is_none());
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    w.settle_idle();
+    assert!(w.drain().is_empty());
+    w.reply_starts(Some(2), None);
+    charged(&mut w, [100, 0, 19, 0], Some(3));
+    w.close();
+    day.merge(&w.drain().remove(0));
+    assert_eq!(day.head, [2, 0, 1, 100, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        *day.cells(1, &Key::part("opening"), &None),
+        [0, 100, 0, 100, 0, 0, 0, 0, 0, 100, 0]
+    );
+    assert_eq!(
+        *day.cells(1, &Key::part("tool_call_text"), &None),
+        [0, 7, 7, 0, 0, 0, 0, 0, 0, 7, 0]
+    );
+    assert_eq!(
+        *day.cells(1, &Key::part("file_tool"), &None),
+        [1, 12, 12, 0, 1, 0, 0, 0, 0, 12, 0]
+    );
+    assert_eq!(typed(&mut day, "opening"), [100, 0, 100, 0, 0]);
+    assert_eq!(typed(&mut day, "tool_call_text"), [0, 0, 7, 0, 7]);
+    assert_eq!(typed(&mut day, "file_tool"), [0, 0, 12, 0, 0]);
+    assert_eq!(typed(&mut day, "reply_text"), [0, 0, 0, 0, 3]);
+    assert_eq!(day.starts.iter().map(|cut| cut.3).sum::<u64>(), 2);
+}
+
+#[test]
+fn idle_settlement_keeps_both_keys_of_a_divided_reply() {
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(12));
+    for part in ["reply_text", "tool_call_text"] {
+        w.reply_item(Key::part(part), 6);
+    }
+    w.idle();
+    let mut day = w.drain().remove(0);
+    let mut uninterrupted = w.clone();
+    let mut closed = w.clone();
+    closed.close();
+    w.settle_idle();
+    let settled = w.drain();
+    assert_eq!(settled, closed.drain());
+    let mut resumed: Window = serde_json::from_value(json!(w)).unwrap();
+    let mut expected = day.clone();
+    day.merge(&settled[0]);
+    for (window, sums) in [
+        (&mut uninterrupted, &mut expected),
+        (&mut resumed, &mut day),
+    ] {
+        window.reply_starts(Some(2), None);
+        charged(window, [100, 0, 12, 0], Some(0));
+        window.close();
+        sums.merge(&window.drain()[0]);
+    }
+    assert_eq!(day, expected);
+    for part in ["reply_text", "tool_call_text"] {
+        let cells = day.cells(1, &Key::part(part), &None);
+        assert_eq!((cells[TOKENS], cells[LENGTH], cells[EXACT]), (6, 6, 0));
+    }
+}
+
+#[test]
+fn idle_settlement_counts_an_unmeasured_reply_once() {
+    let mut w = opened_window();
+    w.reply_starts(Some(2), None);
+    w.settle_idle();
+    w.settle_idle();
+    w.reply_starts(Some(3), None);
+    charged(&mut w, [100, 0, 0, 0], Some(0));
+    w.close();
+    assert_eq!(w.drain()[0].head[UNMEASURED], 1);
 }
 
 thread_local! {
@@ -1210,4 +1468,130 @@ fn held_text_follows_its_step_is_bounded_and_falls_back_to_length() {
     }
     w.settle();
     assert_eq!(w.held_bytes, 0);
+}
+
+fn timed_request(w: &mut Window, at: i64, types: InputTypes) {
+    w.reply_starts(Some(at), Some("model"));
+    let charge = Charge {
+        types,
+        at: Some(at),
+        ..Default::default()
+    };
+    w.measured_with_charge(
+        Usage {
+            input: Some(charge.input()),
+            ..Default::default()
+        },
+        Some(charge),
+    );
+}
+
+#[test]
+fn wake_boundary_and_first_request() {
+    let mut w = Window::file_start();
+    w.arrived(WakeReason::User);
+    timed_request(&mut w, DAY_MS, [0, 0, 0, 10]);
+    timed_request(&mut w, DAY_MS + 3_600_000, [10, 0, 0, 0]);
+    w.settle_idle();
+    assert_eq!(w.drain()[0].wake_ups, Some(vec![]));
+    w.note_time(Some(DAY_MS + 7_200_000));
+    timed_request(&mut w, DAY_MS + 7_200_001, [10, 0, 0, 0]);
+    w.close();
+    assert_eq!(
+        json!(w.drain()[0].wake_ups),
+        json!([["unknown", "model", [1, 10, 0, 0, 0]]])
+    );
+}
+
+#[test]
+fn wake_survives_compaction_and_restore() {
+    for size in [None, Some(15)] {
+        let mut w = Window::file_start();
+        timed_request(&mut w, 1, [0, 0, 0, 10]);
+        w.arrived(WakeReason::User);
+        w.compacted(size, Some(3_600_000));
+        w.drain();
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        w.arrived(WakeReason::OtherSession);
+        timed_request(&mut w, 3_600_002, [4, 3, 2, 1]);
+        w.arrived(WakeReason::User);
+        let mut w: Window = serde_json::from_value(json!(w)).unwrap();
+        w.settle_idle();
+        timed_request(&mut w, 7_200_003, [1, 2, 3, 4]);
+        w.close();
+        assert_eq!(
+            json!(w.drain()[0].wake_ups),
+            json!([
+                ["user", "model", [1, 1, 2, 3, 4]],
+                ["several", "model", [1, 4, 3, 2, 1]]
+            ])
+        );
+    }
+}
+
+#[test]
+fn wake_uses_final_usage_time_and_day_even_when_the_clock_is_capped() {
+    let mut w = Window::file_start();
+    timed_request(&mut w, DAY_MS - 3_600_000, [1; 4]);
+    timed_request(&mut w, DAY_MS - 1, [1; 4]);
+    w.recharged(Charge {
+        at: Some(DAY_MS + 1),
+        types: [2, 3, 4, 5],
+        ..Default::default()
+    });
+    w.limit_day(1);
+    timed_request(&mut w, 3 * DAY_MS, [10, 0, 0, 4]);
+    timed_request(&mut w, 4 * DAY_MS, [10, 0, 0, 4]);
+    w.close();
+    let days = w.drain();
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0].wake_ups, Some(vec![]));
+    assert_eq!(days[1].day, 1);
+    assert_eq!(
+        json!(days[1].wake_ups),
+        json!([["unknown", "model", [3, 22, 3, 4, 13]]])
+    );
+}
+
+#[test]
+fn old_clock_or_ambiguous_reply_withholds_the_day_then_recovers() {
+    for missing in ["old", "refused", "cancelled", "undated"] {
+        let mut w = Window::file_start();
+        timed_request(&mut w, 1, [1; 4]);
+        w.settle_idle();
+        w.drain();
+        if missing == "old" {
+            let mut saved = json!(w);
+            saved.as_object_mut().unwrap().remove("wake");
+            w = serde_json::from_value(saved).unwrap();
+        } else if missing == "refused" {
+            w.reply_starts(Some(4_000_000), None);
+            w.measured(Usage::default());
+        } else {
+            timed_request(&mut w, 4_000_000, [1; 4]);
+            w.recharged(Charge {
+                at: (missing == "cancelled").then_some(4_000_001),
+                types: if missing == "cancelled" {
+                    [0; 4]
+                } else {
+                    [2; 4]
+                },
+                ..Default::default()
+            });
+        }
+        timed_request(&mut w, 6_000_000, [2; 4]);
+        w.settle_idle();
+        let mut day = w.drain().remove(0);
+        assert!(day.wake_ups.is_none(), "{missing}");
+        timed_request(&mut w, 11_000_000, [3; 4]);
+        timed_request(&mut w, DAY_MS, [4; 4]);
+        w.close();
+        let more = w.drain();
+        day.merge(&more[0]);
+        assert!(day.wake_ups.is_none());
+        assert_eq!(
+            json!(more[1].wake_ups),
+            json!([["unknown", "model", [1, 4, 4, 4, 4]]])
+        );
+    }
 }

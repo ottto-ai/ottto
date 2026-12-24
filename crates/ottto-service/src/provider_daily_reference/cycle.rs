@@ -67,7 +67,7 @@ pub struct Cycle {
 }
 
 impl Cycle {
-    fn new(outcome: CycleOutcome) -> Self {
+    pub(super) fn new(outcome: CycleOutcome) -> Self {
         Self {
             outcome,
             normalized_row_count: None,
@@ -715,6 +715,16 @@ fn collect_account_once(
     state.home_kind = Some(login.home_kind.label().to_string());
     state.binding = Some(StateBinding::of(expected));
     state.proof = None;
+    let paused = || {
+        AccountAttempt::stop(
+            Cycle::new(CycleOutcome::Noop),
+            "source_paused",
+            TickStop::Consent,
+        )
+    };
+    if !transport.source_on() {
+        return paused();
+    }
     if state_store.save(&state).is_err() {
         return AccountAttempt::next(
             Cycle::with(
@@ -901,6 +911,9 @@ fn collect_account_once(
             );
         }
 
+        if !transport.source_on() {
+            return paused();
+        }
         match transport.send_batch(&payload) {
             Ok(receipt) => match validate_ack(
                 &receipt,

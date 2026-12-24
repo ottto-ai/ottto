@@ -103,7 +103,6 @@ use super::PathBuf;
 use super::RefusedSnapshotIndexes;
 use super::ShedSnapshotIndexes;
 use super::SnapshotProgressLock;
-use super::SnapshotQuarantineDisposition;
 use super::SnapshotSourceManifest;
 use super::SnapshotUploadPolicy;
 use super::SnapshotUploadProgress;
@@ -125,18 +124,10 @@ use self::steps::{
 /// A hold that owes a clean follow-up (`progress_blocking`) keeps the
 /// conservative partial commit and marks the sweep unsettled, so the
 /// generation needs one clean follow-up. Otherwise every hold is
-/// non-progressing (account deferrals and bound authority holds, including
-/// bound RetryPending families under the path-(a) bridge): held keys keep their
+/// non-progressing: held keys keep their
 /// committed revision, every other key commits as the no-hold save would, and
 /// the traversal may settle. The caller keeps backfill and replay completion
 /// pending, and the durable hold disclosure keeps health red.
-///
-/// A non-progressing hold in a Claude family that retains authority evidence
-/// but has no committed entry to restore, as after a historical replay reset,
-/// still blocks: settling it would let a later page of the same traversal
-/// treat the still-present family as vanished. A never-committed member bound
-/// by its committed family's terminal quarantine settles with a delivery-free
-/// membership entry instead, so the family census stays complete.
 pub(super) fn commit_completed_with_local_holds(
     index: ScanIndex,
     committed_index: &ScanIndex,
@@ -146,19 +137,10 @@ pub(super) fn commit_completed_with_local_holds(
     progress_blocking: bool,
 ) -> ScanIndex {
     if !progress_blocking {
-        if index.locally_held_keys_restorable(
+        return index.into_locally_held_keys_reverted(
             committed_index,
             locally_held_fingerprints,
             account_deferred_held_fingerprints,
-        ) {
-            return index.into_locally_held_keys_reverted(
-                committed_index,
-                locally_held_fingerprints,
-                account_deferred_held_fingerprints,
-            );
-        }
-        crate::local_resource_diagnostics::claude_reread::held_reason(
-            crate::local_resource_diagnostics::claude_reread::HeldReason::NotRestorable,
         );
     }
     let mut index = index.committable_subset_for_upload(
@@ -177,10 +159,6 @@ pub(super) fn commit_completed_with_local_holds(
 pub(super) struct LocalHoldSettlement {
     /// Sessions held locally on this page.
     pub(super) held_entity_count: usize,
-    /// RetryPending Claude authority families anywhere in the index. They keep
-    /// full completion (backfill, replay) pending, but since the path-(a)
-    /// bridge they no longer make an unrelated page progress-blocking.
-    pub(super) retry_pending_family_count: usize,
     pub(super) held_fingerprints: BTreeSet<String>,
     pub(super) account_deferred_fingerprints: BTreeSet<String>,
     pub(super) progress_blocking: bool,
@@ -229,29 +207,20 @@ impl LocalHoldSettlement {
             );
         }
         scan_result.remember_withheld_content(index);
-        let progress_blocking_held_fingerprints = disposition.progress_blocking_held_fingerprints(
-            &scan_result.snapshots,
-            index,
-            account_holds_recorded,
-        );
+        let progress_blocking_held_fingerprints = disposition
+            .progress_blocking_held_fingerprints(&scan_result.snapshots, account_holds_recorded);
         disposition.retain_uploadable(&mut scan_result.snapshots);
         crate::snapshots::record_lineage_parentless_while_incomplete(
             source,
             &scan_result.snapshots,
             index,
         );
-        let retry_pending_family_count = index.claude_usage_authority_pending_count();
         Self {
             held_entity_count,
-            retry_pending_family_count,
             held_fingerprints,
             account_deferred_fingerprints,
             progress_blocking: !progress_blocking_held_fingerprints.is_empty(),
         }
-    }
-
-    pub(super) fn any(&self) -> bool {
-        self.retry_pending_family_count > 0 || self.held_entity_count > 0
     }
 
     /// Whether this page itself held any entity.
@@ -261,7 +230,7 @@ impl LocalHoldSettlement {
 }
 
 /// The index selected by an upload outcome, and its transport/local-hold
-/// settlement. Authority corrections are finalized on that selected index.
+/// settlement.
 pub(super) struct UploadIndexSettlement {
     pub(super) index: ScanIndex,
     pub(super) fully_settled: bool,
@@ -275,7 +244,6 @@ pub(super) fn tier_settled(
 ) -> bool {
     settled
         || (transport_settled
-            && holds.retry_pending_family_count == 0
             && holds
                 .held_fingerprints
                 .is_subset(&holds.account_deferred_fingerprints))
@@ -296,9 +264,7 @@ pub(super) fn settle_completed_upload(
     holds: &LocalHoldSettlement,
 ) -> UploadIndexSettlement {
     if !holds.page_held() {
-        // RetryPending debt elsewhere settles this page as a no-hold page
-        // would, and only keeps full completion pending.
-        let fully_settled = upload_settled_without_account_holds(&index, !holds.any());
+        let fully_settled = upload_settled_without_account_holds(&index, true);
         return UploadIndexSettlement {
             index,
             fully_settled,
@@ -313,10 +279,8 @@ pub(super) fn settle_completed_upload(
         holds.progress_blocking,
     );
     eprintln!(
-        "local snapshot sync retained {} Claude usage family/families and {} revised \
-         entity/entities with unproven authority or session ownership; healthy siblings settled \
-         and the retained revisions remain pending for bounded retry",
-        holds.retry_pending_family_count, holds.held_entity_count
+        "local snapshot sync retained {} held entity/entities. Healthy siblings settled.",
+        holds.held_entity_count
     );
     UploadIndexSettlement {
         index,
@@ -426,7 +390,6 @@ pub(crate) fn checkpoint_account_release_for_test(
             roots,
             backfill_window_days: crate::snapshots::BACKFILL_WINDOW_DAYS,
         }),
-        Default::default(),
     )
 }
 
@@ -466,8 +429,7 @@ pub(super) static UNPROVEN_TERMINAL_ATTEMPT_COUNT: std::sync::atomic::AtomicU64 
 /// still discloses the rejected usage. Its holds settle exactly as on a
 /// `Completed` page: when every hold on this page is non-progressing and
 /// restorable, held keys keep their committed revision and the traversal may
-/// settle; backfill and replay stay pending. A RetryPending family elsewhere
-/// keeps only full completion pending (path-(a) bridge).
+/// settle while backfill and replay stay pending.
 pub(super) fn settle_checkpointed_upload(
     index: ScanIndex,
     committed_index: &ScanIndex,
@@ -476,14 +438,8 @@ pub(super) fn settle_checkpointed_upload(
     resolved_permanent_rejections: bool,
     deferred: UnsettledUploadCause,
 ) -> UploadIndexSettlement {
-    let terminal_bound_holds = resolved_permanent_rejections
-        && holds.page_held()
-        && !holds.progress_blocking
-        && index.locally_held_keys_restorable(
-            committed_index,
-            &holds.held_fingerprints,
-            &holds.account_deferred_fingerprints,
-        );
+    let terminal_bound_holds =
+        resolved_permanent_rejections && holds.page_held() && !holds.progress_blocking;
     let mut index = if terminal_bound_holds {
         CHECKPOINTED_PAGES_SETTLED_WITH_TERMINAL_BOUND_HOLDS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -514,7 +470,7 @@ pub(super) fn settle_checkpointed_upload(
             deferred
         });
     }
-    let fully_settled = upload_settled_without_account_holds(&index, settled && !holds.any());
+    let fully_settled = upload_settled_without_account_holds(&index, settled && !holds.page_held());
     UploadIndexSettlement {
         index,
         fully_settled,
@@ -536,101 +492,12 @@ pub(super) fn settle_index_after_upload(
     index.record_accepted_snapshot_fingerprints(&upload_progress.accepted_fingerprints);
 }
 
-/// Correction completion depends on the final selected file/empty facts. In
-/// particular, the last no-body drain must precede the completion decision.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the selected index, page facts, correction candidates and drain ledger"
-)]
-pub(super) fn settle_upload_corrections_after_selection(
-    index: &mut ScanIndex,
-    scan: &SourceScanResult,
-    committed_index: &ScanIndex,
-    progress: &SnapshotUploadProgress,
-    candidates: &[crate::snapshots::ClaudeProofCorrectionCandidate],
-    cutoff_candidates: &[crate::snapshots::ClaudeCutoffCorrectionCandidate],
-    transport_fully_settled: bool,
-    body_drains: &mut crate::snapshots::ClaudeProofBodyDrains,
-) -> bool {
-    // This drain is deliberately unavailable to partial/deferred/shed/error outcomes.
-    // Both existing durable refusal carriers must bind the exact current body.
-    // It settles against the selected entries, but a later account-hold
-    // release can still clear one; its drains join the finish restore.
-    if transport_fully_settled {
-        let drains = index.settle_claude_proof_corrections_with_permanent(
-            committed_index,
-            candidates,
-            &progress.accepted_fingerprints,
-            &progress.accepted_body_witnesses,
-            |fingerprint, body| {
-                progress
-                    .permanent_rejections
-                    .get(fingerprint)
-                    .is_some_and(|rejection| rejection.body_witness == body)
-                    && progress
-                        .quarantined_fingerprints
-                        .get(fingerprint)
-                        .is_some_and(|record| {
-                            record.disposition == SnapshotQuarantineDisposition::UnprovenTerminal
-                                && record.upload_body_witness.as_deref() == Some(body)
-                        })
-            },
-        );
-        body_drains.append(drains);
-    }
-    index.settle_cutoff_claude_proof_corrections(cutoff_candidates);
-    index.settle_empty_claude_proof_corrections(scan);
-    // Correction members the history gate holds wait for it; they are counted,
-    // not blocking.
-    let (blocking, deferred) = index.claude_authority_proof_correction_blocking();
-    if deferred > 0 {
-        eprintln!(
-            "local snapshot proof corrections deferred to the history gate for {}: members={deferred}",
-            scan.source.api_slug()
-        );
-    }
-    transport_fully_settled && !blocking
-}
-
-pub(super) struct SelectedSettlementInputs<'a> {
-    pub(super) scan: &'a SourceScanResult,
-    pub(super) committed_index: &'a ScanIndex,
-    pub(super) progress: &'a SnapshotUploadProgress,
-    pub(super) candidates: &'a [crate::snapshots::ClaudeProofCorrectionCandidate],
-    pub(super) cutoff_candidates: &'a [crate::snapshots::ClaudeCutoffCorrectionCandidate],
-    pub(super) transport_fully_settled: bool,
-    pub(super) body_drains: crate::snapshots::ClaudeProofBodyDrains,
-    pub(super) hold_release: Option<AccountHoldRelease<'a>>,
-}
-
-/// The finish order after save selection, shared with the proof-correction
-/// pipeline harness so its regressions guard this order: correction settle,
-/// account-hold release and census-hold re-reads (which can clear a drained
-/// entry's revision), then the body-drain restore. Returns whether the page is fully settled.
+/// Release selected account holds and queue their identity rereads before ACK retirement.
 pub(super) fn finish_selected_settlement(
     index: &mut ScanIndex,
-    inputs: SelectedSettlementInputs<'_>,
-) -> bool {
-    let SelectedSettlementInputs {
-        scan,
-        committed_index,
-        progress,
-        candidates,
-        cutoff_candidates,
-        transport_fully_settled,
-        mut body_drains,
-        hold_release,
-    } = inputs;
-    let mut fully_settled = settle_upload_corrections_after_selection(
-        index,
-        scan,
-        committed_index,
-        progress,
-        candidates,
-        cutoff_candidates,
-        transport_fully_settled,
-        &mut body_drains,
-    );
+    scan: &SourceScanResult,
+    hold_release: Option<AccountHoldRelease<'_>>,
+) {
     if let Some(release) = hold_release {
         scan.preserve_released_account_holds(
             index,
@@ -640,28 +507,6 @@ pub(super) fn finish_selected_settlement(
         );
         scan.queue_identity_hold_rereads(index, release.roots, release.backfill_window_days);
     }
-    // After every selected-entry restore and the account-hold release, which
-    // can clear a drained entry's revision: a drain (pre-selection or settlement)
-    // whose entry this save does not keep stays owed.
-    if index.restore_unselected_claude_proof_body_drains(body_drains) {
-        fully_settled = false;
-    }
-    fully_settled
-}
-
-pub(super) fn apply_backfill_cutoff_with_claude_corrections(
-    scan: &mut SourceScanResult,
-    index: &ScanIndex,
-    disposition: &crate::snapshots::ClaudeUsageAuthorityDisposition,
-    state: &crate::backfill::BackfillState,
-) -> (
-    usize,
-    Vec<crate::snapshots::ClaudeCutoffCorrectionCandidate>,
-) {
-    let mut candidates = index.capture_claude_cutoff_corrections(scan, disposition);
-    let removed = apply_backfill_cutoff(&mut scan.snapshots, state);
-    ScanIndex::retain_fully_cutoff_corrections(&mut candidates, &scan.snapshots);
-    (removed, candidates)
 }
 
 /// Last computed scan-index manifest per (upload destination, source).
@@ -828,7 +673,10 @@ pub(crate) fn checkpoint_page_for_test(
             &mut scan,
             &crate::snapshots::ClaudeUsageAuthorityDisposition::default(),
         );
-        assert!(!holds.any(), "the completed fixture page has no holds");
+        assert!(
+            !holds.page_held(),
+            "the completed fixture page has no holds"
+        );
         let (result, _, _) = upload_source_under(
             scan.source,
             SnapshotUploadPolicy::default(),
@@ -863,7 +711,6 @@ pub(crate) fn checkpoint_page_for_test(
         || Ok(()),
         None,
         None,
-        Default::default(),
     )
 }
 
@@ -877,7 +724,7 @@ pub(super) fn checkpoint_partial_snapshot_index(
     committed_index: &ScanIndex,
     progress: &SnapshotUploadProgress,
     snapshots: &[SnapshotItem],
-    correction_scan: Option<&SourceScanResult>,
+    scan_result: Option<&SourceScanResult>,
     locally_held: &BTreeSet<String>,
     index_path: &Path,
     progress_path: &Path,
@@ -888,14 +735,13 @@ pub(super) fn checkpoint_partial_snapshot_index(
         committed_index,
         progress,
         snapshots,
-        correction_scan,
+        scan_result,
         locally_held,
         index_path,
         progress_path,
         validate_destination,
         None,
         None,
-        Default::default(),
     )
 }
 
@@ -927,21 +773,20 @@ pub(super) const PARTIAL_CHECKPOINT_FAILURES: [&str; 7] = [
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "partial checkpoint keeps the selected body, hold release and drain inputs together"
+    reason = "partial checkpoint keeps the selected body and hold release inputs together"
 )]
 pub(super) fn checkpoint_partial_snapshot_index_with_hold_release(
     index: &ScanIndex,
     committed_index: &ScanIndex,
     progress: &SnapshotUploadProgress,
     snapshots: &[SnapshotItem],
-    correction_scan: Option<&SourceScanResult>,
+    scan_result: Option<&SourceScanResult>,
     locally_held: &BTreeSet<String>,
     index_path: &Path,
     progress_path: &Path,
     validate_destination: impl FnOnce() -> Result<()>,
     cause: Option<UnsettledUploadCause>,
     hold_release: Option<AccountHoldRelease<'_>>,
-    body_drains: crate::snapshots::ClaudeProofBodyDrains,
 ) -> Result<ScanIndex> {
     let progress_owner =
         SnapshotProgressLock::acquire(progress_path).context(CHECKPOINT_PROGRESS_LOCK)?;
@@ -998,15 +843,10 @@ pub(super) fn checkpoint_partial_snapshot_index_with_hold_release(
         locally_held,
         false,
     );
-    if let Some(scan) = correction_scan {
+    if let Some(scan) = scan_result {
         committable.requeue_unkept_scanned_keys(scan.source, index, locally_held);
     }
-    if let Some(scan) = correction_scan {
-        // Settle no-body grants only against the file/empty/map facts
-        // actually selected for this save, after any old-entry restoration.
-        committable.settle_empty_claude_proof_corrections(scan);
-    }
-    if let (Some(scan), Some(release)) = (correction_scan, hold_release) {
+    if let (Some(scan), Some(release)) = (scan_result, hold_release) {
         scan.preserve_released_account_holds(
             &mut committable,
             release.previous,
@@ -1019,14 +859,11 @@ pub(super) fn checkpoint_partial_snapshot_index_with_hold_release(
             release.backfill_window_days,
         );
     }
-    // After every selected-entry restore above: a drain whose entry this
-    // save does not keep stays owed.
-    committable.restore_unselected_claude_proof_body_drains(body_drains);
     committable
         .mark_bounded_sweep_unsettled_by(cause.unwrap_or(UnsettledUploadCause::Unattributed));
     let census_absent = progress.complete_census_ack_retirements(
         index,
-        correction_scan.is_some_and(|scan| scan.census_complete),
+        scan_result.is_some_and(|scan| scan.census_complete),
     );
     let scan_referenced = progress.ack_retirement_scan_references(committed_index, index);
     progress
@@ -1053,7 +890,7 @@ pub(super) fn checkpoint_partial_snapshot_index_with_hold_release(
     committable
         .save_with_progress_owner(index_path, &progress_owner)
         .context(CHECKPOINT_INDEX_SAVE)?;
-    if let Some(scan) = correction_scan {
+    if let Some(scan) = scan_result {
         scan.report_discovery_growth_after_save(&committable);
         context_rearms.emit(scan.source);
     }
@@ -1289,7 +1126,6 @@ pub(super) fn finish_sync_source(
     let LocalEvidence {
         mut backfill_succeeded,
         claude_authority_disposition,
-        claude_cutoff_corrections,
     } = fold_local_evidence(&env, &mut index, &mut scan_result, &mut upload_progress)?;
     backfill_succeeded &= scan_result.census_complete;
     exclude_held_effective_body_witness_revision(
@@ -1302,24 +1138,6 @@ pub(super) fn finish_sync_source(
         &index,
         &upload_progress.quarantined_fingerprints,
     );
-    // Preserve current-proof/current-revision evidence before the finalizer
-    // removes exact semantic no-ops. Held/account-filtered bodies are excluded.
-    let claude_proof_correction_candidates = if source == SnapshotSource::ClaudeCode {
-        index.capture_claude_proof_corrections(
-            &mut scan_result,
-            &claude_authority_disposition,
-            |snapshot| {
-                effective_snapshot_upload_body_witness(
-                    snapshot,
-                    &upload_progress,
-                    cache_observations_enabled,
-                    &claude_authority_disposition,
-                )
-            },
-        )
-    } else {
-        Vec::new()
-    };
     #[cfg(test)]
     tests::permanent_finish_pipeline_tests::reason_reoffer_pipeline_tests::prepare_probe_for_test(
         &mut scan_result.snapshots,
@@ -1344,7 +1162,6 @@ pub(super) fn finish_sync_source(
             )
         },
     );
-    index.advance_empty_claude_proof_corrections(&scan_result);
     let capture_adopted = match source {
         SnapshotSource::Codex => {
             let adopted = capture_codex_recovery_evidence(
@@ -1423,9 +1240,7 @@ pub(super) fn finish_sync_source(
     }
 
     // Keep the full local scan available to the active-session and
-    // context-posture consumers in `fold_local_evidence`, then remove only authority-demoting revisions at the
-    // network boundary. They are not backend poison and are not counted as
-    // accepted/quarantined upload settlement.
+    // context-posture consumers, then exclude locally held bodies from upload.
     let local_holds = LocalHoldSettlement::classify(
         source,
         &mut index,
@@ -1458,8 +1273,6 @@ pub(super) fn finish_sync_source(
                 roots: claude_scan_roots.as_deref().unwrap_or_default(),
                 backfill_window_days: receipt_window_days,
             }),
-            // Pre-upload recovery: no proof corrections were drained yet.
-            Default::default(),
         )?;
         // A new pass reconstructs external guards from the saved generation.
         return Err(anyhow!("state_v2_save_recovered_retry"));
@@ -1598,9 +1411,11 @@ pub(super) fn finish_sync_source(
                 client.upload_batch_with_item_cap(
                     &token,
                     request,
-                    enforce_head_cas,
-                    identity_item_cap,
-                    trimmed_items,
+                    crate::snapshots::BatchSendOptions {
+                        enforce_head_cas,
+                        item_cap: identity_item_cap,
+                        trimmed_items,
+                    },
                     || {
                         if !labels_current.get() || !page_folders.has_labels(request.items()) {
                             return None;
@@ -1608,6 +1423,7 @@ pub(super) fn finish_sync_source(
                         labels_current.set(page_folders.current(source, home));
                         labels_current.get().then_some(&page_folders)
                     },
+                    ensure_authority,
                 )
             },
         )
@@ -1837,25 +1653,6 @@ pub(super) fn finish_sync_source(
         }
     }
 
-    // Exact progress is durable before this seam. The same subsequent index
-    // save carries settled file bodies and correction progress; local-state
-    // errors cannot certify an uncertain ACK. UnACKed/held members stay owed.
-    // Selection below may keep a drained member's committed entry; each save
-    // then restores that member's debt (R2).
-    let mut claude_proof_body_drains = crate::snapshots::ClaudeProofBodyDrains::default();
-    if !upload_result.as_ref().err().is_some_and(|error| {
-        snapshot_upload_error_class(error) == Some(SnapshotUploadErrorClass::LocalState)
-    }) {
-        claude_proof_body_drains = index.settle_claude_proof_corrections(
-            &committed_index,
-            &claude_proof_correction_candidates,
-            &upload_progress.accepted_fingerprints,
-            &upload_progress.accepted_body_witnesses,
-        );
-    }
-
-    index.log_claude_proof_correction_debt();
-
     // The server may have accepted new entities even when the final result is a
     // timeout, a disabled response, or a later local-state failure. Withdraw
     // the pre-cycle cache for every outcome; completed/shed branches republish
@@ -1898,7 +1695,6 @@ pub(super) fn finish_sync_source(
                     roots: claude_scan_roots.as_deref().unwrap_or_default(),
                     backfill_window_days: receipt_window_days,
                 }),
-                std::mem::take(&mut claude_proof_body_drains),
             ) {
                 Ok(committable) => {
                     upload_progress.release_acks_after_partial_index_save_with_scan(
@@ -2099,24 +1895,14 @@ pub(super) fn finish_sync_source(
     }
 
     settle_index_after_upload(&mut index, &committed_index, &upload_progress);
-    // Completed/checkpointed outcomes have now selected their retained file
-    // facts. No-body completion must share that exact durable checkpoint.
-    upload_fully_settled = finish_selected_settlement(
+    finish_selected_settlement(
         &mut index,
-        SelectedSettlementInputs {
-            scan: &scan_result,
-            committed_index: &committed_index,
-            progress: &upload_progress,
-            candidates: &claude_proof_correction_candidates,
-            cutoff_candidates: &claude_cutoff_corrections,
-            transport_fully_settled: upload_fully_settled,
-            body_drains: claude_proof_body_drains,
-            hold_release: (source == SnapshotSource::ClaudeCode).then_some(AccountHoldRelease {
-                previous: &committed_index,
-                roots: claude_scan_roots.as_deref().unwrap_or_default(),
-                backfill_window_days: receipt_window_days,
-            }),
-        },
+        &scan_result,
+        (source == SnapshotSource::ClaudeCode).then_some(AccountHoldRelease {
+            previous: &committed_index,
+            roots: claude_scan_roots.as_deref().unwrap_or_default(),
+            backfill_window_days: receipt_window_days,
+        }),
     );
     let mut retired_upload_acks = upload_progress.stage_selected_ack_retirement(
         &committed_index,

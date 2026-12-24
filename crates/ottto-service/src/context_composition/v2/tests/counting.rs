@@ -1,6 +1,7 @@
 //! Pass-level consent and upload receipt isolation.
 use super::*;
 
+mod busy_server;
 mod marker;
 
 #[derive(Default)]
@@ -79,6 +80,7 @@ fn upload_history(
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
+        start: None,
     };
     run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
 }
@@ -739,5 +741,40 @@ fn codex_token_weights_preserve_daily_composition_and_session_totals() {
     );
     assert!(!v2_sessions(&plain.agg).is_empty());
     assert_eq!(metered.agg, plain.agg);
+    env.cleanup();
+}
+
+#[test]
+fn a_failed_atomic_write_removes_only_its_own_partial_file() {
+    let env = Env::new("counting-failed-write");
+    let dir = env.state.join("probe");
+    let path = dir.join("x.json");
+    let fill = |file: &mut std::fs::File, text: &[u8]| std::io::Write::write_all(file, text);
+    checkpoint::write_atomic(&path, |file| fill(file, b"good")).unwrap();
+    let names = || -> Vec<_> {
+        let entries = std::fs::read_dir(&dir).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect()
+    };
+    // Fails part-way: the partial file goes and the good file is untouched.
+    let failed = checkpoint::write_atomic(&path, |file| {
+        fill(file, b"partial")?;
+        Err::<(), _>(std::io::Error::other("no space"))
+    });
+    assert_eq!(failed.unwrap_err().to_string(), "no space");
+    assert_eq!(names(), [std::ffi::OsString::from("x.json")]);
+    assert_eq!(std::fs::read(&path).unwrap(), b"good");
+    // The partial file is already gone, so its removal fails: the caller
+    // still sees the write's own error.
+    let failed = checkpoint::write_atomic(&path, |_| {
+        for name in names() {
+            if name != "x.json" {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
+        Err::<(), _>(std::io::Error::other("no space"))
+    });
+    assert_eq!(failed.unwrap_err().to_string(), "no space");
+    assert_eq!(names(), [std::ffi::OsString::from("x.json")]);
+    assert_eq!(std::fs::read(&path).unwrap(), b"good");
     env.cleanup();
 }

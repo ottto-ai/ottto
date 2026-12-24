@@ -320,21 +320,10 @@ fn validate_exact_ack(request: &SnapshotBatchRequest) {
 fn assert_oracle(fixture: &Fixture, cached: &Run, prior: ScanIndex) {
     let full = enriched(fixture, raw_scan(fixture, prior, None, |_| {}));
     assert_eq!(exact_bodies(cached), exact_bodies(&full));
-    assert_eq!(
-        serde_json::to_value(&cached.index.claude_usage_family_witnesses).unwrap(),
-        serde_json::to_value(&full.index.claude_usage_family_witnesses).unwrap()
-    );
-    let quarantine = |index: &ScanIndex| {
-        let mut records = index.claude_usage_authority_quarantine.clone();
-        for record in records.values_mut() {
-            assert!(claude_usage_authority_deadline_is_bounded(record));
-            // Independent scans can create retry deadlines on opposite sides
-            // of a wall-clock second. Compare every other field exactly.
-            record.retry_after_unix_seconds = 0;
-        }
-        serde_json::to_value(records).unwrap()
-    };
-    assert_eq!(quarantine(&cached.index), quarantine(&full.index));
+    for index in [&cached.index, &full.index] {
+        assert!(index.claude_usage_family_witnesses.is_empty());
+        assert!(index.claude_usage_authority_quarantine.is_empty());
+    }
 }
 fn settle(mut run: Run) -> ScanIndex {
     finalize_scan_after_policy_with_body_witness(
@@ -358,11 +347,7 @@ fn settle(mut run: Run) -> ScanIndex {
 fn seed_predecessor(fixture: &Fixture, cache: &Arc<SharedCache>) -> ScanIndex {
     seed_predecessor_from(fixture, cache, ScanIndex::default())
 }
-/// Legacy reported-usage rebuild and selectors run only on ordinary money:
-/// a real list that names the fixture's family, read from the support
-/// directory the way a sync cycle loads it. The list is runtime-only and the
-/// raw scanner never loads it, so it rides on the input index (and on every
-/// index the scanner hands back).
+/// Load the real exclusion list so these selectors exercise transcript money.
 fn ordinary_money_index(fixture: &Fixture) -> ScanIndex {
     crate::snapshots::e2_pipeline_scan_fixture::write_exclusions(
         &fixture.support,
@@ -377,21 +362,6 @@ fn listed(index: &ScanIndex, fixture: &Fixture) -> bool {
     index
         .claude_reemission_exclusions
         .excludes(&fixture.session, None)
-}
-/// Stores on `index` the family witness an older build left for the
-/// fixture's family, from a fresh parse and the current evidence: an upgraded
-/// store's state. No build proves a new witness.
-fn store_family_witness(fixture: &Fixture, index: &mut ScanIndex) {
-    let parsed = raw_scan(fixture, ScanIndex::default(), None, |_| {})
-        .result
-        .snapshots;
-    assert!(
-        index.install_stored_claude_family_witness_from_support_for_test(
-            &fixture.session,
-            &parsed,
-            &fixture.support,
-        )
-    );
 }
 fn seed_ordinary_predecessor(fixture: &Fixture, cache: &Arc<SharedCache>) -> ScanIndex {
     let index = seed_predecessor_from(fixture, cache, ordinary_money_index(fixture));
@@ -431,14 +401,10 @@ fn assert_layout_mode(actual: (usize, usize, usize), reuse: (usize, usize, usize
 
 #[test]
 fn sidecar_only_late_evidence_reuses_prefix_and_matches_enriched_full() {
-    // Legacy reported-usage rebuild and selectors; `e2` attaches telemetry to
-    // native grains, so the family reads ordinary money (listed family).
-
     let f = Fixture::new(2);
     let cache = Arc::new(SharedCache::default());
-    let mut prior = seed_ordinary_predecessor(&f, &cache);
+    let prior = seed_ordinary_predecessor(&f, &cache);
     f.evidence(2); // Includes req_1 from before the latest transcript response.
-    store_family_witness(&f, &mut prior);
     let cached = enriched(&f, raw_scan(&f, prior.clone(), Some(cache), |_| {}));
     assert!(listed(&cached.index, &f));
     assert_layout_mode(cached.modes, (0, 0, 1));
@@ -451,22 +417,9 @@ fn sidecar_only_late_evidence_reuses_prefix_and_matches_enriched_full() {
         }
     );
     assert!(!cached.result.snapshots.is_empty());
-    assert_eq!(
-        cached.result.snapshots[0]
-            .usage_accounting_contract
-            .as_deref(),
-        Some("session_exclusive_reported_usage:v1")
-    );
+    assert_eq!(cached.result.snapshots[0].usage_accounting_contract, None);
+    assert_eq!(cached.result.snapshots[0].request_count, 2);
     assert_oracle(&f, &cached, prior);
-    assert_eq!(
-        cached.result.snapshots[0]
-            .cost
-            .as_ref()
-            .unwrap()
-            .total_cost_usd
-            .as_deref(),
-        Some("2")
-    );
 }
 
 #[test]
@@ -584,9 +537,6 @@ fn child_metadata_and_desktop_identity_reselect_without_invalidating_reduction()
 
 #[test]
 fn duplicate_evidence_reselection_runs_post_join_noop_gate() {
-    // Legacy reported-usage rebuild and selectors; `e2` attaches telemetry to
-    // native grains, so the family reads ordinary money (listed family).
-
     let f = Fixture::new(2);
     let cache = Arc::new(SharedCache::default());
     f.evidence(2);
@@ -663,15 +613,11 @@ fn true_scope_change_at_completion_still_refuses_cached_publication() {
 }
 
 #[test]
-fn sidecar_cap_loss_matches_full_and_keeps_prior_authority_quarantine() {
-    // Legacy reported-usage rebuild and selectors; `e2` attaches telemetry to
-    // native grains, so the family reads ordinary money (listed family).
-
+fn sidecar_cap_loss_matches_full_without_a_usage_hold() {
     let f = Fixture::new(2);
     let cache = Arc::new(SharedCache::default());
     f.evidence(2);
-    let mut prior = seed_ordinary_predecessor(&f, &cache);
-    store_family_witness(&f, &mut prior);
+    let prior = seed_ordinary_predecessor(&f, &cache);
     let file = fs::OpenOptions::new()
         .write(true)
         .open(f.sidecar(false))
@@ -680,11 +626,8 @@ fn sidecar_cap_loss_matches_full_and_keeps_prior_authority_quarantine() {
     let cached = enriched(&f, raw_scan(&f, prior.clone(), Some(cache.clone()), |_| {}));
     assert!(listed(&cached.index, &f));
     assert_oracle(&f, &cached, prior);
-    assert!(!cached.index.claude_usage_authority_quarantine.is_empty());
     let held = settle(cached);
     f.evidence(2);
-    // The quarantine's re-read re-folds the unchanged transcript from stored
-    // state; its body is the cold Full's.
     let recovered = enriched(&f, raw_scan(&f, held.clone(), Some(cache), |_| {}));
     assert_layout_mode(recovered.modes, (0, 0, 1));
     assert_oracle(&f, &recovered, held);
@@ -746,9 +689,6 @@ fn cached_context_survives_telemetry_only_cycles() {
 
 #[test]
 fn missing_trace_and_conflicting_evidence_keep_full_oracle_disposition() {
-    // Legacy reported-usage rebuild and selectors; `e2` attaches telemetry to
-    // native grains, so the family reads ordinary money (listed family).
-
     for conflict in [false, true] {
         let f = Fixture::new(2);
         let cache = Arc::new(SharedCache::default());

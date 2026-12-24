@@ -68,18 +68,23 @@ pub(super) fn write_atomic<T>(
         NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let temp = dir.join(temp_name);
-    let written = {
-        let mut file = File::create(&temp)?;
-        let written = write(&mut file)?;
-        file.sync_all()?;
-        #[cfg(test)]
-        IO_BYTES.with(|io| {
-            let (read, write) = io.get();
-            io.set((read, write + file.metadata().map_or(0, |m| m.len())));
-        });
-        written
-    };
-    fs::rename(&temp, path)?;
+    let filled = File::create(&temp)
+        .and_then(|mut file| {
+            let written = write(&mut file)?;
+            file.sync_all()?;
+            #[cfg(test)]
+            IO_BYTES.with(|io| {
+                let (read, write) = io.get();
+                io.set((read, write + file.metadata().map_or(0, |m| m.len())));
+            });
+            Ok(written)
+        })
+        .and_then(|written| fs::rename(&temp, path).map(|()| written));
+    if filled.is_err() {
+        // A failed write must not leave its partial file behind to fill the disk.
+        let _ = fs::remove_file(&temp);
+    }
+    let written = filled?;
     sync_dir(dir)?;
     Ok(written)
 }
@@ -484,6 +489,7 @@ pub(super) struct Checkpoint {
 
 /// A file unchanged this long is cold.
 pub(super) const COLD_AFTER_SECS: i64 = 2 * 86_400;
+const DROP_WINDOW_AFTER_SECS: i64 = 14 * 86_400;
 
 /// What a cold checkpoint keeps of the per-day file rows: the last day each
 /// file was read, by a short hash of its name (for the per-file session
@@ -515,6 +521,21 @@ pub(super) fn name_hash(name: &str) -> u32 {
 }
 
 impl Checkpoint {
+    pub(super) fn can_settle(&self, pin: &Pin, scope: &str) -> bool {
+        pin.scope.as_deref() == Some(scope)
+            && !pin.waiting
+            && !pin.restart_at_end
+            && !pin.quarantined
+            && pin.failures == 0
+            && (pin.dev, pin.ino) == (self.dev, self.ino)
+            && pin.head == self.head
+            && pin.tail == self.tail
+            && pin.mtime == self.mtime
+            && pin.start == pin.size
+            && pin.size == self.size
+            && self.offset == self.size
+    }
+
     /// Bytes held in memory, approximately (the run's memory figure).
     pub(super) fn accounted_bytes(&self) -> usize {
         256 + self.path.len()
@@ -524,14 +545,23 @@ impl Checkpoint {
             + self.cold.as_ref().map_or(0, |cold| cold.rows() * 8)
     }
 
+    /// A restart skipped bytes, so no order can carry across it.
+    pub(super) fn compact(&mut self, revision: u64) -> bool {
+        self.compact_counts(revision, true)
+    }
+
+    pub(super) fn compact_idle(&mut self, revision: u64, now: i64) -> bool {
+        self.compact_counts(revision, self.mtime.0 < now - DROP_WINDOW_AFTER_SECS)
+    }
+
     /// Keep an idle file's checkpoint small: its offset, fingerprints and
     /// parse state stay; its share of the totals is dropped (only the
     /// session is kept), the open tokens are kept per day and kind (on the
     /// largest part of each), and the file rows become the last day each
     /// file was read. A cold file is never read again in full, since its
     /// share could not be replaced: a rewrite restarts it at its end.
-    /// Returns whether anything was dropped.
-    pub(super) fn compact(&mut self, revision: u64) -> bool {
+    /// Returns whether anything was dropped or credited.
+    fn compact_counts(&mut self, revision: u64, drop_window: bool) -> bool {
         let was_cold = self.cold.is_some();
         let cold = self.cold.get_or_insert_with(Cold::default);
         let mut last: BTreeMap<u32, Day> = cold.files().collect();
@@ -547,8 +577,12 @@ impl Checkpoint {
         let dropped = self.contribution.keep_session_only();
         let folded = self.parse.fold_open_by_kind();
         self.parse.clear_skills();
-        let closed = super::window_upload::finish(&mut self.parse.counts, revision, true);
-        !was_cold || dropped || folded || closed
+        let changed = if drop_window {
+            super::window_upload::finish(&mut self.parse.counts, revision, true)
+        } else {
+            super::window_upload::settle(&mut self.parse.counts, revision)
+        };
+        !was_cold || dropped || folded || changed
     }
 
     /// Every stored kind and part id is known to this build: the parse
@@ -702,6 +736,8 @@ fn diagnostic_bytes(
 /// The parse state at a checkpoint's offset.
 #[derive(Debug, Default, Clone)]
 pub(super) struct ParseState {
+    /// Earliest owned usage in Unix milliseconds, refreshed at each open.
+    pub(super) own_from: Option<i64>,
     #[cfg(test)]
     pub(super) cache_credit: Option<Option<String>>,
     pub(super) cache_counted: BTreeSet<String>,
@@ -1104,6 +1140,7 @@ impl StoredParse {
         let request1_closed =
             self.request1_closed || self.last_assistant.is_some() || self.call_seq > 0;
         Some(ParseState {
+            own_from: None,
             #[cfg(test)]
             cache_credit: None,
             counts: self.counts,

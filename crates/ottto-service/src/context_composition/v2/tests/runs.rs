@@ -24,7 +24,7 @@ fn whole_file(env: &Env, name: &str, now: OffsetDateTime) -> PathBuf {
 // -------------------------------------------------------------------------
 
 /// The server's run-health request fields (it refuses any other).
-const SERVER_FIELDS: [&str; 21] = [
+const SERVER_FIELDS: [&str; 22] = [
     "agent_source",
     "machine_id",
     "run_date",
@@ -46,6 +46,7 @@ const SERVER_FIELDS: [&str; 21] = [
     "worker_timeouts",
     "worker_failures",
     "replay_suspect_requests",
+    "uploads_start_lost",
 ];
 
 fn sample_stats() -> SourceStats {
@@ -70,6 +71,7 @@ fn sample_stats() -> SourceStats {
         },
         // Suspects from re-reading whole files stay on the pass log.
         replay_suspect_reread: 11,
+        uploads_start_lost: Some(3),
         ..Default::default()
     }
 }
@@ -120,6 +122,7 @@ fn health_body_has_exactly_the_server_fields() {
             "worker_timeouts": 0,
             "worker_failures": 1,
             "replay_suspect_requests": 7,
+            "uploads_start_lost": 3,
         })
     );
     // Out-of-range counts are held at the server's bounds, never refused.
@@ -131,7 +134,8 @@ fn health_body_has_exactly_the_server_fields() {
         duration_ms: u64::MAX,
         agent_resets: u64::MAX,
         replay_suspect_requests: u64::MAX,
-        ..entry
+        uploads_start_lost: Some(u64::MAX),
+        ..entry.clone()
     };
     let body = health::body(&huge, day, "m", WorkerCounts::default()).unwrap();
     assert_eq!(body["files_checked"], 10_000_000);
@@ -141,6 +145,16 @@ fn health_body_has_exactly_the_server_fields() {
     assert_eq!(body["duration_ms"], 7 * 24 * 60 * 60 * 1000);
     assert_eq!(body["agent_resets"], i32::MAX);
     assert_eq!(body["replay_suspect_requests"], i32::MAX);
+    assert_eq!(body["uploads_start_lost"], i32::MAX);
+    // A run that did not look at every folder reports no number, never 0.
+    for (counted, sent) in [(Some(0), Some(json!(0))), (None, None)] {
+        let entry = HealthEntry {
+            uploads_start_lost: counted,
+            ..entry.clone()
+        };
+        let body = health::body(&entry, day, "m", WorkerCounts::default()).unwrap();
+        assert_eq!(body.get("uploads_start_lost"), sent.as_ref());
+    }
 }
 
 #[derive(Default)]

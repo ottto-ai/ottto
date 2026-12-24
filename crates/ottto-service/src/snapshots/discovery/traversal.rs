@@ -101,31 +101,11 @@ pub(in crate::snapshots) enum TraversalProgress {
 }
 
 pub(in crate::snapshots) fn terminal_unhealthy_retry_due(
-    source: SnapshotSource,
-    index: &ScanIndex,
     traversal: &ScanTraversalCheckpoint,
     collected_at: &str,
 ) -> (bool, bool) {
     // Pending re-reads do not hold the bounded retry. Every remaining
     // read/discovery error keeps its existing clock retry.
-    let family_retry_due = rfc3339_unix_seconds(collected_at).is_some_and(|now| {
-        source == SnapshotSource::ClaudeCode
-            && index
-                .claude_usage_authority_quarantine
-                .iter()
-                .any(|(root, record)| {
-                    record.disposition == ClaudeUsageAuthorityQuarantineDisposition::RetryPending
-                            && record.retry_after_unix_seconds <= now
-                            // A start already served all deadlines at or
-                            // before it, even if a held/deleted member
-                            // yielded no item and retained its old record.
-                            && rfc3339_unix_seconds(&traversal.census_window_end)
-                                .is_some_and(|started| record.retry_after_unix_seconds > started)
-                            && index.claude_usage_family_witnesses.get(root).is_some_and(|witness| {
-                                claude_usage_authority_preserves_pending(record, witness)
-                            })
-                })
-    });
     let terminal_unhealthy = traversal.pending_directories.is_empty()
         && !traversal
             .pending_candidates
@@ -141,15 +121,11 @@ pub(in crate::snapshots) fn terminal_unhealthy_retry_due(
     // the deadline existed) is due now. The retry depends on the clock
     // alone, never on new input arriving.
     let retry_due = match rfc3339_unix_seconds(collected_at) {
-        Some(now) => {
-            traversal
-                .unhealthy_retry_not_before_unix_seconds
-                .map_or(true, |deadline| {
-                    now >= deadline
-                        || deadline > now.saturating_add(UNHEALTHY_SCAN_RETRY_MAX_SECONDS)
-                })
-                || family_retry_due
-        }
+        Some(now) => traversal
+            .unhealthy_retry_not_before_unix_seconds
+            .map_or(true, |deadline| {
+                now >= deadline || deadline > now.saturating_add(UNHEALTHY_SCAN_RETRY_MAX_SECONDS)
+            }),
         // A malformed or backwards observation clock must not turn the
         // durable red witness into a permanent fence. Retrying remains
         // bounded by the per-tick traversal limits.
@@ -203,8 +179,7 @@ pub(in crate::snapshots) fn ensure_bounded_traversal(
         .as_ref()
         .filter(|traversal| traversal.context_fingerprint == context_fingerprint)
     {
-        let (terminal_unhealthy, retry_due) =
-            terminal_unhealthy_retry_due(source, index, traversal, collected_at);
+        let (terminal_unhealthy, retry_due) = terminal_unhealthy_retry_due(traversal, collected_at);
         (terminal_unhealthy && retry_due).then(|| {
             traversal
                 .unhealthy_retry_attempt
@@ -1122,16 +1097,6 @@ impl ScanIndex {
     /// The shared discovery obligation (`sampled_audit::path_requires_verification`).
     pub(in crate::snapshots) fn owes_verification(&self, path: &Path) -> bool {
         sampled_audit::path_requires_verification(&self.files, &self.confirmed_empty_files, path)
-    }
-
-    /// A member of a terminal authority family: a Skip before any growth
-    /// handling, and a hold revert that keeps the pre-growth stamp.
-    pub(in crate::snapshots) fn authority_terminal_member(&self, path: &Path) -> bool {
-        claude_index_path_member_ref(path)
-            .and_then(|member| self.claude_usage_authority_quarantine.get(member.root))
-            .is_some_and(|record| {
-                record.disposition == ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal
-            })
     }
 
     /// A watcher hint needs no read: the file is unchanged and not owed, and

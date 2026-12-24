@@ -180,6 +180,10 @@ pub(super) fn dedup_object(text: &str) -> Option<String> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ClaudeLine<'a> {
+    #[serde(rename = "requestId", borrow)]
+    pub(super) request_id: Raw<'a>,
+    #[serde(rename = "request_id", borrow)]
+    pub(super) alternate_request_id: Raw<'a>,
     #[serde(rename = "type", borrow)]
     pub(super) kind: Raw<'a>,
     #[serde(borrow)]
@@ -219,6 +223,8 @@ pub(super) struct ClaudeLine<'a> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct MessageView<'a> {
+    #[serde(borrow)]
+    pub(super) stop_reason: Raw<'a>,
     #[serde(borrow)]
     pub(super) id: Raw<'a>,
     #[serde(borrow)]
@@ -270,6 +276,8 @@ pub(super) struct CodexLine<'a> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct CodexPayload<'a> {
+    #[serde(borrow)]
+    pub(super) turn_id: Raw<'a>,
     #[serde(rename = "type", borrow)]
     pub(super) kind: Raw<'a>,
     #[serde(borrow)]
@@ -711,6 +719,9 @@ pub(super) fn dumps_chars(raw: Raw) -> usize {
 /// Claude attachment types never counted: the client's record of the system
 /// prompt and tool list, and the bookkeeping for tools loaded later.
 const CLAUDE_NEVER_COUNTED: [&[u8]; 2] = [b"prompt_snapshot\"", b"deferred_tools_record\""];
+/// Claude Code's own copy of messages it sent, which the transcript already
+/// holds. The type comes first on these lines.
+const CLAUDE_REQUEST_COPY: &[u8] = b"{\"type\":\"api-request-blob\"";
 /// Codex top-level record types skipped before decoding: client state and
 /// token accounting.
 const CODEX_NEVER_COUNTED_TYPES: [&[u8]; 2] = [b"world_state\"", b"token_usage_record\""];
@@ -739,6 +750,9 @@ fn top_level_key(line: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn claude_never_counted(line: &[u8]) -> bool {
+    if line.starts_with(CLAUDE_REQUEST_COPY) {
+        return true;
+    }
     let Some(after) = top_level_key(line, b"\"attachment\":{\"type\":\"") else {
         return false;
     };

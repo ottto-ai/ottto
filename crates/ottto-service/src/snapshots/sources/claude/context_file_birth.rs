@@ -1087,14 +1087,9 @@ pub struct ClaudeContextFileBirthCounts {
     #[serde(flatten)]
     pub total: ClaudeContextBasisCounts,
     pub by_claude_code_version: BTreeMap<String, ClaudeContextBasisCounts>,
-    /// Sessions the family demotion quarantine held back this fold: the
-    /// hold is unchanged, so their scalars wait with the rest of the body.
+    /// Compatibility counter. Retired usage rows no longer hold sessions.
     pub demotion_quarantined_session_count: usize,
-    /// Claude bodies without the v1 contract that
-    /// carry context scalars, split by the local proven family witness. With
-    /// the witness the demotion quarantine holds the body, so no contract-less
-    /// scalar change goes out against a proven head. Without it the daemon
-    /// cannot know the server head and offers the body once per change.
+    /// Compatibility counter. No saved usage witnesses are loaded.
     pub contractless_scalars_witness_present_session_count: usize,
     pub contractless_scalars_witness_missing_session_count: usize,
     /// The remembered-veto list was full when this fold judged a file-birth
@@ -1155,8 +1150,8 @@ impl ClaudeContextFileBirthCounts {
         let Self {
             total,
             by_claude_code_version,
-            demotion_quarantined_session_count,
-            contractless_scalars_witness_present_session_count,
+            demotion_quarantined_session_count: _,
+            contractless_scalars_witness_present_session_count: _,
             contractless_scalars_witness_missing_session_count,
             remembered_veto_overflowed,
             id_less_response_before_compaction_count,
@@ -1168,9 +1163,6 @@ impl ClaudeContextFileBirthCounts {
             let page = self.by_claude_code_version.entry(version).or_default();
             page.absorb(&counts);
         }
-        self.demotion_quarantined_session_count += demotion_quarantined_session_count;
-        self.contractless_scalars_witness_present_session_count +=
-            contractless_scalars_witness_present_session_count;
         self.contractless_scalars_witness_missing_session_count +=
             contractless_scalars_witness_missing_session_count;
         self.remembered_veto_overflowed |= remembered_veto_overflowed;
@@ -1186,21 +1178,12 @@ impl ClaudeContextFileBirthCounts {
     }
 
     /// Count one body the fold left without the v1 contract.
-    pub(in crate::snapshots) fn record_contractless(
-        &mut self,
-        item: &SnapshotItem,
-        witness_present: bool,
-    ) {
+    pub(in crate::snapshots) fn record_contractless(&mut self, item: &SnapshotItem) {
         let carries_scalars = item.peak_context_fill_tokens.is_some()
             || item.first_turn_context_tokens.is_some()
             || item.last_turn_context_tokens.is_some()
             || item.compaction_count.is_some();
-        if !carries_scalars {
-            return;
-        }
-        if witness_present {
-            self.contractless_scalars_witness_present_session_count += 1;
-        } else {
+        if carries_scalars {
             self.contractless_scalars_witness_missing_session_count += 1;
         }
     }

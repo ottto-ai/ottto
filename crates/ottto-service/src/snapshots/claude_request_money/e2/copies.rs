@@ -1239,11 +1239,12 @@ fn decide_subagent_twins(items: &mut [SnapshotItem], at: usize) {
                     .as_ref()
                     .and_then(|accounts| accounts.account(sequence))
             };
+            // Twins compare model by model: a copy is dropped only for one
+            // that covers its own usage and each advisor part.
             let conflict = peers.iter().any(|(_, a, x)| {
                 peers.iter().any(|(_, b, y)| {
                     account(a, x.sequence) != account(b, y.sequence)
-                        || (!x.usage.is_monotonic_after(&y.usage)
-                            && !y.usage.is_monotonic_after(&x.usage))
+                        || (!x.covers(y) && !y.covers(x))
                 })
             });
             // Disclose once per request id, on its first page fold. A
@@ -1257,8 +1258,8 @@ fn decide_subagent_twins(items: &mut [SnapshotItem], at: usize) {
                         && !keeper.is_skipped(candidate.sequence)
                         && !candidate.usage.is_zero()
                         && !keeper.is_ambiguous(id)
-                        && candidate.usage.is_monotonic_after(&occurrence.usage)
-                        && (candidate.usage != occurrence.usage
+                        && candidate.covers(occurrence)
+                        && (!candidate.same_usage(occurrence)
                             || keeper.copy_order() < fold.copy_order())
                 })
         } else {
@@ -1587,8 +1588,6 @@ fn copy_held(index: &ScanIndex, key: &str) -> bool {
         return false;
     };
     index.decode_holds_file(key)
-        || claude_index_path_member_ref(Path::new(key))
-            .is_some_and(|m| index.claude_usage_authority_quarantine.contains_key(m.root))
         || index.claude_account_deferred_holds.contains_key(key)
         || index
             .effective_upload_body_witness_revision_excluded_source_files

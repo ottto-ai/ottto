@@ -1,5 +1,7 @@
 //! One layout per pass, with row width selected independently for each day.
+mod billing;
 use super::*;
+use crate::context_counter::WakeReason;
 use columns::tests::{decode, inline_names};
 
 // A body can grow when most names occur only once. Check the original
@@ -32,6 +34,19 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
             [0, 0, 0, 0, 7],
         ));
         sums.types.push((1000, types));
+        sums.wake_ups = Some(vec![
+            (WakeReason::Unknown, None, [1, 0, 0, 0, 1]),
+            (
+                WakeReason::User,
+                Some("unsafe-0.txt".into()),
+                [1, 1, 2, 3, 4],
+            ),
+            (
+                WakeReason::User,
+                Some("unsafe-1.txt".into()),
+                [2, 5, 5, 1, 1],
+            ),
+        ]);
         record.window = None;
         record.units.insert(10, (7, sums));
     });
@@ -47,6 +62,13 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
         assert!(!text.contains(raw));
     }
     let decoded = decode(body);
+    assert_eq!(
+        decoded["units"][0]["wake_ups"],
+        json!([
+            ["user", null, 3, 6, 7, 4, 5],
+            ["unknown", null, 1, 0, 0, 0, 1]
+        ])
+    );
     let rows = decoded["units"][0]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows {
@@ -104,7 +126,7 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
             };
             staged.stage(
                 &sender,
-                (0, &state.counts[0]),
+                (0, &state.counts[0], false),
                 Path::new(KEY),
                 KEY,
                 &info(),
@@ -117,13 +139,30 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
                 assert_eq!(piece["rows"][0], 1);
                 assert_eq!(piece["rows"][1], "addon");
                 assert_eq!(piece["rows"].as_array().unwrap().len(), 23);
+                assert_eq!(piece["start_parts"], json!([0]));
             } else {
+                assert!(piece.get("start_parts").is_none());
                 assert_eq!(piece["rows"][0].as_array().unwrap().len(), 16);
                 assert!(json!(receipt).get("by_column").is_none());
             }
             assert_eq!(receipt.by_column, fresh && accepted);
         }
     }
+}
+
+#[test]
+fn only_the_first_codex_piece_reports_an_empty_start_table() {
+    let (_, state) = counted();
+    let receipt = Receipt {
+        by_column: true,
+        ..Default::default()
+    };
+    let (_, mut pieces) = receipt
+        .pieces(&state.counts[0], &rows(PIECE_ROWS + 1, 1), KEY, &info())
+        .unwrap();
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces.next().unwrap().envelope["start_parts"], json!([0]));
+    assert!(pieces.all(|p| p.envelope.get("start_parts").is_none()));
 }
 
 #[test]
@@ -167,6 +206,11 @@ fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
     }
     assert!(posted.len() > 1);
     assert_eq!(posted[0]["pieces"], posted.len());
+    assert_eq!(posted[0]["wake_ups"], json!([0]));
+    assert!(posted[1..]
+        .iter()
+        .all(|unit| unit.get("wake_ups").is_none()));
+    assert!(posted.iter().all(|p| p.get("start_parts").is_none()));
     assert_eq!(count, 4200);
 
     let receipt = e.ack().windows.into_values().next().unwrap();
@@ -228,18 +272,72 @@ fn same_key_keeps_its_window_and_model_and_omits_all_zero_rows() {
 }
 
 #[test]
+fn a_day_whose_measured_requests_credited_no_tokens_goes_out_without_types() {
+    let width = |sums: &DaySums| json!(sums.column_rows())[0].as_array().unwrap().len();
+    let mut sums = rows(1, 1);
+    let key = sums.windows[0].1[0].0.clone();
+    // Two requests, both measured, and no token of any type credited.
+    sums.head[0] = 2;
+    assert!(sums.counted_by_type());
+    assert_eq!(width(&sums), 17);
+    // A row of zeros is still nothing credited.
+    sums.types = vec![(1000, vec![(key.clone(), None, [0; 5])])];
+    assert_eq!(width(&sums), 17);
+    // An unmeasured request explains the zeros, and so does a day without requests.
+    sums.head[1] = 1;
+    assert_eq!(width(&sums), 22);
+    sums.head = [0; 9];
+    assert_eq!(width(&sums), 22);
+    // One credited token keeps the types.
+    sums.head[0] = 2;
+    sums.types = vec![(1000, vec![(key, None, [0, 0, 0, 0, 1])])];
+    assert_eq!(width(&sums), 22);
+}
+
+#[test]
+fn a_day_sent_without_types_carries_no_start_table() {
+    let (_, state) = counted();
+    let receipt = Receipt {
+        by_column: true,
+        ..Default::default()
+    };
+    let start = |sums: &DaySums| {
+        let (_, mut pieces) = receipt
+            .pieces(&state.counts[0], sums, KEY, &info())
+            .unwrap();
+        pieces.next().unwrap().envelope.get("start_parts").cloned()
+    };
+    let mut sums = rows(1, 1);
+    assert_eq!(start(&sums), Some(json!([0])));
+    // Measured requests and no credited token: no types, so no start table.
+    sums.head[0] = 2;
+    assert_eq!(start(&sums), None);
+}
+
+fn charge_prompt(w: &mut Window, types: [u64; 4], output: u64) {
+    w.measured_with_charge(
+        crate::context_counter::Usage {
+            input: Some(types.iter().sum()),
+            output: Some(output),
+            thinking: None,
+        },
+        Some(crate::context_counter::Charge {
+            types,
+            output,
+            done: true,
+            ..Default::default()
+        }),
+    );
+}
+
+#[test]
 fn only_the_unsettled_typed_day_waits_across_restart() {
     for (flag, counted) in [(true, true), (false, true), (true, false)] {
         let mut e = Example::new(|r| {
             let mut earlier = rows(1, 1);
             earlier.day = 9;
             r.units.insert(9, (1, earlier));
-            let w = r.window.as_mut().unwrap();
-            w.measured(crate::context_counter::Usage {
-                types: Some([0, 0, 0, 10]),
-                output: Some(40),
-                ..Default::default()
-            });
+            charge_prompt(r.window.as_mut().unwrap(), [0, 0, 0, 10], 40);
             finish(std::slice::from_mut(r), 2, false);
             if !counted {
                 r.units.get_mut(&10).unwrap().1.type_rules = 0;
@@ -297,35 +395,361 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
     }
 }
 
-#[test]
-fn a_typed_day_stops_waiting_for_owed_output_after_two_days() {
-    let mut e = Example::new(|r| {
+fn waiting_day() -> (Example, u16) {
+    let (mut e, other) = shards::two_shards(10);
+    shards::edit_shard(&e, shard_id(KEY), |r| {
         let w = r.window.as_mut().unwrap();
-        w.measured(crate::context_counter::Usage {
-            types: Some([0, 0, 0, 10]),
-            output: Some(40),
-            ..Default::default()
-        });
-        finish(std::slice::from_mut(r), 2, false);
+        charge_prompt(w, [0, 0, 0, 10], 0);
+        w.reply_starts(Some(10 * DAY + 1), None);
+        charge_prompt(w, [10, 0, 0, 0], 40);
+        finish(std::slice::from_mut(r), 1, false);
+        assert_eq!(r.window.as_ref().unwrap().unsettled_reply_day(), Some(10));
     });
+    e.index.files.insert(
+        KEY.into(),
+        serde_json::from_value(json!({
+            "path": e.dir.join(KEY), "dev": 0, "ino": 0, "scope": SCOPE,
+            "start": 30, "size": 30, "mtime": [0, 0], "last_seen": 12
+        }))
+        .unwrap(),
+    );
     e.relay.live.as_mut().unwrap().token_types = true;
     e.run(false);
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
-    // The session never wrote again: its day goes out short of that output.
+    (e, other)
+}
+
+#[test]
+fn a_typed_day_stops_waiting_for_owed_output_after_two_days() {
+    let (mut e, _) = waiting_day();
     e.relay.live.as_mut().unwrap().at += DAY * 1_000_000;
+    // Publication succeeded. The retry must reload the landed charge.
+    marker::FAIL_MARKER.set(true);
+    e.relay.fail_after = Some(0);
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("scope_failed"));
+    assert_eq!(stats.windows["reservations"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+    assert!(marker::saved_record(&e)
+        .window
+        .unwrap()
+        .current_reply_settled());
+    e.relay.fail_after = None;
     e.run(false);
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
     let decoded = decode(&e.relay.bodies[0]);
     let unit = &decoded["units"][0];
     assert_eq!(unit["day"], "1970-01-11");
-    let row = unit["rows"][0].as_array().unwrap();
-    assert_eq!((row.len(), &row[20], &row[21]), (22, &json!(10), &json!(0)));
+    assert_eq!(unit["requests"], 2);
+    let rows = unit["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0], "opening");
+    assert_eq!(rows[0][6], 10);
+    assert_eq!(rows[0][17], 10);
+    assert_eq!(rows[0][20], 10);
+    assert_eq!(rows[1][21], 40);
+}
+
+#[test]
+fn a_first_visit_after_the_retry_days_still_settles() {
+    let (mut e, _) = waiting_day();
+    e.relay.live.as_mut().unwrap().at = hint("a", 17).at;
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("charge_left_waiting"));
+    assert_eq!(marker::saved_record(&e).pending_day(), None);
+    let decoded = decode(&e.relay.bodies[0]);
+    let unit = &decoded["units"][0];
+    assert_eq!(unit["day"], "1970-01-11");
+    assert_eq!(unit["rows"][0][17], 10);
+    assert_eq!(unit["rows"][1][21], 40);
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+}
+
+#[test]
+fn a_failed_save_keeps_the_day_held() {
+    for recover in [true, false] {
+        let (mut e, _) = waiting_day();
+        let release = if recover { 5 } else { 6 };
+        for age in 3..release {
+            e.relay.live.as_mut().unwrap().at = hint("a", 10 + age).at;
+            super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
+            let stats = e.run(false);
+            assert!(!stats.windows.contains_key("scope_failed"));
+            assert!(!stats.windows.contains_key("charge_left_waiting"));
+            assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+            assert!(e.index.owed_windows.contains(SCOPE));
+            assert!(e.relay.bodies.is_empty());
+        }
+        e.relay.live.as_mut().unwrap().at = hint("a", 10 + release).at;
+        super::super::super::scope::DAMAGE_REPLACEMENT.set(!recover);
+        let stats = e.run(false);
+        assert!(!super::super::super::scope::DAMAGE_REPLACEMENT.get());
+        assert_eq!(e.relay.bodies.len(), 1);
+        e.run(false);
+        assert_eq!(e.relay.bodies.len(), 1);
+        let decoded = decode(&e.relay.bodies[0]);
+        let rows = decoded["units"][0]["rows"].as_array().unwrap();
+        if recover {
+            assert_eq!(rows[1][21], 40);
+            assert!(!stats.windows.contains_key("charge_left_waiting"));
+            assert_eq!(marker::saved_record(&e).pending_day(), None);
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][17], 0);
+            assert_eq!(stats.windows["charge_left_waiting"], 1);
+            assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+        }
+    }
+}
+
+#[test]
+fn a_failed_charge_save_still_sends_the_other_days() {
+    let (mut e, other) = waiting_day();
+    e.index.owed_shards.get_mut(SCOPE).unwrap().insert(other);
+    e.relay.live.as_mut().unwrap().at = hint("a", 13).at;
+    super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("scope_failed"));
+    assert!(!stats.windows.contains_key("charge_left_waiting"));
+    assert_eq!(stats.windows["charge_days_held"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+    let units = e.relay.bodies[0]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0]["generation"], 77);
+    assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+    assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([shard_id(KEY)]));
+
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("charge_left_waiting"));
+    assert!(!stats.windows.contains_key("charge_days_held"));
+    assert_eq!(e.relay.bodies.len(), 2);
+    let decoded = decode(&e.relay.bodies[1]);
+    let units = decoded["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0]["generation"], 41);
+    assert_eq!(units[0]["day"], "1970-01-11");
+    assert_eq!(units[0]["rows"][0][17], 10);
+    assert_eq!(units[0]["rows"][1][21], 40);
+    assert_eq!(marker::saved_record(&e).pending_day(), None);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn a_failed_fallback_counts_the_scope_once() {
+    let (mut e, other) = waiting_day();
+    e.index.owed_shards.get_mut(SCOPE).unwrap().insert(other);
+    e.relay.live.as_mut().unwrap().at = hint("a", 13).at;
+    super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
+    marker::FAIL_MARKER.set(true);
+    let stats = e.run(false);
+    assert!(!marker::FAIL_MARKER.get());
+    assert_eq!(stats.windows["scope_failed"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+    assert!(e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn a_failed_save_releases_only_the_day_past_its_retries() {
+    let (mut e, other) = waiting_day();
+    shards::edit_shard(&e, other, |r| {
+        let w = r.window.as_mut().unwrap();
+        w.reply_starts(Some(12 * DAY), None);
+        charge_prompt(w, [0, 0, 0, 10], 40);
+        finish(std::slice::from_mut(r), 1, false);
+        r.units.remove(&10);
+        assert_eq!(r.pending_day(), Some(12));
+    });
+    let other_key = (0..100)
+        .map(|n| format!("other-{n}.jsonl"))
+        .find(|k| shard_id(k) == other)
+        .unwrap();
+    e.index.files.insert(other_key, e.index.files[KEY].clone());
+    e.index.owed_shards.get_mut(SCOPE).unwrap().insert(other);
+    e.relay.live.as_mut().unwrap().at = hint("a", 16).at;
+    super::super::super::scope::DAMAGE_REPLACEMENT.set(true);
+    let stats = e.run(false);
+    assert_eq!(stats.windows["charge_left_waiting"], 1);
+    assert_eq!(stats.windows["units"], 1);
+    assert_eq!(e.relay.bodies[0]["units"][0]["day"], "1970-01-11");
+    assert_eq!(e.index.owed_shards[SCOPE], BTreeSet::from([other]));
+    e.run(false);
+    assert_eq!(e.relay.bodies[1]["units"][0]["day"], "1970-01-13");
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn only_a_saved_acceptance_counts_a_charge_left_waiting() {
+    let (mut e, _) = waiting_day();
+    e.index.files.get_mut(KEY).unwrap().waiting = true;
+    e.relay.live.as_mut().unwrap().at = hint("a", 13).at;
+    e.relay.fail_after = Some(0);
+    let failed = e.run(false);
+    assert_eq!(failed.windows["units"], 1);
+    assert!(!failed.windows.contains_key("charge_left_waiting"));
+    e.relay.fail_after = None;
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":["not_applied"]}));
+    let retry = e.run(false);
+    assert_eq!(retry.windows["not_applied"], 1);
+    assert!(!retry.windows.contains_key("charge_left_waiting"));
+    marker::FAIL_ACK.set(true);
+    let lost = e.run(false);
+    assert_eq!(lost.windows["scope_failed"], 1);
+    assert!(!lost.windows.contains_key("charge_left_waiting"));
+    e.relay
+        .replies
+        .push_back(json!({"accepted":true,"results":["duplicate"]}));
+    assert_eq!(e.run(false).windows["charge_left_waiting"], 1);
+    assert!(!e.run(false).windows.contains_key("charge_left_waiting"));
+    assert_eq!(e.relay.bodies.len(), 3);
+}
+
+#[test]
+fn a_changed_account_or_label_fence_blocks_settlement_publication() {
+    // Change one field at a time so the other checks cannot hide a missed fence.
+    let changes: [fn(&mut Gate); 3] = [
+        |gate| gate.epoch += 1,
+        |gate| gate.current.labels_on_since = None,
+        |gate| gate.labels_confirmed_at = None,
+    ];
+    for change in changes {
+        let (mut e, _) = waiting_day();
+        e.relay.live.as_mut().unwrap().at = hint("a", 16).at;
+        let path = scope_path(&e.dir, SOURCE, SCOPE);
+        let before = fs::read(&path).unwrap();
+        BEFORE_SETTLEMENT.set(Some(change));
+        let stats = e.run(false);
+        assert!(BEFORE_SETTLEMENT.take().is_none());
+        assert_eq!(stats.windows["scope_failed"], 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(marker::saved_record(&e).pending_day(), Some(10));
+        assert!(e.index.owed_windows.contains(SCOPE));
+        assert!(e.relay.bodies.is_empty());
+    }
+}
+
+#[test]
+fn deferred_pieces_use_the_settled_shard_without_loading_other_history() {
+    let (mut e, other) = waiting_day();
+    shards::edit_shard(&e, shard_id(KEY), |r| {
+        r.units.get_mut(&10).unwrap().1.merge(&rows(11000, 56));
+    });
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    fs::remove_file(path.with_extension(format!("s{other:03}.1.zst"))).unwrap();
+    fs::remove_file(path.with_extension("totals.1.zst")).unwrap();
+    e.relay.live.as_mut().unwrap().at = hint("a", 13).at;
+    let stats = e.run(false);
+    assert!(!stats.windows.contains_key("full_scan"));
+    assert!(!stats.windows.contains_key("shard_failed"));
+    assert_eq!(stats.windows["units"], 1);
+    assert!(stats.windows["pieces"] > 1);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+    let mut output = 0u64;
+    for body in &e.relay.bodies {
+        let decoded = decode(body);
+        for unit in decoded["units"].as_array().unwrap() {
+            for row in unit["rows"].as_array().unwrap() {
+                output += row[21].as_u64().unwrap();
+            }
+        }
+    }
+    assert_eq!(output, 40);
 }
 
 fn closed_day(r: &mut Record) {
     r.window = None;
     r.generation = 41;
     r.units.insert(10, (7, rows(1, 1)));
+}
+
+#[test]
+fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
+    let (support, highest_before_restart) = {
+        let mut e = Example::new(|r| {
+            closed_day(r);
+            r.units.insert(10, (7, rows(11000, 56)));
+        });
+        e.relay.fail_after = Some(1);
+        let (stats, _) = e.execute(false, Some(true));
+        assert_eq!(e.relay.bodies.len(), 1);
+        let body = &e.relay.bodies[0];
+        assert_eq!(body["counting_version"], 1);
+        let pieces = body["units"].as_array().unwrap();
+        assert!(!pieces.is_empty());
+        assert_eq!(pieces[0]["day"], "1970-01-11");
+        assert_eq!(pieces[0]["generation"], 41);
+        assert!(pieces[0]["pieces"].as_u64().unwrap() > pieces.len() as u64);
+        assert_eq!(stats.windows["stored"], pieces.len());
+        assert!(stats.windows["pieces"] > pieces.len());
+        assert!(e.ack().windows.is_empty());
+        let highest = pieces
+            .iter()
+            .map(|piece| piece["revision"].as_u64().unwrap())
+            .max()
+            .unwrap();
+
+        // The worker saves the index after send, even on timeout.
+        write_json(&index_path(&e.dir, SOURCE), &e.index).unwrap();
+        let lock_path = admission_path(&e.dir).unwrap();
+        admission_cache().unwrap().remove(&lock_path);
+        (e._support, highest)
+    };
+
+    let dir = state_dir(&support);
+    let mut e = Example {
+        _support: support,
+        index: read_json(&index_path(&dir, SOURCE)).unwrap().unwrap(),
+        dir,
+        handed: Handed::default(),
+        now: instant(12 * DAY * 1_000_000),
+        relay: Relay {
+            live: Some(Hint {
+                token_types: true,
+                ..hint("a", 12)
+            }),
+            replies: Default::default(),
+            bodies: Vec::new(),
+            last_body: Vec::new(),
+            compositions: Vec::new(),
+            status: 200,
+            fail_after: None,
+            pause_after: None,
+            paused: Cell::new(false),
+            interrupt_first: false,
+            finished: None,
+        },
+    };
+    e.pass(true);
+    let mut pieces: Vec<&Value> = Vec::new();
+    for body in &e.relay.bodies {
+        assert_eq!(body["counting_version"], TYPE_RULES);
+        pieces.extend(body["units"].as_array().unwrap());
+    }
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces[0]["pieces"], pieces.len());
+    let revision = pieces[0]["revision"].as_u64().unwrap();
+    assert!(revision > highest_before_restart);
+    for (i, piece) in pieces.iter().enumerate() {
+        assert_eq!(piece["day"], "1970-01-11");
+        assert_eq!(piece["generation"], 41);
+        assert_eq!(piece["piece"], i);
+        assert_eq!(piece["revision"], revision);
+    }
+    let ack = e.ack();
+    let receipt = &ack.windows["a/41/10"];
+    assert!(receipt.answered && receipt.by_column);
+    assert_eq!(receipt.wire_revision, Some(revision));
+    assert!(!e.index.owed_windows.contains(SCOPE));
+
+    let posts = e.relay.bodies.len();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), posts);
 }
 
 #[test]
@@ -386,4 +810,143 @@ fn invalid_day_retry(rules: u8, column_width: usize) {
         assert!(next > revision);
         revision = next;
     }
+}
+
+#[test]
+fn wake_table_requires_complete_typed_rows() {
+    let (_, state) = enabled();
+    let pieces = |day: &DaySums| {
+        let mut receipt = Receipt {
+            revision: 1,
+            by_column: true,
+            ..Default::default()
+        };
+        receipt.freeze(&state.counts[0], day, KEY, &info()).unwrap();
+        serde_json::from_str::<Value>(receipt.frozen[0].get()).unwrap()
+    };
+    let mut day = rows(1, 1);
+    assert_eq!(pieces(&day)["wake_ups"], json!([0]));
+    assert!(pieces(&rows(0, 1)).get("wake_ups").is_none());
+    let mut old = json!(day);
+    old.as_object_mut().unwrap().remove("wake_ups");
+    let old: DaySums = serde_json::from_value(old).unwrap();
+    assert!(pieces(&old).get("wake_ups").is_none());
+    day.merge(&old);
+    assert!(pieces(&day).get("wake_ups").is_none());
+    let mut narrow = rows(1, 1);
+    narrow.type_rules = 0;
+    assert!(pieces(&narrow).get("wake_ups").is_none());
+    // Measured requests and no credited token: no types, so no table either.
+    let mut empty = rows(1, 1);
+    empty.head[0] = 2;
+    assert!(pieces(&empty).get("wake_ups").is_none());
+}
+
+#[test]
+fn wake_overflow_keeps_the_whole_day_owed() {
+    let mut e = Example::new(|record| {
+        let mut day = rows(1, 1);
+        day.wake_ups = Some(vec![(WakeReason::Unknown, None, [1, u64::MAX, 0, 0, 0])]);
+        record.window = None;
+        record.units.insert(10, (7, day));
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    assert_eq!(e.run(false).windows["oversize"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn a_wake_alone_cannot_create_a_unit() {
+    use crate::context_counter::{Charge, Usage};
+    let (_, mut state) = enabled();
+    let w = state.counts[0].window.as_deref_mut().unwrap();
+    for at in [10 * DAY, 11 * DAY] {
+        w.reply_starts(Some(10 * DAY), None);
+        w.measured_with_charge(
+            Usage {
+                input: Some(0),
+                ..Default::default()
+            },
+            Some(Charge {
+                at: Some(at),
+                done: true,
+                ..Default::default()
+            }),
+        );
+    }
+    // A saved unit takes the counts without changing its revision or rows.
+    let mut saved = state.counts.clone();
+    let mut day = rows(1, 1);
+    day.day = 11;
+    saved[0].units.insert(11, (1, day.clone()));
+    finish(&mut saved, 2, false);
+    day.wake_ups = Some(vec![(WakeReason::Unknown, None, [1, 0, 0, 0, 0])]);
+    assert_eq!(saved[0].units[&11], (1, day));
+
+    finish(&mut state.counts, 2, false);
+    assert!(!state.counts[0].units.contains_key(&11));
+    let w = state.counts[0].window.as_deref_mut().unwrap();
+    w.reply_starts(Some(11 * DAY + 1), None);
+    w.measured_with_charge(
+        Usage {
+            input: Some(1),
+            ..Default::default()
+        },
+        Some(Charge {
+            at: Some(11 * DAY + 1),
+            types: [0, 0, 0, 1],
+            ..Default::default()
+        }),
+    );
+    finish(&mut state.counts, 3, true);
+    assert_eq!(
+        json!(state.counts[0].units[&11].1.wake_ups),
+        json!([["unknown", null, [1, 0, 0, 0, 0]]])
+    );
+}
+
+#[test]
+fn worked_wake_example_uses_the_sent_reason_and_model_positions() {
+    let (_, state) = enabled();
+    let mut day = rows(4, 1);
+    let model = Some(Box::<str>::from("claude-opus-5-6"));
+    let keys = [
+        Key(
+            "file_tool".into(),
+            Some("Read".into()),
+            None,
+            Some("py".into()),
+        ),
+        Key(
+            "shell_read".into(),
+            Some("Bash".into()),
+            Some("cat".into()),
+            None,
+        ),
+        Key::part("start_fixed_front"),
+        Key::part("not_placed"),
+    ];
+    for ((key, name, _), expected) in day.windows[0].1.iter_mut().zip(keys) {
+        *key = expected;
+        *name = model.clone();
+    }
+    day.wake_ups = Some(vec![(WakeReason::User, model, [3, 20680, 10380, 0, 12])]);
+    let receipt = Receipt {
+        by_column: true,
+        claude: true,
+        ..Default::default()
+    };
+    let (_, pieces) = receipt
+        .pieces(&state.counts[0], &day, KEY, &info())
+        .unwrap();
+    let mut units: Vec<_> = pieces
+        .map(|piece| serde_json::to_value(piece).unwrap())
+        .collect();
+    let names = columns::name_positions(&mut units);
+    assert_eq!(names[8], "claude-opus-5-6");
+    assert_eq!(names[9], "user");
+    assert!(units[0]
+        .to_string()
+        .contains(r#""wake_ups":[1,9,8,3,20680,10380,0,12]"#));
 }

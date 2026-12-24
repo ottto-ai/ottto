@@ -772,6 +772,11 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
                 continue;
             }
         };
+        // Paused while an earlier app was sent: not a failure, and the next
+        // round after Resume reads and sends its status again.
+        if !snapshot_source_on(&device, &default_support_dir(), source) {
+            continue;
+        }
         match upload_agent_status(&client, &relay_token, &machine_id, &source_snapshots) {
             Ok(accepted) => {
                 uploaded += accepted;
@@ -927,7 +932,6 @@ pub(crate) fn apply_claude_local_evidence_to_scan(
     index: &mut ScanIndex,
 ) -> (
     crate::snapshots::ClaudeUsageAuthorityDisposition,
-    bool,
     ClaudeLocalEvidenceStats,
 ) {
     apply_claude_local_evidence_to_scan_with_ledger_and_budget(
@@ -949,7 +953,6 @@ pub(crate) fn apply_claude_local_evidence_to_scan_with_accepted_for_test(
     accepted_identity_buckets: Option<&crate::snapshots::claude_request_identity::AcceptedBuckets>,
 ) -> (
     crate::snapshots::ClaudeUsageAuthorityDisposition,
-    bool,
     ClaudeLocalEvidenceStats,
 ) {
     apply_claude_local_evidence_to_scan_with_ledger_and_budget(
@@ -1118,7 +1121,6 @@ pub(super) fn apply_claude_local_evidence_to_scan_with_ledger_and_budget(
     telemetry_window: Option<(telemetry_only::Window, &mut telemetry_only::Ledger)>,
 ) -> (
     crate::snapshots::ClaudeUsageAuthorityDisposition,
-    bool,
     ClaudeLocalEvidenceStats,
 ) {
     // Preserve this scan's original carrier independently from later request
@@ -1309,23 +1311,12 @@ pub(super) fn apply_claude_local_evidence_to_scan_with_ledger_and_budget(
         "claude_code",
         "evidence_census_health",
     );
-    let census_withheld = index.account_claude_usage_authority_census_health(scan_result);
     drop(window);
-    if census_withheld {
-        // These revisions were fully readable, but uploading them would demote
-        // a previously proven usage authority. Keep the census non-terminal
-        // until a complete family pass reconstructs the exact witness. The
-        // debt alone does not mark the sweep unsettled (path-(a) bridge): each
-        // held revision settles or blocks on its own page, and full completion
-        // stays pending while any RetryPending family remains.
-        scan_result.census_complete = false;
-        scan_result.scan_cap_hit = true;
-    }
     if page_end_release() {
         scan_result.snapshots.iter_mut().for_each(release_emitted);
     }
     drop(evidence_window);
-    (disposition, census_withheld, stats)
+    (disposition, stats)
 }
 
 /// All local consumers of a chunk's bodies (finalizer, identity, account
@@ -1610,7 +1601,6 @@ pub(super) fn apply_claude_local_evidence_chunk(
     }
     evidence_mem.kept_rows = api_report.evidence.values().map(Vec::len).sum::<usize>()
         + trace_report.evidence.values().map(Vec::len).sum::<usize>();
-    evidence_mem.legacy_owners = cross.legacy_request_owners.owner_count();
     evidence_mem.sample(1);
     cross_window.time(|| cross.finish());
     drop(decode_window);
@@ -1657,8 +1647,7 @@ pub(super) fn apply_claude_local_evidence_chunk(
     };
     drop(window);
     let window = step("evidence_identity_index");
-    // Contract-5 evidence is always built; the reported rebuild then
-    // classifies and groups each request as it places it.
+    // Index evidence before placing transcript requests.
     let identity_evidence = builds_evidence.then(|| {
         let evidence = crate::snapshots::claude_request_identity::ScanEvidence::new(
             &api_report,
@@ -1681,7 +1670,6 @@ pub(super) fn apply_claude_local_evidence_chunk(
         &api_report,
         &trace_report,
         index,
-        identity_evidence.as_ref(),
         match &whole_corpus {
             Some(veto_api_rows) => crate::snapshots::ClaudeEvidenceRows::Whole(veto_api_rows),
             None => crate::snapshots::ClaudeEvidenceRows::Streamed(&cross),
@@ -1752,7 +1740,7 @@ pub(super) fn apply_claude_local_evidence_chunk(
         let request_identity = crate::snapshots::claude_request_identity::apply_scan_page(
             &mut scan_result.snapshots,
             evidence,
-            std::mem::take(&mut disposition.request_groupings),
+            BTreeMap::new(),
         );
         disposition.copy_invalidated = request_identity.copy_invalidated;
         if !request_identity.held.is_empty() {

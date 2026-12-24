@@ -6,16 +6,16 @@
 #[cfg(test)]
 use super::tests;
 use super::{
-    ack_retention, anyhow, apply_backfill_cutoff, apply_backfill_cutoff_with_claude_corrections,
-    claude_replay_suppressed, continuation, current_rfc3339, log_retained_permanent_refusals,
-    mark_backfill_complete_for_destination, pass_outcomes, reconciliation_agent_status,
-    record_collection_complete, refused_entity_state, report_status_with_fresh_relay_token,
-    safe_error, snapshot_entity_deferred, source_kind, tier_settled, update_backfill_state,
-    update_detected_uses_cache, with_source_cadence, BTreeMap, BTreeSet, CollectorState,
-    CollectorStatus, Instant, LocalDaemon, LocalDeviceBinding, LocalHoldSettlement, OffsetDateTime,
-    Path, PathBuf, PermanentRefusalCounts, PlatformGates, Result, Rfc3339, ScanIndex,
-    SnapshotSource, SnapshotUploadPolicy, SnapshotUploadProgress, SourceScanResult, SyncCounts,
-    TerminalManifestSource, MAX_CYCLE_INTERVAL, SNAPSHOT_SYNC_INTERVAL,
+    ack_retention, anyhow, apply_backfill_cutoff, claude_replay_suppressed, continuation,
+    current_rfc3339, log_retained_permanent_refusals, mark_backfill_complete_for_destination,
+    pass_outcomes, reconciliation_agent_status, record_collection_complete, refused_entity_state,
+    report_status_with_fresh_relay_token, safe_error, snapshot_entity_deferred, source_kind,
+    tier_settled, update_backfill_state, update_detected_uses_cache, with_source_cadence, BTreeMap,
+    BTreeSet, CollectorState, CollectorStatus, Instant, LocalDaemon, LocalDeviceBinding,
+    LocalHoldSettlement, OffsetDateTime, Path, PathBuf, PermanentRefusalCounts, PlatformGates,
+    Result, Rfc3339, ScanIndex, SnapshotSource, SnapshotUploadPolicy, SnapshotUploadProgress,
+    SourceScanResult, SyncCounts, TerminalManifestSource, MAX_CYCLE_INTERVAL,
+    SNAPSHOT_SYNC_INTERVAL,
 };
 
 /// What a finish reads and never changes from the local evidence fold on: fixed
@@ -45,12 +45,10 @@ pub(super) struct FinishEnv<'a> {
     pub(super) identity_item_cap: usize,
 }
 
-/// What the local evidence fold hands back to the finish: the backfill outcome so
-/// far, the Claude usage authority disposition and the cutoff correction candidates.
+/// The backfill outcome and Claude disposition after the local evidence fold.
 pub(super) struct LocalEvidence {
     pub(super) backfill_succeeded: bool,
     pub(super) claude_authority_disposition: crate::snapshots::ClaudeUsageAuthorityDisposition,
-    pub(super) claude_cutoff_corrections: Vec<crate::snapshots::ClaudeCutoffCorrectionCandidate>,
 }
 
 /// The pass's settled facts at the end of a finish, read by each step there.
@@ -157,7 +155,7 @@ pub(super) fn fold_local_evidence(
     // State advances only after the exact paged replay census and its upload
     // both finish. Incomplete pages persist their cursor in the destination
     // index and remain pending across restarts.
-    let mut backfill_succeeded = backfill_pending && scan_result.census_complete;
+    let backfill_succeeded = backfill_pending && scan_result.census_complete;
     if backfill_pending && !backfill_succeeded {
         eprintln!(
             "local snapshot backfill remains pending for {}: census incomplete",
@@ -171,21 +169,17 @@ pub(super) fn fold_local_evidence(
     // This must precede upload-policy stripping: parent/root references are
     // identity evidence needed locally even when the org disables attribution
     // labels on the wire.
-    let (mut claude_authority_disposition, census_withheld) = match source {
+    let mut claude_authority_disposition = match source {
         SnapshotSource::ClaudeCode => {
             super::claude::fold_usage_authority(env, index, scan_result, upload_progress)?
         }
         // Codex recovery uses finalized file and body incidence after the fold.
-        SnapshotSource::Codex => (Default::default(), false),
+        SnapshotSource::Codex => Default::default(),
         // Pi's fork and paired-usage ledger supplies usage without request or
         // telemetry authority.
-        SnapshotSource::Pi => (Default::default(), false),
+        SnapshotSource::Pi => Default::default(),
     };
-    if census_withheld {
-        backfill_succeeded = false;
-    }
-    // The history-upgrade emission seam: after the local evidence fold, before
-    // every ordinary and correction upload path can see a held body.
+    // Apply the history veto after enrichment and before upload.
     index.veto_claude_history_emission(source, &mut scan_result.snapshots);
 
     // Recheck after the potentially long scan, not only when status was
@@ -287,12 +281,13 @@ pub(super) fn fold_local_evidence(
             .map_err(|_| anyhow!("tracking state unavailable"))?;
     }
 
-    crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+    crate::upload_policy::apply_upload_policy_with_capabilities(
         source,
         &mut scan_result.snapshots,
         upload_policy,
         activity_hint.session_attribution_scheduler_labels,
         activity_hint.host_dispatch_supported,
+        activity_hint.entrypoint_inherited_supported,
     );
 
     // Not every item goes through the tagged identity budget. Reserve the
@@ -315,20 +310,7 @@ pub(super) fn fold_local_evidence(
     // upstream this cycle — sessions whose activity ended strictly before the
     // cutoff are historical by definition, whichever scan produced them; live
     // sessions always have activity at/after the cutoff and pass untouched.
-    let (skipped_before_cutoff, claude_cutoff_corrections) = if source == SnapshotSource::ClaudeCode
-    {
-        apply_backfill_cutoff_with_claude_corrections(
-            scan_result,
-            index,
-            &claude_authority_disposition,
-            backfill_state,
-        )
-    } else {
-        (
-            apply_backfill_cutoff(&mut scan_result.snapshots, backfill_state),
-            Vec::new(),
-        )
-    };
+    let skipped_before_cutoff = apply_backfill_cutoff(&mut scan_result.snapshots, backfill_state);
     if skipped_before_cutoff > 0 {
         eprintln!(
             "ottto-service: skipped {} historical {} snapshot(s) that ended before the account-switch backfill cutoff",
@@ -339,7 +321,6 @@ pub(super) fn fold_local_evidence(
     Ok(LocalEvidence {
         backfill_succeeded,
         claude_authority_disposition,
-        claude_cutoff_corrections,
     })
 }
 
@@ -654,7 +635,7 @@ pub(super) fn report_and_arm(
         // This walk's loss blocks arming; standing terminal holds do not.
         let counts = SyncCounts::from_scan_result(scan_result, accepted, receipt_window_days)
             .with_snapshot_terminal_counts(index);
-        let loss_free = !counts.has_walk_loss(index);
+        let loss_free = !counts.has_walk_loss();
         let terminal_window_days = report_status_with_fresh_relay_token(
             client,
             device,

@@ -87,7 +87,10 @@ pub(in super::super::super) fn listed_corpus(name: &str) -> Corpus {
     c
 }
 
-fn cold_store(c: Corpus, rows: &[(&str, &str)]) -> (Corpus, E2ScanFixture, ScanIndex) {
+pub(in super::super::super) fn cold_store(
+    c: Corpus,
+    rows: &[(&str, &str)],
+) -> (Corpus, E2ScanFixture, ScanIndex) {
     let mut disk = Disk::new(&c);
     let prior = ScanIndex::load(disk.path(SnapshotSource::ClaudeCode)).unwrap();
     seed_published_rows_for_test(&prior, "proof.usage", rows);
@@ -164,16 +167,7 @@ fn claude_listed_witness_placement() {
             panic!("expected exactly one ROOT snapshot");
         };
         assert_eq!(item.source_session_id, ROOT);
-        assert_eq!(
-            item.usage_accounting_contract.as_deref(),
-            Some("session_exclusive_reported_usage:v1")
-        );
-        assert_eq!(
-            item.cost
-                .as_ref()
-                .and_then(|cost| cost.total_cost_usd.as_deref()),
-            Some("0.0001")
-        );
+        assert_eq!(item.usage_accounting_contract, None);
         assert_eq!(
             (item.request_count, item.input_tokens, item.output_tokens),
             (1, 10, 10)

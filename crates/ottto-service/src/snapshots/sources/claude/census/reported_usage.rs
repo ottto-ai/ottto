@@ -57,13 +57,7 @@ pub fn apply_claude_effort_evidence_with_index(
 /// The telemetry rows the file birth tripwire may hold per root.
 const MAX_CLAUDE_TRIPWIRE_REQUESTS: usize = 250_000;
 
-/// Replace transcript-only Claude usage of a witnessed family with the exact
-/// union of transcript responses and locally reported API-request
-/// occurrences, rebuilt from its durable witness.
-///
-/// This mutates usage, cost, and context-posture fields only. Provider graph
-/// facts remain the transcript/filesystem truth and are never inferred from
-/// telemetry spans.
+/// Apply file-birth posture and cache evidence to the current Claude bodies.
 #[cfg(test)]
 pub fn apply_claude_reported_usage_with_index(
     snapshots: &mut [SnapshotItem],
@@ -71,43 +65,11 @@ pub fn apply_claude_reported_usage_with_index(
     trace_report: &crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
     index: &mut ScanIndex,
 ) -> ClaudeUsageAuthorityDisposition {
-    apply_claude_reported_usage_with_identity(snapshots, api_report, trace_report, index, None)
-}
-
-/// As above; with contract-5 evidence, each rebuilt item's requests are also
-/// classified and grouped as the rebuild places them.
-#[cfg(test)]
-pub(crate) fn apply_claude_reported_usage_with_identity(
-    snapshots: &mut [SnapshotItem],
-    api_report: &crate::claude_local_otel::ClaudeLocalOtelLoadReport,
-    trace_report: &crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
-    index: &mut ScanIndex,
-    identity: Option<&claude_request_identity::ScanEvidence<'_>>,
-) -> ClaudeUsageAuthorityDisposition {
     apply_claude_reported_usage_with_index_and_rows(
         snapshots,
         api_report,
         trace_report,
         index,
-        identity,
-        ClaudeEvidenceRows::Whole(&BTreeMap::new()),
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn apply_claude_reported_usage_to_scan_with_identity(
-    scan: &mut SourceScanResult,
-    api_report: &crate::claude_local_otel::ClaudeLocalOtelLoadReport,
-    trace_report: &crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
-    index: &mut ScanIndex,
-    identity: Option<&claude_request_identity::ScanEvidence<'_>>,
-) -> ClaudeUsageAuthorityDisposition {
-    apply_claude_reported_usage_to_scan_with_rows(
-        scan,
-        api_report,
-        trace_report,
-        index,
-        identity,
         ClaudeEvidenceRows::Whole(&BTreeMap::new()),
     )
 }
@@ -127,8 +89,7 @@ pub(crate) fn apply_claude_reported_usage_to_scan_with_rows(
     scan: &mut SourceScanResult,
     api_report: &crate::claude_local_otel::ClaudeLocalOtelLoadReport,
     trace_report: &crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
-    index: &mut ScanIndex,
-    identity: Option<&claude_request_identity::ScanEvidence<'_>>,
+    index: &ScanIndex,
     evidence_rows: ClaudeEvidenceRows<'_>,
 ) -> ClaudeUsageAuthorityDisposition {
     apply_claude_reported_usage_with_index_and_rows(
@@ -136,7 +97,6 @@ pub(crate) fn apply_claude_reported_usage_to_scan_with_rows(
         api_report,
         trace_report,
         index,
-        identity,
         evidence_rows,
     )
 }
@@ -145,28 +105,9 @@ fn apply_claude_reported_usage_with_index_and_rows(
     snapshots: &mut [SnapshotItem],
     api_report: &crate::claude_local_otel::ClaudeLocalOtelLoadReport,
     trace_report: &crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
-    index: &mut ScanIndex,
-    identity: Option<&claude_request_identity::ScanEvidence<'_>>,
+    index: &ScanIndex,
     evidence_rows: ClaudeEvidenceRows<'_>,
 ) -> ClaudeUsageAuthorityDisposition {
-    let reports_healthy = api_report.health.is_complete() && trace_report.is_complete();
-    // The canonical ownership reducer validates semantic evidence too (row
-    // fingerprints/revisions/clocks and paired clients), beyond file health.
-    // No evidence is healthy: the reducer returns Some(empty), not a refusal.
-    let whole_ownership;
-    let ownership = match evidence_rows {
-        _ if !reports_healthy => None,
-        ClaudeEvidenceRows::Whole(_) => {
-            whole_ownership = classify_claude_legacy_request_owners(
-                api_report.evidence.iter(),
-                &trace_report.evidence,
-            );
-            Some(whole_ownership.as_ref().map_err(|refusal| *refusal))
-        }
-        ClaudeEvidenceRows::Streamed(cross) => Some(cross.legacy_request_owners.verdict()),
-    };
-    let legacy_request_owners = ownership.and_then(Result::ok);
-
     // Only FE-published sealed prefixes are excluded. Ordinary
     // EOF-recomposed Tail/Unchanged bodies keep positive proof/posture behavior.
     // Request-census tail records used directly, without a complete current
@@ -184,8 +125,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
     // to its own index entry at the record's revision, including an ordinary
     // unverified Tail read, so an idle member outside this batch keeps its
     // family's posture. The record must still be complete and current, and
-    // its fingerprint must match. Usage rebuild, demotion holds and cache
-    // rows keep the in-batch rule.
+    // its fingerprint must match. Cache rows keep the in-batch rule.
     let census_roots = |own_entry: bool| {
         index
             .claude_request_census
@@ -238,86 +178,11 @@ fn apply_claude_reported_usage_with_index_and_rows(
         prefix_excluded_bodies,
     );
     drop(uncertified_revisions);
-    // A reconstructed family is read only for this call's items (rebuild and
-    // posture below); the witness retain already keeps every earlier root.
-    let item_roots = snapshots
-        .iter()
-        .map(claude_snapshot_family_root)
-        .collect::<BTreeSet<_>>();
-    let witness_roots_before = index
-        .claude_usage_family_witnesses
-        .keys()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let witness_fingerprints_before = index
-        .claude_usage_family_witnesses
-        .iter()
-        .map(|(root_session_id, witness)| {
-            (
-                root_session_id.clone(),
-                claude_usage_family_witness_fingerprint(witness),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    // A witnessed family is rebuilt from the reports; nothing new is proven.
-    let reconstructed = if reports_healthy {
-        index
-            .claude_usage_family_witnesses
-            .iter()
-            .filter(|(root_session_id, _)| {
-                item_roots.contains(*root_session_id)
-                    && !uncertified_roots.contains(*root_session_id)
-            })
-            .filter_map(|(root_session_id, witness)| {
-                reconstruct_claude_usage_family(
-                    root_session_id,
-                    witness,
-                    api_report,
-                    trace_report,
-                    legacy_request_owners,
-                )
-                .map(|family| (root_session_id.clone(), family))
-            })
-            .collect::<BTreeMap<_, _>>()
-    } else {
-        BTreeMap::new()
-    };
-
-    let mut request_groupings = BTreeMap::new();
     for item in snapshots.iter_mut() {
-        // "None owners" for v1 bodies: an `e2` body never
-        // reaches the legacy fork-prefix exclusion. Its copies are removed
-        // once, by the `e2` copy rule.
-        if item.claude_money.is_some() {
-            continue;
-        }
-        item.usage_accounting_contract = None;
-        let root_session_id = claude_snapshot_family_root(item);
-        let Some(family) = reconstructed.get(&root_session_id) else {
-            continue;
-        };
-        let Some((rows, excluded_request_hashes)) = claude_reported_usage_inputs(item, family)
-        else {
-            continue;
-        };
-        // The rebuild mirrors each of its rows into the grouping, so groups
-        // are bounded by the rows it builds, never by the request count.
-        let mut sink = identity.and_then(|evidence| {
-            claude_request_identity::RequestSink::for_item(evidence, item, usize::MAX)
-                .map(|sink| sink.excluding(item, &excluded_request_hashes))
-        });
-        if rebuild_claude_reported_usage(item, rows, &excluded_request_hashes, sink.as_mut()) {
-            if let Some(sink) = sink {
-                request_groupings.insert(item.source_session_id.clone(), sink.finish());
-            }
-            item.usage_accounting_contract =
-                Some("session_exclusive_reported_usage:v1".to_string());
-            crate::local_resource_diagnostics::stored_proof::placement();
-            item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, item);
+        if item.claude_money.is_none() {
+            item.usage_accounting_contract = None;
         }
     }
-    // The rebuild above was the only reader of the cloned family rows.
-    drop(reconstructed);
 
     // Every certified item keeps its own-only scalars by the file birth rule.
     // Loaded telemetry only vetoes them.
@@ -396,188 +261,16 @@ fn apply_claude_reported_usage_with_index_and_rows(
     note_claude_reemission_stop(&context_file_birth, file_birth_tripwire.over_bound_roots());
 
     let mut disposition = ClaudeUsageAuthorityDisposition {
-        request_groupings,
         #[cfg(test)]
         posture_admissions,
         context_file_birth,
         ..ClaudeUsageAuthorityDisposition::default()
     };
-    let mut demoting_members_by_root = BTreeMap::<String, BTreeSet<String>>::new();
     for item in snapshots.iter() {
-        let root_session_id = claude_snapshot_family_root(item);
-        let contractless = item.usage_accounting_contract.as_deref()
-            != Some("session_exclusive_reported_usage:v1");
-        if contractless {
-            disposition
-                .context_file_birth
-                .record_contractless(item, witness_roots_before.contains(&root_session_id));
-        }
-        // `e2` (gate on): a request-owned body replaces the family's exclusive
-        // reported body as a contract of its own (its literal is installed by
-        // `e2::finish_page` after this fold), so it is not a demotion. Account,
-        // security and `e2` twin holds are separate and still apply.
-        let request_owned = item.claude_money.is_some();
-        if witness_roots_before.contains(&root_session_id) && contractless && !request_owned {
-            demoting_members_by_root
-                .entry(root_session_id)
-                .or_default()
-                .insert(item.source_session_id.clone());
-            if disposition
-                .quarantined_source_session_ids
-                .insert(item.source_session_id.clone())
-            {
-                // The demotion hold stays; its sessions upload no
-                // scalars this pass whatever their basis. Counted locally.
-                disposition
-                    .context_file_birth
-                    .demotion_quarantined_session_count += 1;
-                crate::local_resource_diagnostics::stored_proof::holds(1);
-            }
-        }
-    }
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
-    for root_session_id in demoting_members_by_root.keys() {
-        let correction_failed = index
-            .claude_usage_authority_quarantine
-            .get(root_session_id)
-            .is_some_and(|record| record.proof_correction.is_some());
-        let current_witness = index.claude_usage_family_witnesses.get(root_session_id);
-        let proven_witness_fingerprint = current_witness
-            .map(claude_usage_family_witness_fingerprint)
-            .or_else(|| witness_fingerprints_before.get(root_session_id).cloned());
-        let Some(proven_witness_fingerprint) = proven_witness_fingerprint.as_ref() else {
-            continue;
-        };
-        // A prior digest cannot bind a new record without its witness. Count
-        // it and keep the page's demotion hold; the family stays unproven
-        // residue.
-        if current_witness.is_none() {
-            count_claude_authority_unwitnessed_demotion();
-            continue;
-        }
-        let mut member_source_file_fingerprints = index
-            .files
-            .iter()
-            .filter_map(|(index_key, entry)| {
-                let (root, member) = claude_index_path_family_member(Path::new(index_key))?;
-                (root == *root_session_id && !entry.source_file_fingerprint.is_empty())
-                    .then(|| (member, entry.source_file_fingerprint.clone()))
-            })
-            .collect::<BTreeMap<_, _>>();
-        for item in snapshots
-            .iter()
-            .filter(|item| claude_snapshot_family_root(item) == *root_session_id)
+        if item.usage_accounting_contract.as_deref() != Some("session_exclusive_reported_usage:v1")
         {
-            // File-backed Claude snapshots always have a source fingerprint.
-            // The body fingerprint is a fail-closed fallback for a malformed
-            // legacy entry: it deliberately cannot match the next file
-            // candidate, which makes that family reparse every pass instead
-            // of silently settling a held revision without durable retry
-            // state.
-            let revision_fingerprint = item
-                .source_file_fingerprint
-                .as_ref()
-                .unwrap_or(&item.snapshot_fingerprint);
-            member_source_file_fingerprints
-                .insert(item.source_session_id.clone(), revision_fingerprint.clone());
+            disposition.context_file_birth.record_contractless(item);
         }
-        let existing = index.claude_usage_authority_quarantine.get(root_session_id);
-        let same_binding = existing.is_some_and(|existing| {
-            claude_usage_authority_deadline_is_bounded(existing)
-                && existing.proven_witness_fingerprint == *proven_witness_fingerprint
-                && existing.member_source_file_fingerprints == member_source_file_fingerprints
-        });
-        let retain_existing = existing.is_some_and(|existing| {
-            !correction_failed
-                && same_binding
-                && (existing.disposition
-                    == ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal
-                    && !claude_terminal_predates_e2(existing)
-                    || existing.retry_after_unix_seconds > now)
-        });
-        if !retain_existing {
-            let failed_reconstruction_count = existing
-                .map(|existing| existing.failed_reconstruction_count.saturating_add(1))
-                .unwrap_or_else(initial_claude_usage_authority_failure_count)
-                .min(MAX_CLAUDE_USAGE_AUTHORITY_FAILURES);
-            let disposition = if failed_reconstruction_count == MAX_CLAUDE_USAGE_AUTHORITY_FAILURES
-            {
-                ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal
-            } else {
-                ClaudeUsageAuthorityQuarantineDisposition::RetryPending
-            };
-            let retry_after_unix_seconds = if correction_failed {
-                existing
-                    .expect("correction record exists")
-                    .retry_after_unix_seconds
-            } else {
-                claude_usage_authority_retry_deadline(root_session_id, proven_witness_fingerprint)
-            };
-            index.claude_usage_authority_quarantine.insert(
-                root_session_id.clone(),
-                ClaudeUsageAuthorityQuarantineRecord {
-                    proof_correction: None,
-                    contract: CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION.to_string(),
-                    proven_witness_fingerprint: proven_witness_fingerprint.clone(),
-                    member_source_file_fingerprints,
-                    failed_reconstruction_count,
-                    disposition,
-                    retry_after_unix_seconds,
-                },
-            );
-        }
-    }
-
-    // `e2` (gate on): a request-owned body settles its family's authority like
-    // a reported one (it is not a demotion, above), so a legacy record
-    // clears on the family's first `e2` page, never staying red.
-    let current_authority_by_root = snapshots.iter().fold(
-        BTreeMap::<String, BTreeMap<String, bool>>::new(),
-        |mut by_root, item| {
-            by_root
-                .entry(claude_snapshot_family_root(item))
-                .or_default()
-                .insert(
-                    item.source_session_id.clone(),
-                    item.usage_accounting_contract.as_deref()
-                        == Some("session_exclusive_reported_usage:v1")
-                        || item.claude_money.is_some(),
-                );
-            by_root
-        },
-    );
-    let resolved_quarantines = index
-        .claude_usage_authority_quarantine
-        .iter()
-        .filter(|(root_session_id, record)| {
-            if demoting_members_by_root.contains_key(*root_session_id)
-                // Only exact durable body settlement may drain a correction grant.
-                || record.proof_correction.is_some()
-            {
-                return false;
-            }
-            let Some(witness) = index.claude_usage_family_witnesses.get(*root_session_id) else {
-                return false;
-            };
-            let empty_members = confirmed_empty_claude_family_members(index, root_session_id);
-            let current = current_authority_by_root
-                .get(*root_session_id)
-                .cloned()
-                .unwrap_or_default();
-            witness.member_request_id_fingerprints.keys().all(|member| {
-                empty_members.contains(member) || current.get(member).copied() == Some(true)
-            })
-        })
-        .map(|(root_session_id, _)| root_session_id.clone())
-        .collect::<BTreeSet<_>>();
-    for root_session_id in resolved_quarantines {
-        index
-            .claude_usage_authority_quarantine
-            .remove(&root_session_id);
     }
     disposition
 }
@@ -685,36 +378,22 @@ fn claude_request_counts(
         previous = Some(request);
     }
     // A pre-birth response outside the cache window can still be billed
-    // when no earlier holder proved a copy. Never send a partial size list.
+    // when no earlier holder proved a copy. An advisor part is billed under its
+    // own model and prompt, which no cell holds. Never send a partial size list.
+    let counted = || {
+        item.claude_usage_occurrences.values().filter(|occurrence| {
+            !fold.is_skipped(occurrence.sequence) && !occurrence.usage.is_zero()
+        })
+    };
     let sizes = (complete
-        && rows.len()
-            == item
-                .claude_usage_occurrences
-                .values()
-                .filter(|occurrence| {
-                    !fold.is_skipped(occurrence.sequence) && !occurrence.usage.is_zero()
-                })
-                .count())
+        && rows.len() == counted().count()
+        && counted().all(|occurrence| occurrence.advisor.is_empty()))
     .then(|| ContextSizeCounts::new(&rows, busts))
     .flatten();
     Some((
         CachePauseCounts::new(complete, item.claude_subagent_builtin, &rows),
         sizes,
     ))
-}
-
-fn confirmed_empty_claude_family_members(
-    index: &ScanIndex,
-    root_session_id: &str,
-) -> BTreeSet<String> {
-    index
-        .confirmed_empty_files
-        .iter()
-        .filter_map(|index_key| {
-            let (root, member) = claude_index_path_family_member(Path::new(index_key))?;
-            (root == root_session_id).then_some(member)
-        })
-        .collect()
 }
 
 pub(in crate::snapshots) fn claude_snapshot_family_root(item: &SnapshotItem) -> String {

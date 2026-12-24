@@ -14,7 +14,9 @@ file-system hint / periodic listing → select file → read new bytes from save
 
 - **Discovery.** The recursive watcher (`snapshot_watcher.rs`) turns file-system events into
   hints. File-system events are advisory and can be missed, so a periodic listing that compares
-  size, modification time and file identity remains the safety net (`snapshot_roots.rs`). A file
+  size, modification time and file identity remains the safety net (`snapshot_roots.rs`). On macOS
+  the open-file limit bounds how many folders one process can watch. The service raises the limit
+  at start; if the watcher is still refused, listings and the scan cadence carry on without it. A file
   whose length grew past its saved size is never dropped from discovery because of its age. A file
   never read, last modified more than 60 days before the walk, is not read for the first time;
   a file already read, owed or queued keeps the walk's window.
@@ -110,7 +112,7 @@ file-system hint / periodic listing → select file → read new bytes from save
   during build and 40 MiB while held. The main process has at most two meters
   (sync lane and continuation worker). The locked composition worker has at most one,
   built lazily for owned Codex text with window counting enabled. Claude text uses the
-  same slot for its word memory (1 MiB): whichever counter is built is dropped before the
+  same slot for its word memory (1.1 MiB): whichever counter is built is dropped before the
   other is made. In the composition worker only, one pass counter may stay built, but not
   lent, through that pass's saves and uploads; it is dropped when the pass ends, also on an
   error or unwind, and is never stored. Each synchronous
@@ -359,7 +361,8 @@ silent, and the schema version changes with any counting rule.
 owned Claude Code requests as the pause list. It requires complete coverage of billed
 transcript replies. Each reply contributes once at its largest single prompt, with its
 billed prefix, reads, writes by lifetime and output summed by hour, model, price bucket
-and 100K-token band. Unknown sizes have no band. Codex requires a single file with
+and 100K-token band. Unknown sizes have no band. A counted reply with an advisor part
+omits the member: those tokens are billed under another model and prompt. Codex requires a single file with
 one unique timed slot per fully admitted native request, no pending or published UI
 fallback, one emitted model and price bucket per hour and exact agreement with each
 hour's usage. Its prompt includes cached tokens and the billing column implies no
@@ -560,6 +563,24 @@ unfamiliar model index in an open start fact as unsupported.
 The originator must be `codex_exec` or `Codex Desktop`. A Desktop start needs
 a logged System copy. Tested `codex_exec` versions may fall back to the
 System text in session metadata.
+
+## Claude entrypoint inheritance
+
+The first owned row with an entrypoint supplies both the raw launcher and
+any affirmative `entrypointInherited` evidence. Copied fork history cannot
+set either. An inherited launcher supplies no surface or execution mode.
+Other signals such as the background marker still apply. Account placement
+continues to use the raw entrypoint.
+
+Claude stores affirmative evidence as session fact kind 7, version 1. The
+tag alone records presence. Shared positional heads keep their layout.
+An older head has no observation, even if later rows carry the flag. An
+older daemon holds files with the unfamiliar fact until upgraded.
+
+Only a live `entrypoint_inherited_supported: true` hint permits
+`origin.entrypoint_inherited: true` in an upload. This qualifies the raw
+origin independently of optional attribution facts. The upload filter
+removes unsupported evidence before final hashing on each pass.
 
 ## T3 Code sender evidence
 
@@ -929,8 +950,9 @@ Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
 A later verification failure leaves those writes counted. For each ordinary
 shard save the estimate includes only `counts_shared_uncompressed`, the
-JSON length of its nonempty counts arrays. For each masking or consent
-rewrite it includes only the packed shard size in `session_shards`. It also
+JSON length of its nonempty counts arrays. For each sender settlement,
+masking or consent rewrite it includes only the packed shard size in
+`session_shards`. It also
 includes `receipts_uncompressed` (the JSON in the acknowledgement's windows
 map), plus install and clock file lengths. `frozen_uncompressed` stays zero
 because projected pieces live only in memory. Shared zstd frames have no
@@ -965,9 +987,50 @@ Each key also gets its tokens by how the provider charged them: cache read,
 cache write (1 hour), cache write (5 minutes), input and output. An open
 window keeps the order of what its prompt holds (`context_counter/order.rs`):
 a list of key and tokens, appended where tokens are placed and deleted with
-the window. Each request with a usage record is walked from the front of
+the window. Each admitted request is walked from the front of
 that order, in the order a provider charges a prompt, so for one request the
-keys of a type add up to the record's number. Nothing is kept per request.
+keys of a type add up to the record's number. One charge waits on the
+window until the next request, a compaction or settlement. At the end of a
+pass a finished reply with an item or only thinking can settle immediately.
+Usage lines of a pending reply can raise its numbers. They are compared in
+the order of their own times, as the cost reader compares them: a lower line
+written again at the charge's time or before it changes nothing. A decrease
+at a later time, a higher line dated before the charge, or two lines of one
+time that disagree cancel the charge. Without both times the written order
+decides. Only the charge's latest numbers and time are kept, so a line is
+compared with those alone and not with every earlier line, as the cost reader
+compares it. A cancelled charge stays cancelled, and a line read after the
+charge has landed changes nothing. The line with the latest time supplies
+the day. Ordinary counts still
+use the original request day and include requests declined for type totals.
+
+Claude Code uses the cost reader's reply key and usage fields. Each file
+keeps the last charged key's hash and the newest charged usage time. Another
+key needs a later time at or after file birth. The ordinary copy allowance
+of one minute does not apply. A reply dated before file birth is charged
+by the file it was copied from. If that file is gone before counting,
+the day's type totals can fall below cost. If two folders store the same
+session under the same name, replies written after the later file's
+creation can count twice, once in each file. The pass log's
+`replies_before_birth` counts only declined replies dated within 60 seconds
+before file creation because the reader treats older lines as copies.
+`reply_lines_older_than_file` counts those older reply lines as a pass
+reads them: lines, not replies, so it is high at a file's first read.
+The replay age check remains a diagnostic and guards the first charge.
+A record summing several prompts cannot supply one order.
+
+Codex uses native records and the thread counter
+intervals from the cost reader. The file retains the current interval,
+open turn, highest closed UUIDv7 turn id and last closed id of any other
+kind. A new UUIDv7 id must exceed the saved one. Other ids are checked
+for an exact reopen. A mid-file read can begin inside a turn. Counting
+from byte zero requires a turn start. In that case, Codex state first
+created mid-turn starts closed, so the rest of that turn gets no type
+totals.
+A restatement, partial overlap or out-of-turn record gets no charge.
+Declined requests leave the order alone. If their ordinary measurements
+put growth out of step with the order, missing growth goes to `not_placed`.
+A compaction size can add ordinary unplaced growth without a type charge.
 When a prompt gets smaller and nothing says what left, the part the request
 read from the cache keeps its keys and the rest goes to the key `not_placed`,
 as does growth no item explains. Output is credited once to its own request:
@@ -979,19 +1042,21 @@ needs.
 The rules above carry a number (`TYPE_RULES`), raised whenever a change
 moves a token between keys or types. A day keeps the number its requests
 were counted under, and zero when they differ or a build without these
-rules counted one; a window keeps the number its order was built under. A
-day or window under another number is not counted by type: a window another
-build measured first, older or newer, keeps no order or number and adds no
-totals until it is compacted, and every day it credits is marked zero. Known
-limits: two items that enter on one request can share a cache boundary in
-either order, and output a pass credited to what a reply wrote is not moved
-to thinking if the thinking count arrives in a later pass.
+rules counted one. A window records the number at its first request because
+a charge can arrive before the ordinary prompt size. An open window with
+missing or different rules drops its order, number and waiting charge.
+Until compaction it adds no type totals and marks every day it credits zero.
+Rules 2 use the request checks above. Two items entering on the same request can
+share a cache boundary in either order. Claude Code's string stop reason
+marks a finished reply. A later replay cannot revise a settled charge.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
 one through this build's rule number selects columns for the entire pass.
 Otherwise the original body stays byte for byte the same, with no `names`
 and only rows with nonzero ordinary counts, 16 cells plus images when nonzero.
+Shared cases and by-row bodies keep `counting_version` 1, while a by-column
+body carries the rule number of its typed days (`TYPE_RULES`, currently 2).
 
 Each table by column is `[row count, column, ...]`. Equal cells share one
 value, other columns list one cell per row and an empty table is `[0]`.
@@ -999,16 +1064,119 @@ Pieces are split and packed with text inline. At assembly the sender
 replaces text cells with positions in one `names` list per body.
 Item tables always include exact tokens and images, giving 17 columns.
 Days counted under this build's rules have 22, adding the five totals
-in the order above. After masking and merging, rows join on window start,
-key and model. Either set of counts can keep a row, including `not_placed`
+in the order above. A day with requests, none of them unmeasured,
+and no credited token of any type is sent with 17 and without `wake_ups`
+or a start table, because a zero would read as a count. After masking
+and merging, rows join on window start, key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
+A reply crossing midnight can leave only type totals on its last day.
+Layouts that omit those totals skip the empty unit. A later hint can
+release it if the day was counted under this build's rules.
 
-Only a day due to send 22 columns waits for its open reply to settle, and
-for two days at most: then it is sent short of the output no item took.
+A nonempty day with 22 columns can also carry `wake_ups` on piece zero.
+Each row groups requests by reason and checked model. It counts requests
+whose last accepted usage time is more than one hour after the previous
+charged request in this file and sums their four input counts. The same
+charge supplies the item totals and these counts when it lands. The first
+request sets the clock. A compaction keeps it and any arrivals waiting
+for the next request. Old saves without the clock, a dropped window or an
+uncertain interval leave the affected day's field absent. A lost interval
+affects the day of the next charged request, so an earlier day with no
+more charges keeps its count. A measured day without a long pause sends `[0]`.
+Claude Code uses explicit human and peer markers and command completion
+notices. Several distinct arrivals count once under `several`. With no
+proven arrival the reason is `unknown`, including every Codex request.
+
+For Codex days with 22-column rows, the first piece also carries
+`start_parts`, with `[0]` when no start could be divided. If the table
+would exceed the piece size limit, or would leave the first piece without
+a row, the sender omits it and keeps the openings whole. The receiver takes
+the table only beside rows of its own piece. Claude Code always sends whole
+openings without this table.
+
+A server's name in that table is one label, or the two labels its first
+double underscore or its slash separates (`codex_apps__github` is sent as
+`codex_apps/github`). A name of any other form goes unsent, because a name
+the receiver refuses costs the whole unit. The names each kind can carry are
+listed in `fixtures/context_counter/start_part_names.json`, which a test
+here and the receiver's own name rule are both held to; each side pins the
+file's SHA-256.
+
+A tool, server, agent or skill name the name rule refuses goes unsent: its
+tokens stay under the general label, or its start part under no name. Each
+such use adds one to `names_refused` on the source's
+`context_composition_v2_metrics` line, or to `server_names_ambiguous` when
+the reason is a server whose own name holds a double underscore (the tools
+of such a connector go by the general label today). The counts are per pass
+and are neither saved nor sent.
+
+When a shard is visited, a file idle for more than two days, with no
+pending or current read, settles its last reply, lengths and calls. Its
+window and prompt order stay available until more than fourteen idle
+days have passed. A quiet shard keeps its windows until it is loaded, so
+fourteen days is when a window may go, not when it goes. A session resumed
+after up to fourteen idle days continues the same window, so ordinary
+counts also grow where counting previously stopped until the next
+compaction. If only settled keys remain, they share growth equally. A restart that skips bytes drops the window
+immediately. Neither settlement nor closing reads the transcript.
+
+Only a day counted under this build's rules waits for its open reply to
+settle, whichever width it would be sent in.
+For a pending charge on day D, the sender holds the day through server
+day D+2 in UTC. From D+3 it tries to settle the counts in an already
+selected checkpoint, even on a late first visit or after a recent touch.
+This uses the same settlement as an idle read and leaves the window and
+repair data intact. Before posting, the sender verifies and publishes the
+replacement shards together with any masking changes under the account
+and label fence.
+
+If a save or verification fails after settlement starts, the sender
+prepares the scope once more from disk with settlement disabled. This
+second preparation holds only days with a still-pending charge through
+D+5. From D+6 those days can go out with the charge still pending.
+Other days follow the usual delivery rules. If preparation fails again,
+the sender skips the scope for this pass. An account or label fence
+failure stops publication and delivery for that scope.
+
+Settlement needs a matching, caught-up pin and checkpoint. A file selected
+for reading, awaiting repair or restart, quarantined or with a failed read
+normally sends its day after the two-day hold with the charge still pending.
+A later visit to the shard by the reader can still settle an idle
+quarantined file. The reader skips a pending charge with unread data,
+a failed read this pass or a pending repair or restart.
+`charge_left_waiting` counts a typed day once when the sender saves
+acceptance of all its pieces with the charge still pending. Later
+settlement can send a revised day.
+`charge_days_held` counts the days a pass held past the two-day hold
+because the save of a settled charge failed. It counts per pass, so a day
+held on three passes counts three times.
+
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an
 invalid answer the same build retries only when the layout changes.
+A unit answered `not_applied` stays owed and is sent again on the next pass
+while the other units in the body keep their answers. Resending has an end:
+after three such answers in a row the build leaves the unit as it leaves an
+invalid one. An accepted answer clears the count.
+
+The Codex reader weighs owned input items from the outer header or a
+verified replacement history until the first measured request. A file's
+count record keeps the pending weights, checked labels and local digests
+for matching base instructions and the preceding usage record across reads.
+A complete start that fits the measurement keeps ordered end positions once
+per window. Its first drained tally fixes its day after the receipt floor.
+Closing a window drops pending evidence. Places remain while that window
+is open or a retained day still names it. Label withdrawal masks names in
+both pending and fitted parts.
+
+Dividing happens on a unit's sums when its rows are made for sending
+(`window_start/unit.rs`). Each start's `opening` row becomes one row per
+group (`start_*` for a file's first window, `restart_*` after a compaction)
+and `by_you` for a first typed message, and the parts of a group add up to
+its row for each token type. If evidence is incomplete, any weight is
+unknown or zero, or the total differs from the measurement by 10% or more,
+the start keeps its one `opening` row and sends no parts.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
@@ -1032,9 +1200,11 @@ opening is never divided, so neither needs a count and no share changes.
 Text over the bound, and what a read still holds when it returns, is counted
 at once: held text is never saved. The rule for what is a row lives only in
 `split`. While counting, the lent slot holds the counts of up to 32K words
-and texts between words (1 MiB), for one pass. Longer words, and any that
-find no free place, are counted each time. A 2 MiB block that needs Unicode
-normalization can take up to 30 MiB of scratch until its count ends.
+and texts between words (1 MiB), and of up to 8K sections of 64 bytes or more
+(128 KiB, by length and a hash seeded anew each pass, no text), for one pass.
+A section ends after a line break that an ASCII letter follows. Longer words,
+and any that find no free place, are counted each time. A 2 MiB block that needs
+Unicode normalization can take up to 30 MiB of scratch until its count ends.
 
 Each product keeps the last confirmed counting settings in its composition
 install record. Logout advances a destination-wide erase boundary through

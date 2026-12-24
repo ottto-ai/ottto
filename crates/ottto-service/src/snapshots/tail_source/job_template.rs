@@ -38,11 +38,12 @@ pub(in crate::snapshots) fn seed_full_job_template(
     if let Some(head) = &head {
         let mut prelude = None;
         if !head.metadata_only
-            && let Err(error) = load::check_fact_tags(index, &key, head, |page, bytes| {
-                if page == Fact::CodexPrelude as u64 {
-                    prelude = Some(bytes);
-                }
-            })
+            && let Err(error) =
+                load::check_fact_tags(acc.source, index, &key, head, |page, bytes| {
+                    if page == Fact::CodexPrelude as u64 {
+                        prelude = Some(bytes);
+                    }
+                })
             && error.downcast_ref::<state_v2::Hold>() == Some(&state_v2::Hold::Future)
         {
             load::count_newer_build(acc.source, "fact");

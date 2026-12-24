@@ -105,14 +105,12 @@ pub fn spawn_local_snapshot_sync(daemon: LocalDaemon) -> Result<()> {
                         crate::snapshot_watcher::request_listing_all(
                             crate::snapshot_watcher::ListingTrigger::Watcher,
                         );
-                        watcher = crate::snapshot_watcher::watch_snapshot_roots(roots)
-                            .inspect_err(|error| {
-                                eprintln!(
-                                    "local snapshot sync: filesystem watch re-create failed: {}",
-                                    safe_error(error)
-                                );
-                            })
-                            .ok();
+                        if let Err(error) = crate::snapshot_watcher::replace(&mut watcher, roots) {
+                            eprintln!(
+                                "local snapshot sync: filesystem watch re-create failed: {}",
+                                safe_error(&error)
+                            );
+                        }
                     }
                 }
                 // The walk gate idles only roots a live, current watcher hints.
@@ -911,6 +909,16 @@ pub(crate) fn enabled_snapshot_sources_in(
         .filter(|source| source_granted(device, *source))
         .filter(|source| source_marker(support_dir, *source).is_none())
         .collect()
+}
+
+/// Whether `source` may send now. An upload that runs long asks right before
+/// each request, so a pause stops it there and not only at its next pass.
+pub(crate) fn snapshot_source_on(
+    device: &LocalDeviceBinding,
+    support_dir: &Path,
+    source: SnapshotSource,
+) -> bool {
+    enabled_snapshot_sources_in(device, support_dir).contains(&source)
 }
 
 pub(super) fn source_granted(device: &LocalDeviceBinding, source: SnapshotSource) -> bool {

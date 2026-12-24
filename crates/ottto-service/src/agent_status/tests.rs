@@ -4918,6 +4918,9 @@ fn codex_probe_child_ends_by_drain_then_kill() {
 #[serial]
 fn codex_cloud_page_never_runs_beside_a_read_of_its_home() {
     use crate::cloud_sessions::CloudSessionRunner;
+    let runner = crate::cloud_sessions::CodexCloudCliRunner {
+        source_on: &|| true,
+    };
     let dir = crate::test_scratch::ScratchDir::new("codex-one-child-per-home");
     let events = dir.join("events");
     write_fake_codex_script(
@@ -4959,7 +4962,7 @@ fn codex_cloud_page_never_runs_beside_a_read_of_its_home() {
             assert!(Instant::now() < deadline, "the read's child started");
             std::thread::sleep(Duration::from_millis(10));
         }
-        crate::cloud_sessions::CodexCloudCliRunner
+        runner
             .list_page_bounded(None, 20, Duration::from_secs(10))
             .expect("cloud page");
         reader
@@ -4978,11 +4981,7 @@ fn codex_cloud_page_never_runs_beside_a_read_of_its_home() {
     // A page whose home stays busy past its deadline starts nothing.
     let _ = std::fs::remove_file(&events);
     let page = crate::agent_status::with_codex_home_read_lock(&cloud_home, || {
-        crate::cloud_sessions::CodexCloudCliRunner.list_page_bounded(
-            None,
-            20,
-            Duration::from_millis(300),
-        )
+        runner.list_page_bounded(None, 20, Duration::from_millis(300))
     });
     assert!(page.is_err(), "a busy home ends the page");
     assert!(!std::fs::read_to_string(&events)

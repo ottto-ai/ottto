@@ -182,7 +182,6 @@ impl Corpus {
             stats: Default::default(),
             delivered: None,
             upload_policy: SnapshotUploadPolicy::default(),
-            cutoff_candidates: Vec::new(),
         }
     }
 
@@ -220,9 +219,6 @@ struct Page {
     delivered: Option<BTreeMap<String, String>>,
     /// What this pass's upload filter keeps.
     upload_policy: SnapshotUploadPolicy,
-    /// The claim cutoff's Claude corrections, captured where the cutoff
-    /// applies; finish settles them.
-    cutoff_candidates: Vec<crate::snapshots::ClaudeCutoffCorrectionCandidate>,
 }
 impl Page {
     fn enrich(&mut self, corpus: &Corpus) -> crate::snapshots::ClaudeUsageAuthorityDisposition {
@@ -235,13 +231,14 @@ impl Page {
         corpus: &Corpus,
         accepted: Option<&mut crate::snapshots::claude_request_identity::AcceptedBuckets>,
     ) -> crate::snapshots::ClaudeUsageAuthorityDisposition {
-        self.enrich_with_budget(corpus, accepted, Default::default())
+        self.enrich_with_budget(corpus, accepted, Default::default(), false)
     }
     fn enrich_with_budget(
         &mut self,
         corpus: &Corpus,
         mut accepted: Option<&mut crate::snapshots::claude_request_identity::AcceptedBuckets>,
         wire_budget: crate::snapshots::claude_request_identity::WireBudget<'_>,
+        entrypoint_inherited_supported: bool,
     ) -> crate::snapshots::ClaudeUsageAuthorityDisposition {
         // The streamed-evidence arm: the same enrichment, keeping every root's
         // rows, first (taking the check so it does not recurse). It only
@@ -258,7 +255,12 @@ impl Page {
                     let mut accepted = accepted.as_deref().cloned();
                     seam.with(|on| on.set(true));
                     let reads = api_reads(|| {
-                        page.enrich_with_budget(corpus, accepted.as_mut(), wire_budget);
+                        page.enrich_with_budget(
+                            corpus,
+                            accepted.as_mut(),
+                            wire_budget,
+                            entrypoint_inherited_supported,
+                        );
                     });
                     seam.with(|on| on.set(false));
                     (page, accepted, reads)
@@ -270,7 +272,7 @@ impl Page {
         let one = checks.map(|_| reference(&crate::snapshot_sync::ONE_EVIDENCE_CHUNK));
         let before = crate::claude_local_otel::evidence_read_counts_for_test().0;
         let chunks_before = crate::snapshot_sync::evidence_chunks_for_test();
-        let ((mut disposition, _, stats), released) =
+        let ((mut disposition, stats), released) =
             e2::pipeline_test_observer::capture_released(|| {
                 apply_claude_local_evidence_to_scan_with_ledger_and_budget(
                     &corpus.support,
@@ -297,18 +299,16 @@ impl Page {
             &disposition.mixed_uploads,
         );
         disposition.defer_sessions(deferred);
-        crate::snapshots::apply_upload_policy(
+        crate::upload_policy::apply_upload_policy_with_capabilities(
             SnapshotSource::ClaudeCode,
             &mut self.scan.snapshots,
             self.upload_policy,
+            false,
+            false,
+            entrypoint_inherited_supported,
         );
         let backfill = crate::backfill::load_backfill_state(&corpus.support);
-        (_, self.cutoff_candidates) = apply_backfill_cutoff_with_claude_corrections(
-            &mut self.scan,
-            &self.index,
-            &disposition,
-            &backfill,
-        );
+        apply_backfill_cutoff(&mut self.scan.snapshots, &backfill);
         self.disposition = disposition.clone();
         if let (
             Some(mut checks),
@@ -806,7 +806,6 @@ fn twin(p: &Page) -> Page {
         // A twin is an undelivered copy: only `ready`'s original earns receipts.
         delivered: None,
         upload_policy: p.upload_policy,
-        cutoff_candidates: Vec::new(),
     }
 }
 fn api(request: &str, tokens: u64, cost: u64) -> crate::claude_local_otel::ClaudeLocalOtelEvidence {
@@ -1720,6 +1719,7 @@ fn e2_pipeline_twin_tool_merge_never_holds_a_fitting_body() {
                 max_item_bytes: own_bytes + (merged_bytes - own_bytes) / 2,
                 reservation: None,
             },
+            false,
         );
         assert!(
             page.disposition.request_owned_hold_reasons.is_empty(),
@@ -2596,7 +2596,6 @@ fn retry_case(conflict: bool) {
             || Ok(()),
             Some(crate::snapshots::UnsettledUploadCause::UploadError),
             None,
-            Default::default(),
         )
         .unwrap();
         let prior = ScanIndex::load(&index_path).unwrap();
@@ -4767,6 +4766,7 @@ mod state_v2_money_tests {
     include!("state_v2_money_tests.rs");
 }
 
+mod e2_pipeline_advisor_twin_tests;
 mod evidence_chunk_tests;
 
 #[cfg(unix)]
@@ -6512,21 +6512,7 @@ fn settle_answering(
     );
     let mut settled = settle_completed_upload(page.index, committed, progress, &holds);
     settle_index_after_upload(&mut settled.index, committed, progress);
-    // The production order after save selection, with the claim cutoff's
-    // corrections.
-    finish_selected_settlement(
-        &mut settled.index,
-        SelectedSettlementInputs {
-            scan: &page.scan,
-            committed_index: committed,
-            progress,
-            candidates: &[],
-            cutoff_candidates: &page.cutoff_candidates,
-            transport_fully_settled: settled.fully_settled,
-            body_drains: Default::default(),
-            hold_release: None,
-        },
-    );
+    finish_selected_settlement(&mut settled.index, &page.scan, None);
     accept_upload_context_acks_for_test(
         &mut settled.index,
         &sent,

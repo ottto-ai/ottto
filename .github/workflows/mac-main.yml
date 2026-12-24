@@ -1,0 +1,205 @@
+name: Mac tests on main
+
+# The merge queue runs the macOS job only for changes to macOS code (ci.yml,
+# "macOS code changed"). Every other push to main gets the same job here, after
+# the merge, so nothing waits for a hosted Mac. A push the queue already tested
+# on a Mac starts no Mac again. Its last job, "Mac tests on main", is the
+# result to read: a try that got no Mac leaves the run itself red even when the
+# next try passed. Nothing is posted anywhere.
+on:
+  push:
+    branches:
+      - main
+  # For a commit from the middle of a merged group, which has no push run of its
+  # own: push a temporary branch that points at it and dispatch on that branch.
+  # The run always tests its own commit. A commit that has a run is run again
+  # with `gh run rerun <id>` (all jobs: the receipts belong to one attempt).
+  workflow_dispatch:
+
+concurrency:
+  group: mac-main-${{ github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Mac run needed
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Look for a Mac run of this commit
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA="$GITHUB_SHA"
+          # A dispatch can come from any branch; only main's commits count.
+          git fetch -q --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          git rev-list --first-parent refs/remotes/origin/main | grep -xF "$SHA" >/dev/null || {
+            echo "::error::$SHA is not on main's first-parent line"
+            exit 1
+          }
+          # Any doubt, a failed lookup included, runs the Mac.
+          if run_id="$(bash scripts/macos_release_source_check.sh mac-run "$SHA")"; then
+            echo "Run $run_id already passed the macOS tests on $SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The same steps and settings as the queue's "Rust contracts (macOS)" job
+  # (scripts/test_ci_mac_needed.py compares them). One standard hosted Mac. When
+  # GitHub has none to give, the job ends as "abandoned" after about 15 minutes
+  # and the next try starts. A test failure is never retried here.
+  mac-1:
+    name: Mac tests (try 1)
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    timeout-minutes: 70
+    runs-on: macos-15
+    env: &mac-env
+      OTTTO_REQUIRE_LAYOUT: "1"
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      OTTTO_CI_SELECTION: macos
+    steps: &mac-steps
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          persist-credentials: false
+
+      - name: Check macOS test selection
+        run: python3 scripts/ci_rust_coverage.py check-macos-selection
+
+      - name: Rust setup
+        uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+          cache-key: rust
+          cache-save: "false"
+          cache-bin: "false"
+
+      - name: macOS-native public surface checks
+        run: /bin/bash scripts/public_repo_surface_ci.sh --scope macos
+
+      - name: Runtime clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Connector clippy
+        run: cargo clippy --manifest-path crates/Cargo.toml --workspace --all-targets --locked -- -D warnings
+
+      - name: Runtime tests
+        run: >-
+          python3 scripts/ci_runtime_tests.py --threads 3 --serial-threads 1 --selection macos
+          --require-pass heap_layout_bound::sampled_scalar_buffer_tests::layout_gate_coverage_receipt
+          --no-fail-fast --retry-failed 1 --flaky-json flaky-tests.json
+          --receipt "$RUNNER_TEMP/rust-coverage/runtime.json"
+
+      - name: Upload flaky tests
+        if: ${{ !cancelled() && hashFiles('flaky-tests.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaky-tests-macos-main-${{ github.run_attempt }}
+          retention-days: 14
+          path: flaky-tests.json
+
+      - name: Discover Mac connector tests
+        run: python3 scripts/ci_rust_coverage.py connectors --list-only --receipt "$RUNNER_TEMP/rust-coverage/connectors.json"
+
+      - name: Upload Rust coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-coverage-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rust-coverage/*.json
+          if-no-files-found: error
+          retention-days: 3
+
+  mac-2:
+    name: Mac tests (try 2)
+    needs: [plan, mac-1]
+    if: ${{ always() && needs.mac-1.result == 'abandoned' }}
+    timeout-minutes: 70
+    runs-on: macos-15
+    env: *mac-env
+    steps: *mac-steps
+
+  mac-3:
+    name: Mac tests (try 3)
+    needs: [plan, mac-2]
+    if: ${{ always() && needs.mac-2.result == 'abandoned' }}
+    timeout-minutes: 70
+    runs-on: macos-15
+    env: *mac-env
+    steps: *mac-steps
+
+  mac-4:
+    name: Mac tests (try 4)
+    needs: [plan, mac-3]
+    if: ${{ always() && needs.mac-3.result == 'abandoned' }}
+    timeout-minutes: 70
+    runs-on: macos-15
+    env: *mac-env
+    steps: *mac-steps
+
+  verdict:
+    # The one result to read for a commit (macos_release_source_check.sh mac-run).
+    name: Mac tests on main
+    needs: [plan, mac-1, mac-2, mac-3, mac-4]
+    if: always()
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          persist-credentials: false
+
+      - name: Read the tries
+        id: state
+        env:
+          PLAN: ${{ needs.plan.result }}
+          RUN: ${{ needs.plan.outputs.run }}
+          TRIES: ${{ needs.mac-1.result }} ${{ needs.mac-2.result }} ${{ needs.mac-3.result }} ${{ needs.mac-4.result }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # one word per try
+          bash scripts/mac_main_state.sh "$PLAN" "${RUN:-unknown}" $TRIES
+
+      - name: Download the Mac receipt
+        if: steps.state.outputs.state == 'passed'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-coverage-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts/macos
+
+      - name: Compare with the queue's Ubuntu run
+        if: steps.state.outputs.state == 'passed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA="$GITHUB_SHA"
+          # Every test the Mac can run ran on one of the two platforms: the
+          # check "Rust contracts" makes when both run in the queue.
+          queue_run="$(bash scripts/macos_release_source_check.sh ci-run "$SHA")"
+          attempt="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$queue_run" --jq .run_attempt)"
+          gh run download "$queue_run" --repo "$GITHUB_REPOSITORY" \
+            --name "rust-coverage-ubuntu-$attempt" --dir "$RUNNER_TEMP/receipts/ubuntu"
+          python3 scripts/ci_rust_coverage.py verify --sha "$SHA" \
+            --mac "$RUNNER_TEMP/receipts/macos" --ubuntu "$RUNNER_TEMP/receipts/ubuntu"

@@ -255,12 +255,14 @@ longer than 255 characters, padded with whitespace or holding a control
 character is skipped and only counted locally. The task title
 and environment name are sent only while the same title and workspace-label
 settings that govern local session uploads allow them; every request names the
-settings it applied. It never reads `~/.codex/auth.json`, calls private
-provider endpoints, or uploads raw CLI JSON, summaries, URLs, diffs, worklogs,
-prompts, outputs, repository paths, environment ids, or cursors, and it never
-logs task ids or writes them to disk. The collector is isolated from local
-snapshot delivery: it has its own backoff, never writes upload receipts, and a
-cloud failure never delays a local upload.
+settings it applied. The Codex CLI handles sign-in. After the command
+the daemon may read `auth.json` in the CLI's Codex home to record a local
+account hash. For this listing the daemon never sends that credential to
+Ottto, calls private provider endpoints, or uploads raw CLI JSON, summaries,
+URLs, diffs, worklogs, prompts, outputs, repository paths, environment ids,
+or cursors. It never logs task ids or writes them to disk. The collector has
+its own backoff and never writes upload receipts. A cloud failure never delays
+a local upload.
 
 The collector uploads a task only when its facts or the applied settings
 changed since that task's last exact server acknowledgement (at most 200 tasks
@@ -362,8 +364,11 @@ can use it to confirm a task it already knows.
 Upload settings apply going forward. Turning a setting on applies to sessions
 that are active after it is turned on: a session that has already ended keeps
 what it uploaded before, and the daemon reads no transcript again to fill it
-in. Turning a setting off takes effect on the server for data already uploaded,
-and on every later upload.
+in. Daily context is different. When you turn on Readable labels, the Mac can
+upload tool and file names from earlier days using totals it already saved.
+Turning a setting off takes effect on the Mac when an upload pass next reads the
+setting. Turning Readable labels off also hides names already uploaded. Turning
+session links off stops new links; links already uploaded stay stored.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks
@@ -487,14 +492,29 @@ registered folder when the server requests it. Delivery metadata includes
 capture time, contract and software versions, generation, starting byte offset,
 revision, piece numbers and whether names were withheld.
 
+For Claude Code and Codex, `wake_ups` gives daily counts of requests that
+came more than an hour after the previous counted request in the same
+session file, and their input tokens by type. It groups them by checked
+model ID and by what arrived before the request: a message marked as sent by
+the user (`user`), a message from another session (`other_session`), a
+notice that a background command ended (`background_command`), more than one
+of these (`several`), or none that could be shown (`unknown`). `scheduled`
+is reserved and is not sent. Codex uses only `unknown`. These totals include
+no request times, no message or command text, and nothing that identifies
+the other session, the message or the task.
+
 For Claude Code, daily counts can include cache change types, reply counts
 and reported missed input tokens, with each reply counted once per file by
-the same reply key that usage counting uses. If the first qualifying reason
+the same reply key that usage counting uses. The first reply after a
+compaction is counted under a type of its own, `after_compaction`, in place of
+the reported one. If the first qualifying reason
 omits the token count, the reply stays in a separate count of replies
 missing that number. Reply keys stay local. Skill rows may include checked
-skill names. With readable labels off, new uploads keep only bundled
-skill names. Other skills appear as `Skill`. A network retry within the
-same upload pass can still carry a name checked before labels were turned off.
+skill names, from the call or, for a skill loaded without one, from the last
+part of its folder; the folder itself is not sent. With readable labels off,
+new uploads keep only bundled skill names. Other skills appear as `Skill`. An
+upload pass that is already running when labels are turned off can still send
+other names.
 While labels are off, the server replaces custom skill names with `Skill`
 on receipt.
 
@@ -551,6 +571,17 @@ Future dates according to the Mac at read time, missing or invalid times
 and disabled labels also mask those names. A result can use a name only
 if the call and any inner tool that supplied it also qualify. A change to
 either time masks pending counts.
+
+When daily counts include tokens by type, Ottto can break down the start
+of a Codex context window into parts. These include instructions, tools,
+MCP server and skill listings, memory, hook output, a compaction summary
+and conversation kept after compaction. For each part, the upload includes
+the checked model ID, token charges by type, how many windows started with
+it, its size at the latest such start and the time of that start. With
+readable labels on, a part can include the checked name of a tool, MCP
+server or skill. With labels off, parts have no names. The text of each
+part stays on the Mac.
+
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),
@@ -583,11 +614,13 @@ and skill text never leave the Mac. The context-footprint opt-outs (including
 
 When requested, a Codex footprint also identifies the registered config folder,
 reports whether its fallback list includes CLAUDE.md and gives the byte sizes
-of CLAUDE.md, CLAUDE.local.md and .claude/CLAUDE.md at the project root. This
-uses file metadata only. Missing files count as zero bytes. The group is
-omitted without a parsed configuration or complete measurements. Only with
-Readable labels on can it include the home-relative config folder and the
-verified account and workspace hashes.
+of CLAUDE.md, CLAUDE.local.md, .claude/CLAUDE.md, AGENTS.md and
+AGENTS.override.md at the project root. This uses file metadata only.
+Missing files count as zero bytes. The group requires a parsed configuration
+and all three CLAUDE file sizes. If either AGENTS file cannot be measured,
+only the two AGENTS sizes are omitted. Only with Readable labels on can it
+include the home-relative config folder and the verified account and
+workspace hashes.
 
 MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
 and Readable labels are on, the daemon starts each enabled stdio
@@ -901,7 +934,8 @@ it waits until the Claude sign-in changes.
 The **Readable labels** setting applies only to what is uploaded. Local data stays
 on the Mac either way, and the Mac app keeps showing it.
 
-With Readable labels off:
+With Readable labels off, in upload passes that start after the change and can
+read the setting:
 
 - Session titles and workspace and repository names are not uploaded.
 - Per-item names are not uploaded: skills, custom agents, memory and instruction
@@ -921,14 +955,47 @@ With Readable labels off:
 Workspace and repository path hashes still upload: they are the identity keys that
 group a user's sessions, and an unchanged path always gives the same hash.
 
-Turning the setting off applies going forward; names uploaded earlier are not
-recalled by the daemon.
+Turning the setting off takes effect on the Mac when an upload pass next reads it
+from the server, normally at the start of the next pass, so:
+
+- A pass that is already running when you turn labels off can still send names in
+  the requests it has left.
+- If the daemon cannot read the setting when a pass starts, the daily context,
+  context footprint and MCP inventory uploads use the last setting it read. If
+  that was on, they can still send names. With no saved setting, they send none.
+
+What the Ottto server does with names that arrive while labels are off depends on
+the upload:
+
+- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks and
+  lists of MCP tool names at session start.
+- **Names removed before storing:** the memory folder inventory, the scheduled
+  task lists and session-day counts. These counts keep names that are the same for
+  every user: built-in tools, common commands, skills bundled with the coding app
+  and public connector IDs.
+- **Names stored, and hidden on Ottto's pages while labels are off:** the MCP
+  inventory, and the names of tools, MCP servers, skills, custom agents and files
+  in the daily context and context footprint uploads. Workspace, repository and
+  Codex home names are removed from these two before storing. The server can also
+  send the tools of an MCP inventory it receives this way to the token-count APIs
+  described above.
+
+Turning labels off does not delete names the Ottto server already has. They are
+hidden on Ottto's pages while labels are off, and names that are still stored can
+show again when you turn labels back on. The uploads differ: a later upload
+without names can replace the stored tool and file lists of the daily context, the
+memory folder inventory, the scheduled task lists, the title and environment name
+of a Codex cloud task, and the counts of a session day the server accepts as an
+update. The lists and cloud tasks get names back with later uploads made with
+labels on.
+Session days from before you turned labels back on can stay without them. To have
+stored names deleted, delete your account in Ottto's settings, under
+**Danger zone**.
 
 The filter **always sends**: it never refuses, drops or delays a body because a
 toggle is off. Transport errors, authentication, money and proof validation, source
 authorization and the server's stale-policy check can still reject a request; that
-is not the filter. A retry inside one upload pass can carry the earlier policy's
-bytes once after a setting changes, and the server rejects those bytes.
+is not the filter.
 
 ## Local Erasure
 
@@ -937,12 +1004,50 @@ and **switching accounts** stop collection and keep local data: scan indexes and
 durable state in `snapshots`, caches, context composition state, backfill state and
 upload receipts all stay. Turning a source back on resumes from that kept state and
 continues forward: data uploaded before the source was turned off stays on the
-server, so nothing already sent is sent again. One exception: turning Claude off
-(or a grant that no longer names it) deletes the Claude Code memory inventory
-record at once.
+server, so resuming alone does not resend acknowledged local session snapshots.
+One exception to keeping local data is the Claude Code memory inventory.
+Turning Claude off (or a grant that no longer names it) deletes that
+record at once. When another account starts on this Mac without its earlier
+history, the daily context composition upload sends that account only whole UTC
+days after the change. All-time totals of parts and files then cover at most the
+last 30 of those days, and no all-time tool list is sent; daily rows and sessions
+cover up to 92 of them. If the saved start of that account is later lost on this
+Mac, a folder this upload already looked at under it sends no daily context
+until the start can be read again or the account connects this Mac again; what
+it counted stays here. Each of these uploads first checks that this Mac's
+registration has not changed, and the account too while the session-day counter
+has a current account.
+The context footprint uploads follow the same day, read from the times the
+transcripts record: that account gets only folders Claude Code was used in, and
+Codex sessions started, on a whole UTC day after the change. A folder or session
+whose day is not known, or is later than the day the upload began on by this
+Mac's clock, is left out. Each of these uploads first checks that this Mac's
+registration has not changed, and the signed-in account too when this Mac can
+read the one it saved. The Claude Code memory inventory describes the memory
+folders as they are now, whatever day they were last used, with the repository a
+folder was last linked to when one is known. All of this rests on the start saved
+on this Mac when the account signed in: if that record is lost, the context
+footprint uploads treat the account as one that brought its history, and so does
+the daily context upload for a folder it had not yet looked at under the start.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
-collects again only after your account saves it.
+collects again only after your account saves it. The context, footprint, MCP
+inventory and app status uploads read the pause again right before each request:
+one already on its way finishes, and the rest is not sent. After Resume
+their next pass sends what is due then, as it is then. The context upload's
+report on its own run is dropped if the app is paused before it goes.
+
+**Pausing Codex** also stops daily usage comparisons, cloud task listing and
+their uploads for every Codex login on this installation. Data, permissions
+and exclusions stay in place. The comparison setting can still say enabled
+while the app shows Paused. Requests already sent and Codex commands already
+running can finish.
+
+After Resume, Ottto can fetch totals for paused days within the last 120
+complete UTC days and tasks created or changed during the pause. Codex keeps
+that information. Ottto does not collect it from this Mac during the pause.
+Earlier totals and tasks may be sent again. Rolling back to a version before
+this fix lets both collectors run while Codex is paused.
 
 **Forget installation** clears the installation identity and credentials, and
 deletes the fingerprints of MCP tool-name lists; all other collected local data

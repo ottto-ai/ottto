@@ -29,6 +29,20 @@ fn hint(name: &str, day: i64) -> Hint {
     }
 }
 
+pub(in crate::context_composition::v2) fn typed_hint(at: OffsetDateTime) -> FetchedHint {
+    Hint {
+        at: at.unix_timestamp_nanos() as i64,
+        token_types: true,
+        labels_on_since: Some(1),
+        ..hint("a", 0)
+    }
+    .into()
+}
+
+pub(in crate::context_composition::v2) fn decode_columns(body: &Value) -> Value {
+    columns::tests::decode(body)
+}
+
 impl Gate {
     fn observe(&mut self, h: Hint, now: i64) {
         self.update(h.into(), ClockSample::Known(now), now);
@@ -1363,6 +1377,9 @@ type Pause = (u32, Box<dyn FnOnce()>);
 
 thread_local! {
     static LOGOUT: Cell<bool> = const { Cell::new(false) };
+    // A post is built and next waits for its turn.
+    static WAITING: Cell<bool> = const { Cell::new(false) };
+    static BEFORE_SETTLEMENT: Cell<Option<fn(&mut Gate)>> = const { Cell::new(None) };
     static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
 }
 
@@ -1376,7 +1393,17 @@ pub(super) fn before_transport(attempt: u32) {
     }
 }
 
+pub(super) fn before_settlement_publish(run: &Run) {
+    if let Some(change) = BEFORE_SETTLEMENT.take() {
+        let path = install_path(&run.state_dir, SOURCE.label());
+        let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
+        change(&mut saved.gate);
+        write_json(&path, &saved).unwrap();
+    }
+}
+
 pub(super) fn body_prepared(run: &Run) {
+    WAITING.set(true);
     if LOGOUT.replace(false) {
         let (ack, _) = receipts(run, SOURCE, SCOPE);
         assert!(ack.windows.is_empty());
@@ -1392,6 +1419,13 @@ pub(in crate::context_composition::v2) fn logout(dir: &Path) {
         credential_change(dir, true, false, || Ok(Some("a".into())), ADMISSION_LIMIT).unwrap();
 }
 
+// Both durable steps of an account change, without touching any real account.
+pub(in crate::context_composition::v2) fn change_account(dir: &Path) {
+    for resumed_only in [false, true] {
+        drop(credential_change(dir, false, resumed_only, || Ok(None), ADMISSION_LIMIT).unwrap());
+    }
+}
+
 struct Relay {
     live: Option<Hint>,
     replies: VecDeque<Value>,
@@ -1400,11 +1434,27 @@ struct Relay {
     compositions: Vec<Value>,
     status: u16,
     fail_after: Option<usize>,
+    /// The app is paused once this many posts went out, while the next one
+    /// waits for its turn.
+    pause_after: Option<usize>,
+    paused: Cell<bool>,
     interrupt_first: bool,
     finished: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Uploader for Relay {
+    fn source_on(&self) -> bool {
+        !self.paused.get()
+    }
+
+    // First read after `body_prepared` once the sender holds its turn.
+    fn binding_current(&self, _destination: &str) -> bool {
+        if WAITING.take() && self.pause_after.is_some_and(|n| self.bodies.len() >= n) {
+            self.paused.set(true);
+        }
+        true
+    }
+
     fn window_hint(&mut self) -> Result<FetchedHint> {
         Ok(self.live.clone().map(FetchedHint::from).unwrap_or_default())
     }
@@ -1465,7 +1515,7 @@ impl Uploader for Relay {
             token_types::check_large_body(body);
         }
         self.last_body = body.to_vec();
-        let result = post(&client, "synthetic-relay", body);
+        let result = post(&client, "synthetic-relay", body, &|| true);
         self.bodies.push(server.join().unwrap());
         if let Some(done) = self.finished.take() {
             done.send(()).unwrap();
@@ -1519,6 +1569,8 @@ impl Example {
             compositions: Vec::new(),
             status: 200,
             fail_after: None,
+            pause_after: None,
+            paused: Cell::new(false),
             interrupt_first: false,
             finished: None,
         };
@@ -1567,6 +1619,7 @@ impl Example {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
+            start: None,
         };
         let mut stats = SourceStats {
             cut,
@@ -1586,7 +1639,15 @@ impl Example {
             stats.record_ack(result.ack);
         }
         let (index, handed) = (&mut self.index, &mut self.handed);
-        send(&run, SOURCE, index, &mut target, handed, &mut stats);
+        send(
+            &run,
+            SOURCE,
+            index,
+            &|_| false,
+            &mut target,
+            handed,
+            &mut stats,
+        );
         (stats, target.details_enabled)
     }
 
@@ -1887,6 +1948,7 @@ fn owed_unit_retries_with_file_absent() {
         e.relay.bodies[1]["contract"],
         "context_composition_session_days:v2"
     );
+    assert_eq!(e.relay.bodies[1]["counting_version"], 1);
 }
 
 fn pieces(s: DaySums) -> Vec<Value> {
@@ -2192,7 +2254,9 @@ fn model_ids_follow_the_shared_list() {
     }
 }
 
+mod answers;
 pub(in crate::context_composition::v2) mod marker;
+mod masks;
 pub(in crate::context_composition::v2) mod pieces;
 mod readers;
 mod registration;
@@ -2416,6 +2480,72 @@ fn older_hint_holds_future_days_through_real_upload() {
     e.relay.live = Some(hint("a", 13));
     e.pass(true);
     assert_eq!(e.relay.bodies[1]["units"][0]["day"], "1970-01-14");
+}
+
+/// [regress] The app is paused between two posts of a pass: the second is not
+/// sent and not counted as sent, the day already answered keeps its receipt,
+/// and the pass after Resume sends the rest whole.
+#[test]
+fn a_pause_between_two_posts_keeps_the_rest_owed() {
+    let mut e = Example::new(|r| {
+        let day = DaySums {
+            day: 11,
+            ..rows(11000, 56)
+        };
+        r.units.insert(11, (7, day));
+    });
+    e.relay.pause_after = Some(0);
+    let stats = e.run(false);
+    assert!(e.relay.bodies.is_empty());
+    assert_eq!(stats.windows["paused"], 1);
+    assert!(!stats.windows.contains_key("units"));
+
+    e.relay.paused.set(false);
+    e.relay.pause_after = Some(1);
+    let stats = e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert_eq!(stats.windows["paused"], 1);
+    let first = e.relay.bodies[0]["units"].as_array().unwrap().clone();
+    assert_eq!(stats.windows["pieces"], first.len());
+    assert_eq!(first[0]["day"], "1970-01-11");
+    let answered = |e: &Example| e.ack().windows.values().filter(|r| r.answered).count();
+    assert_eq!(answered(&e), 1);
+    assert!(e.index.owed_windows.contains(SCOPE));
+
+    // Still paused: nothing at all.
+    assert_eq!(e.run(false).windows["paused"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+
+    e.relay.paused.set(false);
+    e.relay.pause_after = None;
+    e.run(false);
+    let rest: Vec<_> = e.relay.bodies[1..]
+        .iter()
+        .flat_map(|body| body["units"].as_array().unwrap())
+        .collect();
+    assert!(rest.len() > 1);
+    assert_eq!(rest[0]["pieces"], rest.len());
+    for (i, piece) in rest.iter().enumerate() {
+        assert_eq!(piece["day"], "1970-01-12");
+        assert_eq!(piece["piece"], i);
+    }
+    assert_eq!(answered(&e), 2);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
+
+/// [regress] A lost connection is tried again, but not once the app is paused.
+#[test]
+fn a_paused_post_is_not_tried_again() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        drop(listener.accept().unwrap());
+        listener
+    });
+    assert!(post(&client, "synthetic-relay", b"{}", &|| false).is_err());
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -2677,6 +2807,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         policy: Default::default(),
         details_enabled: true,
         names_withheld: false,
+        start: None,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
     assert_eq!(stats.files_read, 0);
@@ -2799,193 +2930,6 @@ fn both_logout_writes_failed_counts_failure_and_leaves_old_debt() {
     e.pass(false);
     assert_eq!(e.relay.bodies.len(), 1);
     assert_eq!(e.relay.bodies[0]["units"][0]["requests"], 1);
-}
-
-#[test]
-fn sender_mask_survives_ack_loss_and_a_return_to_the_original_stamp() {
-    let mut e = Example::new(|record| {
-        record
-            .units
-            .get_mut(&10)
-            .unwrap()
-            .1
-            .tools
-            .push(("private_tool".into(), 7, 1));
-    });
-    e.relay.status = 500;
-    e.relay.live.as_mut().unwrap().labels_on_since = None;
-    e.pass(true);
-    assert_eq!(e.relay.bodies.len(), 1);
-    std::fs::remove_file(ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
-    e.relay.live = Some(hint("a", 12));
-    e.relay.status = 200;
-    e.pass(true);
-    assert_eq!(e.relay.bodies.len(), 2);
-    for body in &e.relay.bodies {
-        assert_eq!(body["units"][0]["tools"], json!([["other", 7, 1]]));
-        assert_eq!(body["units"][0]["names_withheld"], true);
-    }
-}
-
-#[test]
-fn legacy_confirmation_uses_load_time_once_and_masks_existing_names() {
-    let mut e = Example::new(|r| {
-        r.labels_confirmed_at = None;
-        r.units
-            .get_mut(&10)
-            .unwrap()
-            .1
-            .tools
-            .push(("old_name".into(), 7, 1));
-    });
-    let path = install_path(&e.dir, SOURCE.label());
-    let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
-    saved.gate.labels_confirmed_at = None;
-    write_json(&e.dir.join(CLOCK_FILE), &ClockMark { nanos: 1 }).unwrap();
-    write_json(&path, &saved).unwrap();
-    let start = OffsetDateTime::now_utc().unix_timestamp_nanos();
-    e.relay.live = None;
-    e.pass(false);
-    let confirmed = e.index.gate.labels_confirmed_at.unwrap();
-    let migrated = read_json::<InstallRecord>(&path).unwrap().unwrap();
-    assert_eq!(migrated.gate.labels_confirmed_at, Some(confirmed));
-    assert!(saved_mark(&e.dir) >= confirmed);
-    assert!(
-        (start..=OffsetDateTime::now_utc().unix_timestamp_nanos()).contains(&i128::from(confirmed))
-    );
-    assert!(e.relay.bodies.is_empty());
-    e.relay.live = Some(hint("a", 12));
-    e.pass(false);
-    assert_eq!(e.index.gate.labels_confirmed_at, Some(confirmed));
-    let unit = &e.relay.bodies[0]["units"][0];
-    assert_eq!(unit["names_withheld"], true);
-    assert_eq!(unit["tools"], json!([["other", 7, 1]]));
-}
-
-#[test]
-fn new_local_confirmation_of_same_server_time_permanently_masks_record() {
-    let (mut index, mut state) = counted();
-    let original = index.gate.clone();
-    index.gate.observe(
-        Hint {
-            labels_on_since: None,
-            ..hint("a", 12)
-        },
-        2,
-    );
-    index.gate.observe(hint("a", 12), 3);
-    assert_eq!(index.gate.current, original.current);
-    assert!(state.counts[0].apply_labels(&index.gate));
-    assert!(state.counts[0].withheld);
-    assert_eq!(state.counts[0].labels_confirmed_at, Some(3));
-    assert!(state.counts[0].apply_labels(&original));
-    assert!(state.counts[0].withheld);
-}
-
-#[test]
-fn older_install_acquires_one_durable_era() {
-    let mut e = Example::new(|_| {});
-    let path = install_path(&e.dir, SOURCE.label());
-    write_json(
-        &path,
-        &json!({"schema":super::super::STATE_SCHEMA,"cutoff":34}),
-    )
-    .unwrap();
-    e.pass(false);
-    let saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
-    assert_eq!(saved.cutoff, 34);
-    assert!(saved.gate.era.is_some());
-    assert_eq!(saved.gate.era, e.index.gate.era);
-    e.pass(false);
-    assert_eq!(saved.gate.era, e.index.gate.era);
-}
-
-#[test]
-fn masking_pending_definitions_keeps_sizes_and_loads() {
-    let (mut index, mut state) = enabled();
-    state.counts[0]
-        .window
-        .as_mut()
-        .unwrap()
-        .tool_list([("first_private".into(), 20), ("second_private".into(), 30)]);
-    let mut state = save(&mut state, 1, 30);
-    index.gate.observe(
-        Hint {
-            labels_on_since: None,
-            ..hint("a", 12)
-        },
-        2,
-    );
-    index
-        .begin_counts(&mut state, Mode::Forward, 30, 60, None, 2, 101)
-        .unwrap();
-    let mut state = save(&mut state, 2, 60);
-    index
-        .begin_counts(&mut state, Mode::Forward, 60, 90, None, 3, 102)
-        .unwrap();
-    let mut compacted = state.clone();
-    with_sink(|out| out.compacted(&mut compacted, false, None, None));
-    compacted.counts[0]
-        .window
-        .as_mut()
-        .unwrap()
-        .tool_list([("other".into(), 70)]);
-    request(&mut compacted, 10);
-    let compacted = save(&mut compacted, 3, 90);
-    assert_eq!(
-        compacted.counts[0].units[&10].1.tools,
-        vec![("other".into(), 70, 1)]
-    );
-
-    request(&mut state, 10);
-    let mut state = save(&mut state, 3, 90);
-    assert_eq!(
-        state.counts[0].units[&10].1.tools,
-        vec![("other".into(), 50, 2)]
-    );
-    index
-        .begin_counts(&mut state, Mode::Forward, 90, 120, None, 4, 103)
-        .unwrap();
-    state.counts[0].window.as_mut().unwrap().listed(
-        aggregate::stable_hash(b"first_private"),
-        "other".into(),
-        25,
-    );
-    request(&mut state, 10);
-    let state = save(&mut state, 4, 120);
-    assert_eq!(
-        state.counts[0].units[&10].1.tools,
-        vec![("other".into(), 55, 2)]
-    );
-}
-
-#[test]
-fn failed_presend_hint_cannot_freeze_names_from_the_start_hint() {
-    let mut e = Example::new(|r| {
-        r.units
-            .get_mut(&10)
-            .unwrap()
-            .1
-            .tools
-            .push(("private_tool".into(), 7, 1));
-    });
-    e.index.gate.checked_at = OffsetDateTime::now_utc().unix_timestamp();
-    e.index.gate.fresh_hint = true;
-    e.index.window_check = Some((e.index.gate.epoch, e.index.gate.checked_at));
-    e.index.window_check_era = e.index.gate.era;
-    e.relay.live = None;
-    e.run(false);
-    assert!(e.ack().windows.is_empty());
-    assert!(e.relay.bodies.is_empty());
-    e.relay.live = Some(Hint {
-        labels_on_since: Some(1),
-        ..hint("a", 12)
-    });
-    e.pass(true);
-    assert_eq!(
-        e.relay.bodies[0]["units"][0]["tools"],
-        json!([["other", 7, 1]])
-    );
 }
 
 mod skills_cache;
