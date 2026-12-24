@@ -5,10 +5,17 @@ No size, count, byte or entry limit may refuse, drop or hold data. Only pacing,
 wire, safety and display bounds are allowed. Name each one and explain what
 happens at the boundary so a reviewer can check it. Use nonlimit for a match
 that isn't a bound. This is a diff heuristic, not a proof of data retention.
+
+DROP_EXCEPTIONS is the only way to pass with a limit that drops data. Add an
+entry only with the owner's yes for that one limit, in a pull request of its
+own: the check reads the list from the base commit, so a change can't list its
+own limit. An entry holds for one constant at one value, and must name the
+service log line that says the drop happened.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 from bisect import bisect_left
@@ -23,6 +30,48 @@ from check_source_layout import CRATE, SCOPE_DIR, is_test_file
 NAME = re.compile(r"MAX|LIMIT|BUDGET|WINDOW(?!\w*_(?:BUILTINS|NAME)$)|TRUNCAT|(?:^|_)CAP(?:_|$)")
 SQL = re.compile(r"\bLIMIT\s+([0-9]+)\b", re.I)
 ROW = re.compile(r"Caps:\s+(\S+)\s*\|\s*(pacing|wire|safety|display|nonlimit|drops)\s*\|\s*(\S.*)")
+
+SELF = "scripts/check_service_caps.py"
+# "<path>::<CONSTANT>": {
+#     "value": the constant's number, as written,
+#     "drops": one sentence on what is left out,
+#     "log": the service log line that says so,
+#     "date": the day of the owner's yes, YYYY-MM-DD,
+# }
+DROP_EXCEPTIONS = {}
+EXCEPTION_KEY = re.compile(rf"{re.escape(SCOPE_DIR)}/\S+\.rs::[A-Z][A-Z0-9_]*")
+# Numbers only: another constant's name could change its value unseen.
+EXCEPTION_FIELDS = {"value": r"[0-9][0-9_]*(?:\s*[*+]\s*[0-9][0-9_]*)*", "drops": r".*\S.*", "log": r".*\S.*",
+                    "date": r"\d{4}-\d{2}-\d{2}"}
+
+
+class BadExceptions(Exception):
+    """The list of exceptions can't be read or an entry is incomplete."""
+
+
+def drop_exceptions(repo, rev):
+    """Read the list as data from one commit, never from the running script."""
+    if not rust.git(repo, "ls-tree", "--name-only", rev, "--", SELF).strip():
+        return {}
+    try:
+        tree = ast.parse(rust.git(repo, "show", f"{rev}:{SELF}"))
+        lists = [ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "DROP_EXCEPTIONS" for t in node.targets)]
+    except (SyntaxError, ValueError, TypeError):
+        raise BadExceptions("DROP_EXCEPTIONS is not a plain dictionary.") from None
+    if not lists:
+        return {}
+    if len(lists) > 1 or not isinstance(lists[0], dict):
+        raise BadExceptions("DROP_EXCEPTIONS is not a single plain dictionary.")
+    for key, entry in lists[0].items():
+        if not isinstance(key, str) or not EXCEPTION_KEY.fullmatch(key):
+            raise BadExceptions(f"{key}: use the constant's full path, <path>::<CONSTANT>.")
+        if not isinstance(entry, dict) or entry.keys() != EXCEPTION_FIELDS.keys():
+            raise BadExceptions(f"{key}: give exactly {', '.join(EXCEPTION_FIELDS)}.")
+        for field, form in EXCEPTION_FIELDS.items():
+            if not isinstance(entry[field], str) or not re.fullmatch(form, entry[field]):
+                raise BadExceptions(f"{key}: \"{field}\" is empty or malformed.")
+    return lists[0]
 
 
 class Modules(rust.GitSource):
@@ -128,6 +177,7 @@ def signals(repo, base, head):
     if not paths:
         return {}
     removed = Counter()
+    declared = {}
     candidates = []
     with closing(Modules(repo, base, paths)) as old, closing(Modules(repo, head, paths)) as new:
         for path in paths:
@@ -139,6 +189,8 @@ def signals(repo, base, head):
             changed = set(added_lines(repo, f"{base}:{path}", f"{head}:{path}")) if before else None
             # Reserve unchanged occurrences before matching moves anywhere in the crate.
             for name, kind, start, end in sites(new.lexed(path)):
+                if kind[0] == "declaration":
+                    declared.setdefault(f"{path}::{name}", set()).add("".join(kind[1]))
                 if changed is None or not changed.isdisjoint(range(start, end + 1)):
                     candidates.append((path, start, name, kind))
                 else:
@@ -148,13 +200,20 @@ def signals(repo, base, head):
         if removed[name, kind] > 0:
             removed[name, kind] -= 1
         else:
-            found.setdefault(f"{path}::{name}", (path, start, name))
+            key = f"{path}::{name}"
+            found.setdefault(key, (path, start, name, declared.get(key, set())))
     return found
 
 
-def check(found, event, body):
+def excepted(key, found, exceptions):
+    """The constant is listed and every declaration of it has the listed value."""
+    return (key in found and key in exceptions
+            and found[key][3] == {re.sub(r"\s", "", exceptions[key]["value"])})
+
+
+def check(found, event, body, exceptions):
     if event != "pull_request":
-        for path, line, name in found.values():
+        for path, line, name, _ in found.values():
             print(f"{path}:{line}: {name}")
         return 0
     rows = set()
@@ -166,16 +225,18 @@ def check(found, event, body):
         if line.strip() == "Caps: none new" and not found:
             continue
         match = ROW.fullmatch(line)
-        if re.match(r"Caps:\s+\S+\s*\|\s*drops\s*(?:\||$)", line):
-            print("A limit that refuses, drops or holds data needs the owner's explicit approval "
-                  "recorded outside this repository and a reviewer to confirm it. CI cannot verify approval.")
+        drops = re.match(r"Caps:\s+(\S+)\s*\|\s*drops\s*(?:\||$)", line)
+        if drops and not excepted(drops[1], found, exceptions):
+            print(f"{drops[1]}: a limit that refuses, drops or holds data needs the owner's explicit approval. "
+                  f"It passes only with an entry for this constant and value in DROP_EXCEPTIONS in {SELF} "
+                  "on the base commit.")
             failed = True
         elif not match or match[1] not in found or match[1] in rows:
             failed = True
         else:
             rows.add(match[1])
     for key in sorted(found.keys() - rows):
-        path, line, name = found[key]
+        path, line, name, _ = found[key]
         print(f"{path}:{line}: {name}")
         failed = True
     if failed:
@@ -191,11 +252,16 @@ def main():
     args = parser.parse_args()
     event = os.getenv("GITHUB_EVENT_NAME")
     try:
+        drop_exceptions(Path.cwd(), args.head)
+        exceptions = drop_exceptions(Path.cwd(), args.base)
         found = signals(Path.cwd(), args.base, args.head)
     except rust.SourceError:
         print("Could not inspect the service diff.")
         return int(event == "pull_request")
-    return check(found, event, os.getenv("MOVE_ONLY_PR_BODY", ""))
+    except BadExceptions as error:
+        print(error)
+        return int(event == "pull_request")
+    return check(found, event, os.getenv("MOVE_ONLY_PR_BODY", ""), exceptions)
 
 
 if __name__ == "__main__":

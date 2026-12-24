@@ -12,6 +12,14 @@ SRC = "crates/ottto-service/src"
 FILE = f"{SRC}/lib.rs"
 MAP = "const MAX_ENTRIES: usize = 16;\n"
 ROW = f"Caps: {FILE}::MAX_ENTRIES | display | Show remaining entries in the next view."
+DROPS = f"Caps: {FILE}::MAX_ENTRIES | drops | Entries past it are left out and logged."
+LIST = "scripts/check_service_caps.py"
+ENTRY = {"value": "16", "drops": "Entries past it are left out.", "log": "entries_left_out count=",
+         "date": "2000-01-01"}
+
+
+def listed(entry=ENTRY, key=f"{FILE}::MAX_ENTRIES"):
+    return {LIST: f"DROP_EXCEPTIONS = {({key: entry})!r}\n"}
 
 
 class ServiceCaps(unittest.TestCase):
@@ -51,6 +59,60 @@ class ServiceCaps(unittest.TestCase):
                 self.check(body)
         self.assertIn("approval", self.check(ROW.replace("display", "drops")))
         self.check("<!-- Caps: none new -->\n" + ROW, status=0)
+
+    def test_a_listed_drop_passes(self):
+        """[behaviour] An entry on the base commit lets that constant drop, at its value."""
+        self.revisions(listed(), {FILE: MAP})
+        self.check(DROPS, status=0)
+        self.assertIn("MAX_ENTRIES", self.check())
+        self.revisions(listed(dict(ENTRY, value="4 * 1024")), {FILE: MAP.replace("16", "4\n * 1024")})
+        self.check(DROPS, status=0)
+
+    def test_an_unlisted_drop_fails(self):
+        """[behaviour] Another constant, another file or a plain number is not covered by an entry."""
+        other = f"{SRC}/rows.rs"
+        self.revisions(listed(), {FILE: MAP + "const ROW_CAP: usize = 16;\nfn f() { rows.take(16); }\n", other: MAP})
+        rest = (f"{ROW.replace(FILE, other)}\nCaps: {FILE}::ROW_CAP | wire | Next frame.\n"
+                f"Caps: {FILE}::16 | wire | Next frame.")
+        self.check(DROPS + "\n" + rest, status=0)
+        for kept in ("ROW_CAP | wire", "16 | wire"):
+            with self.subTest(kept=kept):
+                body = rest.replace(kept, kept.replace("wire", "drops"))
+                self.assertIn("DROP_EXCEPTIONS", self.check(DROPS + "\n" + body))
+        self.assertIn(f"{other}::MAX_ENTRIES: a limit", self.check(DROPS + "\n" + rest.replace("display", "drops")))
+
+    def test_a_change_cannot_list_its_own_limit(self):
+        """[behaviour] The list counts from the base commit only."""
+        self.revisions({}, dict(listed(), **{FILE: MAP}))
+        self.assertIn("base commit", self.check(DROPS))
+
+    def test_another_value_needs_another_entry(self):
+        """[behaviour] Lowering, raising or renaming the number of a listed limit fails."""
+        self.revisions(dict(listed(), **{FILE: MAP}), {FILE: MAP.replace("16", "8")})
+        self.assertIn("this constant and value", self.check(DROPS))
+        for text in (MAP.replace("16", "32"), MAP.replace("16", "OTHER"),
+                     MAP.replace("16", "8") + "mod inner { " + MAP + " }"):
+            with self.subTest(text=text):
+                self.head = self.repo.commit({FILE: text})
+                self.assertIn("this constant and value", self.check(DROPS))
+
+    def test_an_incomplete_entry_is_refused(self):
+        """[behaviour] An entry can't be added without its log line, value, text and date."""
+        for change in ({"log": ""}, {"log": "  "}, {"log": None}, {"drops": ""}, {"date": "soon"}, {"value": "OTHER"}):
+            with self.subTest(change=change):
+                self.revisions({}, listed(dict(ENTRY, **change)))
+                self.assertIn(f'"{next(iter(change))}" is empty or malformed', self.check("Caps: none new"))
+        no_log = {name: text for name, text in ENTRY.items() if name != "log"}
+        for files, message in ((listed(no_log), "give exactly"), (listed(key="MAX_ENTRIES"), "full path"),
+                               ({LIST: "DROP_EXCEPTIONS = dict(a=1)\n"}, "plain dictionary")):
+            with self.subTest(message=message):
+                self.revisions({}, files)
+                self.assertIn(message, self.check("Caps: none new"))
+
+    def test_the_list_in_this_repository_is_complete(self):
+        """[behaviour] Every entry of the real list is readable."""
+        self.revisions({}, {LIST: SCRIPT.read_text()})
+        self.check("Caps: none new", status=0)
 
     def test_only_pr_events_enforce(self):
         """[behaviour] Missing PR body fails, pushes and merge groups report only."""
