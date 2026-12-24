@@ -1077,12 +1077,13 @@ Until compaction it adds no type totals and marks every day it credits zero.
 Rules 2 use the request checks above. Two items entering on the same request can
 share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
-Skipping a forked agent's copied reply did not raise the number. That reply
-was never charged, so a day's tokens by type stay the same. Two details can
-differ. The agent's opening can now be divided into start parts. A rounding
-tie in dividing a reply's tokens can move one token between its items, in
-output and in the prompts that carry that reply afterwards, and two items
-that enter together can swap order at a cache boundary.
+Skipping a forked agent's copied reply is an exception: it did not raise the
+number. That reply was never charged, so a day's totals by type stay the
+same. Two details can differ. The agent's opening can now be divided into
+start parts. And when a reply of the agent holds the same key as the copy
+(a call that launches an agent) beside another item, those two can stand in
+the other order: the odd token of a rounding tie goes to the other one, and
+a cache boundary inside that reply cuts them the other way round.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from

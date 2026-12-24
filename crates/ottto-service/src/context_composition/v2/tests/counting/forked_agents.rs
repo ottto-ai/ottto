@@ -243,3 +243,47 @@ fn a_reply_as_old_as_its_file_is_the_agents_own() {
     let reply = reply("parent", 0, 700, 200, 40).to_string();
     assert_eq!(counted(&[NAMES_PARENT, &reply]), [3, 900]);
 }
+
+/// The one thing skipping the copy moves by type. Items of one reply stand
+/// in the order their rows were first made, and the copy no longer makes the
+/// row of its call first. So a reply that launches an agent too gives the odd
+/// token to its other item, and a cache boundary inside it cuts them the
+/// other way round.
+#[test]
+fn a_reply_that_launches_an_agent_swaps_its_two_items() {
+    let call = json!({"type":"tool_use","id":"t","name":"Agent","input":{}});
+    let mut copy = launching();
+    copy["message"]["content"] = json!([call]);
+    // Two items of the same length share 101 tokens.
+    let mut launches = reply("one", 1000, 0, 1200, 101);
+    launches["message"]["content"] = json!([{"type":"text","text":"all done"}, call]);
+    let rows = |first: &str| {
+        let lines = [
+            first.to_string(),
+            copy.to_string(),
+            user(-50, "look at the first folder"),
+            launches.to_string(),
+            user(2000, "now the second"),
+            // Its cache boundary stands 51 tokens into the reply above.
+            reply("two", 3000, 1251, 149, 10).to_string(),
+            user(4000, "and the third"),
+            reply("three", 5000, 1400, 110, 20).to_string(),
+        ];
+        let days = days(&lines, &[]);
+        assert_eq!(by_type(&days), [2651, 0, 1459, 0, 131]);
+        let rows = days[0]["types"][0][1].as_array().unwrap();
+        let row = |part| rows.iter().find(|row| row[0][0] == part).unwrap()[2].clone();
+        ["opening", "by_you", "reply_text", "tool_call_text"].map(row)
+    };
+    let same = [json!([2400, 0, 1200, 0, 0]), json!([99, 0, 199, 0, 0])];
+    // As counted before: the call stands first, with 51 tokens.
+    let [opening, by_you, text, call] = rows(r#"{"type":"custom-title","customTitle":"a"}"#);
+    assert_eq!([opening, by_you], same);
+    assert_eq!(text, json!([50, 0, 60, 0, 80]));
+    assert_eq!(call, json!([102, 0, 0, 0, 51]));
+    // The text stands first now: the same 51 and 50 tokens, swapped.
+    let [opening, by_you, text, call] = rows(NAMES_PARENT);
+    assert_eq!([opening, by_you], same);
+    assert_eq!(text, json!([102, 0, 10, 0, 81]));
+    assert_eq!(call, json!([50, 0, 50, 0, 50]));
+}
