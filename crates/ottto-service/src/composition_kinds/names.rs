@@ -193,6 +193,10 @@ pub(super) fn fixed_command(program: &str, sub: Option<&str>) -> &'static str {
         .unwrap_or("other")
 }
 
+/// The longest label that is sent, in characters. A longer one is refused
+/// whole, never cut: its row goes without a name.
+const MAX_LABEL_CHARS: usize = 64;
+
 thread_local! {
     /// Names this thread asked for and the rules below refused, since the
     /// last `take_refused`: those refused for a server part that holds a
@@ -215,7 +219,7 @@ pub(crate) fn refused<T>() -> Option<T> {
 }
 
 fn label(raw: &str) -> Option<String> {
-    if raw.contains(['/', '\\']) || raw.chars().count() > 64 {
+    if raw.contains(['/', '\\']) || raw.chars().count() > MAX_LABEL_CHARS {
         return refused();
     }
     // An opaque connector id may also have a namespace prefix.
@@ -252,7 +256,7 @@ pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
         Some((server, tool)) => format!("{}/{}", label(server)?, label(tool)?),
         None => label(raw_tool)?,
     };
-    if name.chars().count() > 64 {
+    if name.chars().count() > MAX_LABEL_CHARS {
         return refused();
     }
     Some(name.into_boxed_str())
@@ -273,8 +277,51 @@ pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {
         .unwrap_or("other connector");
     label(tool)
         .map(|name| format!("{product}/{name}"))
-        .filter(|name| name.chars().count() <= 64)
+        .filter(|name| name.chars().count() <= MAX_LABEL_CHARS)
         .map_or_else(|| product.into(), String::into_boxed_str)
+}
+
+/// The server name of a claude.ai connector the Claude app logged by id, in
+/// the form a terminal session gives that server: `claude_ai_` and the
+/// display name, with one `_` for each run of characters other than ASCII
+/// letters, digits and `-`, and none at the end. So `__` never occurs inside
+/// it and still only separates the tool in `mcp__<server>__<tool>`.
+///
+/// `block` is the instructions block the Claude app logged for `id`: the
+/// id's heading, then one sentence with the name in one of two forms, then
+/// the connector's own instructions. Only that first sentence counts; the
+/// same words further down are the connector's own. The caller checks the
+/// line's version: an older client wrote no sentence.
+///
+/// The display name is free text a person typed, so it passes `label` like
+/// any server name, and so does the whole `claude_ai_<Name>` that is sent. A
+/// name that fails either check names nothing; no part of it is sent.
+pub(crate) fn connector_server(id: &str, block: &str) -> Option<Box<str>> {
+    const NAMED: &str = "This connector is named \"";
+    const WITH_OWN: &str = ", whatever its own instructions below say.\n";
+    const CLAUDE_AI: &str = "claude_ai";
+    if !crate::hex::is_uuid(id) {
+        return None;
+    }
+    let rest = block
+        .strip_prefix("## ")?
+        .strip_prefix(id)?
+        .strip_prefix('\n')?;
+    let (name, after) = rest.strip_prefix(NAMED)?.split_once('"')?;
+    if name.contains('\n') || !(after == "." || after.starts_with(WITH_OWN)) {
+        return None;
+    }
+    let name = label(name)?;
+    let mut server = String::from(CLAUDE_AI);
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    for word in name.split(|c| !plain(c)).filter(|word| !word.is_empty()) {
+        server.push('_');
+        server.push_str(word);
+    }
+    if server.len() == CLAUDE_AI.len() {
+        return None;
+    }
+    label(&server).map(String::into_boxed_str)
 }
 
 #[cfg(test)]

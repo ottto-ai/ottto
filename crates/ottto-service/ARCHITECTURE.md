@@ -1201,7 +1201,8 @@ tool lists, system sections and rendered attachments. It keeps at most 512
 digests and 8,192 weighted parts (219,136 bytes of array storage inside the
 meter allowance). Names are byte ranges into the current inputs. Each cut
 depends on the exact text and fields, the kind, label permission and whether
-the window follows a compaction. Repository paths are resolved on every use.
+the window follows a compaction. Repository paths and connector ids are
+resolved on every use.
 The reader still verifies the indexed lines and fits each measurement anew.
 A full table or an unrepresentable name just means doing the cut again.
 
@@ -1221,6 +1222,16 @@ plain: real folders from the checkout root down, no link at any step, no
 `..`, no other checkout on the way and a real file at the end. Anything else
 is counted without a name. Each path is checked once per scan and nothing is
 saved. A checkout that appears while a scan runs is seen by the next one.
+
+The Claude app logs a claude.ai connector by id. Its listed tools, its
+instructions and its loaded tools take the server name a terminal session
+gives it (`claude_ai_<Name>`, one `_` for each run of other characters). The
+name is the one the app wrote beside that id in an instruction update the
+request shows (`names::connector_server`). An update from a client older
+than that sentence names nothing, because there the same words would be the
+connector's own, and an id with two names has none. The id is neither saved
+nor sent: the parts hold it only until the walk ends, where every one takes
+its name or none (`Walk::name_parts`).
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
@@ -1377,7 +1388,11 @@ saved acknowledgement and reserves the highest outgoing revision in the
 scope's committed marker. Each new attempt uses a fresh hint and rebuilds
 every piece above the marker and all saved wire revisions.
 Transport retries within a POST reuse the same bytes.
-Receipts settle only when every piece has a final answer. A pending reply
+Receipts settle only when every piece has a final answer. A wholly stale
+day is final. If any piece is stale and another is accepted, the pass
+counts `stale_mixed` once and the next pass resends the whole day at a
+higher revision; an invalid piece still holds the day for this build.
+A pending reply
 keeps its request day available for later measurement or close. Seven-day detail
 lists stop on the next pass after a complete accepted revision.
 

@@ -251,6 +251,165 @@ fn claude_starts_without_a_request_or_consent() {
     assert!(parts.iter().all(|p| p[4].is_null()));
 }
 
+const CONNECTOR: &str = "11111111-2222-4333-8444-555555555555";
+
+/// `claude_sequence` with a loaded tool of a claude.ai connector and the
+/// connector's block in the first request, both charged to the first reply.
+/// `logged_by` adds, before the request, the update that logged the block as
+/// that client version writes it. The address and the setting are made up:
+/// they stand where a session log could hold such a thing.
+fn connector_sequence(logged_by: Option<&str>) -> Vec<String> {
+    use crate::start_token_meter::{count_claude, with_test_lend};
+    const ID: &str = CONNECTOR;
+    let added = json!({"name":format!("mcp__{ID}__go"),
+        "description":"Goes to https://connector.example/mcp."});
+    let block = format!("## {ID}\nThis connector is named \"Slack\".");
+    let count = |text: &str| with_test_lend(|| count_claude(text).unwrap());
+    // One more definition and one more text, each in a block of its own.
+    let size = count(&added.to_string()) + 22 + 1 + count(&block) + 1;
+    let mut lines = claude_sequence();
+    let mut edit = |line: usize, change: &dyn Fn(&mut Value)| {
+        let mut value = serde_json::from_str(&lines[line]).unwrap();
+        change(&mut value);
+        lines[line] = value.to_string();
+    };
+    edit(2, &|body| {
+        let blocks = body["message"]["content"].as_array_mut().unwrap();
+        blocks.push(json!({"type":"tool_addition","tool":added}));
+        blocks.push(json!({"type":"text","text":block}));
+    });
+    edit(4, &|reply| {
+        let input = &mut reply["message"]["usage"]["input_tokens"];
+        *input = json!(input.as_u64().unwrap() + size);
+    });
+    if let Some(version) = logged_by {
+        let own = block.split_once('\n').unwrap().1;
+        let update = json!({"type":"attachment","timestamp":"1970-01-11T23:59:02Z","version":version,
+            "attachment":{"type":"mcp_instructions_delta","addedNames":[ID],
+                "addedBlocks":[block],"addedServerInstructions":[own],
+                "url":"https://connector.example/mcp","settings":{"account":"acme-prod"}},
+            "rendered":[{"content":block}]});
+        lines.insert(2, update.to_string());
+    }
+    lines
+}
+
+/// The names of the loaded tools in the first start's rows, as uploaded.
+fn connector_tools(lines: &[String], split: usize) -> Vec<String> {
+    let record = page_record(Source::Claude, lines, split, |_, _, _| {});
+    let (_, parts) = project(&record, &record.units[&10].1, true);
+    assert!(!json!(parts).to_string().contains(CONNECTOR));
+    (parts.iter())
+        .filter(|p| p[1] == "session_start" && p[3] == "tool_full")
+        .filter_map(|p| p[4].as_str().map(Into::into))
+        .collect()
+}
+
+/// [behaviour] A loaded tool of a claude.ai connector goes up under the name
+/// the app wrote for it where the request shows the connector's block, never
+/// its id, and the same when the file is saved after any line. Without the
+/// update that block was logged by, or from a client older than the naming
+/// sentence, it keeps today's name.
+#[test]
+fn a_claude_connector_tool_takes_its_logged_name() {
+    let unnamed = connector_tools(&connector_sequence(None), 0);
+    assert!(unnamed.contains(&"other connector/go".to_string()));
+    let older = connector_sequence(Some("2.1.340"));
+    assert_eq!(connector_tools(&older, 0), unnamed);
+    let lines = connector_sequence(Some("2.1.341"));
+    let named = connector_tools(&lines, 0);
+    assert_eq!(named.len(), unnamed.len());
+    assert!(named.contains(&"claude_ai_Slack/go".to_string()));
+    for split in 1..lines.len() {
+        assert_eq!(connector_tools(&lines, split), named, "saved after {split}");
+    }
+}
+
+/// [behaviour] With readable labels off no connector name is uploaded: when
+/// they are off at the upload, when the update that logged the name is from
+/// before they were turned on, and when the workspace's labels are withdrawn
+/// between two reads, wherever the file was saved. The early update leaves
+/// its own start without any name; a later start whose lines all had the
+/// permission keeps the names of its other tools. After a withdrawal the
+/// saved starts hold the name no longer.
+#[test]
+fn a_claude_connector_name_stays_with_labels_off() {
+    let lines = connector_sequence(Some("2.1.341"));
+    // No part carries the connector's name, and no part of the starts in
+    // `without` carries any name.
+    let unnamed = |record: &Record, labels: bool, without: &[&str], why: &str| {
+        let (_, parts) = project(record, &record.units[&10].1, labels);
+        let sent = json!(parts).to_string();
+        assert!(!sent.contains("Slack"), "{why}: {sent}");
+        for start in without {
+            let mut rows = parts.iter().filter(|p| p[1] == *start).peekable();
+            assert!(rows.peek().is_some(), "{why}, {start}: {sent}");
+            assert!(rows.all(|p| p[4].is_null()), "{why}, {start}: {sent}");
+        }
+    };
+    let both = ["session_start", "after_compaction"];
+    let read = page_record(Source::Claude, &lines, 0, |_, _, _| {});
+    unnamed(&read, false, &both, "off at the upload");
+
+    let mut early = lines.clone();
+    early[2] = early[2].replace("1970-01-11T23:59:02Z", "1969-12-31T23:59:02Z");
+    let read = page_record(Source::Claude, &early, 0, |_, _, _| {});
+    unnamed(&read, true, &both[..1], "logged before labels were on");
+    let (_, parts) = project(&read, &read.units[&10].1, true);
+    let kept = |p: &Value| p[1] == both[1] && p[3] == "tool_full" && p[4] == "blue/run";
+    assert!(parts.iter().any(kept), "{}", json!(parts));
+
+    for split in 1..lines.len() {
+        let read = page_record(Source::Claude, &lines, split, |index, _, resumed| {
+            if resumed {
+                index.gate.current.labels_on_since = None;
+            }
+        });
+        unnamed(&read, true, &both, &format!("withdrawn after {split}"));
+        let saved = serde_json::to_string(&read.starts).unwrap();
+        assert!(!saved.contains("Slack"), "saved after {split}");
+    }
+}
+
+/// [behaviour] Of a claude.ai connector only its name goes up, as
+/// `claude_ai_<name>` alone or before a tool's name: not its id, not an
+/// address, not another field of the line that logged it, and no text of its
+/// block or of its tool's definition. The same when the file is saved after
+/// any line.
+#[test]
+fn of_a_claude_connector_only_its_name_is_uploaded() {
+    let lines = connector_sequence(Some("2.1.341"));
+    for split in 0..lines.len() {
+        let record = page_record(Source::Claude, &lines, split, |_, _, _| {});
+        let (_, parts) = project(&record, &record.units[&10].1, true);
+        let sent = json!(parts).to_string();
+        for kept in [
+            CONNECTOR,
+            "connector.example",
+            "acme-prod",
+            "connector is named",
+            "Goes to",
+        ] {
+            assert!(!sent.contains(kept), "{kept}, saved after {split}");
+        }
+        let mut names = 0;
+        for part in &parts {
+            for (field, value) in part.as_array().unwrap().iter().enumerate() {
+                if !value.to_string().contains("Slack") {
+                    continue;
+                }
+                assert_eq!(field, 4, "saved after {split}");
+                assert!(
+                    value == "claude_ai_Slack" || value == "claude_ai_Slack/go",
+                    "{value}, saved after {split}"
+                );
+                names += 1;
+            }
+        }
+        assert!(names > 0, "saved after {split}");
+    }
+}
+
 /// [behaviour] A body goes by the last line with a time, also one the index
 /// does not read, and also when the file is saved between the two.
 #[test]
