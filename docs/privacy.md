@@ -925,7 +925,8 @@ it waits until the Claude sign-in changes.
 The **Readable labels** setting applies only to what is uploaded. Local data stays
 on the Mac either way, and the Mac app keeps showing it.
 
-With Readable labels off, in the upload passes that start after the change:
+With Readable labels off, in upload passes that start after the change and can
+read the setting:
 
 - Session titles and workspace and repository names are not uploaded.
 - Per-item names are not uploaded: skills, custom agents, memory and instruction
@@ -952,7 +953,7 @@ the setting from the server when a pass starts, so:
   the requests it has left.
 - If the daemon cannot read the setting when a pass starts, the daily context,
   context footprint and MCP inventory uploads use the last setting it read. If
-  that was on, they can still send names.
+  that was on, they can still send names. With no saved setting, they send none.
 
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
@@ -960,23 +961,26 @@ the upload:
 - **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks and
   lists of MCP tool names at session start.
 - **Names removed before storing:** the memory folder inventory, the scheduled
-  task lists and session-day counts. These counts keep the names of skills
-  bundled with the coding app.
+  task lists and session-day counts. These counts keep names that are the same for
+  every user: built-in tools, common commands, skills bundled with the coding app
+  and public connector IDs.
 - **Names stored, and hidden on Ottto's pages while labels are off:** the MCP
   inventory, and the names of tools, MCP servers, skills, custom agents and files
-  in the daily context and context footprint uploads. Workspace and repository
-  names are removed from these two before storing. The server can also send the
+  in the daily context and context footprint uploads. Workspace, repository and
+  Codex home names are removed from these two before storing. The server can also send the
   tools of an MCP inventory it receives this way to the token-count APIs
   described above.
 
 Turning labels off does not delete names the Ottto server already has. They are
-hidden on Ottto's pages while labels are off, and most show again when you turn
-labels back on. The uploads differ in one way: a later upload without names
-replaces the stored tool and file lists of the daily context, the memory folder
-inventory, the scheduled task lists, and the counts of any session day that is
-sent again. Those names show again only after the same data is uploaded with
-labels on. To have stored names deleted, delete your account in Ottto's settings,
-under **Danger zone**.
+hidden on Ottto's pages while labels are off, and names that are still stored can
+show again when you turn labels back on. The uploads differ: a later upload
+without names replaces the stored tool and file lists of the daily context, the
+memory folder inventory, the scheduled task lists, the title and environment name
+of a Codex cloud task, and the counts of a session day that is sent again. The
+lists and cloud tasks get names back with later uploads made with labels on.
+Session days from before you turned labels back on can stay without them. To have
+stored names deleted, delete your account in Ottto's settings, under
+**Danger zone**.
 
 The filter **always sends**: it never refuses, drops or delays a body because a
 toggle is off. Transport errors, authentication, money and proof validation, source
