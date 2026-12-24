@@ -16,6 +16,10 @@
 //! lines pass would hold a weight and a key per block and section, and would
 //! weigh the bodies of requests no reply accepts. The cost is one more read of
 //! one request's lines per start.
+//!
+//! A claude.ai connector is logged by id. Its parts hold the id until the
+//! walk ends, where each takes the name the app wrote beside that id in an
+//! instruction update this request shows, or none (`Walk::name_parts`).
 
 use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::loaded_name;
@@ -26,6 +30,7 @@ use crate::composition_kinds::{
     self as kinds, names, split_mcp_name, ClaudeAttachment, LineCtx, Part, Request1, Verdict,
 };
 use crate::context_composition::image_size::ImageRule;
+use crate::homebrew_step_aside::version_at_least;
 use crate::start_token_meter::count_claude;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,6 +218,8 @@ struct LogLine<'a> {
     rendered: Raw<'a>,
     #[serde(rename = "isCompactSummary", borrow)]
     is_compact_summary: Raw<'a>,
+    #[serde(borrow)]
+    version: Raw<'a>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -444,8 +451,10 @@ impl Starts {
             path,
             parts: Parts::default(),
             labels: false,
+            servers: BTreeMap::new(),
         };
         walk.request(&self.shapes)?;
+        walk.name_parts();
         walk.parts.fit(reply.measured_input, true)
     }
 }
@@ -511,6 +520,9 @@ struct Walk<'w, R, P> {
     parts: Parts,
     /// Every line that names something here was read with consent.
     labels: bool,
+    /// The names the instruction updates this request shows give the ids of
+    /// claude.ai connectors. Two names for one id are none.
+    servers: BTreeMap<Box<str>, Option<Box<str>>>,
 }
 
 impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_, R, P> {
@@ -562,8 +574,9 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     }
 
     /// Remember a successful cut before fitting, independently of its
-    /// neighbours. Resolve repository paths and tool labels from this
-    /// read's bytes before joining at either edge.
+    /// neighbours. Resolve repository paths from this read's bytes before
+    /// joining at either edge. A loaded tool and a claude.ai connector's id
+    /// stay as the file wrote them until the walk ends (`name_parts`).
     fn cached(
         &mut self,
         tag: u8,
@@ -583,12 +596,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             }
         };
         for (mut key, weight) in parts.0 {
-            if let Key::Start(_, kind, name) = &mut key {
-                match kind {
-                    Kind::Instructions => *name = name.as_deref().and_then(&mut self.path),
-                    Kind::ToolFull => *name = name.as_deref().map(|raw| loaded_name(raw, true)),
-                    _ => {}
-                }
+            if let Key::Start(_, Kind::Instructions, name) = &mut key {
+                *name = name.as_deref().and_then(&mut self.path);
             }
             self.push(key, weight);
         }
@@ -641,8 +650,11 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         Some(())
     }
 
-    /// The definition as logged, named like the rows of its calls. A typed
-    /// built-in without a name goes by its type.
+    /// The definition as logged, named like the rows of its calls; a
+    /// claude.ai connector's tool by the connector's name in this start when
+    /// it has one (`name_parts`). A typed built-in without a name goes
+    /// by its type. What one more definition adds to the request around its
+    /// own text is the tool's too.
     fn tool(&mut self, text: &str, view: &ToolView) -> Option<()> {
         let name = view.name.str().or_else(|| view.kind.str())?;
         let group = if split_mcp_name(&name).is_some() {
@@ -651,9 +663,51 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             FixedFront
         };
         let label = self.labels.then(|| name.into_owned().into_boxed_str());
-        self.weigh(Key::Start(group, Kind::ToolFull, label), text)?;
-        self.push(SYSTEM, TOOL_TOKENS);
+        let key = Key::Start(group, Kind::ToolFull, label);
+        self.weigh(key.clone(), text)?;
+        self.push(key, TOOL_TOKENS);
         Some(())
+    }
+
+    /// Keep the names an instruction update writes beside connector ids.
+    fn name_servers(&mut self, raw: &str) {
+        let fields: Value = serde_json::from_str(raw).unwrap_or_default();
+        let blocks = strs(&fields, "addedBlocks").into_iter();
+        for (id, block) in strs(&fields, "addedNames").into_iter().zip(blocks) {
+            let name = names::connector_server(id, block);
+            let known = self.servers.entry(id.into());
+            let known = known.or_insert_with(|| name.clone());
+            if *known != name {
+                *known = None;
+            }
+        }
+    }
+
+    /// Name each loaded tool like the rows of its calls, and put each
+    /// claude.ai connector's name, or none, in place of its id. Every part
+    /// passes here before it leaves the walk.
+    fn name_parts(&mut self) {
+        let named = |id: &str| self.servers.get(id).cloned().flatten();
+        for (key, _) in &mut self.parts.0 {
+            let Key::Start(_, kind, name) = key else {
+                continue;
+            };
+            let Some(raw) = name.as_deref() else {
+                continue;
+            };
+            *name = match kind {
+                // Without a name it counts as a refused one.
+                Kind::ServerListed | Kind::ServerInstructions if crate::hex::is_uuid(raw) => {
+                    named(raw).or_else(names::refused)
+                }
+                Kind::ToolFull => {
+                    let by_name = split_mcp_name(raw)
+                        .and_then(|(id, tool)| Some(format!("mcp__{}__{tool}", named(id)?)));
+                    Some(loaded_name(by_name.as_deref().unwrap_or(raw), true))
+                }
+                _ => continue,
+            };
+        }
     }
 
     fn message(&mut self, message: Raw) -> Option<()> {
@@ -839,6 +893,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     fn fields(&mut self, att: Att, at: Option<At>, text: &str) -> Option<()> {
         let line;
         let owned: Option<String>;
+        let mut names_servers = false;
         let raw = match at {
             Some(at) => {
                 line = self.line(at)?;
@@ -846,6 +901,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 if view.kind.str()? != "attachment" {
                     return None;
                 }
+                names_servers = self.labels
+                    && view.version.str().is_some_and(|version| {
+                        version_at_least(&version, CONNECTOR_SENTENCE_SINCE)
+                    });
                 view.attachment.text()?
             }
             None => "null",
@@ -865,7 +924,11 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 Att::Notes => walk.notes(text, &fields),
                 Att::Skills | Att::Agents | Att::Listed => walk.list(att, text, &fields),
             }
-        })
+        })?;
+        if names_servers && att == Att::Notes {
+            self.name_servers(raw);
+        }
+        Some(())
     }
 
     /// Each file's content where it occurs, in order; labels and wrappers
@@ -983,7 +1046,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                         Some((server, _)) => Key::Start(
                             YourSetup,
                             Kind::ServerListed,
-                            owner_name(server, labels(name)),
+                            server_name(server, labels(name)),
                         ),
                         None => Key::Start(
                             FixedFront,
@@ -1051,7 +1114,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 continue;
             }
             let logged = added.iter().any(|(_, known)| *known == name);
-            let name = owner_name(name, self.labels && logged);
+            let name = server_name(name, self.labels && logged);
             ends.extend([
                 (OTHER, at),
                 (Key::Start(YourSetup, Kind::ServerInstructions, name), end),
@@ -1201,6 +1264,20 @@ fn follow(file: &[&str], back: &[usize], mut run: usize, line: &str) -> usize {
         }
         run = back[run - 1];
     }
+}
+
+/// The first Claude Code version that writes the sentence naming a claude.ai
+/// connector. In an older block the same words are the connector's own.
+const CONNECTOR_SENTENCE_SINCE: &str = "2.1.341";
+
+/// A listed server's name. A claude.ai connector's id stays as the file
+/// wrote it until the walk ends (`Walk::name_parts`), where this
+/// start's own text names it or it gets no name. No id leaves the walk.
+fn server_name(raw: &str, labels: bool) -> Option<Box<str>> {
+    if labels && crate::hex::is_uuid(raw) {
+        return Some(raw.into());
+    }
+    owner_name(raw, labels)
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {
