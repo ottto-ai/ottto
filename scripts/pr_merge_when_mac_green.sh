@@ -18,10 +18,12 @@ MIN_INTERVAL=60
 # Two hours: a queued PR waits for its PR checks and then a full queue round
 # (Mac slot wait plus the Mac job) inside one shared budget.
 DEFAULT_TIMEOUT=7200
-PR_FIELDS="id,state,isDraft,headRefOid,mergeable,baseRefName,headRefName,isCrossRepository,headRepository,headRepositoryOwner,title"
+PR_FIELDS="id,state,isDraft,headRefOid,mergeable,baseRefName,headRefName,isCrossRepository,headRepository,headRepositoryOwner,title,body"
 # Optional local list of extended regexes, one per line, that a PR title must
 # not match (the title becomes the squash subject on the base branch).
 TITLE_DENY_FILE="${OTTTO_PR_TITLE_DENY_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/ottto/pr-title-deny.ere}"
+# The same kind of list for the PR description, matched line by line.
+BODY_DENY_FILE="${OTTTO_PR_BODY_DENY_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/ottto/pr-body-deny.ere}"
 
 EXIT_USAGE=2
 EXIT_REFUSED=3
@@ -79,12 +81,15 @@ Environment:
                             must not match; default
                             ${XDG_CONFIG_HOME:-~/.config}/ottto/pr-title-deny.ere.
                             No file means no title check.
+  OTTTO_PR_BODY_DENY_FILE   the same for each line of the PR description;
+                            default
+                            ${XDG_CONFIG_HOME:-~/.config}/ottto/pr-body-deny.ere.
 
 Exit codes:
   0  merged
   2  usage error or missing tool
   3  refused: PR is not open, has merge conflicts (CONFLICTING), its title
-     matches the title deny list, or the base branch has no merge queue
+     or description matches a deny list, or the base branch has no merge queue
   4  a required check finished without success, or PR removed from merge queue
      (after at most two re-enqueues when GitHub never started a queue job)
   5  the PR head changed while waiting; rerun for the new head
@@ -260,27 +265,35 @@ refuse_unmergeable() {
   fi
 }
 
-# The title is the squash subject: refuse one that matches the local deny list.
-# Messages name no pattern, so the list itself is never printed. A list that
-# cannot be read or evaluated refuses rather than letting the title through.
-refuse_denied_title() {
-  [ -s "$TITLE_DENY_FILE" ] || return 0
-  local patterns pattern title status=0
-  # Blank and comment lines are dropped: an empty pattern would match any title.
-  patterns="$(grep -Ev '^[[:space:]]*(#|$)' "$TITLE_DENY_FILE")" || status=$?
+# refuse_denied_field <json field> <name in messages> <deny file>
+# The title is the squash subject and the description stays public: refuse text
+# that matches the local deny list. Messages name no pattern, so the list itself
+# is never printed. A list that cannot be read or evaluated refuses rather than
+# letting the text through.
+refuse_denied_field() {
+  local field="$1" name="$2" file="$3" patterns pattern text line status=0
+  [ -s "$file" ] || return 0
+  # Blank and comment lines are dropped: an empty pattern would match any text.
+  patterns="$(grep -Ev '^[[:space:]]*(#|$)' "$file")" || status=$?
   [ "$status" -le 1 ] \
-    || die "$EXIT_REFUSED" "the title deny list ($TITLE_DENY_FILE) could not be read; fix it and rerun"
-  title="$(pr_field title)"
+    || die "$EXIT_REFUSED" "the $name deny list ($file) could not be read; fix it and rerun"
+  # Descriptions edited in the browser have CRLF line ends.
+  text="$(pr_field "$field" | tr -d '\r')"
   while IFS= read -r pattern; do
     [ -n "$pattern" ] || continue
     status=0
-    grep -Eq -e "$pattern" <<<"$title" 2>/dev/null || status=$?
+    line="$(grep -En -m1 -e "$pattern" <<<"$text" 2>/dev/null)" || status=$?
     case "$status" in
-      0) die "$EXIT_REFUSED" "PR #$pr title matches the title deny list ($TITLE_DENY_FILE); edit the title and rerun" ;;
+      0) die "$EXIT_REFUSED" "PR #$pr $name matches the $name deny list ($file) in line ${line%%:*}; edit the $name and rerun" ;;
       1) ;;
-      *) die "$EXIT_REFUSED" "the title deny list ($TITLE_DENY_FILE) could not be evaluated; fix it and rerun" ;;
+      *) die "$EXIT_REFUSED" "the $name deny list ($file) could not be evaluated; fix it and rerun" ;;
     esac
   done <<<"$patterns"
+}
+
+refuse_denied_text() {
+  refuse_denied_field title title "$TITLE_DENY_FILE"
+  refuse_denied_field body description "$BODY_DENY_FILE"
 }
 
 # Prints "<verdict>|<detail>" for the required checks on $1, judging for each
@@ -294,7 +307,7 @@ refuse_denied_title() {
 # fork PRs, so for a cross-repository PR a run with no PR links counts when its
 # head repository and branch match the PR's.
 checks_status() {
-  local sha="$1" checks runs
+  local sha="$1" checks runs pr_view
   checks="$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?filter=all&per_page=100" \
     --paginate --jq '{total_count, check_runs}')" || return 1
   checks="$(printf '%s\n' "$checks" | jq -s '{
@@ -302,11 +315,13 @@ checks_status() {
     check_runs: (map(.check_runs // []) | add // [] | unique_by(.id))}')" || return 1
   runs="$(gh api "repos/{owner}/{repo}/actions/runs?head_sha=$sha&event=pull_request&per_page=100")" \
     || return 1
+  # Without the description, which can be too long for a command argument.
+  pr_view="$(printf '%s' "$pr_json" | jq -c 'del(.body)')" || return 1
   jq -nr \
     --argjson required "$REQUIRED_CHECKS" \
     --arg sha "$sha" \
     --argjson pr "$pr" \
-    --argjson pr_view "$pr_json" \
+    --argjson pr_view "$pr_view" \
     --argjson checks "$checks" \
     --argjson runs "$runs" '
       $pr_view.baseRefName as $base
@@ -566,7 +581,7 @@ wait_for_queue() {
 
 read_pr
 refuse_unmergeable
-refuse_denied_title
+refuse_denied_text
 base="$(pr_field baseRefName)"
 base_path="$(printf '%s' "$base" | jq -sRr @uri)"
 rules="$(gh api "repos/{owner}/{repo}/rules/branches/$base_path")" \
@@ -591,7 +606,7 @@ used_run=0
 while :; do
   read_pr
   refuse_unmergeable
-  refuse_denied_title
+  refuse_denied_text
   current_sha="$(pr_field headRefOid)"
   if [ "$current_sha" != "$head_sha" ]; then
     die "$EXIT_HEAD_MOVED" "PR #$pr head moved from $head_sha to $current_sha; rerun to wait for the new head"
