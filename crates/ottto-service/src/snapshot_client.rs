@@ -1488,33 +1488,37 @@ impl SnapshotApiClient {
         self.upload_batch_with_item_cap(
             relay_token,
             request,
-            enforce_head_cas,
-            crate::snapshots::claude_request_identity::MAX_ITEM_BYTES,
-            0,
+            crate::snapshots::BatchSendOptions {
+                enforce_head_cas,
+                item_cap: crate::snapshots::claude_request_identity::MAX_ITEM_BYTES,
+                trimmed_items: 0,
+            },
             || None,
+            || Ok(()),
         )
     }
 
-    /// `item_cap` is this pass's receiver limit; it selects the gzip budget.
+    /// `ensure_authority` is the caller's check before its first send; it runs
+    /// again before a refused gzip batch is resent plain.
     pub(crate) fn upload_batch_with_item_cap<'a>(
         &self,
         relay_token: &str,
         request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
-        enforce_head_cas: bool,
-        item_cap: usize,
-        trimmed_items: usize,
+        options: crate::snapshots::BatchSendOptions,
         folders: impl Fn() -> Option<&'a crate::snapshot_roots::folders::Page>,
+        ensure_authority: impl FnOnce() -> Result<()>,
     ) -> Result<SnapshotBatchResponse> {
         let mut resources = crate::local_resource_diagnostics::UploadCall::start(&request.source);
-        let enforce_head_cas = enforce_head_cas || request.items().any(declares_head_cas);
+        let enforce_head_cas = options.enforce_head_cas || request.items().any(declares_head_cas);
         let encode = || {
             request
-                .upload_bytes(enforce_head_cas, folders(), item_cap)
+                .upload_bytes(enforce_head_cas, folders(), options.item_cap)
                 .map_err(|error| anyhow!("serialize snapshot batch failed: {error}"))
         };
         let (mut body, projected) = encode()?;
         resources.serialized(body.len());
-        let compressed = gzip_snapshot_batch(&body, snapshot_upload_gzip_enabled(), item_cap);
+        let compressed =
+            gzip_snapshot_batch(&body, snapshot_upload_gzip_enabled(), options.item_cap);
         // Counts only for the server's logs: why each item is sent.
         let version = crate::snapshots::collector_version();
         let reasons = crate::local_resource_diagnostics::change_reason::request_header(
@@ -1539,9 +1543,9 @@ impl SnapshotApiClient {
         };
         // Count this batch offer once, before the first POST attempt: per
         // offer; a re-offer counts again.
-        if trimmed_items != 0 {
+        if options.trimmed_items != 0 {
             crate::local_resource_diagnostics::pass_outcomes(|counts| {
-                counts.counted_positions_trimmed_items += trimmed_items as u64;
+                counts.counted_positions_trimmed_items += options.trimmed_items as u64;
             });
         }
         // Sent inline rather than through a closure: a closure returning
@@ -1569,6 +1573,7 @@ impl SnapshotApiClient {
             if projected {
                 body = encode()?.0;
             }
+            ensure_authority()?;
             let post = request_builder();
             resources.attempt(body.len(), false);
             outcome = relay_sent(relay_token, post.send_bytes(&body));
