@@ -497,7 +497,7 @@ rotating the token and Claude Code saving it; the customer's own short Claude
 Code commands; and Claude processes started under user MCP servers or hooks of
 the `/context` read.
 
-## Accounts used by T3 Code
+## Apps that open sessions
 
 When T3 Code is installed, authenticated account status lists each T3 Code
 Claude provider under the account whose config folder it uses, in
@@ -509,12 +509,23 @@ Claude Code's default) and **Compact idle threads** (set on the provider, or
 folder are two rows. A provider with no folder is shown on the default account
 as unconfirmed, because its own environment could point elsewhere.
 
-The daemon reads only named keys of `~/.t3/userdata/settings.json`, again only
-when the file changes, and only while the Claude source is on. It never
-decodes a provider's `environment` (where API keys live) or launch arguments,
-never writes T3 Code's files, and never reads T3 Code's database or secrets.
-Nothing is saved, logged beyond a count line, or uploaded. The match is
-display only: it never moves usage or cost between accounts.
+The settings reader reads only named keys of `~/.t3/userdata/settings.json`
+on each account reply while the Claude source is on. It skips provider
+environments and launch arguments. It never writes the file, saves the
+settings, logs them or uploads them.
+
+When Codex collection is also on, explicit Codex providers appear separately
+in `codex_providers`. Each has a display label and an enabled flag. The
+built-in provider may use the default Codex account (`account` is
+`default_unconfirmed`). The app can override that choice. Other providers
+omit the account hint. The reader never opens a login or assigns usage.
+
+The optional `last_session_at` is the latest start observed on this machine
+for a session with host sender evidence. It is independent of the settings
+file time. Conductor has only the app name, start time and an ordered
+`agents` list (Claude Code, Codex or both). No Conductor settings are read.
+Only enabled sources contribute. Older sessions can be missing until a normal
+scan sees them with sender attribution enabled and receiver support.
 
 ## Tips
 

@@ -3593,19 +3593,19 @@ pub struct ClaudeAccountsStatusV1 {
     /// renewal and expired saved slots only); older clients ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_covers_limit_reads: Option<bool>,
-    /// Settings of desktop apps that run Claude Code with these accounts, one
-    /// entry per app found. Authenticated local control only: never uploaded,
-    /// saved, logged or put in diagnostics. Absent while the Claude source is
-    /// paused or not approved, and from older daemons; older clients ignore it.
+    /// Desktop app settings and observed starts, authenticated local control
+    /// only. No settings are saved. Absent while the Claude source is paused
+    /// or not approved. Previous Mac readers skip unknown apps and fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_apps: Vec<HostAppSettingsV1>,
 }
 
-/// A desktop app that starts Claude Code sessions with its own settings.
+/// Desktop apps recognized from local session evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostAppV1 {
     T3Code,
+    Conductor,
 }
 
 /// Whether the app's settings file could be read. Only `ok` carries values.
@@ -3619,10 +3619,24 @@ pub enum HostAppSettingsFileStateV1 {
     Unreadable,
 }
 
-/// One desktop app's settings as they apply to this machine's Claude accounts.
+/// Only the authenticated account reply carries these local observations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostAppSettingsV1 {
-    pub app: HostAppV1,
+#[serde(tag = "app", rename_all = "snake_case")]
+pub enum HostAppSettingsV1 {
+    T3Code(T3CodeSettingsV1),
+    Conductor {
+        last_session_at: Rfc3339Timestamp,
+        agents: Vec<SourceKind>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3CodeSettingsV1 {
+    /// Latest observed session start, independent of the file timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_at: Option<Rfc3339Timestamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codex_providers: Vec<HostAppCodexProviderV1>,
     pub settings_file: HostAppSettingsFileStateV1,
     /// The settings file's modification time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3637,6 +3651,33 @@ pub struct HostAppSettingsV1 {
     /// provider id. Two providers on one account stay two rows.
     #[serde(default)]
     pub providers: Vec<HostAppProviderV1>,
+}
+
+/// A display hint for the existing Codex account status. An app override
+/// can select another login, so this never establishes identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAppCodexAccountV1 {
+    DefaultUnconfirmed,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAppCodexProviderV1 {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<HostAppCodexAccountV1>,
+    pub enabled: bool,
+}
+
+impl std::fmt::Debug for HostAppCodexProviderV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostAppCodexProviderV1")
+            .field("label_len", &self.label.len())
+            .field("account", &self.account)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 /// One Claude provider configured in a desktop app, under the account
@@ -7014,6 +7055,45 @@ mod tests {
         status.host_apps = vec![serde_json::from_value(entry.clone()).expect("entry")];
         let wire = serde_json::to_value(&status).expect("status json");
         assert_eq!(wire["host_apps"], serde_json::json!([entry]));
+        // The earlier Mac reader uses a per-entry failable decode and
+        // recognizes only the T3 Code tag. Extra fields are ignored.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "app")]
+        enum LegacyApp {
+            #[serde(rename = "t3_code")]
+            T3 {
+                providers: Vec<HostAppProviderV1>,
+                settings_file: HostAppSettingsFileStateV1,
+                unmatched_providers: u16,
+            },
+        }
+        let mut updated = entry;
+        updated["last_session_at"] = serde_json::json!("2026-12-19T10:00:00Z");
+        updated["codex_providers"] = serde_json::json!([
+            {"label":"Example Codex","account":"default_unconfirmed","enabled":true},
+            {"label":"Other","enabled":false}
+        ]);
+        let apps = serde_json::json!([updated, {
+            "app":"conductor","last_session_at":"2026-12-16T10:00:00Z","agents":["codex"]
+        }]);
+        status.host_apps = serde_json::from_value(apps.clone()).unwrap();
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["host_apps"], apps);
+        let mut known = wire["host_apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|app| serde_json::from_value::<LegacyApp>(app.clone()).ok());
+        let LegacyApp::T3 {
+            providers,
+            settings_file,
+            unmatched_providers,
+        } = known.next().unwrap();
+        assert_eq!(providers[0].label, "Claude Work");
+        assert_eq!(settings_file, HostAppSettingsFileStateV1::Ok);
+        assert_eq!(unmatched_providers, 1);
+        assert!(known.next().is_none());
+        assert!(!format!("{:?}", status.host_apps).contains("Example Codex"));
         let debug = format!("{:?}", status.host_apps);
         assert!(!debug.contains("Claude Work"), "{debug}");
     }

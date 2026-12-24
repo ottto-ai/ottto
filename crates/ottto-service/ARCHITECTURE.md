@@ -628,6 +628,20 @@ sender unknown until another normal read.
 No additional file is selected. Only the app and proved sender classes
 enter the existing optional member.
 
+## Local host app activity
+
+Active-session reconciliation folds the existing host marker and session
+start into two optional latest starts per source in its local JSON file.
+A quiet pass keeps those observations independently of the active window.
+The stamped status view shares the reconciliation so an account request
+can read the starts without cloning sessions or retaining watermarks.
+Old files start without these observations. A downgrade can forget them
+on the next write. No transcript is selected to populate this display.
+
+Authenticated Claude account replies combine these observations across
+enabled sources. Settings and provider labels are read separately on demand.
+Neither the local maxima nor the settings are added to an upload.
+
 ## Codex sidecar facts
 
 The process-owned transcript cache retains complete Codex home facts in RAM,

@@ -47,6 +47,15 @@ pub(crate) struct HostDispatch {
     followups: [bool; 3],
 }
 
+impl HostDispatch {
+    pub(crate) fn local_app(self) -> ottto_protocol::HostAppV1 {
+        match self.app {
+            App::T3Code => ottto_protocol::HostAppV1::T3Code,
+            App::Conductor { .. } => ottto_protocol::HostAppV1::Conductor,
+        }
+    }
+}
+
 impl fmt::Debug for HostDispatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostDispatch")

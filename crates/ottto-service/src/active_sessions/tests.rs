@@ -2565,3 +2565,16 @@ fn test_snapshot(session_id: &str, last_activity: &str) -> SnapshotItem {
         attribution_facts: Vec::new(),
     }
 }
+
+/// [format] Old files and damaged app evidence preserve the activity baseline.
+#[test]
+fn host_start_supplement_is_independent_of_watermarks() {
+    let mut old = serde_json::json!({"watermarks":{"example":"2026-01-01T00:00:00Z"}});
+    let cache: ActiveSessionCache = serde_json::from_value(old.clone()).unwrap();
+    assert!(cache.host_starts.is_empty());
+    old["host_starts"] = serde_json::json!({"t3_code":"bad","conductor":42});
+    let cache: ActiveSessionCache = serde_json::from_value(old).unwrap();
+    assert_eq!(cache.watermarks["example"], "2026-01-01T00:00:00Z");
+    assert_eq!(cache.host_starts.t3_code, None);
+    assert_eq!(cache.host_starts.conductor, Some(42));
+}
