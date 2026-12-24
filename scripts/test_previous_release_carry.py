@@ -7,10 +7,13 @@ import tempfile
 import unittest
 
 from previous_release_carry import (BEGIN_PASS_SOURCE_ONLY, BEGIN_PASS_WITH_INDEX,
+                                    CHECK_FACT_TAGS_INDEX_ONLY,
+                                    CHECK_FACT_TAGS_WITH_SOURCE,
                                     FACT_PAGES_OWN_DECISION, FACT_PAGES_READ,
                                     HEAD_DEBT_PARTS, HELD_DEBT_ROW_KINDS,
                                     LOAD_LOCKED_PATH_ONLY, LOAD_LOCKED_WITH_CUSTODY,
-                                    REVISION_FRAGMENT_OWNER, check_per_file_report,
+                                    REVISION_FRAGMENT_OWNER, TAIL_LOAD,
+                                    check_per_file_report,
                                     code_only, decode_head, per_file_probe,
                                     progress_probe)
 
@@ -394,6 +397,10 @@ RELEASE_0_1_272_PROGRESS = "6ad021f89d43fd69e99d6efd196a37f4e555985d569e30c6d4cf
 OLD_BEGIN_PASS = ("fn begin_pass(&self, source: SnapshotSource, state_dir: &Path, "
                   "index_path: &Path)")
 OLD_LOAD_LOCKED = "fn load_locked(path: &Path, _importable: bool, custody: bool)"
+INDEX_ONLY_FACT_TAGS = ("pub(super) fn check_fact_tags(\n    index: &ScanIndex,\n    key: &str,\n"
+                        "    head: &TailHead,\n    mut keep: impl FnMut(u64, Vec<u8>),\n)")
+WITH_SOURCE_FACT_TAGS = INDEX_ONLY_FACT_TAGS.replace(
+    "    index:", "    source: SnapshotSource,\n    index:")
 
 
 def write(old, relative, text):
@@ -436,13 +443,40 @@ class Contract(unittest.TestCase):
             probe, classifier = per_file_probe(old)
             self.assertEqual(classifier, "read_fact_page")
             self.assertIn(FACT_PAGES_READ, probe)
-            load = old / "crates/ottto-service/src/snapshots/tail_source/load.rs"
-            load.parent.mkdir(parents=True)
-            load.write_text("pub(super) fn check_fact_tags(\n")
-            probe, classifier = per_file_probe(old)
-            self.assertEqual(classifier, "check_fact_tags")
-            self.assertIn(FACT_PAGES_OWN_DECISION, probe)
-            self.assertNotIn("__FACT_PAGES__", probe)
+            for text, call in ((INDEX_ONLY_FACT_TAGS, CHECK_FACT_TAGS_INDEX_ONLY),
+                               (WITH_SOURCE_FACT_TAGS, CHECK_FACT_TAGS_WITH_SOURCE)):
+                write(old, TAIL_LOAD, text)
+                probe, classifier = per_file_probe(old)
+                self.assertEqual(classifier, "check_fact_tags")
+                self.assertIn(FACT_PAGES_OWN_DECISION.replace("__CHECK_FACT_TAGS__", call), probe)
+                self.assertNotIn("__FACT_PAGES__", probe)
+
+    def test_check_fact_tags_is_found_whatever_the_spacing(self):
+        for gap in ("  ", "\n    ", " /* the tag check */ ", " // the tag check\n"):
+            for known, call in ((INDEX_ONLY_FACT_TAGS, CHECK_FACT_TAGS_INDEX_ONLY),
+                                (WITH_SOURCE_FACT_TAGS, CHECK_FACT_TAGS_WITH_SOURCE)):
+                with self.subTest(gap=gap, call=call), tempfile.TemporaryDirectory() as tmp:
+                    old = Path(tmp)
+                    fixture(old, SOURCE_ONLY_FIXTURE)
+                    write(old, TAIL_LOAD, known.replace("fn check", f"fn{gap}check"))
+                    probe, classifier = per_file_probe(old)
+                    self.assertEqual(classifier, "check_fact_tags")
+                    self.assertIn(call, probe)
+
+    def test_unknown_or_repeated_check_fact_tags_fails(self):
+        unknown = "pub(super) fn check_fact_tags(\n    index: &ScanIndex,\n)"
+        for text in (unknown, unknown.replace("fn check", "fn  check"),
+                     unknown.replace("fn check", "fn /* tags */ check"),
+                     unknown.replace("fn check", "fn r#check"),
+                     INDEX_ONLY_FACT_TAGS + WITH_SOURCE_FACT_TAGS,
+                     INDEX_ONLY_FACT_TAGS + "\n#[cfg(windows)]\n" + unknown,
+                     WITH_SOURCE_FACT_TAGS + "\n#[cfg(windows)]\n" + unknown):
+            with tempfile.TemporaryDirectory() as tmp:
+                old = Path(tmp)
+                fixture(old, SOURCE_ONLY_FIXTURE)
+                write(old, TAIL_LOAD, text)
+                with self.assertRaises(RuntimeError):
+                    per_file_probe(old)
 
     def test_probe_begins_the_pass_the_previous_release_way(self):
         for text, call, other in ((INDEX_FIXTURE, BEGIN_PASS_WITH_INDEX, BEGIN_PASS_SOURCE_ONLY),
@@ -465,8 +499,7 @@ class Contract(unittest.TestCase):
             runtime(old, CUSTODY_RUNTIME)
             probe, _ = per_file_probe(old)
             self.assertEqual(digest(probe), MAIN_PER_FILE_READ)
-            write(old, "crates/ottto-service/src/snapshots/tail_source/load.rs",
-                  "pub(super) fn check_fact_tags(\n")
+            write(old, TAIL_LOAD, INDEX_ONLY_FACT_TAGS)
             probe, _ = per_file_probe(old)
             self.assertEqual(digest(probe), MAIN_PER_FILE_OWN)
             self.assertEqual(digest(progress_probe(old)), MAIN_PROGRESS)
@@ -529,8 +562,7 @@ class Contract(unittest.TestCase):
                 fixture(old, fixture_text)
                 runtime(old, runtime_text)
                 read = digest(per_file_probe(old)[0])
-                write(old, "crates/ottto-service/src/snapshots/tail_source/load.rs",
-                      "pub(super) fn check_fact_tags(\n")
+                write(old, TAIL_LOAD, INDEX_ONLY_FACT_TAGS)
                 self.assertEqual((read, digest(per_file_probe(old)[0]),
                                   digest(progress_probe(old))), digests)
 
