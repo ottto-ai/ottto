@@ -17,8 +17,8 @@ use crate::control::backend_http::{
 use crate::{LocalApiError, LocalDaemon};
 use ottto_protocol::{
     cloud_account_id, cloud_stack_name_from_id, cloud_uuid, gcp_export_table, CloudConnectEnsure,
-    CloudConnectFailure as Failure, CloudConnectSubmit, Expect, LocalControlCommand as Command,
-    CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_MAX_TIMEOUT_MS,
+    CloudConnectFailure as Failure, CloudConnectSubmit, Expect, GcpExpect,
+    LocalControlCommand as Command, CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_MAX_TIMEOUT_MS,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -133,7 +133,7 @@ fn dispatch_inner(daemon: &LocalDaemon, command: Command) -> Result<Value, Failu
         } => {
             let expect = match (observed_aws_account_id, gcp_expect) {
                 (Some(account), None) => Expect::AwsAccount(account),
-                (None, Some(expect @ Expect::Gcp { .. })) => expect,
+                (None, Some(expect)) => Expect::Gcp(expect),
                 _ => return Err(invalid_argument()),
             };
             if !expect.valid() {
@@ -487,7 +487,7 @@ impl SetupRunServer<'_> {
         let Some(approval) = approval.filter(|approval| !approval.is_null()) else {
             return Ok(attempt);
         };
-        let device = if matches!(expect, Expect::Gcp { .. }) {
+        let device = if matches!(expect, Expect::Gcp(_)) {
             let binding = ottto_core::FileDeviceStore::default()
                 .load_with_credential_generation()
                 .ok()
@@ -584,7 +584,7 @@ impl SetupRunServer<'_> {
                     }
                     Some(SignOutcome::BiometricUnavailable | SignOutcome::AppUnavailable) => {
                         // Vertex has no browser fallback. Retry the same approval with a fresh prompt.
-                        if matches!(expect, Expect::Gcp { .. }) {
+                        if matches!(expect, Expect::Gcp(_)) {
                             sign_queue().cancel(&request);
                         }
                     }
@@ -601,7 +601,7 @@ impl SetupRunServer<'_> {
                 json!({"where": "browser", "browser_url": url, "approval_id": approval_id});
             return Ok(attempt);
         }
-        if matches!(expect, Expect::Gcp { .. }) {
+        if matches!(expect, Expect::Gcp(_)) {
             return Err(Failure::new(
                 "mac_app_required",
                 "Open Ottto and set up Touch ID if needed. If Touch ID is unavailable right now, open your MacBook lid or try Touch ID again. Then run the same command.",
@@ -667,10 +667,10 @@ pub(super) fn checked_approval(
                 return Err(invalid_server());
             }
         }
-        Expect::Gcp {
+        Expect::Gcp(GcpExpect {
             target: bound,
             setup_code,
-        } => {
+        }) => {
             let (device_id, generation) = device.as_ref().ok_or_else(invalid_server)?;
             let (project, account) =
                 gcp_export_table(&bound.export_table).ok_or_else(invalid_server)?;

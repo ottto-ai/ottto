@@ -36,31 +36,35 @@ pub enum CloudConnectSubmit {
         input_revision: u32,
         request_id: String,
         gcp_result: Box<GcpSetupResult>,
-        expect: Expect,
+        expect: GcpExpect,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcpExpect {
+    pub target: GcpTarget,
+    pub setup_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expect {
     AwsAccount(String),
-    Gcp {
-        target: GcpTarget,
-        setup_code: String,
-    },
+    Gcp(GcpExpect),
 }
 
 impl Expect {
     pub fn source(&self) -> &'static str {
         match self {
             Self::AwsAccount(_) => "bedrock",
-            Self::Gcp { .. } => "vertex",
+            Self::Gcp(_) => "vertex",
         }
     }
 
     pub fn valid(&self) -> bool {
         match self {
             Self::AwsAccount(id) => cloud_account_id(id),
-            Self::Gcp { target, setup_code } => target.view(setup_code).is_some(),
+            Self::Gcp(GcpExpect { target, setup_code }) => target.view(setup_code).is_some(),
         }
     }
 }
@@ -172,10 +176,7 @@ pub struct GcpSetupResult {
 }
 
 impl GcpSetupResult {
-    pub fn check(&self, expect: &Expect) -> bool {
-        let Expect::Gcp { target, setup_code } = expect else {
-            return false;
-        };
+    pub fn check(&self, GcpExpect { target, setup_code }: &GcpExpect) -> bool {
         self.script_version == GCP_SCRIPT_PIN.0
             && (1..=20).contains(&self.project_number.len())
             && self.project_number.bytes().all(|b| b.is_ascii_digit())
@@ -416,7 +417,7 @@ mod tests {
 #[test]
 fn vertex_result_is_bound() {
     let table = "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC";
-    let expect = Expect::Gcp {
+    let expect = GcpExpect {
         target: GcpTarget {
             export_table: table.into(),
             location: "EU".into(),

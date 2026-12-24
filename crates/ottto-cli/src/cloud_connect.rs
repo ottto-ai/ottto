@@ -790,7 +790,7 @@ fn check_features(status: &Value) -> Result<(), Failure> {
 fn poll_command(id: &str, expect: &Expect, timeout_ms: u64) -> Command {
     let (observed_aws_account_id, gcp_expect) = match expect {
         Expect::AwsAccount(account) => (Some(account.clone()), None),
-        Expect::Gcp { .. } => (None, Some(expect.clone())),
+        Expect::Gcp(gcp) => (None, Some(gcp.clone())),
     };
     Command::CloudConnectPoll {
         attempt_id: id.into(),

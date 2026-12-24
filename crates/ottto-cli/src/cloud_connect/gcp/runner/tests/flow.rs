@@ -82,7 +82,15 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
         assert_eq!(request["protocol_version"], version);
         if name == "cloud_connect_poll" {
             assert!(request.get("observed_aws_account_id").is_none());
-            assert_eq!(request["gcp_expect"]["Gcp"]["setup_code"], CODE);
+        }
+        if matches!(name, "cloud_connect_poll" | "cloud_connect_submit") {
+            let expected = json!({"target":{"export_table":TABLE,"location":"EU","metrics_projects":[]},"setup_code":CODE});
+            let field = if name == "cloud_connect_poll" {
+                &request["gcp_expect"]
+            } else {
+                &request["body"]["expect"]
+            };
+            assert_eq!(field, &expected);
         }
         let payload = match name {
             _ if case.ends_with("-failed") => json!({"cloud_error":{

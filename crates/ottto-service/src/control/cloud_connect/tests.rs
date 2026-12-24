@@ -1654,14 +1654,14 @@ fn vertex_approval_is_bound() {
         organization_id: ORG_ID,
         attempt_id: id,
         device: Some(("device".into(), 1)),
-        expect: &ottto_protocol::Expect::Gcp {
+        expect: &ottto_protocol::Expect::Gcp(ottto_protocol::GcpExpect {
             target: ottto_protocol::GcpTarget {
                 export_table: table.into(),
                 location: "EU".into(),
                 metrics_projects: vec!["my-test".into()],
             },
             setup_code: "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz".into(),
-        },
+        }),
     };
     let facts = json!({
         "v":"ottto.cloud_connect.approval.v4","aud":scope.audience,"approval_id":approval_id,"attempt_id":id,"org_id":ORG_ID,
@@ -1720,7 +1720,7 @@ fn vertex_approval_vectors_match_the_local_setup() {
             organization_id: "00000000-0000-4000-8000-000000000003",
             attempt_id,
             device: Some(("00000000-0000-4000-8000-000000000004".into(), 1)),
-            expect: &Expect::Gcp {
+            expect: &Expect::Gcp(ottto_protocol::GcpExpect {
                 target: GcpTarget {
                     export_table: "demo-billing.exports.gcp_billing_export_v1_ABC123_456DEF_789ABC"
                         .into(),
@@ -1728,7 +1728,7 @@ fn vertex_approval_vectors_match_the_local_setup() {
                     metrics_projects,
                 },
                 setup_code: "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz".into(),
-            },
+            }),
         };
         let check = |payload_b64: &str| {
             let approval = json!({

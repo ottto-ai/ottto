@@ -7,7 +7,7 @@ mod cloud_connect;
 pub use cloud_connect::{
     cloud_account_id, cloud_stack_id, cloud_stack_name, cloud_stack_name_from_id, cloud_uuid,
     gcp_export_table, gcp_project, CloudConnectEnsure, CloudConnectFailure, CloudConnectSubmit,
-    CloudTemplatePin, Expect, GcpSetupResult, GcpTarget, TemplatePin, TemplatePinId,
+    CloudTemplatePin, Expect, GcpExpect, GcpSetupResult, GcpTarget, TemplatePin, TemplatePinId,
     CLOUD_CONNECT_ATTEMPT_SCHEMA, CLOUD_CONNECT_CONTROL_PROTOCOL_VERSION,
     CLOUD_CONNECT_MAX_TIMEOUT_MS, CLOUD_CONNECT_REGION, CLOUD_CONNECT_WEB_URL, GCP_SCRIPT_PIN,
     TEMPLATE_ORIGIN, VERTEX_CONTROL_PROTOCOL_VERSION,
@@ -4357,7 +4357,7 @@ pub enum LocalControlCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         observed_aws_account_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        gcp_expect: Option<Expect>,
+        gcp_expect: Option<GcpExpect>,
         timeout_ms: u64,
     },
     CloudConnectCancel {

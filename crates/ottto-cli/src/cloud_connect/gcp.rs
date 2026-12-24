@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{sanitize_for_terminal, CloudConnectFlags};
 use ottto_protocol::{
-    cloud_uuid, gcp_export_table, CloudConnectEnsure, CloudConnectSubmit, Expect, GcpSetupResult,
-    GcpTarget, GCP_SCRIPT_PIN,
+    cloud_uuid, gcp_export_table, CloudConnectEnsure, CloudConnectSubmit, Expect, GcpExpect,
+    GcpSetupResult, GcpTarget, GCP_SCRIPT_PIN,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -82,8 +82,8 @@ fn target_flags(argv: &mut Vec<String>, table: Option<&str>, metrics: &[String])
     }
 }
 
-fn resume_expect(args: &CloudConnectFlags) -> Option<Expect> {
-    let expect = Expect::Gcp {
+fn resume_expect(args: &CloudConnectFlags) -> Option<GcpExpect> {
+    let expect = GcpExpect {
         target: GcpTarget {
             export_table: args.table.clone()?,
             location: args.location.clone()?,
@@ -91,7 +91,7 @@ fn resume_expect(args: &CloudConnectFlags) -> Option<Expect> {
         },
         setup_code: args.setup_code.clone()?,
     };
-    expect.valid().then_some(expect)
+    expect.target.view(&expect.setup_code).map(|_| expect)
 }
 
 pub(super) fn resume_flags(args: &CloudConnectFlags, argv: &mut Vec<String>, same: bool) {
@@ -103,7 +103,7 @@ pub(super) fn resume_flags(args: &CloudConnectFlags, argv: &mut Vec<String>, sam
         &args.metrics_project,
     );
     if same {
-        if let Some(Expect::Gcp { target, setup_code }) = resume_expect(args) {
+        if let Some(GcpExpect { target, setup_code }) = resume_expect(args) {
             argv.extend([
                 format!("--setup-code={setup_code}"),
                 format!("--location={}", target.location),
@@ -214,7 +214,7 @@ fn already_connected() -> Failure {
 
 fn check_setup(
     output: &GcpSetupResult,
-    expect: &Expect,
+    expect: &GcpExpect,
     result: &mut ResultState,
 ) -> Result<(), Failure> {
     if !output.check(expect) {
@@ -296,9 +296,7 @@ fn set_up(
                 "fix_flags",
             )
         })?;
-        if let Expect::Gcp { target, .. } = &expect {
-            result.target = Some(summary(target)?);
-        }
+        result.target = Some(summary(&expect.target)?);
         *may_exist = true;
         let current = call(invocation, deadline, |timeout_ms| {
             Command::CloudConnectStatus {
@@ -316,7 +314,14 @@ fn set_up(
                 Some("saved" | "cli_ready" | "cli_approval")
             )
         {
-            return poll(invocation, deadline, result, current, id, &expect);
+            return poll(
+                invocation,
+                deadline,
+                result,
+                current,
+                id,
+                &Expect::Gcp(expect),
+            );
         }
         check_setup_timeout(args.timeout)?;
     }
@@ -382,7 +387,7 @@ fn set_up(
     let code = checked_code(&attempt, &target)?;
     args.setup_code = Some(code.clone());
     args.location = Some(target.location.clone());
-    let expect = Expect::Gcp {
+    let expect = GcpExpect {
         target: target.clone(),
         setup_code: code.clone(),
     };
@@ -436,7 +441,14 @@ fn set_up(
         {
             drop(lock);
             *may_exist = true;
-            return poll(invocation, deadline, result, current, &id, &expect);
+            return poll(
+                invocation,
+                deadline,
+                result,
+                current,
+                &id,
+                &Expect::Gcp(expect),
+            );
         }
         if deadline.saturating_duration_since(Instant::now()) < APPLY_BUDGET {
             return Err(Failure::new(
@@ -479,7 +491,14 @@ fn set_up(
     }
     // An attempt past setup already has Google resources, also when another run made them.
     *may_exist = true;
-    poll(invocation, deadline, result, attempt, &id, &expect)
+    poll(
+        invocation,
+        deadline,
+        result,
+        attempt,
+        &id,
+        &Expect::Gcp(expect),
+    )
 }
 
 #[derive(Deserialize)]
@@ -668,7 +687,7 @@ mod tests {
         );
         assert_eq!(
             resume_expect(&parse(argv)),
-            Some(Expect::Gcp {
+            Some(GcpExpect {
                 target,
                 setup_code: code.into()
             })
@@ -720,7 +739,7 @@ mod tests {
     #[test]
     fn saved_replacement_with_partial_monitoring() {
         let table = "my-test.ds.gcp_billing_export_v1_AAAAAA_BBBBBB_CCCCCC";
-        let expect = Expect::Gcp {
+        let expect = GcpExpect {
             target: GcpTarget {
                 export_table: table.into(),
                 location: "EU".into(),
@@ -750,7 +769,7 @@ mod tests {
             &mut result,
             saved,
             "attempt",
-            &expect,
+            &Expect::Gcp(expect),
         )
         .unwrap();
         let payload = result.payload(OutputMode::Json, None, None, None, None);

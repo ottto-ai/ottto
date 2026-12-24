@@ -5,7 +5,7 @@ use crate::control::cloud_connect::{
 };
 use crate::control::tests::{connected_binding_fixture, scripted_json_backend};
 use ottto_protocol::{
-    CloudConnectEnsure, CloudConnectSubmit, Expect, GcpTarget, LocalControlCommand as Command,
+    CloudConnectEnsure, CloudConnectSubmit, GcpExpect, GcpTarget, LocalControlCommand as Command,
     CLOUD_CONNECT_ATTEMPT_SCHEMA,
 };
 use serde_json::json;
@@ -30,7 +30,7 @@ fn vertex_dispatch_and_retry_without_a_signer_hello() {
     };
     let code = "OTTTO-SETUP-abcdefghijklmnopqrstuvwxyz";
     let view = target.view(code).unwrap();
-    let expect = Expect::Gcp {
+    let expect = GcpExpect {
         target: target.clone(),
         setup_code: code.into(),
     };
@@ -109,7 +109,6 @@ fn vertex_dispatch_and_retry_without_a_signer_hello() {
     for (account, gcp_expect) in [
         (None, None),
         (Some("123456789012".into()), Some(expect.clone())),
-        (None, Some(Expect::AwsAccount("123456789012".into()))),
     ] {
         let result = dispatch_agent(
             &daemon,
