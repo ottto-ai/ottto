@@ -166,10 +166,10 @@ timestamps, usage totals, model usage, hashed workspace identity, and
 display-safe account or plan evidence.
 
 Snapshots also carry per-session activity counts, whatever the Readable labels
-setting: tool calls, shell commands, patch operations, files changed, lines
-added and removed, web searches, MCP calls and subagent starts. These are
-numbers only; the commands, arguments, paths, patches and tool output behind
-them stay local.
+setting: tool calls, shell commands, patch operations, files changed, lines added
+and removed, web searches, MCP calls and subagent starts. Tool calls are counted
+per tool name; the rest are numbers only. The commands, arguments, patches and tool
+output behind them stay local.
 
 Session links are off by default. When they are on, each session can upload up
 to 50 links to pull requests, issues or merge requests (the URL's host,
@@ -323,7 +323,8 @@ backend advertises support, a template or skill fact may additionally include
 one display label: either a sanitized prompt prefix of at most 96 bytes or an
 allowlisted skill name of at most 64 bytes. New daemons default this capability
 off with older backends. Turning off the existing setting strips these labels
-and session titles before upload while preserving opaque grouping identifiers.
+and session titles before upload while preserving opaque prompt and template
+grouping identifiers.
 The daemon does not upload a full prompt, response, scheduled-task prompt,
 definition path, transcript path, or HMAC key. Path-like prompt fragments are
 replaced with `[path]`. Provider schedule inventory is bounded, cached for six
@@ -675,19 +676,25 @@ Codex it also reports whether the bundled browser, Chrome and computer-use
 plugins are enabled. Server commands, arguments, working directories,
 environment values and URLs are not sent. HTTP and SSE servers are not
 contacted and upload no tools, and disabled servers are not started. An
-unchanged inventory is uploaded again at most weekly. Each time the Ottto server
-accepts an inventory upload, it sends the name, description and input schema of
-each Claude Code tool in it to Anthropic's token-count API, only to count how
-many tokens those tool definitions add to every session. Anthropic's commercial
-terms do not allow it to train models on data sent to its API. Setting
+unchanged inventory is uploaded again at most weekly. Before it stores an inventory
+upload, the Ottto server can send the name, description and input schema of the
+Claude Code tools in it to Anthropic's token-count API, only to count the tokens in
+those tool definitions. It does not do this for an upload that it refuses because
+Readable labels is off when the upload arrives. If Readable labels is turned off
+while a count is running, the definitions can already have been sent for that
+count, and the inventory is not stored. Anthropic's commercial terms do not allow
+it to train models on data sent to its API. Setting
 `OTTTO_MCP_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/mcp_inventory/disabled` turns this off on
 the Mac. The inventory waits for a successful server settings check when it has
 no saved decision for the current destination and uses its last known settings
-when a later check fails. Each time the Ottto server
-accepts an inventory upload, it sends the name, description and input schema of
-each Codex tool in it to OpenAI's input-token count API, only to count how many
-tokens those tool definitions add to every session. OpenAI's
+when a later check fails. Before it stores an inventory upload, the Ottto server
+can send the name, description and input schema of the Codex tools in it to
+OpenAI's input-token count API, only to count the tokens in those tool definitions.
+It does not do this for an upload that it refuses because Readable labels is off
+when the upload arrives. If Readable labels is turned off while a count is running,
+the definitions can already have been sent for that count, and the inventory is not
+stored. OpenAI's
 [API data guide](https://developers.openai.com/api/docs/guides/your-data) says
 data sent to its API is not used to train models unless you opt in.
 
@@ -800,6 +807,13 @@ MCP tools it lists with their token counts, when the result changes (an
 unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
+
+When the Mac uploads a Claude Code context read while Readable labels is on, the
+Ottto server can send the names of the MCP tools in it, one list per MCP server, to
+Anthropic's token-count API, only to count their tokens. A list it has already
+counted is normally not sent again. Turning MCP inventory harvesting off does not
+stop this. Turning Readable labels off does, once the server has the change; a
+count already running can still finish.
 
 Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
 from your Mac** is on, the server asks for it and the context read's local
@@ -969,23 +983,28 @@ it waits until the Claude sign-in changes.
 
 ## Readable Labels
 
-The **Readable labels** setting applies only to what is uploaded. Local data stays
-on the Mac either way, and the Mac app keeps showing it.
+The **Readable labels** setting controls what is uploaded and what Ottto's pages
+show. Local data stays on the Mac either way, and the Mac app keeps showing it.
 
 With Readable labels off, in upload passes that start after the change and can
 read the setting:
 
 - Session titles and workspace and repository names are not uploaded.
-- Per-item names are not uploaded: skills, custom agents, memory and instruction
-  files, MCP servers and tools, and the files that entered a session's context.
-  Token totals per category still upload, so "MCP tools use 12k tokens" stays
-  visible without naming a tool. Once the server accepts them, unnamed counts and
-  token totals per kind upload too: sizes and counts, not names, and not anonymity.
+- Private per-item names are not uploaded: skills, custom agents, memory and
+  instruction files, MCP servers and tools, and the files that entered a session's
+  context. Some fixed names still are: bundled skill names, instruction file names
+  such as `CLAUDE.md` and `AGENTS.md`, and the public connector IDs described
+  above. Tool names are also still uploaded for tools that Ottto does not recognize
+  as MCP tools. That includes the apps' built-in tools and can include tools you
+  added yourself. Token totals per category still upload, so "MCP tools use 12k
+  tokens" stays visible without naming a tool. Once the server accepts them,
+  unnamed counts and token totals per kind upload too: sizes and counts, not names,
+  and not anonymity.
 - Per-skill attribution identifiers are not uploaded. Prompt and template grouping
   identifiers still are, so repeated workflows keep grouping.
-- Tool activity keeps its call counts, with every MCP tool counted under one
-  hidden name. Agent roles outside the providers' built-in set are sent as
-  `custom`.
+- A session's tool activity keeps its call counts, with every tool recognized as an
+  MCP tool counted under one hidden name. Agent roles outside the providers'
+  built-in set are sent as `custom`.
 - The MCP inventory (server and plugin names, tool names, descriptions and
   input schemas) is not collected, so no MCP server is started for it. Lists
   of MCP tool names at session start are not uploaded either.
@@ -1007,18 +1026,22 @@ from the server, normally at the start of the next pass, so:
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
 
-- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks and
-  lists of MCP tool names at session start.
+- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks, the
+  MCP inventory and lists of MCP tool names at session start. The server also
+  refuses an MCP inventory when it cannot read the setting. It checks the setting
+  before it sends any tool to the token-count APIs and again before storing. If
+  labels are turned off while a count is running, tools can already have been sent
+  for that count, but the inventory is not stored.
 - **Names removed before storing:** the memory folder inventory, the scheduled
   task lists and session-day counts. These counts keep names that are the same for
   every user: built-in tools, common commands, skills bundled with the coding app
   and public connector IDs.
-- **Names stored, and hidden on Ottto's pages while labels are off:** the MCP
-  inventory, and the names of tools, MCP servers, skills, custom agents and files
-  in the daily context and context footprint uploads. Workspace, repository and
-  Codex home names are removed from these two before storing. The server can also
-  send the tools of an MCP inventory it receives this way to the token-count APIs
-  described above.
+- **Names removed before storing, counts and token totals kept:** the daily context
+  and context footprint uploads. This covers the names of tools, MCP servers,
+  skills, custom agents and files, and workspace, repository and Codex home names.
+  When the server cannot read the setting, it stores nothing of these two uploads
+  and the Mac tries again later. MCP tool names can already have been sent for a
+  count that was running when labels were turned off; that count is not stored.
 
 Turning labels off does not delete names the Ottto server already has. They are
 hidden on Ottto's pages while labels are off, and names that are still stored can
@@ -1034,8 +1057,8 @@ stored names deleted, delete your account in Ottto's settings, under
 
 The filter **always sends**: it never refuses, drops or delays a body because a
 toggle is off. Transport errors, authentication, money and proof validation, source
-authorization and the server's stale-policy check can still reject a request; that
-is not the filter.
+authorization and the server's own checks of the setting can still reject a request;
+that is not the filter.
 
 ## Local Erasure
 
