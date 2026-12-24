@@ -9589,6 +9589,16 @@ fn claude_desktop_copied_sessions_no_reading_can_name_take_no_place() {
     let at = |id: &str, seconds: u64| (Some(id.to_string()), rfc3339_from_unix_seconds(seconds));
     assert_eq!(named(1), [at("own", 500), at("copied", 200)]);
 
+    // Nor does the account's newest session, which already has its reading.
+    write(agent_mode, 3, 13, "own", 100);
+    for n in 0..63 {
+        write(code, 1, 11, &format!("copied-{n}"), 210);
+        write(code, 2, 12, &format!("copied-{n}"), 100);
+    }
+    let all = named(1);
+    assert_eq!(all.len(), 65);
+    assert_eq!(all.last(), Some(&at("copied", 200)));
+
     std::fs::remove_dir_all(root.join(code)).expect("clear sessions");
     std::fs::remove_dir_all(root.join(agent_mode)).expect("clear sessions");
     write(agent_mode, 1, 14, "there", 600);
