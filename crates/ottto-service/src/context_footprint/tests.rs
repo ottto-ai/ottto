@@ -226,6 +226,10 @@ fn probe_context_held_writers_cannot_hold_active_deadline() {
             .contains("timed out"));
         assert!(started.elapsed() < budget + Duration::from_secs(1));
         fixture.wait_started();
+        if mode == "escaped" {
+            let descendant = fixture.fake.root.join("descendant");
+            fixture.wait_until(|| fs::metadata(&descendant).is_ok_and(|file| file.len() > 0));
+        }
         if mode != "hold-exit" {
             assert_eq!(crate::claude_spawn_gate::probe::active_count(), 1);
             if mode == "protected" {
