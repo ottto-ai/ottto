@@ -119,12 +119,21 @@ pub(super) fn collect_pi_status(captured_at: String, expires_at: String) -> Agen
     snapshot
 }
 
+/// Most different plan readings one Pi status carries. The backend keeps 21
+/// plan identities of a status, its own account included.
+const PI_ROUTE_PLAN_OBSERVATION_MAX: usize = 20;
+
 pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapshot) {
     let Some(model) = &snapshot.model else {
         return;
     };
     let observed_at = snapshot.captured_at.clone();
-    for detail in model.available_model_details.iter().take(20) {
+    // A reading names no model, so the models of one route and login share one.
+    let mut observations = Vec::new();
+    for detail in &model.available_model_details {
+        if observations.len() == PI_ROUTE_PLAN_OBSERVATION_MAX {
+            break;
+        }
         if detail.subscription_product.is_none()
             && detail.account_identifier_hash.is_none()
             && detail.organization_identifier_hash.is_none()
@@ -132,7 +141,7 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
         {
             continue;
         }
-        snapshot.plan_observations.push(AgentStatusPlanObservation {
+        let observation = AgentStatusPlanObservation {
             observed_at: Some(observed_at.clone()),
             evidence_method: Some("pi_route_metadata".to_string()),
             source_session_id: None,
@@ -161,8 +170,12 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
                 detail.billing_identity_confidence.clone()
             },
             is_current: Some(true),
-        });
+        };
+        if !observations.contains(&observation) {
+            observations.push(observation);
+        }
     }
+    snapshot.plan_observations.extend(observations);
 }
 
 pub(crate) fn read_pi_smoke_routes() -> Vec<PiModelRoute> {

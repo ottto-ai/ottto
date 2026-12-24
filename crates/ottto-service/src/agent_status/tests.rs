@@ -13879,6 +13879,35 @@ fn pi_settings_parser_prefers_enabled_default_route() {
     );
 }
 
+/// [behaviour] Every subscription among Pi's models is reported once, wherever
+/// its first model stands in the list and however many models it has.
+#[test]
+fn pi_reports_each_subscription_once_whatever_the_model_order() {
+    let models = |provider: &'static str| (0..25).map(move |n| format!("{provider}/model-{n}"));
+    let enabled = models("google-vertex")
+        .chain(models("openai-codex"))
+        .chain(models("github-copilot"))
+        .collect::<Vec<_>>();
+    let settings = serde_json::json!({ "enabledModels": enabled });
+    let mut snapshot = base_snapshot(
+        SourceKind::Pi,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::ConfigFile,
+        "2026-08-12T08:00:00Z".to_string(),
+        "2026-08-12T08:15:00Z".to_string(),
+    );
+    snapshot.model = Some(collect_pi_model_status_from_settings(&settings, None));
+    pi::append_pi_route_plan_observations(&mut snapshot);
+    assert_eq!(
+        snapshot
+            .plan_observations
+            .iter()
+            .map(|reading| reading.subscription_product.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("chatgpt"), Some("github_copilot")]
+    );
+}
+
 /// [behaviour] Pi's agent directory as Pi resolves it: an empty or unset
 /// override is the default, the value is taken as written (no trim), and
 /// a leading `~` is the home directory.
