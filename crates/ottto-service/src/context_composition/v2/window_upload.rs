@@ -1,8 +1,12 @@
 //! Forward-only session-day accounting, consent fences and receipt decisions.
 mod columns;
+mod opened;
 pub(super) mod recount;
 mod skills_cache;
+mod writes;
+pub(super) use opened::Opened;
 use skills_cache::{project_key, projected_sums};
+pub(super) use writes::SessionWrites;
 
 use super::checkpoint::{
     file_identity, install_path, read_json, write_json, Index, InstallRecord, ParseState,
@@ -2107,112 +2111,6 @@ fn batch(lengths: impl Iterator<Item = usize>, overhead: usize) -> usize {
     count
 }
 
-#[derive(Debug, Default, Clone)]
-#[cfg_attr(test, derive(Serialize, Deserialize))]
-pub(super) struct SessionWrites {
-    counts_shared_uncompressed: u64,
-    counts_all_uncompressed: u64,
-    session_shards: u64,
-    frozen_uncompressed: u64,
-    receipts_uncompressed: u64,
-    install: u64,
-    clock: u64,
-    ack_packed: u64,
-    pub(super) upload_us: u64,
-    pub(super) counted_bytes: u64,
-}
-
-impl SourceStats {
-    pub(super) fn shard_write(&mut self, session_only: bool) -> impl FnOnce(u64, u64) + '_ {
-        move |packed, counts| {
-            self.state_bytes += packed;
-            self.session_writes.counts_all_uncompressed += counts;
-            if session_only {
-                self.session_writes.session_shards += packed;
-            } else {
-                self.session_writes.counts_shared_uncompressed += counts;
-            }
-        }
-    }
-
-    pub(super) fn record_ack(&mut self, write: super::upload::AckWrite) {
-        self.state_bytes += write.bytes;
-        self.session_writes.frozen_uncompressed += write.frozen_uncompressed;
-        self.session_writes.receipts_uncompressed += write.receipts_uncompressed;
-        if write.receipts_uncompressed != 0 {
-            self.session_writes.ack_packed += write.bytes;
-        }
-    }
-
-    pub(super) fn record_install(&mut self, bytes: u64) {
-        self.state_bytes += bytes;
-        self.session_writes.install += bytes;
-    }
-
-    fn record_clock(&mut self, bytes: u64) {
-        self.state_bytes += bytes;
-        self.session_writes.clock += bytes;
-    }
-
-    pub(super) fn session_days(&self, source: Source) -> String {
-        let SessionWrites {
-            counts_shared_uncompressed,
-            counts_all_uncompressed,
-            session_shards,
-            frozen_uncompressed,
-            receipts_uncompressed,
-            install,
-            clock,
-            ack_packed,
-            upload_us,
-            counted_bytes,
-        } = self.session_writes;
-        let upload_cpu_ms = upload_us / 1000;
-        // Estimate at 0.5 ms per MB of forward range, including any prefix
-        // before a window opened mid-read.
-        let read_cpu_ms_est = counted_bytes as f64 / 2_000_000.0;
-        let feature_bytes = counts_shared_uncompressed
-            + session_shards
-            + frozen_uncompressed
-            + receipts_uncompressed
-            + install
-            + clock;
-        let mut counts = self.windows.clone();
-        if self.lines.replies_before_birth > 0 {
-            counts.insert(
-                "replies_before_birth".into(),
-                self.lines.replies_before_birth,
-            );
-        }
-        if self.lines.reply_lines_older_than_file > 0 {
-            counts.insert(
-                "reply_lines_older_than_file".into(),
-                self.lines.reply_lines_older_than_file,
-            );
-        }
-        if self.lines.history_lines_skipped > 0 {
-            counts.insert(
-                "history_lines_skipped".into(),
-                self.lines.history_lines_skipped,
-            );
-        }
-        if self.lines.cache_ignored_late_numbers > 0 {
-            counts.insert(
-                "cache_ignored_late_numbers".into(),
-                self.lines.cache_ignored_late_numbers,
-            );
-        }
-        format!(
-            "session_days source={source:?} feature_bytes={feature_bytes} counts_shared_uncompressed={counts_shared_uncompressed} session_shards={session_shards} frozen_uncompressed={frozen_uncompressed} receipts_uncompressed={receipts_uncompressed} install={install} clock={clock} state_bytes={} counts_all_uncompressed={counts_all_uncompressed} ack_packed={ack_packed} upload_cpu_ms={upload_cpu_ms} counted_bytes={counted_bytes} read_cpu_ms_est={read_cpu_ms_est:.3} counts={:?}",
-            self.state_bytes, counts
-        )
-    }
-
-    pub(super) fn count(&mut self, key: &str, n: usize) {
-        *self.windows.entry(key.to_owned()).or_default() += n;
-    }
-}
-
 fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
     #[cfg(test)]
     if tests::marker::FAIL_ACK.take() {
@@ -2808,84 +2706,6 @@ impl Sender<'_> {
             "captured_at": run.now.format(&Rfc3339).ok()?,
             "units": []
         }))
-    }
-}
-
-pub(super) struct Opened {
-    build: String,
-    gate: Gate,
-    source: Source,
-}
-
-impl Opened {
-    /// Refresh the hint and check that the pass can still send.
-    fn new(
-        run: &Run,
-        source: Source,
-        index: &mut Index,
-        target: &mut UploadTarget,
-        stats: &mut SourceStats,
-    ) -> Option<Self> {
-        let pass = &index.gate;
-        (pass.counting() && !stats.cut).then_some(())?;
-        let hint = target.uploader.window_hint().ok()?;
-        let Some(mut gate) = Gate::refresh(
-            (&run.state_dir, run.clock),
-            OffsetDateTime::now_utc,
-            source,
-            hint,
-            Some(target),
-            Some(pass),
-            stats,
-        ) else {
-            stats.count("fenced", 1);
-            return None;
-        };
-        gate.restore_check(index);
-        let pass = &index.gate;
-        if !gate.same_pass(pass)
-            || !gate.fresh_hint
-            || !gate.active()
-            || !gate.recent()
-            || gate.current.folders != pass.current.folders
-        {
-            stats.count("fenced", 1);
-            return None;
-        }
-        // A same-day hint can be newer in the pass than in the install record.
-        gate.current.token_types &= pass
-            .latest
-            .get(&gate.current.destination)
-            .is_none_or(|&at| gate.current.at >= at);
-        Some(Self::from_gate(source, gate))
-    }
-
-    pub(super) fn from_gate(source: Source, gate: Gate) -> Self {
-        let build =
-            ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
-        Self {
-            build,
-            gate,
-            source,
-        }
-    }
-
-    /// Capture folder assignments once for the pass.
-    pub(super) fn sender(&self) -> Option<Sender<'_>> {
-        let folders = if self.gate.current.folders {
-            let (product, _) = super::harvest::source_order(0)
-                .into_iter()
-                .find(|p| p.1 == self.source)?;
-            let home = crate::snapshot_sync::home_dir().ok()?;
-            crate::snapshot_roots::folders::Page::capture(product, &home, &[]).ok()
-        } else {
-            None
-        };
-        Some(Sender {
-            gate: &self.gate,
-            folders,
-            build: &self.build,
-        })
     }
 }
 
