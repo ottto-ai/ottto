@@ -159,6 +159,26 @@ fn a_file_outside_the_repository_or_behind_a_link_has_no_path() {
 }
 
 #[test]
+fn a_path_through_a_link_and_back_up_names_only_a_real_file_in_the_repository() {
+    let root = folders();
+    let shell = |path: &str| ("Bash", json!({"command":format!("cat {path}")}));
+    let rows = claude(
+        &root,
+        &[
+            // The text gives `src/b.rs`, whatever the link points at.
+            shell("linked/../src/b.rs"),
+            // It gives a file that is not there, then one outside.
+            shell("linked/../src/gone.rs"),
+            shell("linked/../../outside/inner/src/a.rs"),
+        ],
+    );
+    assert_eq!(
+        rows,
+        [row(None, "rs", 2, 20), row(Some("src/b.rs"), "rs", 1, 10)]
+    );
+}
+
+#[test]
 fn reads_without_permission_for_names_count_by_type() {
     let root = folders();
     let call = |lines: &[Value]| files(&root, Source::Claude, "s.jsonl", lines).1;
