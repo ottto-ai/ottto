@@ -146,18 +146,11 @@ fn closure(index: &ScanIndex, listed: &Request) -> Result<Option<Request>> {
     .into_values()
     .map(PathBuf::from)
     .collect::<BTreeSet<_>>();
-    // A quarantined authority can independently force a native family.
-    let forced = paths
-        .iter()
-        .filter_map(|path| claude_index_path_member_ref(path))
-        .filter(|m| index.claude_usage_authority_quarantine.contains_key(m.root))
-        .map(|m| m.root.to_owned())
-        .collect();
     let mut closed = claude_history_upgrade::claude_read_closure(
         paths.iter().copied(),
         keys.iter().copied(),
         &twins,
-        &forced,
+        &BTreeSet::new(),
     );
     closed.extend(holders);
     if closed.iter().any(|p| index.admission.excluded(p)) {

@@ -15,7 +15,7 @@
 //! lifecycle generation ([`LIFECYCLE`]).
 
 mod scan;
-pub(crate) use scan::{checked_home_label, open_regular, volume_is_local};
+pub(crate) use scan::{checked_home_label, open_regular, plain_text, volume_is_local};
 mod scheduled_tasks;
 #[cfg(test)]
 mod tests;

@@ -76,3 +76,33 @@ fn command_names_use_the_same_bounded_cell_and_shell_arguments() {
         Some("cat")
     );
 }
+
+/// A refused name is counted once per use, a server part with a double
+/// underscore apart from the rest. A name that passes is not counted, and
+/// neither is a skill held back because labels are off.
+#[test]
+fn refused_names_are_counted() {
+    take_refused();
+    for name in ["Bash", "mcp__github__search", "codex_apps__github"] {
+        assert!(tool_name(name).is_some(), "{name}");
+    }
+    assert_eq!(
+        skill_name("pack:one", true).as_deref(),
+        Some("Skill/pack:one")
+    );
+    assert_eq!(skill_name("pack:one", false), None);
+    assert_eq!(take_refused(), (0, 0));
+    let long = "n".repeat(65);
+    for name in [
+        "a/b/c",
+        "bell\u{7}name",
+        "mcp__codex_apps__github/search",
+        long.as_str(),
+        "otel_collector",
+    ] {
+        assert_eq!(tool_name(name), None, "{name}");
+    }
+    assert_eq!(skill_name("apps/web:deploy", true), None);
+    assert_eq!(take_refused(), (1, 5));
+    assert_eq!(take_refused(), (0, 0));
+}

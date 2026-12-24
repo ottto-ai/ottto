@@ -114,7 +114,6 @@ fn native_page(
         stats: Default::default(),
         delivered: None,
         upload_policy: SnapshotUploadPolicy::default(),
-        cutoff_candidates: Vec::new(),
     }
 }
 
@@ -228,7 +227,6 @@ fn checkpoint(
         || Ok(()),
         cause,
         None,
-        Default::default(),
     )
     .unwrap()
 }

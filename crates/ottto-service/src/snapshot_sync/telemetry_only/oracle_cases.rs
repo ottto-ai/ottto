@@ -82,15 +82,6 @@ pub(super) fn scope_hold() {
                 "unhealthy_retry_attempt":u8::from(failed),"counts":{"unreadable_path_count":u64::from(failed)}});
         indices.push(serde_json::from_value::<ScanIndex>(raw).unwrap());
     }
-    let mut seed = ScanIndex::default();
-    crate::snapshots::e2_pipeline_scan_fixture::attach_raw_for_test(
-        &mut seed,
-        "claude_usage_family_witnesses",
-        ROOT,
-        r#"{"members":[false],"opaque":"future"}"#,
-    );
-    let path = c.base.join("held-index.json");
-    indices.push(crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(&seed, &path));
     for index in indices {
         let (absent, backed) = crate::snapshots::claude_request_money::e2::telemetry_scope(
             &index,
@@ -107,7 +98,42 @@ pub(super) fn scope_hold() {
         assert_eq!(reads, otel::evidence_read_counts_for_test());
         held(&accepted, &next);
     }
-    reemit(&c, &mut p, &accepted, Mode::Ram);
+    let path = c.base.join("retired-hold-index.json");
+    let seed = crate::snapshots::e2_pipeline_scan_fixture::seed_index_for_test(
+        &ScanIndex::default(),
+        &path,
+    );
+    crate::snapshots::state_v2::seed_retired_raw_hold_for_test(
+        &seed,
+        "claude_usage_family_witnesses",
+        ROOT,
+        r#"{"members":[false],"opaque":"future"}"#,
+    );
+    drop(seed);
+    crate::snapshots::state_v2::cold_close_for_test(&path).unwrap();
+    let mut index = ScanIndex::load(&path).unwrap();
+    let (absent, backed) = crate::snapshots::claude_request_money::e2::telemetry_scope(
+        &index,
+        &BTreeSet::from([ROOT.into()]),
+    );
+    assert!(absent.contains(ROOT) && !backed.contains(ROOT));
+    let mut scan = empty_scan(&c);
+    let progress_path = notice_progress_path(&c, &mut p);
+    p.seed_telemetry(&c.support, &hint(), &mut scan, &index, &progress_path)
+        .unwrap();
+    assert_eq!(scan.snapshots.len(), 1);
+    assert_eq!(scan.snapshots[0].source_session_id, ROOT);
+    index.save(&path).unwrap();
+    let page = retained(&c, &mut p, index, 100);
+    assert_eq!(only(&page).request_count, 5);
+    let full = reference(&c);
+    assert_no_smaller_reemit(
+        ROOT,
+        &accepted,
+        &send(&page, &mut p, Mode::Restart),
+        &full,
+        false,
+    );
 }
 
 pub(super) fn presence() {

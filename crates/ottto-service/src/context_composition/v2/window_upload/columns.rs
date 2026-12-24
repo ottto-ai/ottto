@@ -51,7 +51,8 @@ fn position_growth(value: &Value) -> usize {
 }
 
 /// Choose boundaries on the independent text form. Even an empty first
-/// piece can be useful when its day tables leave no room for the first row.
+/// piece can be useful when its day tables leave no room for the first row,
+/// unless one of them is the list of start parts.
 pub(super) fn split<R: Serialize>(first: Value, base: Value, mut rows: &[R]) -> Result<Vec<Piece>> {
     let mut pieces = Vec::new();
     let mut envelope = first;
@@ -77,10 +78,9 @@ pub(super) fn split<R: Serialize>(first: Value, base: Value, mut rows: &[R]) -> 
             if piece.bytes() + extra + position_growth(&table) <= PIECE_BYTES {
                 break;
             }
-            ensure!(
-                count > 1 || (count == 1 && pieces.is_empty()),
-                "oversize piece"
-            );
+            // A list of start parts is taken only beside rows of its own piece.
+            let rowless = pieces.is_empty() && piece.envelope.get("start_parts").is_none();
+            ensure!(count > 1 || (count == 1 && rowless), "oversize piece");
             count /= 2;
         }
         pieces.push(piece);

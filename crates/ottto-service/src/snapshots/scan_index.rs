@@ -93,22 +93,15 @@ pub struct ScanIndex {
     /// disappear whenever their file was outside the current bounded page.
     #[serde(default)]
     pub(super) claude_desktop_title_files: SharedMap<String, ClaudeDesktopTitleIndexEntry>,
-    /// Complete Claude request-ownership witnesses. These are local-only and
-    /// persist only content-free request-set fingerprints; raw provider request
-    /// ids remain in the transcript/API sidecars that produced them.
-    #[serde(default)]
+    // Retain the in-memory layout and subset sharing. Disk rows retire in state_v2.
+    #[serde(skip)]
     pub(super) claude_usage_family_witnesses: SharedMap<String, ClaudeUsageFamilyWitness>,
     /// Local hashed request evidence bound to the parsed revision and window.
     /// Holder and copy decisions use these records. Malformed entries drop individually.
     #[serde(default)]
     pub(super) claude_request_census: ClaudeRequestCensus,
-    /// Families whose current transcript revision could not reconstruct a
-    /// previously proven session-exclusive usage witness. Unlike backend
-    /// poison quarantine, these revisions are not settled and never enter the
-    /// upload or manifest set. The prior witness remains durable so a later
-    /// family scan can re-prove authority without trusting the older body
-    /// itself.
-    #[serde(default)]
+    // Retired together with the witnesses that bound these records.
+    #[serde(skip)]
     pub(super) claude_usage_authority_quarantine:
         BTreeMap<String, ClaudeUsageAuthorityQuarantineRecord>,
     /// Index keys whose parsed revision is held locally because its session
@@ -764,13 +757,6 @@ pub(super) struct ClaudeUsageAuthorityQuarantineRecord {
     pub(super) proof_correction: Option<ClaudeAuthorityProofCorrection>,
 }
 
-// Terminal verdicts before `e2` get one retry; delete when the count of matching records reaches 0.
-pub(super) const PRE_E2_TERMINAL_DEADLINE_CUTOFF: u64 = 1_793_167_200; // 2026-10-28T06:00Z
-pub(super) fn claude_terminal_predates_e2(record: &ClaudeUsageAuthorityQuarantineRecord) -> bool {
-    record.disposition == ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal
-        && (1..=PRE_E2_TERMINAL_DEADLINE_CUTOFF).contains(&record.retry_after_unix_seconds)
-}
-
 crate::heap_layout_bound::fields!(ClaudeUsageAuthorityQuarantineRecord; contract, proven_witness_fingerprint, member_source_file_fingerprints, failed_reconstruction_count, disposition, retry_after_unix_seconds, proof_correction);
 crate::heap_layout_bound::fields!(ClaudeUsageFamilyWitness; evidence_fingerprint, member_request_id_fingerprints, member_occurrence_fingerprints, assigned_request_id_fingerprints, legacy_excluded_request_id_hashes, legacy_exclusion_evidence_fingerprint, legacy_owner_roots);
 crate::heap_layout_bound::fields!(SessionAccountBinding; account_identifier_hash, workspace_identifier_hash);
@@ -798,7 +784,7 @@ impl ScanIndex {
                     .is_none_or(|fps| !fps.iter().any(blocked))
         };
         if let Some(t) = &self.traversal {
-            let (terminal, due) = terminal_unhealthy_retry_due(scan.source, self, t, collected_at);
+            let (terminal, due) = terminal_unhealthy_retry_due(t, collected_at);
             if terminal {
                 return due;
             }

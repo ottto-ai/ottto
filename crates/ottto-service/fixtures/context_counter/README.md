@@ -72,3 +72,17 @@ in descending remainder order, breaking ties by earlier weight position.
 If all weights are zero, use the first key in the first populated group
 (previous reply before incoming when combined). With no key, reserved reply
 tokens go to `reply_text` and other growth goes to `unplaced_tokens`.
+
+## Start part names
+
+`start_part_names.json` lists `[kinds, raw name, sent name]`. For a start
+part of any of the kinds, the sender gives the third value as the name; null
+means the part goes without a name. The receiver must take every sent name
+for each of its kinds and store it unchanged. A name the receiver refuses
+costs the whole unit, so add a case here before a new kind of name is sent.
+
+The receiver's repository keeps a copy of this file, byte for byte. A test on
+each side holds its copy to the same SHA-256 (`START_PART_NAMES_SHA256` here),
+so an edit on one side fails that side's test until the digest is changed, and
+a digest that differs between the two repositories is the drift to look for.
+Change the file, the digest and the receiver's copy together.
