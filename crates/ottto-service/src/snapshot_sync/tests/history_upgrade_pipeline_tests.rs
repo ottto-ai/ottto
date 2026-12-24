@@ -1313,6 +1313,55 @@ fn the_same_start_again_paces_the_new_destination() {
     );
 }
 
+/// Another account replaced the user's saved start in between. The start is
+/// then a new one for this Mac: what the user did after it is sent, also when
+/// it was not uploaded before the other account signed in.
+#[test]
+fn a_start_sent_again_after_another_account_sends_what_came_after_it() {
+    let fixture = HistoryFixture::new("history-upgrade-start-after-another-account");
+    fixture.baseline();
+    fixture.append(HISTORY_SESSIONS[0], "req_0_2");
+    for (start, user, destination) in [
+        (
+            "2026-08-02T07:00:15Z",
+            "user-b",
+            "history-upgrade-destination-b",
+        ),
+        (
+            "2026-08-02T08:00:00Z",
+            "user-c",
+            "history-upgrade-destination-c",
+        ),
+        (
+            "2026-08-02T07:00:15Z",
+            "user-b",
+            "history-upgrade-destination-d",
+        ),
+    ] {
+        crate::backfill::apply_claim_backfill_policy_for_destination(
+            &fixture.support,
+            Some("from"),
+            Some(start),
+            user,
+            Some(destination),
+        )
+        .expect("the claim records its start");
+    }
+    let returned = fixture.cycle(
+        "2026-08-02T09:00:00Z",
+        HistoryCycle {
+            destination: Some("history-upgrade-destination-d"),
+            bootstrapped: false,
+            ..HISTORY_CURRENT
+        },
+    );
+    assert_eq!(
+        returned.uploaded,
+        BTreeSet::from([HISTORY_SESSIONS[0].to_string()]),
+        "only the session active after the user's own start"
+    );
+}
+
 fn same_user_reclaim_is_gated(name: &str, policy: &str, cutoff_at: Option<&str>) {
     let fixture = HistoryFixture::new(name);
     fixture.baseline();
