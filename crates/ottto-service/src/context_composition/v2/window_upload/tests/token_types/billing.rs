@@ -671,3 +671,22 @@ fn quiet_window_survives_fourteen_days_but_never_skipped_bytes() {
     assert_eq!(&cp.parse.counts[0].units, expected);
     assert!(!cp.compact_idle(6, 15 * DAY_SECS));
 }
+
+#[test]
+fn reply_lines_older_than_their_file_are_counted_on_the_pass_line() {
+    let (_, mut state) = enabled();
+    let mut stats = SourceStats::default();
+    with_sink(|out| {
+        // The boundary is 2026-08-02T07:00:02Z: one reply line before it, one after.
+        out.copied_before = Some(1_785_654_002);
+        for time in ["07:00:01", "07:00:03"] {
+            let line = assistant("a", time, 0, 100, 5);
+            claude::handle_line(out, &mut state, line.to_string().as_bytes());
+        }
+        stats.lines = *out.stats;
+    });
+    assert_eq!(stats.lines.reply_lines_older_than_file, 1);
+    assert!(stats
+        .session_days(Source::Claude)
+        .contains(r#""reply_lines_older_than_file": 1"#));
+}
