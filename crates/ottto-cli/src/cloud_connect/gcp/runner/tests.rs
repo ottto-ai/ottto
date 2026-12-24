@@ -22,6 +22,50 @@ fn embedded_script_digest() {
     );
 }
 
+/// The flow stub cannot detect changes to messages and names in the actual script.
+/// Proxy and TLS diagnostics from external tools are covered by network_diagnostics.
+#[test]
+fn embedded_script_matches_runner_contract() {
+    let script = std::str::from_utf8(SCRIPT).unwrap();
+    for fragment in [
+        "Stopped: ",
+        "Stopped part way.",
+        "Remove by hand ",
+        "Start a new connection.",
+        "standard Google Cloud billing export",
+        "Could not remove the Monitoring binding for ",
+        "  $n) $t",
+        "HTTP_STATUS=000",
+        "HTTP $HTTP_STATUS.",
+        "HTTP $HTTP_STATUS ($HTTP_REASON).",
+        "OTTTO-SETUP-([a-z2-7]{26})",
+        "P8=${PIN26:0:8}",
+        "POOL=ottto-$P8",
+        "PROVIDER=ottto-aws-$P8",
+        "VIEW_ID=vertex_rows_$P8",
+        "VIEW_DS=ottto_ai_billing_$loc_slug",
+        "tr '[:upper:]-' '[:lower:]_'",
+        "VIEW=$PROJECT.$VIEW_DS.$VIEW_ID",
+        "gcp_billing_export_(resource_)?v1_",
+        "gcloud_account:",
+        "target: {project_id:",
+        "project_number:",
+        "pool_id:",
+        "provider_id:",
+        "billing_export_table:",
+        "location:",
+        "script_version:\"v4\"",
+        "billing_view:",
+        "metrics_requested:",
+        "metrics_effective:",
+    ] {
+        assert!(
+            script.contains(fragment),
+            "missing script fragment {fragment:?}"
+        );
+    }
+}
+
 #[test]
 fn script_runs_from_memory_with_literal_arguments() {
     let work = Work::new().unwrap();
