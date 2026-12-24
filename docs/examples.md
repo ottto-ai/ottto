@@ -42,8 +42,12 @@ ottto cloud status --attempt <id> --json
 ottto cloud cancel --attempt <id> --json
 ```
 
-Approve Bedrock setup with Touch ID or a browser passkey. Use the
-[Ottto web app](https://app.ottto.net/connections) for Vertex AI setup.
+Approve Bedrock setup with Touch ID or a browser passkey. For Vertex AI, use
+[web setup](https://app.ottto.net/connections) unless the status command
+returns `true` for `agent_connect.enabled`. In enabled workspaces, review
+[the Google Cloud changes and confirmation steps](cloud-connectors.md#connect-vertex-ai-from-the-cli)
+before running `ottto cloud connect --source vertex --json --watch` on a paired
+Mac with Touch ID.
 
 ## Headless Setup
 

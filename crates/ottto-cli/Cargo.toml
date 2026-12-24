@@ -25,6 +25,7 @@ ottto-core = { path = "../ottto-core" }
 ottto-protocol = { path = "../ottto-protocol" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 time.workspace = true
 zeroize.workspace = true
 

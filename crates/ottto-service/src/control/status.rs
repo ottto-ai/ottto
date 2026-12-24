@@ -329,6 +329,12 @@ pub(super) fn cloud_status(
         } else {
             "unavailable"
         };
+        if source.as_deref() == Some("vertex") {
+            status.insert(
+                "approval_kinds".into(),
+                serde_json::json!(crate::control::cloud_connect::approval_kinds()),
+            );
+        }
         status.insert("signer".to_string(), serde_json::Value::from(signer));
     }
     Ok(status)

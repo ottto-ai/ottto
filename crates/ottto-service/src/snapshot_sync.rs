@@ -103,6 +103,7 @@ pub use self::telemetry_only::upload_local_health_projection_now;
 use self::telemetry_only::upload_local_health_projection_reporting;
 use self::telemetry_only::LocalHealthRefreshHeld;
 use self::telemetry_only::NoHeartbeatSource;
+use self::telemetry_only::StatusUploadsFailed;
 #[cfg(test)]
 use crate::snapshots::sampled_scan::transition_fixture::money_oracle::kept_v1_pair;
 mod status;
