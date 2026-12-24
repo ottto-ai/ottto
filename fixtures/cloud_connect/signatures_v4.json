@@ -2,5 +2,109 @@
   "description": "ECDSA P-256/SHA-256 fixture generated with OpenSSL for backend and Mac verifiers.",
   "approval_key_spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2ggKz2i1y4Dt3nfVq11O1Uo4g9o6fEzrPC67QupYWIPT1_RLip6TxNXiXPPMgkUI0j1QSz3S-rcver09c4KWZQ",
   "payload_b64": "eyJhcHByb3ZhbF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImF0dGVtcHRfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhdWQiOiJhcHAub3R0dG8ubmV0IiwiY29udHJvbF9nZW5lcmF0aW9uIjoxLCJkZXZpY2VfZ2VuZXJhdGlvbiI6MSwiZGV2aWNlX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA0IiwiZGlhbG9nX3NoYTI1NiI6ImVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWUiLCJncmFudCI6eyJpbnN0YWxsZWRfc2hhMjU2IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsIm1ldHJpY3MiOmZhbHNlLCJyb2xlX2FybiI6ImFybjphd3M6aWFtOjoxMjM0NTY3ODkwMTI6cm9sZS9vdHR0by1yZWFkLWItYWJjZGVmZ2giLCJ2YXJpYW50IjoiY2xpX2JpbGxpbmcifSwiaWF0IjoxNzY0MDAwMDAwLCJpbnB1dF9yZXZpc2lvbiI6MSwibm9uY2UiOiJmaXh0dXJlLW5vbmNlIiwib3BlcmF0aW9uIjoiY29ubmVjdCIsIm9yZ19pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMyIsIm9yZ19uYW1lIjoiRXhhbXBsZSB3b3Jrc3BhY2UiLCJyZWFjaCI6InRoaXNfYWNjb3VudCIsInJlcGxhY2VzIjpudWxsLCJzaWduX2J5IjoxNzY0MDAwNjAwLCJzb3VyY2UiOiJiZWRyb2NrIiwidGFyZ2V0Ijp7ImlkIjoiMTIzNDU2Nzg5MDEyIiwia2luZCI6ImF3c19hY2NvdW50Iiwib3JnX3JvbGUiOiJzdGFuZGFsb25lIiwicGF5ZXJfYWNjb3VudF9pZCI6bnVsbH0sInYiOiJvdHR0by5jbG91ZF9jb25uZWN0LmFwcHJvdmFsLnY0In0",
-  "signature": "MEYCIQCEEn5hw3ulnY65y34M8vrkVwwl4yL6n1_1Tc4DxEyT0AIhAI3w1Ju-_6_WOWykb4rbDoV0ktRY6Hj6fAVummnWy0hf"
+  "signature": "MEYCIQCEEn5hw3ulnY65y34M8vrkVwwl4yL6n1_1Tc4DxEyT0AIhAI3w1Ju-_6_WOWykb4rbDoV0ktRY6Hj6fAVummnWy0hf",
+  "vertex": {
+    "connect": {
+      "approval_key_spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoopIEmNWMVpYKRzS3gnzHfDAnU2rBV82eFwH3LqsyTvL7BGK9IDqpIP18oT1D5nx8KgoLIwJDzut3nuJRSHLLw",
+      "payload_b64": "eyJhcHByb3ZhbF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImF0dGVtcHRfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhdWQiOiJhcHAub3R0dG8ubmV0IiwiY29udHJvbF9nZW5lcmF0aW9uIjoxLCJkZXZpY2VfZ2VuZXJhdGlvbiI6MSwiZGV2aWNlX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA0IiwiZGlhbG9nX3NoYTI1NiI6IjIwZWU4NGFlMDQ0MzU3NjNjMjcxNDgxNmFmNDZhMTcyNjYyZDg0NzhlOGI0MWM2YzU3ODZlZTBjOTUxNjE2OTYiLCJncmFudCI6eyJpbnN0YWxsZWRfc2hhMjU2IjoiZTUyYmQ3MjZhZWJmMDQ0NzQxYjkzMDFkZTNiZmMyMjY0MWUzMDJmMTVjNzgxMTc3ZDVlNTIwZTNjN2Y4ZDhmMyIsIm1ldHJpY3MiOltdLCJ2YXJpYW50IjoiZ2NwX3YzIn0sImlhdCI6MTc2NDAwMDAwMCwiaW5wdXRfcmV2aXNpb24iOjEsIm5vbmNlIjoiZml4dHVyZS1ub25jZSIsIm9wZXJhdGlvbiI6ImNvbm5lY3QiLCJvcmdfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJvcmdfbmFtZSI6IkV4YW1wbGUgd29ya3NwYWNlIiwicmVhY2giOiJiaWxsaW5nX2FjY291bnQiLCJyZXBsYWNlcyI6bnVsbCwic2NvcGUiOnsiYmlsbGluZ19hY2NvdW50cyI6MSwiYm91bmRfcmF3X2V4cG9ydF9kZW5pZWQiOnRydWUsImJvdW5kX3ZpZXdfcmVhZGFibGUiOnRydWUsInByZWRpY2F0ZSI6InZlcnRleF9haV9yb3dzX3ByZWRpY2F0ZV92MSIsInByb2plY3RzX3NlZW5fMzVkIjo3fSwic2lnbl9ieSI6MTc2NDAwMDYwMCwic291cmNlIjoidmVydGV4IiwidGFyZ2V0Ijp7ImJpbGxpbmdfYWNjb3VudF9pZCI6IkFCQzEyMy00NTZERUYtNzg5QUJDIiwiZXhwb3J0X3RhYmxlIjoiZGVtby1iaWxsaW5nLmV4cG9ydHMuZ2NwX2JpbGxpbmdfZXhwb3J0X3YxX0FCQzEyM180NTZERUZfNzg5QUJDIiwia2luZCI6ImdjcF9iaWxsaW5nX2V4cG9ydCIsImxvY2F0aW9uIjoiVVMiLCJwb29sIjoib3R0dG8tYWJjZGVmZ2giLCJwcm9qZWN0X2lkIjoiZGVtby1iaWxsaW5nIiwicHJvamVjdF9udW1iZXIiOiIxMjM0NTY3ODkwMTIiLCJwcm92aWRlciI6Im90dHRvLWF3cy1hYmNkZWZnaCIsInZpZXciOiJkZW1vLWJpbGxpbmcub3R0dG9fYWlfYmlsbGluZ191cy52ZXJ0ZXhfcm93c19hYmNkZWZnaCIsInZpZXdfcXVlcnlfc2hhMjU2IjoiN2I5ZTkzZGVkMmY2YzUwMDQyMjJiZjI4NjYxODZjOGJlZTE2ZmI1ZTA5NjM4YTUxNDZmZmI1MmY2MDk0NjNmNSJ9LCJ2Ijoib3R0dG8uY2xvdWRfY29ubmVjdC5hcHByb3ZhbC52NCJ9",
+      "signature": "MEUCIQC6ihGiMsO7hoZ1T4EDOk3pKDamN51jIUDTWGzkI0Sn_gIgOeyphuYG3kcP_wUrEAALb5QkWm1tIpAPN3WjqU5hl6o",
+      "dialog": {
+        "title": "Connect Google Cloud billing to Example workspace?",
+        "rows": [
+          {
+            "label": "Billing account",
+            "mono": "ABC123-456DEF-789ABC",
+            "text": ", in project demo-billing",
+            "notes": []
+          },
+          {
+            "label": "Covers",
+            "mono": null,
+            "text": "Every project on this billing account, now and later",
+            "notes": []
+          },
+          {
+            "label": "Ottto reads",
+            "mono": null,
+            "text": "Vertex AI and Marketplace AI model costs. Read-only.",
+            "notes": [
+              "Through one view in BigQuery (13 columns). Not the raw billing table."
+            ]
+          }
+        ],
+        "confirm": "Connect with Touch ID"
+      }
+    },
+    "connect_with_monitoring": {
+      "approval_key_spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoopIEmNWMVpYKRzS3gnzHfDAnU2rBV82eFwH3LqsyTvL7BGK9IDqpIP18oT1D5nx8KgoLIwJDzut3nuJRSHLLw",
+      "payload_b64": "eyJhcHByb3ZhbF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImF0dGVtcHRfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhdWQiOiJhcHAub3R0dG8ubmV0IiwiY29udHJvbF9nZW5lcmF0aW9uIjoxLCJkZXZpY2VfZ2VuZXJhdGlvbiI6MSwiZGV2aWNlX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA0IiwiZGlhbG9nX3NoYTI1NiI6IjZhYTIzZDllZTZkYzQ2NDliYzI4M2RjNzc4Yzg0NWIzZWIxNDNkODIyM2QzZjg5OTlkOTUzM2I0ZjRmMGU3NDQiLCJncmFudCI6eyJpbnN0YWxsZWRfc2hhMjU2IjoiZTUyYmQ3MjZhZWJmMDQ0NzQxYjkzMDFkZTNiZmMyMjY0MWUzMDJmMTVjNzgxMTc3ZDVlNTIwZTNjN2Y4ZDhmMyIsIm1ldHJpY3MiOlsiZGVtby1lYXN0IiwiZGVtby13ZXN0Il0sInZhcmlhbnQiOiJnY3BfdjMifSwiaWF0IjoxNzY0MDAwMDAwLCJpbnB1dF9yZXZpc2lvbiI6MSwibm9uY2UiOiJmaXh0dXJlLW5vbmNlIiwib3BlcmF0aW9uIjoiY29ubmVjdCIsIm9yZ19pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMyIsIm9yZ19uYW1lIjoiRXhhbXBsZSB3b3Jrc3BhY2UiLCJyZWFjaCI6ImJpbGxpbmdfYWNjb3VudCIsInJlcGxhY2VzIjpudWxsLCJzY29wZSI6eyJiaWxsaW5nX2FjY291bnRzIjoxLCJib3VuZF9yYXdfZXhwb3J0X2RlbmllZCI6dHJ1ZSwiYm91bmRfdmlld19yZWFkYWJsZSI6dHJ1ZSwicHJlZGljYXRlIjoidmVydGV4X2FpX3Jvd3NfcHJlZGljYXRlX3YxIiwicHJvamVjdHNfc2Vlbl8zNWQiOjd9LCJzaWduX2J5IjoxNzY0MDAwNjAwLCJzb3VyY2UiOiJ2ZXJ0ZXgiLCJ0YXJnZXQiOnsiYmlsbGluZ19hY2NvdW50X2lkIjoiQUJDMTIzLTQ1NkRFRi03ODlBQkMiLCJleHBvcnRfdGFibGUiOiJkZW1vLWJpbGxpbmcuZXhwb3J0cy5nY3BfYmlsbGluZ19leHBvcnRfdjFfQUJDMTIzXzQ1NkRFRl83ODlBQkMiLCJraW5kIjoiZ2NwX2JpbGxpbmdfZXhwb3J0IiwibG9jYXRpb24iOiJVUyIsInBvb2wiOiJvdHR0by1hYmNkZWZnaCIsInByb2plY3RfaWQiOiJkZW1vLWJpbGxpbmciLCJwcm9qZWN0X251bWJlciI6IjEyMzQ1Njc4OTAxMiIsInByb3ZpZGVyIjoib3R0dG8tYXdzLWFiY2RlZmdoIiwidmlldyI6ImRlbW8tYmlsbGluZy5vdHR0b19haV9iaWxsaW5nX3VzLnZlcnRleF9yb3dzX2FiY2RlZmdoIiwidmlld19xdWVyeV9zaGEyNTYiOiI3YjllOTNkZWQyZjZjNTAwNDIyMmJmMjg2NjE4NmM4YmVlMTZmYjVlMDk2MzhhNTE0NmZmYjUyZjYwOTQ2M2Y1In0sInYiOiJvdHR0by5jbG91ZF9jb25uZWN0LmFwcHJvdmFsLnY0In0",
+      "signature": "MEQCIAS4VNqqHcgxxcYQuQXFdlKrPZsaIJykx3_itNSdEz40AiBYUsT4301kQDbx-6YSdW8HRK2D176hJH5Oq3Cgjua4CQ",
+      "dialog": {
+        "title": "Connect Google Cloud billing to Example workspace?",
+        "rows": [
+          {
+            "label": "Billing account",
+            "mono": "ABC123-456DEF-789ABC",
+            "text": ", in project demo-billing",
+            "notes": []
+          },
+          {
+            "label": "Covers",
+            "mono": null,
+            "text": "Every project on this billing account, now and later",
+            "notes": []
+          },
+          {
+            "label": "Ottto reads",
+            "mono": null,
+            "text": "Vertex AI and Marketplace AI model costs. Read-only.",
+            "notes": [
+              "Through one view in BigQuery (13 columns). Not the raw billing table.",
+              "Plus Cloud Monitoring numbers in demo-east, demo-west. Google can't limit this to AI metrics."
+            ]
+          }
+        ],
+        "confirm": "Connect with Touch ID"
+      }
+    },
+    "replace_website": {
+      "approval_key_spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoopIEmNWMVpYKRzS3gnzHfDAnU2rBV82eFwH3LqsyTvL7BGK9IDqpIP18oT1D5nx8KgoLIwJDzut3nuJRSHLLw",
+      "payload_b64": "eyJhcHByb3ZhbF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImF0dGVtcHRfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhdWQiOiJhcHAub3R0dG8ubmV0IiwiY29udHJvbF9nZW5lcmF0aW9uIjoxLCJkZXZpY2VfZ2VuZXJhdGlvbiI6MSwiZGV2aWNlX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA0IiwiZGlhbG9nX3NoYTI1NiI6IjA0NmJlMTYzNGRhNzVhMmMyYWNlMmVkMDYwYTE2OWY5OGQ3M2VlZGQ2OTgwODc0OTkwNjg3OTk0MzM5NWMzMzAiLCJncmFudCI6eyJpbnN0YWxsZWRfc2hhMjU2IjoiZTUyYmQ3MjZhZWJmMDQ0NzQxYjkzMDFkZTNiZmMyMjY0MWUzMDJmMTVjNzgxMTc3ZDVlNTIwZTNjN2Y4ZDhmMyIsIm1ldHJpY3MiOltdLCJ2YXJpYW50IjoiZ2NwX3YzIn0sImlhdCI6MTc2NDAwMDAwMCwiaW5wdXRfcmV2aXNpb24iOjEsIm5vbmNlIjoiZml4dHVyZS1ub25jZSIsIm9wZXJhdGlvbiI6InJlcGxhY2UiLCJvcmdfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJvcmdfbmFtZSI6IkV4YW1wbGUgd29ya3NwYWNlIiwicmVhY2giOiJiaWxsaW5nX2FjY291bnQiLCJyZXBsYWNlcyI6eyJhY3RpdmUiOnRydWUsImNvbm5lY3RlZF9ieV9uYW1lIjoiU2FtIENvaGVuIiwiY3JlZGVudGlhbF9yZXZpc2lvbiI6MywiaW50ZWdyYXRpb25fY29uZmlnX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA1IiwidGFyZ2V0Ijp7ImJpbGxpbmdfYWNjb3VudF9pZCI6IjExMTExMS0yMjIyMjItMzMzMzMzIiwiYmlsbGluZ19hY2NvdW50X3ZlcmlmaWVkIjpmYWxzZSwiZXhwb3J0X3RhYmxlIjoibGVnYWN5LWJpbGxpbmcuZXhwb3J0cy5nY3BfYmlsbGluZ19leHBvcnRfdjFfMTExMTExXzIyMjIyMl8zMzMzMzMiLCJraW5kIjoiZ2NwX2JpbGxpbmdfZXhwb3J0IiwicHJvamVjdF9pZCI6ImxlZ2FjeS1iaWxsaW5nIiwic2NyaXB0X3ZlcnNpb24iOiJ2MiJ9fSwic2NvcGUiOnsiYmlsbGluZ19hY2NvdW50cyI6MSwiYm91bmRfcmF3X2V4cG9ydF9kZW5pZWQiOnRydWUsImJvdW5kX3ZpZXdfcmVhZGFibGUiOnRydWUsInByZWRpY2F0ZSI6InZlcnRleF9haV9yb3dzX3ByZWRpY2F0ZV92MSIsInByb2plY3RzX3NlZW5fMzVkIjo3fSwic2lnbl9ieSI6MTc2NDAwMDYwMCwic291cmNlIjoidmVydGV4IiwidGFyZ2V0Ijp7ImJpbGxpbmdfYWNjb3VudF9pZCI6IkFCQzEyMy00NTZERUYtNzg5QUJDIiwiZXhwb3J0X3RhYmxlIjoiZGVtby1iaWxsaW5nLmV4cG9ydHMuZ2NwX2JpbGxpbmdfZXhwb3J0X3YxX0FCQzEyM180NTZERUZfNzg5QUJDIiwia2luZCI6ImdjcF9iaWxsaW5nX2V4cG9ydCIsImxvY2F0aW9uIjoiVVMiLCJwb29sIjoib3R0dG8tYWJjZGVmZ2giLCJwcm9qZWN0X2lkIjoiZGVtby1iaWxsaW5nIiwicHJvamVjdF9udW1iZXIiOiIxMjM0NTY3ODkwMTIiLCJwcm92aWRlciI6Im90dHRvLWF3cy1hYmNkZWZnaCIsInZpZXciOiJkZW1vLWJpbGxpbmcub3R0dG9fYWlfYmlsbGluZ191cy52ZXJ0ZXhfcm93c19hYmNkZWZnaCIsInZpZXdfcXVlcnlfc2hhMjU2IjoiN2I5ZTkzZGVkMmY2YzUwMDQyMjJiZjI4NjYxODZjOGJlZTE2ZmI1ZTA5NjM4YTUxNDZmZmI1MmY2MDk0NjNmNSJ9LCJ2Ijoib3R0dG8uY2xvdWRfY29ubmVjdC5hcHByb3ZhbC52NCJ9",
+      "signature": "MEUCIFJpuuw5oYMiQdZhWFxjDWRPUyyLqPZ9Yjj4ob-85ZDrAiEA8n1RwHBgkxYlMcesAhfJbrdZ2AapmkoLJ5q_XnQbg3s",
+      "dialog": {
+        "title": "Replace the Google Cloud billing on Example workspace?",
+        "rows": [
+          {
+            "label": "Now",
+            "mono": "111111-222222-333333",
+            "text": ", connected by Sam Cohen",
+            "notes": [
+              "The older setup can read your whole billing table until you remove it."
+            ]
+          },
+          {
+            "label": "New",
+            "mono": "ABC123-456DEF-789ABC",
+            "text": ", in project demo-billing",
+            "notes": []
+          },
+          {
+            "label": "Covers",
+            "mono": null,
+            "text": "Every project on this billing account, now and later",
+            "notes": []
+          },
+          {
+            "label": "Ottto reads",
+            "mono": null,
+            "text": "Vertex AI and Marketplace AI model costs. Read-only.",
+            "notes": [
+              "Through one view in BigQuery (13 columns). Not the raw billing table."
+            ]
+          }
+        ],
+        "confirm": "Replace with Touch ID"
+      }
+    }
+  }
 }

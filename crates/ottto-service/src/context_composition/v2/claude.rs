@@ -14,12 +14,13 @@ use super::super::measure::{basename_stem, image_tokens, python_json_dumps, seri
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
-    claude_never_counted, claude_never_counted_type, content_text_and_images, count_parts,
-    decode_view, line_timestamp, line_timestamp_ms, reads_like_value, rendered_text,
+    claude_never_counted, claude_never_counted_type, claude_request_copy, content_text_and_images,
+    count_parts, decode_view, line_timestamp, line_timestamp_ms, reads_like_value, rendered_text,
     tokens_for_chars, BlockView, CacheCreationView, ClaudeLine, Joined, MessageView,
     OutputDetailsView, PermissionView, Raw, Rendering, UsageView, Visible,
 };
 use super::file::{result_key, LineSink, Source};
+use super::window_start::claude::{answered, At, Reply};
 use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
@@ -375,9 +376,105 @@ fn skill_result(
     )
 }
 
-/// Handle one Claude Code line.
+/// Withdraws the permission the last dated line gave to a body after it.
+fn take_names(out: &LineSink, state: &mut ParseState) -> bool {
+    out.start_counter(&mut state.counts, false)
+        .is_some_and(|(starts, _)| starts.allow_names(false))
+}
+
+/// Index an owned line and reuse any value decoded for its start.
+fn start_line(
+    out: &LineSink,
+    state: &mut ParseState,
+    (kind, text, attachment): (&str, &str, Raw),
+    author: Author,
+    (labels, named): (Option<bool>, bool),
+    (compacted, copied): (bool, bool),
+) -> Option<Value> {
+    let at = out.place.as_ref().map(|place| place.at);
+    let cwd = state.cwd.as_deref().map(Path::new);
+    let ctx = out.ctx(state, cwd, state.has_rendered, author);
+    let (starts, window) = out.start_counter(&mut state.counts, false)?;
+    if copied || at.is_none() {
+        // Not indexed, but a body after it still goes by its time.
+    } else if compacted {
+        starts.claude().open(true);
+    } else if state.own_lines == 1 && window.is_some_and(|w| !w.divides_next()) {
+        // Only a window read from its file's first own line has all of it.
+        starts.claude().open(false);
+    }
+    starts.allow_names(labels.unwrap_or(named));
+    let at = at.filter(|_| !copied && starts.reads_line(kind))?;
+    starts
+        .claude()
+        .line(at, text, &ctx, labels, (kind, attachment))
+}
+
+/// Indexes the place of a request's body, which nothing else here counts.
+/// It has no time of its own and goes by the line before it.
+fn start_body(out: &LineSink, state: &mut ParseState, line: &[u8], named: bool) {
+    const BODY: &str = "api-request-blob";
+    let at = out.place.as_ref().map(|place| place.at);
+    let ctx = out.ctx(state, None, state.has_rendered, Author::You);
+    let Some((starts, _)) = out.start_counter(&mut state.counts, false) else {
+        return;
+    };
+    let Some(at) = at.filter(|_| starts.reads_line(BODY)) else {
+        return;
+    };
+    // A line not read as text gives the permission to nothing after it.
+    if let Ok(text) = std::str::from_utf8(line) {
+        starts.allow_names(named);
+        starts
+            .claude()
+            .line(at, text, &ctx, None, (BODY, Raw::default()));
+    }
+}
+
+/// Divides the window start its first measured reply answers.
+fn start_reply(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    line: &str,
+    author: Author,
+    labels: bool,
+) {
+    let cwd = state.cwd.as_deref().map(Path::new);
+    let ctx = out.ctx(state, cwd, state.has_rendered, author);
+    let Some((starts, Some(window))) = out.start_counter(&mut state.counts, false) else {
+        return;
+    };
+    if !starts.awaits_reply() {
+        return;
+    }
+    let request = answered(line);
+    let reply = Reply {
+        request: request.as_deref().unwrap_or(""),
+        measured_input: 0,
+        ctx,
+        images: ImageRule::claude(window.model()),
+        labels,
+    };
+    if let Some(place) = &mut out.place {
+        // A request's lines are earlier in the file, each read at most twice:
+        // for its own text and for the fields that cut another line's text.
+        let mut left = 2 * place.at.offset;
+        let read = |at: At| {
+            left = left.checked_sub(at.len)?;
+            place.read(at)
+        };
+        starts.replied(window, reply, read, |raw| out.names.instruction_path(raw));
+    }
+}
+
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
+    // Whatever makes this line return early, no body after it is named by an
+    // older one: only `start_line` and `start_body` give it back.
+    let named = take_names(out, state);
     if claude_never_counted(line) {
+        if claude_request_copy(line) {
+            start_body(out, state, line, named);
+        }
         out.stats.prefix_skipped += 1;
         return;
     }
@@ -417,6 +514,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let line_type = line_type.as_deref().unwrap_or("");
     // A copy of messages already read, with its keys in another order.
     if line_type == "api-request-blob" {
+        start_body(out, state, line, named);
         return;
     }
 
@@ -487,6 +585,20 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             .and_then(|meta| meta["preTokens"].as_u64());
         out.compacted(state, copied, pre_tokens, ts_ms);
     }
+
+    let author = if state.agent_author || view.is_sidechain.bool() == Some(true) {
+        Author::Agent
+    } else {
+        Author::You
+    };
+    let indexed = start_line(
+        out,
+        state,
+        (line_type, text, view.attachment),
+        author,
+        (ts.map(|_| labels), named),
+        (compacted, copied),
+    );
 
     let reply = window && line_type == "assistant";
     let mut new_request = false;
@@ -574,6 +686,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     }
                 }
             }
+            start_reply(out, state, text, author, labels);
         }
     } else {
         suspect = out.replay.line(ts_secs.filter(|_| !copied), false);
@@ -584,11 +697,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     if reply && let Some(message) = &message {
         cache_change(out, state, line, message);
     }
-    let author = if state.agent_author || view.is_sidechain.bool() == Some(true) {
-        Author::Agent
-    } else {
-        Author::You
-    };
     let cwd = state.cwd.clone();
     let ctx = out.ctx(
         state,
@@ -680,7 +788,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
 
     if line_type == "attachment" {
-        let fields = (view.attachment, text);
+        let fields = (view.attachment, text, indexed);
         attachment(out, state, &ctx, fields, day, ts_secs, copied);
         return;
     }
@@ -796,7 +904,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     // A user record's own text (prompts, notifications, summaries): the
     // classifier decides.
     if line_type == "user" && !has_result && (content_is_string || !user_text.is_empty()) {
-        if let Ok(line_value) = serde_json::from_str::<Value>(text) {
+        if let Some(line_value) = indexed.or_else(|| serde_json::from_str(text).ok()) {
             if let Verdict::Count { kind, part } = kinds::claude_user_text(&ctx, &line_value) {
                 if let Some(content) = message.as_ref().and_then(|message| message.content.str()) {
                     user_text = Joined::counting(counting);
@@ -910,13 +1018,13 @@ fn attachment(
     out: &mut LineSink,
     state: &mut ParseState,
     ctx: &LineCtx,
-    (raw, line): (Raw, &str),
+    (raw, line, indexed): (Raw, &str, Option<Value>),
     day: Day,
     ts: Option<i64>,
     copied: bool,
 ) {
     let att = if raw.is_present() {
-        raw.value().unwrap_or(Value::Null)
+        indexed.or_else(|| raw.value()).unwrap_or(Value::Null)
     } else {
         Value::Object(Default::default())
     };

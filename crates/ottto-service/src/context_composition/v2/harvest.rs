@@ -1569,8 +1569,8 @@ pub(super) struct SourceStats {
     /// File-name lookups not made because the scan's folder cache was full
     /// (those files keep their basename).
     pub(super) name_lookups_skipped: u64,
-    /// Tool, server, agent and skill names the name rule refused in this
-    /// pass, once per use: each went unsent. Counted only. Those of a server
+    /// Tool, server, agent and skill names and instruction file paths the
+    /// name rules refused in this pass, once per use: each went unsent. Counted only. Those of a server
     /// whose own name holds a double underscore are counted apart.
     #[cfg_attr(test, serde(default))]
     pub(super) names_refused: u64,

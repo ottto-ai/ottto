@@ -2540,7 +2540,7 @@ pub fn load_snapshot_device_credentials() -> Result<(LocalDeviceBinding, String)
 #[cfg(test)]
 pub(crate) use compressed_post::tests::exchange as exchange_json_upload;
 #[cfg(test)]
-pub(crate) use tests::config_upload_backend;
+pub(crate) use tests::{config_upload_backend, read_http_bytes};
 
 #[cfg(test)]
 mod tests {
@@ -2752,7 +2752,7 @@ mod tests {
         String::from_utf8_lossy(&read_http_bytes(stream)).into_owned()
     }
 
-    pub(super) fn read_http_bytes(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    pub(crate) fn read_http_bytes(stream: &mut std::net::TcpStream) -> Vec<u8> {
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
         let mut request = Vec::new();
         let mut buffer = [0_u8; 1024];

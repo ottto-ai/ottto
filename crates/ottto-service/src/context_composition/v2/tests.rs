@@ -124,6 +124,7 @@ impl Reading {
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
                 replay_seed: None,
+                place: None,
                 sink: Sink {
                     base: &base,
                     agg: &mut self.agg,

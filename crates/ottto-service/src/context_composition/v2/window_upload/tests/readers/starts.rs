@@ -64,8 +64,12 @@ fn sequence() -> Vec<String> {
 }
 
 fn project(record: &Record, sums: &DaySums, labels: bool) -> (DaySums, Vec<Value>) {
+    let names = NameRules {
+        labels,
+        paths: true,
+    };
     let (projected, _) = Receipt::default().project(sums);
-    let (items, parts) = record.starts.divide_openings(projected, labels);
+    let (items, parts) = record.starts.divide_openings(projected, names);
     (items, parts.into_iter().map(|r| json!(r)).collect())
 }
 
@@ -89,6 +93,217 @@ fn assert_groups_add_up(items: &DaySums, parts: &[Value]) {
                 .map(|r| r[7 + i].as_u64().unwrap())
                 .sum();
             assert_eq!(sum, row, "{name} {i}");
+        }
+    }
+}
+
+/// A logged first request, a compaction that keeps the request shape and a
+/// second request, with prompts the size the client's text comes to.
+fn claude_sequence() -> Vec<String> {
+    use crate::start_token_meter::{count_claude, with_test_lend};
+    let system = "Follow the project's rules and answer in plain words.";
+    let tool = json!({"name":"mcp__blue__run","description":"Runs one named check.",
+        "input_schema":{"type":"object","properties":{}}});
+    let (ask, summary) = ("Check the build.", "The build was checked and it passed.");
+    let sizes = with_test_lend(|| {
+        let count = |text: &str| count_claude(text).unwrap();
+        let front = 369 + 22 + 4 + 1 + count(system) + count(&tool.to_string());
+        [front + count(ask), front + count(summary)]
+    });
+    let at = |second: u32| format!("1970-01-11T23:59:{second:02}Z");
+    let body = |hash: &str, text: &str| {
+        json!({"type":"api-request-blob","hash":hash,
+            "message":{"role":"user","content":[{"type":"text","text":text}]}})
+    };
+    let request = |second, id: &str, body: &str| {
+        json!({"type":"api-request","timestamp":at(second),"id":id,"shapeHash":"shape",
+            "keep":0,"tail":[body]})
+    };
+    let reply = |second, id: &str, input: u64| {
+        json!({"type":"assistant","timestamp":at(second),"requestRef":id,"message":{
+            "id":format!("message-{id}"),"model":"claude-opus-5-5","content":[],
+            "usage":{"input_tokens":input - 35,"cache_read_input_tokens":20,
+                "cache_creation_input_tokens":15,"output_tokens":0}}})
+    };
+    [
+        json!({"type":"user","timestamp":at(1),"message":{"role":"user","content":ask}}),
+        json!({"type":"api-request-shape","timestamp":at(2),"shapeHash":"shape",
+            "shape":{"system":[{"type":"text","text":system}],"tools":[tool]}}),
+        body("ask", ask),
+        request(3, "one", "ask"),
+        reply(4, "one", sizes[0]),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","timestamp":at(5)}),
+        json!({"type":"user","isCompactSummary":true,"parentUuid":"boundary","timestamp":at(6),
+            "message":{"role":"user","content":summary}}),
+        body("summary", summary),
+        request(7, "two", "summary"),
+        reply(8, "two", sizes[1]),
+    ]
+    .map(|line| line.to_string())
+    .into()
+}
+
+/// [behaviour] A Claude Code file read in one pass, or saved after any line,
+/// gives the same two divided starts, and the second finds the request shape
+/// logged before its compaction.
+#[test]
+fn claude_starts_divide_the_same_after_a_save_at_any_line() {
+    let lines = claude_sequence();
+    let read = |split| page_record(Source::Claude, &lines, split, |_, _, _| {});
+    let record = read(0);
+    let whole = &record.units[&10].1;
+    let (items, parts) = project(&record, whole, true);
+    assert_groups_add_up(&items, &parts);
+    let opening = |sums: &DaySums| {
+        (sums.windows.iter().flat_map(|(_, rows)| rows)).any(|(key, ..)| *key.0 == *"opening")
+    };
+    assert!(opening(whole) && !opening(&items));
+    for i in 0..11 {
+        assert_eq!(cell_sum(&items, i), cell_sum(whole, i), "cell {i}");
+    }
+    let kinds = |origin: &str| -> Vec<_> {
+        (parts.iter())
+            .filter(|p| p[1] == origin)
+            .map(|p| p[3].as_str().unwrap())
+            .collect()
+    };
+    for origin in ["session_start", "after_compaction"] {
+        assert!(kinds(origin).contains(&"system"), "{origin}");
+        assert!(kinds(origin).contains(&"tool_full"), "{origin}");
+    }
+    assert!(!kinds("session_start").contains(&"summary"));
+    assert!(kinds("after_compaction").contains(&"summary"));
+    let tool = parts.iter().find(|p| p[3] == "tool_full").unwrap();
+    assert!(tool[4].is_string());
+    for split in 1..lines.len() {
+        let resumed = read(split);
+        let again = project(&resumed, &resumed.units[&10].1, true);
+        assert_eq!(again, (items.clone(), parts.clone()), "saved after {split}");
+    }
+}
+
+/// [format] Claude Code writes a body with its type first, and such a line is
+/// left before decoding. Its place is known all the same.
+#[test]
+fn claude_bodies_with_their_type_first_divide_the_same_starts() {
+    let lines = claude_sequence();
+    let kind = r#""type":"api-request-blob""#;
+    let real: Vec<_> = lines
+        .iter()
+        .map(|line| match line.strip_suffix(&format!(",{kind}}}")) {
+            Some(rest) => format!("{{{kind},{}}}", &rest[1..]),
+            None => line.clone(),
+        })
+        .collect();
+    assert_eq!(
+        real.iter()
+            .filter(|l| l.starts_with(&format!("{{{kind}")))
+            .count(),
+        2
+    );
+    let parts = |lines: &[String], split| {
+        let record = page_record(Source::Claude, lines, split, |_, _, _| {});
+        project(&record, &record.units[&10].1, true)
+    };
+    let whole = parts(&lines, 0);
+    assert!(!whole.1.is_empty());
+    for split in 0..real.len() {
+        assert_eq!(parts(&real, split), whole, "saved after {split}");
+    }
+}
+
+/// [behaviour] Once its file is read anew, a record keeps its divided starts
+/// for the upload and no places in the file that was there before.
+#[test]
+fn a_rewritten_file_leaves_no_places_behind() {
+    let record = page_record(Source::Claude, &claude_sequence(), 0, |_, _, _| {});
+    let saved = |record: &Record| serde_json::to_value(&record.starts).unwrap();
+    let before = saved(&record);
+    assert!(before["claude"]["shapes"].is_object());
+    let units = record.units.len();
+    let (mut index, mut state) = enabled();
+    state.counts = vec![record];
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 40, None, 4, 200)
+        .unwrap();
+    let old = &state.counts[0];
+    assert!(saved(old)["claude"].is_null());
+    assert_eq!(saved(old)["windows"], before["windows"]);
+    assert_eq!(old.units.len(), units);
+}
+
+/// [behaviour] A reply that names no logged request leaves its own opening
+/// whole, and a tool list logged before names were allowed stays unnamed.
+#[test]
+fn claude_starts_without_a_request_or_consent() {
+    let mut lines = claude_sequence();
+    lines[4] = lines[4].replace(r#""requestRef":"one""#, r#""requestRef":"gone""#);
+    let record = page_record(Source::Claude, &lines, 0, |_, _, _| {});
+    let (items, parts) = project(&record, &record.units[&10].1, true);
+    assert!(row(&items, "opening").2[1] > 0);
+    assert!(!parts.is_empty() && parts.iter().all(|p| p[1] == "after_compaction"));
+
+    let mut lines = claude_sequence();
+    lines[1] = lines[1].replace("1970-01-11T23:59:02Z", "1969-12-31T23:59:02Z");
+    let record = page_record(Source::Claude, &lines, 0, |_, _, _| {});
+    let (_, parts) = project(&record, &record.units[&10].1, true);
+    assert!(parts.iter().any(|p| p[3] == "tool_full"));
+    assert!(parts.iter().all(|p| p[4].is_null()));
+}
+
+/// [behaviour] A body goes by the last line with a time, also one the index
+/// does not read, and also when the file is saved between the two.
+#[test]
+fn a_claude_body_goes_by_the_last_dated_line() {
+    use crate::start_token_meter::{count_claude, with_test_lend};
+    let added = json!({"name":"mcp__red__go","description":"Goes."});
+    let size = with_test_lend(|| count_claude(&added.to_string()).unwrap()) + 22 + 1;
+    let mut lines = claude_sequence();
+    let mut edit = |line: usize, change: &dyn Fn(&mut Value)| {
+        let mut value = serde_json::from_str(&lines[line]).unwrap();
+        change(&mut value);
+        lines[line] = value.to_string();
+    };
+    edit(2, &|body| {
+        let blocks = body["message"]["content"].as_array_mut().unwrap();
+        blocks.push(json!({"type":"tool_addition","tool":added}));
+    });
+    edit(4, &|reply| {
+        let input = &mut reply["message"]["usage"]["input_tokens"];
+        *input = json!(input.as_u64().unwrap() + size);
+    });
+    let tools = |lines: &[Vec<u8>], split| -> Vec<Option<String>> {
+        let record = page_record(Source::Claude, lines, split, |_, _, _| {});
+        let (_, parts) = project(&record, &record.units[&10].1, true);
+        (parts.iter())
+            .filter(|p| p[1] == "session_start" && p[3] == "tool_full")
+            .map(|p| p[4].as_str().map(Into::into))
+            .collect()
+    };
+    let lines: Vec<Vec<u8>> = lines.into_iter().map(String::into_bytes).collect();
+    let named = tools(&lines, 0);
+    assert_eq!(named.len(), 2);
+    assert!(named.iter().all(Option::is_some));
+    // Read but not indexed, skipped before decoding, not readable, and a
+    // body that is not text.
+    for skipped in [
+        br#"{"type":"system","subtype":"informational","timestamp":"1969-12-31T23:59:02Z"}"#.as_slice(),
+        br#"{"attachment":{"type":"prompt_snapshot"},"type":"attachment","timestamp":"1969-12-31T23:59:02Z"}"#,
+        br#"{"type":"system","timestamp":"#,
+        b"{\"type\":\"api-request-blob\",\"hash\":\"\xff\"}",
+    ] {
+        let mut lines = lines.clone();
+        lines.insert(2, skipped.to_vec());
+        let skipped = String::from_utf8_lossy(skipped);
+        for split in [0, 2, 3, 4] {
+            let tools = tools(&lines, split);
+            assert_eq!(tools.len(), 2, "{skipped} saved after {split}");
+            assert_eq!(
+                tools.iter().flatten().count(),
+                1,
+                "{skipped} saved after {split}"
+            );
+            assert!(tools.iter().flatten().all(|name| !name.contains("red")));
         }
     }
 }
