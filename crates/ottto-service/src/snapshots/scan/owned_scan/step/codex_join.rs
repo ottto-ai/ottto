@@ -554,9 +554,16 @@ impl OwnedSourceScan {
                     codex_file_join::disclose_strict(&boot.group.members, targets!(self));
                     return true;
                 }
-                codex_file_join::Boot::Refused(_reason) => {
-                    // Decided from headers at no replay cost: terminal
-                    // debt (outcome R), fenced, never memoized.
+                codex_file_join::Boot::Refused(reason) => {
+                    // Decided from headers or saved facts at no replay cost:
+                    // terminal debt (outcome R), fenced, never memoized.
+                    if reason == codex_file_join::JoinRefusal::ChangedAfterSent {
+                        tail_source::counters::bump(
+                            self.source,
+                            "codex_joined_session",
+                            "changed_after_sent",
+                        );
+                    }
                     if let Some(context) = self.sampling.as_ref() {
                         context.cache.group_attempted(
                             &context.namespace,

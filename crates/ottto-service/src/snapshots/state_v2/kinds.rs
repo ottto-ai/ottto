@@ -343,7 +343,13 @@ pub(super) fn save_graph(
         if let Some((to, carry)) = &pending.carry {
             if matches!(carry.contents, tail::CarryContents::File { .. }) {
                 // CAS-restored custody joins the same map move before encoding.
+                let fold = codex_file_join::settled_fold(next, &carry.from);
                 next.rekey_account_custody(&carry.from, to, Some(&carry.scan_root));
+                if let Some(mut fold) = fold {
+                    fold.remove(&carry.from);
+                    fold.insert(to.clone());
+                    codex_file_join::mark_moved_fold(next, fold);
+                }
             }
         }
         let mut tx = store.begin(TxnMode::Write)?;

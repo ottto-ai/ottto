@@ -1641,6 +1641,17 @@ pub(super) fn move_tail(tx: &mut dyn Transaction, to: &[u8], carry: &PathCarry) 
             return Ok(());
         }
     };
+    // A settled fold's file has no reduction. An earlier walk that could not
+    // move it left freshness debt, diagnostics alone, under the new name.
+    if head.reduction.is_none()
+        && read_head(tx, to, u32::MAX)?.is_some_and(|known| {
+            known.reduction.is_none()
+                && known.common.job.is_none()
+                && known.table.keys().all(|c| *c == Collection::Revisions)
+        })
+    {
+        delete_rows(tx, to, false)?;
+    }
     ensure!(
         tx.get(&row(HEAD, to, 0)?)?.is_none(),
         "state_v2_tail_carry_conflict"

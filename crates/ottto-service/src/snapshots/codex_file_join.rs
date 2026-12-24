@@ -9,9 +9,9 @@ mod group_job;
 mod independent_fold;
 pub(super) use custody::{fan_out_body_witnesses, fan_out_offered_to_aliases};
 pub(super) use group_job::{
-    disclose_members, disclose_strict, end_group, job_key, rearm_unsettled, refusal_disclosure,
-    refuse_independent, step_group, take_charge, Boot, EndInputs, GroupBoot, GroupEnd, GroupJob,
-    GroupStep, JobInputs, StepInputs,
+    disclose_members, disclose_strict, end_group, filename_owner, job_key, rearm_unsettled,
+    refusal_disclosure, refuse_independent, step_group, take_charge, Boot, EndInputs, GroupBoot,
+    GroupEnd, GroupJob, GroupStep, JobInputs, StepInputs,
 };
 pub(super) use independent_fold::fold as fold_independent;
 
@@ -1296,6 +1296,32 @@ pub(super) fn member_set_witness_of<'a>(
     }
     format!("{:x}", digest.finalize())
 }
+/// The files of `key`'s settled fold, when its saved mark binds exactly these
+/// compressed files at their saved revisions.
+pub(super) fn settled_fold(index: &ScanIndex, key: &str) -> Option<BTreeSet<String>> {
+    let mark = index.files.get(key)?.codex_joined_member_set.as_ref()?;
+    let fold = index
+        .files
+        .iter()
+        .filter(|(_, entry)| entry.codex_joined_member_set.as_ref() == Some(mark))
+        .map(|(key, entry)| (key.clone(), entry.source_file_fingerprint.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    (fold.keys().all(|key| codex_archive_path(Path::new(key)))
+        && member_set_witness_of(fold.clone()) == *mark)
+        .then(|| fold.into_keys().collect())
+}
+/// Bind a settled fold's mark to its files after one of them was rekeyed.
+pub(super) fn mark_moved_fold(index: &mut ScanIndex, fold: BTreeSet<String>) {
+    let mark = member_set_witness_of(fold.iter().filter_map(|key| {
+        let entry = index.files.get(key)?;
+        Some((key.clone(), entry.source_file_fingerprint.as_str()))
+    }));
+    for key in fold {
+        if let Some(entry) = index.files.get_mut(&key) {
+            entry.codex_joined_member_set = Some(mark.clone());
+        }
+    }
+}
 const RECEIPT_VERSION: u16 = 1;
 /// Previous application evidence, not provider billing truth. Only hashes of
 /// physical records/context and the applied priority provenance are retained.
@@ -1565,6 +1591,8 @@ pub(super) enum JoinRefusal {
     CandidateCopy,
     V2UiOnlyTurn,
     V2UnboundUi,
+    /// A file of an accepted independent fold changed, or a new one joined it.
+    ChangedAfterSent,
     /// A `history_base.thread_id` names no member of this owner's group:
     /// typically a compressed (`.zst`, not yet scanned) predecessor, or
     /// another owner's file named without `forked_from_id`.
