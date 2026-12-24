@@ -81,8 +81,24 @@ fn script_runs_from_memory_with_literal_arguments() {
     assert_eq!(output.trim(), "ottto-gcp $HOME");
 }
 
+/// Use a separate process. A child that a parallel test is starting holds a copy
+/// of the open lock file until it executes, so the lock can outlive the drop.
 #[test]
 fn apply_and_undo_share_one_lock() {
+    const MARKER: &str = "OTTTO_TEST_VERTEX_LOCK";
+    if std::env::var_os(MARKER).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cloud_connect::gcp::runner::tests::apply_and_undo_share_one_lock",
+            ])
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
     let home = Work::new().unwrap();
     let mut runner = stub();
     runner.user.home = home.0.clone();
