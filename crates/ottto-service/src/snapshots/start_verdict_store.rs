@@ -146,7 +146,11 @@ pub(crate) fn record<'a>(
                 verdicts,
                 fs::metadata(support.join(FILE_NAME)).map_or(0, |m| m.len()),
             ),
-            Err(_) => (Verdicts::default(), MAX_BYTES),
+            Err(_) => {
+                // The rewrite below starts the file empty, before the counter loads it.
+                eprintln!("ottto-service: composition_start_verdict unreadable_at_load=1");
+                (Verdicts::default(), MAX_BYTES)
+            }
         };
         *guard = Some(Cached {
             support: support.to_path_buf(),
