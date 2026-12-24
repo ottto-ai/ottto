@@ -890,14 +890,19 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         let labels = self.labels;
         let labels = |name: &str| labels && logged.contains(name);
         let built_in = strs(fields, "builtInTypes");
+        let lines = strs(fields, "addedLines");
+        let lines: BTreeSet<&str> = lines.into_iter().map(str::trim).collect();
         let mut end = 0;
         let mut ends = Vec::new();
         for line in text.split_inclusive('\n') {
             end += line.len();
-            let row = line.trim();
+            let row = line.trim_end();
             // The client lists a row for most names, not for all, so a row
-            // goes by the name it carries, never by its position.
-            let named = carried(&logged, row);
+            // goes by the name it carries, never by its position. A line
+            // that is neither logged nor a bullet can be the rest of a
+            // description, so what stands before its colon is no name.
+            let listed = row.starts_with("- ") || lines.contains(row.trim());
+            let named = listed.then(|| carried(&logged, row)).flatten();
             let sure = named.is_none_or(|(_, only)| only);
             let named = named.map(|(name, _)| name);
             let labels = |name: &str| sure && labels(name);
