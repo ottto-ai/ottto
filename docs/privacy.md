@@ -168,8 +168,9 @@ display-safe account or plan evidence.
 Snapshots also carry per-session activity counts, whatever the Readable labels
 setting: tool calls, shell commands, patch operations, files changed, lines added
 and removed, web searches, MCP calls and subagent starts. Tool calls are counted
-per tool name; the rest are numbers only. The commands, arguments, patches and tool
-output behind them stay local.
+per tool name (with Readable labels off, only built-in tools by name); the rest are
+numbers only. The commands, arguments, patches and tool output behind them stay
+local.
 
 Session links are off by default. When they are on, each session can upload up
 to 50 links to pull requests, issues or merge requests (the URL's host,
