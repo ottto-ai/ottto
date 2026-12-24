@@ -34,6 +34,20 @@
   [["skill"], "my__skill", "my__skill"],
   [["skill"], "apps/web:deploy", null],
   [["skill"], "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", null],
-  [["skill"], "bell\u0007skill", null]
+  [["skill"], "bell\u0007skill", null],
+  [["instructions"], "docs/CLAUDE.md", "docs/CLAUDE.md"],
+  [["instructions"], "my notes/[v2] (new)/AGENTS.md", "my notes/[v2] (new)/AGENTS.md"],
+  [["instructions"], "d\u00f3cs/CLAUDE.md", "d\u00f3cs/CLAUDE.md"],
+  [["instructions"], "do\u0301cs/CLAUDE.md", "do\u0301cs/CLAUDE.md"],
+  [["instructions"], "\u0939\u093f\u0928\u094d\u0926\u0940/CLAUDE.md", "\u0939\u093f\u0928\u094d\u0926\u0940/CLAUDE.md"],
+  [["instructions"], "\u0e17\u0e35\u0e48/CLAUDE.md", "\u0e17\u0e35\u0e48/CLAUDE.md"],
+  [["instructions"], "a \u2013 b\u2019s/CLAUDE.md", "a \u2013 b\u2019s/CLAUDE.md"],
+  [["instructions"], "\ud83d\ude80/CLAUDE.md", "\ud83d\ude80/CLAUDE.md"],
+  [["instructions"], "a\u200db/CLAUDE.md", null],
+  [["instructions"], "soft\u00adhyphen/CLAUDE.md", null],
+  [["instructions"], "mark\ufeff/CLAUDE.md", null],
+  [["instructions"], "private\ue000use/CLAUDE.md", null],
+  [["instructions"], "a:b/CLAUDE.md", null],
+  [["instructions"], "docs/../CLAUDE.md", null]
  ]
 }

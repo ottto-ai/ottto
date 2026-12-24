@@ -44,10 +44,10 @@ impl Opened {
             return None;
         }
         // A same-day hint can be newer in the pass than in the install record.
-        gate.current.token_types &= pass
-            .latest
-            .get(&gate.current.destination)
-            .is_none_or(|&at| gate.current.at >= at);
+        let newest =
+            (pass.latest.get(&gate.current.destination)).is_none_or(|&at| gate.current.at >= at);
+        gate.current.token_types &= newest;
+        gate.current.instruction_paths &= newest;
         Some(Self::from_gate(source, gate))
     }
 

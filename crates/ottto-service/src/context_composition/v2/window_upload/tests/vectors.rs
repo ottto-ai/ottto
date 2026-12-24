@@ -361,6 +361,9 @@ fn token_types_match_shared_body_including_uncarried_output_and_unplaced_input()
     assert_eq!(units[1]["rows"].as_array().unwrap(), &split_rows[..5000]);
     assert_eq!(units[2]["rows"].as_array().unwrap(), &split_rows[5000..]);
     assert_eq!(units[3]["rows"], expected_rows[2]);
+    // Only the day counted by type says that it looked for starts to divide.
+    assert!(units[..3].iter().all(|u| u.get("start_parts").is_none()));
+    assert_eq!(units[3]["start_parts"], json!([]));
     assert_eq!(units[3]["rows"][1][20], 10);
     assert_eq!(units[3]["rows"][3][21], 17);
     assert!(example.ack().windows.values().all(|r| r.by_column));
