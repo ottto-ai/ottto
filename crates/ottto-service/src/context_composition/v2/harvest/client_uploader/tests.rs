@@ -1,6 +1,44 @@
 //! Composition upload receipts from synthetic relay replies.
 use crate::context_composition::v2::upload::{UploadOutcome, UploadResult};
 
+fn device() -> ottto_core::LocalDeviceBinding {
+    ottto_core::LocalDeviceBinding {
+        device_id: "synthetic-device".to_string(),
+        machine_id: Some("synthetic-machine".to_string()),
+        sources: vec!["claude_code".to_string(), "codex".to_string()],
+    }
+}
+
+/// [regress] A pass read the pause only when it began, so its later folders
+/// still went out. The uploader now says so right before each of them, for its
+/// own app only, until Resume.
+#[test]
+fn the_uploader_reads_a_pause_of_its_own_app() {
+    use crate::context_composition::v2::upload::Uploader as _;
+    use crate::snapshots::SnapshotSource::{ClaudeCode, Codex};
+    let state = crate::test_scratch::private_dir("composition-pause");
+    let client = crate::snapshot_client::SnapshotApiClient::new("http://127.0.0.1:9".to_string());
+    let (clock, device) = (Default::default(), device());
+    let uploader = |source| super::ClientUploader {
+        clock: &clock,
+        state_dir: &state,
+        support_dir: &state,
+        source,
+        client: &client,
+        first: None,
+        device: Some(&device),
+        relay_token: "synthetic-relay".to_string(),
+    };
+    let (claude, codex) = (uploader(ClaudeCode), uploader(Codex));
+    assert!(claude.source_on() && codex.source_on());
+    crate::snapshot_sync::disable_snapshot_source(&state, Codex).unwrap();
+    assert!(claude.source_on() && !codex.source_on());
+    crate::snapshot_sync::reconnect_snapshot_source(&state, Codex).unwrap();
+    crate::snapshot_sync::resume_reconnected_sources(&state);
+    assert!(claude.source_on() && codex.source_on());
+    std::fs::remove_dir_all(state).unwrap();
+}
+
 fn composition_reply(body: &'static str) -> (UploadResult, bool) {
     use crate::context_composition::v2::{
         aggregate::{day_of, Window},
@@ -13,10 +51,11 @@ fn composition_reply(body: &'static str) -> (UploadResult, bool) {
     let mut uploader = super::ClientUploader {
         clock: &Default::default(),
         state_dir: &state,
+        support_dir: &state,
         source: super::SnapshotSource::ClaudeCode,
         client: &client,
         first: None,
-        device: None,
+        device: Some(&device()),
         relay_token: "synthetic-relay".to_string(),
     };
     let scope = Scope::new(

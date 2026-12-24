@@ -1541,6 +1541,71 @@ fn manual_agent_status_upload_posts_granted_refreshed_snapshots() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// [regress] The round read which apps are on once, so an app paused while an
+/// earlier request was under way still had its status sent.
+#[test]
+#[serial]
+fn a_pause_during_a_status_round_holds_the_status_until_resume() {
+    let root = test_dir("agent-status-pause");
+    let support_dir = root.join("support");
+    let secrets_dir = root.join("secrets");
+    std::fs::create_dir_all(&support_dir).expect("create support dir");
+    std::fs::create_dir_all(&secrets_dir).expect("create secrets dir");
+    let _support = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support_dir);
+    let _secrets = EnvVarGuard::set_path(OTTTO_SECRET_FALLBACK_DIR_ENV, &secrets_dir);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind status backend");
+    let address = listener.local_addr().expect("local address");
+    let support = support_dir.clone();
+    // Paused round: the token only. After Resume: a token and the status.
+    let server = std::thread::spawn(move || {
+        let mut posts = Vec::new();
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept status request");
+            let request = read_complete_http_request(&mut stream);
+            if index == 0 {
+                crate::snapshot_sync::disable_snapshot_source(&support, SnapshotSource::Codex)
+                    .expect("pause");
+            }
+            let body = if request.contains("/relay-token") {
+                r#"{"token":"relay-token-codex","expires_at":"2026-06-01T10:15:00Z"}"#
+            } else {
+                posts.push(index);
+                r#"{"accepted":1,"machine_id":"otm_test","sources":["codex"]}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("answer");
+        }
+        posts
+    });
+    let _api = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &format!("http://{address}"));
+    FileDeviceStore::default()
+        .save(&LocalDeviceBinding {
+            device_id: "device_pause_test".to_string(),
+            machine_id: Some("otm_test".to_string()),
+            sources: vec!["codex".to_string()],
+        })
+        .expect("save device");
+    std::fs::write(
+        secrets_dir.join(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT),
+        "device-secret",
+    )
+    .expect("save device secret");
+
+    let status = [test_agent_status(SourceKind::Codex)];
+    let paused = upload_agent_status_snapshots(&status).expect("a pause is not a failure");
+    assert_eq!(paused, 0);
+    crate::snapshot_sync::reconnect_snapshot_source(&support_dir, SnapshotSource::Codex)
+        .expect("resume");
+    crate::snapshot_sync::resume_reconnected_sources(&support_dir);
+    assert_eq!(upload_agent_status_snapshots(&status).expect("resumed"), 1);
+    assert_eq!(server.join().expect("server"), [2]);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn per_source_agent_status_upload_batches_two_claude_accounts() {
     let captured = Arc::new(Mutex::new(Vec::new()));

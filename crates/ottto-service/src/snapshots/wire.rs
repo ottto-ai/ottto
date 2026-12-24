@@ -223,6 +223,14 @@ impl SnapshotSource {
     }
 }
 
+/// How one snapshot batch is sent.
+pub(crate) struct BatchSendOptions {
+    pub(crate) enforce_head_cas: bool,
+    /// This pass's receiver limit; it selects the gzip budget.
+    pub(crate) item_cap: usize,
+    pub(crate) trimmed_items: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct SnapshotBatchRequest<T = SnapshotItem> {
     pub schema_version: u16,

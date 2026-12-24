@@ -1478,7 +1478,7 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
             continue;
         };
         match upload_checked(
-            &|| roster.current() && account.still_signed_in(),
+            &|| roster.current() && account.may_send(support_dir, SnapshotSource::Codex),
             &client,
             &relay_token,
             support_dir,
@@ -1643,7 +1643,8 @@ pub(crate) fn upload_if_changed(
     reason = "Keep the upload inputs together with the pass that guards both cache and network writes"
 )]
 /// `current` is read right before the send: whether the folder roster, the
-/// device and the signed-in account are still the ones the pass began with.
+/// device and the signed-in account are still the ones the pass began with,
+/// and Codex is not paused.
 /// False sends nothing and records no upload.
 pub(crate) fn upload_checked(
     current: &dyn Fn() -> bool,
