@@ -363,14 +363,8 @@ fn a_failed_confirmation_keeps_the_old_credential() {
 fn save_sign_in(stores: &HistoryStores, base: &str, expires_at: &str) {
     let mut claim: SetupClaimCreateResponse = serde_json::from_str(RECEIPT_CLAIM_SUCCESS).unwrap();
     claim.expires_at = expires_at.into();
-    persist_history_browser_claim(
-        &claim,
-        "synthetic-original-nonce",
-        &test_machine(),
-        base,
-        stores,
-    )
-    .unwrap();
+    let nonce = claim.client_nonce.clone().unwrap();
+    persist_history_browser_claim(&claim, &nonce, &test_machine(), base, stores).unwrap();
 }
 
 /// The saved sign-in lives in the Keychain and outlives a deleted Ottto folder.
