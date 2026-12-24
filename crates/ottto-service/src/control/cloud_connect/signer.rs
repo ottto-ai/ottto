@@ -532,15 +532,18 @@ fn revoke(
     }
 }
 
-/// The previous service parsed signer_hello with the same strict NoArgs
-/// parser still used for cloud_sign_poll. An app can retry with an empty hello.
+/// The previous service refused any signer_hello argument. An app can retry
+/// with an empty hello. The parser is copied so later changes cannot loosen it.
 #[test]
 fn legacy_hello_refuses_capabilities_and_accepts_fallback() {
     let args = json!({"approval_kinds":["aws_account","gcp_billing_export"]});
-    let refusal = parse_args::<NoArgs>(Some(args)).err().unwrap();
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousHelloArgs {}
+    let refusal = parse_args::<PreviousHelloArgs>(Some(args)).err().unwrap();
     assert_eq!(
         serde_json::to_value(refusal).unwrap(),
         json!({"code":"invalid_argument"})
     );
-    assert!(parse_args::<NoArgs>(Some(json!({}))).is_ok());
+    assert!(parse_args::<PreviousHelloArgs>(Some(json!({}))).is_ok());
 }

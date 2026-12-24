@@ -41,15 +41,15 @@ fn status(
         source: Some("vertex".into()),
     })?;
     result.web_url = web_url(&status);
-    if status.get("approval_kinds").is_none() {
-        return Err(super::service_outdated());
-    }
     if status["agent_connect"]["enabled"] == false {
         return Err(Failure::new(
             "source_web_only",
             "Connect Google Vertex AI on the Ottto website.",
             "use_web",
         ));
+    }
+    if status.get("approval_kinds").is_none() {
+        return Err(super::service_outdated());
     }
     check_features(&status)?;
     Ok(status)

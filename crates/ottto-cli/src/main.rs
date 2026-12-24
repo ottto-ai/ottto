@@ -230,18 +230,22 @@ impl Args for CloudConnectArgs {
 impl clap::FromArgMatches for CloudConnectArgs {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let mut args = CloudConnectFlags::from_arg_matches(matches)?;
-        let conflict = match args.source {
-            CloudSourceArg::Vertex => args.metrics || args.billing_only || args.profile.is_some(),
-            CloudSourceArg::Bedrock => {
+        let (conflict, message) = match args.source {
+            CloudSourceArg::Vertex => (
+                args.metrics || args.billing_only || args.profile.is_some(),
+                "Use --profile and --billing-only with bedrock only.",
+            ),
+            CloudSourceArg::Bedrock => (
                 args.table.is_some()
                     || !args.metrics_project.is_empty()
-                    || args.setup_code.is_some()
-            }
+                    || args.setup_code.is_some(),
+                "Bedrock does not support one of these options.",
+            ),
         };
         if conflict {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
-                "Use --profile, --billing-only and --metrics with bedrock and --table and --metrics-project with vertex.",
+                message,
             ));
         }
         args.metrics_project.sort();

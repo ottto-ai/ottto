@@ -111,8 +111,8 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
             "cloud_status" if case == "legacy-server" => {
                 json!({"signer":"available","approval_kinds":[]})
             }
-            "cloud_status" if case.ends_with("service29") => json!({"signer":"available",
-                "agent_connect":{"enabled":true,"keys":{"device":true},"approval_methods":["mac"]}}),
+            "cloud_status" if case.contains("service29") => json!({"signer":"available",
+                "agent_connect":{"enabled":!case.ends_with("off"),"keys":{"device":true},"approval_methods":["mac"]}}),
             "cloud_status" => {
                 let kinds = if ensured && case != "old" {
                     vec!["gcp_billing_export"]
@@ -155,9 +155,20 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
                     "location":"EU","view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_projects":[]}}),
             _ => panic!("unexpected command {name}"),
         };
-        let error = (case == "unpaired").then(|| ottto_protocol::CliError {
-            code: ottto_protocol::CliErrorCode::InvalidRequest,
-            message: "ottto cloud requires this Mac to be connected to Ottto".into(),
+        let error = match case.as_str() {
+            "unpaired" => Some((
+                ottto_protocol::CliErrorCode::InvalidRequest,
+                "ottto cloud requires this Mac to be connected to Ottto",
+            )),
+            "server-down" => Some((
+                ottto_protocol::CliErrorCode::BackendUnavailable,
+                "Ottto is unavailable",
+            )),
+            _ => None,
+        }
+        .map(|(code, message)| ottto_protocol::CliError {
+            code,
+            message: message.into(),
             retryable: false,
             details: Default::default(),
         });
@@ -297,7 +308,9 @@ fn vertex_off_stops_before_local_setup() {
         ("legacy-server", "server_unsupported"),
         ("no-answer", "daemon_unavailable"),
         ("unpaired", "not_paired"),
+        ("server-down", "invalid_server_field"),
         ("service29", "service_outdated"),
+        ("service29-off", "source_web_only"),
     ] {
         let failed = payload(&exercise(case, &["cloud_status"]));
         assert_eq!(failed["code"], code, "{case}: {failed}");
