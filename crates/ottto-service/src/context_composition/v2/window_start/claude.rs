@@ -11,11 +11,11 @@
 //! The lines are read again by place at the reply, not weighed as they pass.
 //! What a body block is depends on attachment and user lines that can come
 //! before or after it, and an instruction block is cut by its files' contents,
-//! so cutting needs both texts at once. Waiting holds an 8-byte key and a
-//! 16-byte place per indexed line and per attachment or typed text, and no
-//! weight. Weighing as lines pass would hold a weight and a key per block and
-//! section, and would weigh the bodies of requests no reply accepts. The cost
-//! is one more read of one request's lines per start.
+//! so cutting needs both texts at once. Waiting holds a key and a place per
+//! indexed line and per attachment or typed text, and no weight. Weighing as
+//! lines pass would hold a weight and a key per block and section, and would
+//! weigh the bodies of requests no reply accepts. The cost is one more read of
+//! one request's lines per start.
 //!
 //! A claude.ai connector is logged by id. Its parts hold the id until the
 //! walk ends. Each place where the request's own text opens the connector's
@@ -27,7 +27,7 @@ use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::loaded_name;
 use super::memory::Cut;
 use super::saved::Origin;
-use super::{checked_name, identifier, Group, Key, Kind, Parts, Places};
+use super::{checked_name, identifier, owner_name, Group, Key, Kind, Parts, Places};
 use crate::composition_kinds::{
     self as kinds, names, split_mcp_name, ClaudeAttachment, LineCtx, Part, Request1, Verdict,
 };
@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use Group::{ConversationKept, FixedFront, Summary, YourSetup};
 
-// Fitted on two thirds of 1,435 logged starts without images; the rest missed by 0.20% median.
+// Fitted on logged starts without images and checked on starts left out of the fit.
 const TOOL_LIST_TOKENS: u64 = 369;
 const TOOL_TOKENS: u64 = 22;
 const MESSAGE_TOKENS: u64 = 4;
@@ -273,6 +273,34 @@ fn key(text: &str) -> u64 {
     words.chain(rest).fold(0, step)
 }
 
+/// The type and id of a tool list or a request's body, from the plain
+/// strings Claude Code writes before the long text. `None` for any other
+/// line or order of keys: that line is decoded.
+fn front_id(line: &str) -> Option<(&str, &str)> {
+    /// A string without escapes and what follows it.
+    fn plain(text: &str) -> Option<(&str, &str)> {
+        let (value, rest) = text.strip_prefix('"')?.split_once('"')?;
+        (!value.contains('\\')).then_some((value, rest))
+    }
+    let mut rest = line.strip_prefix('{')?.strip_suffix('}')?;
+    let mut kind = None;
+    loop {
+        let (name, after) = plain(rest)?;
+        let (value, after) = plain(after.strip_prefix(':')?)?;
+        rest = after.strip_prefix(',')?;
+        match (name, kind) {
+            ("type", None) if matches!(value, "api-request-shape" | "api-request-blob") => {
+                kind = Some(value);
+            }
+            ("type", _) => return None,
+            ("shapeHash", Some("api-request-shape")) | ("hash", Some("api-request-blob")) => {
+                return Some((kind?, value));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The classifier's context for a line past the first request.
 fn later<'a>(ctx: &LineCtx<'a>) -> LineCtx<'a> {
     LineCtx {
@@ -349,13 +377,14 @@ impl Starts {
         if let Some(labels) = labels {
             self.allow_names(labels);
         }
+        if let Some((kind, id)) = front_id(text.trim()) {
+            self.keep(kind, key(id), place(), labels);
+            return None;
+        }
         let owned: Option<String>;
         let line = decode_view!(text, owned, LogLine)?;
         let kind = line.kind.str();
         let kind = kind.as_deref().unwrap_or("");
-        // Only a body goes by the line before it. Any other line without a
-        // time of its own names nothing.
-        let labels = labels.unwrap_or(kind == "api-request-blob" && self.named);
         let field = match kind {
             "api-request-shape" => line.shape_hash,
             "api-request-blob" => line.hash,
@@ -363,16 +392,14 @@ impl Starts {
             _ => Raw::default(),
         };
         let field = field.str().map(|value| key(&value));
-        if let Some(hash) = field.filter(|_| kind == "api-request-shape") {
-            self.shapes.insert(hash, (place(), labels));
+        if matches!(kind, "api-request-shape" | "api-request-blob") {
+            self.keep(kind, field?, place(), labels);
             return None;
         }
         let waiting = self.waiting.as_mut()?;
-        waiting.unnamed |= !labels && matches!(kind, "api-request" | "attachment");
+        // A line without a time of its own names nothing.
+        waiting.unnamed |= labels != Some(true) && matches!(kind, "api-request" | "attachment");
         match (kind, field) {
-            ("api-request-blob", Some(hash)) => {
-                waiting.bodies.insert(hash, (place(), labels));
-            }
             ("api-request", Some(id)) => {
                 waiting.requests.insert(id, place());
             }
@@ -392,6 +419,18 @@ impl Starts {
             _ => {}
         }
         None
+    }
+
+    /// Keeps the place of a tool list or of a request's body. Only a body
+    /// goes by the line before it; a list without a time names nothing.
+    fn keep(&mut self, kind: &str, id: u64, at: At, labels: Option<bool>) {
+        if kind == "api-request-shape" {
+            self.shapes.insert(id, (at, labels.unwrap_or(false)));
+        } else if let Some(waiting) = &mut self.waiting {
+            waiting
+                .bodies
+                .insert(id, (at, labels.unwrap_or(self.named)));
+        }
     }
 
     /// `read` gives a line again by its place, `path` an instruction file's
@@ -502,6 +541,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     fn request(&mut self, shapes: &BTreeMap<u64, (At, bool)>) -> Option<()> {
         let id = self.reply.request;
+        // A reply without a request's id is no reply to one logged without.
+        if id.is_empty() {
+            return None;
+        }
         let text = self.line(*self.waiting.requests.get(&key(id))?)?;
         let owned: Option<String>;
         let line = decode_view!(&text, owned, LogLine)?;
@@ -607,10 +650,16 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 walk.tools(tools.elements()?)
             })?;
         }
-        for block in view.system.elements().unwrap_or_default() {
+        // A system text in a form this does not weigh leaves the start whole.
+        let system = if view.system.is_present() && !view.system.is_null() {
+            view.system.elements()?
+        } else {
+            Vec::new()
+        };
+        for block in system {
             let owned: Option<String>;
             let block = decode_view!(block.text()?, owned, ItemView)?;
-            self.system_text(&block.text.str().unwrap_or_default())?;
+            self.system_text(&block.text.str()?)?;
             self.push(SYSTEM, BLOCK_TOKENS);
         }
         Some(())
@@ -683,7 +732,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                     group,
                     kind @ (Kind::ServerListed | Kind::ServerInstructions),
                     Some(id),
-                ) if crate::hex::is_uuid(&id) => Key::Start(group, kind, named(&id)),
+                ) if crate::hex::is_uuid(&id) => {
+                    // Without a name it counts as a refused one.
+                    Key::Start(group, kind, named(&id).or_else(names::refused))
+                }
                 Key::Start(group, Kind::ToolFull, Some(raw)) if by_id(&raw).is_some() => {
                     let name = match by_id(&raw).map(|(id, tool)| (named(id), tool)) {
                         Some((Some(server), tool)) => {
@@ -867,8 +919,6 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             Part::CompactionSummary => SUMMARY,
             Part::Environment | Part::Reminders => SYSTEM,
             Part::HookOutput => HOOKS,
-            Part::MemoryReloaded => MEMORY,
-            Part::InstructionsLater => Key::Start(YourSetup, Kind::Instructions, None),
             Part::InstructionsReloaded | Part::SkillFile => kept(Kind::KeptSkill),
             Part::FilesMentioned | Part::FilesChanged => kept(Kind::KeptFiles),
             Part::BackgroundReports => kept(Kind::KeptMessages),
@@ -956,10 +1006,19 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     /// Each file's content where it occurs, in order; labels and wrappers
     /// between them are `other`. With no file found the block is one part.
+    /// A file starts a line: its words in the path above it are not the file.
     /// Memory notes may come quoted line by line (`quoted_run`).
     fn instructions(&mut self, text: &str, fields: &Value) -> Option<()> {
-        let find = |from: usize, needle: &str| {
-            let at = find_block(&text[from..], needle)?;
+        let find = |from: usize, needle: &str, memory: bool| {
+            let rest = &text[from..];
+            let starts = from == 0 || text[..from].ends_with('\n');
+            let at = if memory || (starts && rest.starts_with(needle)) {
+                find_block(rest, needle)?
+            } else if needle.is_empty() {
+                return None;
+            } else {
+                find_block(rest, &format!("\n{needle}"))? + 1
+            };
             Some((from + at, from + at + needle.len()))
         };
         let mut ends = Vec::new();
@@ -967,16 +1026,22 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         for file in fields["files"].as_array().into_iter().flatten() {
             let content = file["content"].as_str().unwrap_or("");
             let memory = file["type"] == "AutoMem";
-            let plain = find(from, content).or_else(|| {
+            let plain = find(from, content, memory).or_else(|| {
                 let trimmed = content.trim();
                 if trimmed.len() == content.len() {
                     return None;
                 }
-                find(from, trimmed)
+                find(from, trimmed, memory)
             });
             let quoted = || {
-                let (at, end) = quoted_run(&text[from..], content)?;
-                Some((from + at, from + end))
+                // Only a whole row can be a quoted line.
+                let row = if from == 0 || text[..from].ends_with('\n') {
+                    from
+                } else {
+                    from + text[from..].find('\n')? + 1
+                };
+                let (at, end) = quoted_run(&text[row..], content)?;
+                Some((row + at, row + end))
             };
             let Some((at, end)) = plain.or_else(|| memory.then(quoted).flatten()) else {
                 continue;
@@ -1016,27 +1081,37 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         .collect();
         let labels = self.labels;
         let labels = |name: &str| labels && logged.contains(name);
-        // The client lists a row for most names, not for all, so a row goes
-        // by the name it carries, never by the name at its position: the
-        // whole row, or what stands before the colon of its description. A
-        // name may hold a colon itself, a description starts after `: `.
-        let added: BTreeMap<&str, &str> = strs(fields, "addedLines")
-            .into_iter()
-            .filter_map(|line| {
-                let row = line.strip_prefix("- ").unwrap_or(line);
-                let name = row.split_once(": ").map_or(row, |(name, _)| name);
-                let carried = logged.get(name);
-                let carried = carried.or_else(|| logged.get(name.strip_suffix(':')?))?;
-                Some((line, *carried))
-            })
-            .collect();
         let built_in = strs(fields, "builtInTypes");
+        // A logged row can run over several lines: its first line, then the
+        // rest, which the row above it keeps.
+        let lines: BTreeMap<&str, &str> = strs(fields, "addedLines")
+            .into_iter()
+            .map(|entry| entry.split_once('\n').unwrap_or((entry, "")))
+            .map(|(first, rest)| (first.trim(), rest))
+            .collect();
+        let mut rest = "".lines().peekable();
         let mut end = 0;
-        let mut ends = Vec::new();
+        let mut ends: Vec<(Key, usize)> = Vec::new();
         for line in text.split_inclusive('\n') {
             end += line.len();
             let row = line.trim_end();
-            let named = added.get(row).copied();
+            if let Some((_, last)) = ends.last_mut()
+                && rest.next_if(|next| next.trim_end() == row).is_some()
+            {
+                *last = end;
+                continue;
+            }
+            let logged_rest = lines.get(row.trim()).copied();
+            rest = logged_rest.unwrap_or("").lines().peekable();
+            // The client lists a row for most names, not for all, so a row
+            // goes by the name it carries, never by its position. A line
+            // that is neither logged nor a bullet can be the rest of a
+            // description, so what stands before its colon is no name.
+            let listed = row.starts_with("- ") || logged_rest.is_some();
+            let named = listed.then(|| carried(&logged, row)).flatten();
+            let sure = named.is_none_or(|(_, only)| only);
+            let named = named.map(|(name, _)| name);
+            let labels = |name: &str| sure && labels(name);
             let key = match att {
                 Att::Listed => named
                     .or_else(|| identifier(row).then_some(row))
@@ -1058,7 +1133,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                     } else {
                         YourSetup
                     };
-                    Key::Start(group, Kind::Agent, checked_name(name, labels(name)))
+                    Key::Start(group, Kind::Agent, owner_name(name, labels(name)))
                 }),
                 _ => bullet(row).map(|raw| {
                     let checked = labels(raw).then(|| names::skill_name(raw, true)).flatten();
@@ -1138,7 +1213,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 };
                 self.labels.then(held)
             } else {
-                checked_name(name, labels)
+                owner_name(name, labels)
             };
             ends.extend([
                 (OTHER, at),
@@ -1209,46 +1284,86 @@ fn find_block(text: &str, block: &str) -> Option<usize> {
     }
 }
 
+/// The logged name a listed row carries, and whether it is the only one the
+/// row fits: the whole row, or what stands before a colon that ends the row
+/// or has a space after it. A name may hold a colon itself. Of several names
+/// the shortest gives the row its group, and the row goes without a name.
+fn carried<'v>(logged: &BTreeSet<&'v str>, row: &str) -> Option<(&'v str, bool)> {
+    let row = row.trim();
+    let row = row.strip_prefix("- ").unwrap_or(row).trim_start();
+    if let Some(name) = logged.get(row).copied() {
+        return Some((name, true));
+    }
+    let mut names = row
+        .match_indices(':')
+        .filter(|(at, _)| matches!(row.as_bytes().get(at + 1), None | Some(b' ')))
+        .filter_map(|(at, _)| logged.get(&row[..at]).copied());
+    let name = names.next()?;
+    Some((name, names.next().is_none()))
+}
+
 /// A file sent quoted: each of its lines behind `> `, an empty one as a
-/// bare `>`. The longest run of such lines from the file's first line, as
-/// byte ends in `text`. The run stops where the lines stop matching, so a
-/// file that was cut short keeps the lines that were sent, and one quoted
-/// line elsewhere does not win over the file itself.
+/// bare `>`. The longest run of rows that follows the file from its first
+/// line with text, as byte ends in `text`, which starts at a row. A file that
+/// was cut short keeps the lines that were sent. A part of a file needs two
+/// lines with text, so one quoted heading is not taken for the file. Blank
+/// lines around the file are not part of it. The
+/// search is Knuth-Morris-Pratt over lines: each row is read once.
 fn quoted_run(text: &str, content: &str) -> Option<(usize, usize)> {
-    let first = content
-        .lines()
-        .next()
-        .filter(|line| !line.trim().is_empty())?;
-    let mut best: Option<(usize, usize, usize)> = None;
-    let mut from = 0;
-    while let Some(found) = text[from..].find(first) {
-        let line = from + found;
-        from = line + first.len();
-        let Some(at) = line.checked_sub(2) else {
-            continue;
-        };
-        if text.get(at..line) != Some("> ") || (at > 0 && text.as_bytes()[at - 1] != b'\n') {
-            continue;
+    let blank = |line: &&str| line.trim().is_empty();
+    let mut file: Vec<&str> = content.lines().skip_while(blank).collect();
+    while file.last().is_some_and(blank) {
+        file.pop();
+    }
+    if file.is_empty() {
+        return None;
+    }
+    // For each line, how many first lines of the file also end there.
+    let mut back = vec![0; file.len()];
+    for at in 1..file.len() {
+        back[at] = follow(&file, &back, back[at - 1], file[at]);
+    }
+    let (mut run, mut most, mut best) = (0, 0, None);
+    let (mut starts, mut next) = (Vec::new(), 0);
+    for row in text.split('\n') {
+        let at = next;
+        next = at + row.len() + 1;
+        starts.push(at);
+        let sent = row.strip_suffix('\r').unwrap_or(row);
+        let line = sent.strip_prefix("> ").or((sent == ">").then_some(""));
+        run = line.map_or(0, |line| follow(&file, &back, run, line));
+        if run > most {
+            most = run;
+            best = Some((starts[starts.len() - run], at + row.len()));
         }
-        let (mut end, mut next, mut lines) = (at, at, 0);
-        for (want, row) in content.lines().zip(text[at..].split('\n')) {
-            let sent = row.strip_suffix('\r').unwrap_or(row);
-            let same = match sent.strip_prefix("> ") {
-                Some(rest) => rest == want,
-                None => sent == ">" && want.is_empty(),
-            };
-            if !same {
-                break;
-            }
-            end = next + row.len();
-            next = end + 1;
-            lines += 1;
-        }
-        if lines > best.map_or(0, |(_, _, most)| most) {
-            best = Some((at, end, lines));
+        if run == file.len() {
+            return best;
         }
     }
-    best.map(|(at, end, _)| (at, end))
+    let texts = file[..most].iter().filter(|line| !blank(line)).count();
+    best.filter(|_| texts > 1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lines compared by `follow`, for the test of its work.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The run of the file's first lines that ends with `line`, when `run` of
+/// them end with the row before it. `run` is less than the whole file.
+fn follow(file: &[&str], back: &[usize], mut run: usize, line: &str) -> usize {
+    loop {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get() + 1));
+        if file[run] == line {
+            return run + 1;
+        }
+        if run == 0 {
+            return 0;
+        }
+        run = back[run - 1];
+    }
 }
 
 /// The field that repeats each block of an instruction update without its
@@ -1262,7 +1377,7 @@ fn server_name(raw: &str, labels: bool) -> Option<Box<str>> {
     if labels && crate::hex::is_uuid(raw) {
         return Some(raw.into());
     }
-    checked_name(raw, labels)
+    owner_name(raw, labels)
 }
 
 /// The id and tool of a claude.ai connector's tool as the file names it.

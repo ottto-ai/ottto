@@ -1,19 +1,22 @@
 use crate::snapshot_client::tests::{
-    clean_checkin_request, read_http_bytes, terminal_status_request_with_manifest_window,
+    clean_checkin_request, read_complete_http_request, read_http_bytes,
+    terminal_status_request_with_manifest_window,
 };
 use crate::snapshot_client::{
-    AgentStatusSnapshotUploadRequest, SnapshotApiClient, UploadFailureDiagnostics,
+    snapshot_upload_gzip_enabled, AgentStatusSnapshotUploadRequest, CloudSessionContractRejected,
+    SnapshotApiClient, UploadFailureDiagnostics,
 };
 use ottto_protocol::{MachineIdentity, OperatingSystem, SourceKind};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const TOKEN: &str = "synthetic-relay";
 const STATUS: &str = "agent-session-snapshots/status";
 
-fn exchange<T>(
+pub(crate) fn exchange<T>(
     path: &str,
     plain: &[u8],
     gzip: bool,
@@ -267,4 +270,79 @@ fn small_or_unprofitable_upload_stays_plain() {
         |client| client.upload_agent_memory_inventory(TOKEN, &noise),
     )
     .unwrap();
+}
+
+/// [regress] A pause during a cloud gzip refusal prevents the plain
+/// resend. A 400 never negotiates gzip and local uploads are unaffected.
+#[test]
+fn cloud_gzip_fallback_is_separate_from_local_uploads() {
+    for (status, pause) in [(400, false), (415, false), (415, true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let on = std::sync::Arc::new(AtomicBool::new(true));
+        let server_on = on.clone();
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for attempt in 0..if status == 415 && !pause { 3 } else { 1 } {
+                let (mut stream, _) = listener.accept().unwrap();
+                captured.push(read_complete_http_request(&mut stream));
+                if pause {
+                    server_on.store(false, Ordering::SeqCst);
+                }
+                let code = if attempt == 0 { status } else { 200 };
+                let body = "{}";
+                write!(stream, "HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}").unwrap();
+            }
+            (captured, listener)
+        });
+        let cloud_gzip = AtomicBool::new(true);
+        let local_gzip = snapshot_upload_gzip_enabled();
+        let body = json!({"synthetic": "content-free"});
+        let result = client.upload_cloud_session_changes_with_timeout(
+            "fixture-relay",
+            &body,
+            Duration::from_secs(5),
+            &cloud_gzip,
+            || on.load(Ordering::SeqCst),
+        );
+        if pause {
+            assert!(result.is_err());
+        } else if status == 415 {
+            result.unwrap();
+            client
+                .upload_cloud_session_changes_with_timeout(
+                    "fixture-relay",
+                    &body,
+                    Duration::from_secs(5),
+                    &cloud_gzip,
+                    || true,
+                )
+                .unwrap();
+        } else {
+            assert!(result
+                .unwrap_err()
+                .downcast_ref::<CloudSessionContractRejected>()
+                .is_some());
+        }
+        assert_eq!(snapshot_upload_gzip_enabled(), local_gzip);
+        let (captured, listener) = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        for (index, request) in captured.iter().enumerate() {
+            let (headers, bytes) = request.split_once("\r\n\r\n").unwrap();
+            assert_eq!(
+                headers
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("Content-Encoding: gzip")),
+                index == 0
+            );
+            if index > 0 {
+                assert_eq!(serde_json::from_str::<Value>(bytes).unwrap(), body);
+            }
+        }
+        assert_eq!(cloud_gzip.load(Ordering::Relaxed), status != 415);
+    }
 }

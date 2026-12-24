@@ -104,6 +104,7 @@ fn post_claude(mut footprint: ContextFootprintIngestRequest, rules: FootprintRul
     assert!(crate::context_footprint::upload_if_changed(
         &client,
         &|| Ok("relay-token".to_string()),
+        &|| true,
         &support,
         "destination",
         &mut footprint,

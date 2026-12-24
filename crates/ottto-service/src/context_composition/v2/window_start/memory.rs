@@ -2,7 +2,7 @@
 
 use super::{Group, Key, Kind, Parts};
 use crate::start_token_meter::with_start_memory;
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use std::ops::Range;
 
 const SLOTS: usize = 512;
@@ -36,13 +36,14 @@ impl<'a> Cut<'a> {
     /// The adapter chooses which input contains the names. Hash both
     /// inputs, with a length to keep the boundary unambiguous.
     pub(super) fn new(tag: u8, labels: bool, compacted: bool, names: &'a str, other: &str) -> Self {
-        let digest = Sha256::new()
-            .chain_update([tag, labels as u8, compacted as u8])
-            .chain_update(names.len().to_le_bytes())
-            .chain_update(names)
-            .chain_update(other)
-            .finalize()
-            .into();
+        // Unlike `sha2` as built here, `ring` uses the processor's own SHA-256.
+        let mut hash = Context::new(&SHA256);
+        hash.update(&[tag, labels as u8, compacted as u8]);
+        hash.update(&names.len().to_le_bytes());
+        hash.update(names.as_bytes());
+        hash.update(other.as_bytes());
+        let mut digest = [0; 32];
+        digest.copy_from_slice(hash.finish().as_ref());
         Self { digest, names }
     }
 

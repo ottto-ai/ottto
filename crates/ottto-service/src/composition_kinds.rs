@@ -22,7 +22,7 @@ pub(crate) mod names;
 pub(crate) mod shell;
 mod v2;
 
-use crate::context_footprint::safe_text;
+use crate::context_footprint::{plain_text, safe_text};
 pub(crate) use family::{is_provider, provider};
 use serde_json::Value;
 use std::path::Path;
@@ -462,6 +462,11 @@ pub(crate) fn claude_bash_named(ctx: &LineCtx, input: &Value) -> (CallClass, Opt
 /// flags (`isMeta`, `isCompactSummary`, `isSidechain`, `entrypoint`) count.
 pub(crate) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
     v2::claude_user_text(ctx, line)
+}
+
+/// The skill named by a user record that holds a skill's text.
+pub(crate) fn claude_loaded_skill(ctx: &LineCtx, line: &Value) -> Option<Box<str>> {
+    names::loaded_skill(v2::claude_user_text_head(line)?, ctx.cwd)
 }
 
 /// Image blocks: in a tool result (`call`) or directly in a message. An

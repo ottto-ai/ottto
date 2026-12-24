@@ -1,11 +1,12 @@
 //! Upload transport: sends one batch over the relay-device channel and
 //! classifies why an upload did not land.
 
-use super::{SOURCE, UPLOAD_TIMEOUT};
+use super::{default_support_dir, snapshot_source_on, Codex, SOURCE, UPLOAD_TIMEOUT};
 use crate::hex::is_uuid;
 use anyhow::Result;
 use ottto_core::LocalDeviceBinding;
 use serde_json::Value;
+use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
 // Upload transport
@@ -48,6 +49,10 @@ pub trait DailyReferenceTransport {
         false
     }
 
+    fn source_on(&self) -> bool {
+        self.is_configured()
+    }
+
     fn send_batch(&self, _batch: &Value) -> Result<Value, UploadError> {
         Err(UploadError::Unavailable(
             "codex daily aggregates transport is not configured".to_string(),
@@ -66,6 +71,7 @@ pub struct RelayTransport {
     client: crate::snapshot_client::SnapshotApiClient,
     device: LocalDeviceBinding,
     device_secret: String,
+    pub(super) support_dir: PathBuf,
 }
 
 impl RelayTransport {
@@ -78,6 +84,7 @@ impl RelayTransport {
             client: crate::snapshot_client::SnapshotApiClient::new(api_base_url),
             device,
             device_secret,
+            support_dir: default_support_dir(),
         }
     }
 
@@ -86,7 +93,7 @@ impl RelayTransport {
             .issue_relay_token_with_timeout(
                 &self.device,
                 &self.device_secret,
-                crate::snapshots::SnapshotSource::Codex,
+                Codex,
                 UPLOAD_TIMEOUT,
             )
             .map_err(|error| UploadError::Unavailable(format!("relay token unavailable: {error}")))
@@ -100,31 +107,28 @@ impl DailyReferenceTransport for RelayTransport {
             && self.device.sources.iter().any(|source| source == SOURCE)
     }
 
+    fn source_on(&self) -> bool {
+        snapshot_source_on(&self.device, &self.support_dir, Codex)
+    }
+
     fn send_batch(&self, batch: &Value) -> Result<Value, UploadError> {
-        let token = self.token()?;
-        match self
-            .client
-            .upload_provider_daily_reference_batch_with_timeout(&token, batch, UPLOAD_TIMEOUT)
-        {
-            Ok(receipt) => Ok(receipt),
-            Err(error) => {
-                let mapped = map_upload_error(&error);
-                // A relay token can simply have expired. Refresh once and
-                // replay the identical body before concluding the build is not
-                // admitted.
-                if matches!(mapped, UploadError::NotAdmitted(401)) {
-                    let token = self.token()?;
-                    return self
-                        .client
-                        .upload_provider_daily_reference_batch_with_timeout(
-                            &token,
-                            batch,
-                            UPLOAD_TIMEOUT,
-                        )
-                        .map_err(|error| map_upload_error(&error));
-                }
-                Err(mapped)
-            }
+        let check = || {
+            self.source_on()
+                .then_some(())
+                .ok_or_else(|| UploadError::Unavailable("source paused".into()))
+        };
+        // Getting a token is a request too, so a pause stops it as well.
+        let send = || {
+            check()?;
+            let token = self.token()?;
+            check()?;
+            self.client
+                .upload_provider_daily_reference_batch_with_timeout(&token, batch, UPLOAD_TIMEOUT)
+                .map_err(|error| map_upload_error(&error))
+        };
+        match send() {
+            Err(UploadError::NotAdmitted(401)) => send(),
+            result => result,
         }
     }
 }

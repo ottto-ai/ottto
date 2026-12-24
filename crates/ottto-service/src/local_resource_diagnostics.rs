@@ -205,7 +205,6 @@ mod shutdown;
 pub(crate) mod stage_memory;
 #[cfg(unix)]
 mod stderr_rotation;
-pub(crate) mod stored_proof;
 
 process_static!(fn with_claude_identity_over_cap: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8]);
 
@@ -1845,7 +1844,7 @@ pub(crate) struct StageWindow {
 /// Evidence-read memory checkpoints, scalars only. Raw allocator in-use bytes
 /// at A (API evidence attached), B (root loop done) and C (cross-root finish
 /// done), footprint at A and B (C is `stage_end`), and at B the rows the pass
-/// keeps, the largest root's rows with its keep bit, and legacy owners; and
+/// keeps, the largest root's rows with its keep bit, and
 /// the evidence chunk's families and their side-file bytes (`None`: a size
 /// could not be read).
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -1855,7 +1854,6 @@ pub(crate) struct EvidenceMem {
     pub(crate) kept_rows: usize,
     largest_root_rows: usize,
     largest_root_kept: bool,
-    pub(crate) legacy_owners: usize,
     groups: usize,
     side_file_bytes: Option<u64>,
 }
@@ -3420,10 +3418,6 @@ mod tests {
                 .unwrap();
                 source_prepare(source, || (), |_| false);
                 source_finish(source, false, || Ok(())).unwrap();
-                TEST_OUTPUT.with_borrow(|output| {
-                    let finish = output.as_ref().unwrap().last().unwrap();
-                    assert!(!finish.contains("\"stored_proof\""));
-                });
             });
             assert_finish_record(&records[1], source);
             assert_finish_record(&records[3], source);

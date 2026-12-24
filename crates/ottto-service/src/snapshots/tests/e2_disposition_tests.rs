@@ -1,19 +1,14 @@
-// `e2`: the authority disposition of request-owned bodies. A family whose
-// exclusive reported body was proven before `e2` must reach upload with its
-// request-owned body; account and `e2` withheld holds still apply.
+// Request-owned bodies still respect account and telemetry holds.
 use super::*;
 
 const CHILD_AGENT: &str = "a4d1585d310070d0f";
 
 struct Proven {
-    parent: String,
     api: crate::claude_local_otel::ClaudeLocalOtelLoadReport,
     trace: crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
     index: ScanIndex,
 }
 
-/// The family with the witness an older build stored (gate off), as on a Mac
-/// before the switch-on; the fold rebuilds it.
 fn proven_family() -> Proven {
     let (root, parent, mut items) = claude_account_family_fixture(true);
     let mut api_rows = (1..=4)
@@ -46,15 +41,8 @@ fn proven_family() -> Proven {
         ),
         manifest_index_entry(None),
     );
-    assert!(index.install_stored_claude_family_witness_for_test(&parent, &items, &api, &trace));
     apply_claude_reported_usage_with_index(&mut items, &api, &trace, &mut index);
-    assert!(index.claude_usage_family_witnesses.contains_key(&parent));
-    Proven {
-        parent,
-        api,
-        trace,
-        index,
-    }
+    Proven { api, trace, index }
 }
 
 fn child_page(
@@ -74,26 +62,12 @@ fn child_page(
 }
 
 #[test]
-fn e2_body_of_previously_proven_family_is_not_a_demotion() {
+fn only_explicit_holds_withhold_request_owned_bodies() {
     for healthy in [true, false] {
-        // Today (gate off): an unreconstructable revision is a demotion and
-        // is held; a healthy one rebuilds the exclusive body.
-        let mut proven = proven_family();
-        let (child, disposition) = child_page(&mut proven, healthy, true);
-        assert_eq!(
-            disposition.quarantined_entity_count(),
-            usize::from(!healthy),
-            "gate off keeps today's disposition (healthy={healthy})"
-        );
-        assert_eq!(
-            child[0].usage_accounting_contract.is_some(),
-            healthy,
-            "gate off rebuilds the exclusive body only from healthy reports"
-        );
-
-        // Gate on: the same revision is a request-owned body. The old
-        // reported rebuild is skipped for it, and it is not a demotion: it
-        // reaches upload selection whatever the reports' health.
+        let mut ordinary = proven_family();
+        let (child, disposition) = child_page(&mut ordinary, healthy, true);
+        assert_eq!(disposition.quarantined_entity_count(), 0);
+        assert_eq!(child[0].usage_accounting_contract, None);
         let mut proven = proven_family();
         {
             let (mut child, disposition) = child_page(&mut proven, healthy, false);
@@ -109,13 +83,6 @@ fn e2_body_of_previously_proven_family_is_not_a_demotion() {
                 disposition.quarantined_entity_count(),
                 0,
                 "healthy={healthy}"
-            );
-            assert!(
-                proven
-                    .index
-                    .claude_usage_family_witnesses
-                    .contains_key(&proven.parent),
-                "the proven witness is kept for the fence"
             );
             let session = child[0].source_session_id.clone();
             let mut uploadable = child.clone();
@@ -140,7 +107,7 @@ fn e2_body_of_previously_proven_family_is_not_a_demotion() {
                 .contains(&fingerprint));
             assert!(
                 withheld
-                    .progress_blocking_held_fingerprints(&child, &proven.index, true)
+                    .progress_blocking_held_fingerprints(&child, true)
                     .contains(&fingerprint),
                 "delayed, never settled without its body"
             );

@@ -62,6 +62,10 @@ pub(super) struct LineStats {
     pub(super) cache_ignored_late_numbers: usize,
     #[cfg_attr(test, serde(skip))]
     pub(super) replies_before_birth: usize,
+    /// Claude reply lines dated before their file was created (beyond the
+    /// slack `replies_before_birth` covers): read as copies. Counted only.
+    #[cfg_attr(test, serde(skip))]
+    pub(super) reply_lines_older_than_file: usize,
     #[cfg_attr(test, serde(skip))]
     pub(super) history_lines_skipped: usize,
 }
@@ -108,10 +112,53 @@ impl Names<'_> {
             #[cfg(test)]
             Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
         };
-        let parts = |path: &str| path.split('/').all(|part| !matches!(part, "" | "." | ".."));
-        (kinds::shell::is_plain_path(&path) && !path.contains(':') && parts(&path))
-            .then(|| path.into())
+        // A file outside the repository has no path to send: not counted.
+        instruction_name(&path).or_else(kinds::names::refused)
     }
+}
+
+/// The path of an instruction file as the server takes it, unchanged, or
+/// `None`. The server wants every character printable; `is_plain_path` has
+/// refused control characters and odd spaces, `unprintable` refuses the rest.
+pub(super) fn instruction_name(path: &str) -> Option<Box<str>> {
+    let parts = || path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+    (kinds::shell::is_plain_path(path)
+        && !path.contains(|ch: char| ch == ':' || unprintable(ch))
+        && parts())
+    .then(|| path.into())
+}
+
+/// Unicode's format characters (Cf) and private use areas (Co). Letters,
+/// accents, vowel signs, emoji and dashes are none of these. A character no
+/// Unicode version has assigned passes here and is refused by the server.
+fn unprintable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{AD}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61C}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
+    )
 }
 
 /// What line handlers write to: the scope's totals and the counters.
@@ -312,11 +359,25 @@ pub(super) fn result_key(
 }
 
 impl LineSink<'_> {
+    pub(super) fn bad_line(&mut self, state: &mut ParseState) {
+        self.stats.bad_lines += 1;
+        if let Some(w) = self.counter(state, false) {
+            w.lost_interval();
+        }
+    }
+
     // Filter before either daily totals or session days consume this line.
-    pub(super) fn before_import(&mut self, at: Option<time::OffsetDateTime>) -> bool {
+    pub(super) fn before_import(
+        &mut self,
+        state: &mut ParseState,
+        at: Option<time::OffsetDateTime>,
+    ) -> bool {
         if let (Some(since), Some(at)) = (self.history_cutoff, at)
             && (at.unix_timestamp(), at.nanosecond()) < since
         {
+            if let Some(w) = self.counter(state, false) {
+                w.lost_interval();
+            }
             self.stats.history_lines_skipped += 1;
             return true;
         }

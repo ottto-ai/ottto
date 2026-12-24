@@ -576,7 +576,7 @@ FACT_PAGES_OWN_DECISION = r'''
         name: &str,
     ) -> Result<BTreeMap<u64, Vec<u8>>, String> {
         let mut pages = BTreeMap::new();
-        let checked = super::load::check_fact_tags(index, key, head, |page, bytes| {
+        let checked = super::load::__CHECK_FACT_TAGS__, |page, bytes| {
             pages.insert(page, bytes);
         });
         match checked {
@@ -911,8 +911,12 @@ BEGIN_PASS_WITH_INDEX = "scanner.begin_pass(source, &manifest.support, &manifest
 BEGIN_PASS_SOURCE_ONLY = "scanner.begin_pass(source);"
 LOAD_LOCKED_WITH_CUSTODY = "load_locked(&path, false, published(&path).unwrap())"
 LOAD_LOCKED_PATH_ONLY = "load_locked(&path)"
+# The call's leading arguments; the probe's closure follows them.
+CHECK_FACT_TAGS_WITH_SOURCE = "check_fact_tags(S::SOURCE, index, key, head"
+CHECK_FACT_TAGS_INDEX_ONLY = "check_fact_tags(index, key, head"
 FIXTURE = "crates/ottto-service/src/snapshots/e2_pipeline_scan_fixture.rs"
 RUNTIME = "crates/ottto-service/src/snapshots/state_v2/runtime.rs"
+TAIL_LOAD = "crates/ottto-service/src/snapshots/tail_source/load.rs"
 BEGIN_PASS_FORMS = (
     (re.compile(r"\bfn begin_pass\(\s*&self,\s*\w+: SnapshotSource,\s*\w+: &Path,"
                 r"\s*\w+: &Path,?\s*\)"), BEGIN_PASS_WITH_INDEX),
@@ -923,6 +927,13 @@ LOAD_LOCKED_FORMS = (
     (re.compile(r"\bfn load_locked\(\s*\w+: &Path,\s*\w+: bool,\s*\w+: bool,?\s*\)"),
      LOAD_LOCKED_WITH_CUSTODY),
     (re.compile(r"\bfn load_locked\(\s*\w+: &Path,?\s*\)"), LOAD_LOCKED_PATH_ONLY),
+)
+CHECK_FACT_TAGS_DECLARED = re.compile(r"\bfn\s+(?:r#)?check_fact_tags\b")
+CHECK_FACT_TAGS_FORMS = tuple(
+    (re.compile(r"\bfn\s+check_fact_tags\s*\(\s*" + source + r"\w+: &ScanIndex,\s*\w+: &str,"
+                r"\s*\w+: &TailHead,\s*(?:mut )?\w+: impl FnMut\(u64, Vec<u8>\),?\s*\)"), call)
+    for source, call in ((r"\w+: SnapshotSource,\s*", CHECK_FACT_TAGS_WITH_SOURCE),
+                         ("", CHECK_FACT_TAGS_INDEX_ONLY))
 )
 
 
@@ -981,9 +992,17 @@ def progress_probe(old):
 def per_file_probe(old):
     """The probe for the previous release's source, with how it decides a hold."""
     probe = PER_FILE_PROBE.replace("__BEGIN_PASS__", begin_pass_call(old))
-    load = old / "crates/ottto-service/src/snapshots/tail_source/load.rs"
-    if load.is_file() and re.search(r"\bfn check_fact_tags\b", load.read_text()):
-        return probe.replace("__FACT_PAGES__", FACT_PAGES_OWN_DECISION), "check_fact_tags"
+    load = old / TAIL_LOAD
+    text = code_only(load.read_text()) if load.is_file() else ""
+    # Only a source that declares no check_fact_tags may use the older reading.
+    # Every declaration counts, so an unknown one beside a known one fails.
+    if declared := len(CHECK_FACT_TAGS_DECLARED.findall(text)):
+        if declared != 1:
+            raise RuntimeError(f"previous-release probe: check_fact_tags in {load} has {declared} "
+                               "declarations, expected exactly 1")
+        call = api_call(old, TAIL_LOAD, CHECK_FACT_TAGS_FORMS, "check_fact_tags")
+        own = FACT_PAGES_OWN_DECISION.replace("__CHECK_FACT_TAGS__", call)
+        return probe.replace("__FACT_PAGES__", own), "check_fact_tags"
     return probe.replace("__FACT_PAGES__", FACT_PAGES_READ), "read_fact_page"
 
 

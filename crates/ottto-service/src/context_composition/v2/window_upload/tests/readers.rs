@@ -1,5 +1,6 @@
 //! Synthetic lines through both handlers, with a checkpoint after each line.
 mod content;
+mod repeated_results;
 mod starts;
 
 use super::*;
@@ -1562,18 +1563,25 @@ fn pages(source: Source, lines: &[String], split: usize) -> DaySums {
 
 fn page_record(
     source: Source,
-    lines: &[String],
+    lines: &[impl AsRef<[u8]>],
     split: usize,
     prepare: impl Fn(&mut Index, &mut ParseState, bool),
 ) -> Record {
     use crate::context_composition::v2::file::read_lines;
     let dir = ScratchDir::new("page-weights");
     let path = dir.join(KEY);
-    let text = lines.join("\n") + "\n";
+    let mut text = Vec::new();
+    for line in lines {
+        text.extend_from_slice(line.as_ref());
+        text.push(b'\n');
+    }
     fs::write(&path, &text).unwrap();
     let (mut index, mut state) = enabled();
     let mut offset = 0;
-    let boundary: u64 = lines[..split].iter().map(|s| s.len() as u64 + 1).sum();
+    let boundary: u64 = lines[..split]
+        .iter()
+        .map(|s| s.as_ref().len() as u64 + 1)
+        .sum();
     for end in [boundary, text.len() as u64] {
         if end == offset {
             continue;

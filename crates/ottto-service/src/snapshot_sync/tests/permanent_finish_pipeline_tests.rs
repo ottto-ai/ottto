@@ -62,6 +62,7 @@ struct FinishServer {
     worker: Option<std::thread::JoinHandle<()>>,
     offered: Arc<Mutex<Vec<serde_json::Value>>>,
     terminal: Arc<Mutex<Vec<serde_json::Value>>>,
+    app_statuses: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FinishServer {
@@ -76,6 +77,8 @@ impl FinishServer {
         let bodies = offered.clone();
         let terminal = Arc::new(Mutex::new(Vec::new()));
         let statuses = terminal.clone();
+        let app_statuses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app_status_posts = app_statuses.clone();
         let worker = std::thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
                 let (mut stream, _) = match listener.accept() {
@@ -116,6 +119,7 @@ impl FinishServer {
                     }
                     hint
                 } else if request.contains("/agent-status/snapshots") {
+                    app_status_posts.fetch_add(1, Ordering::Relaxed);
                     serde_json::json!({"accepted":1,"machine_id":"otm_test","sources":["claude_code"]})
                 } else if let Some(items) = value.get("snapshots").and_then(|v| v.as_array()) {
                     assert!(!items.is_empty());
@@ -223,6 +227,7 @@ impl FinishServer {
             worker: Some(worker),
             offered,
             terminal,
+            app_statuses,
         }
     }
 }
@@ -577,6 +582,75 @@ fn permanent_finish_pipeline(outcome: FinishOutcome) {
                 .unwrap();
         }
     }
+}
+
+/// [regress] A one-time sync reads which apps are on once, so an app paused
+/// while an earlier one was synced still had its status sent.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests)]
+#[serial(client_report)]
+fn a_pause_during_a_one_time_sync_holds_the_app_status_until_resume() {
+    let source = SnapshotSource::ClaudeCode;
+    let fixture = IdentityPipelineHome::new();
+    let cadence = IdentityPipelineCadence::new();
+    let support = fixture.base.join("pause-support");
+    let secrets = fixture.base.join("pause-secrets");
+    std::fs::create_dir_all(&support).unwrap();
+    std::fs::create_dir_all(&secrets).unwrap();
+    let _support = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support);
+    let _secrets = EnvVarGuard::set_path(OTTTO_SECRET_FALLBACK_DIR_ENV, &secrets);
+    let server = FinishServer::new(FinishOutcome::Accept);
+    let _api = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &server.url);
+    let device = LocalDeviceBinding {
+        device_id: "pause-device".into(),
+        machine_id: Some("otm_test".into()),
+        sources: vec!["claude_code".into()],
+    };
+    FileDeviceStore::default().save(&device).unwrap();
+    std::fs::write(
+        secrets.join(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT),
+        "device-secret",
+    )
+    .unwrap();
+    let client = SnapshotApiClient::new(server.url.clone());
+    let daemon = test_daemon("otm_test");
+    let sync = || {
+        cadence.next_due_cycle();
+        let collection = AgentStatusCollection {
+            codex_status_counts: None,
+            snapshots: vec![test_agent_status(SourceKind::ClaudeCode)],
+            source_health_snapshot: test_agent_status(SourceKind::ClaudeCode),
+            codex_scan_homes: Vec::new(),
+            codex_home_bindings: Vec::new(),
+            setup_snapshot_index: None,
+        };
+        let frame = crate::agent_status_refresh::with_test_collection(collection, || {
+            prepare_sync_source(
+                &client,
+                &device,
+                "device-secret",
+                source,
+                "otm_test",
+                &fixture.home,
+                &support,
+                &daemon,
+                &mut crate::net_resilience::TransportCycleOutcome::default(),
+                daemon.snapshot_scan_account_witness().unwrap(),
+            )
+        })
+        .unwrap();
+        assert!(frame.is_some());
+        drop(frame);
+        server
+            .app_statuses
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    crate::snapshot_sync::disable_snapshot_source(&support, source).unwrap();
+    assert_eq!(sync(), 0);
+    crate::snapshot_sync::reconnect_snapshot_source(&support, source).unwrap();
+    crate::snapshot_sync::resume_reconnected_sources(&support);
+    assert_eq!(sync(), 1);
 }
 
 #[test]
@@ -965,6 +1039,7 @@ enum AckScriptedPost {
     Drop,
     /// The backend refuses the relay authorization (401).
     Unauthorized,
+    RefuseEncoding(&'static str),
     /// A 422 that names no item.
     UnnamedRejection,
     /// A well-formed ACK for a fingerprint the request did not carry.
@@ -979,6 +1054,7 @@ type CheckpointRace = (PathBuf, Arc<Mutex<Option<Vec<u8>>>>);
 struct AckBatchObserver {
     hint_fields: serde_json::Map<String, serde_json::Value>,
     requests: Vec<Vec<u8>>,
+    gzip: Vec<bool>,
     replies: Vec<serde_json::Value>,
     before_ack: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -1039,7 +1115,7 @@ impl AckScriptedServer {
                     Err(error) => panic!("synthetic scripted accept: {error}"),
                 };
                 stream.set_nonblocking(false).unwrap();
-                let request = read_complete_http_request(&mut stream);
+                let (request, gzip) = read_http_request_with_encoding(&mut stream);
                 assert!(http_request_complete(request.as_bytes()));
                 let raw = request.split_once("\r\n\r\n").unwrap().1;
                 let mut request_line = request.lines().next().unwrap().split_ascii_whitespace();
@@ -1048,6 +1124,7 @@ impl AckScriptedServer {
                 if batch {
                     let sample = observing.lock().unwrap().as_mut().and_then(|observer| {
                         observer.requests.push(raw.as_bytes().to_vec());
+                        observer.gzip.push(gzip);
                         observer.before_ack.take()
                     });
                     if let Some(sample) = sample {
@@ -1109,6 +1186,10 @@ impl AckScriptedServer {
                         }
                         AckScriptedPost::Unauthorized => {
                             status = "401 Unauthorized";
+                            serde_json::json!({})
+                        }
+                        AckScriptedPost::RefuseEncoding(code) => {
+                            status = code;
                             serde_json::json!({})
                         }
                         AckScriptedPost::UnnamedRejection => {

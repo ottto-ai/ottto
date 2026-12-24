@@ -182,6 +182,56 @@ fn claude_starts_divide_the_same_after_a_save_at_any_line() {
     }
 }
 
+/// [format] Claude Code writes a body with its type first, and such a line is
+/// left before decoding. Its place is known all the same.
+#[test]
+fn claude_bodies_with_their_type_first_divide_the_same_starts() {
+    let lines = claude_sequence();
+    let kind = r#""type":"api-request-blob""#;
+    let real: Vec<_> = lines
+        .iter()
+        .map(|line| match line.strip_suffix(&format!(",{kind}}}")) {
+            Some(rest) => format!("{{{kind},{}}}", &rest[1..]),
+            None => line.clone(),
+        })
+        .collect();
+    assert_eq!(
+        real.iter()
+            .filter(|l| l.starts_with(&format!("{{{kind}")))
+            .count(),
+        2
+    );
+    let parts = |lines: &[String], split| {
+        let record = page_record(Source::Claude, lines, split, |_, _, _| {});
+        project(&record, &record.units[&10].1, true)
+    };
+    let whole = parts(&lines, 0);
+    assert!(!whole.1.is_empty());
+    for split in 0..real.len() {
+        assert_eq!(parts(&real, split), whole, "saved after {split}");
+    }
+}
+
+/// [behaviour] Once its file is read anew, a record keeps its divided starts
+/// for the upload and no places in the file that was there before.
+#[test]
+fn a_rewritten_file_leaves_no_places_behind() {
+    let record = page_record(Source::Claude, &claude_sequence(), 0, |_, _, _| {});
+    let saved = |record: &Record| serde_json::to_value(&record.starts).unwrap();
+    let before = saved(&record);
+    assert!(before["claude"]["shapes"].is_object());
+    let units = record.units.len();
+    let (mut index, mut state) = enabled();
+    state.counts = vec![record];
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 40, None, 4, 200)
+        .unwrap();
+    let old = &state.counts[0];
+    assert!(saved(old)["claude"].is_null());
+    assert_eq!(saved(old)["windows"], before["windows"]);
+    assert_eq!(old.units.len(), units);
+}
+
 /// [behaviour] A reply that names no logged request leaves its own opening
 /// whole, and a tool list logged before names were allowed stays unnamed.
 #[test]
@@ -281,7 +331,7 @@ fn a_claude_body_goes_by_the_last_dated_line() {
         let input = &mut reply["message"]["usage"]["input_tokens"];
         *input = json!(input.as_u64().unwrap() + size);
     });
-    let tools = |lines: &[String], split| -> Vec<Option<String>> {
+    let tools = |lines: &[Vec<u8>], split| -> Vec<Option<String>> {
         let record = page_record(Source::Claude, lines, split, |_, _, _| {});
         let (_, parts) = project(&record, &record.units[&10].1, true);
         (parts.iter())
@@ -289,17 +339,21 @@ fn a_claude_body_goes_by_the_last_dated_line() {
             .map(|p| p[4].as_str().map(Into::into))
             .collect()
     };
+    let lines: Vec<Vec<u8>> = lines.into_iter().map(String::into_bytes).collect();
     let named = tools(&lines, 0);
     assert_eq!(named.len(), 2);
     assert!(named.iter().all(Option::is_some));
-    // Read but not indexed, skipped before decoding, and not readable.
+    // Read but not indexed, skipped before decoding, not readable, and a
+    // body that is not text.
     for skipped in [
-        r#"{"type":"system","subtype":"informational","timestamp":"1969-12-31T23:59:02Z"}"#,
-        r#"{"attachment":{"type":"prompt_snapshot"},"type":"attachment","timestamp":"1969-12-31T23:59:02Z"}"#,
-        r#"{"type":"system","timestamp":"#,
+        br#"{"type":"system","subtype":"informational","timestamp":"1969-12-31T23:59:02Z"}"#.as_slice(),
+        br#"{"attachment":{"type":"prompt_snapshot"},"type":"attachment","timestamp":"1969-12-31T23:59:02Z"}"#,
+        br#"{"type":"system","timestamp":"#,
+        b"{\"type\":\"api-request-blob\",\"hash\":\"\xff\"}",
     ] {
         let mut lines = lines.clone();
-        lines.insert(2, skipped.to_string());
+        lines.insert(2, skipped.to_vec());
+        let skipped = String::from_utf8_lossy(skipped);
         for split in [0, 2, 3, 4] {
             let tools = tools(&lines, split);
             assert_eq!(tools.len(), 2, "{skipped} saved after {split}");
@@ -514,6 +568,43 @@ fn parts_too_long_for_a_piece_leave_the_opening() {
     assert!(whole.get("start_parts").is_none());
     assert_eq!(openings(&whole), 2);
     assert_eq!(whole["requests"], divided["requests"]);
+}
+
+/// [behaviour] A list of parts that leaves no room for a row on the first
+/// piece is left out as well: the receiver takes it only beside rows.
+#[test]
+fn parts_never_stand_on_a_piece_without_rows() {
+    let record = page_record(Source::Codex, &sequence(), 0, |_, _, _| {});
+    let sums = &record.units[&10].1;
+    let first = |bytes: usize| {
+        let mut long = record.clone();
+        long.starts.lengthen_names(bytes);
+        let receipt = Receipt {
+            by_column: true,
+            ..Default::default()
+        };
+        let (_, mut pieces) = receipt.pieces(&long, sums, "key", &info()).unwrap();
+        json!(pieces.next().unwrap())
+    };
+    // Find the longest names that still leave the list on the first piece.
+    let (mut fits, mut over) = (1, PIECE_BYTES);
+    assert!(first(fits).get("start_parts").is_some());
+    assert!(first(over).get("start_parts").is_none());
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        if first(middle).get("start_parts").is_some() {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    let piece = first(fits);
+    assert!(piece["start_parts"][0].as_u64().unwrap() > 0);
+    assert!(piece["rows"][0].as_u64().unwrap() > 0);
+    // Without the list the day still goes, whole.
+    let whole = first(over);
+    assert!(whole["rows"][0].as_u64().unwrap() > 0);
+    assert_eq!(whole["requests"], piece["requests"]);
 }
 
 /// [compatibility] Starts a later build saved in words this one does not know

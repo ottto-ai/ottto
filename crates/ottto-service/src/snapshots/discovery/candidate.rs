@@ -555,6 +555,8 @@ pub(crate) enum CandidateParseReason {
     ForcedFamily,
 }
 
+// The dense census keeps the retired authority reason at slot two.
+const _: () = assert!(CandidateParseReason::AuthorityQuarantine as usize == 2);
 pub(crate) const CANDIDATE_PARSE_REASON_COUNT: usize = 13;
 pub(crate) const CANDIDATE_PARSE_REASON_NAMES: [&str; CANDIDATE_PARSE_REASON_COUNT] = [
     "terminal_disposition",

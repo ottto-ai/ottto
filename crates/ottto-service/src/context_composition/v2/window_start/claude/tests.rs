@@ -31,12 +31,15 @@ impl File {
     }
 
     fn feed_dated(&mut self, line: &Value, dated: bool) {
-        self.feed_as(line, dated.then_some(true));
+        self.feed_as(&line.to_string(), dated.then_some(true));
+    }
+
+    fn feed_text(&mut self, text: &str, dated: bool) {
+        self.feed_as(text, dated.then_some(true));
     }
 
     /// A line with a time of its own may be named or not, by its day.
-    fn feed_as(&mut self, line: &Value, labels: Option<bool>) {
-        let text = line.to_string();
+    fn feed_as(&mut self, text: &str, labels: Option<bool>) {
         let at = At {
             offset: self.bytes.len() as u64,
             len: text.len() as u64,
@@ -44,7 +47,7 @@ impl File {
         };
         self.bytes.extend_from_slice(text.as_bytes());
         self.bytes.push(b'\n');
-        let _ = (self.starts).line(at, &text, &ctx(), labels, ("", Raw::default()));
+        let _ = (self.starts).line(at, text, &ctx(), labels, ("", Raw::default()));
     }
 
     fn reply(&mut self, request: &str, measured_input: u64, labels: bool) -> Option<Places> {
@@ -375,6 +378,8 @@ fn undivided_without_the_whole_request() {
         (request("r1", "s1", &["b1", "gone"]), "r1", false),
         (request("r1", "s9", &["b1"]), "r1", false),
         (request("r1", "s1", &["b1"]), "r9", false),
+        // A reply without a reference is no reply to this one.
+        (request("", "s1", &["b1"]), "", false),
         (continued, "r1", false),
     ];
     start_token_meter::with_test_lend(|| {
@@ -389,6 +394,37 @@ fn undivided_without_the_whole_request() {
             ]);
             let whole = count("Base.") + count("Hi") + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
             assert_eq!(file.reply(reference, whole, true).is_some(), divided);
+        }
+    });
+}
+
+/// [behaviour] A system text in a form with no known weight leaves the start
+/// whole, also when the rest is within the 10% a divided start may miss.
+#[test]
+fn undivided_with_an_unknown_system_text() {
+    let long = "Fix the bug in the parser. ".repeat(40);
+    let cases = [
+        (json!([{"type":"text","text":"Base."}]), true),
+        (json!([]), true),
+        (Value::Null, true),
+        (json!("Base."), false),
+        (json!([{"type":"text"}]), false),
+        (json!([{"type":"text","text":["Base."]}]), false),
+    ];
+    start_token_meter::with_test_lend(|| {
+        for (system, divided) in cases {
+            let mut file = File::default();
+            file.starts.open(false);
+            file.feed(&[
+                json!({"type":"api-request-shape","shapeHash":"s1",
+                    "shape":{"system":system,"tools":[]}}),
+                user(&long),
+                body("b1", "user", json!(long)),
+                request("r1", "s1", &["b1"]),
+            ]);
+            let whole = count("Base.") + count(&long) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+            let start = file.reply("r1", whole, true);
+            assert_eq!(start.is_some(), divided, "{system}");
         }
     });
 }
@@ -448,6 +484,39 @@ fn instruction_files_by_place() {
             assert_eq!(found, expected);
         });
     }
+}
+
+/// [behaviour] A file whose words also stand in its own path is the text
+/// below the path, so what was read from the cache before it is not its own.
+#[test]
+fn an_instruction_file_is_not_its_own_path() {
+    let open = "<system-reminder>\nCodebase and user instructions\nContents of /work/repo/docs/CLAUDE.md:\n";
+    let close = "\n</system-reminder>";
+    let block = format!("{open}docs{close}");
+    let files = json!({"type":"instructions","files":[
+        {"path":"/work/repo/docs/CLAUDE.md","type":"Project","content":"docs"}]});
+    start_token_meter::with_test_lend(|| {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s1", "Base.", json!([])),
+            attachment(files, &block),
+            body("b1", "user", json!(block)),
+            request("r1", "s1", &["b1"]),
+        ]);
+        let expected = Expected::default()
+            .text(SYSTEM, "Base.")
+            .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
+            .text(OTHER, open)
+            .text(
+                named(YourSetup, Kind::Instructions, "docs/CLAUDE.md"),
+                "docs",
+            )
+            .text(OTHER, close)
+            .add(SYSTEM, BLOCK_TOKENS);
+        let places = file.reply("r1", expected.total(), true).unwrap();
+        assert_eq!(sizes(&places), expected.sizes());
+    });
 }
 
 /// [behaviour] Memory notes sent quoted line by line are memory notes: the
@@ -1025,8 +1094,8 @@ fn connectors_take_the_name_their_own_start_logged() {
         (Some(true), None),
     ] {
         let mut file = file(system, &[]);
-        file.feed_as(&listed, listing);
-        file.feed_as(&logged(good.clone(), "update"), naming);
+        file.feed_as(&listed.to_string(), listing);
+        file.feed_as(&logged(good.clone(), "update").to_string(), naming);
         assert_eq!(start(&mut file, "1", system, &[], true), none);
     }
 
@@ -1034,7 +1103,7 @@ fn connectors_take_the_name_their_own_start_logged() {
     // request without a name. A message goes by the line before it.
     let mut unnamed = file(system, &[]);
     unnamed.feed(&[listed.clone(), logged(good.clone(), "update")]);
-    unnamed.feed_as(&user("Earlier."), Some(false));
+    unnamed.feed_as(&user("Earlier.").to_string(), Some(false));
     assert_eq!(
         start(&mut unnamed, "1", system, &[], true),
         expect(None, None)
@@ -1063,6 +1132,170 @@ fn connectors_take_the_name_their_own_start_logged() {
     assert_eq!(start(&mut later, "4", system, &[], false), none);
 }
 
+/// [behaviour] A row that fits two logged names is not sure of its name. The
+/// whole row wins, also when the name holds a colon and a space.
+#[test]
+fn a_row_that_fits_two_names_is_not_sure() {
+    let logged = BTreeSet::from(["pack", "pack: helper", "pack:helper", "mcp__red__b"]);
+    for (line, name) in [
+        ("- pack: helper", Some(("pack: helper", true))),
+        ("- pack:helper: Helps: a lot", Some(("pack:helper", true))),
+        ("- pack:", Some(("pack", true))),
+        ("  - pack: Helps ", Some(("pack", true))),
+        ("  mcp__red__b: Cuts. ", Some(("mcp__red__b", true))),
+        ("- pack: helper: Helps", Some(("pack", false))),
+        ("- pack:: Helps", None),
+        ("- packs: Helps", None),
+    ] {
+        assert_eq!(carried(&logged, line), name, "{line}");
+    }
+}
+
+/// [behaviour] A row that fits two names keeps its group and its size and
+/// goes without a name, also with labels on. Spaces around a logged row do
+/// not matter. A later line of a description is no row of the name that
+/// stands before its colon.
+#[test]
+fn an_unsure_row_has_a_group_and_no_name() {
+    let agents = [
+        "Available agent types:\n- Explore: deep: Looks\n  mine: more text\n",
+        "  - Plan: Plans\n- mine: Helps\n  - Explore: a point\n",
+    ]
+    .concat();
+    let system = format!("Base.\n{agents}");
+    let prompt = "Please look at this. ".repeat(40);
+    start_token_meter::with_test_lend(|| {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s1", &system, json!([])),
+            json!({"type":"attachment","attachment":{"type":"agent_listing_delta",
+                "addedLines":["- Plan: Plans","- mine: Helps"],
+                "addedTypes":["Explore","Explore: deep","Plan","mine"],
+                "builtInTypes":["Explore","Plan"]}}),
+            user(&prompt),
+            body("b1", "user", json!(prompt)),
+            request("r1", "s1", &["b1"]),
+        ]);
+        let lines: u64 = system.split_inclusive('\n').map(count).sum();
+        let whole = lines + count(&prompt) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+        let places = file.reply("r1", whole, true).unwrap();
+        let found: Vec<_> = sizes(&places)
+            .into_iter()
+            .filter(|(key, _)| key.contains(" Agent "))
+            .collect();
+        let expected = [
+            (
+                Key::Start(FixedFront, Kind::Agent, None),
+                "- Explore: deep: Looks\n",
+            ),
+            (named(FixedFront, Kind::Agent, "Plan"), "  - Plan: Plans\n"),
+            (named(YourSetup, Kind::Agent, "mine"), "- mine: Helps\n"),
+        ];
+        let expected = expected.map(|(key, row)| (show(&key), count(row)));
+        assert_eq!(found, expected);
+    });
+}
+
+/// [behaviour] A logged row that runs over several lines is one part, also
+/// when a line of it is a bullet or starts with another name. Text after it
+/// is not part of it.
+#[test]
+fn a_row_of_several_lines_is_one_part() {
+    let long = "- mine: Helps.\n\n  Use it often.\n- Plan: not a row\n  Plan: more";
+    let system = format!("Base.\nAvailable agent types:\n{long}\n- Plan: Plans\nThe end.\n");
+    let prompt = "Please look at this. ".repeat(40);
+    start_token_meter::with_test_lend(|| {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s1", &system, json!([])),
+            json!({"type":"attachment","attachment":{"type":"agent_listing_delta",
+                "addedLines":[long,"- Plan: Plans"],
+                "addedTypes":["mine","Plan"],"builtInTypes":["Plan"]}}),
+            user(&prompt),
+            body("b1", "user", json!(prompt)),
+            request("r1", "s1", &["b1"]),
+        ]);
+        let mine = format!("{long}\n");
+        let spans = [
+            "Base.\n",
+            "Available agent types:\n",
+            &mine,
+            "- Plan: Plans\n",
+            "The end.\n",
+        ];
+        let cuts: u64 = spans.map(count).iter().sum();
+        let whole = cuts + count(&prompt) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+        let places = file.reply("r1", whole, true).unwrap();
+        let found: Vec<_> = sizes(&places)
+            .into_iter()
+            .filter(|(key, _)| key.contains(" Agent "))
+            .collect();
+        let expected = [
+            (show(&named(YourSetup, Kind::Agent, "mine")), count(&mine)),
+            (
+                show(&named(FixedFront, Kind::Agent, "Plan")),
+                count("- Plan: Plans\n"),
+            ),
+        ];
+        assert_eq!(found, expected);
+    });
+}
+
+/// [behaviour] Quoted rows are the file only from its first line with text,
+/// whole or for two lines with text or more, and the longest run wins.
+#[test]
+fn quoted_rows_of_a_file() {
+    let found =
+        |text: &str, file: &str| quoted_run(text, file).map(|(at, end)| text[at..end].to_string());
+    let some = |text: &str| Some(text.to_string());
+    // Blank lines around the file do not hide it.
+    assert_eq!(
+        found(">\n> # A\n> b\n>", "\n# A\nb\n\n"),
+        some("> # A\n> b")
+    );
+    // One quoted heading is not the file. A file of one line is.
+    assert_eq!(found("> # A\nother", "# A\nb"), None);
+    assert_eq!(found("x\n> # A\r\ny", "# A"), some("> # A\r"));
+    // The run can start inside a shorter one.
+    assert_eq!(
+        found("> a\n> a\n> a\n> b", "a\na\nb"),
+        some("> a\n> a\n> b")
+    );
+    // A file line that is a quote itself.
+    assert_eq!(
+        found("> > a\n> \u{e9}", "> a\n\u{e9}"),
+        some("> > a\n> \u{e9}")
+    );
+    assert_eq!(found("", "a"), None);
+    assert_eq!(found("> a", "\n \n"), None);
+}
+
+/// [behaviour] The search for quoted notes compares a line about twice on
+/// average, also when one line repeats, so its work grows with the lines and
+/// not with their square. Every comparison is counted; time is not.
+#[test]
+fn quoted_rows_are_compared_once_each() {
+    let steps = |rows: &str, file: &str| {
+        STEPS.with(|steps| steps.set(0));
+        let found = quoted_run(rows, file);
+        (found, STEPS.with(|steps| steps.get()))
+    };
+    for lines in [1_000, 10_000] {
+        let file = "a\n".repeat(lines);
+        let rows = "> a\n".repeat(lines - 1);
+        // Cut short by one line.
+        let (found, work) = steps(&rows, &file);
+        assert_eq!(found, Some((0, rows.len() - 1)));
+        assert!(work <= 4 * lines, "{work} steps for {lines} lines");
+        // The last line never comes: every row falls back.
+        let (found, work) = steps(&rows, &format!("{}b", "a\n".repeat(lines / 2)));
+        assert_eq!(found, Some((0, lines / 2 * 4 - 1)));
+        assert!(work <= 4 * lines, "{work} steps for {lines} lines");
+    }
+}
+
 /// [behaviour] The ordinary view of a reply does not know `requestRef`: a
 /// line it reads today is still read when that field is odd.
 #[test]
@@ -1074,4 +1307,96 @@ fn an_odd_request_reference_changes_no_count() {
     assert_eq!(answered(line), None);
     let line = r#"{"type":"assistant","requestRef":"a"}"#;
     assert_eq!(answered(line).as_deref(), Some("a"));
+}
+
+/// [behaviour] A tool list or a request's body is indexed under the id the
+/// whole line gives, wherever the id is, and not at all without one.
+#[test]
+fn a_look_at_the_front_of_a_line_agrees_with_the_whole_line() {
+    // The line, and whether its front is enough.
+    let lines = [
+        (
+            r#"{"type":"api-request-shape","sessionId":"s","shapeHash":"a","timestamp":"t","shape":{}}"#,
+            true,
+        ),
+        (
+            r#"{"type":"api-request-blob","sessionId":"s","agentId":"g","hash":"b","message":{}}"#,
+            true,
+        ),
+        // The same words again in the text.
+        (
+            r#"{"type":"api-request-blob","hash":"b","message":{"hash":"x","content":"\"hash\":\"y\""}}"#,
+            true,
+        ),
+        (
+            r#"{"type":"api-request-blob","message":{"hash":"x","content":"\"hash\":\"y\""},"hash":"b"}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-blob","sessionId":"\",\"hash\":\"y","hash":"b","message":{}}"#,
+            false,
+        ),
+        // Another place, order or spacing.
+        (
+            r#"{"hash":"b","type":"api-request-blob","message":{}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-shape","shape":{},"shapeHash":"a"}"#,
+            false,
+        ),
+        (
+            r#"{ "type": "api-request-blob", "hash": "b", "message": {} }"#,
+            false,
+        ),
+        // An escape in the id, and an escaped type.
+        (
+            r#"{"type":"api-request-blob","hash":"\u0062","message":{}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-\u0062lob","hash":"b","message":{}}"#,
+            false,
+        ),
+        // No id, no text, or not this kind of line.
+        (
+            r#"{"type":"api-request-blob","message":{"hash":"x"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-blob","hash":7,"message":{}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-blob","shapeHash":"a","message":{}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-shape","hash":"b","shape":{}}"#,
+            false,
+        ),
+        (r#"{"type":"user","hash":"b","message":{}}"#, false),
+    ];
+    for (line, front) in lines {
+        let whole: Value = serde_json::from_str(line).unwrap();
+        let id = |kind: &str, field: &str| {
+            let id = whole[field].as_str().filter(|_| whole["type"] == kind);
+            id.map(key).into_iter().collect::<Vec<_>>()
+        };
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed_text(line, true);
+        let shapes: Vec<_> = file.starts.shapes.keys().copied().collect();
+        let bodies = &file.starts.waiting.as_ref().unwrap().bodies;
+        assert_eq!(shapes, id("api-request-shape", "shapeHash"), "{line}");
+        let bodies: Vec<_> = bodies.keys().copied().collect();
+        assert_eq!(bodies, id("api-request-blob", "hash"), "{line}");
+        assert_eq!(front_id(line).is_some(), front, "{line}");
+    }
+    // A line cut off in its text is not read from its front.
+    let cut = r#"{"type":"api-request-blob","hash":"b","message":{"#;
+    let mut file = File::default();
+    file.starts.open(false);
+    file.feed_text(cut, true);
+    assert!(file.starts.waiting.unwrap().bodies.is_empty());
 }

@@ -1,6 +1,10 @@
 //! Display names for window rows and tool definitions.
 
-use super::{is_provider, provider, safe_text, shell, split_mcp_name};
+use super::{is_provider, plain_text, provider, safe_text, shell, split_mcp_name};
+use std::path::Path;
+
+/// How the text of a loaded skill begins.
+pub(crate) const SKILL_TEXT: &str = "Base directory for this skill:";
 
 fn sorted(names: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
     let mut names: Vec<_> = names.into_iter().collect();
@@ -83,11 +87,42 @@ pub(crate) const BUILTIN_SKILLS: [&str; 29] = [
 pub(crate) fn skill_name(raw: &str, labels: bool) -> Option<Box<str>> {
     let raw = raw.trim();
     let name = raw.strip_prefix('/').unwrap_or(raw);
-    if !labels && !BUILTIN_SKILLS.contains(&name) || name.chars().count() > 58 {
+    if !labels && !BUILTIN_SKILLS.contains(&name) {
         return None;
     }
+    if name.chars().count() > 58 {
+        return refused();
+    }
     let tool = format!("Skill/{name}");
-    tool_name(&tool).filter(|checked| checked.as_ref() == tool)
+    let checked = tool_name(&tool)?;
+    if checked.as_ref() == tool {
+        Some(checked)
+    } else {
+        refused()
+    }
+}
+
+/// The skill whose text Claude Code loaded without a call, from the folder
+/// the text's first line names: `<root>/.claude/skills/<name>`, or a skill
+/// bundled with the app, `<temp>/bundled-skills/<version>/<id>/<name>`.
+/// A call names a skill of a folder below the current one, or of a plugin,
+/// with a prefix the folder does not show: no name.
+pub(crate) fn loaded_skill(text: &str, cwd: Option<&Path>) -> Option<Box<str>> {
+    let line = text.trim_start().strip_prefix(SKILL_TEXT)?.lines().next()?;
+    let (parent, name) = line.trim().rsplit_once('/')?;
+    let known = if let Some(root) = parent.strip_suffix("/.claude/skills") {
+        let cwd = cwd?;
+        cwd.starts_with(root) || !Path::new(root).starts_with(cwd)
+    } else {
+        BUILTIN_SKILLS.contains(&name)
+            && parent
+                .split_once("/bundled-skills/")
+                .and_then(|(_, rest)| rest.split_once('/'))
+                .is_some_and(|(version, id)| {
+                    version.starts_with(|c: char| c.is_ascii_digit()) && !id.contains('/')
+                })
+    };
+    known.then(|| skill_name(name, true)).flatten()
 }
 
 pub(crate) fn skill_tool(tool: &str, labels: bool) -> &str {
@@ -162,9 +197,30 @@ pub(super) fn fixed_command(program: &str, sub: Option<&str>) -> &'static str {
 /// whole, never cut: its row goes without a name.
 const MAX_LABEL_CHARS: usize = 64;
 
+thread_local! {
+    /// Names this thread asked for and the rules below refused, since the
+    /// last `take_refused`: those refused for a server part that holds a
+    /// double underscore, then all others.
+    static REFUSED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// How many names the rules below refused on this thread since the last
+/// call: each went unsent, its tokens under the general label or under no
+/// name. First those of a server whose own name holds a double underscore
+/// (a known open naming item), then all others. Counts for the pass line;
+/// nothing is saved or sent.
+pub(crate) fn take_refused() -> (u64, u64) {
+    REFUSED.with(|count| count.replace((0, 0)))
+}
+
+pub(crate) fn refused<T>() -> Option<T> {
+    REFUSED.with(|count| count.set((count.get().0, count.get().1 + 1)));
+    None
+}
+
 fn label(raw: &str) -> Option<String> {
     if raw.contains(['/', '\\']) || raw.chars().count() > MAX_LABEL_CHARS {
-        return None;
+        return refused();
     }
     // An opaque connector id may also have a namespace prefix.
     if raw
@@ -175,9 +231,13 @@ fn label(raw: &str) -> Option<String> {
             .split(|c: char| !c.is_ascii_hexdigit())
             .any(|s| s.len() == 32)
     {
-        return None;
+        return refused();
     }
+    // The receiver refuses a control or direction character in a name, and
+    // the whole unit with it.
     safe_text(raw, usize::MAX)
+        .filter(|name| plain_text(name))
+        .or_else(refused)
 }
 
 pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
@@ -185,6 +245,7 @@ pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
         Some((server, tool)) => {
             let server = server.strip_prefix("mcp__").unwrap_or(server);
             if server.contains("__") {
+                REFUSED.with(|count| count.set((count.get().0 + 1, count.get().1)));
                 return None;
             }
             Some((server, tool))
@@ -195,7 +256,10 @@ pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
         Some((server, tool)) => format!("{}/{}", label(server)?, label(tool)?),
         None => label(raw_tool)?,
     };
-    (name.chars().count() <= MAX_LABEL_CHARS).then(|| name.into_boxed_str())
+    if name.chars().count() > MAX_LABEL_CHARS {
+        return refused();
+    }
+    Some(name.into_boxed_str())
 }
 
 pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {

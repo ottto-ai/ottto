@@ -88,11 +88,12 @@ impl CodexCharged {
         }
     }
 
-    pub(crate) fn bills(&mut self, payload: Value, session: &str) -> bool {
+    /// Whether this request is charged and whether the sequence is continuous.
+    pub(crate) fn admission(&mut self, payload: Value, session: &str) -> (bool, bool) {
         let mut line = Value::Null;
         line["payload"] = payload;
         let Some(native) = native_record(&line, Some(session)) else {
-            return false;
+            return (false, false);
         };
         // Coverage advances even for a record outside the bound turn.
         let mut reducer = OccurrenceReducer {
@@ -111,16 +112,23 @@ impl CodexCharged {
         self.covered = reducer
             .epoch
             .map(|e| (e.base, e.hwm, e.first_id, e.contiguous));
+        let repeated = reducer.counters.native_restated != 0;
         let Some(id) = native.turn_id.filter(|id| valid(id)) else {
-            return false;
+            return (false, repeated);
         };
         // Counting may begin inside a turn. Only the first native can bind it.
         match &self.turn {
             Turn::Unknown => self.turn = Turn::Open(id),
             Turn::Open(open) if *open == id => {}
-            _ => return false,
+            _ => return (false, repeated),
         }
-        counted == native.usage && counted[..5].iter().any(|&n| n != 0)
+        let charged = counted == native.usage && counted[..5].iter().any(|&n| n != 0);
+        let continuous = repeated
+            || (charged
+                && reducer.counters.native_chain_gap == 0
+                && reducer.counters.native_chain_overlap == 0
+                && reducer.counters.native_epoch_reset == 0);
+        (charged, continuous)
     }
 }
 
@@ -145,9 +153,9 @@ mod tests {
         state.turn_line("task_complete", Some(random));
         let mut reopened = state.clone();
         reopened.turn_line("task_started", Some(random));
-        assert!(!reopened.bills(record(random), "thread"));
+        assert!(!reopened.admission(record(random), "thread").0);
         state.turn_line("task_started", Some(ordered));
-        assert!(state.bills(record(ordered), "thread"));
+        assert!(state.admission(record(ordered), "thread").0);
     }
 
     #[test]
@@ -162,7 +170,7 @@ mod tests {
             }
             let mut state: CodexCharged = serde_json::from_value(json!(state)).unwrap();
             state.turn_line("task_started", Some(first));
-            assert!(!state.bills(record(first), "thread"), "{first}");
+            assert!(!state.admission(record(first), "thread").0, "{first}");
         }
     }
 
@@ -175,18 +183,18 @@ mod tests {
             Some("0199f7a0-0001-7000-8000-000000000001"),
         );
         state.turn_line("task_started", Some(earlier));
-        assert!(!state.bills(record(earlier), "thread"));
+        assert!(!state.admission(record(earlier), "thread").0);
     }
 
     #[test]
     fn coverage_precedes_turn_checks_and_survives_restore() {
         let mut state = CodexCharged::default();
         state.turn_line("task_started", Some("1"));
-        assert!(!state.bills(record("2"), "thread"));
+        assert!(!state.admission(record("2"), "thread").0);
         let mut state: CodexCharged = serde_json::from_value(json!(state)).unwrap();
-        assert!(!state.bills(record("1"), "thread"));
+        assert!(!state.admission(record("1"), "thread").0);
         assert!(state.heap_bytes() > 0);
-        assert!(CodexCharged::new(false).bills(record("1"), "thread"));
-        assert!(!CodexCharged::new(true).bills(record("1"), "thread"));
+        assert!(CodexCharged::new(false).admission(record("1"), "thread").0);
+        assert!(!CodexCharged::new(true).admission(record("1"), "thread").0);
     }
 }

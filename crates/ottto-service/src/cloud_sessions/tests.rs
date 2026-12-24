@@ -1,6 +1,8 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 
+mod relay;
+
 // Collection fixtures enter the process-wide identity admission fence. Use
 // the default serial_test key shared by control's identity-mutation tests;
 // separate temporary stores alone do not isolate that global reservation.
@@ -15,6 +17,11 @@ fn temp_dir(name: &str) -> PathBuf {
 fn now() -> OffsetDateTime {
     OffsetDateTime::parse("2026-07-21T12:00:00Z", &Rfc3339).unwrap()
 }
+
+#[cfg(unix)]
+const CLI_RUNNER: CodexCloudCliRunner<'static> = CodexCloudCliRunner {
+    source_on: &|| true,
+};
 
 #[cfg(unix)]
 struct CloudCliFixture {
@@ -186,7 +193,7 @@ fn cloud_cli_drains_large_output_and_preserves_arguments_and_cap() {
         json!({"tasks": [], "has_more": false, "padding": "x".repeat(1024 * 1024)}).to_string();
     let fixture = CloudCliFixture::new("output", payload.as_bytes(), 0);
     assert_eq!(
-        CodexCloudCliRunner
+        CLI_RUNNER
             .list_page_bounded(
                 Some("fixture-cursor"),
                 PAGE_LIMIT + 1,
@@ -205,7 +212,7 @@ fn cloud_cli_drains_large_output_and_preserves_arguments_and_cap() {
         MAX_PAGE_OUTPUT_BYTES as usize + 8192,
     ] {
         let _fixture = CloudCliFixture::new("output", &vec![b'x'; size], 0);
-        let output = CodexCloudCliRunner
+        let output = CLI_RUNNER
             .list_page_bounded(None, PAGE_LIMIT, Duration::from_secs(2))
             .unwrap();
         assert_eq!(output.len(), MAX_PAGE_OUTPUT_BYTES as usize);
@@ -221,7 +228,7 @@ fn cloud_cli_escaped_writer_cannot_hold_deadline_or_kill_other_groups() {
     let mut sentinel = Command::new("/bin/sleep").arg("4").spawn().unwrap();
     let caller_group = unsafe { libc::getpgrp() };
     let started = Instant::now();
-    let result = CodexCloudCliRunner.list_page_bounded(None, PAGE_LIMIT, Duration::from_secs(2));
+    let result = CLI_RUNNER.list_page_bounded(None, PAGE_LIMIT, Duration::from_secs(2));
     // Always reap the separately owned sentinel before an oracle can panic.
     let sentinel_alive = sentinel.try_wait().unwrap().is_none();
     let _ = sentinel.kill();
@@ -255,7 +262,7 @@ fn identity_change_during_a_lingering_cloud_child_completes_within_the_stop_wait
         crate::agent_status::with_codex_app_server_test_timeouts(drain, drain, drain, drain, || {
             let server = Server::new();
             CloudCollector::default().run_slice(
-                &inputs(&collector_checkpoints, &CodexCloudCliRunner, &server),
+                &inputs(&collector_checkpoints, &CLI_RUNNER, &server),
                 Instant::now(),
                 midnight(),
             )
@@ -289,8 +296,7 @@ fn identity_change_during_a_lingering_cloud_child_completes_within_the_stop_wait
 #[serial_test::serial]
 fn cloud_cli_timeout_stops_group_after_leader_exit() {
     let fixture = CloudCliFixture::new("hold-exit", &[], 0);
-    let result =
-        CodexCloudCliRunner.list_page_bounded(None, PAGE_LIMIT, Duration::from_millis(300));
+    let result = CLI_RUNNER.list_page_bounded(None, PAGE_LIMIT, Duration::from_millis(300));
     assert!(result.unwrap_err().to_string().contains("timed out"));
     fixture.wait_gone("direct");
     fixture.wait_stopped("descendant");
@@ -302,8 +308,7 @@ fn cloud_cli_timeout_stops_group_after_leader_exit() {
 fn cloud_cli_completion_stops_redirected_descendants() {
     for output in [b"{}".as_slice(), &[0xff]] {
         let fixture = CloudCliFixture::new("redirect-output", output, 0);
-        let result =
-            CodexCloudCliRunner.list_page_bounded(None, PAGE_LIMIT, Duration::from_secs(2));
+        let result = CLI_RUNNER.list_page_bounded(None, PAGE_LIMIT, Duration::from_secs(2));
         fixture.wait_gone("direct");
         fixture.wait_stopped("descendant");
         assert_eq!(result.is_ok(), std::str::from_utf8(output).is_ok());
@@ -2998,12 +3003,14 @@ fn collector_supervisor_has_one_process_owner_under_concurrency() {
     );
 }
 
-/// [behaviour] A Mac with no connected Codex account touches nothing: no
-/// credential, relay, provider call or cache file. Connecting it activates
-/// collection on the next slice, without a restart.
+/// [regress] Disconnected, paused and resuming Macs need no credential,
+/// hint, CLI call or offer. Connecting and resuming work without restart.
 #[test]
 #[serial_test::serial]
 fn not_connected_is_zero_touch_and_connecting_activates_without_restart() {
+    use crate::snapshot_sync::{
+        disable_snapshot_source, reconnect_snapshot_source, resume_reconnected_sources,
+    };
     let (root, checkpoints) = store("runtime-connect");
     let accounts = FileAccountStore::new(root.join("account.json"));
     let devices = FileDeviceStore::new(root.join("device.json"));
@@ -3012,42 +3019,20 @@ fn not_connected_is_zero_touch_and_connecting_activates_without_restart() {
     let mut collector = CloudCollector::default();
     let mut active_transport: ActiveCloudSessionTransport = None;
     let t0 = Instant::now();
-    assert_eq!(
-        collect_composed_cloud_sessions_once_with(
-            &mut collector,
-            &mut active_transport,
-            ComposedSliceInputs {
-                checkpoints: &checkpoints,
-                runner: &cli,
-                accounts: &accounts,
-                devices: &devices,
-                connections: &connections,
-                load_credentials: || panic!("not connected must not read relay credentials"),
-                compose_transport: |_, _| panic!("not connected must not compose a relay"),
-            },
-            t0,
-            midnight(),
-        ),
-        CloudSessionCycleOutcome::Disabled
-    );
-    assert_eq!(cli.calls(), 0);
-    assert!(active_transport.is_none());
-    assert!(!root.join("snapshots").exists());
-    assert_eq!(collector.next_wake(t0, midnight()), None);
-
-    let (accounts, devices, connections) = runtime_identity_stores(&root, DEFAULT_API_BASE_URL);
     let compositions = Cell::new(0);
-    assert_eq!(
-        collect_composed_cloud_sessions_once_with(
+    let scope = cache_scope(&inputs(&checkpoints, &cli, &Server::new()));
+    let mut check = |elapsed: Duration, on: bool, calls: usize| {
+        let outcome = collect_composed_cloud_sessions_once_with(
             &mut collector,
             &mut active_transport,
             ComposedSliceInputs {
                 checkpoints: &checkpoints,
-                runner: &cli,
+                runner: Some(&cli),
                 accounts: &accounts,
                 devices: &devices,
                 connections: &connections,
                 load_credentials: || {
+                    assert!(on, "inactive collector requested credentials");
                     Ok((
                         devices.load().unwrap().unwrap(),
                         "device-secret".to_string(),
@@ -3062,14 +3047,42 @@ fn not_connected_is_zero_touch_and_connecting_activates_without_restart() {
                     Box::new(Server::new()) as Box<dyn CloudSessionTransport + Send>
                 },
             },
-            t0 + MINUTE,
-            midnight() + MINUTE,
-        ),
-        CloudSessionCycleOutcome::Uploaded
+            t0 + elapsed,
+            midnight() + elapsed,
+        );
+        if on {
+            assert_eq!(outcome, CloudSessionCycleOutcome::Uploaded);
+        } else {
+            assert_eq!(outcome, CloudSessionCycleOutcome::Disabled);
+            assert_eq!(
+                collector.next_wake(t0 + elapsed, midnight() + elapsed),
+                None
+            );
+        }
+        assert_eq!(active_transport.is_some(), on);
+        assert_eq!(compositions.get(), calls);
+        assert_eq!(cli.calls(), calls);
+    };
+    check(Duration::ZERO, false, 0);
+    assert!(!root.join("snapshots").exists());
+    runtime_identity_stores(&root, DEFAULT_API_BASE_URL);
+    check(HOUR, true, 1);
+    let ack = checkpoints_ack(&checkpoints, &scope, "after-connect").unwrap();
+
+    disable_snapshot_source(&root, Codex).unwrap();
+    cli.set(None, page("after-resume", None));
+    check(2 * HOUR, false, 1);
+    reconnect_snapshot_source(&root, Codex).unwrap();
+    check(3 * HOUR, false, 1);
+    assert_eq!(
+        checkpoints_ack(&checkpoints, &scope, "after-connect"),
+        Some(ack)
     );
-    assert_eq!(compositions.get(), 1);
-    assert_eq!(cli.calls(), 1);
-    assert!(active_transport.is_some());
+    assert!(checkpoints_ack(&checkpoints, &scope, "after-resume").is_none());
+
+    resume_reconnected_sources(&root);
+    check(4 * HOUR, true, 2);
+    assert!(checkpoints_ack(&checkpoints, &scope, "after-resume").is_some());
 }
 
 /// [behaviour] The binding is refused, before any secret is read, for an
@@ -3143,316 +3156,4 @@ fn startup_removes_only_the_retired_consent_files() {
             "checkpoint.json"
         ]
     );
-}
-
-fn read_http_request(stream: &mut std::net::TcpStream) -> String {
-    use std::io::Read;
-
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    while let Ok(read) = stream.read(&mut buffer) {
-        if read == 0 {
-            break;
-        }
-        request.extend_from_slice(&buffer[..read]);
-        if let Some(header_end) = request
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map(|offset| offset + 4)
-        {
-            let headers = String::from_utf8_lossy(&request[..header_end]);
-            let content_length = headers.lines().find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            });
-            if request.len() >= header_end + content_length.unwrap_or(0) {
-                break;
-            }
-        }
-    }
-    let header_end = request
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .unwrap()
-        + 4;
-    let headers = String::from_utf8_lossy(&request[..header_end]);
-    if headers
-        .lines()
-        .any(|line| line.eq_ignore_ascii_case("Content-Encoding: gzip"))
-    {
-        let mut decoded = String::new();
-        flate2::read::GzDecoder::new(&request[header_end..])
-            .read_to_string(&mut decoded)
-            .unwrap();
-        format!("{headers}{decoded}")
-    } else {
-        String::from_utf8_lossy(&request).to_string()
-    }
-}
-
-fn relay_binding(api_base_url: String) -> CloudSessionRuntimeBinding {
-    CloudSessionRuntimeBinding {
-        api_base_url,
-        device: LocalDeviceBinding {
-            device_id: DEVICE_ID.to_string(),
-            machine_id: None,
-            sources: vec!["codex".to_string()],
-        },
-        organization_id: ORG_ID.to_string(),
-        user_id: USER_ID.to_string(),
-    }
-}
-
-#[test]
-fn relay_token_redirect_never_forwards_the_device_secret() {
-    use std::io::{ErrorKind, Write};
-    use std::net::TcpListener;
-
-    let attacker = TcpListener::bind("127.0.0.1:0").unwrap();
-    let attacker_address = attacker.local_addr().unwrap();
-    attacker.set_nonblocking(true).unwrap();
-    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
-    let relay_address = relay.local_addr().unwrap();
-    let captured = Arc::new(Mutex::new(String::new()));
-    let server_captured = Arc::clone(&captured);
-    let server = thread::spawn(move || {
-        let (mut stream, _) = relay.accept().unwrap();
-        *server_captured.lock().unwrap() = read_http_request(&mut stream);
-        write!(
-            stream,
-            "HTTP/1.1 302 Found\r\nLocation: http://{attacker_address}/capture\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{{\"token\":\"redirect-body-token\"}}"
-        )
-        .unwrap();
-    });
-
-    let transport = RelayCloudSessionTransport::new(
-        relay_binding(format!("http://{relay_address}")),
-        "redirect-guard-secret".to_string(),
-    );
-    let error = transport
-        .token(Instant::now() + Duration::from_secs(2))
-        .unwrap_err();
-    let diagnostics = error
-        .downcast_ref::<crate::snapshot_client::UploadFailureDiagnostics>()
-        .unwrap();
-    assert_eq!(diagnostics.status_family(), "http_3xx");
-    server.join().unwrap();
-    assert!(captured
-        .lock()
-        .unwrap()
-        .contains("X-Ottto-Device-Secret: redirect-guard-secret"));
-    assert!(matches!(
-        attacker.accept(),
-        Err(error) if error.kind() == ErrorKind::WouldBlock
-    ));
-}
-
-/// [format] The relay reads the Codex activity hint and posts the exact v3
-/// body, raw task id included, to the changes route, each retried once after a 401 with a fresh
-/// relay token. A 409 is a refusal and a 410 reads like a missing route,
-/// without reading either body; a 404 on the hint reads as an older server.
-#[test]
-#[serial_test::serial]
-fn relay_reads_the_hint_and_maps_refusals_on_the_exact_routes() {
-    use std::io::Write;
-    use std::net::TcpListener;
-
-    let (_root, checkpoints) = store("relay-http");
-    let cli = Cli::head(page("task_e_raw id é|\\", None));
-    let fixture = Server::new();
-    slice(
-        &mut CloudCollector::default(),
-        &inputs(&checkpoints, &cli, &fixture),
-        Instant::now(),
-        Duration::ZERO,
-    );
-    let request = fixture.requests.borrow()[0].clone();
-    let hint = Hint::on().decoded();
-    let hint_body = json!({
-        "source": "codex",
-        "server_time": "2026-07-21T10:00:00Z",
-        "last_data_at": null,
-        "record_count_15m": 0,
-        "record_count_24h": 0,
-        "local_usage_reconciliation_enabled": true,
-        "backfill_window_days": 183,
-        "session_titles_enabled": false,
-        "workspace_labels_enabled": false,
-        "recommended_scan_after": "2026-07-21T10:05:00Z",
-        "codex_cloud_tasks_enabled": true,
-        "codex_cloud_tasks_contract": "cloud_session_changes.v3"
-    })
-    .to_string();
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-    let server_captured = Arc::clone(&captured);
-    let server = thread::spawn(move || {
-        let mut tokens = 0;
-        let mut hints = 0;
-        let mut changes = 0;
-        while hints < 3 || changes < 4 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let request = read_http_request(&mut stream);
-            server_captured.lock().unwrap().push(request.clone());
-            let (status, body) = if request.contains("/relay-token HTTP/1.1") {
-                tokens += 1;
-                (
-                    "200 OK",
-                    format!(
-                        r#"{{"token":"relay-token-{tokens}","expires_at":"2099-01-01T00:00:00Z"}}"#
-                    ),
-                )
-            } else if request.contains("/activity-hints") {
-                hints += 1;
-                match hints {
-                    1 => ("401 Unauthorized", r#"{"detail":"expired"}"#.to_string()),
-                    2 => ("200 OK", hint_body.clone()),
-                    _ => ("404 Not Found", r#"{"detail":"not found"}"#.to_string()),
-                }
-            } else {
-                changes += 1;
-                match changes {
-                    1 => ("401 Unauthorized", r#"{"detail":"expired"}"#.to_string()),
-                    2 => {
-                        let body: Value =
-                            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1)
-                                .unwrap();
-                        let entities = body["observations"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|change| {
-                                json!({
-                                    "source_session_id": change["source_session_id"],
-                                    "outcome": "accepted",
-                                    "head_etag": "c".repeat(64),
-                                    "accepted_seq": 7,
-                                    "reason": null
-                                })
-                            })
-                            .collect::<Vec<_>>();
-                        (
-                            "200 OK",
-                            json!({
-                                "schema_version": "cloud_session_changes_ack.v3",
-                                "entities": entities
-                            })
-                            .to_string(),
-                        )
-                    }
-                    3 => (
-                        "409 Conflict",
-                        json!({"detail": {
-                            "message": "The upload policy changed; read it again.",
-                            "code": "cloud_upload_policy_mismatch",
-                            "retryable": true
-                        }})
-                        .to_string(),
-                    ),
-                    _ => (
-                        "410 Gone",
-                        json!({"detail": {
-                            "message": "This contract is retired.",
-                            "code": "cloud_sessions_contract_retired"
-                        }})
-                        .to_string(),
-                    ),
-                }
-            };
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        }
-    });
-
-    let relay = RelayCloudSessionTransport::new(
-        relay_binding(format!("http://{address}")),
-        "device-secret".to_string(),
-    );
-    let read = relay.read_hint(Duration::from_secs(5)).unwrap();
-    assert_eq!(codex_cloud_listing(&read), Some(OFF));
-    assert_eq!(codex_cloud_listing(&hint), codex_cloud_listing(&read));
-    let ack = relay
-        .send_changes(&request, Duration::from_secs(5))
-        .unwrap();
-    assert!(request.settle(&ack).is_ok());
-    let Err(conflict) = relay.send_changes(&request, Duration::from_secs(5)) else {
-        panic!("a 409 must fail");
-    };
-    assert_eq!(
-        conflict.downcast_ref::<crate::snapshot_client::CloudTaskRefused>(),
-        Some(&crate::snapshot_client::CloudTaskRefused { status: 409 })
-    );
-    let Err(gone) = relay.send_changes(&request, Duration::from_secs(5)) else {
-        panic!("a 410 must fail");
-    };
-    assert_eq!(
-        gone.downcast_ref::<crate::snapshot_client::CloudSessionRouteUnsupported>(),
-        Some(&crate::snapshot_client::CloudSessionRouteUnsupported { status: 410 })
-    );
-    let Err(missing) = relay.read_hint(Duration::from_secs(5)) else {
-        panic!("a missing hint route must fail");
-    };
-    assert!(missing
-        .downcast_ref::<crate::snapshot_client::CloudSessionRouteUnsupported>()
-        .is_some());
-    server.join().unwrap();
-
-    let requests = captured.lock().unwrap();
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request
-                .starts_with("GET /api/v1/agent-session-snapshots/activity-hints HTTP/1.1"))
-            .count(),
-        3
-    );
-    let changes = requests
-        .iter()
-        .filter(|request| {
-            request.starts_with("POST /api/v1/cloud-session-observations/changes HTTP/1.1")
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(changes.len(), 4);
-    let bodies = changes
-        .iter()
-        .map(|request| request.split_once("\r\n\r\n").unwrap().1)
-        .collect::<Vec<_>>();
-    assert!(bodies.iter().all(|body| *body == bodies[0]));
-    assert_eq!(
-        serde_json::from_str::<CloudSessionChangesV2>(bodies[0]).unwrap(),
-        request
-    );
-    let sent: Value = serde_json::from_str(bodies[0]).unwrap();
-    assert_eq!(sent["source"], json!("codex"));
-    assert_eq!(
-        sent["observations"][0]["source_session_id"].as_str(),
-        Some("task_e_raw id é|\\")
-    );
-    for body in &bodies {
-        assert!(!body.contains("cursor"));
-        assert!(!body.contains("grant"));
-        assert!(!body.contains("entity_key"));
-    }
-    let bearer = |request: &str| {
-        request
-            .lines()
-            .find(|line| line.starts_with("Authorization: Bearer "))
-            .map(str::to_string)
-    };
-    assert_ne!(bearer(changes[0]), bearer(changes[1]));
-    assert!(requests
-        .iter()
-        .all(|request| !request.contains("device-secret") || request.contains("/relay-token")));
 }

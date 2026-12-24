@@ -1532,83 +1532,6 @@ fn contract5_lifecycle_matches_the_legacy_qualification_path() {
     let _ = fs::remove_dir_all(dir);
 }
 
-const CHILD_AGENT: &str = "a4d1585d310070d0f";
-
-/// The fixture family's telemetry: one row per transcript request and, with
-/// `aux`, two telemetry-only requests of the parent: a Haiku side call and a
-/// call whose only cache usage is aggregate cache creation. `aux_login: false`
-/// leaves both without a login of their own.
-fn family_reports(
-    parent: &str,
-    aux: bool,
-    aux_login: bool,
-) -> (
-    crate::claude_local_otel::ClaudeLocalOtelLoadReport,
-    crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
-) {
-    let mut api_rows = (1..=4)
-        .map(|n| signed(complete_api_row(parent, &format!("req_{n}"), n, 10, 10, 0)))
-        .collect::<Vec<_>>();
-    api_rows.push(signed(complete_api_row(parent, "req_5", 5, 10, 1, 0)));
-    let mut trace_rows = (1..=4)
-        .map(|n| complete_trace_row(parent, &format!("req_{n}"), ""))
-        .collect::<Vec<_>>();
-    trace_rows.push(complete_trace_row(parent, "req_5", CHILD_AGENT));
-    if aux {
-        let mut haiku = complete_api_row(parent, "req_aux_haiku", 6, 7, 3, 0);
-        haiku.model = "claude-3-5-haiku-20241022".into();
-        haiku.observed_at = "2026-08-02T07:00:40Z".to_string();
-        let mut cache = complete_api_row(parent, "req_prompt_suggestion", 7, 3, 2, 7);
-        cache.observed_at = "2026-08-02T08:14:00Z".to_string();
-        for mut row in [haiku, cache] {
-            if !aux_login {
-                row.account_identifier_hash = None;
-            }
-            trace_rows.push(complete_trace_row(parent, &row.request_id, ""));
-            api_rows.push(signed(row));
-        }
-    }
-    (
-        crate::claude_local_otel::ClaudeLocalOtelLoadReport {
-            evidence: BTreeMap::from([(parent.to_string(), api_rows)]),
-            health: Default::default(),
-        },
-        crate::claude_local_otel::ClaudeTraceOwnershipLoadReport {
-            evidence: BTreeMap::from([(parent.to_string(), trace_rows)]),
-            ..Default::default()
-        },
-    )
-}
-
-fn family_index_keys(dir: &Path, parent: &str) -> [String; 2] {
-    [
-        local_index_key(&dir.join(format!("{parent}.jsonl"))),
-        local_index_key(
-            &dir.join(parent)
-                .join("subagents")
-                .join(format!("agent-{CHILD_AGENT}.jsonl")),
-        ),
-    ]
-}
-
-/// The family's index as an upgraded store holds it: both members indexed
-/// and the family witness an older build stored.
-fn stored_family_index(
-    dir: &Path,
-    parent: &str,
-    items: &[SnapshotItem],
-    api: &crate::claude_local_otel::ClaudeLocalOtelLoadReport,
-    trace: &crate::claude_local_otel::ClaudeTraceOwnershipLoadReport,
-) -> ScanIndex {
-    let mut index =
-        crate::snapshots::e2_pipeline_scan_fixture::ordinary_index(ScanIndex::default());
-    for key in family_index_keys(dir, parent) {
-        index.files.insert(key, manifest_index_entry(None));
-    }
-    assert!(index.install_stored_claude_family_witness_for_test(parent, items, api, trace));
-    index
-}
-
 /// (requests, unattributed tokens) of the bucket rows per tagged login, and
 /// of their untagged usage.
 fn identity_shares(item: &SnapshotItem) -> (BTreeMap<String, (u64, u64)>, (u64, u64)) {
@@ -1677,203 +1600,6 @@ fn assert_usage_conserved(tagged: &SnapshotItem, before: &SnapshotItem) {
         serde_json::to_value(&tagged.usage_buckets).unwrap(),
         serde_json::to_value(&before.usage_buckets).unwrap()
     );
-}
-
-/// The real reported rebuild, with and without contract-5 evidence: its own
-/// output is unchanged, each rebuilt item gets a grouping, and tagging then
-/// conserves every count. Telemetry-only (auxiliary) requests the rebuild
-/// admits keep the item contract 5. Each is classified on its own telemetry
-/// row, never on the transcript's: with or without a login of its own, its
-/// observer clock cannot qualify, so its usage stays on its row untagged and
-/// refused while the transcript requests keep their telemetry login.
-#[test]
-fn reported_rebuild_groups_requests_without_changing_its_output() {
-    // Contract-5 transcript/reported classification; `e2` allocates final grains before tagging.
-
-    for (with_aux, aux_login) in [(false, true), (true, true), (true, false)] {
-        let (dir, parent, items) = claude_account_family_fixture(true);
-        let (api, trace) = family_reports(&parent, with_aux, aux_login);
-        let index = || stored_family_index(&dir, &parent, &items, &api, &trace);
-        let mut plain = items.clone();
-        let plain_disposition =
-            apply_claude_reported_usage_with_index(&mut plain, &api, &trace, &mut index());
-        assert!(plain_disposition.request_groupings.is_empty());
-        let evidence = ScanEvidence::new(&api, &trace, BTreeSet::new());
-        // Capture ON without any marker: the same rebuild and tagging must
-        // reach the canonical non-marker bytes.
-        let mut captured = items.clone();
-        for item in &mut captured {
-            item.claude_org_markers = Some(Box::default());
-        }
-        let mut captured_disposition = apply_claude_reported_usage_with_identity(
-            &mut captured,
-            &api,
-            &trace,
-            &mut index(),
-            Some(&evidence),
-        );
-        let mut grouped = items.clone();
-        let mut disposition = apply_claude_reported_usage_with_identity(
-            &mut grouped,
-            &api,
-            &trace,
-            &mut index(),
-            Some(&evidence),
-        );
-        assert_eq!(
-            serde_json::to_vec(&grouped).unwrap(),
-            serde_json::to_vec(&plain).unwrap()
-        );
-        assert!(grouped.iter().all(|item| {
-            item.usage_accounting_contract.as_deref() == Some("session_exclusive_reported_usage:v1")
-        }));
-        assert_eq!(disposition.request_groupings.len(), 2);
-        let groupings = std::mem::take(&mut disposition.request_groupings);
-        if with_aux {
-            assert_eq!(grouped[0].request_count, 6);
-            assert_eq!(grouped[0].claude_usage_request_ids.len(), 4);
-            // The admitted requests must be exactly the item's: a transcript
-            // request the rebuild did not admit, or a count it did not make,
-            // keeps today's path and bytes.
-            for skew in 0..2 {
-                let mut skewed = grouped.clone();
-                if skew == 0 {
-                    skewed[0]
-                        .claude_usage_request_ids
-                        .insert("req_unadmitted".to_string());
-                } else {
-                    skewed[0].request_count += 1;
-                }
-                let untouched = serde_json::to_vec(&skewed[0]).unwrap();
-                let outcome = identity::apply_scan(&mut skewed, &evidence, groupings.clone());
-                assert_eq!(
-                    outcome,
-                    identity::ScanOutcome {
-                        sent: 1,
-                        ineligible: 1,
-                        ..Default::default()
-                    },
-                    "skew={skew}"
-                );
-                assert_eq!(serde_json::to_vec(&skewed[0]).unwrap(), untouched);
-            }
-        }
-        let before = grouped.clone();
-        // A reported item without this pass's grouping stays on today's path
-        // with today's bytes.
-        let mut ungrouped = grouped.clone();
-        let untouched = serde_json::to_vec(&ungrouped).unwrap();
-        assert_eq!(
-            identity::apply_scan(&mut ungrouped, &evidence, BTreeMap::new()),
-            identity::ScanOutcome {
-                ineligible: 2,
-                ..Default::default()
-            },
-            "with_aux={with_aux} aux_login={aux_login}"
-        );
-        assert_eq!(serde_json::to_vec(&ungrouped).unwrap(), untouched);
-        let outcome = identity::apply_scan(&mut grouped, &evidence, groupings);
-        assert_eq!(
-            outcome,
-            identity::ScanOutcome {
-                sent: 2,
-                ..Default::default()
-            },
-            "with_aux={with_aux} aux_login={aux_login}"
-        );
-        let captured_groupings = std::mem::take(&mut captured_disposition.request_groupings);
-        assert_eq!(
-            identity::apply_scan(&mut captured, &evidence, captured_groupings),
-            outcome
-        );
-        assert_eq!(
-            serde_json::to_vec(&captured).unwrap(),
-            serde_json::to_vec(&grouped).unwrap(),
-            "capture-ON non-marker body"
-        );
-        for (tagged, before) in grouped.iter().zip(&before) {
-            assert_eq!(tagged.provenance.collector, identity::COLLECTOR);
-            assert_usage_conserved(tagged, before);
-        }
-        if with_aux {
-            let (logins, untagged) = identity_shares(&grouped[0]);
-            assert_eq!(logins, BTreeMap::from([(OWNER_A.to_string(), (4, 0))]));
-            assert_eq!(untagged, (2, 7), "both auxiliary requests, all their usage");
-            // One refused row per auxiliary request: each has its own row.
-            assert_eq!(grouped[0].request_identity_refusals, 2);
-            assert!(grouped[0]
-                .request_evidence
-                .iter()
-                .all(|entry| entry.identity_basis == identity::TELEMETRY_LOGIN));
-        }
-        for tagged in grouped.iter().skip(usize::from(with_aux)) {
-            assert_eq!(tagged.request_identity_refusals, 0);
-            assert_eq!(
-                tagged.usage_buckets[0].model_usage[0]
-                    .account_identifier_hash
-                    .as_deref(),
-                Some("a".repeat(64).as_str())
-            );
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    // Two telemetry logins in one bucket row: tagging splits it into one
-    // identity part per login, each carrying exactly its own two requests'
-    // reported money (0.0001 per request).
-    let (dir, parent, items) = claude_account_family_fixture(true);
-    let (_, trace) = family_reports(&parent, false, true);
-    let api = crate::claude_local_otel::ClaudeLocalOtelLoadReport {
-        evidence: BTreeMap::from([(
-            parent.clone(),
-            (1..=5)
-                .map(|n| {
-                    let output = if n == 5 { 1 } else { 10 };
-                    let mut row = complete_api_row(&parent, &format!("req_{n}"), n, 10, output, 0);
-                    if n % 2 == 0 {
-                        row.account_identifier_hash = Some("b".repeat(64).into());
-                    }
-                    signed(row)
-                })
-                .collect(),
-        )]),
-        health: Default::default(),
-    };
-    let mut index = stored_family_index(&dir, &parent, &items, &api, &trace);
-    let evidence = ScanEvidence::new(&api, &trace, BTreeSet::new());
-    let mut split = items;
-    let mut disposition = apply_claude_reported_usage_with_identity(
-        &mut split,
-        &api,
-        &trace,
-        &mut index,
-        Some(&evidence),
-    );
-    let groupings = std::mem::take(&mut disposition.request_groupings);
-    let before = split.clone();
-    assert_eq!(
-        identity::apply_scan(&mut split, &evidence, groupings),
-        identity::ScanOutcome {
-            sent: 2,
-            ..Default::default()
-        }
-    );
-    for (tagged, before) in split.iter().zip(&before) {
-        assert_usage_conserved(tagged, before);
-    }
-    let parts = split[0].usage_buckets[0].model_usage[0]
-        .identity_parts
-        .clone()
-        .unwrap();
-    assert_eq!(parts.len(), 2);
-    assert!(parts
-        .iter()
-        .all(|part| part.request_count == 2 && part.cost_usd == Some("0.0002".to_string())));
-    assert_eq!(
-        identity_shares(&split[0]).0,
-        BTreeMap::from([(OWNER_A.to_string(), (2, 0)), ("b".repeat(64), (2, 0))])
-    );
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -3016,12 +2742,26 @@ fn desktop_request_identity_preserves_billing_veto_and_refusals() {
         if reported {
             let item = &mut items[0];
             let mut sink = identity::RequestSink::for_item(&evidence, item, usize::MAX).unwrap();
-            assert!(rebuild_claude_reported_usage(
-                item,
-                &api.evidence[ROOT],
-                &BTreeSet::new(),
-                Some(&mut sink)
-            ));
+            for (request_id, occurrence) in &item.claude_usage_occurrences {
+                let (row_key, _, _) = build_row_identity(
+                    occurrence.model.as_deref().unwrap(),
+                    &occurrence.selector,
+                    occurrence.reasoning_effort.as_deref(),
+                );
+                let timestamp = occurrence.timestamp.as_deref().unwrap();
+                let bucket = activity_bucket_from_timestamp(timestamp).unwrap().0;
+                sink.add(
+                    item,
+                    identity::Request {
+                        request_id,
+                        occurrence: Some((occurrence.sequence, occurrence.event_clock_complete)),
+                        timestamp,
+                        bucket_start: &bucket,
+                        row_key: &row_key,
+                        usage: &occurrence.usage,
+                    },
+                );
+            }
             item.usage_accounting_contract = Some("session_exclusive_reported_usage:v1".into());
             groupings.insert(ROOT.to_string(), sink.finish());
         }

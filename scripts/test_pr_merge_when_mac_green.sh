@@ -384,6 +384,17 @@ run_guard 4 7
 expect_count "$ENQUEUE_CALL" 1
 expect_no_log 'annotations'
 
+# A change with no macOS code: the macOS child is skipped, Ubuntu got no runner.
+removed_case linux-only-acquisition-requeues \
+  "$(jq '.jobs[0].conclusion = "skipped" | .jobs[1].conclusion = "cancelled" | .jobs[1].steps = []' <<< "$SPLIT_JOBS")" \
+  "$NOT_ACQUIRED_NOTE"
+queue_json queue.4 OPEN "$SHA" QUEUED
+queue_json queue.5 MERGED "$SHA" ""
+run_guard 0 7
+expect_count "$ENQUEUE_CALL" 2
+expect_log 'check-runs/92/annotations'
+expect_no_log 'check-runs/91/annotations'
+
 removed_case split-missing-child-is-not-requeued \
   "$(jq '.total_count = 2 | del(.jobs[1])' <<< "$SPLIT_JOBS")" "$NOT_ACQUIRED_NOTE"
 run_guard 4 7
