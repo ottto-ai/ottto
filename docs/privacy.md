@@ -1002,7 +1002,8 @@ later, for example because you continue it, its transcript file changes or an Ot
 update needs to read it once more, or for another reason, the upload follows the
 setting as it is at that time. If the setting has been turned on since, names or
 links of that older session can still be uploaded. If it has been turned off, the
-Mac leaves them out once an upload pass has read the change.
+Mac leaves them out from its next round of uploads. A round that is already running
+can still send them.
 
 Turning labels off does not delete names the Ottto server already has. That
 includes any it stored earlier from uploads that arrived while labels were off.
