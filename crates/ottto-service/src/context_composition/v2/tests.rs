@@ -3169,9 +3169,8 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
             names_first: Day::MIN,
             start: None,
         };
-        let (request, _) =
-            super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
-        serde_json::to_value(&request).unwrap()
+        let request = super::upload::build_request(&scope, Source::Claude, &target, now, window, 0);
+        serde_json::to_value(&request.0).unwrap()
     };
     let hint = |labels: bool| {
         decode_activity_hint(json!({
