@@ -778,3 +778,16 @@ fn a_failed_atomic_write_removes_only_its_own_partial_file() {
     assert_eq!(std::fs::read(&path).unwrap(), b"good");
     env.cleanup();
 }
+
+#[test]
+fn unreadable_saved_verdicts_are_counted_on_the_pass() {
+    let env = Env::new("composition-verdicts-unreadable");
+    let (_, born, _) = opening_verdict_fixture(&env, Source::Claude);
+    let stats = env.run(Source::Claude, born, None);
+    assert!(!stats.windows.contains_key("verdicts_unreadable"));
+    fs::create_dir_all(&env.state).unwrap();
+    fs::write(env.state.join("composition-start-verdicts.jsonl"), "torn\n").unwrap();
+    let stats = env.run(Source::Claude, born, None);
+    assert_eq!(stats.windows["verdicts_unreadable"], 1);
+    env.cleanup();
+}

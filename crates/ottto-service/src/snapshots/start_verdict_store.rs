@@ -25,7 +25,7 @@ struct Entry {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Verdicts(BTreeMap<String, Entry>, String);
+pub(crate) struct Verdicts(BTreeMap<String, Entry>, String, bool);
 
 fn key(destination: &str, source: &str, id: &str) -> String {
     let source = if source == "claude-code" {
@@ -48,6 +48,11 @@ impl Verdicts {
             .unwrap_or(StartVerdict::NotMeasured)
     }
 
+    /// The saved verdicts could not be read, so every lookup misses.
+    pub(crate) fn unreadable(&self) -> bool {
+        self.2
+    }
+
     /// Distinguish an explicit unmeasured verdict from a verdict still pending.
     pub(crate) fn lookup(&self, source: &str, id: &str, now: i64) -> Option<StartVerdict> {
         self.0
@@ -67,7 +72,8 @@ impl Verdicts {
 /// Missing, corrupt or oversized state supplies no verdict. The reader bounds
 /// how long a fresh opening can wait before counting it as unmeasured.
 pub(crate) fn load(support: &Path, destination: &str, _now: i64) -> Verdicts {
-    let mut verdicts = read(support).unwrap_or_default();
+    let mut verdicts =
+        read(support).unwrap_or_else(|_| Verdicts(BTreeMap::new(), String::new(), true));
     verdicts.1 = destination.to_string();
     verdicts
 }
@@ -140,7 +146,11 @@ pub(crate) fn record<'a>(
                 verdicts,
                 fs::metadata(support.join(FILE_NAME)).map_or(0, |m| m.len()),
             ),
-            Err(_) => (Verdicts::default(), MAX_BYTES),
+            Err(_) => {
+                // The rewrite below starts the file empty, before the counter loads it.
+                eprintln!("ottto-service: composition_start_verdict unreadable_at_load=1");
+                (Verdicts::default(), MAX_BYTES)
+            }
         };
         *guard = Some(Cached {
             support: support.to_path_buf(),
@@ -159,7 +169,7 @@ pub(crate) fn record<'a>(
             .verdicts
             .0
             .retain(|_, e| e.at >= now - KEEP_SECONDS && e.at <= now);
-        if full && cache.verdicts.0.len() > MAX_SESSIONS / 2 {
+        if cache.verdicts.0.len() >= MAX_SESSIONS {
             evict_oldest(cache);
         }
         if full || cache.verdicts.0.len() != old_len {
@@ -227,15 +237,16 @@ fn evict_oldest(cache: &mut Cached) {
         .map(|e| (e.at, e.key.clone()))
         .collect();
     oldest.sort();
-    for (_, key) in oldest
-        .into_iter()
-        .take(cache.verdicts.0.len().saturating_sub(MAX_SESSIONS / 2))
-    {
+    let dropped = cache.verdicts.0.len().saturating_sub(MAX_SESSIONS / 2);
+    for (_, key) in oldest.into_iter().take(dropped) {
         cache.verdicts.0.remove(&key);
     }
+    eprintln!("ottto-service: composition_start_verdict dropped_oldest={dropped}");
 }
 
 fn compact(cache: &mut Cached, path: &Path, support: &Path) -> std::io::Result<()> {
+    // Until a rewrite lands, the next batch must try it again before it appends.
+    cache.bytes = MAX_BYTES;
     let temp = path.with_extension("tmp");
     let mut file = BufWriter::new(File::create(&temp)?);
     for entry in cache.verdicts.0.values() {
@@ -346,8 +357,130 @@ mod tests {
             load(&support, current, now).get("codex", "existing", now),
             StartVerdict::NotMeasured
         );
-        assert!(load(&support, current, now).0.len() <= MAX_SESSIONS);
+        let saved = load(&support, current, now);
+        assert!(!saved.unreadable());
+        assert_eq!(saved.0.len(), MAX_SESSIONS);
+        assert_eq!(
+            saved.lookup("codex", "new", now),
+            Some(StartVerdict::Measured)
+        );
         assert!(fs::metadata(support.join(FILE_NAME)).unwrap().len() <= MAX_BYTES);
+        fs::remove_dir_all(support).unwrap();
+    }
+
+    fn full(support: &Path, now: i64) {
+        let mut file = BufWriter::new(File::create(support.join(FILE_NAME)).unwrap());
+        for i in 0..MAX_SESSIONS {
+            let entry = Entry {
+                key: format!("{i:064x}"),
+                measured: true,
+                at: now - (MAX_SESSIONS - i) as i64,
+            };
+            serde_json::to_writer(&mut file, &entry).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.flush().unwrap();
+    }
+
+    #[test]
+    fn start_verdicts_past_the_cap_drop_the_oldest_and_stay_readable() {
+        let support = crate::test_scratch::private_dir("verdict-cap-drops-oldest");
+        let (now, current) = (1_790_000_000, "synthetic-destination");
+        full(&support, now);
+        record(&support, current, "codex", [&item("new", true)], now).unwrap();
+        let saved = load(&support, current, now);
+        assert!(!saved.unreadable());
+        assert_eq!(saved.0.len(), MAX_SESSIONS / 2 + 1);
+        assert!(!saved
+            .0
+            .contains_key(&format!("{:064x}", MAX_SESSIONS / 2 - 1)));
+        assert!(saved.0.contains_key(&format!("{:064x}", MAX_SESSIONS / 2)));
+        assert_eq!(
+            saved.lookup("codex", "new", now),
+            Some(StartVerdict::Measured)
+        );
+        fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rewrite_is_tried_again_before_the_next_row_is_added() {
+        let support = crate::test_scratch::private_dir("verdict-rewrite-fails");
+        let (now, current) = (1_790_000_000, "synthetic-destination");
+        full(&support, now);
+        let blocked = support.join(FILE_NAME).with_extension("tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(record(&support, current, "codex", [&item("lost", true)], now).is_err());
+        fs::remove_dir(&blocked).unwrap();
+        record(&support, current, "codex", [&item("new", true)], now).unwrap();
+        let saved = load(&support, current, now);
+        assert!(!saved.unreadable());
+        assert_eq!(saved.0.len(), MAX_SESSIONS / 2 + 1);
+        assert_eq!(
+            saved.lookup("codex", "new", now),
+            Some(StartVerdict::Measured)
+        );
+        fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rewrite_keeps_the_rows_in_memory_over_a_torn_file() {
+        let support = crate::test_scratch::private_dir("verdict-rewrite-torn");
+        let path = support.join(FILE_NAME);
+        let entry = Entry {
+            key: "a".repeat(64),
+            measured: true,
+            at: 1,
+        };
+        let mut cache = Cached {
+            support: support.clone(),
+            day: 0,
+            verdicts: Verdicts(
+                BTreeMap::from([(entry.key.clone(), entry)]),
+                String::new(),
+                false,
+            ),
+            bytes: 0,
+        };
+        fs::write(&path, "torn").unwrap();
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(compact(&mut cache, &path, &support).is_err());
+        assert_eq!(cache.bytes, MAX_BYTES);
+        assert_eq!(cache.support, support);
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        compact(&mut cache, &path, &support).unwrap();
+        assert_eq!(read(&support).unwrap().0.len(), 1);
+        fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn a_file_full_by_size_is_rewritten_without_dropping_rows() {
+        let support = crate::test_scratch::private_dir("verdict-full-by-size");
+        let (now, current) = (1_790_000_000, "synthetic-destination");
+        let mut file = BufWriter::new(File::create(support.join(FILE_NAME)).unwrap());
+        // Each session many times: over the size mark with 30,000 sessions.
+        for i in 0..78_000 {
+            let entry = Entry {
+                key: format!("{:064x}", i % 30_000),
+                measured: true,
+                at: now,
+            };
+            serde_json::to_writer(&mut file, &entry).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.flush().unwrap();
+        let size = fs::metadata(support.join(FILE_NAME)).unwrap().len();
+        assert!(size > MAX_BYTES - 64 * 1024 && size <= MAX_BYTES);
+        record(&support, current, "codex", [&item("new", true)], now).unwrap();
+        assert_eq!(load(&support, current, now).0.len(), 30_001);
+        fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_row_makes_the_saved_verdicts_unreadable_and_a_missing_file_does_not() {
+        let support = crate::test_scratch::private_dir("verdict-unreadable");
+        assert!(!load(&support, "synthetic-destination", 0).unreadable());
+        fs::write(support.join(FILE_NAME), "torn\n").unwrap();
+        assert!(load(&support, "synthetic-destination", 0).unreadable());
         fs::remove_dir_all(support).unwrap();
     }
 }
