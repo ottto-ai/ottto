@@ -1426,6 +1426,21 @@ fn codex_compaction_counts_classified_images_once() {
 }
 
 #[test]
+fn quoted_text_in_a_codex_script_adds_no_command_name() {
+    for script in ["git commit -m tidy", "git commit -m 'tidy; cargo test'"] {
+        let r = codex_days([
+            cell(1, "id"),
+            usage(2, 1, 100, 10, 0),
+            inner(2, command(script, "done")),
+            cell_output(3, "id", &["done"]),
+            usage(4, 2, 220, 0, 0),
+        ]);
+        let name = row(&r, "git").0 .2.as_deref();
+        assert_eq!(name, Some("git commit"), "{script}");
+    }
+}
+
+#[test]
 fn codex_no_inner_items_keeps_combined_names_across_resume() {
     let script = "git status --short && rg private_pattern";
     for payload in [

@@ -113,6 +113,44 @@ fn claude(root: &Path, calls: &[(&str, Value)]) -> Vec<FileRow> {
     files(root, Source::Claude, "s.jsonl", &lines).1
 }
 
+fn codex_line(kind: &str, payload: Value) -> Value {
+    json!({"timestamp":at(1),"ordinal":1,"type":kind,"payload":payload})
+}
+
+/// One command a Codex cell ran in the checkout, as Codex logs it.
+fn ran(root: &Path, command: Value) -> Value {
+    codex_line(
+        "event_msg",
+        json!({"type":"item_completed","item":{"type":"CommandExecution","id":"i",
+        "command":command,"cwd":root.join("repo"),"parsed_cmd":[],
+        "aggregated_output":TEXT,"exit_code":0,"status":"completed"}}),
+    )
+}
+
+/// The files read by one Codex cell that ran `commands`.
+fn codex(root: &Path, commands: &[Value]) -> Vec<FileRow> {
+    let mut lines = vec![
+        codex_line("session_meta", json!({"id":"c","cwd":root.join("repo")})),
+        codex_line(
+            "token_usage_record",
+            json!({"usage":{"input_tokens":100,"cached_input_tokens":0,
+            "cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}),
+        ),
+        codex_line(
+            "response_item",
+            json!({"type":"custom_tool_call","name":"exec","call_id":"k",
+            "input":"const r = await tools.exec_command({});","status":"completed"}),
+        ),
+    ];
+    lines.extend_from_slice(commands);
+    let output = vec![json!({"type":"input_text","text":TEXT}); commands.len()];
+    lines.push(codex_line(
+        "response_item",
+        json!({"type":"custom_tool_call_output","call_id":"k","output":output}),
+    ));
+    files(root, Source::Codex, "c.jsonl", &lines).1
+}
+
 fn row(path: Option<&str>, kind: &str, reads: u64, tokens: u64) -> FileRow {
     (path.map(Into::into), Some(kind.into()), reads, tokens)
 }
@@ -206,38 +244,8 @@ fn reads_without_permission_for_names_count_by_type() {
     );
 
     // One of two commands in one output has no time, so no permission.
-    let line = |kind: &str, payload: Value| json!({"timestamp":at(1),"ordinal":1,"type":kind,"payload":payload});
-    let command = |file: &str| {
-        line(
-            "event_msg",
-            json!({"type":"item_completed","item":{"type":"CommandExecution","id":"i",
-            "command":["/bin/zsh","-lc",format!("cat {file}")],"cwd":root.join("repo"),"parsed_cmd":[],
-            "aggregated_output":TEXT,"exit_code":0,"status":"completed"}}),
-        )
-    };
-    let run = |second: Value| {
-        let lines = [
-            line("session_meta", json!({"id":"c","cwd":root.join("repo")})),
-            line(
-                "token_usage_record",
-                json!({"usage":{"input_tokens":100,"cached_input_tokens":0,
-                "cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}),
-            ),
-            line(
-                "response_item",
-                json!({"type":"custom_tool_call","name":"exec","call_id":"k",
-                "input":"const r = await tools.exec_command({});","status":"completed"}),
-            ),
-            command("src/a.rs"),
-            second,
-            line(
-                "response_item",
-                json!({"type":"custom_tool_call_output","call_id":"k",
-                "output":[{"type":"input_text","text":TEXT},{"type":"input_text","text":TEXT}]}),
-            ),
-        ];
-        files(&root, Source::Codex, "c.jsonl", &lines).1
-    };
+    let command = |file: &str| ran(&root, json!(["/bin/zsh", "-lc", format!("cat {file}")]));
+    let run = |second: Value| codex(&root, &[command("src/a.rs"), second]);
     let paths = |rows: &[FileRow]| rows.iter().filter_map(|r| r.0.clone()).collect::<Vec<_>>();
     let both = run(command("src/b.rs"));
     assert_eq!(paths(&both), ["src/a.rs".into(), "src/b.rs".into()]);
@@ -246,6 +254,48 @@ fn reads_without_permission_for_names_count_by_type() {
     let mixed = run(undated);
     let total = |rows: &[FileRow]| rows.iter().map(|r| r.3).sum::<u64>();
     assert_eq!(mixed, [row(None, "rs", 2, total(&both))]);
+}
+
+#[test]
+fn a_codex_script_reads_files_from_the_folder_it_changes_to() {
+    let root = folders();
+    let rows = codex(
+        &root,
+        &[ran(&root, json!(["/bin/zsh", "-lc", "cd src && cat a.rs"]))],
+    );
+    assert_eq!(rows, [row(Some("src/a.rs"), "rs", 1, 10)]);
+}
+
+#[test]
+fn quoted_text_in_a_codex_script_stays_one_argument() {
+    let root = folders();
+    let script = "cat 'src/plain name.md'";
+    let rows = codex(&root, &[ran(&root, json!(["/bin/zsh", "-lc", script]))]);
+    assert_eq!(rows, [row(Some("src/plain name.md"), "md", 1, 10)]);
+}
+
+#[test]
+fn a_command_inside_quotes_of_a_codex_script_reads_no_file() {
+    let root = folders();
+    let script = "grep -n 'x; cat src/b.rs' src/a.rs";
+    let rows = codex(&root, &[ran(&root, json!(["/bin/zsh", "-lc", script]))]);
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn plain_codex_commands_and_other_programs_with_a_script_flag_keep_their_files() {
+    let root = folders();
+    let read = vec![row(Some("src/a.rs"), "rs", 1, 10)];
+    for (command, expected) in [
+        (json!(["/bin/zsh", "-lc", "cat src/a.rs"]), read.clone()),
+        (json!(["cat", "src/a.rs"]), read.clone()),
+        (json!("cat src/a.rs"), read),
+        // Not a shell known here: its script is not read.
+        (json!(["nu", "-c", "cat src/a.rs"]), vec![]),
+    ] {
+        let rows = codex(&root, &[ran(&root, command.clone())]);
+        assert_eq!(rows, expected, "{command}");
+    }
 }
 
 #[test]
