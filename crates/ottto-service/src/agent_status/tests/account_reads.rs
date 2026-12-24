@@ -484,8 +484,11 @@ fn claude_off_reads_nothing_hides_limits_and_keeps_the_account() {
     let on = fixture.collect();
     assert!(on.iter().any(has_limits));
     assert!(fixture.slot(&slot_id).collection.quota_snapshot.is_some());
+    let owner = |token| claude_token_owner::proven_owner(&slot_id, token, true);
+    assert!(owner("synthetic-token-one").is_some());
 
     answer(Some(false));
+    assert!(owner("synthetic-token-two").is_none());
     // Before the next pass, from the saved state of the last one.
     assert!(fixture.slot(&slot_id).collection.quota_snapshot.is_none());
     let calls = CLAUDE_OAUTH_PROVIDER_CALLS.load(std::sync::atomic::Ordering::SeqCst);
@@ -650,7 +653,7 @@ fn a_claude_login_counts_as_checked_only_when_this_check_read_it() {
         collect_registered_claude_slot_status(&slot_id, at.to_string(), binding_test_time(15))
     };
     let (first, second) = (binding_test_time(0), binding_test_time(1));
-    assert_eq!(claude_slot_observed_at(&slot_id), None);
+    assert_eq!(claude_slot_observed_at(&slot_id).unwrap(), None);
     let checked = check(&first);
     assert!(
         claude_login_checked_without_limits(&checked, None),
@@ -658,7 +661,7 @@ fn a_claude_login_counts_as_checked_only_when_this_check_read_it() {
     );
     // A later check that read nothing hands the kept status back, also when it
     // runs in the same second.
-    let kept = claude_slot_observed_at(&slot_id);
+    let kept = claude_slot_observed_at(&slot_id).unwrap();
     assert_eq!(kept.as_ref(), Some(&first));
     assert!(!claude_login_checked_without_limits(
         &checked,
@@ -679,4 +682,7 @@ fn a_claude_login_counts_as_checked_only_when_this_check_read_it() {
         &stopped,
         Some(&second)
     ));
+    // Unreadable is not "none kept".
+    fs::write(claude_slot_collection_state_path(), "{").unwrap();
+    assert!(claude_slot_observed_at(&slot_id).is_err());
 }

@@ -1134,10 +1134,12 @@ where
         && direct_slot_status.has_scoped_limits;
     // While account reads are off no limits can follow: the proven login
     // completes the connection.
-    let identity_only = crate::agent_status::claude_login_checked_without_limits(
-        &direct_slot_status,
-        kept.as_deref(),
-    ) && observed_account_hash.is_some()
+    let identity_only = kept.is_ok_and(|kept| {
+        crate::agent_status::claude_login_checked_without_limits(
+            &direct_slot_status,
+            kept.as_deref(),
+        )
+    }) && observed_account_hash.is_some()
         && observed_organization_hash.is_some();
     let result = if full_read || identity_only {
         let (Some(account_hash), Some(organization_hash)) =

@@ -223,13 +223,15 @@ pub(in crate::control) fn check_codex_account(
     } else {
         None
     };
-    // While account reads are held, a late check of a setup that ended does
-    // not open it again: that would read the account outside a sign-in.
-    if crate::agent_status::account_read_held(
-        crate::snapshots::SnapshotSource::Codex,
-        crate::agent_status::AccountRead::ByHand,
-    )
-    .is_some()
+    // A setup stopped while its login was probed stays stopped. While account
+    // reads are held, a late check of one that ended doesn't open it again
+    // either: that would read the account outside a sign-in.
+    if pending_collection.is_some()
+        || crate::agent_status::account_read_held(
+            crate::snapshots::SnapshotSource::Codex,
+            crate::agent_status::AccountRead::ByHand,
+        )
+        .is_some()
     {
         let status = store
             .begin_validation_if_open(schema_version, operation_id)
