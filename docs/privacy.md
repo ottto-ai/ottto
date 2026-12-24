@@ -168,8 +168,9 @@ display-safe account or plan evidence.
 Snapshots also carry per-session activity counts, whatever the Readable labels
 setting: tool calls, shell commands, patch operations, files changed, lines added
 and removed, web searches, MCP calls and subagent starts. Tool calls are counted
-per tool name; the rest are numbers only. The commands, arguments, patches and tool
-output behind them stay local.
+per tool name (with Readable labels off, only built-in tools by name); the rest are
+numbers only. The commands, arguments, patches and tool output behind them stay
+local.
 
 Session links are off by default. When they are on, each session can upload up
 to 50 links to pull requests, issues or merge requests (the URL's host,
@@ -780,9 +781,9 @@ unchanged result at most weekly); setting
 When the Mac uploads a Claude Code context read while Readable labels is on, the
 Ottto server can send the names of the MCP tools in it, one list per MCP server, to
 Anthropic's token-count API, only to count their tokens. A list it has already
-counted is normally not sent again. Turning MCP inventory harvesting off does not
-stop this. Turning Readable labels off does, once the server has the change; a
-count already running can still finish.
+counted is normally not sent again. Turning Readable labels or MCP inventory
+harvesting off stops this once the server has the change; a count already running
+can still finish.
 
 Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
 from your Mac** is on, the server asks for it and the context read's local
@@ -963,17 +964,17 @@ read the setting:
   instruction files, MCP servers and tools, and the files that entered a session's
   context. Some fixed names still are: bundled skill names, instruction file names
   such as `CLAUDE.md` and `AGENTS.md`, and the public connector IDs described
-  above. Tool names are also still uploaded for tools that Ottto does not recognize
-  as MCP tools. That includes the apps' built-in tools and can include tools you
-  added yourself. Token totals per category still upload, so "MCP tools use 12k
+  above. The names of the apps' built-in tools are still uploaded too, from a fixed
+  list. A tool you added yourself is not named, unless it has the same name as a
+  built-in tool. Token totals per category still upload, so "MCP tools use 12k
   tokens" stays visible without naming a tool. Once the server accepts them,
   unnamed counts and token totals per kind upload too: sizes and counts, not names,
   and not anonymity.
 - Per-skill attribution identifiers are not uploaded. Prompt and template grouping
   identifiers still are, so repeated workflows keep grouping.
-- A session's tool activity keeps its call counts, with every tool recognized as an
-  MCP tool counted under one hidden name. Agent roles outside the providers'
-  built-in set are sent as `custom`.
+- A session's tool activity keeps its call counts. Tools recognized as MCP tools are
+  counted under one hidden name, and all other tools that are not on the list under
+  `other`. Agent roles outside the providers' built-in set are sent as `custom`.
 - The MCP inventory (server and plugin names, tool names, descriptions and
   input schemas) is not collected, so no MCP server is started for it. Lists
   of MCP tool names at session start are not uploaded either.
