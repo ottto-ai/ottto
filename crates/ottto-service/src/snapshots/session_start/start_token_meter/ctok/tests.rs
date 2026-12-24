@@ -40,6 +40,7 @@ fn remembered_words_count_like_plain_ones() {
     let mut words = Words::new().unwrap();
     let mut full = Words::new().unwrap();
     full.slots.fill(entry(b"\xff", GAP));
+    full.sections.fill((0, 1, 0));
     let texts = texts();
     for _ in 0..2 {
         for text in &texts {
@@ -50,7 +51,9 @@ fn remembered_words_count_like_plain_ones() {
     }
     assert!(words.slots.iter().any(|slot| slot[KEY_BYTES] != 0));
     assert!(full.slots.iter().all(|slot| *slot == entry(b"\xff", GAP)));
+    assert!(full.sections.iter().all(|section| *section == (0, 1, 0)));
     assert_eq!(size_of_val(&words.slots[..]), 1024 * 1024);
+    assert_eq!(size_of_val(&words.sections[..]), 128 * 1024);
 
     // A word met before is looked up, not counted again.
     let mut words = Words::new().unwrap();
@@ -60,6 +63,47 @@ fn remembered_words_count_like_plain_ones() {
     let known = known.find(|slot| slot[..=KEY_BYTES] == word[..=KEY_BYTES]);
     known.unwrap()[31] = 9;
     assert_eq!(super::count("word", &mut words), 9);
+}
+
+/// [behaviour] Cutting a text into sections changes no count, whatever stands
+/// before the cut, and a section met before is looked up, not counted again.
+#[test]
+fn sections_count_like_the_whole_text() {
+    let before = [
+        "", " ", "'", ".", "a", "A ", " \u{301}", "\u{200d}", "\n", "7\t", "x  ",
+    ];
+    let after = ["s", "The end", "ll.", "Zed\n", "a'", "b\n\n c"];
+    for (start, end) in before.iter().flat_map(|b| after.map(|a| (b, a))) {
+        let text = format!("{start}\n{end}");
+        assert_eq!(section_end(&text), start.len() + 1, "{text:?}");
+        let mut words = Words::new().unwrap();
+        assert_eq!(
+            super::count(&text, &mut words),
+            count_plain(&text),
+            "{text:?}"
+        );
+    }
+    for text in ["", "a", "\n1a", "\n b", "\n\u{e9}", "a\n"] {
+        assert_eq!(section_end(text), text.len(), "{text:?}");
+    }
+
+    let mut words = Words::new().unwrap();
+    let line = format!("{}\n", "word ".repeat(20));
+    let text = format!("{line}{line}end");
+    let count = super::count(&text, &mut words);
+    assert_eq!(count, count_plain(&text));
+    let mut known = words.sections.iter_mut().filter(|section| section.1 != 0);
+    let section = known.next().unwrap();
+    assert!(known.next().is_none(), "one long section, met twice");
+    section.2 += 1;
+    assert_eq!(super::count(&text, &mut words), count + 2);
+
+    // Only a section of 64 bytes or more is kept.
+    for (letters, kept) in [(62, 0), (63, 1)] {
+        let mut words = Words::new().unwrap();
+        super::count(&format!("{}\nend", "a".repeat(letters)), &mut words);
+        assert_eq!(words.sections.iter().filter(|s| s.1 != 0).count(), kept);
+    }
 }
 
 /// [behaviour] Copying plain stretches cleans a text as normalizing all of it
