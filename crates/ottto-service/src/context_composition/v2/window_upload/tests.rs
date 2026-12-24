@@ -1363,6 +1363,8 @@ type Pause = (u32, Box<dyn FnOnce()>);
 
 thread_local! {
     static LOGOUT: Cell<bool> = const { Cell::new(false) };
+    // A post is built and next waits for its turn.
+    static WAITING: Cell<bool> = const { Cell::new(false) };
     static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
 }
 
@@ -1377,6 +1379,7 @@ pub(super) fn before_transport(attempt: u32) {
 }
 
 pub(super) fn body_prepared(run: &Run) {
+    WAITING.set(true);
     if LOGOUT.replace(false) {
         let (ack, _) = receipts(run, SOURCE, SCOPE);
         assert!(ack.windows.is_empty());
@@ -1420,9 +1423,9 @@ impl Uploader for Relay {
         !self.paused.get()
     }
 
-    // Read once the sender holds its turn.
+    // First read after `body_prepared` once the sender holds its turn.
     fn binding_current(&self, _destination: &str) -> bool {
-        if self.pause_after.is_some_and(|n| self.bodies.len() >= n) {
+        if WAITING.take() && self.pause_after.is_some_and(|n| self.bodies.len() >= n) {
             self.paused.set(true);
         }
         true
