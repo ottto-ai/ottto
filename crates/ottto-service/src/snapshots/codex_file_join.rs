@@ -549,18 +549,24 @@ pub(super) fn shadowed_compressed_path(path: &Path, paths: &BTreeSet<String>) ->
         && paths.contains(&local_index_key(&path.with_extension("")))
 }
 
-/// Codex goes on in a compressed rollout by unpacking it under its plain name
-/// and removing the compressed one: `key`'s name is gone, its file is not. The
-/// session stays held and counted as not fully counted, but nothing is lost.
-/// An entry with an unfinished capture or no proven owner is not judged here.
-pub(super) fn resumed_archive(key: &str, entry: &ScanIndexEntry, paths: &BTreeSet<String>) -> bool {
-    !paths.contains(key)
+/// The plain name Codex goes on under after it unpacked `key`'s compressed
+/// rollout and removed that one. A name proves no owner and no disclosure: the
+/// planner also compares the header's owner, and the close also asks that this
+/// walk held the plain file. An entry with an unfinished capture or no proven
+/// owner is not judged here.
+pub(super) fn resumed_name(
+    key: &str,
+    entry: &ScanIndexEntry,
+    paths: &BTreeSet<String>,
+) -> Option<String> {
+    (!paths.contains(key)
         && !entry.codex_recovery_is_pending()
         && entry
             .codex_protected_owner
             .as_deref()
             .is_some_and(valid_codex_protected_owner)
-        && shadowed_compressed_path(Path::new(key), paths)
+        && shadowed_compressed_path(Path::new(key), paths))
+    .then(|| local_index_key(&Path::new(key).with_extension("")))
 }
 
 /// The archive Codex wrote in place of a plaintext rollout that vanished

@@ -103,13 +103,22 @@ impl OwnedSourceScan {
                             .as_ref()
                             .filter(|owner| valid_codex_protected_owner(owner))
                         {
-                            let resumed = self.index.traversal.as_ref().is_some_and(|walk| {
-                                codex_file_join::resumed_archive(
-                                    key,
-                                    entry,
-                                    &walk.codex_rollout_paths,
-                                )
-                            });
+                            let resumed = self
+                                .index
+                                .traversal
+                                .as_ref()
+                                .and_then(|walk| {
+                                    codex_file_join::resumed_name(
+                                        key,
+                                        entry,
+                                        &walk.codex_rollout_paths,
+                                    )
+                                })
+                                .is_some_and(|plain| {
+                                    current_owners
+                                        .get(&plain)
+                                        .is_none_or(|current| current == owner)
+                                });
                             if resumed {
                                 resumed_owners.insert(owner.clone());
                             } else {

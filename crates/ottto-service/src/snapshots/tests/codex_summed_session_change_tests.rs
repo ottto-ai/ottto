@@ -258,13 +258,19 @@ fn compress_again(plain: &Path) {
 }
 
 /// Two walks over a session resumed after its usage was accepted. Each one
-/// completes, counts the resumed file as not fully counted, keeps the saved
-/// records and reads and sends no usage.
+/// completes, holds exactly the files named by `held` and counts them as not
+/// fully counted, keeps the saved records and reads and sends no usage.
 fn assert_resume_is_disclosed(
     c: &Corpus,
     session: &StateV2ColdSession,
     mut index: ScanIndex,
+    held: &[&Path],
 ) -> ScanIndex {
+    let losses = held.len();
+    let held = held
+        .iter()
+        .map(|path| local_index_key(path))
+        .collect::<BTreeSet<_>>();
     let files = serde_json::to_value(&index.files).unwrap();
     let accepted = index.accepted_snapshot_fingerprints.clone();
     for walk in 1..=2 {
@@ -279,8 +285,15 @@ fn assert_resume_is_disclosed(
                 scan.ownership_incomplete_file_count,
                 scan.terminal_ownership_incomplete_file_count
             ),
-            (true, 0, 1, 1),
+            (true, 0, losses, losses),
             "walk {walk}"
+        );
+        assert_eq!(
+            next.scan_residue_witness
+                .as_ref()
+                .map(|residue| residue.index_keys.clone()),
+            Some(held.clone()),
+            "walk {walk}: the held files"
         );
         assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
         assert_eq!(next.accepted_snapshot_fingerprints, accepted);
@@ -298,30 +311,21 @@ fn resumed_summed_session_is_disclosed_and_the_walk_completes() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let c = Corpus::new();
     let (paths, session, index) = settled_reverted_session(&c);
-    resume_compressed(&paths[1], &turn(4));
-    assert_resume_is_disclosed(&c, &session, index);
+    let plain = resume_compressed(&paths[1], &turn(4));
+    assert_resume_is_disclosed(&c, &session, index, &[&paths[0], &plain]);
 }
 
-/// [regress] [money] The person goes on in a compressed session whose saved
-/// record protects a priority tier. The walk completes while the file is
-/// plain, and the later request counts once the file is compressed again.
-#[test]
-fn resumed_priority_session_completes_and_counts_after_compression() {
-    let _lock = DECODER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let c = Corpus::new();
+/// A settled compressed single-file session whose saved record protects a
+/// priority tier.
+fn settled_priority_session(c: &Corpus) -> (PathBuf, StateV2ColdSession, ScanIndex) {
     let path = c
         .sessions
         .join(format!("rollout-2026-10-07T09-00-00-{MAIN}.jsonl.zst"));
     let mut priority: Value = serde_json::from_str(turn(2).trim_end()).unwrap();
     priority["payload"]["service_tier"] = json!("priority");
     let body = header(MAIN, Some("a")) + &turn(1) + &priority.to_string() + "\n";
-    fs::write(
-        &path,
-        codex_rollout_carry::codex_archive_bytes(body.as_bytes()),
-    )
-    .unwrap();
+    let archive = codex_rollout_carry::codex_archive_bytes(body.as_bytes());
+    fs::write(&path, archive).unwrap();
     let (session, prior) = c.publish();
     let (_, first, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
     assert_eq!((posts.len(), first.snapshots[0].request_count), (1, 2));
@@ -330,16 +334,66 @@ fn resumed_priority_session_completes_and_counts_after_compression() {
         index.files[&local_index_key(&path)].codex_applied_tier_receipt_required,
         "the saved record protects the tier"
     );
+    (path, session, index)
+}
+
+/// [regress] [money] The person goes on in a compressed session whose saved
+/// record protects a priority tier. The walk completes while the file is
+/// plain. Once it is compressed again the body equals a cold read of it, with
+/// the later request, and the next walk is quiet.
+#[test]
+fn resumed_priority_session_completes_and_counts_after_compression() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (path, session, index) = settled_priority_session(&c);
     let plain = resume_compressed(&path, &turn(3));
-    let mut index = assert_resume_is_disclosed(&c, &session, index);
+    let mut index = assert_resume_is_disclosed(&c, &session, index, &[&plain]);
     compress_again(&plain);
     e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
-    let (_, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+    let (index, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
     assert_eq!((posts.len(), scan.snapshots[0].request_count), (1, 3));
     assert_eq!(
         (scan.census_complete, scan.ownership_incomplete_file_count),
         (true, 0)
     );
+    let (_, cold, _, _, _) = page(&c, ScanIndex::default(), Arc::default());
+    let counted = route(&index, &scan, posts);
+    money_oracle::assert_equivalent(&emitted(&index, &cold), &counted);
+    assert_quiet(&c, ScanIndex::load(session.path()).unwrap(), &counted);
+}
+
+/// [money] A plain file under the old name excuses nothing by its name alone:
+/// not when it is too old for this walk to hold and count it, and not when it
+/// holds another session. The walk stays open and the saved record stays.
+#[test]
+fn plain_name_that_is_not_held_keeps_the_walk_open() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for other_session in [false, true] {
+        let c = Corpus::new();
+        let (path, _session, mut index) = settled_priority_session(&c);
+        let plain = resume_compressed(&path, &turn(3));
+        if other_session {
+            fs::write(&plain, rollout(OTHER, Some("b"))).unwrap();
+        } else {
+            aged_mtime(&plain);
+        }
+        let key = local_index_key(&path);
+        let record = serde_json::to_value(&index.files[&key]).unwrap();
+        e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+        let (next, scan, _, _) = accepted_page(&c.roots(), index, 100, &[]);
+        assert!(!scan.census_complete, "other session {other_session}");
+        assert_eq!(serde_json::to_value(&next.files[&key]).unwrap(), record);
+        assert!(
+            scan.snapshots
+                .iter()
+                .all(|item| item.source_session_id != MAIN),
+            "other session {other_session}: nothing of the held session is sent"
+        );
+    }
 }
 
 /// [money] A resumed file of a summed session that is then deleted is lost:
