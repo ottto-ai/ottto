@@ -78,7 +78,7 @@ fn fork_provenance(marker: Raw) -> ClaudeForkLineProvenance {
     claude_fork_line_provenance(&record)
 }
 
-/// Read the window counts from the usage object parsed for billing.
+/// The window's numbers from a reply's `usage` object, already parsed whole.
 pub(super) fn usage(value: &Value) -> Option<Usage> {
     if !value.is_object() {
         return None;
