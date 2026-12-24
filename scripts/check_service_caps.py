@@ -9,7 +9,7 @@ reviewer can check it. Use nonlimit for a match that isn't a bound. This is a di
 DROP_EXCEPTIONS is the only way to pass with a limit that drops data. Add an
 entry only with the owner's yes for that one limit, in a pull request of its
 own: the check reads the list from the base commit, so a change can't list its
-own limit. An entry holds for one constant at one value, whose name nothing
+own limit. An entry holds for one const at one value, whose name nothing
 else in the repository's Rust code declares or imports under. It must name the
 service log line that says the drop happened.
 """
@@ -58,8 +58,7 @@ def drop_exceptions(repo, rev):
         return {}
     try:
         tree = ast.parse(rust.git(repo, "show", f"{rev}:{SELF}"))
-        named = [node for node in ast.walk(tree) if isinstance(node, ast.Name)
-                 and node.id == "DROP_EXCEPTIONS" and isinstance(node.ctx, ast.Store)]
+        named = [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "DROP_EXCEPTIONS"]
         if not named:
             return {}
         # Any other way of writing the list would be skipped, not checked.
@@ -85,9 +84,18 @@ def drop_exceptions(repo, rev):
 
 
 def only_declaration(repo, rev, name):
-    """No other constant or import can stand behind this name in the entry's file."""
-    pattern = rf"(const|static|static +mut|as) +{name}"
-    return len(rust.git(repo, "grep", "-h", "-o", "-w", "-E", pattern, rev, "--", "*.rs").splitlines()) == 1
+    """The one place in the Rust code that gives anything this name is a const."""
+    names = []
+    with closing(rust.GitSource(repo, rev)) as source:
+        for match in rust.git(repo, "grep", "-l", "-w", "-F", name, rev, "--", "*.rs").splitlines():
+            lex = source.lexed(match.partition(":")[2])
+            before, i = None, lex.next_code(0)
+            while i < len(lex.tokens):
+                word = lex.tok(i).removeprefix("r#")
+                if word == name and before in ("const", "static", "mut", "as"):
+                    names.append(before)
+                before, i = word, lex.next_code(i + 1)
+    return names == ["const"]
 
 
 class Modules(rust.GitSource):

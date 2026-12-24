@@ -62,7 +62,7 @@ class ServiceCaps(unittest.TestCase):
 
     def test_a_listed_drop_passes(self):
         """[behaviour] An entry on the base commit lets that constant drop, at its value."""
-        self.revisions(listed(), {FILE: MAP})
+        self.revisions(listed(), {FILE: "// const MAX_ENTRIES was 8\nconst /* rows */ " + MAP.removeprefix("const ")})
         self.check(DROPS, status=0)
         self.assertIn("MAX_ENTRIES", self.check())
         for value, code in (("4 * 1024", "4\n * 1024"), ("16usize", "16usize"), ("1_6_usize", "1_6_usize")):
@@ -89,7 +89,9 @@ class ServiceCaps(unittest.TestCase):
         other = f"{SRC}/other.rs"
         for text, more in ((MAP + "fn f() { v.truncate(other::MAX_ENTRIES); }\n", {other: MAP.replace("16", "8")}),
                            (MAP + "mod inner { use super::other::OTHER as MAX_ENTRIES; }\n", {}),
-                           (MAP + "mod inner { static mut MAX_ENTRIES: usize = 16; }\n", {})):
+                           (MAP + "mod inner { use super::OTHER as /* 8 */ r#MAX_ENTRIES; }\n", {}),
+                           (MAP + "mod inner { const MAX_ENTRIES: usize = 16; }\n", {}),
+                           (MAP.replace("const", "static mut") + "fn f() { MAX_ENTRIES = 8; }\n", {})):
             with self.subTest(text=text):
                 self.revisions(dict(listed(), **more), {FILE: text})
                 self.assertIn("no other constant or import", self.check(DROPS))
@@ -121,7 +123,8 @@ class ServiceCaps(unittest.TestCase):
         for text, message in ((listed(no_log)[LIST], "give exactly"), (listed(key="MAX_ENTRIES")[LIST], "full path"),
                               ("DROP_EXCEPTIONS = dict(a=1)\n", "single plain"), (plain + plain, "single plain"),
                               (plain.replace(" =", ": dict =", 1), "single plain"),
-                              (f"if True:\n    {plain}", "single plain")):
+                              (f"if True:\n    {plain}", "single plain"),
+                              ("DROP_EXCEPTIONS = {}\nDROP_EXCEPTIONS['a'] = {}\n", "single plain")):
             with self.subTest(text=text):
                 self.revisions({}, {LIST: text})
                 self.assertIn(message, self.check("Caps: none new"))
