@@ -223,6 +223,11 @@ fn saved_types_leave_original_post_bytes_unchanged_without_permission() {
     let mut sums = window.drain().pop().unwrap();
     let measured = DaySums {
         day: sums.day,
+        wake_ups: Some(vec![(
+            crate::context_counter::WakeReason::User,
+            Some("model-a".into()),
+            [1, 1, 2, 3, 4],
+        )]),
         types: vec![(
             START,
             vec![

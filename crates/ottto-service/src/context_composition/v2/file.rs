@@ -359,11 +359,25 @@ pub(super) fn result_key(
 }
 
 impl LineSink<'_> {
+    pub(super) fn bad_line(&mut self, state: &mut ParseState) {
+        self.stats.bad_lines += 1;
+        if let Some(w) = self.counter(state, false) {
+            w.lost_interval();
+        }
+    }
+
     // Filter before either daily totals or session days consume this line.
-    pub(super) fn before_import(&mut self, at: Option<time::OffsetDateTime>) -> bool {
+    pub(super) fn before_import(
+        &mut self,
+        state: &mut ParseState,
+        at: Option<time::OffsetDateTime>,
+    ) -> bool {
         if let (Some(since), Some(at)) = (self.history_cutoff, at)
             && (at.unix_timestamp(), at.nanosecond()) < since
         {
+            if let Some(w) = self.counter(state, false) {
+                w.lost_interval();
+            }
             self.stats.history_lines_skipped += 1;
             return true;
         }
