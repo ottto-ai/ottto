@@ -3,7 +3,7 @@
 //! command split, Codex inner items and checkout-relative file names. Every id
 //! produced must be one the shared wire fixture allows.
 
-use super::shell::{classify_and_name, classify_shell, command_names, ShellClass, ShellSegment};
+use super::shell::{classify_and_name, classify_shell, shown_programs, ShellClass, ShellSegment};
 use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -72,7 +72,7 @@ fn segments(script: &str) -> Vec<Segment> {
     // The one-pass class and name equal the two passes.
     assert_eq!(
         classify_and_name(script, cwd),
-        (found.clone(), command_names(script)),
+        (found.clone(), shown_programs(script)),
         "{script}"
     );
     found
@@ -356,7 +356,7 @@ fn one_shell_pass_classifies_and_names_like_two() {
         for cwd in [None, Some(Path::new(WORKSPACE)), Some(Path::new("/"))] {
             assert_eq!(
                 classify_and_name(script, cwd),
-                (classify_shell(script, cwd), command_names(script)),
+                (classify_shell(script, cwd), shown_programs(script)),
                 "{script} in {cwd:?}"
             );
         }
@@ -377,13 +377,13 @@ fn one_shell_pass_classifies_and_names_like_two() {
             "{input}"
         );
     }
-    // Pinned apart from `command_names`, so a change to `rtk` stripping that
+    // Pinned apart from `shown_programs`, so a change to `rtk` stripping that
     // both sides share still fails here.
     for (script, expected) in [
         ("rtk rtk git diff", "git diff"),
         ("rtk cat f", "cat"),
         ("bash -lc 'rtk git diff'", "git diff"),
-        ("cd dir && rtk /bin/cat f | head", "cat + head"),
+        ("cd dir && rtk /bin/cat f | head", "cat"),
     ] {
         let (_, name) = claude_bash_named(&claude(), &json!({ "command": script }));
         assert_eq!(name.as_deref(), Some(expected), "{script}");

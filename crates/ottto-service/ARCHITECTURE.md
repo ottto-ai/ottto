@@ -1354,7 +1354,12 @@ whether to read a surface tag. It must match that call unless the call
 is an open code cell or its wait. The checkpoint keeps that tag until
 output arrives. Tagged results use the provider ID even with labels on.
 Earlier call text keeps its original classification. Command names always
-use the same closed list, regardless of readable labels. Counting continues
+use the same closed list, regardless of readable labels. A command line has
+one name: the first program of each pipe that prints, and of several the one
+with the largest line limit and `other`, or one of the fixed pairs. A program
+that prints one line names only a line that shows nothing else. A new name
+applies to calls read from then on. Rows already in a window keep theirs, so
+a window open across an update can hold both. Counting continues
 at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
