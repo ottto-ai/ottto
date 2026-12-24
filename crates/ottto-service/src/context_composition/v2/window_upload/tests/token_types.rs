@@ -405,6 +405,14 @@ fn waiting_day() -> (Example, u16) {
         finish(std::slice::from_mut(r), 1, false);
         assert_eq!(r.window.as_ref().unwrap().unsettled_reply_day(), Some(10));
     });
+    pin_waiting_day(&mut e);
+    e.run(false);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+    (e, other)
+}
+
+fn pin_waiting_day(e: &mut Example) {
     e.index.files.insert(
         KEY.into(),
         serde_json::from_value(json!({
@@ -414,10 +422,54 @@ fn waiting_day() -> (Example, u16) {
         .unwrap(),
     );
     e.relay.live.as_mut().unwrap().token_types = true;
+}
+
+#[test]
+fn a_day_with_only_a_waiting_reply_is_held_then_sent_without_types_until_it_settles() {
+    let mut e = Example::new(|r| {
+        r.units.clear();
+        let mut w = Window::file_start();
+        w.reply_starts(Some(11 * DAY), None);
+        charge_prompt(&mut w, [0, 0, 0, 10], 40);
+        r.window = Some(Box::new(w));
+        finish(std::slice::from_mut(r), 1, false);
+        assert_eq!(r.pending_day(), Some(11));
+        assert!(!r.units[&11].1.sends_types());
+    });
+    pin_waiting_day(&mut e);
+    for day in [12, 13] {
+        e.relay.live.as_mut().unwrap().at = hint("a", day).at;
+        e.run(false);
+        assert!(e.relay.bodies.is_empty());
+        assert!(e.index.owed_windows.contains(SCOPE));
+    }
+
+    e.index.files.get_mut(KEY).unwrap().waiting = true;
+    e.relay.live.as_mut().unwrap().at = hint("a", 14).at;
+    assert_eq!(e.run(false).windows["charge_left_waiting"], 1);
+    assert_eq!(marker::saved_record(&e).pending_day(), Some(11));
+    let first = &decode(&e.relay.bodies[0])["units"][0];
+    assert_eq!(first["requests"], 1);
+    assert_eq!(first["rows"][0].as_array().unwrap().len(), 17);
+    assert!(first.get("wake_ups").is_none());
+
+    // The reader settles the already answered day under a new revision.
+    e.index.files.get_mut(KEY).unwrap().waiting = false;
+    shards::edit_shard(&e, shard_id(KEY), |r| {
+        assert!(settle(std::slice::from_mut(r), 2));
+    });
+    e.index.owe(SCOPE, BTreeSet::from([shard_id(KEY)]));
     e.run(false);
-    assert!(e.relay.bodies.is_empty());
-    assert!(e.index.owed_windows.contains(SCOPE));
-    (e, other)
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 2);
+    let last = &decode(&e.relay.bodies[1])["units"][0];
+    assert_eq!(last["day"], first["day"]);
+    assert!(last["revision"].as_u64() > first["revision"].as_u64());
+    let rows = last["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.as_array().unwrap().len() == 22));
+    assert_eq!(rows[0][20], 10);
+    assert_eq!(rows[1][21], 40);
 }
 
 #[test]
