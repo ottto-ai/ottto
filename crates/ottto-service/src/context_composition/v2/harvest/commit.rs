@@ -1755,4 +1755,6 @@ fn upload_other_scopes(
         );
         count_upload(source, result, stats);
     }
+    let waiting = stats.windows.get("uploads_start_lost").copied();
+    stats.uploads_start_lost = Some(waiting.unwrap_or(0) as u64);
 }
