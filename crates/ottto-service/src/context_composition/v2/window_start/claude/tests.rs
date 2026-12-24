@@ -374,6 +374,8 @@ fn undivided_without_the_whole_request() {
         (request("r1", "s1", &["b1", "gone"]), "r1", false),
         (request("r1", "s9", &["b1"]), "r1", false),
         (request("r1", "s1", &["b1"]), "r9", false),
+        // A reply without a reference is no reply to this one.
+        (request("", "s1", &["b1"]), "", false),
         (continued, "r1", false),
     ];
     start_token_meter::with_test_lend(|| {
@@ -388,6 +390,37 @@ fn undivided_without_the_whole_request() {
             ]);
             let whole = count("Base.") + count("Hi") + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
             assert_eq!(file.reply(reference, whole, true).is_some(), divided);
+        }
+    });
+}
+
+/// [behaviour] A system text in a form with no known weight leaves the start
+/// whole, also when the rest is within the 10% a divided start may miss.
+#[test]
+fn undivided_with_an_unknown_system_text() {
+    let long = "Fix the bug in the parser. ".repeat(40);
+    let cases = [
+        (json!([{"type":"text","text":"Base."}]), true),
+        (json!([]), true),
+        (Value::Null, true),
+        (json!("Base."), false),
+        (json!([{"type":"text"}]), false),
+        (json!([{"type":"text","text":["Base."]}]), false),
+    ];
+    start_token_meter::with_test_lend(|| {
+        for (system, divided) in cases {
+            let mut file = File::default();
+            file.starts.open(false);
+            file.feed(&[
+                json!({"type":"api-request-shape","shapeHash":"s1",
+                    "shape":{"system":system,"tools":[]}}),
+                user(&long),
+                body("b1", "user", json!(long)),
+                request("r1", "s1", &["b1"]),
+            ]);
+            let whole = count("Base.") + count(&long) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+            let start = file.reply("r1", whole, true);
+            assert_eq!(start.is_some(), divided, "{system}");
         }
     });
 }

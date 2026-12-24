@@ -520,6 +520,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     fn request(&mut self, shapes: &BTreeMap<u64, (At, bool)>) -> Option<()> {
         let id = self.reply.request;
+        // A reply without a request's id is no reply to one logged without.
+        if id.is_empty() {
+            return None;
+        }
         let text = self.line(*self.waiting.requests.get(&key(id))?)?;
         let owned: Option<String>;
         let line = decode_view!(&text, owned, LogLine)?;
@@ -603,10 +607,16 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 walk.tools(tools.elements()?)
             })?;
         }
-        for block in view.system.elements().unwrap_or_default() {
+        // A system text in a form this does not weigh leaves the start whole.
+        let system = if view.system.is_present() && !view.system.is_null() {
+            view.system.elements()?
+        } else {
+            Vec::new()
+        };
+        for block in system {
             let owned: Option<String>;
             let block = decode_view!(block.text()?, owned, ItemView)?;
-            self.system_text(&block.text.str().unwrap_or_default())?;
+            self.system_text(&block.text.str()?)?;
             self.push(SYSTEM, BLOCK_TOKENS);
         }
         Some(())

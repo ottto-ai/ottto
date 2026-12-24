@@ -252,7 +252,7 @@ fn a_claude_body_goes_by_the_last_dated_line() {
         let input = &mut reply["message"]["usage"]["input_tokens"];
         *input = json!(input.as_u64().unwrap() + size);
     });
-    let tools = |lines: &[String], split| -> Vec<Option<String>> {
+    let tools = |lines: &[Vec<u8>], split| -> Vec<Option<String>> {
         let record = page_record(Source::Claude, lines, split, |_, _, _| {});
         let (_, parts) = project(&record, &record.units[&10].1, true);
         (parts.iter())
@@ -260,17 +260,21 @@ fn a_claude_body_goes_by_the_last_dated_line() {
             .map(|p| p[4].as_str().map(Into::into))
             .collect()
     };
+    let lines: Vec<Vec<u8>> = lines.into_iter().map(String::into_bytes).collect();
     let named = tools(&lines, 0);
     assert_eq!(named.len(), 2);
     assert!(named.iter().all(Option::is_some));
-    // Read but not indexed, skipped before decoding, and not readable.
+    // Read but not indexed, skipped before decoding, not readable, and a
+    // body that is not text.
     for skipped in [
-        r#"{"type":"system","subtype":"informational","timestamp":"1969-12-31T23:59:02Z"}"#,
-        r#"{"attachment":{"type":"prompt_snapshot"},"type":"attachment","timestamp":"1969-12-31T23:59:02Z"}"#,
-        r#"{"type":"system","timestamp":"#,
+        br#"{"type":"system","subtype":"informational","timestamp":"1969-12-31T23:59:02Z"}"#.as_slice(),
+        br#"{"attachment":{"type":"prompt_snapshot"},"type":"attachment","timestamp":"1969-12-31T23:59:02Z"}"#,
+        br#"{"type":"system","timestamp":"#,
+        b"{\"type\":\"api-request-blob\",\"hash\":\"\xff\"}",
     ] {
         let mut lines = lines.clone();
-        lines.insert(2, skipped.to_string());
+        lines.insert(2, skipped.to_vec());
+        let skipped = String::from_utf8_lossy(skipped);
         for split in [0, 2, 3, 4] {
             let tools = tools(&lines, split);
             assert_eq!(tools.len(), 2, "{skipped} saved after {split}");
