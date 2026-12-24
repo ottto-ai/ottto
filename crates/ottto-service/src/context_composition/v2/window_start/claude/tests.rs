@@ -832,11 +832,16 @@ fn a_row_that_fits_two_names_is_not_sure() {
 }
 
 /// [behaviour] A row that fits two names keeps its group and its size and
-/// goes without a name, also with labels on. Spaces around a row do not
-/// matter.
+/// goes without a name, also with labels on. Spaces around a logged row do
+/// not matter. A later line of a description is no row of the name that
+/// stands before its colon.
 #[test]
 fn an_unsure_row_has_a_group_and_no_name() {
-    let agents = "Available agent types:\n- Explore: deep: Looks\n  - Plan: Plans\n- mine: Helps\n";
+    let agents = [
+        "Available agent types:\n- Explore: deep: Looks\n  mine: more text\n",
+        "  - Plan: Plans\n- mine: Helps\n  - Explore: a point\n",
+    ]
+    .concat();
     let system = format!("Base.\n{agents}");
     let prompt = "Please look at this. ".repeat(40);
     start_token_meter::with_test_lend(|| {
