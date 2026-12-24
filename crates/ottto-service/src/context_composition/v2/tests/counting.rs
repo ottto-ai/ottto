@@ -56,6 +56,17 @@ fn upload_history(
     roster: Option<crate::snapshot_roots::confirmed::Scope>,
     uploader: &mut Flip,
 ) -> SourceStats {
+    upload_pass(env, now, roots, roster, uploader, Some((0, 0)))
+}
+
+fn upload_pass(
+    env: &Env,
+    now: OffsetDateTime,
+    roots: &[PathBuf],
+    roster: Option<crate::snapshot_roots::confirmed::Scope>,
+    uploader: &mut Flip,
+    cutoff: Option<checkpoint::Stamp>,
+) -> SourceStats {
     let mut run = Run {
         clock: &env.clock,
         roster,
@@ -82,7 +93,7 @@ fn upload_history(
         names_withheld: false,
         start: None,
     };
-    run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
+    run_source(&mut run, Source::Claude, roots, Some(target), cutoff)
 }
 
 #[test]
@@ -183,6 +194,15 @@ fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
     assert_eq!(units[0]["session_id"], "s1");
     assert_eq!(units[0]["start_offset"], 0);
     assert_eq!(units[0]["requests"], 1);
+    // Ordinary passes offer never-read files too. The saved path stays with
+    // the first-seen folder, or the second pass would take the link's folder.
+    for _ in 0..2 {
+        let roster = confirmed::Scope::capture(&home, &home, app).unwrap();
+        let stats = upload_pass(&env, now, &roots, Some(roster), &mut uploader, None);
+        assert_eq!((stats.bytes_new, stats.moved), (0, 0));
+    }
+    let sent = serde_json::to_string(&uploader.payloads).unwrap();
+    assert!(!sent.contains("outside-session"));
     env.cleanup();
 }
 
@@ -340,6 +360,37 @@ fn an_ordinary_pass_reads_a_never_read_file_whole_once_its_opening_is_answered()
         assert_eq!(unit["day"], day.date().to_string());
         assert_eq!(unit["start_offset"], 0);
     }
+    env.cleanup();
+}
+
+#[test]
+fn a_finished_file_keeps_its_folder_while_it_waits_for_its_answer() {
+    let env = Env::uninstalled("counting-never-read-folder-gone");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, now, Some(&mut uploader));
+    // Not answered and not growing: counted apart, its folder noted while it exists.
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(
+        (held.bytes_new, held.windows["history_files_unanswered"]),
+        (0, 1)
+    );
+    // An import step that does not reach back to it keeps the note too.
+    env.history(source, now, "synthetic-destination", (i64::MAX, 0));
+    fs::remove_dir_all(&env.workspace).unwrap();
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(held.windows["history_files_unanswered"], 1);
+    record_opening_verdict(&env, source, &path, now, false);
+    let read = env.run(source, now, Some(&mut uploader));
+    let size = fs::metadata(&path).unwrap().len();
+    assert_eq!((read.bytes_new, read.unscoped), (size, 0));
     env.cleanup();
 }
 

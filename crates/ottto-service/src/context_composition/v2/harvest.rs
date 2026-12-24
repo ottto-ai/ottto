@@ -1739,7 +1739,11 @@ fn walk(
                 return;
             }
             pin.last_seen = today;
-            if (pin.dev, pin.ino) == identity && pin.path != path.to_string_lossy() {
+            // A never-read pin keeps its path, or the next pass would admit it.
+            if (pin.dev, pin.ino) == identity
+                && pin.path != path.to_string_lossy()
+                && (admitted || pin.head.len != 0)
+            {
                 pin.path = path.to_string_lossy().into_owned();
                 stats.moved += 1;
             }

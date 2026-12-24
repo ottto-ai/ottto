@@ -410,7 +410,8 @@ pub(super) fn run_source_inner(
         present.insert(key, chosen);
     }
     retire_install_backlog(&mut index, &present, &mut stats);
-    let mut pending_openings = incomplete;
+    // An import step offers only its own days; older files may still wait.
+    let mut pending_openings = incomplete || cutoff.is_some();
     for (key, file) in &present {
         // A missing directory entry might hide an unreconciled manifest.
         // Known scopes were probed directly, including newly found files in them.
@@ -528,7 +529,14 @@ pub(super) fn run_source_inner(
                     continue;
                 }
                 let path_text = file.path.to_string_lossy().into_owned();
-                if same && pin.path != path_text {
+                // A never-read pin keeps the folder it was first seen in.
+                if same
+                    && pin.path != path_text
+                    && run
+                        .roster
+                        .as_ref()
+                        .is_none_or(|r| r.admits_pin(roots, Path::new(&pin.path)))
+                {
                     stats.moved += 1;
                     pin.path = path_text.clone();
                 }
@@ -552,23 +560,25 @@ pub(super) fn run_source_inner(
         };
         // Only an explicit answer for this destination permits a prefix read.
         // The ordinary six-hour fallback still applies only to new openings.
-        let history = file.history.is_some()
-            && match super::probe_opening(run, source, file, &mut stats) {
-                Some(accepted) => {
-                    if !accepted && needs {
-                        stats.count("history_files_waiting", 1);
-                        pending_openings = true; // its folder can go while it waits
-                        if let Ok((cwds, _)) = head_cwds(&file.path, run.deadline) {
-                            find_scope(run.resolver, &mut index, &cwds, today);
-                        }
-                    }
-                    accepted
+        let mut history = false;
+        if let Some(start) = file.history {
+            let answer = super::probe_opening(run, source, file, &mut stats);
+            history = answer == Some(true);
+            if !history {
+                // Its folder can go while it waits: keep what maps it.
+                pending_openings = true;
+                if let Ok((cwds, bytes)) = head_cwds(&file.path, run.deadline) {
+                    stats.bytes_head += bytes;
+                    find_scope(run.resolver, &mut index, &cwds, today);
                 }
-                None => {
-                    stats.count("history_files_skipped", 1);
-                    false
-                }
-            };
+                let name = match answer {
+                    None => "history_files_skipped",
+                    Some(_) if file.size > start => "history_files_waiting",
+                    Some(_) => "history_files_unanswered",
+                };
+                stats.count(name, 1);
+            }
+        }
         // An offered file waits for its answer: a tail read would give up its start.
         if history || (needs && file.history.is_none()) {
             if let Some(scope) = resolved
