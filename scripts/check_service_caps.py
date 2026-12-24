@@ -2,14 +2,15 @@
 """Require PR authors to disclose new service limits for boundary review.
 
 No size, count, byte or entry limit may refuse, drop or hold data. Only pacing,
-wire, safety and display bounds are allowed. Name each one and explain what
-happens at the boundary so a reviewer can check it. Use nonlimit for a match
-that isn't a bound. This is a diff heuristic, not a proof of data retention.
+wire, safety and display bounds are allowed, apart from the entries in
+DROP_EXCEPTIONS. Name each one and explain what happens at the boundary so a
+reviewer can check it. Use nonlimit for a match that isn't a bound. This is a diff heuristic, not a proof of data retention.
 
 DROP_EXCEPTIONS is the only way to pass with a limit that drops data. Add an
 entry only with the owner's yes for that one limit, in a pull request of its
 own: the check reads the list from the base commit, so a change can't list its
-own limit. An entry holds for one constant at one value, and must name the
+own limit. An entry holds for one constant at one value, whose name nothing
+else in the repository's Rust code declares or imports under. It must name the
 service log line that says the drop happened.
 """
 from __future__ import annotations
@@ -21,6 +22,7 @@ import re
 from bisect import bisect_left
 from collections import Counter
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 
 import rust_source_tree as rust
@@ -41,7 +43,8 @@ SELF = "scripts/check_service_caps.py"
 DROP_EXCEPTIONS = {}
 EXCEPTION_KEY = re.compile(rf"{re.escape(SCOPE_DIR)}/\S+\.rs::[A-Z][A-Z0-9_]*")
 # Numbers only: another constant's name could change its value unseen.
-EXCEPTION_FIELDS = {"value": r"[0-9][0-9_]*(?:\s*[*+]\s*[0-9][0-9_]*)*", "drops": r".*\S.*", "log": r".*\S.*",
+NUMBER = r"[0-9][0-9_]*(?:[ui](?:size|[0-9]+))?"
+EXCEPTION_FIELDS = {"value": rf"{NUMBER}(?:\s*[*+]\s*{NUMBER})*", "drops": r".*\S.*", "log": r".*\S.*",
                     "date": r"\d{4}-\d{2}-\d{2}"}
 
 
@@ -55,15 +58,18 @@ def drop_exceptions(repo, rev):
         return {}
     try:
         tree = ast.parse(rust.git(repo, "show", f"{rev}:{SELF}"))
-        lists = [ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
-                 and any(isinstance(t, ast.Name) and t.id == "DROP_EXCEPTIONS" for t in node.targets)]
+        named = [node for node in ast.walk(tree) if isinstance(node, ast.Name)
+                 and node.id == "DROP_EXCEPTIONS" and isinstance(node.ctx, ast.Store)]
+        if not named:
+            return {}
+        # Any other way of writing the list would be skipped, not checked.
+        [entries] = [ast.literal_eval(node.value) for node in tree.body
+                     if isinstance(node, ast.Assign) and node.targets == named]
     except (SyntaxError, ValueError, TypeError):
-        raise BadExceptions("DROP_EXCEPTIONS is not a plain dictionary.") from None
-    if not lists:
-        return {}
-    if len(lists) > 1 or not isinstance(lists[0], dict):
+        entries = None
+    if not isinstance(entries, dict):
         raise BadExceptions("DROP_EXCEPTIONS is not a single plain dictionary.")
-    for key, entry in lists[0].items():
+    for key, entry in entries.items():
         if not isinstance(key, str) or not EXCEPTION_KEY.fullmatch(key):
             raise BadExceptions(f"{key}: use the constant's full path, <path>::<CONSTANT>.")
         if not isinstance(entry, dict) or entry.keys() != EXCEPTION_FIELDS.keys():
@@ -71,7 +77,17 @@ def drop_exceptions(repo, rev):
         for field, form in EXCEPTION_FIELDS.items():
             if not isinstance(entry[field], str) or not re.fullmatch(form, entry[field]):
                 raise BadExceptions(f"{key}: \"{field}\" is empty or malformed.")
-    return lists[0]
+        try:
+            date.fromisoformat(entry["date"])
+        except ValueError:
+            raise BadExceptions(f"{key}: \"date\" is empty or malformed.") from None
+    return entries
+
+
+def only_declaration(repo, rev, name):
+    """No other constant or import can stand behind this name in the entry's file."""
+    pattern = rf"(const|static|static +mut|as) +{name}"
+    return len(rust.git(repo, "grep", "-h", "-o", "-w", "-E", pattern, rev, "--", "*.rs").splitlines()) == 1
 
 
 class Modules(rust.GitSource):
@@ -205,13 +221,14 @@ def signals(repo, base, head):
     return found
 
 
-def excepted(key, found, exceptions):
-    """The constant is listed and every declaration of it has the listed value."""
-    return (key in found and key in exceptions
-            and found[key][3] == {re.sub(r"\s", "", exceptions[key]["value"])})
+def usable(repo, rev, found, exceptions):
+    """The listed constants that are declared once, with the listed value."""
+    return {key for key, entry in exceptions.items() if key in found
+            and found[key][3] == {re.sub(r"\s", "", entry["value"])}
+            and only_declaration(repo, rev, found[key][2])}
 
 
-def check(found, event, body, exceptions):
+def check(found, event, body, excepted):
     if event != "pull_request":
         for path, line, name, _ in found.values():
             print(f"{path}:{line}: {name}")
@@ -226,10 +243,10 @@ def check(found, event, body, exceptions):
             continue
         match = ROW.fullmatch(line)
         drops = re.match(r"Caps:\s+(\S+)\s*\|\s*drops\s*(?:\||$)", line)
-        if drops and not excepted(drops[1], found, exceptions):
+        if drops and drops[1] not in excepted:
             print(f"{drops[1]}: a limit that refuses, drops or holds data needs the owner's explicit approval. "
                   f"It passes only with an entry for this constant and value in DROP_EXCEPTIONS in {SELF} "
-                  "on the base commit.")
+                  "on the base commit, and only if no other constant or import has its name.")
             failed = True
         elif not match or match[1] not in found or match[1] in rows:
             failed = True
@@ -241,7 +258,8 @@ def check(found, event, body, exceptions):
         failed = True
     if failed:
         print("Use one Caps: <path>::<symbol-or-literal> | pacing|wire|safety|display|nonlimit | "
-              "<what happens at the boundary> line per match. Use none new only with no matches.")
+              "<what happens at the boundary> line per match. Use none new only with no matches. "
+              "Use drops only for a limit listed in DROP_EXCEPTIONS.")
     return int(failed)
 
 
@@ -251,17 +269,20 @@ def main():
     parser.add_argument("--head", default="HEAD")
     args = parser.parse_args()
     event = os.getenv("GITHUB_EVENT_NAME")
+    repo = Path.cwd()
+    excepted = set()
     try:
-        drop_exceptions(Path.cwd(), args.head)
-        exceptions = drop_exceptions(Path.cwd(), args.base)
-        found = signals(Path.cwd(), args.base, args.head)
+        found = signals(repo, args.base, args.head)
+        if event == "pull_request":
+            drop_exceptions(repo, args.head)
+            excepted = usable(repo, args.head, found, drop_exceptions(repo, args.base))
     except rust.SourceError:
         print("Could not inspect the service diff.")
         return int(event == "pull_request")
     except BadExceptions as error:
         print(error)
-        return int(event == "pull_request")
-    return check(found, event, os.getenv("MOVE_ONLY_PR_BODY", ""), exceptions)
+        return 1
+    return check(found, event, os.getenv("MOVE_ONLY_PR_BODY", ""), excepted)
 
 
 if __name__ == "__main__":
