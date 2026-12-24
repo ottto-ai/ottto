@@ -1079,29 +1079,11 @@ share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
 Skipping a forked agent's copied reply is a named exception. It can move
 tokens between keys and types, which by the line above raises the number,
-and the number was not raised: no row is counted two ways, and where numbers
-differ from the earlier build, the earlier build was the one that was wrong.
-Two things are pinned by tests. Every window is counted one way from start
-to end, and for the shapes the tests cover a day's totals by type are the
-same.
-
-Found, not proved: In a forked agent's window started after the update, an
-item's tokens can sit in another type column than the earlier build would
-have put them. For a copy that states its prompt size and holds only the
-call that launches the agent, that is up to the smaller of the two items
-plus the one token of a rounding tie, for each request with a cache boundary
-inside that reply; if the prompt shrinks to a point inside that reply, the
-difference stays until a later prompt shrinks further back or the next
-compaction. The two items are that call, made again in a reply of the agent,
-and another item beside it.
-
-Other shapes can differ too. This is what one reader found, not a proof that
-there are no others; in each of them the earlier build mixed the parent's
-reply into the agent's window, and the change removes that:
-
-- a copy with a prompt size of zero, no usage, or a usage that sums several calls;
-- a copied line that holds a Bash or Skill call, or text;
-- a reply of the agent without a model or without usage.
+and the number was not raised, because the copy's first line is either
+counted or skipped for the whole of a window, never both. A test pins that,
+and others pin that for the shapes they cover a day's totals by type are the
+same. Single rows can differ from the earlier build in forked agents'
+windows.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
