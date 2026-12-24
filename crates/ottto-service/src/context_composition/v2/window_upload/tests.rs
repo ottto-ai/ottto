@@ -1407,11 +1407,17 @@ struct Relay {
     compositions: Vec<Value>,
     status: u16,
     fail_after: Option<usize>,
+    /// The app is paused once this many posts went out.
+    pause_after: Option<usize>,
     interrupt_first: bool,
     finished: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Uploader for Relay {
+    fn source_on(&self) -> bool {
+        self.pause_after.is_none_or(|n| self.bodies.len() < n)
+    }
+
     fn window_hint(&mut self) -> Result<FetchedHint> {
         Ok(self.live.clone().map(FetchedHint::from).unwrap_or_default())
     }
@@ -1526,6 +1532,7 @@ impl Example {
             compositions: Vec::new(),
             status: 200,
             fail_after: None,
+            pause_after: None,
             interrupt_first: false,
             finished: None,
         };
@@ -2427,6 +2434,51 @@ fn older_hint_holds_future_days_through_real_upload() {
     e.relay.live = Some(hint("a", 13));
     e.pass(true);
     assert_eq!(e.relay.bodies[1]["units"][0]["day"], "1970-01-14");
+}
+
+/// [regress] The app is paused between two posts of a pass: the second is not
+/// sent and not counted as sent, the day already answered keeps its receipt,
+/// and the pass after Resume sends the rest whole.
+#[test]
+fn a_pause_between_two_posts_keeps_the_rest_owed() {
+    let mut e = Example::new(|r| {
+        let day = DaySums {
+            day: 11,
+            ..rows(11000, 56)
+        };
+        r.units.insert(11, (7, day));
+    });
+    e.relay.pause_after = Some(1);
+    let stats = e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert_eq!(stats.windows["paused"], 1);
+    let first = e.relay.bodies[0]["units"].as_array().unwrap().clone();
+    assert_eq!(stats.windows["pieces"], first.len());
+    assert_eq!(first[0]["day"], "1970-01-11");
+    let answered = |e: &Example| e.ack().windows.values().filter(|r| r.answered).count();
+    assert_eq!(answered(&e), 1);
+    assert!(e.index.owed_windows.contains(SCOPE));
+
+    // Still paused: nothing at all.
+    assert_eq!(e.run(false).windows["paused"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+
+    e.relay.pause_after = None;
+    e.run(false);
+    let rest: Vec<_> = e.relay.bodies[1..]
+        .iter()
+        .flat_map(|body| body["units"].as_array().unwrap())
+        .collect();
+    assert!(rest.len() > 1);
+    for (i, piece) in rest.iter().enumerate() {
+        assert_eq!(piece["day"], "1970-01-12");
+        assert_eq!(
+            (&piece["piece"], &piece["pieces"]),
+            (&json!(i), &json!(rest.len()))
+        );
+    }
+    assert_eq!(answered(&e), 2);
+    assert!(!e.index.owed_windows.contains(SCOPE));
 }
 
 #[test]

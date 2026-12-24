@@ -11,6 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- Pausing an app now also stops its context, footprint, MCP inventory and status uploads that are already running, before their next request. What was not sent goes after Resume.
 - Session-day counts identify listed browser and computer-use providers even with readable labels off.
 - Codex now splits shared context growth by token count where available. Measured totals stay the same.
 - Claude Code now uses estimated token weights for ToolSearch results and images (in tool results, pasted, or in queued prompts) when dividing shared context growth. Measured input totals and costs stay the same.

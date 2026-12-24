@@ -25,6 +25,8 @@ struct Pass {
     session_days: usize,
     /// Uploads fail.
     refuse: bool,
+    /// The app is paused once this many uploads went out.
+    pause_after: Option<usize>,
     /// Uploads tried, failed ones too.
     attempts: usize,
 }
@@ -42,6 +44,9 @@ impl Uploader for Pass {
     }
     fn binding_current(&self, _destination: &str) -> bool {
         self.signed_in.get() == self.credential
+    }
+    fn source_on(&self) -> bool {
+        self.pause_after.is_none_or(|n| self.sent.len() < n)
     }
     fn post_windows(&mut self, _body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         self.session_days += 1;
@@ -149,6 +154,7 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         sent: Vec::new(),
         session_days: 0,
         refuse: false,
+        pause_after: None,
         attempts: 0,
     }
 }
@@ -250,6 +256,40 @@ fn change_during_a_pass(source: Source) {
             "day {n}"
         );
     }
+    env.cleanup();
+}
+
+/// [regress] The app is paused between two folders of a pass: the second one is
+/// not sent, and the pass after Resume sends what it held, and only that.
+fn pause_during_a_pass(source: Source) {
+    let env = Env::new(&format!("send-check-pause-{}", source.label()));
+    let other = env.workspace.with_file_name("other");
+    fs::create_dir_all(&other).unwrap();
+    let other = other.to_string_lossy().into_owned();
+    write_records(
+        &transcript(&env, source, "first"),
+        &work(source, &env.cwd(), 0, BEFORE),
+    );
+    write_records(
+        &transcript(&env, source, "second"),
+        &work(source, &other, 0, AFTER),
+    );
+    let signed_in = Rc::new(Cell::new("a"));
+    let mut pass = pass_for("a", &signed_in);
+    pass.pause_after = Some(1);
+    run_pass(&env, source, 0, "device-a", &mut pass);
+    assert_eq!((pass.sent.len(), pass.attempts), (1, 1));
+    assert_eq!(pass.session_days, 0);
+    let named = |pass: &Pass| {
+        [BEFORE, AFTER].map(|word| pass.sent.iter().any(|sent| has(&sent.body, 0, word).1))
+    };
+    let before = named(&pass);
+    assert_ne!(before[0], before[1]);
+
+    let mut resumed = pass_for("a", &signed_in);
+    run_pass(&env, source, 0, "device-a", &mut resumed);
+    assert_eq!(resumed.sent.len(), 1);
+    assert_eq!(named(&resumed), before.map(|sent| !sent));
     env.cleanup();
 }
 
@@ -658,6 +698,16 @@ fn claude_sends_nothing_old_when_the_start_is_unclear() {
 #[test]
 fn codex_sends_nothing_old_when_the_start_is_unclear() {
     an_unclear_start_sends_nothing_old(Source::Codex);
+}
+
+#[test]
+fn claude_sends_nothing_after_a_pause() {
+    pause_during_a_pass(Source::Claude);
+}
+
+#[test]
+fn codex_sends_nothing_after_a_pause() {
+    pause_during_a_pass(Source::Codex);
 }
 
 #[test]

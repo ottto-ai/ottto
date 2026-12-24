@@ -26,6 +26,7 @@ pub(super) fn fetch_hint(
 pub(super) struct ClientUploader<'a> {
     pub(super) clock: &'a window_upload::PassClock,
     pub(super) state_dir: &'a Path,
+    pub(super) support_dir: &'a Path,
     pub(super) source: SnapshotSource,
     pub(super) device: Option<&'a ottto_core::LocalDeviceBinding>,
     pub(super) first: Option<Option<ActivityHintResponse>>,
@@ -39,6 +40,11 @@ impl Uploader for ClientUploader<'_> {
     }
     fn binding_current(&self, destination: &str) -> bool {
         window_upload::binding_current(self.device, destination)
+    }
+    fn source_on(&self) -> bool {
+        self.device.is_some_and(|device| {
+            crate::snapshot_sync::snapshot_source_on(device, self.support_dir, self.source)
+        })
     }
     fn window_hint(&mut self) -> Result<window_upload::FetchedHint> {
         let hint = match self.first.take() {

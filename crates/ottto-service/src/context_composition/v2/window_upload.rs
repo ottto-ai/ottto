@@ -2566,6 +2566,13 @@ pub(super) fn send(
             let bytes = serde_json::to_vec(&body).ok()?;
             #[cfg(test)]
             tests::body_prepared(run);
+            // Paused since the last post: this one and the rest stay owed, and
+            // the answers so far are saved below.
+            if !target.uploader.source_on() {
+                stats.count("paused", 1);
+                stop = true;
+                break;
+            }
             let Some(reply) = sender.admitted(run, source, target, |target| {
                 stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
                 stats.count("pieces", keys.len());
