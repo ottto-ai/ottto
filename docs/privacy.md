@@ -777,9 +777,9 @@ unchanged result at most weekly); setting
 When the Mac uploads a Claude Code context read while Readable labels is on, the
 Ottto server can send the names of the MCP tools in it, one list per MCP server, to
 Anthropic's token-count API, only to count their tokens. A list it has already
-counted is normally not sent again. Turning MCP inventory harvesting off does not
-stop this. Turning Readable labels off does, once the server has the change; a
-count already running can still finish.
+counted is normally not sent again. Turning Readable labels or MCP inventory
+harvesting off stops this once the server has the change; a count already running
+can still finish.
 
 Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
 from your Mac** is on, the server asks for it and the context read's local
