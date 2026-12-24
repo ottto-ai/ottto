@@ -72,11 +72,9 @@ impl Verdicts {
 /// Missing, corrupt or oversized state supplies no verdict. The reader bounds
 /// how long a fresh opening can wait before counting it as unmeasured.
 pub(crate) fn load(support: &Path, destination: &str, _now: i64) -> Verdicts {
-    let read = read(support);
-    let unreadable = read.is_err();
-    let mut verdicts = read.unwrap_or_default();
+    let mut verdicts =
+        read(support).unwrap_or_else(|_| Verdicts(BTreeMap::new(), String::new(), true));
     verdicts.1 = destination.to_string();
-    verdicts.2 = unreadable;
     verdicts
 }
 
@@ -167,7 +165,7 @@ pub(crate) fn record<'a>(
             .verdicts
             .0
             .retain(|_, e| e.at >= now - KEEP_SECONDS && e.at <= now);
-        if full && cache.verdicts.0.len() > MAX_SESSIONS / 2 {
+        if cache.verdicts.0.len() >= MAX_SESSIONS {
             evict_oldest(cache);
         }
         if full || cache.verdicts.0.len() != old_len {
@@ -242,17 +240,9 @@ fn evict_oldest(cache: &mut Cached) {
     eprintln!("ottto-service: composition_start_verdict dropped_oldest={dropped}");
 }
 
-/// A failed rewrite leaves the file as it was. Forget the cache, so the next
-/// batch reads the file again and memory cannot drift from it.
 fn compact(cache: &mut Cached, path: &Path, support: &Path) -> std::io::Result<()> {
-    let result = rewrite(cache, path, support);
-    if result.is_err() {
-        cache.support = PathBuf::new();
-    }
-    result
-}
-
-fn rewrite(cache: &mut Cached, path: &Path, support: &Path) -> std::io::Result<()> {
+    // Until a rewrite lands, the next batch must try it again before it appends.
+    cache.bytes = MAX_BYTES;
     let temp = path.with_extension("tmp");
     let mut file = BufWriter::new(File::create(&temp)?);
     for entry in cache.verdicts.0.values() {
@@ -409,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_rewrite_makes_the_writer_read_the_file_again() {
+    fn a_failed_rewrite_is_tried_again_before_the_next_row_is_added() {
         let support = crate::test_scratch::private_dir("verdict-rewrite-fails");
         let (now, current) = (1_790_000_000, "synthetic-destination");
         full(&support, now);
@@ -425,6 +415,35 @@ mod tests {
             saved.lookup("codex", "new", now),
             Some(StartVerdict::Measured)
         );
+        fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rewrite_keeps_the_rows_in_memory_over_a_torn_file() {
+        let support = crate::test_scratch::private_dir("verdict-rewrite-torn");
+        let path = support.join(FILE_NAME);
+        let entry = Entry {
+            key: "a".repeat(64),
+            measured: true,
+            at: 1,
+        };
+        let mut cache = Cached {
+            support: support.clone(),
+            day: 0,
+            verdicts: Verdicts(
+                BTreeMap::from([(entry.key.clone(), entry)]),
+                String::new(),
+                false,
+            ),
+            bytes: 0,
+        };
+        fs::write(&path, "torn").unwrap();
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(compact(&mut cache, &path, &support).is_err());
+        assert_eq!(cache.bytes, MAX_BYTES);
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        compact(&mut cache, &path, &support).unwrap();
+        assert_eq!(read(&support).unwrap().0.len(), 1);
         fs::remove_dir_all(support).unwrap();
     }
 
