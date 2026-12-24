@@ -74,9 +74,7 @@ impl PriorStamp {
 #[derive(Clone, Copy)]
 pub(crate) enum HeldReason {
     AuthorityUnboundRevision,
-    AuthorityCorrectionPending,
     AccountHoldUnrecorded,
-    NotRestorable,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -84,11 +82,7 @@ pub(crate) struct HeldReasons {
     #[serde(skip_serializing_if = "super::is_zero")]
     authority_unbound_revision: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
-    authority_correction_pending: u64,
-    #[serde(skip_serializing_if = "super::is_zero")]
     account_hold_unrecorded: u64,
-    #[serde(skip_serializing_if = "super::is_zero")]
-    not_restorable: u64,
 }
 impl HeldReasons {
     fn is_empty(&self) -> bool {
@@ -98,13 +92,9 @@ impl HeldReasons {
         self.authority_unbound_revision = self
             .authority_unbound_revision
             .saturating_add(other.authority_unbound_revision);
-        self.authority_correction_pending = self
-            .authority_correction_pending
-            .saturating_add(other.authority_correction_pending);
         self.account_hold_unrecorded = self
             .account_hold_unrecorded
             .saturating_add(other.account_hold_unrecorded);
-        self.not_restorable = self.not_restorable.saturating_add(other.not_restorable);
     }
 }
 pub(crate) fn held_reason(reason: HeldReason) {
@@ -112,22 +102,10 @@ pub(crate) fn held_reason(reason: HeldReason) {
         let reasons = &mut counts.claude_reread.held_reason;
         let counter = match reason {
             HeldReason::AuthorityUnboundRevision => &mut reasons.authority_unbound_revision,
-            HeldReason::AuthorityCorrectionPending => &mut reasons.authority_correction_pending,
             HeldReason::AccountHoldUnrecorded => &mut reasons.account_hold_unrecorded,
-            HeldReason::NotRestorable => &mut reasons.not_restorable,
         };
         *counter = counter.saturating_add(1);
     });
-}
-
-/// Why a family's locally reported usage evidence was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IgnoredVeto {
-    EvidenceGap,
-    InvalidRows,
-    DuplicateRows,
-    ClientMismatch,
-    MultiRootClaims,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -144,8 +122,6 @@ pub(crate) struct Rearm {
     pub(crate) restored_nonempty_sibling: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) sibling_exact_incidence_only: u64,
-    #[serde(skip_serializing_if = "super::is_zero")]
-    pub(crate) authority_normalization_cleared: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
     pub(crate) history_permitted_not_stamped_not_accepted: u64,
     #[serde(skip_serializing_if = "super::is_zero")]
@@ -166,7 +142,6 @@ impl Rearm {
             restored_empty_sibling,
             restored_nonempty_sibling,
             sibling_exact_incidence_only,
-            authority_normalization_cleared,
             history_permitted_not_stamped_not_accepted,
             history_permitted_not_stamped_telemetry_unread,
             history_permitted_not_stamped_held,
@@ -533,13 +508,6 @@ pub(crate) fn history_permitted_not_stamped(reason: NotStamped) {
         *n = n.saturating_add(1);
     });
 }
-pub(crate) fn authority_normalization(cleared: u64) {
-    update(|counts| {
-        let n = &mut counts.claude_reread.authority_normalization_cleared;
-        *n = n.saturating_add(cleared);
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,7 +620,7 @@ mod tests {
         assert!(!active());
     }
     #[test]
-    fn sparse_counts_saturate_and_page_cache_events_stay_sparse() {
+    fn page_cache_events_leave_reread_counts_absent() {
         assert_eq!(
             serde_json::to_value(Counts::default()).unwrap(),
             serde_json::json!({})
@@ -661,18 +629,12 @@ mod tests {
         desktop_inventory_restart();
         desktop_scoped_acquisition();
         cache_lifecycle::record(cache_lifecycle::Event::PrefixExcludedBody);
-        authority_normalization(u64::MAX);
-        authority_normalization(1);
         let counts = scope.finish();
-        assert_eq!(
-            counts.claude_reread.authority_normalization_cleared,
-            u64::MAX
-        );
         let value = serde_json::to_value(counts).unwrap();
         assert_eq!(
             value["retained_cache_page_events"],
             serde_json::json!({"prefix_excluded_bodies": 1})
         );
-        assert_eq!(value["claude_reread"].as_object().unwrap().len(), 1);
+        assert!(value.get("claude_reread").is_none());
     }
 }

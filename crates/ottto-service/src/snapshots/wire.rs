@@ -1232,14 +1232,18 @@ pub(crate) const POLICY_NEUTRAL_COMPONENTS: [&str; 4] = [
 pub const SNAPSHOT_MANIFEST_CONTRACT_VERSION: &str = "snapshot_manifest:v2";
 pub const SNAPSHOT_QUARANTINE_CONTRACT_VERSION: &str = "snapshot_quarantine:v1";
 pub const SNAPSHOT_QUARANTINE_RETRY_SECONDS: u64 = 6 * 60 * 60;
+#[cfg(test)]
 pub(super) const CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION: &str =
     "claude_usage_authority_quarantine:v1";
+#[cfg(test)]
 pub(super) const CLAUDE_USAGE_AUTHORITY_CORRECTION_CONTRACT_VERSION: &str =
     "claude_usage_authority_quarantine:v2";
+#[cfg(test)]
 pub(super) const CLAUDE_USAGE_AUTHORITY_RETRY_SECONDS: u64 = 6 * 60 * 60;
 /// One initial failed reconstruction plus three deterministic 6-12 hour
 /// retries. This gives transient sidecar lag three recovery windows while
 /// bounding an unchanged family's non-terminal lifetime to 18-36 hours.
+#[cfg(test)]
 pub(super) const MAX_CLAUDE_USAGE_AUTHORITY_FAILURES: u8 = 4;
 pub(super) const SNAPSHOT_ACCEPTED_LEDGER_VERSION: u8 = 2;
 pub(crate) const MAX_SNAPSHOT_RECONSTRUCTION_FAILURES: u8 = 4;

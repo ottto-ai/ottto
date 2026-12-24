@@ -39,7 +39,7 @@ pub(super) fn candidates(
     limit: usize,
 ) -> Result<Vec<Header>> {
     ensure!(limit <= PAGE_HEADERS, "state_v2_header_page_admission");
-    let mut stmt=conn.prepare_cached(&format!("SELECT {} FROM shared_values WHERE class='request_hash_set' AND lookup_hash=?1 AND id>?2 ORDER BY id LIMIT ?3",projection(Table::RequestSets)))?;
+    let mut stmt = conn.prepare_cached(&queries::sets_by_hash())?;
     let rows = stmt.query_map(params![commitment, after, limit as u64], |r| {
         header(Table::RequestSets, r)
     })?;
@@ -65,7 +65,13 @@ pub(super) fn adjust(tx: &mut Txn<'_>, key: &RowKey, delta: i64) -> Result<u64> 
             let RowKey::RequestSet(id) = key else {
                 bail!("state_v2_reference_kind")
             };
-            ensure!(tx.store.conn()?.execute("UPDATE shared_values SET ref_count=?1,row_checksum=?2 WHERE class='request_hash_set' AND id=?3",params![next,h.row_checksum.as_slice(),id])?==1,"state_v2_reference_missing");
+            ensure!(
+                tx.store.conn()?.execute(
+                    queries::SET_REFS,
+                    params![next, h.row_checksum.as_slice(), id]
+                )? == 1,
+                "state_v2_reference_missing"
+            );
         }
         Ok(next)
     })();

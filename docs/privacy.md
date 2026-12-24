@@ -605,11 +605,13 @@ and skill text never leave the Mac. The context-footprint opt-outs (including
 
 When requested, a Codex footprint also identifies the registered config folder,
 reports whether its fallback list includes CLAUDE.md and gives the byte sizes
-of CLAUDE.md, CLAUDE.local.md and .claude/CLAUDE.md at the project root. This
-uses file metadata only. Missing files count as zero bytes. The group is
-omitted without a parsed configuration or complete measurements. Only with
-Readable labels on can it include the home-relative config folder and the
-verified account and workspace hashes.
+of CLAUDE.md, CLAUDE.local.md, .claude/CLAUDE.md, AGENTS.md and
+AGENTS.override.md at the project root. This uses file metadata only.
+Missing files count as zero bytes. The group requires a parsed configuration
+and all three CLAUDE file sizes. If either AGENTS file cannot be measured,
+only the two AGENTS sizes are omitted. Only with Readable labels on can it
+include the home-relative config folder and the verified account and
+workspace hashes.
 
 MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
 and Readable labels are on, the daemon starts each enabled stdio
@@ -965,12 +967,31 @@ record at once. When another account starts on this Mac without its earlier
 history, the daily context composition upload sends that account only whole UTC
 days after the change. All-time totals of parts and files then cover at most the
 last 30 of those days, and no all-time tool list is sent; daily rows and sessions
-cover up to 92 of them. Each of these uploads first checks that this Mac's
+cover up to 92 of them. If the saved start of that account is later lost on this
+Mac, a folder this upload already looked at under it sends no daily context
+until the start can be read again or the account connects this Mac again; what
+it counted stays here. Each of these uploads first checks that this Mac's
 registration has not changed, and the account too while the session-day counter
 has a current account.
+The context footprint uploads follow the same day, read from the times the
+transcripts record: that account gets only folders Claude Code was used in, and
+Codex sessions started, on a whole UTC day after the change. A folder or session
+whose day is not known, or is later than the day the upload began on by this
+Mac's clock, is left out. Each of these uploads first checks that this Mac's
+registration has not changed, and the signed-in account too when this Mac can
+read the one it saved. The Claude Code memory inventory describes the memory
+folders as they are now, whatever day they were last used, with the repository a
+folder was last linked to when one is known. All of this rests on the start saved
+on this Mac when the account signed in: if that record is lost, the context
+footprint uploads treat the account as one that brought its history, and so does
+the daily context upload for a folder it had not yet looked at under the start.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
-collects again only after your account saves it.
+collects again only after your account saves it. The context, footprint, MCP
+inventory and app status uploads read the pause again right before each request:
+one already on its way finishes, and the rest is not sent. After Resume
+their next pass sends what is due then, as it is then. The context upload's
+report on its own run is dropped if the app is paused before it goes.
 
 **Forget installation** clears the installation identity and credentials, and
 deletes the fingerprints of MCP tool-name lists; all other collected local data

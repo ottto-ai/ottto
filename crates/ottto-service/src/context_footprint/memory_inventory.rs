@@ -15,7 +15,7 @@
 //! lifecycle generation ([`LIFECYCLE`]).
 
 mod scan;
-pub(crate) use scan::{checked_home_label, open_regular, volume_is_local};
+pub(crate) use scan::{checked_home_label, open_regular, plain_text, volume_is_local};
 mod scheduled_tasks;
 #[cfg(test)]
 mod tests;
@@ -207,13 +207,18 @@ impl std::fmt::Display for Outcome {
     }
 }
 
-/// The arm, called once per footprint harvest with a fresh hint.
-pub(super) fn harvest(pass: &Pass<'_>, projection: &CwdProjection) -> Outcome {
+/// The arm, called once per footprint harvest with a fresh hint. Only the
+/// working folders `account` takes link a store to a repository.
+pub(super) fn harvest(
+    pass: &Pass<'_>,
+    projection: &CwdProjection,
+    account: &super::PassAccount,
+) -> Outcome {
     let now = SystemTime::now();
     run(
         pass,
         || registered_roots(pass.home),
-        || projection.recent_cwds(now),
+        || projection.recent_cwds(now, |day| account.takes(day)),
         &verified_owners,
         now,
         Path::new(MANAGED_SETTINGS),

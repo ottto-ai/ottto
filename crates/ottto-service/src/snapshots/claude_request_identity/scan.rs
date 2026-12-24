@@ -47,8 +47,6 @@ pub(in crate::snapshots) struct Request<'r> {
 /// each straight into a bounded `Grouping`; no request is retained.
 pub(crate) struct RequestSink<'s, 'a> {
     evidence: &'s ScanEvidence<'a>,
-    /// Request-id hashes the reported rebuild excludes as another root's.
-    excluded: Option<&'s BTreeSet<String>>,
     root: String,
     desktop: bool,
     grouping: Grouping,
@@ -63,7 +61,6 @@ impl<'s, 'a> RequestSink<'s, 'a> {
     ) -> Option<Self> {
         Some(Self {
             evidence,
-            excluded: None,
             root: owner_root(item)?.to_string(),
             desktop: item
                 .origin
@@ -74,41 +71,9 @@ impl<'s, 'a> RequestSink<'s, 'a> {
         })
     }
 
-    /// The item's transcript requests (by request-id hash) the reported
-    /// rebuild excludes as another root's: a legacy fork's inherited prefix.
-    /// Each must be one of the item's distinct transcript requests, and none
-    /// may be admitted; they are never classified, so never tag or lend
-    /// their owner's evidence.
-    pub(crate) fn excluding(mut self, item: &SnapshotItem, excluded: &'s BTreeSet<String>) -> Self {
-        if !excluded.is_empty() {
-            let members = item
-                .claude_usage_request_ids
-                .iter()
-                .filter(|request_id| {
-                    excluded.contains(&format!(
-                        "{:x}",
-                        sha2::Sha256::digest(request_id.as_bytes())
-                    ))
-                })
-                .count();
-            self.grouping.excluded_requests = (members == excluded.len())
-                .then(|| u64::try_from(members).ok())
-                .flatten();
-            self.excluded = Some(excluded);
-        }
-        self
-    }
-
     pub(in crate::snapshots) fn add(&mut self, item: &SnapshotItem, request: Request<'_>) {
         let transcript_member = item.claude_usage_request_ids.contains(request.request_id);
-        if transcript_member != request.occurrence.is_some()
-            || self.excluded.is_some_and(|excluded| {
-                excluded.contains(&format!(
-                    "{:x}",
-                    sha2::Sha256::digest(request.request_id.as_bytes())
-                ))
-            })
-        {
+        if transcript_member != request.occurrence.is_some() {
             self.grouping.unowned_request = true;
         }
         let admitted = match request.occurrence {

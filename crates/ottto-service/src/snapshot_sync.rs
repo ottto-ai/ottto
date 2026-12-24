@@ -24,6 +24,7 @@ use self::lane::snapshot_destination_scoped_index_path;
 use self::lane::snapshot_index_path;
 pub(crate) use self::lane::snapshot_machine_id;
 pub(crate) use self::lane::snapshot_namespace_has_store;
+pub(crate) use self::lane::snapshot_source_on;
 use self::lane::snapshot_upload_context_fingerprint;
 pub(crate) use self::lane::snapshot_upload_destination_namespace;
 use self::lane::snapshot_upload_progress_path;
@@ -116,8 +117,6 @@ pub(crate) use self::finish::accept_account_release_for_test;
 pub(crate) use self::finish::accept_request_contributions_for_test;
 #[cfg(test)]
 pub(crate) use self::finish::ack_current_again_quarantines_for_test;
-#[cfg(test)]
-use self::finish::apply_backfill_cutoff_with_claude_corrections;
 use self::finish::cached_source_manifest;
 #[cfg(test)]
 pub(crate) use self::finish::checkpoint_account_release_for_test;
@@ -151,16 +150,10 @@ use self::finish::settle_completed_upload;
 #[cfg(test)]
 use self::finish::settle_index_after_upload;
 #[cfg(test)]
-use self::finish::settle_upload_corrections_after_selection;
-#[cfg(test)]
 use self::finish::upload_settled_without_account_holds;
 use self::finish::withdraw_source_manifest;
 #[cfg(test)]
-use self::finish::AccountHoldRelease;
-#[cfg(test)]
 use self::finish::LocalHoldSettlement;
-#[cfg(test)]
-use self::finish::SelectedSettlementInputs;
 #[cfg(test)]
 use self::finish::UploadIndexSettlement;
 use self::finish::PARTIAL_CHECKPOINT_FAILURES;

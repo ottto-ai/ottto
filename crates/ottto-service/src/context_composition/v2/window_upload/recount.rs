@@ -3,7 +3,7 @@
 use super::{
     ack_path, answers, batch, encode, first_read, heap, read_json, reserve, save_receipts, Answer,
     FirstRead, Gate, Index, Opened, Receipt, Record, Reply, Run, Sender, Source, SourceStats,
-    UploadAck, UploadTarget, POST_BYTES,
+    UploadAck, UploadTarget, CHARGE_HOLD_DAYS, POST_BYTES,
 };
 use crate::context_composition::v2::harvest::recount::NewCount;
 use crate::context_composition::v2::scope::{load_manifest, scope_path, shard_id};
@@ -82,6 +82,13 @@ pub(in crate::context_composition::v2) fn swapped(
 }
 
 impl Gate {
+    // The day a normal upload still holds back for an open reply's charge.
+    fn held_day(&self, record: &Record) -> Option<Day> {
+        record
+            .pending_day()
+            .filter(|&day| self.day(&record.destination).saturating_sub(day) <= CHARGE_HOLD_DAYS)
+    }
+
     pub(in crate::context_composition::v2) fn first(
         &self,
         metadata: &Metadata,
@@ -116,7 +123,7 @@ impl Gate {
     ) -> bool {
         let Some(posted) = repair else {
             return record.is_some_and(|r| {
-                self.pending_day(r).is_some()
+                self.held_day(r).is_some()
                     || r.units
                         .keys()
                         .next_back()
@@ -125,7 +132,7 @@ impl Gate {
         };
         let today = self.day(&self.current.destination);
         if record
-            .and_then(|r| self.pending_day(r))
+            .and_then(|r| self.held_day(r))
             .is_some_and(|day| day > today)
         {
             return true;
@@ -135,7 +142,7 @@ impl Gate {
                 r.units.keys().next_back().is_none_or(|&day| day <= posted)
                     && r.floor.saturating_sub(1) <= posted
                     && r.window.as_deref().is_none_or(|w| {
-                        !w.typed() || self.pending_day(r).is_some_and(|day| day <= posted)
+                        !w.typed() || self.held_day(r).is_some_and(|day| day <= posted)
                     })
             })
     }
@@ -395,6 +402,10 @@ impl Body {
         }
         let reply = sender
             .admitted(run, source, target, |target| {
+                if !target.uploader.source_on() {
+                    stats.count("paused", 1);
+                    return Err(());
+                }
                 reserve(&self.marker, self.wire, stats)?;
                 mark(stats)?;
                 Ok::<_, ()>(target.post_windows(&bytes, 1, self.units, n, stats))

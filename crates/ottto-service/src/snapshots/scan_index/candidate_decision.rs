@@ -41,28 +41,6 @@ impl ScanIndex {
             == CandidateDecision::Skip
     }
 
-    /// Whether an unindexed member's family holds an authority record (a held
-    /// body the committed index does not keep) whose gate would skip it as an
-    /// indexed member: its revision unchanged, its witness binding unmoved,
-    /// its retry not due and no correction owing it.
-    fn claude_unindexed_member_waits_for_authority(&self, candidate: &CandidateFile) -> bool {
-        let Some((root_session_id, member)) = claude_index_path_family_member(&candidate.path)
-        else {
-            return false;
-        };
-        self.claude_usage_authority_quarantine
-            .get(&root_session_id)
-            .is_some_and(|record| {
-                !record
-                    .proof_correction
-                    .as_ref()
-                    .is_some_and(|correction| correction.owed_member_ids.contains(&member))
-                    && self
-                        .claude_usage_authority_candidate_requires_family_reparse(candidate)
-                        .is_none()
-            })
-    }
-
     /// The candidate decision plus, for `Parse`, the first gate that selected
     /// the file. The reason is a count-only diagnostic; only the adoption
     /// page budget reads it. `body_witness_adoption: false` evaluates the
@@ -76,15 +54,6 @@ impl ScanIndex {
         body_witness_adoption: bool,
     ) -> (CandidateDecision, Option<CandidateParseReason>) {
         self.candidate_decision_refined(candidate, body_witness_adoption, &mut None)
-    }
-
-    /// The walk gate's projection: the gated decision without the
-    /// body-witness gate, which is in the walk gate's key.
-    pub(in crate::snapshots) fn candidate_walk_debt(
-        &self,
-        candidate: &CandidateFile,
-    ) -> (CandidateDecision, Option<CandidateParseReason>) {
-        self.candidate_decision_refined(candidate, false, &mut None)
     }
 
     /// The gated decision; `source_change` names the `SourceChanged` arm that
@@ -116,9 +85,7 @@ impl ScanIndex {
             );
         }
         let Some(entry) = self.files.get(&key) else {
-            if self.claude_unindexed_member_waits_for_authority(candidate)
-                || self.withheld_account_unchanged(&key, candidate)
-            {
+            if self.withheld_account_unchanged(&key, candidate) {
                 return (CandidateDecision::Skip, None);
             }
             return (
@@ -126,28 +93,6 @@ impl ScanIndex {
                 Some(CandidateParseReason::NewFile),
             );
         };
-        if let Some((root_session_id, member)) = claude_index_path_family_member(&candidate.path) {
-            if self
-                .claude_usage_authority_quarantine
-                .contains_key(&root_session_id)
-            {
-                if self
-                    .claude_usage_authority_candidate_requires_family_reparse(candidate)
-                    .is_some()
-                    || self
-                        .claude_usage_authority_quarantine
-                        .get(&root_session_id)
-                        .and_then(|record| record.proof_correction.as_ref())
-                        .is_some_and(|correction| correction.owed_member_ids.contains(&member))
-                {
-                    return (
-                        CandidateDecision::Parse,
-                        Some(CandidateParseReason::AuthorityQuarantine),
-                    );
-                }
-                return (CandidateDecision::Skip, None);
-            }
-        }
         let withheld_unchanged = !entry.source_file_fingerprint.is_empty()
             && self.withheld_account_unchanged(&key, candidate);
         // A committed ownership change selects one finished copy read.
@@ -329,98 +274,6 @@ impl ScanIndex {
         } else {
             (CandidateDecision::Skip, None)
         }
-    }
-
-    /// This file is a family member an owed proof correction names.
-    pub(in crate::snapshots) fn claude_authority_correction_owed(&self, path: &Path) -> bool {
-        claude_index_path_family_member(path).is_some_and(|(root, member)| {
-            self.claude_usage_authority_quarantine
-                .get(&root)
-                .and_then(|record| record.proof_correction.as_ref())
-                .is_some_and(|correction| correction.owed_member_ids.contains(&member))
-        })
-    }
-
-    /// This member is selected only because its family owes
-    /// a proof correction (no witness change and no due retry).
-    pub(in crate::snapshots) fn claude_authority_correction_only(
-        &self,
-        candidate: &CandidateFile,
-    ) -> bool {
-        self.claude_authority_correction_owed(&candidate.path)
-            && self
-                .claude_usage_authority_candidate_requires_family_reparse(candidate)
-                .is_none()
-    }
-
-    /// Whether an owed proof correction still blocks a fully
-    /// settled upload, and how many owed members wait for the history gate
-    /// instead. A member whose indexed file still owes the history upgrade is
-    /// held by the gate: its correction settles once the gate permits it, so
-    /// it is deferred (disclosed), not blocking. A member with no indexed file
-    /// blocks.
-    pub(crate) fn claude_authority_proof_correction_blocking(&self) -> (bool, usize) {
-        let owed = self
-            .claude_usage_authority_quarantine
-            .values()
-            .filter_map(|record| record.proof_correction.as_ref())
-            .map(|correction| correction.owed_member_ids.len())
-            .sum::<usize>();
-        if owed == 0 {
-            return (false, 0);
-        }
-        // By family member identity, not source fingerprint: a re-armed
-        // entry keeps its member path with a cleared fingerprint.
-        let mut found = 0;
-        let mut deferred = 0;
-        for key in self.files.keys() {
-            let Some((root, member)) = claude_index_path_family_member(Path::new(key)) else {
-                continue;
-            };
-            let owes = self
-                .claude_usage_authority_quarantine
-                .get(&root)
-                .and_then(|record| record.proof_correction.as_ref())
-                .is_some_and(|correction| correction.owed_member_ids.contains(&member));
-            if owes {
-                found += 1;
-                if self.effective_upload_body_witness_revision_requires_adoption(key) {
-                    deferred += 1;
-                }
-            }
-        }
-        (found < owed || deferred < found, deferred)
-    }
-
-    pub(in crate::snapshots) fn claude_usage_authority_candidate_requires_family_reparse(
-        &self,
-        candidate: &CandidateFile,
-    ) -> Option<String> {
-        let (root_session_id, source_session_id) =
-            claude_index_path_family_member(&candidate.path)?;
-        let record = self
-            .claude_usage_authority_quarantine
-            .get(&root_session_id)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or_default();
-        let witness_matches = self
-            .claude_usage_family_witnesses
-            .get(&root_session_id)
-            .is_some_and(|witness| {
-                claude_usage_family_witness_fingerprint(witness)
-                    == record.proven_witness_fingerprint
-            });
-        let revision_matches = record
-            .member_source_file_fingerprints
-            .get(&source_session_id)
-            == Some(&candidate.source_file_fingerprint);
-        let retry_due = record.disposition
-            == ClaudeUsageAuthorityQuarantineDisposition::RetryPending
-            && record.retry_after_unix_seconds <= now
-            || claude_terminal_predates_e2(record);
-        (!witness_matches || !revision_matches || retry_due).then_some(root_session_id)
     }
 
     pub(in crate::snapshots) fn last_snapshot_fingerprint(

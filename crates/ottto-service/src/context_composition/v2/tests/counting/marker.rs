@@ -9,9 +9,15 @@ const KEY: &str = "session.jsonl";
 struct Receiver {
     posts: Vec<Vec<Value>>,
     lose_reply: bool,
+    typed_at: Option<OffsetDateTime>,
 }
 
 impl Receiver {
+    fn typed_pass(&mut self, env: &Env, now: OffsetDateTime) -> SourceStats {
+        self.typed_at = Some(now);
+        env.run(SOURCE, now, Some(self))
+    }
+
     fn unit(&self, i: usize) -> &Value {
         assert_eq!(self.posts[i].len(), 1);
         &self.posts[i][0]
@@ -35,6 +41,9 @@ impl Receiver {
 
 impl Uploader for Receiver {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
+        if let Some(at) = self.typed_at {
+            return Ok(window_upload::tests::typed_hint(at));
+        }
         enabled().window_hint()
     }
     fn upload(&mut self, _: &Value) -> anyhow::Result<UploadReceipt> {
@@ -42,6 +51,7 @@ impl Uploader for Receiver {
     }
     fn post_windows(&mut self, bytes: &[u8], _attempts: u32) -> anyhow::Result<Reply> {
         let body: Value = serde_json::from_slice(bytes)?;
+        let body = window_upload::tests::decode_columns(&body);
         let units = body["units"].as_array().unwrap();
         self.posts.push(units.clone());
         if std::mem::take(&mut self.lose_reply) {
@@ -306,6 +316,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     fs::create_dir(&path).unwrap();
     let first = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(first.windows["marker_ack_failed"], 1);
+    assert_eq!(first.uploads_start_lost, None, "a receipt it cannot read");
     assert_eq!(first.files_read, 1);
     assert!(!marker(&env).exists());
     assert!(receiver.posts.is_empty());
@@ -314,6 +325,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     assert!(index.initializing_windows.contains(&id));
     let blocked = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(blocked.windows["marker_ack_failed"], 1);
+    assert_eq!(blocked.uploads_start_lost, None);
     assert_eq!(blocked.pins_rebuilt, 0);
     assert!(receiver.posts.is_empty());
 
@@ -321,6 +333,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     saved.save(&path).unwrap();
     let retry = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(retry.files_read, 0);
+    assert_eq!(retry.uploads_start_lost, Some(0));
     assert_eq!(retry.windows["markers_created"], 1);
     assert_eq!(receiver.unit(0)["requests"], 1);
     env.run(SOURCE, now, Some(&mut receiver));
@@ -347,6 +360,7 @@ fn scope_entry_error_reads_new_files_in_known_folders_and_counts_uncertain_ones(
     let later = now + time::Duration::seconds(30);
     let partial = env.run(SOURCE, later, Some(&mut receiver));
     assert_eq!(partial.scan_errors, 1);
+    assert_eq!(partial.uploads_start_lost, None, "a folder may be missing");
     assert_eq!(partial.files_read, 2);
     assert_eq!(partial.windows["files_deferred"], 1);
     assert_eq!(receiver.requests(), 3);
@@ -358,6 +372,7 @@ fn scope_entry_error_reads_new_files_in_known_folders_and_counts_uncertain_ones(
 
     let retry = env.run(SOURCE, later, Some(&mut receiver));
     assert_eq!(retry.files_read, 1);
+    assert_eq!(retry.uploads_start_lost, Some(0));
     assert_eq!(receiver.requests(), 4);
     assert_eq!(
         read_index(&env.state, SOURCE).last_scan_started,
@@ -397,6 +412,233 @@ fn upload_cpu_includes_the_final_receipt_once() {
     env.cleanup();
 }
 
+fn neighbour(env: &Env) -> PathBuf {
+    let name = (0..10000)
+        .map(|n| format!("neighbour-{n}.jsonl"))
+        .find(|name| scope::shard_id(name) == scope::shard_id(KEY))
+        .unwrap();
+    env.root.join("p").join(name)
+}
+
+fn unfinished_reply(name: &str) -> (Env, Receiver, OffsetDateTime, PathBuf) {
+    let (env, receiver, _, path) = setup_scope(name, false);
+    // Put both requests after file birth and beyond the opening verdict wait.
+    let birth = checkpoint::born_secs(&fs::metadata(&path).unwrap()).unwrap();
+    let now = OffsetDateTime::from_unix_timestamp(birth)
+        .unwrap()
+        .replace_time(time::Time::MIDNIGHT)
+        + time::Duration::hours(32);
+    let day = now.date();
+    let lines = [
+        json!({"type":"assistant","uuid":"a","sessionId":"s1","cwd":env.cwd(),
+            "timestamp":ts(day,1),"requestId":"r1",
+            "message":{"id":"m1","model":"claude-haiku-4-5","stop_reason":"end_turn",
+                "content":[{"type":"text","text":"ok"}],
+                "usage":{"input_tokens":100,"output_tokens":5}}}),
+        json!({"type":"assistant","uuid":"b","sessionId":"s1","cwd":env.cwd(),
+            "timestamp":ts(day,2),"requestId":"r2",
+            "message":{"id":"m2","model":"claude-haiku-4-5",
+                "content":[{"type":"thinking","thinking":"..."}],
+                "usage":{"cache_read_input_tokens":100,"cache_creation_input_tokens":7,
+                    "cache_creation":{"ephemeral_1h_input_tokens":5,"ephemeral_5m_input_tokens":2},
+                    "input_tokens":3,"output_tokens":11}}}),
+        json!({"type":"user","uuid":"c","sessionId":"s1","cwd":env.cwd(),
+            "timestamp":ts(day,3),"message":{"content":"continue"}}),
+    ];
+    write_records(&path, &lines);
+    (env, receiver, now, path)
+}
+
+fn touch(path: &Path, at: OffsetDateTime) {
+    File::open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(at.unix_timestamp() as u64))
+        .unwrap();
+}
+
+fn totals(unit: &Value) -> [u64; 5] {
+    let mut sums = [0; 5];
+    for row in unit["rows"].as_array().unwrap() {
+        assert_eq!(row.as_array().unwrap().len(), 22);
+        for (i, sum) in sums.iter_mut().enumerate() {
+            *sum += row[17 + i].as_u64().unwrap();
+        }
+    }
+    sums
+}
+
+#[test]
+fn isolated_unfinished_reply_settles_without_a_neighbour() {
+    for recent in [false, true] {
+        let (env, mut receiver, now, path) = unfinished_reply("isolated-reply");
+        receiver.typed_pass(&env, now);
+        let held = now + time::Duration::days(2);
+        if recent {
+            touch(&path, held);
+        }
+        receiver.typed_pass(&env, held);
+        assert!(receiver.posts.is_empty());
+        let before = record(&env, KEY);
+        assert!(before["window"]["charge"].is_object());
+        let due = now + time::Duration::days(3);
+        checkpoint::TRANSCRIPT_BYTES.set(0);
+        let stats = receiver.typed_pass(&env, due);
+        assert_eq!(checkpoint::TRANSCRIPT_BYTES.get(), 0);
+        assert_eq!(stats.files_read, 0);
+        assert!(!stats.windows.contains_key("charge_left_waiting"));
+        let unit = receiver.unit(0);
+        assert_eq!(unit["day"], now.date().to_string());
+        assert_eq!(unit["generation"], before["generation"]);
+        assert_eq!(unit["requests"], 2);
+        assert_eq!(totals(unit), [100, 5, 2, 103, 16]);
+        let scope = env.scope(SOURCE);
+        let cp = &scope.files[KEY];
+        assert!(cp.cold.is_none());
+        assert!(cp.parse.counts[0]
+            .window
+            .as_ref()
+            .unwrap()
+            .current_reply_settled());
+        assert!(!read_index(&env.state, SOURCE)
+            .owed_windows
+            .contains(&scope.scope_id));
+        receiver.typed_pass(&env, due);
+
+        // Even a larger final usage for this reply cannot reopen its charge.
+        append_records(
+            &path,
+            &[json!({"type":"assistant","uuid":"d","sessionId":"s1",
+            "timestamp":ts(now.date(),4),"requestId":"r2",
+            "message":{"id":"m2","model":"claude-haiku-4-5","stop_reason":"end_turn",
+                "usage":{"cache_read_input_tokens":100,"cache_creation_input_tokens":7,
+                    "cache_creation":{"ephemeral_1h_input_tokens":5,"ephemeral_5m_input_tokens":2},
+                    "input_tokens":3,"output_tokens":17}}})],
+        );
+        assert_eq!(receiver.typed_pass(&env, due).files_read, 1);
+        assert!(record(&env, KEY)["window"]["charge"].is_null());
+        assert_eq!(receiver.posts.len(), 1);
+        env.cleanup();
+    }
+}
+
+#[test]
+fn neighbour_and_expiry_send_the_day_once() {
+    for recent in [false, true] {
+        let (env, mut receiver, now, path) = unfinished_reply("neighbour-reply");
+        let other = neighbour(&env);
+        let events = as_session(turn(&env.cwd(), now.date(), 8), "other");
+        write_records(&other, &events[..1]);
+        receiver.typed_pass(&env, now);
+        let generation = record(&env, KEY)["generation"].clone();
+        if recent {
+            let held = now + time::Duration::days(2);
+            touch(&path, held);
+            receiver.typed_pass(&env, held);
+        }
+        append_records(&other, &events[1..]);
+        let due = now + time::Duration::days(3);
+        let stats = receiver.typed_pass(&env, due);
+        assert_eq!(stats.files_read, 1);
+        assert_eq!(stats.bytes_new, body(&events[1..]).len() as u64);
+        assert_eq!(env.scope(SOURCE).files[KEY].cold.is_some(), !recent);
+        receiver.typed_pass(&env, due);
+        let mut target = receiver
+            .posts
+            .iter()
+            .flatten()
+            .filter(|u| u["generation"] == generation);
+        let unit = target.next().unwrap();
+        assert_eq!(unit["day"], now.date().to_string());
+        assert_eq!(totals(unit), [100, 5, 2, 103, 16]);
+        assert!(target.next().is_none());
+        env.cleanup();
+    }
+}
+
+#[test]
+fn a_neighbour_settles_a_quarantined_file_and_lets_it_go_cold() {
+    let (env, mut receiver, now, path) = unfinished_reply("quarantined-reply");
+    let other = neighbour(&env);
+    let events = as_session(turn(&env.cwd(), now.date(), 8), "other");
+    write_records(&other, &events[..1]);
+    receiver.typed_pass(&env, now);
+    let generation = record(&env, KEY)["generation"].clone();
+    append_records(&path, &[json!({"type":"progress"})]);
+    harvest::tests::set_fail_read(Some(&path));
+    receiver.typed_pass(&env, now + time::Duration::days(1));
+    let failed = receiver.typed_pass(&env, now + time::Duration::days(2));
+    harvest::tests::set_fail_read(None);
+    assert_eq!(failed.quarantined, 1);
+    assert!(record(&env, KEY)["window"]["charge"].is_object());
+    assert!(receiver.posts.is_empty());
+
+    append_records(&other, &events[1..]);
+    let stats = receiver.typed_pass(&env, now + time::Duration::days(3));
+    assert_eq!(stats.files_read, 1);
+    assert!(read_index(&env.state, SOURCE).files[KEY].quarantined);
+    assert!(env.scope(SOURCE).files[KEY].cold.is_some());
+    let mut target = receiver
+        .posts
+        .iter()
+        .flatten()
+        .filter(|u| u["generation"] == generation);
+    assert_eq!(totals(target.next().unwrap()), [100, 5, 2, 103, 16]);
+    assert!(target.next().is_none());
+    env.cleanup();
+}
+
+#[test]
+fn a_day_not_safe_to_settle_goes_out_as_before() {
+    enum Read {
+        Touch,
+        Repair,
+        Failed,
+    }
+    for read in [Read::Touch, Read::Repair, Read::Failed] {
+        let (env, mut receiver, now, path) = unfinished_reply("busy-reply");
+        receiver.typed_pass(&env, now);
+        let due = now + time::Duration::days(3);
+        let stats = match read {
+            Read::Repair => {
+                write_records(&path, &[json!({"type":"progress"})]);
+                receiver.typed_at = Some(due);
+                let stats = env.run_with(
+                    SOURCE,
+                    due,
+                    Some(&mut receiver),
+                    0,
+                    &mut FolderResolver::default(),
+                );
+                assert!(read_index(&env.state, SOURCE).files[KEY].waiting);
+                stats
+            }
+            Read::Touch => {
+                touch(&path, due);
+                let stats = receiver.typed_pass(&env, due);
+                assert_eq!(stats.files_read, 1);
+                stats
+            }
+            Read::Failed => {
+                // The old checkpoint is cold enough for harvest to settle it.
+                append_records(&path, &[json!({"type":"progress"})]);
+                harvest::tests::set_fail_read(Some(&path));
+                let stats = receiver.typed_pass(&env, due);
+                harvest::tests::set_fail_read(None);
+                assert_eq!(stats.files_failed, 1);
+                stats
+            }
+        };
+        assert_eq!(stats.windows["charge_left_waiting"], 1);
+        assert!(stats
+            .session_days(SOURCE)
+            .contains("\"charge_left_waiting\": 1"));
+        assert_eq!(totals(receiver.unit(0)), [0, 0, 0, 100, 5]);
+        assert!(record(&env, KEY)["window"]["charge"].is_object());
+        assert_eq!(receiver.posts.len(), 1);
+        env.cleanup();
+    }
+}
+
 #[test]
 fn unmeasured_reply_stays_in_its_day_through_same_shard_cold_close() {
     let (env, mut receiver, now, path) = setup("pending");
@@ -414,12 +656,8 @@ fn unmeasured_reply_stays_in_its_day_through_same_shard_cold_close() {
     let g = receiver.unit(0)["generation"].clone();
     assert_eq!(receiver.unit(0)["unmeasured_requests"], 0);
     let later = now + time::Duration::days(4);
-    let other = (0..10000)
-        .map(|n| format!("neighbour-{n}.jsonl"))
-        .find(|name| scope::shard_id(name) == scope::shard_id(KEY))
-        .unwrap();
     write_records(
-        &env.root.join("p").join(other),
+        &neighbour(&env),
         &as_session(turn(&env.cwd(), later.date(), 4), "other"),
     );
     env.run(SOURCE, later, Some(&mut receiver));

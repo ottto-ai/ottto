@@ -274,7 +274,10 @@ pub(super) fn run_source_inner(
 ) -> SourceStats {
     let started = Instant::now();
     let cpu_started = thread_cpu_micros();
-    let mut stats = SourceStats::default();
+    let mut stats = SourceStats {
+        upload_start: target.as_ref().and_then(|target| target.start),
+        ..Default::default()
+    };
     let today = day_of(run.now.date());
     let window = Window::ending(today);
     let now_secs = run.now.unix_timestamp();
@@ -843,6 +846,8 @@ pub(super) fn run_source_inner(
     let mut names = GitRootCache::v2();
     let mut uploaded = BTreeSet::new();
     let mut handed = Handed::default();
+    // Discovery includes unsuccessful and deferred reads as well as committed ones.
+    let busy = |key: &str| present.contains_key(key);
     for (_, scope_id) in order {
         if stats.cut {
             break;
@@ -856,6 +861,7 @@ pub(super) fn run_source_inner(
             source,
             &scope_id,
             items,
+            &present,
             &mut index,
             window,
             &mut names,
@@ -900,9 +906,13 @@ pub(super) fn run_source_inner(
     }
 
     if let Some(target) = target.as_mut() {
-        upload_other_scopes(
+        let looked = upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
+        if looked && !incomplete && !stats.receipt_unread {
+            let waiting = stats.windows.get("uploads_start_lost").copied();
+            stats.uploads_start_lost = Some(waiting.unwrap_or(0) as u64);
+        }
         let upload_clock = || {
             #[cfg(test)]
             if let Some(t) = window_upload::tests::marker::UPLOAD_CLOCK.get() {
@@ -915,6 +925,7 @@ pub(super) fn run_source_inner(
             run,
             source,
             &mut index,
+            &busy,
             target,
             &mut handed,
             &mut stats,
@@ -939,12 +950,16 @@ pub(super) fn run_source_inner(
 /// Failed reads in a row that quarantine a file.
 const QUARANTINE_AFTER: u8 = 2;
 
-#[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scope work and shared pass state"
+)]
 fn process_scope(
     run: &mut Run,
     source: Source,
     scope_id: &str,
     mut items: Vec<Work>,
+    present: &BTreeMap<String, Found>,
     index: &mut Index,
     window: Window,
     names: &mut GitRootCache,
@@ -1056,6 +1071,7 @@ fn process_scope(
                 .then_with(|| a.found.path.cmp(&b.found.path))
         });
         let mut read_files: Vec<(String, Checkpoint)> = Vec::new();
+        let mut failed_reads = BTreeSet::new();
         for mut item in items {
             if Instant::now() >= run.deadline {
                 stats.cut = true;
@@ -1090,8 +1106,13 @@ fn process_scope(
                     }
                 }
                 // A missed optional prefix must never quarantine the file.
-                Ok(None) | Err(ReadFailed) if item.found.history.is_some() => {
+                Ok(None | Some(Outcome::OpenFailed)) | Err(ReadFailed)
+                    if item.found.history.is_some() =>
+                {
                     stats.count("history_files_skipped", 1);
+                }
+                Ok(Some(Outcome::OpenFailed)) => {
+                    failed_reads.insert(item.key);
                 }
                 Ok(None) => {}
                 Err(ReadFailed) => {
@@ -1105,6 +1126,7 @@ fn process_scope(
                             stats.quarantined += 1;
                         }
                     }
+                    failed_reads.insert(item.key);
                 }
             }
         }
@@ -1144,9 +1166,28 @@ fn process_scope(
                     .gate
                     .clear(&mut checkpoint.parse.counts, receipts, caught_up);
             }
+            let can_settle = || {
+                if pin.restart_at_end || failed_reads.contains(key) {
+                    return false;
+                }
+                // Once quarantined, no more lines will be read from this file.
+                pin.quarantined
+                    || (checkpoint.offset == checkpoint.size
+                        && pin.start == pin.size
+                        && present
+                            .get(key)
+                            .is_none_or(|file| file.size <= checkpoint.offset))
+            };
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
+                && (checkpoint
+                    .parse
+                    .counts
+                    .last()
+                    .and_then(window_upload::Record::pending_day)
+                    .is_none()
+                    || can_settle())
                 && checkpoint.compact_idle(generation, run.now.unix_timestamp())
             {
                 compacted += 1;
@@ -1310,6 +1351,7 @@ fn scope_quarantine_marker(state_dir: &Path, source: Source, scope_id: &str) -> 
 enum Outcome {
     Read(Box<Checkpoint>),
     Waiting,
+    OpenFailed,
 }
 
 /// A read failed: nothing it read counts, and the file keeps its last
@@ -1426,7 +1468,7 @@ fn read_file(
         .and_then(|file| Ok((file.metadata()?, file.try_clone()?, file)));
     let Ok((metadata, reader_file, file)) = opened else {
         stats.scan_errors += 1;
-        return Ok(None);
+        return Ok(Some(Outcome::OpenFailed));
     };
     let size = metadata.len();
     let identity = file_identity(&metadata);
@@ -1746,12 +1788,20 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
         UploadOutcome::Unchanged => stats.upload_unchanged += 1,
         UploadOutcome::Failed => stats.upload_failed += 1,
     }
+    if result.start_lost {
+        stats.count("uploads_start_lost", 1);
+    }
+    stats.receipt_unread |= result.receipt_unread;
+    // Only a start whose first day has come leaves a folder out this way: before
+    // that day, and with an unclear start, no folder is looked at.
+    stats.upload_left_no_day += u64::from(result.left_no_day);
     stats.upload_dropped_non_v2 += result.dropped_non_v2;
     stats.upload_dropped_unsafe += result.dropped_unsafe;
 }
 
 /// Scopes not read in this run: retry an unacknowledged change, or refresh
 /// a week-old upload. A scope no pin named for `KEEP_DAYS` is left alone.
+/// Whether the scopes were looked at: not before the start's first day.
 fn upload_other_scopes(
     run: &Run,
     source: Source,
@@ -1760,9 +1810,9 @@ fn upload_other_scopes(
     target: &mut UploadTarget,
     window: Window,
     stats: &mut SourceStats,
-) {
+) -> bool {
     if target.start.is_some_and(|first| first > window.today) {
-        return;
+        return false;
     }
     for (scope_id, generation) in index.scope_generations.clone() {
         let scope_id = &scope_id;
@@ -1773,10 +1823,15 @@ fn upload_other_scopes(
             continue;
         }
         let ack_path = super::upload::ack_path(&run.state_dir, source, scope_id);
-        let ack = read_json::<super::upload::UploadAck>(&ack_path)
-            .ok()
-            .flatten()
-            .filter(|ack| ack.destination == target.receipt_key());
+        let saved = read_json::<super::upload::UploadAck>(&ack_path);
+        let unread = saved.is_err();
+        let saved = saved.ok().flatten();
+        if target.start_lost(saved.as_ref()) {
+            // Not loaded: it waits for a new sign-in.
+            stats.count("uploads_start_lost", 1);
+            continue;
+        }
+        let ack = saved.filter(|ack| ack.destination == target.receipt_key());
         let due = ack.as_ref().map_or(true, |ack| {
             ack.generation < generation
                 || ack.upload_shape_changed(target)
@@ -1792,6 +1847,8 @@ fn upload_other_scopes(
         let mut scope = match loaded {
             Ok(Some(scope)) => scope,
             _ => {
+                // No upload reads the receipts again, so this says it.
+                stats.receipt_unread |= unread;
                 stats.bad_state += 1;
                 quarantine_scope(run, source, scope_id, &path, index, window.today, stats);
                 continue;
@@ -1812,4 +1869,5 @@ fn upload_other_scopes(
         );
         count_upload(source, result, stats);
     }
+    true
 }

@@ -350,6 +350,8 @@ impl Pass<'_, '_> {
                     self.run,
                     self.source,
                     index,
+                    // Nothing is being read here; a settled file is still checked against its pin.
+                    &|_| false,
                     target,
                     &mut Handed::default(),
                     &mut report.stats,

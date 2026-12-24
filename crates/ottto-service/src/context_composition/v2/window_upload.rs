@@ -1107,7 +1107,7 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
         End::Close => w.close(),
     }
     // A pass counts the bytes read with a window, even without new sums.
-    // An idle visit only changes the checkpoint when it drains new credit.
+    // An idle visit reports only new credit. A consumed charge also needs saving.
     let mut changed = !matches!(end, End::Settle);
     for mut sums in w.drain() {
         sums.day = sums.day.max(r.floor);
@@ -1195,6 +1195,32 @@ impl Record {
             self.starts.hide_names();
             self.withheld = true;
         }
+    }
+
+    pub(super) fn pending_day(&self) -> Option<i32> {
+        self.window
+            .as_deref()
+            .and_then(Window::unsettled_reply_day)
+            .map(|day| day.max(self.floor))
+    }
+
+    fn due_to_settle(&self, sender: &Sender<'_>, prior: &BTreeMap<String, Receipt>) -> bool {
+        let gate = sender.gate;
+        if !gate.by_column() || self.destination != gate.current.destination {
+            return false;
+        }
+        let Some(day) = self.pending_day() else {
+            return false;
+        };
+        let Some((revision, sums)) = self.units.get(&day) else {
+            return false;
+        };
+        gate.day(&self.destination).saturating_sub(day) > CHARGE_HOLD_DAYS
+            && sums.counted_by_type()
+            && (1..=i64::MAX as u64).contains(revision)
+            && prior
+                .get(&format!("{}/{}/{day}", self.destination, self.generation))
+                .is_none_or(|a| a.owed(*revision, sender.build, true))
     }
 
     pub(super) fn changed(&self, generation: u64) -> bool {
@@ -1504,6 +1530,8 @@ pub(super) struct Receipt {
     by_column: bool,
     #[serde(skip)]
     claude: bool,
+    #[serde(skip)]
+    charge_left_waiting: bool,
     // Detect a legacy cache without retaining its pieces.
     #[serde(default, rename = "frozen", skip_serializing)]
     legacy: Option<serde::de::IgnoredAny>,
@@ -1545,17 +1573,6 @@ impl Gate {
 
     fn by_column(&self) -> bool {
         self.fresh_hint && self.current.token_types
-    }
-
-    // Hold the whole pending charge through the next two server days.
-    // A later settlement can still send a revised day.
-    pub(super) fn pending_day(&self, record: &Record) -> Option<i32> {
-        record
-            .window
-            .as_deref()
-            .and_then(Window::unsettled_reply_day)
-            .map(|day| day.max(record.floor))
-            .filter(|&day| self.day(&record.destination).saturating_sub(day) <= 2)
     }
 
     fn mask_stamp(&self) -> MaskStamp {
@@ -1657,6 +1674,7 @@ const PIECE_ROWS: usize = 5000;
 const PIECE_BYTES: usize = 640 * 1024;
 const POST_BYTES: usize = 512_000;
 const POST_UNITS: usize = 2_000;
+const CHARGE_HOLD_DAYS: i32 = 2;
 // A unit answered `not_applied` this many times in a row is not sent again by this build.
 const NOT_APPLIED_SENDS: u8 = 3;
 
@@ -1694,16 +1712,23 @@ pub(super) enum Reply {
     Answers(Vec<String>),
 }
 
-pub(super) fn post(api: &SnapshotApiClient, token: &str, body: &[u8], limit: u32) -> Result<Reply> {
+/// `may_retry` is read before a second try: a pause ends the post there.
+pub(super) fn post(
+    client: &SnapshotApiClient,
+    token: &str,
+    body: &[u8],
+    limit: u32,
+    may_retry: &dyn Fn() -> bool,
+) -> Result<Reply> {
     let encoded = gzip(body).ok_or_else(|| anyhow!("window compression failed"))?;
     let mut attempts = 0;
     let sent = loop {
         attempts += 1;
-        let request = api.session_day_post(token);
+        let request = client.session_day_post(token);
         #[cfg(test)]
         tests::before_transport(attempts);
         let sent = relay_sent(token, request.send_bytes(&encoded));
-        if attempts >= limit || !matches!(sent, Err(ureq::Error::Transport(_))) {
+        if attempts >= limit || !matches!(sent, Err(ureq::Error::Transport(_))) || !may_retry() {
             break sent;
         }
     };
@@ -1753,7 +1778,7 @@ impl Receipt {
         // Only Codex measures starts. Even an empty result reports that
         // measurement, unless the table is too long for the first piece.
         if self.by_column
-            && s.counted_by_type()
+            && s.sends_types()
             && !self.claude
             && let Ok(pieces) = self.pieces_of(r, s, key, info, Some(&r.starts))
         {
@@ -1839,7 +1864,7 @@ impl Receipt {
             };
         }
         if self.by_column
-            && s.counted_by_type()
+            && s.sends_types()
             && !rows.is_empty()
             && let Some(wakes) = &s.wake_ups
         {
@@ -2017,6 +2042,12 @@ impl SourceStats {
                 self.lines.replies_before_birth,
             );
         }
+        if self.lines.reply_lines_older_than_file > 0 {
+            counts.insert(
+                "reply_lines_older_than_file".into(),
+                self.lines.reply_lines_older_than_file,
+            );
+        }
         if self.lines.history_lines_skipped > 0 {
             counts.insert(
                 "history_lines_skipped".into(),
@@ -2107,7 +2138,7 @@ impl Projections {
     fn stage(
         &mut self,
         sender: &Sender<'_>,
-        (record_index, record): (usize, &Record),
+        (record_index, record, fallback): (usize, &Record, bool),
         file: &Path,
         key: &str,
         info: &ScopeInfo,
@@ -2115,9 +2146,14 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
-        let pending_day = gate.pending_day(record);
+        let pending_day = record.pending_day();
         let begin = self.delivery.queue.len();
         let mut first_count = record.start == 0 && record.floor == 0;
+        let hold_days = if fallback {
+            2 * CHARGE_HOLD_DAYS + 1
+        } else {
+            CHARGE_HOLD_DAYS
+        };
         for (&day, &(revision, ref sums)) in &record.units {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
@@ -2149,11 +2185,17 @@ impl Projections {
             }
             let by_column = gate.by_column();
             let typed = by_column && sums.counted_by_type();
-            if record.destination != gate.current.destination
-                || day > gate.day(&record.destination)
-                || (typed && pending_day == Some(day))
-                || !receipt.owed(revision, sender.build, by_column)
-            {
+            let waiting = typed && pending_day == Some(day);
+            let today = gate.day(&record.destination);
+            let age = today.saturating_sub(day);
+            let owed = record.destination == gate.current.destination
+                && day <= today
+                && receipt.owed(revision, sender.build, by_column);
+            if !owed || (waiting && age <= hold_days) {
+                // Counted only: a day this pass would have sent had the save not failed.
+                if owed && age > CHARGE_HOLD_DAYS {
+                    stats.count("charge_days_held", 1);
+                }
                 self.held_days.insert(id, shard);
                 continue;
             }
@@ -2176,6 +2218,7 @@ impl Projections {
                 receipt,
                 (by_column, skills_cache),
             );
+            next.charge_left_waiting = waiting;
             let Ok((hidden, pieces)) = next.pieces(record, sums, key, info) else {
                 stats.count("oversize", 1);
                 self.held_days.insert(id, shard);
@@ -2309,6 +2352,20 @@ fn reserve(marker: &Path, sequence: u64, stats: &mut SourceStats) -> Result<(), 
     Ok(())
 }
 
+/// Whether this pass is reading the file with that key.
+type Busy<'a> = &'a dyn Fn(&str) -> bool;
+
+enum PrepareError {
+    Stop,
+    Save { settling: bool },
+}
+
+impl From<()> for PrepareError {
+    fn from(_: ()) -> Self {
+        Self::Stop
+    }
+}
+
 impl Sender<'_> {
     /// Keep the mask and retry count across attempts.
     fn receipt(
@@ -2343,10 +2400,10 @@ impl Sender<'_> {
         run: &Run,
         source: Source,
         id: &str,
-        index: &Index,
+        (index, busy, fallback): (&Index, Busy<'_>, bool),
         handed: &mut super::scope::Handed,
         stats: &mut SourceStats,
-    ) -> Result<(Delivery, Replay), ()> {
+    ) -> Result<(Delivery, Replay), PrepareError> {
         let path = scope_path(&run.state_dir, source, id);
         let mut scope = super::scope::load_manifest(&path, source, id, false)?.ok_or(())?;
         let file = ack_path(&run.state_dir, source, id);
@@ -2400,6 +2457,7 @@ impl Sender<'_> {
             },
         };
         let mut replacement = None;
+        let mut settling = false;
         // A retry has no saved projection to carry a clock failure's mask.
         let mut labels = self.gate.clone();
         if labels.clock_unreadable {
@@ -2416,19 +2474,40 @@ impl Sender<'_> {
                 }
             }
             visited.insert(shard);
-            let mut masked = false;
+            let mut dirty = false;
             stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(scope.accounted_bytes());
-            for (key, cp) in &mut scope.files {
-                masked |= self.gate.erase_parse(&mut cp.parse);
-                for (record_index, record) in cp.parse.counts.iter_mut().enumerate() {
+            // Borrow the manifest independently to allocate a revision only on the first edit.
+            let mut files = std::mem::take(&mut scope.files);
+            for (key, cp) in &mut files {
+                dirty |= self.gate.erase_parse(&mut cp.parse);
+                for record in &mut cp.parse.counts {
                     record.inherit_mask(&staged.prior);
                     if mask_changed && !record.withheld {
-                        masked |= record.apply_labels(&index.gate);
+                        dirty |= record.apply_labels(&index.gate);
                     }
-                    masked |= record.apply_labels(&labels);
+                    dirty |= record.apply_labels(&labels);
+                }
+                if !fallback
+                    && cp
+                        .parse
+                        .counts
+                        .last()
+                        .is_some_and(|r| r.due_to_settle(self, &staged.prior))
+                    && !busy(key)
+                    && let Some(pin) = index.files.get(key)
+                    && cp.can_settle(pin, id)
+                {
+                    settling = true;
+                    let generation = scope
+                        .replacement_generation(&path, &mut replacement)
+                        .map_err(|()| PrepareError::Save { settling })?;
+                    settle(&mut cp.parse.counts, generation);
+                    dirty = true;
+                }
+                for (record_index, record) in cp.parse.counts.iter().enumerate() {
                     staged.stage(
                         self,
-                        (record_index, record),
+                        (record_index, record, fallback),
                         cp.path.as_ref(),
                         key,
                         &scope.info,
@@ -2436,6 +2515,7 @@ impl Sender<'_> {
                     );
                 }
             }
+            scope.files = files;
             if staged.owner_conflict && !full_scan {
                 full_scan = true;
                 stats.count("full_scan", 1);
@@ -2446,29 +2526,37 @@ impl Sender<'_> {
                         .filter(|id| !visited.contains(*id) && !failed.contains(*id)),
                 );
             }
-            if masked {
+            if dirty {
                 if run.roster.as_ref().is_some_and(|r| !r.current()) {
-                    return Err(());
+                    return Err(PrepareError::Stop);
                 }
                 // Only replace readable shards. Failed shards keep their references.
-                let generation = match replacement {
-                    Some(n) => n,
-                    None => {
-                        let next = scope.begin_masks(&path)?;
-                        replacement = Some(next);
-                        next
-                    }
-                };
+                let generation = scope
+                    .replacement_generation(&path, &mut replacement)
+                    .map_err(|()| PrepareError::Save { settling })?;
                 scope
                     .save_shard(&path, shard, generation, stats.shard_write(true))
-                    .map_err(|_| ())?;
+                    .map_err(|_| PrepareError::Save { settling })?;
             }
         }
         if let Some(generation) = replacement {
+            let _guard = if settling {
+                #[cfg(test)]
+                tests::before_settlement_publish(run);
+                let (saved, guard) = Gate::locked(run, source).ok_or(())?;
+                if !saved.gate.same_pass(self.gate) || saved.gate.mask_stamp() != stamp {
+                    return Err(PrepareError::Stop);
+                }
+                Some(guard)
+            } else {
+                None
+            };
             if run.roster.as_ref().is_some_and(|r| !r.current()) {
-                return Err(());
+                return Err(PrepareError::Stop);
             }
-            scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
+            scope
+                .publish_replacements(&path, source, generation, &mut stats.state_bytes)
+                .map_err(|()| PrepareError::Save { settling })?;
         }
         let full = visited.len() == scope.shards.len();
         let mut delivery = staged.delivery;
@@ -2515,11 +2603,11 @@ impl Sender<'_> {
         }
         if !delivery.queue.is_empty() {
             if run.roster.as_ref().is_some_and(|r| !r.current()) {
-                return Err(());
+                return Err(PrepareError::Stop);
             }
             #[cfg(test)]
             if tests::marker::FAIL_MARKER.take() {
-                return Err(());
+                return Err(PrepareError::Save { settling });
             }
             // Only surviving projections can raise the reservation.
             let sequence = delivery
@@ -2528,7 +2616,7 @@ impl Sender<'_> {
                 .fold(staged.sequence, |seq, (key, ..)| {
                     seq.max(delivery.ack.windows[key].revision)
                 });
-            reserve(&marker, sequence, stats)?;
+            reserve(&marker, sequence, stats).map_err(|()| PrepareError::Save { settling })?;
         }
         scope.files.clear();
         Ok((
@@ -2668,10 +2756,12 @@ fn encode(body: &mut Value, mut units: Vec<Value>, by_column: bool) -> Option<Ve
     serde_json::to_vec(body).ok()
 }
 
+#[expect(clippy::too_many_arguments, reason = "all state of one pass")]
 pub(super) fn send(
     run: &Run,
     source: Source,
     index: &mut Index,
+    busy: Busy<'_>,
     target: &mut UploadTarget,
     handed: &mut super::scope::Handed,
     stats: &mut SourceStats,
@@ -2686,13 +2776,26 @@ pub(super) fn send(
             continue;
         }
         stats.count("scopes_loaded", 1);
-        let Ok((mut delivery, mut replay)) = sender.prepare(run, source, &id, index, handed, stats)
-        else {
+        // Discard all projections from a failed replacement. Only the manifest
+        // can tell us which counts are durable.
+        let prepared = match sender.prepare(run, source, &id, (index, busy, false), handed, stats) {
+            Err(PrepareError::Save { settling: true }) => sender.prepare(
+                run,
+                source,
+                &id,
+                (index, busy, true),
+                &mut Default::default(),
+                stats,
+            ),
+            result => result,
+        };
+        let Ok((mut delivery, mut replay)) = prepared else {
             stats.count("scope_failed", 1);
             continue;
         };
         let mut queue = delivery.queue.as_slice();
         let mut results = Vec::new();
+        let mut accepted_waiting = 0;
         let mut stop = false;
         'posts: while !queue.is_empty() {
             let (keys, rest) = queue.split_at(delivery.batch(queue, overhead));
@@ -2720,12 +2823,22 @@ pub(super) fn send(
             let bytes = encode(&mut body, units, by_column)?;
             #[cfg(test)]
             tests::body_prepared(run);
-            let Some(reply) = sender.admitted(run, source, target, |target| {
+            let Some(sent) = sender.admitted(run, source, target, |target| {
+                if !target.uploader.source_on() {
+                    return None;
+                }
                 let units = keys.iter().filter(|(_, i, _)| *i == 0).count();
-                target.post_windows(&bytes, POST_ATTEMPTS, units, keys.len(), stats)
+                Some(target.post_windows(&bytes, POST_ATTEMPTS, units, keys.len(), stats))
             }) else {
                 stats.count("fenced", 1);
                 return None;
+            };
+            // Paused since the last post: this one and the rest stay owed, and
+            // the answers so far are saved below.
+            let Some(reply) = sent else {
+                stats.count("paused", 1);
+                stop = true;
+                break;
             };
             let Ok(reply) = reply else {
                 stop = true;
@@ -2774,7 +2887,11 @@ pub(super) fn send(
                                     stats,
                                 )?;
                             }
-                            saved.gate.confirmed |= a.answer(&results, pieces, sender.build);
+                            let accepted = a.answer(&results, pieces, sender.build);
+                            saved.gate.confirmed |= accepted;
+                            if accepted && a.charge_left_waiting {
+                                accepted_waiting += 1;
+                            }
                             if stale_mixed(&results) {
                                 stats.count("stale_mixed", 1);
                             } else if results.contains(&Answer::Invalid) {
@@ -2808,6 +2925,9 @@ pub(super) fn send(
             match save_receipts(&delivery.ack, &ack_path(&run.state_dir, source, &id)) {
                 Ok(write) => {
                     stats.record_ack(write);
+                    if accepted_waiting > 0 {
+                        stats.count("charge_left_waiting", accepted_waiting);
+                    }
                     #[cfg(test)]
                     tests::marker::UPLOAD_CLOCK
                         .set(tests::marker::UPLOAD_CLOCK.get().map(|t| t + 7000));

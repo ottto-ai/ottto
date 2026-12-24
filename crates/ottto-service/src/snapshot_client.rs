@@ -2509,6 +2509,8 @@ pub fn load_snapshot_device_credentials() -> Result<(LocalDeviceBinding, String)
 }
 
 #[cfg(test)]
+pub(crate) use compressed_post::tests::exchange as exchange_json_upload;
+#[cfg(test)]
 pub(crate) use tests::config_upload_backend;
 
 #[cfg(test)]

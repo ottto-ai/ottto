@@ -3947,38 +3947,6 @@ fn withheld_equal_fingerprint_recovers_for_reason(failure: &str, reason: Candida
             Some(CandidateParseReason::ActivityOrQuarantineRetry)
         )
     );
-    let mut authority = held.clone();
-    let (family, member) = claude_index_path_family_member(&path).unwrap();
-    let proof = authority
-        .claude_usage_family_witnesses
-        .get(&family)
-        .map(claude_usage_family_witness_fingerprint)
-        .unwrap_or_default();
-    authority.claude_usage_authority_quarantine.insert(
-        family,
-        ClaudeUsageAuthorityQuarantineRecord {
-            contract: CLAUDE_USAGE_AUTHORITY_QUARANTINE_CONTRACT_VERSION.into(),
-            proven_witness_fingerprint: proof.clone(),
-            member_source_file_fingerprints: BTreeMap::from([(
-                member.clone(),
-                fingerprint.clone(),
-            )]),
-            failed_reconstruction_count: 1,
-            disposition: ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal,
-            retry_after_unix_seconds: u64::MAX,
-            proof_correction: Some(ClaudeAuthorityProofCorrection {
-                proof_witness_fingerprint: proof,
-                owed_member_ids: BTreeSet::from([member]),
-            }),
-        },
-    );
-    assert_eq!(
-        authority.candidate_decision_with_reason(&candidate),
-        (
-            CandidateDecision::Parse,
-            Some(CandidateParseReason::AuthorityQuarantine)
-        )
-    );
     // A delivery context changes no parse: CONTENT stays valid.
     let mut context = held.clone();
     context.activate_upload_context("new-authority".into());

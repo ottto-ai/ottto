@@ -334,6 +334,16 @@ impl DaySums {
         self.type_rules == TYPE_RULES
     }
 
+    /// Whether the day goes out with its tokens by type. When every request
+    /// was measured and still no token of any type was credited, nothing was
+    /// measured: a zero would read as a count, so the day goes out without types.
+    pub(crate) fn sends_types(&self) -> bool {
+        let nothing_credited = self.head[REQUESTS] > 0
+            && self.head[UNMEASURED] == 0
+            && (self.types.iter()).all(|(_, rows)| rows.iter().all(|row| row.2 == [0; 5]));
+        self.counted_by_type() && !nothing_credited
+    }
+
     fn start_cut(&mut self, window: i64, model: &Model, cuts: [u64; 4], requests: u64) {
         let found = |s: &StartCuts| s.0 == window && s.1 == *model && s.2 == cuts;
         let new = || (window, model.clone(), cuts, 0);
@@ -504,7 +514,7 @@ impl DaySums {
     /// Join the projected lists in wire order. A reply can have only output,
     /// and a call can have no charged tokens. Both belong to their own window.
     pub(crate) fn column_rows(&self) -> Vec<WireRow<'_>> {
-        if !self.counted_by_type() {
+        if !self.sends_types() {
             return self.ordinary_rows(RowEnd::Images);
         }
         let mut rows: BTreeMap<_, (&Cells, &TypeCells)> = BTreeMap::new();
