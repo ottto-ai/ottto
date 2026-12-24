@@ -1711,6 +1711,7 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
 
 pub(super) enum Reply {
     Refused,
+    TooLarge,
     Answers(Vec<String>),
 }
 
@@ -1742,8 +1743,10 @@ pub(super) fn post(
             "unexpected session-day response"
         );
     }
-    if matches!(sent, Err(ureq::Error::Status(400 | 403 | 413, _))) {
-        return Ok(Reply::Refused);
+    match &sent {
+        Err(ureq::Error::Status(400 | 403, _)) => return Ok(Reply::Refused),
+        Err(ureq::Error::Status(413, _)) => return Ok(Reply::TooLarge),
+        _ => {}
     }
     let reply = match relay_token_upload_response(sent, "session days") {
         Err(error) if error.is::<crate::snapshot_client::UploadRefused>() => {
@@ -1939,6 +1942,15 @@ impl Piece {
             + self.rows.iter().map(|r| r.get().len()).sum::<usize>()
             + self.rows.len().saturating_sub(1)
     }
+
+    /// What a piece of this length takes up in a request: at least 100 bytes a
+    /// row, because the server counts a cell that is equal in a whole column
+    /// once per row. A full piece still leaves room for small ones.
+    fn charge(&self, bytes: usize) -> usize {
+        // By column, the first entry is the number of rows.
+        let rows = self.rows.first().and_then(|entry| entry.get().parse().ok());
+        bytes.max(rows.unwrap_or(self.rows.len()) * 100)
+    }
 }
 
 impl Serialize for Piece {
@@ -1959,14 +1971,14 @@ impl Serialize for Piece {
     }
 }
 
-// Pack the envelope, separators and independent pieces with text still
-// inline. Indexing names can change the final size. A single large piece
+// Pack the envelope, separators and the charges of independent pieces with
+// text still inline. Indexing names can change the final size. A single large piece
 // travels alone, so taking a batch always advances a nonempty queue.
-fn batch(lengths: impl Iterator<Item = usize>, overhead: usize) -> usize {
+fn batch(charges: impl Iterator<Item = usize>, overhead: usize) -> usize {
     let mut size = overhead;
     let mut count = 0;
-    for bytes in lengths.take(POST_UNITS) {
-        size += bytes + usize::from(count != 0);
+    for charge in charges.take(POST_UNITS) {
+        size += charge + usize::from(count != 0);
         if count != 0 && size > POST_BYTES {
             break;
         }
@@ -2098,7 +2110,8 @@ struct Delivery {
     frozen_bytes: usize,
     deferred: BTreeMap<String, Deferred>,
     ack: UploadAck,
-    queue: Vec<(String, usize)>,
+    // Unit, piece and what the piece takes up in a request.
+    queue: Vec<(String, usize, usize)>,
     owed: BTreeSet<u16>,
     dirty: bool,
 }
@@ -2210,8 +2223,9 @@ impl Projections {
                 self.held_days.insert(id, shard);
                 continue;
             };
-            let count = pieces.len();
             let lengths: Vec<_> = pieces.as_slice().iter().map(Piece::bytes).collect();
+            let charged = pieces.as_slice().iter().zip(&lengths);
+            let charges: Vec<_> = charged.map(|(p, &bytes)| p.charge(bytes)).collect();
             let bytes: usize = lengths.iter().sum();
             if self.delivery.frozen_bytes + bytes <= POST_BYTES {
                 let Ok(raw) = pieces
@@ -2249,9 +2263,10 @@ impl Projections {
                 stats.count("unmeasured_capped", capped as usize);
             }
             *receipt = next;
+            let queued = charges.into_iter().enumerate();
             self.delivery
                 .queue
-                .extend((0..count).map(|i| (id.clone(), i)));
+                .extend(queued.map(|(i, charge)| (id.clone(), i, charge)));
         }
     }
 }
@@ -2568,7 +2583,7 @@ impl Sender<'_> {
         if !staged.bad_days.is_empty() {
             delivery
                 .queue
-                .retain(|(key, _)| !staged.bad_days.contains(key));
+                .retain(|(key, ..)| !staged.bad_days.contains(key));
         }
         if !delivery.queue.is_empty() {
             if run.roster.as_ref().is_some_and(|r| !r.current()) {
@@ -2582,7 +2597,7 @@ impl Sender<'_> {
             let sequence = delivery
                 .queue
                 .iter()
-                .fold(staged.sequence, |seq, (key, _)| {
+                .fold(staged.sequence, |seq, (key, ..)| {
                     seq.max(delivery.ack.windows[key].revision)
                 });
             stats.state_bytes +=
@@ -2719,20 +2734,16 @@ pub(super) fn send(
         };
         let mut queue = delivery.queue.as_slice();
         let mut results = Vec::new();
+        let mut held = BTreeSet::new();
         let mut accepted_waiting = 0;
         let mut stop = false;
         'posts: while !queue.is_empty() {
-            let lengths = queue
-                .iter()
-                .map(|(key, i)| match delivery.deferred.get(key) {
-                    Some(day) => day.lengths[*i],
-                    None => delivery.ack.windows[key].frozen[*i].get().len(),
-                });
-            let (keys, rest) = queue.split_at(batch(lengths, overhead));
+            let charges = queue.iter().map(|(_, _, charge)| *charge);
+            let (keys, rest) = queue.split_at(batch(charges, overhead));
             queue = rest;
             body["units"] = Value::Null;
             let mut units = Vec::with_capacity(keys.len());
-            for (key, i) in keys {
+            for (key, i, _) in keys {
                 let receipt = &delivery.ack.windows[key];
                 if let Some(day) = delivery.deferred.get(key) {
                     let Some(raw) = replay.piece(receipt, day, *i) else {
@@ -2750,7 +2761,7 @@ pub(super) fn send(
             // one layout. Text becomes positions only when every unit says so.
             if keys
                 .iter()
-                .all(|(key, _)| delivery.ack.windows[key].by_column)
+                .all(|(key, ..)| delivery.ack.windows[key].by_column)
             {
                 body["names"] = Value::from(columns::name_positions(&mut units));
             }
@@ -2762,7 +2773,7 @@ pub(super) fn send(
                 if !target.uploader.source_on() {
                     return None;
                 }
-                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
+                stats.count("units", keys.iter().filter(|(_, i, _)| *i == 0).count());
                 stats.count("pieces", keys.len());
                 stats.count("bytes", bytes.len());
                 Some(target.uploader.post_windows(&bytes))
@@ -2794,12 +2805,20 @@ pub(super) fn send(
                     saved.gate.confirmed = false;
                     stop = true;
                 }
+                // Its days stay owed; the requests behind it still go.
+                Reply::TooLarge => {
+                    results.clear();
+                    let days = keys.iter().map(|(key, ..)| key);
+                    let days = days.filter(|key| held.insert(*key)).count();
+                    stats.count("days_held_for_size", days);
+                }
                 Reply::Answers(words) => {
                     let Some(valid) = answers(&words, keys.len()) else {
                         results.clear();
                         continue;
                     };
-                    for ((k, piece), (word, answer)) in keys.iter().zip(words.iter().zip(valid)) {
+                    for ((k, piece, _), (word, answer)) in keys.iter().zip(words.iter().zip(valid))
+                    {
                         stats.count(word, 1);
                         let a = delivery.ack.windows.get_mut(k)?;
                         if *piece == 0 {
@@ -2835,7 +2854,7 @@ pub(super) fn send(
                 break;
             }
         }
-        for (key, piece) in &delivery.queue {
+        for (key, piece, _) in &delivery.queue {
             let receipt = &delivery.ack.windows[key];
             if *piece == 0 && !receipt.answered {
                 delivery.owed.insert(receipt.shard?);
