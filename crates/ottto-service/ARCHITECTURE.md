@@ -1078,9 +1078,11 @@ under both rules would be wrong together: a changed request check, type, day
 or model. A change of names only is not one; saved rows keep their names. A
 window open across such a change can hold a command's tokens under an old and
 a new name, order rows around a cache boundary differently, and share and
-round differently by row, until its next compaction. A raise has a price:
-whoever proposes one shows how many days and tokens it leaves without types on
-a real Mac, and it goes out together with any other planned raise.
+round differently by row, until its next compaction. A raise has a price: a
+day that loses its split by type is left out of the complete days until it
+leaves the period, for every Mac of the account. Whoever proposes a raise shows
+how many days and tokens it leaves without types on a real Mac, and it goes out
+together with any other planned raise.
 A day keeps the number its requests were counted under, and zero when they
 differ or a build without these rules counted one. A window records the number
 at its first request because a charge can arrive before the ordinary prompt
