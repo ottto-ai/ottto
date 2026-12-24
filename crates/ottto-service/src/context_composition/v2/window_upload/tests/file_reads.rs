@@ -131,6 +131,9 @@ fn a_result_without_a_request_sends_its_day_again() {
     };
     assert!(s.counts[0].apply_labels(&gate));
     assert!(!json!(s.counts[0]).to_string().contains("src/a.rs"));
+    // A removed path does not come back when they are turned on again.
+    s.counts[0].apply_labels(&index.gate);
+    assert!(!json!(s.counts[0]).to_string().contains("src/a.rs"));
 }
 
 fn column_hint() -> Option<Hint> {
@@ -189,17 +192,6 @@ fn days_that_never_reach_the_server_are_counted() {
         .push_back(json!({"accepted":true,"results":["invalid"]}));
     assert_eq!(e.run(false).windows["days_given_up"], 1);
 
-    // A request refused whole, as for its size, keeps its days owed: each pass
-    // counts the refusal and tries again, until their age ends them.
-    let mut e = Example::new(|_| {});
-    e.relay.status = 413;
-    for sent in 1..=2 {
-        let stats = e.run(false);
-        assert_eq!(stats.windows["refused"], 1);
-        assert!(!stats.windows.contains_key("days_given_up"));
-        assert_eq!(e.relay.bodies.len(), sent);
-    }
-
     let (mut index, mut s) = counted();
     let key = format!("a/{}/10", s.counts[0].generation);
     index.gate.observe(hint("a", 40), 2);
@@ -212,4 +204,16 @@ fn days_that_never_reach_the_server_are_counted() {
     };
     ack.windows.insert(key, answered);
     assert_eq!(index.gate.clear(&mut s.counts, &ack, true), 0);
+}
+
+#[test]
+fn a_request_refused_for_its_size_stays_owed_and_goes_again_each_pass() {
+    let mut e = Example::new(|_| {});
+    e.relay.status = 413;
+    for sent in 1..=2 {
+        let stats = e.run(false);
+        assert_eq!(stats.windows["refused"], 1);
+        assert!(!stats.windows.contains_key("days_given_up"));
+        assert_eq!(e.relay.bodies.len(), sent);
+    }
 }

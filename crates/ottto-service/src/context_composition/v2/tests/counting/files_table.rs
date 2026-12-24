@@ -94,6 +94,12 @@ fn files(root: &Path, source: Source, path: &str, lines: &[Value]) -> (String, V
     read_lines(file, 0, end, source, &mut state, &mut out, until).unwrap();
     window_upload::finish(&mut state.counts, 1, false);
     let record = serde_json::to_value(state.counts.last().unwrap()).unwrap();
+    // What a day keeps to send holds no result text, no command line and no
+    // folder outside the repository.
+    let kept = record["units"].to_string();
+    for text in [TEXT, "cat ", "outside", "linked"] {
+        assert!(!kept.contains(text), "{text}");
+    }
     let mut rows: Vec<FileRow> = Vec::new();
     for unit in record["units"].as_object().unwrap().values() {
         rows.extend(serde_json::from_value::<Vec<FileRow>>(unit[1]["files"].clone()).unwrap());
