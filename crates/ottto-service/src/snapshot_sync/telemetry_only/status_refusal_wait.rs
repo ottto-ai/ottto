@@ -33,7 +33,7 @@ struct RefusedStatus {
     until: Instant,
 }
 
-/// The rows the server would get, and `binding`, the login they are sent with,
+/// The rows the server would get and the device `binding` they are sent with,
 /// without what moves on every read: times, meters, credit amounts, context
 /// counts and the numbers in a diagnostic's text. Anything else is a change.
 /// A new field that moves on every read ends the wait early, which only sends
@@ -42,7 +42,14 @@ pub(super) fn content(binding: impl Hash, rows: &[AgentStatusSnapshot]) -> u64 {
     fn visit(name: &str, value: &Value, meters: bool, hasher: &mut DefaultHasher) {
         match value {
             Value::Number(_) if meters => "meter".hash(hasher),
-            Value::String(text) if meters && text.parse::<f64>().is_ok() => "meter".hash(hasher),
+            // A credit amount is a number or its text.
+            Value::String(text)
+                if meters
+                    && matches!(name, "remaining" | "used" | "quota")
+                    && text.parse::<f64>().is_ok() =>
+            {
+                "meter".hash(hasher);
+            }
             Value::String(text) if OffsetDateTime::parse(text, &Rfc3339).is_ok() => {
                 "time".hash(hasher);
             }
@@ -59,11 +66,6 @@ pub(super) fn content(binding: impl Hash, rows: &[AgentStatusSnapshot]) -> u64 {
             Value::Object(fields) => {
                 ("fields", fields.len()).hash(hasher);
                 for (name, value) in fields {
-                    let meters = meters
-                        || matches!(
-                            name.as_str(),
-                            "quota_windows" | "credit_balances" | "context"
-                        );
                     name.hash(hasher);
                     visit(name, value, meters, hasher);
                 }
@@ -73,10 +75,20 @@ pub(super) fn content(binding: impl Hash, rows: &[AgentStatusSnapshot]) -> u64 {
             }
         }
     }
-    let rows = serde_json::to_value(backend_agent_status_rows(rows)).unwrap_or_default();
     let mut hasher = DefaultHasher::new();
     binding.hash(&mut hasher);
-    visit("", &rows, false, &mut hasher);
+    for row in backend_agent_status_rows(rows) {
+        let row = serde_json::to_value(row).unwrap_or_default();
+        "row".hash(&mut hasher);
+        for (name, value) in row.as_object().into_iter().flatten() {
+            let meters = matches!(
+                name.as_str(),
+                "quota_windows" | "credit_balances" | "context"
+            );
+            name.hash(&mut hasher);
+            visit(name, value, meters, &mut hasher);
+        }
+    }
     hasher.finish()
 }
 
@@ -193,6 +205,15 @@ mod tests {
         for rows in [vec![row(5, &["week"])], vec![first.clone(), withheld]] {
             assert_eq!(content("binding", &rows), same);
         }
+        let credit = |remaining: &str| {
+            let mut row = first.clone();
+            row.credit_balances = vec![ottto_protocol::AgentCreditBalance {
+                remaining: ottto_protocol::CreditAmount::from_decimal(remaining),
+                ..Default::default()
+            }];
+            content("binding", &[row])
+        };
+        assert_eq!(credit("5"), credit("4.25"));
 
         let changed = |change: &dyn Fn(&mut AgentStatusSnapshot)| {
             let mut row = first.clone();
@@ -209,6 +230,19 @@ mod tests {
                 );
             })
         };
+        // A setting keyed by a model that is named like a list of meters.
+        let context_setting = |compact: u64| {
+            changed(&|row| {
+                row.runtime_defaults = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "auto_compact_tokens_by_model": {"context": compact},
+                    }))
+                    .expect("runtime defaults"),
+                );
+            })
+        };
+        let meter_model =
+            |name: &str| changed(&|row| row.quota_windows[0].model = Some(name.to_string()));
         let login = |email: &str| {
             changed(&|row| {
                 let mut account =
@@ -225,6 +259,10 @@ mod tests {
             model("model-1", 1),
             model("model-2", 1),
             model("model-2", 2),
+            context_setting(1),
+            context_setting(2),
+            meter_model("4.5"),
+            meter_model("4.6"),
             login("user1@example.com"),
             login("user2@example.com"),
         ];
