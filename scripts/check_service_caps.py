@@ -10,9 +10,9 @@ diff heuristic, not a proof of data retention.
 DROP_EXCEPTIONS is the only way to pass with a limit that drops data. Add an
 entry only with the owner's yes for that one limit, in a pull request of its
 own: the check reads the list from the base commit, so a change can't list its
-own limit. An entry holds for one const at one value. Outside tests the name
-may appear in that file only, and never in an import or behind a path, so it
-can't mean another limit. An entry must name the service log line that says
+own limit. An entry holds for one const at one value. Outside test files
+the name may appear in its own file only, never in an import or behind a path,
+and that file may import nothing with "*", so it can't mean another limit. An entry must name the service log line that says
 the drop happened.
 """
 from __future__ import annotations
@@ -90,7 +90,7 @@ def drop_exceptions(repo, rev):
 
 
 def one_meaning(repo, rev, path, name):
-    """Outside tests the name is in this file only: one const, never imported, renamed or qualified."""
+    """Outside test files the name is in this file only: one const, never imported, renamed or qualified."""
     files = [match.partition(":")[2] for match in
              rust.git(repo, "grep", "-l", "-w", "-F", name, rev, "--", "*.rs").splitlines()]
     if [file for file in files if not is_test_file(file)] != [path]:
@@ -102,6 +102,8 @@ def one_meaning(repo, rev, path, name):
     while i < len(lex.tokens):
         word = lex.tok(i).removeprefix("r#")
         importing = word == "use" or (importing and word != ";")
+        if importing and word == "*":
+            return False
         if word == name:
             if importing or last == before == ":" or before in ("static", "mut", "as"):
                 return False
@@ -266,7 +268,8 @@ def check(found, event, body, excepted):
         if drops and drops[1] not in excepted:
             print(f"{drops[1]}: a limit that refuses, drops or holds data needs the owner's explicit approval. "
                   f"It passes only with an entry for this constant and value in DROP_EXCEPTIONS in {SELF} "
-                  "on the base commit, and only if the name is used in that file alone, without an import or a path.")
+                  "on the base commit, and only if no Rust file but the constant's own and test files has the name, "
+                  "and its own file has it without an import or a path and has no \"*\" import.")
             failed = True
         elif not match or match[1] not in found or match[1] in rows:
             failed = True

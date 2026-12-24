@@ -89,11 +89,12 @@ class ServiceCaps(unittest.TestCase):
         self.check(DROPS, status=0)
         for text in (inner.format("use super::OTHER as /* 8 */ r#MAX_ENTRIES;"),
                      inner.format("use libc::{A, MAX_ENTRIES};"),
+                     inner.format("use libc::{unix::*}; fn f() { v.truncate(MAX_ENTRIES); }"),
                      inner.format("fn f() { v.truncate(libc::MAX_ENTRIES); }"), inner.format(MAP),
                      MAP.replace("const", "static"), MAP.replace("const", "static mut")):
             with self.subTest(text=text):
                 self.head = self.repo.commit({FILE: text})
-                self.assertIn("used in that file alone", self.check(DROPS))
+                self.assertIn("no Rust file but the constant's own", self.check(DROPS))
         for path, status in ((f"{SRC}/lib/tests.rs", 0), (f"{SRC}/other.rs", 1)):
             with self.subTest(path=path):
                 self.head = self.repo.commit({FILE: MAP, path: "// MAX_ENTRIES\n"})
