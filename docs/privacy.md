@@ -502,10 +502,13 @@ the other session, the message or the task.
 
 For Claude Code, daily counts can include cache change types, reply counts
 and reported missed input tokens, with each reply counted once per file by
-the same reply key that usage counting uses. If the first qualifying reason
+the same reply key that usage counting uses. The first reply after a
+compaction is counted under a type of its own, `after_compaction`, in place of
+the reported one. If the first qualifying reason
 omits the token count, the reply stays in a separate count of replies
 missing that number. Reply keys stay local. Skill rows may include checked
-skill names. With readable labels off, new uploads keep only bundled
+skill names, from the call or, for a skill loaded without one, from the last
+part of its folder; the folder itself is not sent. With readable labels off, new uploads keep only bundled
 skill names. Other skills appear as `Skill`. A network retry within the
 same upload pass can still carry a name checked before labels were turned off.
 While labels are off, the server replaces custom skill names with `Skill`
