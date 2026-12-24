@@ -229,7 +229,16 @@ list_ids() {
   # Called in a subshell. Follow page tokens without putting unchecked text in a URL.
   local url=$1 kind=$2 token='' page=''
   while :; do
-    request GET "$url?maxResults=500$page" || return 0
+    if ! request GET "$url?maxResults=500$page"; then
+      # Projects without BigQuery access can reject the first dataset request.
+      # A later page or a table list belongs to a scan already in progress.
+      if [ "$kind" = datasets ] && [ -z "$page" ] && [ "$HTTP_STATUS" = 403 ] \
+        && [ "$HTTP_REASON" != quotaExceeded ] && ! http_retryable; then
+        return 0
+      fi
+      : > "$WORK/list-failed"
+      return 0
+    fi
     jq -r --arg kind "$kind" '
       if $kind == "datasets" then .datasets[]?.datasetReference.datasetId
       else .tables[]? | select(.type == "TABLE") | .tableReference.tableId end
@@ -250,7 +259,7 @@ list_tables() {
   done
 }
 discover() {
-  local current projects p found='' choices t n=0 answer checked=0 others=0 incomplete=0
+  local current projects p found='' choices t n=0 answer checked=0 others=0 capped=0
   current=$(gc config get-value project 2>/dev/null) || current=''
   if [[ "$current" =~ $PROJECT_RE ]]; then
     found=$(list_tables "$current")
@@ -263,8 +272,8 @@ discover() {
   for p in $projects; do
     if [[ "$p" =~ $PROJECT_RE && "$p" != "$current" ]]; then others=$((others + 1)); fi
   done
-  if [ $((checked + others)) -gt 50 ]; then incomplete=1; fi
-  if [ -z "$found" ] || [ "$incomplete" = 1 ]; then
+  if [ $((checked + others)) -gt 50 ]; then capped=1; fi
+  if [ -z "$found" ] || [ "$capped" = 1 ]; then
     for p in $projects; do
       if [[ "$p" =~ $PROJECT_RE && "$p" != "$current" ]]; then
         if [ "$checked" = 50 ]; then break; fi
@@ -286,18 +295,21 @@ discover() {
       best[$0] = $0
     }
   } END { for (a in best) print best[a] }' | sort)
-  if [ -z "$choices" ]; then
-    if [ "$incomplete" = 1 ]; then die 4 "Only 50 projects were checked. Give the export with --table."; fi
+  local prompt=''
+  if [ "$capped" = 1 ]; then
+    [ -n "$choices" ] || die 4 "Only 50 projects were checked. Give the export with --table."
+    prompt="Only 50 projects were checked. Run again with --table P.D.T to choose a table."
+  elif [ -f "$WORK/list-failed" ]; then
+    prompt="Could not list all BigQuery datasets or tables. Run again with --table P.D.T."
+  elif [ -z "$choices" ]; then
     die 3 "No billing export table found. Turn on the export at https://console.cloud.google.com/billing/export."
-  fi
-  if [[ "$choices" == *$'\n'* ]]; then
-    say "Found several billing tables:"
-  elif [ "$incomplete" = 0 ]; then
+  elif [[ "$choices" != *$'\n'* ]]; then
     TABLE=$choices
     return
   fi
+  if [[ "$choices" == *$'\n'* ]]; then say "Found several billing tables:"; fi
   for t in $choices; do n=$((n + 1)); say "  $n) $t"; done
-  if [ "$incomplete" = 1 ]; then die 4 "Only 50 projects were checked. Run again with --table P.D.T to choose a table."; fi
+  if [ -n "$prompt" ]; then die 4 "$prompt"; fi
   if [ "$HAS_TTY" = 0 ] && [ "$PLAN" = 0 ] && [ "$YES" = 0 ]; then
     die 4 "Run again with --table P.D.T and --yes to proceed."
   fi
@@ -526,7 +538,7 @@ view_matches() {
 # independently match, so interrupted apply and undo can resume safely.
 undo_state() {
   local pool_name="projects/$NUM/locations/global/workloadIdentityPools/$POOL"
-  local providers provider_present=0 pool_owned=0
+  local providers provider_present=0
   UNDO_VIEW=0 UNDO_POOL=0 UNDO_PROVIDER=0 UNDO_DATASET=0
 
   if retry_request GET "$VIEW_URL"; then
@@ -537,19 +549,15 @@ undo_state() {
   fi
 
   if gc_read pool describe --format=json; then
-    jq -e --arg name "$pool_name" '.name == $name and (.state == "ACTIVE" or .state == "DELETED")' \
+    jq -e --arg name "$pool_name" --arg description "$POOL_DESCRIPTION" \
+      '.name == $name and .description == $description and (.state == "ACTIVE" or .state == "DELETED")' \
       >/dev/null 2>&1 <<< "$GC_OUTPUT" || return 1
-    if jq -e --arg description "$POOL_DESCRIPTION" '.description == $description' \
-      >/dev/null 2>&1 <<< "$GC_OUTPUT"; then
-      pool_owned=1
-    fi
     if jq -e '.state == "ACTIVE"' >/dev/null <<< "$GC_OUTPUT"; then UNDO_POOL=1; fi
     if gc_read provider describe --format=json; then
       jq -e --arg condition "$CONDITION" --arg name "$pool_name/providers/$PROVIDER" \
         '.name == $name and .attributeCondition == $condition and (.state == "ACTIVE" or .state == "DELETED")' \
         >/dev/null 2>&1 <<< "$GC_OUTPUT" || return 1
       provider_present=1
-      pool_owned=1
       if [ "$UNDO_POOL" = 1 ] && jq -e '.state == "ACTIVE"' >/dev/null <<< "$GC_OUTPUT"; then
         UNDO_PROVIDER=1
       fi
@@ -557,7 +565,6 @@ undo_state() {
       return 1
     fi
     if [ "$UNDO_POOL" = 1 ]; then
-      [ "$pool_owned" = 1 ] || return 1
       providers=$(gc iam workload-identity-pools providers list --workload-identity-pool="$POOL" \
         --location=global --project="$PROJECT" --show-deleted --format='value(name.basename())' 2>/dev/null) \
         || return 1
@@ -919,14 +926,19 @@ list_providers() {
   gc iam workload-identity-pools providers list --workload-identity-pool="$POOL" \
     --location=global --project="$PROJECT" --show-deleted --format='value(name.basename())' 2>/dev/null
 }
+check_setup_pool() {
+  jq -e --arg description "$POOL_DESCRIPTION" \
+    '.description == $description and (.state == "ACTIVE" or .state == "DELETED") and .disabled != true' \
+    >/dev/null 2>&1 <<< "$GC_OUTPUT" \
+    || die 6 "The identity pool $POOL does not match this setup or is disabled. Start a new connection."
+}
 precheck_identity() {
   local providers
   if ! gc_read pool describe --format=json; then
     not_found "$(cat "$WORK/gcloud.error")" && return 0
     die 3 "Could not check the identity pool $POOL."
   fi
-  jq -e '(.state == "ACTIVE" or .state == "DELETED") and .disabled != true' >/dev/null 2>&1 <<< "$GC_OUTPUT" \
-    || die 6 "The identity pool $POOL is disabled or in an unexpected state. Start a new connection."
+  check_setup_pool
   providers=$(list_providers) || die 3 "Could not list identity providers in $POOL."
   if [ -n "$providers" ] && [ "$providers" != "$PROVIDER" ]; then
     die 6 "The identity pool $POOL must contain only this setup's provider. Start a new connection."
@@ -948,7 +960,7 @@ verify_identity() {
   for delay in 5 10 20 0; do
     if info=$("$kind" describe --format=json 2>/dev/null); then
       read_ok=1
-      jq -e --arg account "$AWS_ACCOUNT" --arg condition "$CONDITION" "$check" \
+      jq -e --arg account "$AWS_ACCOUNT" --arg condition "$CONDITION" --arg description "$POOL_DESCRIPTION" "$check" \
         >/dev/null 2>&1 <<< "$info" && return 0
     fi
     [ "$delay" != 0 ] && sleep "$delay"
@@ -957,24 +969,22 @@ verify_identity() {
   return 1
 }
 ensure_identity() {
-  local info state providers delay
+  local state providers delay
   if gc_read pool describe --format=json; then
-    state=$(jq -r '.state' <<< "$GC_OUTPUT")
-    case "$state" in
-      ACTIVE) ;;
-      DELETED) gc_write pool undelete --quiet || die 5 "Could not restore the identity pool $POOL." ;;
-      *) die 6 "The identity pool $POOL is in an unexpected state. Start a new connection." ;;
-    esac
+    check_setup_pool
+    if jq -e '.state == "DELETED"' >/dev/null <<< "$GC_OUTPUT"; then
+      gc_write pool undelete --quiet || die 5 "Could not restore the identity pool $POOL."
+    fi
   elif not_found "$(cat "$WORK/gcloud.error")"; then
     gc_write pool create --display-name=Ottto --description="$POOL_DESCRIPTION" \
       || die 5 "Could not create the identity pool $POOL."
   else
     die 5 "Could not check the identity pool $POOL."
   fi
-  verify_identity pool '.state == "ACTIVE" and .disabled != true' \
+  verify_identity pool '.description == $description and .state == "ACTIVE" and .disabled != true' \
     || case $? in
       1) die 5 "Could not verify the identity pool $POOL." ;;
-      *) die 6 "The identity pool $POOL is disabled or inactive. Start a new connection." ;;
+      *) die 6 "The identity pool $POOL does not match this setup or is inactive. Start a new connection." ;;
     esac
 
   if gc_read provider describe --format=json; then
