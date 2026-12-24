@@ -541,8 +541,9 @@ Call text arrives before any result tag.
 
 With readable labels on, these counts can include names, also for activity
 from before you turned labels on. With readable labels off, all other tools
-that are not built in are counted as `other`, and what is counted then stays
-without names. **Readable Labels** below explains how the setting works.
+that are not built in are counted as `other`, and those counts can stay
+without names after you turn labels on again. **Readable Labels** below
+explains how the setting works.
 
 For each context window, daily counts also divide its start into parts. A
 part can be the app's own instructions, a tool definition, the tools an
@@ -1001,7 +1002,7 @@ tool and file lists of the daily context, the memory folder inventory, the
 scheduled task lists, the title and environment name of a Codex cloud task, and the
 counts of a session day the server accepts as an update. The lists and cloud tasks
 can get names back with later uploads made with labels on.
-Session days that were counted while labels were off stay without them. To have
+Session days from before you turned labels back on can stay without them. To have
 stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
 
