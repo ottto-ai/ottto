@@ -64,7 +64,7 @@ fn content(mut unit: Value) -> Value {
 
 #[test]
 fn marked_days_and_resends_match_a_plain_import_for_both_account_choices() {
-    use crate::backfill::{apply_claim_backfill_policy, load_backfill_state};
+    use crate::backfill::apply_claim_backfill_policy;
     for full in [false, true] {
         let mut c = Case::fresh(2);
         let dir = &c.env.state;
@@ -76,7 +76,7 @@ fn marked_days_and_resends_match_a_plain_import_for_both_account_choices() {
         } else {
             "a"
         };
-        let start = harvest::saved_start(&load_backfill_state(dir), Some(user));
+        let start = harvest::saved_start(&harvest::saved_state_for_pass(dir), Some(user));
         let before = c.env.scope(SOURCE);
         let old = &before.files[&c.key];
         let plain = c.server.served.clone();

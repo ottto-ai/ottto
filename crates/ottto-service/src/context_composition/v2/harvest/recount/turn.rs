@@ -53,6 +53,7 @@ pub(in crate::context_composition::v2) struct NewCount {
 }
 
 enum Held {
+    StartLost,
     Ended(&'static str),
     Wait,
     Again,
@@ -82,6 +83,7 @@ impl Pass<'_, '_> {
         &self,
         index: &Index,
         key: &str,
+        target: &UploadTarget,
         entry: &Entry,
         repair: Option<Day>,
     ) -> Result<Ready, Held> {
@@ -142,6 +144,9 @@ impl Pass<'_, '_> {
         let ack = read_json::<UploadAck>(&ack_path(dir, self.source, id))
             .map_err(|_| Held::Wait)?
             .unwrap_or_default();
+        if target.start_lost(Some(&ack)) {
+            return Err(Held::StartLost);
+        }
         let mut hide = false;
         for record in &mut cp.parse.counts {
             if record.live_in(gate).is_some() {
@@ -436,7 +441,7 @@ impl Pass<'_, '_> {
             if !repair && (alone || batch.separate(self.pin(index, key))) {
                 batch.flush(self, journal, target, report)?;
             }
-            let result = match self.check(index, key, &journal.files[key], posted) {
+            let result = match self.check(index, key, target, &journal.files[key], posted) {
                 Ok(ready) => {
                     if !owed {
                         self.owe(&keys, index, &mut report.stats)?;
@@ -503,6 +508,7 @@ impl Pass<'_, '_> {
                         .swap(self.run, self.source, target, new, &mut report.stats)?;
                     journal.close(key);
                 }
+                Err(Held::StartLost) => report.start_unclear = true,
                 Err(Held::Ended(reason)) => journal.end(key, reason),
                 Err(Held::Wait | Held::Again) => {
                     if journal.files[key].tries >= limit {

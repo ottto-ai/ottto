@@ -3,6 +3,7 @@ use super::*;
 use crate::context_counter::TYPE_RULES;
 use crate::snapshot_roots::confirmed;
 
+mod admission;
 mod folders;
 mod post;
 mod receiver;
@@ -335,11 +336,11 @@ fn first_install_stays_silent_even_with_a_recount_hint() {
 
 #[test]
 fn the_first_kept_session_day_follows_the_daily_account_choice() {
-    use crate::backfill::{apply_claim_backfill_policy, load_backfill_state};
+    use crate::backfill::apply_claim_backfill_policy;
     let env = Env::new("recount-start");
     fs::remove_file(journal(&env)).unwrap();
     let mut server = Server::new(TODAY, true, 14);
-    let start = |user| harvest::saved_start(&load_backfill_state(&env.state), Some(user));
+    let start = |user| harvest::saved_start(&harvest::saved_state_for_pass(&env.state), Some(user));
     let first = |start| {
         harvest::recount::first_kept_day(
             &Server::new(TODAY, true, 14).target(start),
@@ -1111,7 +1112,7 @@ fn codex_starts_are_still_divided_after_the_swap() {
 
 #[test]
 fn repair_resends_only_days_the_account_brought_to_this_machine() {
-    use crate::backfill::{apply_claim_backfill_policy, load_backfill_state};
+    use crate::backfill::apply_claim_backfill_policy;
     for full in [false, true] {
         for enabled in [false, true] {
             let mut c = Case::import("recount-account", SOURCE, 2);
@@ -1125,7 +1126,7 @@ fn repair_resends_only_days_the_account_brought_to_this_machine() {
             } else {
                 "a"
             };
-            let start = harvest::saved_start(&load_backfill_state(dir), Some(user));
+            let start = harvest::saved_start(&harvest::saved_state_for_pass(dir), Some(user));
             c.server.days = if enabled { 14 } else { 0 };
             let line = c.server.step(&c.env, SOURCE, start, &mut None).unwrap();
             assert!(line.contains("repaired=1"));
