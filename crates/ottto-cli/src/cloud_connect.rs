@@ -1,6 +1,7 @@
 //! Cloud setup orchestration and CLI output.
 
 mod aws;
+mod gcp;
 mod stack;
 
 use self::aws::Aws;
@@ -11,7 +12,7 @@ use crate::{
 };
 use ottto_protocol::{
     cloud_uuid, expected_local_control_protocol_version, CliError, CliErrorCode,
-    CloudConnectEnsure, CloudConnectFailure as Failure, CloudConnectSubmit,
+    CloudConnectEnsure, CloudConnectFailure as Failure, CloudConnectSubmit, Expect,
     LocalControlCommand as Command, LocalControlRequest, RedactedValue,
     CLOUD_CONNECT_MAX_TIMEOUT_MS,
 };
@@ -42,7 +43,7 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
             match reply {
                 Ok(value) => {
                     result.account_id = string(&value, "account_id").map(str::to_owned);
-                    result.state = string(&value, "state").map(str::to_owned);
+                    result.record_state(&value);
                     result.web_url = web_url(&value);
                     result.cleanup =
                         ended_cleanup(&value, None, Reply::Read, invocation.output_mode);
@@ -57,13 +58,13 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 Err(error) => result.finish(&invocation, Some(error), None, None, None),
             }
         }
-        CloudCommand::Connect(args) => {
+        CloudCommand::Connect(mut args) => {
             let deadline = Instant::now() + Duration::from_secs(args.timeout);
             let mut result = ResultState {
-                source: args.source.slug(),
+                source: Some(args.source.slug()),
                 ..ResultState::default()
             };
-            let mut error = connect(&invocation, &args, deadline, &mut result).err();
+            let mut error = connect(&invocation, &mut args, deadline, &mut result).err();
             let resume = error
                 .as_mut()
                 .and_then(|error| resume_after(&args, invocation.output_mode, error, &result));
@@ -71,7 +72,11 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                 &invocation,
                 error,
                 resume,
-                Some("Amazon Bedrock billing is connected."),
+                Some(if args.source.slug() == "vertex" {
+                    "Google Vertex AI billing is connected."
+                } else {
+                    "Amazon Bedrock billing is connected."
+                }),
                 None,
             )
         }
@@ -91,6 +96,7 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
             }
             let deadline = Instant::now() + CANCEL_TIMEOUT;
             let mut result = ResultState {
+                source: args.undo.then_some("vertex"),
                 attempt_id: Some(args.attempt.clone()),
                 ..ResultState::default()
             };
@@ -100,9 +106,9 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                     timeout_ms,
                 }
             });
-            let settled = reply.map(|value| {
+            let settled = reply.and_then(|value| {
                 result.account_id = string(&value, "account_id").map(str::to_owned);
-                result.state = string(&value, "state").map(str::to_owned);
+                result.record_state(&value);
                 result.web_url = web_url(&value);
                 result.cleanup = ended_cleanup(
                     &value,
@@ -110,10 +116,16 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                     Reply::Settled,
                     invocation.output_mode,
                 );
+                if args.undo {
+                    gcp::undo(&value, &args.attempt, invocation.output_mode)?;
+                    result.cleanup = None;
+                }
+                Ok(())
             });
             match settled {
                 Ok(()) => {
                     let message = match result.state.as_deref() {
+                        _ if args.undo => "Vertex setup removed.",
                         Some("cancelled") => "Cloud setup cancelled.",
                         Some("expired") => "This cloud setup has already expired.",
                         Some("saved") => "This setup has already saved the connection.",
@@ -121,12 +133,18 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
                     };
                     result.finish(&invocation, None, None, Some(message), None)
                 }
+                Err(error) if args.undo && error.code == "gcp_setup_refused" => {
+                    result.cleanup = None;
+                    result.finish(&invocation, Some(error), None, None, None)
+                }
                 Err(error) => {
                     let mut argv = vec!["ottto", "cloud", "cancel", "--attempt"]
                         .into_iter()
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
                     argv.push(args.attempt);
+                    // An unsuccessful cancel cannot authorize deletion. Retry settlement
+                    // only, even if the original command requested undo.
                     add_profile_flag(&mut argv, args.profile.as_deref());
                     add_output_flags(&mut argv, invocation.output_mode);
                     result.finish(&invocation, Some(error), Some(argv), None, None)
@@ -138,7 +156,11 @@ pub(super) fn run(invocation: Invocation, command: CloudCommand) -> i32 {
 
 #[derive(Default)]
 struct ResultState {
-    source: &'static str,
+    source: Option<&'static str>,
+    target: Option<Value>,
+    older_access_instructions: Option<String>,
+    monitoring: Option<Value>,
+    choices: Vec<String>,
     attempt_id: Option<String>,
     account_id: Option<String>,
     state: Option<String>,
@@ -160,6 +182,20 @@ struct ResultState {
 }
 
 impl ResultState {
+    fn record_state(&mut self, attempt: &Value) {
+        // The attempt's own source wins over what the command implied.
+        self.source = match string(attempt, "source") {
+            Some("bedrock") => Some("bedrock"),
+            Some("vertex") => Some("vertex"),
+            _ => self.source,
+        };
+        self.state = string(attempt, "state").map(str::to_owned);
+        if attempt["source"] == "vertex" && attempt["state"] == "saved" {
+            self.older_access_instructions =
+                string(attempt, "older_access_instructions").map(str::to_owned);
+        }
+    }
+
     /// Only a page on the web origin the service paired with this Mac's API; with no such origin
     /// known (an old or unreachable service) the user gets the message alone.
     fn connect_url<'a>(&'a self, action: &str, error: Option<&'a Failure>) -> Option<&'a str> {
@@ -201,6 +237,9 @@ impl ResultState {
             OutputMode::Human => {
                 let message = payload["message"].as_str().unwrap_or_default();
                 println!("{}", sanitize_for_terminal(message));
+                if let Some(instructions) = &self.older_access_instructions {
+                    println!("{}", sanitize_for_terminal(instructions));
+                }
                 if let Some(state) = payload["status"]
                     .as_str()
                     .filter(|_| status_payload.is_some())
@@ -253,10 +292,10 @@ impl ResultState {
             |error| error.message.as_ref(),
         );
         let connect_url = self.connect_url(action, error);
-        json!({
+        let mut output = json!({
             "schema_version": SCHEMA,
             "status": self.state.as_deref().unwrap_or(if error.is_some() { "failed" } else { "connected" }),
-            "source": if self.source.is_empty() { "bedrock" } else { self.source },
+            "source": self.source,
             "attempt_id": self.attempt_id,
             "account_id": self.account_id,
             "code": error.map(|error| &error.code),
@@ -274,7 +313,21 @@ impl ResultState {
             "cleanup": self.cleanup.as_ref().or(self.predecessor_cleanup.as_ref()),
             "predecessor_cleanup": self.predecessor_cleanup,
             "attempt": status_payload,
-        })
+        });
+        // Status already includes the original attempt and its instructions.
+        if let (None, Some(text)) = (status_payload, &self.older_access_instructions) {
+            output["older_access_instructions"] = json!(text);
+        }
+        if let Some(monitoring) = &self.monitoring {
+            output["monitoring"] = monitoring.clone();
+        }
+        if let Some(target) = &self.target {
+            output["target"] = target.clone();
+        }
+        if !self.choices.is_empty() || error.is_some_and(|e| e.code == "table_choice_needed") {
+            output["choices"] = json!(self.choices);
+        }
+        output
     }
 }
 
@@ -426,6 +479,14 @@ fn daemon_unavailable_because(error: &CliError) -> Failure {
     failure
 }
 
+fn service_outdated() -> Failure {
+    Failure::new(
+        "service_outdated",
+        "Update the Ottto app or connect on the web.",
+        "use_web",
+    )
+}
+
 fn daemon_failure(error: CliError) -> Failure {
     let code = match error.code {
         CliErrorCode::InvalidRequest
@@ -434,11 +495,7 @@ fn daemon_failure(error: CliError) -> Failure {
                 .contains("unsupported local control protocol_version")
                 || error.message.contains("unknown variant `cloud_connect_") =>
         {
-            return Failure::new(
-                "service_outdated",
-                "Update the Ottto app or connect on the web.",
-                "use_web",
-            );
+            return service_outdated();
         }
         CliErrorCode::InvalidRequest if error.message.contains("connected to Ottto") => {
             return Failure::new("not_paired", "Pair this Mac with Ottto first.", "pair_mac");
@@ -466,16 +523,12 @@ fn daemon_failure(error: CliError) -> Failure {
 
 fn connect(
     invocation: &Invocation,
-    args: &CloudConnectArgs,
+    args: &mut CloudConnectArgs,
     deadline: Instant,
     result: &mut ResultState,
 ) -> Result<(), Failure> {
-    if args.source.slug() != "bedrock" {
-        return Err(Failure::new(
-            "source_web_only",
-            "Connect Google Vertex AI in the Ottto web app.",
-            "use_web",
-        ));
+    if args.source.slug() == "vertex" {
+        return gcp::connect(invocation, &mut args.0, deadline, result);
     }
     if args
         .profile
@@ -506,6 +559,7 @@ fn connect(
     let mut session = aws.export(deadline)?;
     let account = aws.identity(&session, deadline)?;
     result.account_id = Some(account.clone());
+    let expect = Expect::AwsAccount(account.clone());
     progress(invocation, "aws_identity", json!({"account_id": account}));
 
     // A resumed request first reads the attempt it reached. Once that attempt saved or ended, the
@@ -524,7 +578,7 @@ fn connect(
             attempt["state"].as_str(),
             Some("saved" | "expired" | "cancelled")
         ) {
-            return poll(invocation, deadline, result, attempt, id, &account);
+            return poll(invocation, deadline, result, attempt, id, &expect);
         }
     }
 
@@ -534,7 +588,8 @@ fn connect(
         restart: args.restart,
         metrics: args.reads_metrics(),
         client_request_id,
-        observed_aws_account_id: account.clone(),
+        observed_aws_account_id: Some(account.clone()),
+        gcp_target: None,
     };
     let mut attempt = call(invocation, deadline, |timeout_ms| {
         Command::CloudConnectEnsure {
@@ -657,7 +712,7 @@ fn connect(
             )
         })?;
         progress(invocation, "stack_ready", json!({"attempt_id": id}));
-        let body = CloudConnectSubmit {
+        let body = CloudConnectSubmit::Aws {
             input_revision: revision,
             account_id: account.clone(),
             stack_id: stack,
@@ -672,7 +727,7 @@ fn connect(
         })?;
         progress(invocation, "submitted", json!({"attempt_id": id}));
     }
-    poll(invocation, deadline, result, attempt, &id, &account)
+    poll(invocation, deadline, result, attempt, &id, &expect)
 }
 
 /// Describe the selected grant before creating the stack, including with older servers.
@@ -736,27 +791,44 @@ fn check_features(status: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
+fn poll_command(id: &str, expect: &Expect, timeout_ms: u64) -> Command {
+    let (observed_aws_account_id, gcp_expect) = match expect {
+        Expect::AwsAccount(account) => (Some(account.clone()), None),
+        Expect::Gcp(gcp) => (None, Some(gcp.clone())),
+    };
+    Command::CloudConnectPoll {
+        attempt_id: id.into(),
+        observed_aws_account_id,
+        gcp_expect,
+        timeout_ms,
+    }
+}
+
 fn poll(
     invocation: &Invocation,
     deadline: Instant,
     result: &mut ResultState,
     mut attempt: Value,
     id: &str,
-    account: &str,
+    expect: &Expect,
 ) -> Result<(), Failure> {
     let mut last_stage = String::new();
     let mut last_approval = Value::Null;
     let mut approved = false;
     loop {
         let state = string(&attempt, "state").ok_or_else(invalid_server)?;
-        if attempt["account_id"] != account {
+        if attempt["source"] != expect.source() {
+            return Err(invalid_server());
+        }
+        result.web_url = web_url(&attempt).or(result.web_url.take());
+        if matches!(expect, Expect::AwsAccount(id) if attempt["account_id"] != id.as_str()) {
             return Err(Failure::new(
                 "account_mismatch",
                 "The setup is for a different AWS account.",
                 "restart",
             ));
         }
-        result.state = Some(state.into());
+        result.record_state(&attempt);
         let stage = match state {
             "saved" | "connected" => return Ok(()),
             "cli_failed" | "cancelled" | "expired" => {
@@ -776,6 +848,9 @@ fn poll(
                 let code = string(&attempt, "code").unwrap_or(state);
                 let message = string(&attempt, "message")
                     .unwrap_or("Cloud setup ended. Run the command again.");
+                if expect.source() == "vertex" && attempt["next_action"] == "use_web" {
+                    return Err(Failure::new(code, message, "use_web"));
+                }
                 let action = if attempt["next_action"] == "restart" {
                     "restart"
                 } else {
@@ -803,6 +878,9 @@ fn poll(
                 }
             }
             "cli_approval" => {
+                if expect.source() == "vertex" && attempt["next_action"] == "set_up_on_mac" {
+                    return Err(gcp::app_required());
+                }
                 if attempt["next_action"] == "use_web" {
                     return Err(Failure::new(
                         "no_approval_method",
@@ -840,11 +918,7 @@ fn poll(
                 return Err(approval_timeout(result, error));
             }
             match call(invocation, deadline, |timeout_ms| {
-                Command::CloudConnectPoll {
-                    attempt_id: id.into(),
-                    observed_aws_account_id: account.into(),
-                    timeout_ms,
-                }
+                poll_command(id, expect, timeout_ms)
             }) {
                 Ok(value) => {
                     attempt = value;
@@ -899,6 +973,9 @@ fn ended_cleanup(
     reply: Reply,
     mode: OutputMode,
 ) -> Option<Value> {
+    if value["source"] == "vertex" {
+        return gcp::cleanup(value, reply, mode);
+    }
     let reference: CleanupReference =
         serde_json::from_value(value["ended_attempt_cleanup"].clone()).ok()?;
     let own = value["attempt_id"].as_str() == Some(reference.attempt_id.as_str());
@@ -925,7 +1002,6 @@ fn ended_cleanup(
     }
 }
 
-/// The connections page the service built from the web origin paired with its Ottto API.
 /// An ensure reply that ends the run before any AWS work.
 fn ensure_settled(attempt: &Value, result: &mut ResultState) -> Option<Result<(), Failure>> {
     match attempt["state"].as_str() {
@@ -950,6 +1026,7 @@ fn ensure_settled(attempt: &Value, result: &mut ResultState) -> Option<Result<()
     }
 }
 
+/// The connections page the service built from the web origin paired with its Ottto API.
 fn web_url(value: &Value) -> Option<String> {
     string(value, "connect_url")
         .filter(|url| url.starts_with("https://"))
@@ -986,7 +1063,7 @@ fn predecessor_cleanup(
 /// A failed read of the attempt: a read that may succeed later keeps the same resume command
 /// (`repeat`), since the attempt may still be open and saving. Say so, and that `--restart` is
 /// not a targeted way out.
-fn explain_failed_read(error: &mut Failure, repeat: bool) {
+fn explain_failed_read(error: &mut Failure, repeat: bool, source: &str) {
     let reason = error.message.trim_end().to_owned();
     let resume = if repeat {
         "Could not read the setup this command resumes, so the resume command is unchanged: run \
@@ -998,7 +1075,7 @@ fn explain_failed_read(error: &mut Failure, repeat: bool) {
     error.message = format!(
         "{reason} {resume} --restart does not target that setup: it ends whatever cloud setup is \
          current for this workspace on this Mac and starts a new one. Check `ottto cloud status \
-         --source bedrock` first, and restart only after confirming that setup is the one to \
+         --source {source}` first, and restart only after confirming that setup is the one to \
          replace."
     )
     .trim_start()
@@ -1015,13 +1092,26 @@ fn resume_after(
     error: &mut Failure,
     result: &ResultState,
 ) -> Option<Vec<String>> {
+    if args.source.slug() == "vertex"
+        && (error.next_action == "use_web"
+            || (error.code == "table_choice_needed" && args.table.is_none())
+            || matches!(
+                error.code.as_str(),
+                "reconnect_required" | "vertex_timeout_too_short"
+            )
+            || (result.attempt_id.is_some()
+                && args.setup_code.is_none()
+                && error.next_action != "restart"))
+    {
+        return None;
+    }
     let request_id = result
         .request_id
         .as_deref()
         .filter(|_| !ends_attempt(error, result.state.as_deref()));
     let attempt_id = request_id.and(result.attempt_id.as_deref());
     if result.read_failed {
-        explain_failed_read(error, request_id.is_some());
+        explain_failed_read(error, request_id.is_some(), args.source.slug());
         // A read that ended the attempt gets no resume command.
         request_id?;
     }
@@ -1130,15 +1220,19 @@ fn resume(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    // Always named, so the rerun sends the same request whatever a later default is.
-    argv.push(
-        if args.reads_metrics() {
-            "--metrics"
-        } else {
-            "--billing-only"
-        }
-        .into(),
-    );
+    if args.source.slug() == "vertex" {
+        gcp::resume_flags(args, &mut argv, request_id.is_some() && !restart);
+    } else {
+        // Always named, so the rerun sends the same request whatever a later default is.
+        argv.push(
+            if args.reads_metrics() {
+                "--metrics"
+            } else {
+                "--billing-only"
+            }
+            .into(),
+        );
+    }
     if args.reconnect {
         argv.push("--reconnect".into());
     }
@@ -1699,7 +1793,7 @@ mod tests {
         assert_eq!(request_failure(error, expired).code, "timed_out");
     }
 
-    fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
+    pub(super) fn cloud_invocation(socket: std::path::PathBuf) -> Invocation {
         Invocation {
             socket: socket.into(),
             request: LocalControlRequest {
@@ -1712,6 +1806,90 @@ mod tests {
             },
             output_mode: OutputMode::Json,
             auto_start: false,
+        }
+    }
+
+    /// A Bedrock CLI can still be polling when the local service updates.
+    /// Freeze both directions, including the command-specific version and field order.
+    #[test]
+    fn bedrock_requests_match_version_29() {
+        let mut invocation = cloud_invocation(absent_socket("wire"));
+        invocation.request.token = Some("fixture".into());
+        invocation.request.client_kind = Some(ottto_protocol::LocalClientKind::Cli);
+        let timeout_ms = 90_000;
+        let account = "123456789012";
+        for (command, frozen) in [
+            (
+                Command::CloudConnectEnsure {
+                    body: CloudConnectEnsure {
+                        source: "bedrock".into(),
+                        reconnect: false,
+                        restart: false,
+                        metrics: true,
+                        client_request_id: "start".into(),
+                        observed_aws_account_id: Some(account.into()),
+                        gcp_target: None,
+                    },
+                    timeout_ms,
+                },
+                r#""command":"cloud_connect_ensure","body":{"source":"bedrock","reconnect":false,"restart":false,"metrics":true,"client_request_id":"start","observed_aws_account_id":"123456789012"},"timeout_ms":90000"#,
+            ),
+            (
+                Command::CloudConnectSubmit {
+                    attempt_id: ATTEMPT.into(),
+                    body: CloudConnectSubmit::Aws {
+                        input_revision: 1,
+                        account_id: account.into(),
+                        stack_id: format!("arn:aws:cloudformation:us-east-1:{account}:stack/ottto-read-m-abcdefgh/{ATTEMPT}"),
+                        request_id: "submit".into(),
+                    },
+                    timeout_ms,
+                },
+                r#""command":"cloud_connect_submit","attempt_id":"123e4567-e89b-12d3-a456-426614174000","body":{"input_revision":1,"account_id":"123456789012","stack_id":"arn:aws:cloudformation:us-east-1:123456789012:stack/ottto-read-m-abcdefgh/123e4567-e89b-12d3-a456-426614174000","request_id":"submit"},"timeout_ms":90000"#,
+            ),
+            (
+                poll_command(ATTEMPT, &Expect::AwsAccount(account.into()), timeout_ms),
+                r#""command":"cloud_connect_poll","attempt_id":"123e4567-e89b-12d3-a456-426614174000","observed_aws_account_id":"123456789012","timeout_ms":90000"#,
+            ),
+            (
+                Command::CloudConnectStatus { attempt_id: Some(ATTEMPT.into()), timeout_ms },
+                r#""command":"cloud_connect_status","attempt_id":"123e4567-e89b-12d3-a456-426614174000","timeout_ms":90000"#,
+            ),
+            (
+                Command::CloudConnectCancel { attempt_id: ATTEMPT.into(), timeout_ms },
+                r#""command":"cloud_connect_cancel","attempt_id":"123e4567-e89b-12d3-a456-426614174000","timeout_ms":90000"#,
+            ),
+        ] {
+            let wire = format!(r#"{{"request_id":"req_cloud_budget","protocol_version":29,"token":"fixture","client_kind":"cli",{frozen}}}"#);
+            let received: LocalControlRequest = serde_json::from_str(&wire).unwrap();
+            assert_eq!(received.command, command);
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let (sent, _) = budgeted(&invocation, deadline, &|_| command.clone()).unwrap();
+            assert_eq!(serde_json::to_vec(&sent).unwrap(), wire.as_bytes());
+        }
+    }
+
+    /// Feature status must cross an update in either direction.
+    #[test]
+    fn cloud_status_matches_version_15() {
+        let invocation = cloud_invocation(absent_socket("status-wire"));
+        for source in ["bedrock", "vertex"] {
+            let wire = format!(
+                r#"{{"request_id":"req_cloud_budget","protocol_version":15,"command":"cloud_status","source":"{source}"}}"#
+            );
+            let received: LocalControlRequest = serde_json::from_str(&wire).unwrap();
+            ottto_protocol::validate_local_control_protocol_version(
+                received.protocol_version,
+                &received.command,
+            )
+            .unwrap();
+            let (sent, _) = budgeted(&invocation, Instant::now() + COMMAND_BUDGET, &|_| {
+                Command::CloudStatus {
+                    source: Some(source.into()),
+                }
+            })
+            .unwrap();
+            assert_eq!(serde_json::to_vec(&sent).unwrap(), wire.as_bytes());
         }
     }
 
