@@ -5,6 +5,8 @@ use crate::claude_local_otel::{self as otel, TelemetryGeneration};
 use crate::snapshot_client::StatusRowsRefused;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+mod status_refusal_wait;
+
 pub(super) const CONTRACT: &str = "claude_otel_only_sessions:v1";
 #[derive(Clone, Copy)]
 pub(super) struct Window {
@@ -742,6 +744,8 @@ pub(crate) fn agent_status_source_enabled_in(
 pub(super) enum StatusUploadFailure {
     /// Nothing was sent: the app waits after an earlier refusal.
     UploadBackoff,
+    /// Nothing was sent: the server refused this same content before.
+    SameContentRefused,
     RelayToken(FailureClass),
     StatusUpload(FailureClass),
 }
@@ -778,12 +782,30 @@ impl FailureClass {
             rows: error.downcast_ref().copied(),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(status: u16) -> Self {
+        let diagnostics = UploadFailureDiagnostics::http_for_test(status);
+        Self::of(&anyhow::Error::new(diagnostics))
+    }
+
+    /// Whether the server refused what was sent, so that sending it again
+    /// changes nothing. A 401 or a 403 refuses the token, not the content.
+    pub(super) fn refuses_content(self) -> bool {
+        self.retryable == Some(false)
+            && self
+                .http_status
+                .is_some_and(|status| (400..500).contains(&status) && !matches!(status, 401 | 403))
+    }
 }
 
 impl std::fmt::Display for StatusUploadFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (cause, class) = match self {
             Self::UploadBackoff => return formatter.write_str("cause=upload_backoff"),
+            Self::SameContentRefused => {
+                return formatter.write_str("cause=same_content_refused");
+            }
             Self::RelayToken(class) => ("relay_token", class),
             Self::StatusUpload(class) => ("status_upload", class),
         };
@@ -824,6 +846,25 @@ impl std::fmt::Display for StatusUploadsFailed {
 
 impl std::error::Error for StatusUploadsFailed {}
 
+/// The word for a finished status round in the log, and whether the next pass
+/// keeps its regular time. A round that only waits after a refusal does: the
+/// short retry after a failure would send nothing.
+pub(crate) fn status_round_outcome(result: &Result<usize>) -> (&'static str, bool) {
+    match result {
+        Ok(_) => ("ok", true),
+        Err(error) => match error.downcast_ref::<StatusUploadsFailed>() {
+            Some(StatusUploadsFailed(failures))
+                if failures
+                    .iter()
+                    .all(|(_, failure)| *failure == StatusUploadFailure::SameContentRefused) =>
+            {
+                ("waiting", true)
+            }
+            _ => ("error", false),
+        },
+    }
+}
+
 pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Result<usize> {
     let (device, device_secret) = load_snapshot_device_credentials()?;
     let Some(machine_id) = snapshot_machine_id(&device)? else {
@@ -852,6 +893,12 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
             failures.push((source.api_slug(), StatusUploadFailure::UploadBackoff));
             continue;
         }
+        let binding = client.relay_auth_binding(&device, &device_secret, source);
+        let content = status_refusal_wait::content((binding, &machine_id), &source_snapshots);
+        if status_refusal_wait::waits(source, content) {
+            failures.push((source.api_slug(), StatusUploadFailure::SameContentRefused));
+            continue;
+        }
         let relay_token = match client.issue_status_relay_token(&device, &device_secret, source) {
             Ok(token) => token,
             Err(error) => {
@@ -877,11 +924,19 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
             Ok(accepted) => {
                 uploaded += accepted;
                 transport_cycle.note_success();
+                status_refusal_wait::note_accepted(source);
             }
             Err(error) => {
                 transport_cycle.note_error(&error);
-                let failure = StatusUploadFailure::StatusUpload(FailureClass::of(&error));
-                failures.push((source.api_slug(), failure));
+                let class = FailureClass::of(&error);
+                if let Some(wait) = status_refusal_wait::note_failure(source, content, class) {
+                    eprintln!(
+                        "agent status upload waits after a refusal: {}: wait_secs={}",
+                        source.api_slug(),
+                        wait.as_secs()
+                    );
+                }
+                failures.push((source.api_slug(), StatusUploadFailure::StatusUpload(class)));
             }
         }
     }
