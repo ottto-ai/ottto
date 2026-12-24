@@ -108,7 +108,7 @@ fn run_pass(
 ) -> SourceStats {
     let now = day(n);
     uploader.now = Some(now);
-    let saved = crate::backfill::load_backfill_state(&env.state);
+    let saved = harvest::saved_state_for_pass(&env.state);
     let start = harvest::saved_start(&saved, Some(uploader.credential));
     let mut run = Run {
         clock: &env.clock,
@@ -709,3 +709,7 @@ fn claude_starts_again_when_switched_back() {
 fn codex_starts_again_when_switched_back() {
     starts_again_when_switched_back(Source::Codex);
 }
+
+mod counts;
+mod reader;
+mod start_lost;

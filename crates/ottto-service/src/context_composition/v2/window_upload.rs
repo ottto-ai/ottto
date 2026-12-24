@@ -1158,16 +1158,20 @@ pub(super) struct Record {
     withheld: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_model: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) claude_charged: Option<super::claude::ClaudeCharged>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) codex_charged: Option<crate::snapshots::CodexCharged>,
     // A missing turn model disables sizing but preserves pending request attribution.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) turn_model_missing: bool,
-    window: Option<Box<Window>>,
+    pub(super) window: Option<Box<Window>>,
     #[serde(
         default,
         deserialize_with = "known_starts",
         skip_serializing_if = "Saved::is_empty"
     )]
-    starts: Saved,
+    pub(super) starts: Saved,
     // Only older checkpoints kept excess loads outside the open window.
     #[serde(default)]
     extra_other_loads: u64,
@@ -1184,6 +1188,9 @@ pub(super) struct Record {
 pub(super) fn heap(records: &[Record]) -> usize {
     let mut bytes = std::mem::size_of_val(records);
     for r in records {
+        if let Some(charged) = &r.codex_charged {
+            bytes += charged.heap_bytes();
+        }
         bytes += r.next_model.as_deref().map_or(0, str::len);
         bytes += r.starts.heap_bytes();
         bytes += r.window.as_deref().map_or(0, Window::heap_bytes);
@@ -1199,17 +1206,36 @@ fn generation(last: &mut u64, now: u64) -> Option<u64> {
 }
 
 pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool {
+    let end = if close { End::Close } else { End::Pass };
+    finish_window(records, revision, end)
+}
+
+pub(super) fn settle(records: &mut [Record], revision: u64) -> bool {
+    finish_window(records, revision, End::Settle)
+}
+
+enum End {
+    Pass,
+    Settle,
+    Close,
+}
+
+fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
     let Some(r) = records.last_mut() else {
         return false;
     };
+    let close = matches!(end, End::Close);
     let Some(w) = &mut r.window else {
         return close && r.starts.discard_pending();
     };
-    if close {
-        w.close();
-    } else {
-        w.idle();
+    match end {
+        End::Pass => w.idle(),
+        End::Settle => w.settle_idle(),
+        End::Close => w.close(),
     }
+    // A pass counts the bytes read with a window, even without new sums.
+    // An idle visit only changes the checkpoint when it drains new credit.
+    let mut changed = !matches!(end, End::Settle);
     for mut sums in w.drain() {
         sums.day = sums.day.max(r.floor);
         // A continuation may add only a diagnostic. With the hint off it
@@ -1217,11 +1243,13 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
         if sums.cache_only() && !r.skills_cache {
             if let Some((_, saved)) = r.units.get_mut(&sums.day) {
                 saved.merge(&sums);
+                changed = true;
             } else if !close {
                 w.defer_cache(&sums);
             }
             continue;
         }
+        changed = true;
         let unit = r.units.entry(sums.day).or_default();
         unit.0 = revision;
         unit.1.day = sums.day;
@@ -1232,7 +1260,7 @@ pub(super) fn finish(records: &mut [Record], revision: u64, close: bool) -> bool
         r.window = None;
     }
     r.starts.retain(r.window.as_deref(), &r.units);
-    true
+    changed
 }
 
 // Keep row order and indices intact: an unresolved split refers to them.
@@ -1241,6 +1269,11 @@ fn mask_window(window: &mut Window, claude: bool) {
 }
 
 impl Record {
+    pub(super) fn codex_charges(&mut self) -> &mut crate::snapshots::CodexCharged {
+        self.codex_charged
+            .get_or_insert_with(|| crate::snapshots::CodexCharged::new(self.from_zero))
+    }
+
     // Older senders sometimes withheld only in the receipt. Invalidate the
     // confirmation so apply_labels masks the whole window before reuse, even
     // when the receipt's day has already been cleared from the record.
@@ -1387,6 +1420,8 @@ impl Index {
                 agent: s.agent_author,
                 withheld: gate.current.labels_on_since.is_none(),
                 next_model: None,
+                claude_charged: None,
+                codex_charged: None,
                 turn_model_missing: false,
                 window: from_zero.then(Box::default),
                 starts: Saved::default(),
@@ -1435,20 +1470,29 @@ impl LineSink<'_> {
                 line.unix_timestamp_nanos() >= boundary && line <= OffsetDateTime::now_utc()
             })
     }
+    pub(super) fn counting_record<'a>(
+        &self,
+        records: &'a mut [Record],
+        copied: bool,
+    ) -> Option<&'a mut Record> {
+        records.last_mut().filter(|r| !copied && r.limit.is_some())
+    }
+
     pub(super) fn counter<'a>(
         &mut self,
         state: &'a mut ParseState,
         copied: bool,
     ) -> Option<&'a mut Window> {
-        self.start_counter(&mut state.counts, copied)?.1
+        self.counting_record(&mut state.counts, copied)?
+            .window
+            .as_deref_mut()
     }
     pub(super) fn start_counter<'a>(
         &self,
         records: &'a mut [Record],
         copied: bool,
     ) -> Option<(&'a mut Saved, Option<&'a mut Window>)> {
-        let r = records.last_mut()?;
-        (!copied && r.limit.is_some()).then_some(())?;
+        let r = self.counting_record(records, copied)?;
         Some((&mut r.starts, r.window.as_deref_mut()))
     }
     /// Weighs the text a read still holds, before its state is saved.
@@ -1567,6 +1611,9 @@ pub(super) struct Receipt {
     wire_revision: Option<u64>,
     answered: bool,
     invalid_build: Option<String>,
+    // Answers `not_applied` for this unit in a row; the last one ends the resending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_applied: Option<u8>,
     withheld: bool,
     folder: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1611,6 +1658,10 @@ pub(super) fn as_saved(ack: &mut UploadAck) {
 pub(super) type MaskStamp = (String, Option<i128>, Option<i64>);
 
 impl Gate {
+    fn by_column(&self) -> bool {
+        self.fresh_hint && self.current.token_types
+    }
+
     fn mask_stamp(&self) -> MaskStamp {
         (
             self.current.destination.clone(),
@@ -1655,8 +1706,18 @@ impl Receipt {
             self.invalid_build = Some(build.to_owned());
             return false;
         }
+        if results.contains(&Answer::NotApplied) {
+            let times = self.not_applied.unwrap_or(0).saturating_add(1);
+            self.not_applied = Some(times);
+            if times >= NOT_APPLIED_SENDS {
+                // The end of resending: this build leaves the unit as it leaves a refused one.
+                self.invalid_build = Some(build.to_owned());
+            }
+            return false;
+        }
         self.answered = true;
         self.invalid_build = None;
+        self.not_applied = None;
         self.frozen.clear();
         results.iter().all(|answer| *answer == Answer::Accepted)
     }
@@ -1686,12 +1747,16 @@ const PIECE_ROWS: usize = 5000;
 const PIECE_BYTES: usize = 640 * 1024;
 const POST_BYTES: usize = 512_000;
 const POST_UNITS: usize = 2_000;
+// A unit answered `not_applied` this many times in a row is not sent again by this build.
+const NOT_APPLIED_SENDS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
     Accepted,
     Final,
     Invalid,
+    // The server kept its earlier count of this file: the unit goes again.
+    NotApplied,
 }
 
 fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
@@ -1704,6 +1769,7 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
             "stored" | "replaced" | "duplicate" => Some(Answer::Accepted),
             "expired" | "stale" => Some(Answer::Final),
             "invalid" => Some(Answer::Invalid),
+            "not_applied" => Some(Answer::NotApplied),
             _ => None,
         })
         .collect()
@@ -2015,6 +2081,12 @@ impl SourceStats {
             + install
             + clock;
         let mut counts = self.windows.clone();
+        if self.lines.replies_before_birth > 0 {
+            counts.insert(
+                "replies_before_birth".into(),
+                self.lines.replies_before_birth,
+            );
+        }
         if self.lines.history_lines_skipped > 0 {
             counts.insert(
                 "history_lines_skipped".into(),
@@ -2087,8 +2159,8 @@ impl Projections {
     ) {
         let gate = sender.gate;
         let shard = super::scope::shard_id(key);
-        // A day waits for its open reply's output through the two days a
-        // file takes to go cold, not for a session that never writes again.
+        // Hold the whole pending charge through the next two server days.
+        // A later settlement can still send a revised day.
         let pending_day = record
             .window
             .as_deref()
@@ -2123,24 +2195,38 @@ impl Projections {
             if receipt.answered && receipt.revision == revision {
                 continue;
             }
-            let by_column = gate.fresh_hint && gate.current.token_types;
+            let by_column = gate.by_column();
+            let typed = by_column && sums.counted_by_type();
             if record.destination != gate.current.destination
                 || day > gate.day(&record.destination)
-                || (by_column && sums.counted_by_type() && pending_day == Some(day))
+                || (typed && pending_day == Some(day))
                 || !receipt.owed(revision, sender.build, by_column)
             {
                 self.held_days.insert(id, shard);
+                continue;
+            }
+            // A reply crossing midnight can leave only type totals on its
+            // last day. Never send an empty replacement in a narrower layout.
+            let skills_cache = gate.claude && gate.fresh_hint && gate.current.skills_cache;
+            let sends_cache = skills_cache && sums.cache_counted && !sums.cache.is_empty();
+            if !typed && !sums.types.is_empty() && !sums.has_ordinary_counts() && !sends_cache {
+                // A later hint can enable these totals only under matching rules.
+                if sums.counted_by_type() {
+                    self.held_days.insert(id, shard);
+                }
                 continue;
             }
             let mut next = Receipt {
                 revision,
                 wire_revision: Some(self.sequence.max(revision)),
                 claude: gate.claude,
-                skills_cache: gate.claude && gate.fresh_hint && gate.current.skills_cache,
+                skills_cache,
                 by_column,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
+                // The count outlives each new attempt; only an accepted answer clears it.
+                not_applied: receipt.not_applied,
                 ..Default::default()
             };
             let Ok((hidden, pieces)) = next.pieces(record, sums, key, info) else {
@@ -2566,7 +2652,7 @@ pub(super) fn send(
         "agent_source": source.label(),
         "machine_id": target.machine_id,
         "collector_version": super::COLLECTOR_VERSION,
-        "counting_version": 1,
+        "counting_version": if gate.by_column() { TYPE_RULES } else { 1 },
         "captured_at": run.now.format(&Rfc3339).ok()?,
         "units": []
     });

@@ -925,8 +925,11 @@ def cmd_report(r: Runner, a: argparse.Namespace) -> int:
     print(f"base {base[:10]}; members: " + " ".join(f"#{n}@{s[:10]}" for n, s in trailer_members))
     pre_test = job["conclusion"] != "success" and not tests_reached
     blamed: Dict[int, List[str]] = {}
-    if pre_test:
+    if job["conclusion"] == "skipped":
+        print("macOS job skipped (no macOS code changed): no macOS evidence; mac-main.yml tests the merged commit")
+    elif pre_test:
         print("failed before Runtime tests: no test evidence for any member")
+    if pre_test:
         for n, ch in changes.items():
             hit = sorted(ch.files & log.error_locations)
             if hit:
