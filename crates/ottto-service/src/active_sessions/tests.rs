@@ -2565,3 +2565,49 @@ fn test_snapshot(session_id: &str, last_activity: &str) -> SnapshotItem {
         attribution_facts: Vec::new(),
     }
 }
+
+/// [format] Old files and damaged app evidence preserve the activity baseline.
+#[test]
+fn host_start_supplement_is_independent_of_watermarks() {
+    let mut old = serde_json::json!({"watermarks":{"example":"2026-01-01T00:00:00Z"}});
+    let cache: ActiveSessionCache = serde_json::from_value(old.clone()).unwrap();
+    assert!(cache.host_starts.is_empty());
+    old["host_starts"] = serde_json::json!({"t3_code":"bad","conductor":42});
+    let cache: ActiveSessionCache = serde_json::from_value(old).unwrap();
+    assert_eq!(cache.watermarks["example"], "2026-01-01T00:00:00Z");
+    assert_eq!(cache.host_starts.t3_code, None);
+    assert_eq!(cache.host_starts.conductor, Some(42));
+}
+
+/// [behaviour] Local launcher evidence survives absent sender hints. A child,
+/// an inherited launcher or a start after last activity cannot advance it.
+#[test]
+fn local_launcher_needs_no_sender_and_respects_owned_start() {
+    use crate::snapshots::SnapshotOrigin;
+    let at = "2026-01-02T00:00:00Z";
+    let now = OffsetDateTime::parse(at, &Rfc3339).unwrap();
+    let mut item = test_snapshot("example", at);
+    item.source_started_at = Some(at.into());
+    item.origin = Some(SnapshotOrigin {
+        entrypoint: Some("t3-code".into()),
+        originator: Some("T3 Code".into()),
+        ..Default::default()
+    });
+    let mut starts = HostStarts::default();
+    starts.observe(SnapshotSource::ClaudeCode, &item, now);
+    assert_eq!(starts.t3_code, Some(now.unix_timestamp_nanos()));
+    let mut starts = HostStarts::default();
+    starts.observe(SnapshotSource::Codex, &item, now);
+    assert_eq!(starts.t3_code, Some(now.unix_timestamp_nanos()));
+    let mut ignored = HostStarts::default();
+    ignored.observe(SnapshotSource::Pi, &item, now);
+    item.source_last_activity_at = Some("2026-01-01T00:00:00Z".into());
+    ignored.observe(SnapshotSource::ClaudeCode, &item, now);
+    item.source_last_activity_at = Some(at.into());
+    let origin = item.origin.as_mut().unwrap();
+    origin.entrypoint_inherited = Some(true);
+    origin.source_subagent = Some(true);
+    ignored.observe(SnapshotSource::ClaudeCode, &item, now);
+    ignored.observe(SnapshotSource::Codex, &item, now);
+    assert!(ignored.is_empty());
+}
