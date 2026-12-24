@@ -319,9 +319,13 @@ pub(in crate::context_composition::v2) fn step(
     let path = journal_path(&run.state_dir, source);
     let (today, cut) = index.gate.recount_range(cut)?;
     report.start_unclear = first_kept_day(target, cut.unwrap_or(today), today).is_none();
+    let waits = cut.is_none() && index.gate.recount_waits_for_labels();
+    if waits {
+        report.stats.count("labels_off", 1);
+    }
     let mut journal = match load(&path).ok()? {
         Saved::Known(j) => j,
-        Saved::Missing if cut.is_some() => Box::new(Journal {
+        Saved::Missing if cut.is_some() || waits => Box::new(Journal {
             schema: SCHEMA,
             rule: if report.start_unclear { TYPE_RULES } else { 0 },
             ..Default::default()
@@ -329,8 +333,7 @@ pub(in crate::context_composition::v2) fn step(
         _ => return None,
     };
     if cut.is_none() && !journal.needs_repair() {
-        return journal
-            .has_history()
+        return (waits || journal.has_history())
             .then(|| journal.line(run.now, source, today, report));
     }
     if !report.start_unclear {

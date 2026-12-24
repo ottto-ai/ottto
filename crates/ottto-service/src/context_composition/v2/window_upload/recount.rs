@@ -46,9 +46,18 @@ impl Gate {
         if !self.by_column() || !valid_days(days) {
             return None;
         }
+        if self.recount_waits_for_labels() {
+            return Some((today, None));
+        }
         let span = days as Day - 1;
         let (width, cut) = *shared.get_or_insert((days, today - span));
         (width == days).then_some((cut + span, Some(cut)))
+    }
+
+    // A replacement made while labels are off carries no names, so it would
+    // remove the names of days the server already holds. The request stays open.
+    pub(in crate::context_composition::v2) fn recount_waits_for_labels(&self) -> bool {
+        self.current.recount_days != 0 && self.current.labels_on_since.is_none()
     }
 
     pub(in crate::context_composition::v2) fn binding(&self, machine: &str) -> Option<Binding> {

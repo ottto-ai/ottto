@@ -59,6 +59,16 @@ pub(in crate::context_composition::v2) fn rejected(
     example.relay.post_windows(body, attempts)
 }
 
+pub(in crate::context_composition::v2) fn labels_off(hint: &mut FetchedHint) {
+    hint.settings.as_mut().unwrap().labels_on_since = None;
+}
+
+// Model a saved count whose names were hidden when labels went off.
+pub(in crate::context_composition::v2) fn hide_names(r: &mut super::Record, claude: bool) {
+    omit_names(r, claude);
+    r.withheld = true;
+}
+
 // Model a counter that missed names on otherwise eligible lines.
 pub(in crate::context_composition::v2) fn omit_names(r: &mut super::Record, claude: bool) {
     for (_, sums) in r.units.values_mut() {

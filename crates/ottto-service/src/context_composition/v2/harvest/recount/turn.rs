@@ -154,11 +154,15 @@ impl Pass<'_, '_> {
         let mut hide = false;
         for record in &mut cp.parse.counts {
             if record.live_in(gate).is_some() {
-                if record.inherit_mask(&ack.windows) && repair.is_none() {
-                    return Err(Held::Ended("names_held"));
-                }
+                record.inherit_mask(&ack.windows);
                 hide |= record.hidden();
             }
+        }
+        // Hidden names stay hidden for the life of a saved count, so its
+        // replacement would remove the names of days sent before they were
+        // hidden. Only a repair goes on: its old count is already stale.
+        if hide && repair.is_none() {
+            return Err(Held::Ended("names_held"));
         }
         if entry.wait_until.is_some_and(|day| self.today < day) {
             return Err(Held::Wait("held_days"));
