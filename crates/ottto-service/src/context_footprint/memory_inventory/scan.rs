@@ -1147,7 +1147,7 @@ fn opaque_token(word: &str) -> bool {
 
 /// No control (Unicode Cc) or bidi control character, the receiver's rule.
 /// Other format characters (the zero-width joiner inside an emoji) pass.
-pub(super) fn plain_text(value: &str) -> bool {
+pub(crate) fn plain_text(value: &str) -> bool {
     !value.chars().any(|c| {
         c.is_control()
             || matches!(

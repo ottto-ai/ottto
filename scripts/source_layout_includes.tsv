@@ -40,7 +40,6 @@ crates/ottto-service/src/snapshots/tail_source/load.rs	path	refold_tests.rs
 crates/ottto-service/src/snapshots/tail_source/load.rs	path	settlement_tests.rs
 crates/ottto-service/src/snapshots/tail_source/seam.rs	path	transition_tests.rs
 crates/ottto-service/src/snapshots/tail_source/settlement_tests.rs	path	oracle_tests.rs
-crates/ottto-service/src/snapshots/tests.rs	include	tests/authority_proof_correction_tests.rs
 crates/ottto-service/src/snapshots/tests.rs	include	tests/census_held_key_tests.rs
 crates/ottto-service/src/snapshots/tests.rs	include	tests/checkpoint_main_tests.rs
 crates/ottto-service/src/snapshots/tests.rs	include	tests/claude_cache_gate_tests.rs

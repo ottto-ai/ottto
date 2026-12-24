@@ -290,7 +290,7 @@ fn page_from(
         )
         .unwrap();
     let mut ledger = progress.telemetry_only.take();
-    let (disposition, _, stats) = apply_claude_local_evidence_to_scan_with_ledger_and_budget(
+    let (disposition, stats) = apply_claude_local_evidence_to_scan_with_ledger_and_budget(
         &c.support,
         &mut page.scan,
         &mut page.index,

@@ -25,7 +25,8 @@ pub(crate) use memory_inventory::{
     checked_home_label, end_passes as end_memory_inventory_passes,
     erase_record as erase_memory_inventory_record,
     fence_for_uninstall as fence_memory_inventory_for_uninstall,
-    forget_root as forget_memory_inventory_root, open_regular, sha256_hex_shape, volume_is_local,
+    forget_root as forget_memory_inventory_root, open_regular, plain_text, sha256_hex_shape,
+    volume_is_local,
 };
 pub(crate) use pass_account::{utc_day_of_unix, PassAccount, UtcDay};
 

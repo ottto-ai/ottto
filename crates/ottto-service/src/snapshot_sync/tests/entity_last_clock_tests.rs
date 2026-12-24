@@ -188,7 +188,6 @@ fn lost_holder_correction_keeps_the_head_clock_through_ack_and_restart() {
             || Ok(()),
             Some(crate::snapshots::UnsettledUploadCause::UploadError),
             None,
-            Default::default(),
         )
         .unwrap();
         let restarted = ScanIndex::load(&index_path).unwrap();

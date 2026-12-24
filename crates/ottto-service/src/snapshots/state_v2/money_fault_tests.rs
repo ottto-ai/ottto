@@ -13,16 +13,9 @@ fn fixture() -> ScanIndex {
     raw["generation"] = json!(0);
     raw["claude_request_census"]["same-census"] =
         raw["claude_request_census"]["synthetic-file"].clone();
-    // Usage proof whose two members hold one shared request set: a repeated
-    // reference inside one ACCOUNTS row.
-    let excluded = json!(["b".repeat(64)]);
-    raw["claude_usage_family_witnesses"]["synthetic-family"] = json!({
-        "evidence_fingerprint": "e".repeat(64),
-        "member_request_id_fingerprints": {"synthetic-file": "f".repeat(64)},
-        "assigned_request_id_fingerprints": {},
-        "legacy_excluded_request_id_hashes":
-            {"synthetic-file": excluded, "same-member": excluded},
-    });
+    raw["claude_request_census"]["independent-census"] =
+        raw["claude_request_census"]["synthetic-file"].clone();
+    raw["claude_request_census"]["independent-census"]["b"] = json!("AAAAAAAAAAI=");
     // MISC multi-segment scalar alongside FILES, ACCOUNTS and CENSUS owners.
     raw["historical_replay_generation"] = json!("x".repeat(3 * 64 * 1024 + 17));
     serde_json::from_value(raw).unwrap()
@@ -89,8 +82,6 @@ fn money_presence_empty_null_and_zero_survive_all_kind_hydration() {
         let mut raw = serde_json::to_value(fixture()).unwrap();
         raw["accepted_snapshot_fingerprints"] = json!([]);
         raw["confirmed_empty_files"] = json!([]);
-        raw["claude_usage_family_witnesses"]["empty-family"] = json!({"evidence_fingerprint":"",
-            "member_request_id_fingerprints":{}, "assigned_request_id_fingerprints":{}});
         raw["snapshot_activity_at"] = json!({"absent-time":null,"empty-time":""});
         if let Some(value) = &value {
             raw["claude_history_cutoff_unix_seconds"] = value.clone();
@@ -130,7 +121,6 @@ fn money_presence_empty_null_and_zero_survive_all_kind_hydration() {
 fn money_missing_owner_or_segment_refuses_complete_hydration() {
     for kind in [
         "v1_field.census_shadow",
-        "proof.usage",
         "file.census",
         "file.entities",
         "setting.historical_replay_generation",
@@ -161,9 +151,9 @@ fn money_missing_owner_or_segment_refuses_complete_hydration() {
     }
 }
 
-/// [money] money ref diffs rollback and commit across census and usage proof.
+/// [money] money ref diffs rollback and commit across census owners.
 #[test]
-fn money_ref_diffs_rollback_and_commit_across_census_and_usage_proof() {
+fn money_ref_diffs_rollback_and_commit_across_census_owners() {
     let scratch = crate::test_scratch::ScratchDir::canonical("money-ref-diff");
     let mut db = money_test_support::populate(
         Source::Claude,
@@ -182,10 +172,6 @@ fn money_ref_diffs_rollback_and_commit_across_census_and_usage_proof() {
         .as_object_mut()
         .unwrap()
         .remove("same-census");
-    raw["claude_usage_family_witnesses"]["synthetic-family"]["legacy_excluded_request_id_hashes"]
-        .as_object_mut()
-        .unwrap()
-        .remove("same-member");
     let mut next: ScanIndex = serde_json::from_value(raw).unwrap();
     next.generation = 2;
     for commit in [false, true] {
@@ -225,10 +211,7 @@ fn money_missing_shared_value_refuses_instead_of_losing_request_membership() {
         BTreeMap::new(),
     );
     let all = assert_refs(&mut db);
-    assert!(
-        all.len() >= 2,
-        "independent census-prefix and full-hash domains"
-    );
+    assert!(all.len() >= 2, "independent live census sets");
     for key in all.keys() {
         let mut tx = db.begin(TxnMode::Write).unwrap();
         assert!(tx.delete(key).unwrap());
@@ -272,8 +255,6 @@ fn money_large_memberships_segment_and_preserve_exact_shared_domains() {
     let hashes = (0_u64..12_000)
         .map(|n| format!("{:x}", sha2::Sha256::digest(n.to_be_bytes())))
         .collect::<Vec<_>>();
-    raw["claude_usage_family_witnesses"]["synthetic-family"]["legacy_excluded_request_id_hashes"]
-        ["synthetic-file"] = json!(hashes);
     raw["file_snapshot_fingerprints"]["synthetic-file"] = json!(hashes);
     raw["historical_replay_generation"] = json!(hashes.join(""));
     let index: ScanIndex = serde_json::from_value(raw).unwrap();

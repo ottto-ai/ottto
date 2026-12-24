@@ -390,7 +390,6 @@ impl Drop for ReofferServer {
 
 struct CycleResult {
     result: Result<()>,
-    census_window_end: String,
     leased_offers: usize,
     cache_enabled: bool,
     index: ScanIndex,
@@ -466,11 +465,6 @@ impl ReofferPipeline {
         }
     }
 
-    /// One real due cycle at local time `now`.
-    fn cycle(&mut self, now: u64) -> CycleResult {
-        self.cycle_with_census(now, true)
-    }
-
     fn collection() -> AgentStatusCollection {
         AgentStatusCollection {
             codex_status_counts: None,
@@ -504,17 +498,14 @@ impl ReofferPipeline {
         })
     }
 
-    fn cycle_with_census(&mut self, now: u64, complete: bool) -> CycleResult {
+    /// One real due cycle at local time `now`.
+    fn cycle(&mut self, now: u64) -> CycleResult {
         let frame = self
             .prepare_cycle(now)
             .unwrap()
             .expect("real due preparation");
         let (preparation, index, scan) = collect_preparation_with_rotation(frame);
-        assert_eq!(
-            scan.census_complete, complete,
-            "synthetic census is complete unless authority debt withholds it"
-        );
-        let census_window_end = preparation.scan_started_at.clone();
+        assert!(scan.census_complete, "synthetic census should be complete");
         let cooldown_deferred = index.reason_reoffer_cooldown_deferred_count();
         let cache_enabled = preparation.cache_observations_enabled;
         let leased_offers = preparation.upload_progress.reason_reoffer_counts.selected;
@@ -545,7 +536,6 @@ impl ReofferPipeline {
         let progress_json = serde_json::to_value(&progress).unwrap();
         CycleResult {
             result,
-            census_window_end,
             leased_offers,
             cache_enabled,
             index,
@@ -1473,24 +1463,6 @@ fn protected_returning_root_emits_no_literal_v1_or_revision_3() {
         .home
         .join(".claude/projects/-synthetic-repo")
         .join(format!("{root}.jsonl"));
-    // An upgraded store's state: an older build stored the family's witness
-    // (no build proves a new one).
-    let mut index = ScanIndex::load(&first.index_path).unwrap();
-    let items = crate::snapshots::parse_claude_code_jsonl_file(
-        &transcript,
-        &first.census_window_end,
-        String::new(),
-    )
-    .unwrap();
-    assert!(
-        index.install_stored_claude_family_witness_from_support_for_test(
-            root,
-            &items,
-            &pipeline.support
-        ),
-        "the stored witness installs"
-    );
-    index.save_fixture(&first.index_path).unwrap();
     let bytes = std::fs::read(&transcript).unwrap();
     std::fs::remove_file(&transcript).unwrap();
     let absent = pipeline.cycle(t0 + 600);
@@ -1523,19 +1495,7 @@ fn protected_returning_root_emits_no_literal_v1_or_revision_3() {
                 <= effective_upload_body_witness_revision(SnapshotSource::ClaudeCode)
         );
     }
-    let settled = returned
-        .index
-        .claude_authority_record_for_test(root)
-        .is_none();
-    let held = returned
-        .index
-        .claude_authority_record_for_test(root)
-        .is_some()
-        && root_offers.is_empty();
-    assert!(
-        settled || held,
-        "the return settles or stays held: settled={settled} held={held}"
-    );
+    assert!(!returned.index.has_claude_authority_for_test(root));
 }
 
 /// The refusal, a conflict on its due daily offer, and the conflict's

@@ -126,7 +126,13 @@ fn reports(ids: Range<usize>) -> (ClaudeLocalOtelLoadReport, ClaudeTraceOwnershi
 fn mints_v1(index: &mut ScanIndex, result: &SourceScanResult, ids: Range<usize>) -> bool {
     let mut scan = result.clone();
     let (api, trace) = reports(ids);
-    let _ = apply_claude_reported_usage_to_scan_with_identity(&mut scan, &api, &trace, index, None);
+    let _ = apply_claude_reported_usage_to_scan_with_rows(
+        &mut scan,
+        &api,
+        &trace,
+        index,
+        ClaudeEvidenceRows::Whole(&BTreeMap::new()),
+    );
     scan.snapshots
         .iter()
         .any(|item| item.usage_accounting_contract.as_deref() == Some(V1))
@@ -1278,12 +1284,12 @@ fn fe_claude_prefix_cannot_admit_explicit_or_file_birth_posture() {
         }
         assert!(!mints_v1(&mut grown.index, &grown.result, 0..9));
         let (api, trace) = reports(0..9);
-        let disposition = apply_claude_reported_usage_to_scan_with_identity(
+        let disposition = apply_claude_reported_usage_to_scan_with_rows(
             &mut grown.result,
             &api,
             &trace,
-            &mut grown.index,
-            None,
+            &grown.index,
+            ClaudeEvidenceRows::Whole(&BTreeMap::new()),
         );
         assert!(!grown.result.snapshots.is_empty());
         assert!(grown.result.snapshots.iter().all(|item| {
