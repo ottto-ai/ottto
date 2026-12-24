@@ -1016,14 +1016,15 @@ already running can still send them.
 
 Turning labels off does not delete names the Ottto server already has. That
 includes any it stored earlier from uploads that arrived while labels were off.
-They are hidden on Ottto's pages while labels are off, and names that are still
-stored can show again when you turn labels back on. The uploads differ: a later
-upload without names can replace the names of MCP servers, tools and custom agents
-and the paths of opening files in a session, the stored tool and file lists of the
-daily context, the memory folder inventory, the scheduled task lists, the title and
-environment name of a Codex cloud task, and the counts of a session day the server
-accepts as an update. The lists and cloud tasks can get names back with later
-uploads made with labels on.
+They are hidden on Ottto's pages while labels are off, except the names of custom
+agent types, which can still show there and in answers from the Ottto connector.
+Names that are still stored can show again when you turn labels back on. The
+uploads differ: a later upload without names can replace the names of MCP servers,
+tools and custom agents and the paths of opening files in a session, the stored
+tool and file lists of the daily context, the memory folder inventory, the
+scheduled task lists, the title and environment name of a Codex cloud task, and the
+counts of a session day the server accepts as an update. The lists and cloud tasks
+can get names back with later uploads made with labels on.
 Session days from before you turned labels back on can stay without them. To have
 stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
