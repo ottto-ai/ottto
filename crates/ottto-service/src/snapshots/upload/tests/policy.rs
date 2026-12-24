@@ -455,6 +455,7 @@ fn names_off_sends_only_listed_tool_names() {
         // How a Codex code cell calls an MCP tool and the listed `web.run`.
         ("SENTINEL_server__SENTINEL_tool", 3),
         ("web__run", 2),
+        ("web.run", 1),
         ("mcp__SENTINEL_server__a", 2),
         ("tools.mcp__SENTINEL_server__b", 1),
         // Never a prefix, a suffix or another case of a listed name.
@@ -466,7 +467,7 @@ fn names_off_sends_only_listed_tool_names() {
         ("other", 10),
         ("exec_command", 9),
         (HIDDEN_MCP_NAME, 3),
-        ("web__run", 2),
+        ("web.run", 3),
     ];
     let expected: Vec<_> = expected.map(|(name, n)| (name.to_string(), n)).into();
     assert_eq!(sent_tools(&rows, OFF), expected);
@@ -536,7 +537,7 @@ fn a_codex_transcript_sends_no_tool_name_the_user_chose() {
         Some(vec![
             usage("other", 3),
             usage("exec_command", 1),
-            usage("web__run", 1)
+            usage("web.run", 1)
         ])
     );
     let after = items[0].activity_summary.as_ref().unwrap();
@@ -545,14 +546,10 @@ fn a_codex_transcript_sends_no_tool_name_the_user_chose() {
     assert_eq!(after.shell_commands, before.shell_commands);
 }
 
+/// An opening file waits with both identities until the first pass picks one:
+/// the row it then sends follows the list too.
 #[test]
 fn names_off_sends_only_listed_tool_names_for_opening_files() {
-    let file = |tool: &str| session_start::SnapshotOpeningFile {
-        request: 2,
-        tool: tool.to_string(),
-        path_hash: Some("hash".to_string()),
-        ..Default::default()
-    };
     let kept = [
         "Read",
         "exec",
@@ -561,23 +558,40 @@ fn names_off_sends_only_listed_tool_names_for_opening_files() {
         "nested_memory",
         "hook_additional_context",
     ];
+    let tools = || kept.iter().chain(&["SENTINEL_custom"]);
     for (policy, custom) in [(OFF, "other"), (ON, "SENTINEL_custom")] {
+        let policy = SnapshotUploadPolicy {
+            session_attribution_enabled: true,
+            ..policy
+        };
         let mut item = seeded();
         let start = item.session_start.as_mut().unwrap();
-        start.policy_applied = true;
+        start.policy_applied = false;
         start.opening_request_count = Some(1);
-        start.opening_files = kept
-            .iter()
-            .chain(&["SENTINEL_custom"])
-            .map(|tool| file(tool))
+        start.opening_files = Vec::new();
+        start.file_candidates = tools()
+            .map(|tool| session_start::OpeningFileCandidate {
+                row: session_start::SnapshotOpeningFile {
+                    request: 2,
+                    tool: tool.to_string(),
+                    ..Default::default()
+                },
+                path_hash: Some("hash".to_string()),
+                ..Default::default()
+            })
             .collect();
         let mut items = vec![item];
-        apply_upload_policy(SnapshotSource::Codex, &mut items, policy);
-        let sent = &items[0].session_start.as_ref().unwrap().opening_files;
-        let sent: Vec<_> = sent.iter().map(|file| file.tool.as_str()).collect();
+        // The second pass meets rows that are already picked.
+        for pass in 1..=2 {
+            apply_upload_policy(SnapshotSource::Codex, &mut items, policy);
+            let sent = &items[0].session_start.as_ref().unwrap().opening_files;
+            let sent: Vec<_> = sent.iter().map(|file| file.tool.as_str()).collect();
+            let expected: Vec<_> = kept.iter().copied().chain([custom]).collect();
+            assert_eq!(sent, expected, "pass {pass}");
+        }
         assert_eq!(
-            sent,
-            kept.iter().copied().chain([custom]).collect::<Vec<_>>()
+            wire(&items[0], policy).contains("SENTINEL_custom"),
+            policy.names()
         );
     }
 }

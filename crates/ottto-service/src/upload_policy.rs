@@ -530,25 +530,25 @@ fn hide_names(item: &mut SnapshotItem) -> bool {
     changed
 }
 
-/// The name a session upload may give a tool while names are off: its own when
-/// it is on the fixed list of the apps' built-in tools, else one of two shared
-/// names. An unknown kind of tool is therefore hidden until it is listed.
-fn withheld_tool(name: &str) -> &str {
+/// The name a session upload may give a tool while names are off: a name on the
+/// fixed list of the apps' built-in tools, else one of two shared names. An
+/// unknown kind of tool is therefore hidden until it is listed.
+fn withheld_tool(name: &str) -> &'static str {
     // Codex sends both `mcp__<server>__<tool>` and a `tools.`-prefixed spelling.
     // The server counts every such name as an MCP call, so nothing else joins it.
     if name.contains("mcp__") {
         return HIDDEN_MCP_NAME;
     }
-    // A Codex code cell calls the listed `web.run` as `web__run`.
-    match withheld_window_tool(&name.replacen("__", ".", 1)) {
-        OTHER_TOOL => OTHER_TOOL,
-        _ => name,
-    }
+    // A Codex code cell calls the listed `web.run` as `web__run`; both count there.
+    withheld_window_tool(&name.replacen("__", ".", 1))
 }
 
 /// Sums the rows that `label` gives one name, in the collector's order (highest
 /// count first, then name). False when no name changes.
-fn merge_tool_rows(rows: &mut Vec<SnapshotActivityCount>, label: impl Fn(&str) -> &str) -> bool {
+fn merge_tool_rows(
+    rows: &mut Vec<SnapshotActivityCount>,
+    label: impl Fn(&str) -> &'static str,
+) -> bool {
     if rows.iter().all(|row| label(&row.name) == row.name) {
         return false;
     }
