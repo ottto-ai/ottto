@@ -363,6 +363,19 @@ impl LineSink<'_> {
         }
     }
 
+    /// Whether the file's first line names a parent session (Claude only).
+    pub(super) fn names_parent(&mut self) -> bool {
+        let kind = r#"{"type":"fork-context-ref""#;
+        let at = At {
+            len: kind.len() as u64,
+            ..At::default()
+        };
+        self.place
+            .as_mut()
+            .and_then(|place| place.read(at))
+            .is_some_and(|start| start == kind)
+    }
+
     /// The classifier's context for one line.
     pub(super) fn ctx<'p>(
         &self,

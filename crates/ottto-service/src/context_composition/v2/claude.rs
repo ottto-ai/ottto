@@ -483,7 +483,16 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         (ts_secs, out.copied_before),
         (Some(ts), Some(before)) if ts < before
     );
-    let copied = fork == ClaudeForkLineProvenance::Inherited || older;
+    // A forked agent's file names its parent, then repeats the reply that
+    // launched the agent, dated before the file.
+    let ts_ms = ts.and_then(line_timestamp_ms);
+    let launched = line_type == "assistant"
+        && !state.request1_closed
+        && state.own_lines == 1
+        && ts_ms.is_some()
+        && ts_ms < state.own_from
+        && out.names_parent();
+    let copied = fork == ClaudeForkLineProvenance::Inherited || older || launched;
     if copied {
         state.copied_lines += 1;
         // Counted only: how much of a file predates it shows on the pass line.
@@ -504,7 +513,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         && message.as_ref().and_then(|m| m.model.str()).as_deref() == Some("<synthetic>");
     let labels = out.counter_labels(state, ts);
     let window = !synthetic && out.counter(state, copied).is_some();
-    let ts_ms = ts.and_then(line_timestamp_ms);
     if window && let Some(w) = out.counter(state, copied) {
         w.note_time(ts_ms);
         if line_type == "api-request-shape" {
