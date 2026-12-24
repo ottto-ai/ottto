@@ -55,7 +55,7 @@ impl Case {
     }
 }
 
-fn content(mut unit: Value) -> Value {
+pub(super) fn content(mut unit: Value) -> Value {
     for field in ["generation", "revision"] {
         unit.as_object_mut().unwrap().remove(field);
     }

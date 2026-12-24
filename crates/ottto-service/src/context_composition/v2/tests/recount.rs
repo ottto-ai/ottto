@@ -4,6 +4,7 @@ use crate::context_counter::TYPE_RULES;
 use crate::snapshot_roots::confirmed;
 
 mod admission;
+mod counts;
 mod folders;
 mod post;
 mod receiver;
