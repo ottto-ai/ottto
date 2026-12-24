@@ -315,26 +315,35 @@ fn resumed_summed_session_is_disclosed_and_the_walk_completes() {
     assert_resume_is_disclosed(&c, &session, index, &[&paths[0], &plain]);
 }
 
-/// A settled compressed single-file session whose saved record protects a
+/// Settled compressed single-file sessions whose saved records protect a
 /// priority tier.
-fn settled_priority_session(c: &Corpus) -> (PathBuf, StateV2ColdSession, ScanIndex) {
-    let path = c
-        .sessions
-        .join(format!("rollout-2026-10-07T09-00-00-{MAIN}.jsonl.zst"));
+fn settled_priority_sessions<const N: usize>(
+    c: &Corpus,
+    ids: [&str; N],
+) -> ([PathBuf; N], StateV2ColdSession, ScanIndex) {
+    let paths = ids.map(|id| {
+        c.sessions
+            .join(format!("rollout-2026-10-07T09-00-00-{id}.jsonl.zst"))
+    });
     let mut priority: Value = serde_json::from_str(turn(2).trim_end()).unwrap();
     priority["payload"]["service_tier"] = json!("priority");
-    let body = header(MAIN, Some("a")) + &turn(1) + &priority.to_string() + "\n";
-    let archive = codex_rollout_carry::codex_archive_bytes(body.as_bytes());
-    fs::write(&path, archive).unwrap();
+    for (path, id) in paths.iter().zip(ids) {
+        let body = header(id, Some("a")) + &turn(1) + &priority.to_string() + "\n";
+        let archive = codex_rollout_carry::codex_archive_bytes(body.as_bytes());
+        fs::write(path, archive).unwrap();
+    }
     let (session, prior) = c.publish();
-    let (_, first, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
-    assert_eq!((posts.len(), first.snapshots[0].request_count), (1, 2));
+    let (_, first, _, _) = accepted_page(&c.roots(), prior, 100, &[]);
+    assert_eq!(first.snapshots.len(), N);
+    assert!(first.snapshots.iter().all(|item| item.request_count == 2));
     let index = ScanIndex::load(session.path()).unwrap();
-    assert!(
-        index.files[&local_index_key(&path)].codex_applied_tier_receipt_required,
-        "the saved record protects the tier"
-    );
-    (path, session, index)
+    for path in &paths {
+        assert!(
+            index.files[&local_index_key(path)].codex_applied_tier_receipt_required,
+            "the saved record protects the tier"
+        );
+    }
+    (paths, session, index)
 }
 
 /// [regress] [money] The person goes on in a compressed session whose saved
@@ -347,7 +356,7 @@ fn resumed_priority_session_completes_and_counts_after_compression() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let c = Corpus::new();
-    let (path, session, index) = settled_priority_session(&c);
+    let ([path], session, index) = settled_priority_sessions(&c, [MAIN]);
     let plain = resume_compressed(&path, &turn(3));
     let mut index = assert_resume_is_disclosed(&c, &session, index, &[&plain]);
     compress_again(&plain);
@@ -373,32 +382,36 @@ fn resumed_priority_session_completes_and_counts_after_compression() {
 
 /// [money] A plain file under the old name excuses nothing by its name alone:
 /// not when it is too old for this walk to hold and count it, and not when it
-/// holds another session. The walk stays open and the saved record stays.
+/// holds another session, also when this walk holds it for that session. The
+/// walk stays open and the saved record stays.
 #[test]
 fn plain_name_that_is_not_held_keeps_the_walk_open() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for other_session in [false, true] {
+    for case in ["aged", "other session", "held for the other session"] {
         let c = Corpus::new();
-        let (path, _session, mut index) = settled_priority_session(&c);
+        let ([path, other], _session, mut index) = settled_priority_sessions(&c, [MAIN, OTHER]);
         let plain = resume_compressed(&path, &turn(3));
-        if other_session {
-            fs::write(&plain, rollout(OTHER, Some("b"))).unwrap();
-        } else {
-            aged_mtime(&plain);
+        match case {
+            "aged" => aged_mtime(&plain),
+            "other session" => fs::write(&plain, rollout(GAP, Some("a"))).unwrap(),
+            _ => {
+                fs::write(&plain, rollout(OTHER, Some("a"))).unwrap();
+                resume_compressed(&other, &turn(3));
+            }
         }
         let key = local_index_key(&path);
         let record = serde_json::to_value(&index.files[&key]).unwrap();
         e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
         let (next, scan, _, _) = accepted_page(&c.roots(), index, 100, &[]);
-        assert!(!scan.census_complete, "other session {other_session}");
+        assert!(!scan.census_complete, "{case}");
         assert_eq!(serde_json::to_value(&next.files[&key]).unwrap(), record);
         assert!(
             scan.snapshots
                 .iter()
                 .all(|item| item.source_session_id != MAIN),
-            "other session {other_session}: nothing of the held session is sent"
+            "{case}: nothing of the held session is sent"
         );
     }
 }
