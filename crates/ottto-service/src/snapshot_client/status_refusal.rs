@@ -3,11 +3,12 @@
 use super::snapshot_error_indexes;
 use serde_json::Value;
 use std::io::Read;
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// The most of a refusal reply that is read, in bytes and in time. A reply cut
 /// here does not parse, and the log then names the status and the rows only.
-const REPLY_BYTES: usize = 64 * 1024;
+const REPLY_BYTES: u64 = 64 * 1024;
 const REPLY_WAIT: Duration = Duration::from_secs(2);
 
 /// The kinds of failed check a refusal reply may name in `errors[].type`.
@@ -56,19 +57,21 @@ fn fixed_word(body: &Value, pointer: &str, known: &[&'static str]) -> &'static s
         .unwrap_or("other")
 }
 
-/// The reply up to `REPLY_BYTES`, or what came before `wait` ran out. One read
-/// can still last until the connection's own read timeout.
-fn reply_excerpt(mut reader: impl Read, wait: Duration) -> Vec<u8> {
-    let started = Instant::now();
-    let mut reply = Vec::new();
-    let mut chunk = [0; 4096];
-    while reply.len() < REPLY_BYTES && started.elapsed() < wait {
-        match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => reply.extend_from_slice(&chunk[..read]),
-        }
-    }
-    reply
+/// The first `REPLY_BYTES` of the reply, or nothing when they take longer than
+/// `wait`. One read of a chunked or compressed reply can wait on the socket many
+/// times, so a thread of its own does the reading and the upload never waits
+/// longer. That thread ends when the reply ends or its connection goes silent.
+fn reply_excerpt(reader: impl Read + Send + 'static, wait: Duration) -> Vec<u8> {
+    let (sender, receiver) = mpsc::channel();
+    // A thread that cannot start drops the sender, which ends the wait below.
+    let _ = std::thread::Builder::new()
+        .name("status-refusal".to_string())
+        .spawn(move || {
+            let mut reply = Vec::new();
+            let _ = reader.take(REPLY_BYTES).read_to_end(&mut reply);
+            let _ = sender.send(reply);
+        });
+    receiver.recv_timeout(wait).unwrap_or_default()
 }
 
 /// What a refused status upload may say in a log: how many rows it held, how
@@ -83,7 +86,7 @@ pub(crate) struct StatusRowsRefused {
 }
 
 impl StatusRowsRefused {
-    pub(super) fn from_response(reader: impl Read, rows: usize) -> Self {
+    pub(super) fn from_response(reader: impl Read + Send + 'static, rows: usize) -> Self {
         let reply = reply_excerpt(reader, REPLY_WAIT);
         let body: Value = serde_json::from_slice(&reply).unwrap_or(Value::Null);
         Self {
@@ -112,42 +115,33 @@ impl std::error::Error for StatusRowsRefused {}
 mod tests {
     use super::*;
 
-    /// Gives `byte` one at a time, `pause` apart, and never ends.
-    struct Endless {
-        byte: u8,
-        pause: Duration,
+    /// A read that does not return until `release` is dropped, as a chunk
+    /// header that never completes.
+    struct Stalled {
+        release: mpsc::Receiver<()>,
     }
 
-    impl Read for Endless {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            std::thread::sleep(self.pause);
-            let given = if self.pause.is_zero() {
-                buffer.len()
-            } else {
-                1
-            };
-            buffer[..given].fill(self.byte);
-            Ok(given)
+    impl Read for Stalled {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.release.recv();
+            Ok(0)
         }
     }
 
-    /// [behaviour] A reply that never ends is cut by size, and one that drips
-    /// is cut by time.
+    /// [behaviour] A reply that never ends is cut at the exact size, short
+    /// reads included, and one read that never returns does not hold the caller.
     #[test]
     fn a_refusal_reply_is_read_within_its_bounds() {
-        let flood = Endless {
-            byte: b' ',
-            pause: Duration::ZERO,
-        };
+        let flood = std::io::Cursor::new(b"short").chain(std::io::repeat(b' '));
         assert_eq!(
-            reply_excerpt(flood, Duration::from_secs(600)).len(),
+            reply_excerpt(flood, Duration::from_secs(60)).len() as u64,
             REPLY_BYTES
         );
-        let drip = Endless {
-            byte: b' ',
-            pause: Duration::from_millis(2),
-        };
-        assert!(reply_excerpt(drip, Duration::from_millis(50)).len() < 100);
+        // Only the bound can end this wait: the read ends after the assertion.
+        let (hold, release) = mpsc::channel();
+        let stalled = Stalled { release };
+        assert!(reply_excerpt(stalled, Duration::from_millis(20)).is_empty());
+        drop(hold);
     }
 
     /// [format] Only fixed words and counts leave a reply: a deeper name, an
