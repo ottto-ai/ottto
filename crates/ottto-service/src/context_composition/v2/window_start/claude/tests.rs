@@ -845,7 +845,7 @@ fn an_unsure_row_has_a_group_and_no_name() {
         file.feed(&[
             shape("s1", &system, json!([])),
             json!({"type":"attachment","attachment":{"type":"agent_listing_delta",
-                "addedLines":["- Explore: deep: Looks","- Plan: Plans","- mine: Helps"],
+                "addedLines":["- Plan: Plans","- mine: Helps"],
                 "addedTypes":["Explore","Explore: deep","Plan","mine"],
                 "builtInTypes":["Explore","Plan"]}}),
             user(&prompt),
@@ -854,19 +854,21 @@ fn an_unsure_row_has_a_group_and_no_name() {
         ]);
         let lines: u64 = system.split_inclusive('\n').map(count).sum();
         let whole = lines + count(&prompt) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
-        let Places(Parts(parts)) = file.reply("r1", whole, true).unwrap();
-        let found: Vec<_> = parts
-            .iter()
-            .map(|(key, _)| key)
-            .filter(|key| matches!(key, Key::Start(_, Kind::Agent, _)))
-            .map(show)
+        let places = file.reply("r1", whole, true).unwrap();
+        let found: Vec<_> = sizes(&places)
+            .into_iter()
+            .filter(|(key, _)| key.contains(" Agent "))
             .collect();
         let expected = [
-            Key::Start(FixedFront, Kind::Agent, None),
-            named(FixedFront, Kind::Agent, "Plan"),
-            named(YourSetup, Kind::Agent, "mine"),
+            (
+                Key::Start(FixedFront, Kind::Agent, None),
+                "- Explore: deep: Looks\n",
+            ),
+            (named(FixedFront, Kind::Agent, "Plan"), "  - Plan: Plans\n"),
+            (named(YourSetup, Kind::Agent, "mine"), "- mine: Helps\n"),
         ];
-        assert_eq!(found, expected.iter().map(show).collect::<Vec<_>>());
+        let expected = expected.map(|(key, row)| (show(&key), count(row)));
+        assert_eq!(found, expected);
     });
 }
 
@@ -899,9 +901,9 @@ fn quoted_rows_of_a_file() {
     assert_eq!(found("> a", "\n \n"), None);
 }
 
-/// [behaviour] The search for quoted notes compares each line at most twice,
-/// also when one line repeats, so its work grows with the lines and not with
-/// their square. Counted in steps, not in time.
+/// [behaviour] The search for quoted notes compares a line about twice on
+/// average, also when one line repeats, so its work grows with the lines and
+/// not with their square. Every comparison is counted; time is not.
 #[test]
 fn quoted_rows_are_compared_once_each() {
     let steps = |rows: &str, file: &str| {
