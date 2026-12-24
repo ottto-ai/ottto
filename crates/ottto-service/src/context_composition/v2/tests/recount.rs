@@ -171,6 +171,7 @@ struct Server {
     next: Option<receiver::Turn>,
     deny_at: Option<usize>,
     pause_at: Option<usize>,
+    withdraw_after_hint: bool,
     checks: std::cell::Cell<usize>,
     seconds: u64,
     history: Option<checkpoint::Stamp>,
@@ -179,13 +180,17 @@ struct Server {
 
 impl Uploader for Server {
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
-        Ok(window_upload::tests::recount::fetched(
+        let hint = window_upload::tests::recount::fetched(
             self.day,
             self.typed,
             self.days,
             self.skills_cache,
             self.folders,
-        ))
+        );
+        if self.withdraw_after_hint {
+            self.days = 0;
+        }
+        Ok(hint)
     }
 
     fn upload(&mut self, _: &Value) -> anyhow::Result<UploadReceipt> {

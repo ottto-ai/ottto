@@ -386,9 +386,17 @@ impl Pass<'_, '_> {
                 stop("sent").map_err(|_| reason)?;
                 self.save_index(index, &mut report.stats)
                     .map_err(|_| reason)?;
-                sent.ok_or(reason)?;
+                let latest = sent.ok_or(reason)?;
                 if report.stats.windows.contains_key("scope_failed") {
                     return Err(reason);
+                }
+                // The refresh for repair delivery can withdraw the request
+                // that selected the next group.
+                if repair
+                    && self.cut.is_some()
+                    && latest.recount_range(&mut None) != Some((self.today, self.cut))
+                {
+                    return Ok(());
                 }
             }
             result.map_err(|_| reason)?;

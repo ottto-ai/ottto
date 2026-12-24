@@ -114,4 +114,17 @@ fn no_path_sends_a_recount_body_without_the_servers_request() {
         assert!(c.server.marked.is_empty());
         c.env.cleanup();
     }
+
+    // A refresh during repair delivery can withdraw the request in this very step.
+    let mut c = Case::new("recount-withdraw");
+    c.behind();
+    let other = window_upload::file_key(&c.sibling());
+    c.change(|j, _| j["files"][&other] = json!({"tries":0}));
+    c.server.withdraw_after_hint = true;
+    let line = c.step();
+    assert!(line.contains("todo=1 done=1 repaired=1 watched=0 behind=0 reads=1 posts=0"));
+    assert_eq!(c.saved()["files"][&other]["tries"], 0);
+    assert_eq!(c.server.posts.len(), 1);
+    assert!(c.server.marked.is_empty());
+    c.env.cleanup();
 }

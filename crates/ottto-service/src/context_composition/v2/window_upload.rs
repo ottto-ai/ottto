@@ -2766,7 +2766,7 @@ pub(super) fn send(
     handed: &mut super::scope::Handed,
     stats: &mut SourceStats,
     mut watch: Option<&mut super::harvest::recount::Journal>,
-) -> Option<()> {
+) -> Option<Gate> {
     let opened = Opened::new(run, source, index, target, stats)?;
     let sender = opened.sender()?;
     let mut body = sender.body(run, source, target.machine_id)?;
@@ -2954,7 +2954,7 @@ pub(super) fn send(
             return None;
         }
     }
-    Some(())
+    Some(opened.gate)
 }
 #[cfg(test)]
 pub(super) mod tests;
