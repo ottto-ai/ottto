@@ -1,5 +1,5 @@
-//! Which counted lines carry names: the setting, this pass's own answer and
-//! the account's first day here. The line's date only matters for the last.
+//! Which counted lines carry names: the last confirmed setting and the
+//! account's first day here. The line's date only matters for the second.
 use super::*;
 use crate::context_composition::v2::claude;
 
@@ -97,15 +97,26 @@ fn an_unknown_first_day_gives_types_only() {
 }
 
 #[test]
-fn a_pass_without_a_settings_answer_names_nothing() {
+fn a_pass_without_a_settings_answer_keeps_names_and_sends_nothing() {
     let mut e = Example::new(|_| {});
     let live = e.relay.live.take();
     e.pass(false);
-    assert_eq!(import(&mut e).1, [false; 3]);
+    let (state, named) = import(&mut e);
+    assert_eq!(named, [true; 3]);
+    rewrite_scope(&mut e, SCOPE, &state);
+    e.run(false);
     assert!(e.relay.bodies.is_empty());
-    e.relay.live = live;
-    e.pass(false);
-    assert_eq!(import(&mut e).1, [true; 3]);
+    // The next answer says that labels went off meanwhile.
+    e.relay.live = live.map(|hint| Hint {
+        labels_on_since: None,
+        ..hint
+    });
+    e.run(false);
+    let sent = json!(e.relay.bodies).to_string();
+    assert!(sent.contains("\"other\""));
+    for name in ["early_tool", "undated_tool", "late_tool"] {
+        assert!(!sent.contains(name), "{name}");
+    }
 }
 
 #[test]

@@ -149,7 +149,7 @@ pub(super) struct Gate {
     claude: bool,
     // No name for a line dated before this day.
     #[serde(skip)]
-    first_day: Day,
+    first_day: super::aggregate::Day,
     // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
@@ -774,10 +774,11 @@ impl Gate {
                 .is_some_and(|at| self.current.at >= *at)
     }
 
-    // Names wait for this pass's own "on" from the server.
+    // The last confirmed setting. Without an answer nothing is sent, and the
+    // next answer masks what was counted if labels went off meanwhile.
     fn names_on(&self) -> bool {
         let on = self.current.labels_on_since.and(self.labels_confirmed_at);
-        on.is_some() && !self.clock_unreadable && self.fresh_hint && self.active()
+        on.is_some() && !self.clock_unreadable && self.active()
     }
 
     fn recent(&self) -> bool {
@@ -865,13 +866,13 @@ impl Gate {
         )?;
         gate.restore_check(index);
         gate.first_day = match target.as_deref() {
+            Some(t) if t.start.is_some() || t.uploader.start_known() => t.start.unwrap_or_default(),
             // Only days after counting began here are surely this account's.
-            Some(t) if t.start.is_none() && !t.uploader.start_known() => {
+            _ => {
                 let began =
                     OffsetDateTime::from_unix_timestamp_nanos(gate.since_nanos.into()).ok()?;
                 super::aggregate::day_of(began.date()) + 1
             }
-            t => t.and_then(|t| t.start).unwrap_or_default(),
         };
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
@@ -1064,7 +1065,7 @@ pub(super) struct Record {
     #[serde(skip)]
     skills_cache: bool,
     #[serde(skip)]
-    names_from: Option<Day>,
+    names_from: Option<super::aggregate::Day>,
 }
 
 pub(super) fn heap(records: &[Record]) -> usize {
@@ -1352,7 +1353,7 @@ impl Index {
 }
 
 impl LineSink<'_> {
-    pub(super) fn names_from(&self, state: &ParseState) -> Option<Day> {
+    pub(super) fn names_from(&self, state: &ParseState) -> Option<super::aggregate::Day> {
         state.counts.last().filter(|r| !r.withheld)?.names_from
     }
 

@@ -229,7 +229,7 @@ fn unreadable_shard_keeps_receipts_while_healthy_work_settles() {
         } else {
             e.index.owed_shards.clear();
         }
-        let mut prior = receipt(other);
+        let prior = receipt(other);
         save_receipt(&e, 10, prior.clone());
         let file = scope_path(&e.dir, SOURCE, SCOPE).with_extension(format!("s{other:03}.1.zst"));
         let original = fs::read(&file).unwrap();
