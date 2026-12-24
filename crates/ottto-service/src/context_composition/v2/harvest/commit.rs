@@ -4,7 +4,9 @@ use super::super::checkpoint::{
     file_identity, fingerprints, fingerprints_match, install_path, read_json, stamp, write_json,
     Checkpoint, Index, Pin, Stamp, Status, StoredParse, COLD_AFTER_SECS,
 };
-use super::super::file::{head_cwds, new_parse_state, read_lines, LineSink, Names, Source};
+use super::super::file::{
+    head_cwds, head_folders, new_parse_state, read_lines, LineSink, Names, Source,
+};
 use super::super::scope::{
     checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
     scope_path, set_aside, shard_id, update_members, verify_commit, Handed, Scope, ScopeInfo,
@@ -412,6 +414,7 @@ pub(super) fn run_source_inner(
     retire_install_backlog(&mut index, &present, &mut stats);
     // An import step offers only its own days; older files may still wait.
     let mut pending_openings = incomplete || cutoff.is_some();
+    let mut waiting_folders = BTreeSet::new();
     for (key, file) in &present {
         // A missing directory entry might hide an unreconciled manifest.
         // Known scopes were probed directly, including newly found files in them.
@@ -529,8 +532,14 @@ pub(super) fn run_source_inner(
                     continue;
                 }
                 let path_text = file.path.to_string_lossy().into_owned();
-                // Only the walk moves a never-read pin: it knows the confirmed folders.
-                if same && pin.path != path_text && pin.head.len != 0 {
+                // A never-read pin outside the confirmed folders keeps its path.
+                if same
+                    && pin.path != path_text
+                    && run
+                        .roster
+                        .as_ref()
+                        .is_none_or(|r| r.admits_pin(roots, Path::new(&pin.path)))
+                {
                     stats.moved += 1;
                     pin.path = path_text.clone();
                 }
@@ -560,10 +569,17 @@ pub(super) fn run_source_inner(
             history = answer == Some(true);
             if !history {
                 // Its folder can go while it waits: keep what maps it.
-                pending_openings = true;
-                if let Ok((cwds, bytes)) = head_cwds(&file.path, run.deadline) {
-                    stats.bytes_head += bytes;
-                    find_scope(run.resolver, &mut index, &cwds, today);
+                match head_folders(&file.path, run.deadline, true) {
+                    Ok((cwds, bytes)) => {
+                        stats.bytes_head += bytes;
+                        find_scope(run.resolver, &mut index, &cwds, today);
+                        waiting_folders.extend(cwds);
+                    }
+                    // Not read this pass: forget no folder, its own may be among them.
+                    Err(error) => {
+                        pending_openings = true;
+                        stats.cut |= error.kind() == std::io::ErrorKind::TimedOut;
+                    }
                 }
                 let name = match answer {
                     None => "history_files_skipped",
@@ -886,7 +902,7 @@ pub(super) fn run_source_inner(
         }
     }
     stats.name_lookups_skipped = names.skipped();
-    tidy_index(&mut index, today, pending_openings);
+    tidy_index(&mut index, today, pending_openings, &waiting_folders);
     for (key, pin) in index
         .files
         .iter()

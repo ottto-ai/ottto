@@ -732,6 +732,15 @@ fn head_lines_before(
 /// The folders a transcript's first lines name (bounded like
 /// `head_lines`), in order and without repeats, and the bytes read.
 pub(super) fn head_cwds(path: &Path, deadline: Instant) -> std::io::Result<(Vec<String>, u64)> {
+    head_folders(path, deadline, false)
+}
+
+/// With `first`, the scan stops at the first folder named, there or not.
+pub(super) fn head_folders(
+    path: &Path,
+    deadline: Instant,
+    first: bool,
+) -> std::io::Result<(Vec<String>, u64)> {
     let mut cwds: Vec<String> = Vec::new();
     let bytes = head_scan(path, Some(deadline), HEAD_BYTES, |text| {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -751,7 +760,7 @@ pub(super) fn head_cwds(path: &Path, deadline: Instant) -> std::io::Result<(Vec<
             if !cwds.iter().any(|seen| seen == cwd) {
                 cwds.push(cwd.to_string());
             }
-            if Path::new(cwd).is_dir() {
+            if first || Path::new(cwd).is_dir() {
                 return false;
             }
         }

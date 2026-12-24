@@ -1932,7 +1932,7 @@ fn known_scope(index: &Index, cwd: &str) -> Option<String> {
 /// End of a run: note the scopes pins still name, and drop folder entries
 /// nothing needs any more (their scope has no pins, or the folder is gone
 /// and no file waits to be scoped).
-fn tidy_index(index: &mut Index, today: Day, pending_openings: bool) {
+fn tidy_index(index: &mut Index, today: Day, pending_openings: bool, waiting: &BTreeSet<String>) {
     let Index {
         files,
         cwd_scopes,
@@ -1960,8 +1960,11 @@ fn tidy_index(index: &mut Index, today: Day, pending_openings: bool) {
     if pending_openings {
         return;
     }
+    // The folder of a file that waits for its answer stays, gone or not.
     cwd_scopes.retain(|folder, scope| {
-        pinned.contains(scope.as_str()) && (waiting_for_scope || Path::new(folder).is_dir())
+        waiting.contains(folder)
+            || (pinned.contains(scope.as_str())
+                && (waiting_for_scope || Path::new(folder).is_dir()))
     });
 }
 
