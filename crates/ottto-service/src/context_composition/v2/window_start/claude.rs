@@ -842,8 +842,14 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 find(from, trimmed)
             });
             let quoted = || {
-                let (at, end) = quoted_run(&text[from..], content)?;
-                Some((from + at, from + end))
+                // Only a whole row can be a quoted line.
+                let row = if from == 0 || text[..from].ends_with('\n') {
+                    from
+                } else {
+                    from + text[from..].find('\n')? + 1
+                };
+                let (at, end) = quoted_run(&text[row..], content)?;
+                Some((row + at, row + end))
             };
             let Some((at, end)) = plain.or_else(|| memory.then(quoted).flatten()) else {
                 continue;
@@ -884,26 +890,21 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         let labels = self.labels;
         let labels = |name: &str| labels && logged.contains(name);
         // The client lists a row for most names, not for all, so a row goes
-        // by the name it carries, never by the name at its position: the
-        // whole row, or what stands before the colon of its description. A
-        // name may hold a colon itself, a description starts after `: `.
-        let added: BTreeMap<&str, &str> = strs(fields, "addedLines")
+        // by the name it carries, never by the name at its position.
+        let added: BTreeMap<&str, (&str, bool)> = strs(fields, "addedLines")
             .into_iter()
-            .filter_map(|line| {
-                let row = line.strip_prefix("- ").unwrap_or(line);
-                let name = row.split_once(": ").map_or(row, |(name, _)| name);
-                let carried = logged.get(name);
-                let carried = carried.or_else(|| logged.get(name.strip_suffix(':')?))?;
-                Some((line, *carried))
-            })
+            .filter_map(|line| Some((line.trim(), carried(&logged, line)?)))
             .collect();
         let built_in = strs(fields, "builtInTypes");
         let mut end = 0;
         let mut ends = Vec::new();
         for line in text.split_inclusive('\n') {
             end += line.len();
-            let row = line.trim_end();
+            let row = line.trim();
             let named = added.get(row).copied();
+            let sure = named.is_none_or(|(_, only)| only);
+            let named = named.map(|(name, _)| name);
+            let labels = |name: &str| sure && labels(name);
             let key = match att {
                 Att::Listed => named
                     .or_else(|| identifier(row).then_some(row))
@@ -1049,46 +1050,83 @@ fn find_block(text: &str, block: &str) -> Option<usize> {
     }
 }
 
+/// The logged name a listed row carries, and whether it is the only one the
+/// row fits: the whole row, or what stands before a colon that ends the row
+/// or has a space after it. A name may hold a colon itself. Of several names
+/// the shortest gives the row its group, and the row goes without a name.
+fn carried<'v>(logged: &BTreeSet<&'v str>, line: &str) -> Option<(&'v str, bool)> {
+    let row = line.trim();
+    let row = row.strip_prefix("- ").unwrap_or(row).trim_start();
+    if let Some(name) = logged.get(row).copied() {
+        return Some((name, true));
+    }
+    let mut names = row
+        .match_indices(':')
+        .filter(|(at, _)| matches!(row.as_bytes().get(at + 1), None | Some(b' ')))
+        .filter_map(|(at, _)| logged.get(&row[..at]).copied());
+    let name = names.next()?;
+    Some((name, names.next().is_none()))
+}
+
 /// A file sent quoted: each of its lines behind `> `, an empty one as a
-/// bare `>`. The longest run of such lines from the file's first line, as
-/// byte ends in `text`. The run stops where the lines stop matching, so a
-/// file that was cut short keeps the lines that were sent, and one quoted
-/// line elsewhere does not win over the file itself.
+/// bare `>`. The longest run of rows that follows the file from its first
+/// line with text, as byte ends in `text`, which starts at a row. A file that
+/// was cut short keeps the lines that were sent. A part of a file needs two
+/// lines with text, so one quoted heading is not taken for the file. Blank
+/// lines around the file are not part of it. The
+/// search is Knuth-Morris-Pratt over lines: each row is read once.
 fn quoted_run(text: &str, content: &str) -> Option<(usize, usize)> {
-    let first = content
-        .lines()
-        .next()
-        .filter(|line| !line.trim().is_empty())?;
-    let mut best: Option<(usize, usize, usize)> = None;
-    let mut from = 0;
-    while let Some(found) = text[from..].find(first) {
-        let line = from + found;
-        from = line + first.len();
-        let Some(at) = line.checked_sub(2) else {
-            continue;
-        };
-        if text.get(at..line) != Some("> ") || (at > 0 && text.as_bytes()[at - 1] != b'\n') {
-            continue;
+    let blank = |line: &&str| line.trim().is_empty();
+    let mut file: Vec<&str> = content.lines().skip_while(blank).collect();
+    while file.last().is_some_and(blank) {
+        file.pop();
+    }
+    if file.is_empty() {
+        return None;
+    }
+    // For each line, how many first lines of the file also end there.
+    let mut back = vec![0; file.len()];
+    for at in 1..file.len() {
+        back[at] = follow(&file, &back, back[at - 1], file[at]);
+    }
+    let (mut run, mut most, mut best) = (0, 0, None);
+    let (mut starts, mut next) = (Vec::new(), 0);
+    for row in text.split('\n') {
+        let at = next;
+        next = at + row.len() + 1;
+        starts.push(at);
+        let sent = row.strip_suffix('\r').unwrap_or(row);
+        let line = sent.strip_prefix("> ").or((sent == ">").then_some(""));
+        run = line.map_or(0, |line| follow(&file, &back, run, line));
+        if run > most {
+            most = run;
+            best = Some((starts[starts.len() - run], at + row.len()));
         }
-        let (mut end, mut next, mut lines) = (at, at, 0);
-        for (want, row) in content.lines().zip(text[at..].split('\n')) {
-            let sent = row.strip_suffix('\r').unwrap_or(row);
-            let same = match sent.strip_prefix("> ") {
-                Some(rest) => rest == want,
-                None => sent == ">" && want.is_empty(),
-            };
-            if !same {
-                break;
-            }
-            end = next + row.len();
-            next = end + 1;
-            lines += 1;
-        }
-        if lines > best.map_or(0, |(_, _, most)| most) {
-            best = Some((at, end, lines));
+        if run == file.len() {
+            return best;
         }
     }
-    best.map(|(at, end, _)| (at, end))
+    let texts = file[..most].iter().filter(|line| !blank(line)).count();
+    best.filter(|_| texts > 1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lines compared by `follow`, for the test of its work.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The run of the file's first lines that ends with `line`, when `run` of
+/// them end with the row before it. `run` is less than the whole file.
+fn follow(file: &[&str], back: &[usize], mut run: usize, line: &str) -> usize {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.set(steps.get() + 1));
+    while run > 0 && file[run] != line {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get() + 1));
+        run = back[run - 1];
+    }
+    run + usize::from(file[run] == line)
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {

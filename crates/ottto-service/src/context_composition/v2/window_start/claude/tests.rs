@@ -812,6 +812,117 @@ fn a_listed_row_goes_by_the_name_it_carries() {
     });
 }
 
+/// [behaviour] A row that fits two logged names is not sure of its name. The
+/// whole row wins, also when the name holds a colon and a space.
+#[test]
+fn a_row_that_fits_two_names_is_not_sure() {
+    let logged = BTreeSet::from(["pack", "pack: helper", "pack:helper", "mcp__red__b"]);
+    for (line, name) in [
+        ("- pack: helper", Some(("pack: helper", true))),
+        ("- pack:helper: Helps: a lot", Some(("pack:helper", true))),
+        ("- pack:", Some(("pack", true))),
+        ("  - pack: Helps ", Some(("pack", true))),
+        ("  mcp__red__b: Cuts. ", Some(("mcp__red__b", true))),
+        ("- pack: helper: Helps", Some(("pack", false))),
+        ("- pack:: Helps", None),
+        ("- packs: Helps", None),
+    ] {
+        assert_eq!(carried(&logged, line), name, "{line}");
+    }
+}
+
+/// [behaviour] A row that fits two names keeps its group and its size and
+/// goes without a name, also with labels on. Spaces around a row do not
+/// matter.
+#[test]
+fn an_unsure_row_has_a_group_and_no_name() {
+    let agents = "Available agent types:\n- Explore: deep: Looks\n  - Plan: Plans\n- mine: Helps\n";
+    let system = format!("Base.\n{agents}");
+    let prompt = "Please look at this. ".repeat(40);
+    start_token_meter::with_test_lend(|| {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s1", &system, json!([])),
+            json!({"type":"attachment","attachment":{"type":"agent_listing_delta",
+                "addedLines":["- Explore: deep: Looks","- Plan: Plans","- mine: Helps"],
+                "addedTypes":["Explore","Explore: deep","Plan","mine"],
+                "builtInTypes":["Explore","Plan"]}}),
+            user(&prompt),
+            body("b1", "user", json!(prompt)),
+            request("r1", "s1", &["b1"]),
+        ]);
+        let lines: u64 = system.split_inclusive('\n').map(count).sum();
+        let whole = lines + count(&prompt) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+        let Places(Parts(parts)) = file.reply("r1", whole, true).unwrap();
+        let found: Vec<_> = parts
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| matches!(key, Key::Start(_, Kind::Agent, _)))
+            .map(show)
+            .collect();
+        let expected = [
+            Key::Start(FixedFront, Kind::Agent, None),
+            named(FixedFront, Kind::Agent, "Plan"),
+            named(YourSetup, Kind::Agent, "mine"),
+        ];
+        assert_eq!(found, expected.iter().map(show).collect::<Vec<_>>());
+    });
+}
+
+/// [behaviour] Quoted rows are the file only from its first line with text,
+/// whole or for two lines with text or more, and the longest run wins.
+#[test]
+fn quoted_rows_of_a_file() {
+    let found =
+        |text: &str, file: &str| quoted_run(text, file).map(|(at, end)| text[at..end].to_string());
+    let some = |text: &str| Some(text.to_string());
+    // Blank lines around the file do not hide it.
+    assert_eq!(
+        found(">\n> # A\n> b\n>", "\n# A\nb\n\n"),
+        some("> # A\n> b")
+    );
+    // One quoted heading is not the file. A file of one line is.
+    assert_eq!(found("> # A\nother", "# A\nb"), None);
+    assert_eq!(found("x\n> # A\r\ny", "# A"), some("> # A\r"));
+    // The run can start inside a shorter one.
+    assert_eq!(
+        found("> a\n> a\n> a\n> b", "a\na\nb"),
+        some("> a\n> a\n> b")
+    );
+    // A file line that is a quote itself.
+    assert_eq!(
+        found("> > a\n> \u{e9}", "> a\n\u{e9}"),
+        some("> > a\n> \u{e9}")
+    );
+    assert_eq!(found("", "a"), None);
+    assert_eq!(found("> a", "\n \n"), None);
+}
+
+/// [behaviour] The search for quoted notes compares each line at most twice,
+/// also when one line repeats, so its work grows with the lines and not with
+/// their square. Counted in steps, not in time.
+#[test]
+fn quoted_rows_are_compared_once_each() {
+    let steps = |rows: &str, file: &str| {
+        STEPS.with(|steps| steps.set(0));
+        let found = quoted_run(rows, file);
+        (found, STEPS.with(|steps| steps.get()))
+    };
+    for lines in [1_000, 10_000] {
+        let file = "a\n".repeat(lines);
+        let rows = "> a\n".repeat(lines - 1);
+        // Cut short by one line.
+        let (found, work) = steps(&rows, &file);
+        assert_eq!(found, Some((0, rows.len() - 1)));
+        assert!(work <= 4 * lines, "{work} steps for {lines} lines");
+        // The last line never comes: every row falls back.
+        let (found, work) = steps(&rows, &format!("{}b", "a\n".repeat(lines / 2)));
+        assert_eq!(found, Some((0, lines / 2 * 4 - 1)));
+        assert!(work <= 4 * lines, "{work} steps for {lines} lines");
+    }
+}
+
 /// [behaviour] The ordinary view of a reply does not know `requestRef`: a
 /// line it reads today is still read when that field is odd.
 #[test]
