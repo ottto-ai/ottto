@@ -66,3 +66,10 @@ pub(in crate::context_composition::v2) fn omit_names(r: &mut super::Record, clau
     }
     r.starts.hide_names();
 }
+
+// Model a day saved by a build that did not count the first reply after a
+// compaction apart: it stands under its reported type only.
+pub(in crate::context_composition::v2) fn reported_type(r: &mut super::Record) {
+    let (_, sums) = r.units.values_mut().next().unwrap();
+    assert!(!std::mem::take(&mut sums.after_compaction).is_empty());
+}
