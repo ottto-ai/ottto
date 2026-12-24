@@ -269,20 +269,14 @@ pub fn finalize_scan_after_policy_with_body_witness(
         // ACKs even when no file association can be recovered.
         // A semantic no-op at a moved revision carries its receipt (A1-A4):
         // complete parse, identical entity and body sets, no quarantine retry,
-        // no hold. A correction-owed member is not carried: its own no-op rule
-        // drains it, so its unchanged bodies are not re-sent either, and a
-        // later read carries or sends once the correction settled.
+        // no hold.
         let semantic_noop = final_group_fingerprint.is_some()
             && final_group_fingerprint == pending.previous_snapshot_fingerprint
             && final_upload_body_witness == pending.previous_upload_body_witness
             && !pending.codex_pending_recovery
             && !quarantine_retry_required;
-        let correction_named = source == SnapshotSource::ClaudeCode
-            && index.claude_authority_correction_owed(Path::new(&pending.index_key));
-        let correction_owed = semantic_noop && correction_named;
         // The A1-A3 exclusions shared by the carry and a rebuilt receipt.
-        let receipt_eligible = !correction_named
-            && !pending.codex_pending_recovery
+        let receipt_eligible = !pending.codex_pending_recovery
             && !quarantine_retry_required
             && !index.decode_holds_file(&pending.index_key)
             && !index
@@ -342,7 +336,7 @@ pub fn finalize_scan_after_policy_with_body_witness(
             }
         }
         let context_rearm_required =
-            !correction_owed && index.file_upload_context_requires_adoption(&pending.index_key);
+            index.file_upload_context_requires_adoption(&pending.index_key);
         let carried_noop = |fp: &String| {
             index.accepted_snapshot_fingerprints.contains(fp)
                 && (!context_rearm_required || stamp_proven.contains(fp))

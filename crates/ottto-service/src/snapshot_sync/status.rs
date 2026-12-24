@@ -213,11 +213,9 @@ impl SyncCounts {
 
     /// This walk's own loss. Standing terminal holds are disclosed again by
     /// every receipt, idle ones included, so they do not count.
-    pub(super) fn has_walk_loss(&self, index: &ScanIndex) -> bool {
-        let standing = self.snapshot_unproven_terminal_count
-            + index.claude_usage_authority_terminal_entity_count() as u64;
+    pub(super) fn has_walk_loss(&self) -> bool {
         self.ownership_incomplete_file_count
-            .saturating_sub(standing)
+            .saturating_sub(self.snapshot_unproven_terminal_count)
             > 0
             || self.zero_snapshot_usage_evidence_count > 0
             || self.dropped_usage_record_count > 0
@@ -701,22 +699,13 @@ pub(crate) fn backend_agent_status_rows(
         .collect()
 }
 
-pub(super) fn agent_status_upload_rows(
-    snapshots: &[AgentStatusSnapshot],
-) -> Vec<AgentStatusSnapshot> {
-    let mut rows = backend_agent_status_rows(snapshots);
-    // A retry may carry newer stored-proof bits. The bits only rise.
-    crate::local_resource_diagnostics::stored_proof::append_to_claude_rows(&mut rows);
-    rows
-}
-
 pub(super) fn upload_agent_status(
     client: &SnapshotApiClient,
     relay_token: &str,
     machine_id: &str,
     snapshots: &[AgentStatusSnapshot],
 ) -> Result<usize> {
-    let backend_snapshots = agent_status_upload_rows(snapshots);
+    let backend_snapshots = backend_agent_status_rows(snapshots);
     if backend_snapshots.is_empty() {
         return Ok(0);
     }

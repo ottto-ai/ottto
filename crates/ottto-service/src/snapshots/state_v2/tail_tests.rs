@@ -309,18 +309,6 @@ fn graph_saves_keep_tail_rows_until_retire_or_reset_erases_them() {
     assert_eq!(erasure_marks(&index), 1);
 }
 
-/// A usage-family witness whose excluded request hashes are one shared
-/// request set.
-fn usage_witness() -> crate::snapshots::ClaudeUsageFamilyWitness {
-    serde_json::from_value(serde_json::json!({
-        "evidence_fingerprint": "e".repeat(64),
-        "member_request_id_fingerprints": {"family": "f".repeat(64)},
-        "assigned_request_id_fingerprints": {},
-        "legacy_excluded_request_id_hashes": {"family": ["c".repeat(64)]},
-    }))
-    .unwrap()
-}
-
 /// [behaviour] One bad file rolls back alone with its own graph rows: its
 /// predecessor stays, while its marker, a sibling and shared rows commit and the
 /// route reloads. Hydrate accepts the shared rows ahead of the file's; the retry
@@ -369,18 +357,20 @@ fn one_file_closure_rolls_back_alone_and_the_route_reloads() {
         index.confirmed_empty_files.insert(FILE.into());
         index.files.insert(SIBLING.into(), progress_row());
         index.accepted_snapshot_fingerprints.insert("b".repeat(64));
-        index
-            .claude_usage_family_witnesses
-            .insert("family".into(), usage_witness());
+        index.session_account_bindings.insert(
+            "family".into(),
+            serde_json::from_value(serde_json::json!({
+                "account_identifier_hash": "a".repeat(64),
+            }))
+            .unwrap(),
+        );
     };
     let shared_committed = |index: &ScanIndex| {
         assert!(index.files.get(SIBLING).is_some());
         assert!(index
             .accepted_snapshot_fingerprints
             .contains(&"b".repeat(64)));
-        let witness = index.claude_usage_family_witnesses.get("family");
-        let excluded = witness.map(|w| w.legacy_excluded_request_id_hashes.len());
-        assert_eq!(excluded, Some(1));
+        assert!(index.session_account_bindings.contains_key("family"));
     };
     for attempts in 1..=2 {
         advance(&mut index);

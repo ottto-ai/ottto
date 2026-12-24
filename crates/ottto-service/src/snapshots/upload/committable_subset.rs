@@ -50,7 +50,6 @@ impl ScanIndex {
             .filter(|(fingerprint, _)| !locally_held.contains(*fingerprint))
             .map(|(fingerprint, record)| (fingerprint.clone(), record.clone()))
             .collect::<BTreeMap<_, _>>();
-        let empty_advances = self.claude_empty_map_advances(previous);
         let settled = |fingerprint: &str| {
             !self.decode_holds_entity(fingerprint)
                 && (accepted.contains(fingerprint)
@@ -374,7 +373,6 @@ impl ScanIndex {
             }
             retained.carry_prefix_provenance(working);
         }
-        result.restore_claude_empty_map_advances(empty_advances);
         result.retain_quarantined_fingerprints(&retained_quarantine);
         result.reconcile_codex_recovery_settlement(previous, &accepted);
         result
