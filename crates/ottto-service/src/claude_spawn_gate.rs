@@ -183,7 +183,7 @@ fn kill_could_cut_a_refresh_now(slot: &ClaudeConfigDirSlot) -> bool {
 fn gate_credential(slot: &ClaudeConfigDirSlot) -> ClaudeGateCredential {
     #[cfg(test)]
     if let Some(policy) = test_support::probe_policy(slot) {
-        return *policy.credential.lock().unwrap();
+        return policy.read_credential();
     }
     crate::agent_status::read_claude_spawn_gate_credential(slot)
 }
@@ -1161,11 +1161,21 @@ pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::SystemTime;
     use time::{Duration as TimeDuration, OffsetDateTime};
 
     pub(crate) struct ProbePolicy {
         pub(crate) credential: Mutex<ClaudeGateCredential>,
         pub(crate) lock_dir: PathBuf,
+        reads: AtomicUsize,
+    }
+
+    impl ProbePolicy {
+        /// Counted before it is read: a read counted after a change saw it.
+        pub(super) fn read_credential(&self) -> ClaudeGateCredential {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            *self.credential.lock().unwrap()
+        }
     }
 
     static PROBE_POLICIES: OnceLock<Mutex<BTreeMap<String, Arc<ProbePolicy>>>> = OnceLock::new();
@@ -1243,6 +1253,7 @@ pub(crate) mod test_support {
                     access_expires_at: Some(OffsetDateTime::now_utc() + TimeDuration::hours(2)),
                 }),
                 lock_dir: lock_dir.to_path_buf(),
+                reads: AtomicUsize::new(0),
             });
             let old = PROBE_POLICIES
                 .get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -1435,6 +1446,15 @@ pub(crate) mod test_support {
             let root = &fake.root;
             std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(root.join("output"), output).unwrap();
+            if matches!(mode, "protected" | "escaped") {
+                // There before the probe starts, however slowly its script
+                // does. Old: admission ignores it, stop protection honors it.
+                std::fs::File::create(root.join(super::REFRESH_LOCK_FILE))
+                    .and_then(|lock| {
+                        lock.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))
+                    })
+                    .unwrap();
+            }
             let policy = ProbePolicyGuard::new(&ClaudeConfigDirSlot::Default, root);
             let quote =
                 |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
@@ -1456,12 +1476,12 @@ pub(crate) mod test_support {
                 // Runs until the gate stops it or the fixture drops (`release`),
                 // bounded at 60 s, never on a timer a slow runner can outlast.
                 "protected" => format!(
-                    ": > {}\ni=0\nwhile [ ! -e {} ] && [ $i -lt 1200 ]; do /bin/sleep 0.05; i=$((i+1)); done\n",
-                    quote(&root.join(super::REFRESH_LOCK_FILE)), quote(&root.join("release")),
+                    "i=0\nwhile [ ! -e {} ] && [ $i -lt 1200 ]; do /bin/sleep 0.05; i=$((i+1)); done\n",
+                    quote(&root.join("release")),
                 ),
                 "escaped" => format!(
-                    ": > {}\nexport OTTTO_PROBE_FIXTURE_DIR={}\n{} --ignored --exact claude_spawn_gate::tests::probe_escape_fixture --nocapture --test-threads=1 &\nwhile [ ! -s {} ]; do /bin/sleep 0.01; done\nexit 0\n",
-                    quote(&root.join(super::REFRESH_LOCK_FILE)), quote(root), quote(&std::env::current_exe().unwrap()), quote(&root.join("descendant")),
+                    "export OTTTO_PROBE_FIXTURE_DIR={}\n{} --ignored --exact claude_spawn_gate::tests::probe_escape_fixture --nocapture --test-threads=1 &\nwhile [ ! -s {} ]; do /bin/sleep 0.01; done\nexit 0\n",
+                    quote(root), quote(&std::env::current_exe().unwrap()), quote(&root.join("descendant")),
                 ),
                 _ => "exec /bin/sleep 4\n".to_string(),
             };
@@ -1509,6 +1529,16 @@ pub(crate) mod test_support {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+        }
+
+        /// Waits until the cleanup worker has read the login `count` more
+        /// times. Each of its checks reads the login first and the lock
+        /// second, so the second read also ends a check made from the first.
+        #[track_caller]
+        pub(crate) fn wait_login_reads(&self, count: usize) {
+            let reads = || self.policy.policy.reads.load(Ordering::SeqCst);
+            let until = reads() + count;
+            self.wait_until(|| reads() >= until);
         }
 
         pub(crate) fn release(&self) {
