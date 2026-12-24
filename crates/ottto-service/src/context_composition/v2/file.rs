@@ -62,6 +62,10 @@ pub(super) struct LineStats {
     pub(super) cache_ignored_late_numbers: usize,
     #[cfg_attr(test, serde(skip))]
     pub(super) replies_before_birth: usize,
+    /// Claude reply lines dated before their file was created (beyond the
+    /// slack `replies_before_birth` covers): read as copies. Counted only.
+    #[cfg_attr(test, serde(skip))]
+    pub(super) reply_lines_older_than_file: usize,
     #[cfg_attr(test, serde(skip))]
     pub(super) history_lines_skipped: usize,
 }

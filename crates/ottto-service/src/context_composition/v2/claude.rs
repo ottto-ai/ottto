@@ -496,13 +496,17 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     // copy without the marker (a resume, a restored file) keeps its original
     // timestamp: a record dated before this transcript was born entered
     // context where it was first written.
-    let copied = fork == ClaudeForkLineProvenance::Inherited
-        || matches!(
-            (ts_secs, out.copied_before),
-            (Some(ts), Some(before)) if ts < before
-        );
+    let older = matches!(
+        (ts_secs, out.copied_before),
+        (Some(ts), Some(before)) if ts < before
+    );
+    let copied = fork == ClaudeForkLineProvenance::Inherited || older;
     if copied {
         state.copied_lines += 1;
+        // Counted only: how much of a file predates it shows on the pass line.
+        if older && line_type == "assistant" {
+            out.stats.reply_lines_older_than_file += 1;
+        }
     } else {
         state.own_lines += 1;
     }

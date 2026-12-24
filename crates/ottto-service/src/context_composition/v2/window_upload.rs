@@ -1700,7 +1700,7 @@ impl Receipt {
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
         // Parts too long for the first piece must not hold back the counts.
         if self.by_column
-            && s.counted_by_type()
+            && s.sends_types()
             && let Ok(pieces) = self.pieces_of(r, s, key, info, true)
         {
             return Ok(pieces);
@@ -1951,6 +1951,12 @@ impl SourceStats {
             counts.insert(
                 "replies_before_birth".into(),
                 self.lines.replies_before_birth,
+            );
+        }
+        if self.lines.reply_lines_older_than_file > 0 {
+            counts.insert(
+                "reply_lines_older_than_file".into(),
+                self.lines.reply_lines_older_than_file,
             );
         }
         if self.lines.history_lines_skipped > 0 {
