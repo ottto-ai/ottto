@@ -3481,113 +3481,161 @@ fn reverted_session(c: &Corpus) -> [PathBuf; 2] {
     paths
 }
 
-/// [regress] [money] The provider moves every file of a settled summed session
-/// to its archive folder. The saved records follow the files: the next walk
-/// completes with no loss, reads no transcript byte and sends nothing again.
+/// Settle that session's one summed body, then reload as a restart does.
+fn settled_reverted_session(c: &Corpus) -> ([PathBuf; 2], StateV2ColdSession, ScanIndex) {
+    let paths = reverted_session(c);
+    let (session, prior) = c.publish();
+    let (_, first, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+    assert_eq!(posts.len(), 1, "one summed body");
+    assert_eq!(first.snapshots.len(), 1);
+    assert_eq!(first.snapshots[0].request_count, 5);
+    let index = ScanIndex::load(session.path()).unwrap();
+    (paths, session, index)
+}
+
+/// How often this test counted `label` for joined Codex sessions.
+fn joined_count(label: &str) -> u64 {
+    tail_source::counters::total("codex_joined_session", label)
+}
+
+/// [regress] [money] The provider moves the files of a settled summed session
+/// to its archive folder, at once or one by one across restarts, or after a
+/// walk saw them under both names and left freshness debt under the new one.
+/// The saved records follow each file: every walk completes with no loss, reads
+/// no transcript byte and sends nothing again.
 #[test]
 fn moved_summed_session_keeps_its_records_and_the_walk_completes() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let c = Corpus::new();
-    let paths = reverted_session(&c);
-    let (session, prior) = c.publish();
-    let (mut index, first, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
-    assert_eq!(posts.len(), 1, "one summed body");
-    assert_eq!(first.snapshots.len(), 1);
-    assert_eq!(first.snapshots[0].request_count, 5);
-    assert_eq!(
-        index
-            .files
-            .values()
-            .filter(|entry| entry.codex_joined_member_set.is_some())
-            .count(),
-        2
-    );
-    let moved = paths.each_ref().map(|path| {
-        let to = c.archived.join(path.file_name().unwrap());
-        fs::rename(path, &to).unwrap();
-        to
-    });
-    // What each file's own carry answers, named in the failure below.
-    let carries = paths.iter().zip(&moved).map(|(from, to)| {
-        let from = local_index_key(from);
-        let head = state_v2::load_head(&index, &from, REVISION).unwrap();
-        let shape = head.map(|head| {
-            (
-                head.metadata_only,
-                head.common.job.is_some(),
-                head.table.contains_key(&state_v2::Collection::Revisions),
-                codex_rollout_carry::physical_matches(&head, &fs::metadata(to).unwrap()),
-            )
-        });
-        let owners = codex_session_id_candidates_from_path(to)
-            .iter()
-            .map(|id| {
-                Some(codex_protected_owner(id)) == index.files[&from].codex_protected_owner
-            })
-            .collect::<Vec<_>>();
-        let candidate = codex_file_join::header_candidate(
-            c.archived.clone(),
-            to.clone(),
-            &fs::metadata(to).unwrap(),
-        );
-        let answer = index
-            .clone()
-            .carry_codex_rollout_with_cache(
-                session.path(),
-                &candidate,
-                vec![(from, c.sessions.clone(), MAIN.to_owned())],
-                None,
-            )
-            .map_err(|error| error.to_string());
-        format!("metadata_only/job/revisions/same_file={shape:?} owner_by_name={owners:?} carry={answer:?}")
-    });
-    let carries = carries.collect::<Vec<_>>();
-    e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
-    let (index, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
-    assert!(posts.is_empty(), "nothing is sent again");
-    assert_eq!(consumed, 0, "no transcript byte is read");
-    assert_eq!(
-        (
-            scan.census_complete,
-            scan.unreadable_path_count,
-            scan.ownership_incomplete_file_count
-        ),
-        (true, 0, 0),
-        "{carries:#?}"
-    );
-    assert_eq!(
-        index.files.keys().cloned().collect::<BTreeSet<_>>(),
-        moved.iter().map(|path| local_index_key(path)).collect()
-    );
+    for (case, moves) in [
+        ("at once", &[&[0, 1][..]][..]),
+        ("one by one", &[&[1][..], &[0][..]][..]),
+        ("both names first", &[&[0, 1][..]][..]),
+    ] {
+        let c = Corpus::new();
+        let (mut paths, session, mut index) = settled_reverted_session(&c);
+        let accepted = index.accepted_snapshot_fingerprints.clone();
+        let archived = |path: &Path| c.archived.join(path.file_name().unwrap());
+        if case == "both names first" {
+            for path in &paths {
+                fs::hard_link(path, archived(path)).unwrap();
+            }
+            e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+            let (_, _, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+            assert!(posts.is_empty(), "{case}: nothing is sent again");
+            index = ScanIndex::load(session.path()).unwrap();
+            for path in &paths {
+                let key = local_index_key(&archived(path));
+                let head = state_v2::load_head(&index, &key, u32::MAX).unwrap();
+                assert!(
+                    head.is_some_and(|head| {
+                        head.table.contains_key(&state_v2::Collection::Revisions)
+                    }),
+                    "{case}: the new name holds freshness debt"
+                );
+            }
+        }
+        for step in moves.iter().chain([&[][..]].iter()) {
+            for file in *step {
+                let to = archived(&paths[*file]);
+                let linked = fs::hard_link(&paths[*file], &to);
+                assert!(linked.is_ok() || case == "both names first", "{linked:?}");
+                fs::remove_file(&paths[*file]).unwrap();
+                paths[*file] = to;
+            }
+            e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+            let (next, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
+            assert!(posts.is_empty(), "{case} {step:?}: nothing is sent again");
+            assert_eq!(consumed, 0, "{case} {step:?}: no transcript byte is read");
+            assert_eq!(
+                (
+                    scan.census_complete,
+                    scan.unreadable_path_count,
+                    scan.ownership_incomplete_file_count
+                ),
+                (true, 0, 0),
+                "{case} {step:?}"
+            );
+            let keys = paths.each_ref().map(|path| local_index_key(path));
+            assert_eq!(
+                next.files.keys().cloned().collect::<BTreeSet<_>>(),
+                BTreeSet::from(keys)
+            );
+            let mark = codex_file_join::member_set_witness_of(
+                next.files
+                    .iter()
+                    .map(|(key, entry)| (key.clone(), entry.source_file_fingerprint.as_str())),
+            );
+            assert!(
+                next.files
+                    .values()
+                    .all(|entry| entry.codex_joined_member_set.as_ref() == Some(&mark)),
+                "{case} {step:?}: one mark names the files where they are"
+            );
+            assert_eq!(next.accepted_snapshot_fingerprints, accepted);
+            index = ScanIndex::load(session.path()).unwrap();
+        }
+    }
+    assert_eq!(joined_count("move_not_carried"), 0);
 }
 
-/// [regress] [money] One file of a settled summed session grows after its sum
-/// was sent. The walk completes and names both files as not fully counted; the
-/// sent sum stays as it is, and nothing is read or sent, now or next time.
+/// [money] A file under a moved file's name that is another file on disk never
+/// takes over the saved records, not even as an exact copy with the same size
+/// and mtime. The session stays held and nothing is sent.
 #[test]
-fn grown_summed_session_is_disclosed_and_the_walk_completes() {
+fn another_file_under_a_moved_name_never_takes_the_saved_records() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (case, other_content) in [("copy", false), ("other content", true)] {
+        let c = Corpus::new();
+        let (paths, _session, mut index) = settled_reverted_session(&c);
+        let files = serde_json::to_value(&index.files).unwrap();
+        let to = c.archived.join(paths[1].file_name().unwrap());
+        let body = if other_content {
+            grown_archive(&paths[1])
+        } else {
+            fs::read(&paths[1]).unwrap()
+        };
+        fs::write(&to, body).unwrap();
+        let modified = fs::metadata(&paths[1]).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&to)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::remove_file(&paths[1]).unwrap();
+        let before = joined_count("move_not_carried");
+        e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+        let (next, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+        assert!(posts.is_empty(), "{case}: nothing is sent");
+        assert!(!scan.census_complete, "{case}: the session stays held");
+        assert_eq!(serde_json::to_value(&next.files).unwrap(), files, "{case}");
+        assert_eq!(joined_count("move_not_carried"), before + 1, "{case}");
+    }
+}
+
+/// A settled summed session changes after its sum was sent, by `change`. The
+/// walk completes and names each of its `losses` files as not fully counted.
+/// The earlier files stay accepted, and nothing is read or sent, now or on the
+/// next walk.
+fn assert_change_is_disclosed(losses: usize, change: impl FnOnce(&Corpus, &[PathBuf; 2])) {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let c = Corpus::new();
-    let paths = reverted_session(&c);
-    let (session, prior) = c.publish();
-    let (mut index, _, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
-    assert_eq!(posts.len(), 1, "one summed body");
+    let (paths, session, mut index) = settled_reverted_session(&c);
     let files = serde_json::to_value(&index.files).unwrap();
-    let grown = [
-        zstd::stream::decode_all(fs::File::open(&paths[1]).unwrap()).unwrap(),
-        turn(4).into_bytes(),
-    ]
-    .concat();
-    fs::write(&paths[1], codex_rollout_carry::codex_archive_bytes(&grown)).unwrap();
-    for pass in ["first", "restarted"] {
+    let accepted = index.accepted_snapshot_fingerprints.clone();
+    change(&c, &paths);
+    for walk in 1..=2 {
         e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+        let before = joined_count("changed_after_sent");
         let (next, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
-        assert!(posts.is_empty(), "{pass}: nothing is sent");
-        assert_eq!(consumed, 0, "{pass}: no transcript byte is read");
+        assert!(posts.is_empty(), "walk {walk}: nothing is sent");
+        assert_eq!(consumed, 0, "walk {walk}: no transcript byte is read");
         assert_eq!(
             (
                 scan.census_complete,
@@ -3595,10 +3643,55 @@ fn grown_summed_session_is_disclosed_and_the_walk_completes() {
                 scan.ownership_incomplete_file_count,
                 scan.terminal_ownership_incomplete_file_count
             ),
-            (true, 0, 2, 2),
-            "{pass}"
+            (true, 0, losses, losses),
+            "walk {walk}"
         );
-        assert_eq!(serde_json::to_value(&next.files).unwrap(), files, "{pass}");
+        assert_eq!(joined_count("changed_after_sent"), before + 1, "walk {walk}");
+        assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
+        assert_eq!(next.accepted_snapshot_fingerprints, accepted);
         index = ScanIndex::load(session.path()).unwrap();
     }
+}
+
+/// `path`'s rollout with one more request, as the provider would archive it.
+fn grown_archive(path: &Path) -> Vec<u8> {
+    let plain = zstd::stream::decode_all(fs::File::open(path).unwrap()).unwrap();
+    codex_rollout_carry::codex_archive_bytes(&[plain, turn(4).into_bytes()].concat())
+}
+
+/// [regress] [money] One file grew after the session's sum was sent.
+#[test]
+fn grown_summed_session_is_disclosed_and_the_walk_completes() {
+    assert_change_is_disclosed(2, |_, paths| {
+        fs::write(&paths[1], grown_archive(&paths[1])).unwrap();
+    });
+}
+
+/// [regress] [money] The person went back again after the session's sum was
+/// sent, so a file the sum never read joined it.
+#[test]
+fn summed_session_with_a_new_file_is_disclosed_and_the_walk_completes() {
+    assert_change_is_disclosed(3, |c, paths| {
+        let name = format!("rollout-2026-10-07T09-02-00-{MAIN}_{SIDE}.jsonl.zst");
+        fs::write(c.sessions.join(name), grown_archive(&paths[1])).unwrap();
+    });
+}
+
+/// [money] A settled summed session lost one file and another one grew. That
+/// is not proof of a change alone, so the walk stays open and nothing moves.
+#[test]
+fn changed_summed_session_with_a_lost_file_stays_held() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (paths, _session, mut index) = settled_reverted_session(&c);
+    let files = serde_json::to_value(&index.files).unwrap();
+    fs::write(&paths[1], grown_archive(&paths[1])).unwrap();
+    fs::remove_file(&paths[0]).unwrap();
+    e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+    let (next, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+    assert!(posts.is_empty(), "nothing is sent");
+    assert!(!scan.census_complete, "the session stays held");
+    assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
 }
