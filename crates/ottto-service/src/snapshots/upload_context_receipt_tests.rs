@@ -579,16 +579,6 @@ fn codex_refused_body_backoff_reads_zero_bytes_over_three_relists() {
     assert!(f.entry().upload_context_receipt.is_none());
 }
 #[test]
-fn claude_held_family_backoff_reads_zero_bytes_over_three_relists() {
-    let mut f = Fixture::new(SnapshotSource::ClaudeCode);
-    f.pending();
-    let revision = f.entry().source_file_fingerprint.clone();
-    f.index
-        .insert_retry_pending_claude_authority_at_revision_for_test(SESSION, &revision);
-    f.assert_quiet();
-    assert!(f.entry().upload_context_receipt.is_none());
-}
-#[test]
 fn upload_context_receipt_survives_restart() {
     let mut f = Fixture::new(SnapshotSource::Codex);
     let counts = f.adopt();

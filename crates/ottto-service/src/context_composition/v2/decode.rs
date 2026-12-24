@@ -719,6 +719,9 @@ pub(super) fn dumps_chars(raw: Raw) -> usize {
 /// Claude attachment types never counted: the client's record of the system
 /// prompt and tool list, and the bookkeeping for tools loaded later.
 const CLAUDE_NEVER_COUNTED: [&[u8]; 2] = [b"prompt_snapshot\"", b"deferred_tools_record\""];
+/// Claude Code's own copy of messages it sent, which the transcript already
+/// holds. The type comes first on these lines.
+const CLAUDE_REQUEST_COPY: &[u8] = b"{\"type\":\"api-request-blob\"";
 /// Codex top-level record types skipped before decoding: client state and
 /// token accounting.
 const CODEX_NEVER_COUNTED_TYPES: [&[u8]; 2] = [b"world_state\"", b"token_usage_record\""];
@@ -747,6 +750,9 @@ fn top_level_key(line: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn claude_never_counted(line: &[u8]) -> bool {
+    if line.starts_with(CLAUDE_REQUEST_COPY) {
+        return true;
+    }
     let Some(after) = top_level_key(line, b"\"attachment\":{\"type\":\"") else {
         return false;
     };

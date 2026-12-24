@@ -4,8 +4,8 @@
 // without the protected list, the no-list hold, the latch or the pacing.
 // Each cycle here runs the production stage order of `prepare_sync_source` and
 // `finish_sync_source`: load, replay reset, history cutoff, scan, the local
-// evidence fold, the emission seam, account binding, upload policy, cutoff and
-// proof-correction capture, finalization, local-hold classification, an
+// evidence fold, the emission seam, account binding, upload policy, cutoff,
+// finalization, local-hold classification, an
 // in-process upload and settlement, then a durable save and reload.
 // Fixtures are synthetic; the cutoff seam makes every fixture birth "old".
 // Where no list is intended, only an unverified Mac (or a move under a claim
@@ -74,8 +74,6 @@ struct HistoryOutcome {
     uploaded: BTreeSet<String>,
     /// Sessions whose request-owned literal items reached it.
     uploaded_literal: BTreeSet<String>,
-    /// Captured cutoff and proof corrections; no gated body may feed one.
-    corrections: usize,
 }
 
 struct HistoryFixture {
@@ -243,7 +241,7 @@ impl HistoryFixture {
         )
         .expect("scan Claude page");
         before_evidence(&mut scan);
-        let (mut disposition, _, _) =
+        let (mut disposition, _) =
             apply_claude_local_evidence_to_scan(&self.support, &mut scan, &mut index);
         index.veto_claude_history_emission(SnapshotSource::ClaudeCode, &mut scan.snapshots);
         let deferred_accounts = index.bind_session_accounts_with_mixed(
@@ -260,18 +258,8 @@ impl HistoryFixture {
             &mut scan.snapshots,
             SnapshotUploadPolicy::default(),
         );
-        let (_, cutoff_corrections) = apply_backfill_cutoff_with_claude_corrections(
-            &mut scan,
-            &index,
-            &disposition,
-            &backfill,
-        );
+        apply_backfill_cutoff(&mut scan.snapshots, &backfill);
         exclude_held_effective_body_witness_revision(&mut index, &scan.snapshots, &disposition);
-        let proof_corrections =
-            index.capture_claude_proof_corrections(&mut scan, &disposition, |snapshot| {
-                effective_snapshot_upload_body_witness(snapshot, &progress, false, &disposition)
-            });
-        let corrections = cutoff_corrections.len() + proof_corrections.len();
         finalize_scan_after_policy_with_body_witness(
             SnapshotSource::ClaudeCode,
             &mut scan,
@@ -393,7 +381,6 @@ impl HistoryFixture {
             index: ScanIndex::load(&index_path).expect("reload scan index"),
             uploaded,
             uploaded_literal,
-            corrections,
         }
     }
 
@@ -487,7 +474,6 @@ fn fresh_index_after_bootstrap_holds_all_history_without_a_list() {
             "new files are parsed locally"
         );
         assert!(rebuilt.uploaded.is_empty(), "{:?}", rebuilt.uploaded);
-        assert_eq!(rebuilt.corrections, 0, "no correction carries them");
         assert!(rebuilt.scan.census_complete);
         assert_eq!(rebuilt.index.files.len(), HISTORY_SESSIONS.len());
         assert_eq!(HistoryFixture::census_keys(&rebuilt.index), 3);
@@ -553,7 +539,6 @@ fn historical_replay_after_bootstrap_paces_history_without_a_list() {
         // Only the admitted file is read. A budget-held new file waits in the
         // walk unread, never saved unoffered at revision 0.
         assert_eq!(replayed.scan.scanned_file_count, 1);
-        assert_eq!(replayed.corrections, 0);
         assert!(replayed.index.generation > baseline.generation, "no reset");
         assert_eq!(replayed.index.files.len(), 1);
         sent.push(replayed.uploaded.len());
@@ -764,7 +749,6 @@ fn published_carried_history_survives_census_and_release() {
         let held = fixture.cycle("2026-08-02T09:00:00Z", HISTORY_CURRENT);
         assert!(held.scan.census_complete);
         assert!(held.uploaded.is_empty());
-        assert_eq!(held.corrections, 0);
         assert!(held.index.current_snapshot_fingerprints().is_empty());
         assert_acks(&held.index);
         let carried =
@@ -811,7 +795,6 @@ fn published_carried_history_survives_census_and_release() {
             "accepted history must never re-offer: {:?}",
             released.uploaded
         );
-        assert_eq!(released.corrections, 0);
         assert_acks(&released.index);
         assert_eq!(released.index.current_snapshot_fingerprints(), accepted);
         assert!(
@@ -868,7 +851,6 @@ fn published_carried_history_releases_vanished_file_at_healthy_terminal() {
         let held = fixture.cycle("2026-08-02T09:00:00Z", HISTORY_CURRENT);
         assert!(held.scan.census_complete);
         assert!(held.uploaded.is_empty());
-        assert_eq!(held.corrections, 0);
         assert!(held.index.current_snapshot_fingerprints().is_empty());
         assert_acks(&held.index);
         let carried =
@@ -1156,7 +1138,6 @@ fn unreadable_backfill_state_emits_no_history_from_a_rebuilt_index() {
                 "{name}: {:?}",
                 outcome.uploaded
             );
-            assert_eq!(outcome.corrections, 0);
             assert_eq!(outcome.index.files.len(), HISTORY_SESSIONS.len());
             assert!(outcome
                 .index
@@ -1746,7 +1727,6 @@ fn fresh_publication_preserves_history_holds_list_latch_and_pacing() {
             "no NewFile history emission"
         );
         assert!(rebuilt.uploaded.is_empty());
-        assert_eq!(rebuilt.corrections, 0);
         assert!(rebuilt.index.current_snapshot_fingerprints().is_empty());
         assert!(rebuilt.index.files.values().all(|entry| {
             entry.effective_upload_body_witness_revision == 0

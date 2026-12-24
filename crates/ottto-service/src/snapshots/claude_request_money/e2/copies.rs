@@ -1588,8 +1588,6 @@ fn copy_held(index: &ScanIndex, key: &str) -> bool {
         return false;
     };
     index.decode_holds_file(key)
-        || claude_index_path_member_ref(Path::new(key))
-            .is_some_and(|m| index.claude_usage_authority_quarantine.contains_key(m.root))
         || index.claude_account_deferred_holds.contains_key(key)
         || index
             .effective_upload_body_witness_revision_excluded_source_files
