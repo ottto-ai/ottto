@@ -1722,7 +1722,10 @@ fn manual_agent_status_upload_attempts_remaining_sources_after_failure() {
     ])
     .expect_err("partial upload should report aggregate failure");
 
-    assert_eq!(safe_error(&error), "agent status upload failed");
+    assert_eq!(
+        safe_error(&error),
+        "agent status upload failed; codex: cause=relay_token, status_family=http_5xx, http_status=500, retryable=true"
+    );
     let requests = captured.lock().expect("captured requests").clone();
     assert_eq!(requests.len(), 3);
     assert!(requests[0].contains("\"source\":\"codex\""));

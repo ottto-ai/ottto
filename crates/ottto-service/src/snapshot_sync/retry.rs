@@ -32,6 +32,7 @@ use super::SnapshotEntityDeferred;
 use super::SnapshotLocalStateRejected;
 use super::SnapshotUploadErrorClass;
 use super::SourcesFailed;
+use super::StatusUploadsFailed;
 use super::TimeDuration;
 use super::PARTIAL_CHECKPOINT_FAILURES;
 use super::SNAPSHOT_QUARANTINE_RETRY_SECONDS;
@@ -628,6 +629,9 @@ pub(crate) fn safe_error(error: &anyhow::Error) -> String {
         return format!("local state store held: {hold}");
     }
     if let Some(failed) = error.downcast_ref::<SourcesFailed>() {
+        return failed.to_string();
+    }
+    if let Some(failed) = error.downcast_ref::<StatusUploadsFailed>() {
         return failed.to_string();
     }
     if let Some(settlement) = error.downcast_ref::<ack_retention::AckSettlementRequired>() {
