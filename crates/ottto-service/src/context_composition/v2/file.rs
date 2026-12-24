@@ -12,7 +12,7 @@ use super::upload::safe_file_name;
 use super::window_start::claude::At;
 use super::{claude, codex};
 use crate::composition_kinds::{
-    self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Request1,
+    self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
 use crate::context_counter::{Key, Window};
 use std::fs::File;
@@ -98,27 +98,27 @@ impl Names<'_> {
         }
     }
 
-    /// The path of an instruction file inside the scope's repository, in the
-    /// form the server takes; anything else has no name.
-    pub(super) fn instruction_path(&mut self, raw: &str) -> Option<Box<str>> {
+    /// The path of a file inside the scope's repository, in the form the
+    /// server takes; anything else has no name.
+    pub(super) fn repository_path(&mut self, raw: &str, paths: usize) -> Option<Box<str>> {
         let path = match self {
             Names::Resolve {
                 cache,
                 repository_hash,
                 ..
-            } => cache.path_in_repository(raw, (*repository_hash)?)?,
+            } => cache.path_in_repository(raw, (*repository_hash)?, paths)?,
             #[cfg(test)]
             Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
         };
         // A file outside the repository has no path to send: not counted.
-        instruction_name(&path).or_else(kinds::names::refused)
+        plain_name(&path).or_else(kinds::names::refused)
     }
 }
 
-/// The path of an instruction file as the server takes it, unchanged, or
+/// The path of a file as the server takes it, unchanged, or
 /// `None`. The server wants every character printable; `is_plain_path` has
 /// refused control characters and odd spaces, `unprintable` refuses the rest.
-pub(super) fn instruction_name(path: &str) -> Option<Box<str>> {
+pub(super) fn plain_name(path: &str) -> Option<Box<str>> {
     let parts = || path.split('/').all(|part| !matches!(part, "" | "." | ".."));
     (kinds::shell::is_plain_path(path)
         && !path.contains(|ch: char| ch == ':' || unprintable(ch))
@@ -396,6 +396,21 @@ impl LineSink<'_> {
             file_has_rendered,
             author,
         )
+    }
+
+    /// The files a result read, beside the counts and apart from their
+    /// totals. A name needs readable labels on the call and on the result.
+    pub(super) fn files_read(&mut self, w: &mut Window, cells: &[CellShare], labels: bool) {
+        for cell in cells {
+            if !matches!(cell.part, Part::FileTool | Part::ShellRead) || cell.tokens == 0 {
+                continue;
+            }
+            let raw = cell.file.as_deref();
+            let path = raw
+                .filter(|_| labels)
+                .and_then(|raw| self.names.repository_path(raw, kinds::READ_PATHS));
+            w.file_read(path, raw.map(|raw| file_type(Some(raw))), cell.tokens);
+        }
     }
 
     /// One tool call's result, split into the call's shares (`cells`, from

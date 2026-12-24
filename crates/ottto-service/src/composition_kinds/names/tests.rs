@@ -1,23 +1,25 @@
 use super::*;
 
+mod commands;
+
 #[test]
 fn command_rows_carry_names_only() {
     for (input, expected) in [
-        ("cd dir && rtk /bin/cat f | head", "cat + head"),
-        ("echo x > f; git -C dir show HEAD", "echo + git show"),
+        ("cd dir && rtk /bin/cat f | head", "cat"),
+        ("echo x > f; git -C dir show HEAD", "git show"),
         ("bash -lc 'rtk git diff'", "git diff"),
         ("gh pr list", "gh pr"),
         ("git private", "git other"),
         ("gh private", "gh other"),
         ("/bin/private --flag", "other"),
         ("cd dir", "other"),
-        ("rg 'ls && cat' | sort | sort", "rg + sort"),
-        ("cat a; rg b; ls; git diff", "cat + git diff + ls + rg"),
+        ("rg 'ls && cat' | sort | sort", "rg"),
+        ("cat a; rg b; ls; git diff", "cat + other"),
         (
             "cat a; rg b; ls; git diff; head c; sed d; tail e | wc -l",
-            "cat + git diff + head + ls + rg + sed + tail + wc",
+            "cat + other",
         ),
-        ("timeout 1 private --arg | head", "head + other"),
+        ("timeout 1 private --arg | head", "other"),
     ] {
         assert_eq!(&*command_name(input), expected, "{input}");
     }
@@ -28,12 +30,7 @@ fn command_rows_carry_names_only() {
 }
 
 #[test]
-fn commands_join_every_program_and_parts_keep_three_kinds() {
-    assert_eq!(
-        &*every_command(["wc", "cat", "head", "ls", "cat"]),
-        "cat + head + ls + wc"
-    );
-    assert_eq!(&*every_command(std::iter::empty()), "other");
+fn parts_keep_three_kinds() {
     assert_eq!(
         &*combined(["web", "git", "search"], "several kinds"),
         "git + search + web"

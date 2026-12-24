@@ -549,6 +549,26 @@ pub(super) fn shadowed_compressed_path(path: &Path, paths: &BTreeSet<String>) ->
         && paths.contains(&local_index_key(&path.with_extension("")))
 }
 
+/// The plain name Codex goes on under after it unpacked `key`'s compressed
+/// rollout and removed that one. A name proves no owner and no disclosure: the
+/// planner also compares the header's owner, and the close also asks that this
+/// walk held the plain file. An entry with an unfinished capture or no proven
+/// owner is not judged here.
+pub(super) fn resumed_name(
+    key: &str,
+    entry: &ScanIndexEntry,
+    paths: &BTreeSet<String>,
+) -> Option<String> {
+    (!paths.contains(key)
+        && !entry.codex_recovery_is_pending()
+        && entry
+            .codex_protected_owner
+            .as_deref()
+            .is_some_and(valid_codex_protected_owner)
+        && shadowed_compressed_path(Path::new(key), paths))
+    .then(|| local_index_key(&Path::new(key).with_extension("")))
+}
+
 /// The archive Codex wrote in place of a plaintext rollout that vanished
 /// between the roster and its open: the sibling `shadowed_compressed_path`
 /// kept out of the roster, a regular file in the same directory. It is read
