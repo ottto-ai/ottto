@@ -441,9 +441,33 @@ mod tests {
         fs::create_dir(path.with_extension("tmp")).unwrap();
         assert!(compact(&mut cache, &path, &support).is_err());
         assert_eq!(cache.bytes, MAX_BYTES);
+        assert_eq!(cache.support, support);
         fs::remove_dir(path.with_extension("tmp")).unwrap();
         compact(&mut cache, &path, &support).unwrap();
         assert_eq!(read(&support).unwrap().0.len(), 1);
+        fs::remove_dir_all(support).unwrap();
+    }
+
+    #[test]
+    fn a_file_full_by_size_is_rewritten_without_dropping_rows() {
+        let support = crate::test_scratch::private_dir("verdict-full-by-size");
+        let (now, current) = (1_790_000_000, "synthetic-destination");
+        let mut file = BufWriter::new(File::create(support.join(FILE_NAME)).unwrap());
+        // Each session many times: over the size mark with 30,000 sessions.
+        for i in 0..78_000 {
+            let entry = Entry {
+                key: format!("{:064x}", i % 30_000),
+                measured: true,
+                at: now,
+            };
+            serde_json::to_writer(&mut file, &entry).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.flush().unwrap();
+        let size = fs::metadata(support.join(FILE_NAME)).unwrap().len();
+        assert!(size > MAX_BYTES - 64 * 1024 && size <= MAX_BYTES);
+        record(&support, current, "codex", [&item("new", true)], now).unwrap();
+        assert_eq!(load(&support, current, now).0.len(), 30_001);
         fs::remove_dir_all(support).unwrap();
     }
 
