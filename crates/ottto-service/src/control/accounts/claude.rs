@@ -1133,11 +1133,10 @@ where
         && direct_slot_status.has_scoped_limits;
     // While account reads are off no limits can follow: the proven login
     // completes the connection.
-    let identity_only = direct_slot_status.state
-        == ClaudeConfigSlotCollectionStateV1::CollectionPaused
-        && observed_account_hash.is_some()
-        && observed_organization_hash.is_some()
-        && crate::agent_status::account_reads_off();
+    let identity_only =
+        crate::agent_status::claude_login_checked_without_limits(&direct_slot_status)
+            && observed_account_hash.is_some()
+            && observed_organization_hash.is_some();
     let result = if full_read || identity_only {
         let (Some(account_hash), Some(organization_hash)) =
             (observed_account_hash, observed_organization_hash)
@@ -1153,7 +1152,11 @@ where
                 ClaudeAccountSetupOperationState::Reading,
                 Some(account_hash),
                 Some(organization_hash),
-                Some("Identity matched. Reading full Claude quota for this exact account."),
+                Some(if full_read {
+                    "Identity matched. Reading full Claude quota for this exact account."
+                } else {
+                    "Identity matched."
+                }),
             )
             .map_err(claude_config_slot_settings_error)?;
         store.transition_setup_operation_with_binding(

@@ -221,6 +221,24 @@ pub(in crate::control) fn check_codex_account(
     } else {
         None
     };
+    // While account reads are held, a late check of a setup that ended does
+    // not open it again: that would read the account outside a sign-in.
+    if crate::agent_status::account_read_held(
+        crate::snapshots::SnapshotSource::Codex,
+        crate::agent_status::AccountRead::ByHand,
+    )
+    .is_some()
+        && !crate::agent_status::codex_setup_is_open(
+            &store
+                .setup_operation(operation_id)
+                .map_err(codex_account_slot_settings_error)?,
+        )
+    {
+        return store
+            .load()
+            .map_err(codex_account_slot_settings_error)
+            .map(crate::agent_status::annotate_codex_accounts_status);
+    }
     store
         .begin_validation(schema_version, operation_id)
         .map_err(codex_account_slot_settings_error)?;
@@ -236,7 +254,7 @@ pub(in crate::control) fn check_codex_account(
         Some(result) => result,
         None => crate::agent_status::collect_registered_codex_slot_for_setup(
             &slot_id,
-            crate::agent_status::CodexSetupRead::Validation,
+            crate::agent_status::CodexSetupRead::Validation { operation_id },
         ),
     };
     finish_codex_setup_validation(&store, schema_version, operation_id, &slot_id, collection)
@@ -317,7 +335,7 @@ pub(crate) fn verify_pinned_codex_setup(
     let read_from = ottto_core::codex_auth_file_mark(&sign_in_home);
     match crate::agent_status::collect_registered_codex_slot_for_setup(
         slot_id,
-        crate::agent_status::CodexSetupRead::Validation,
+        crate::agent_status::CodexSetupRead::Validation { operation_id },
     ) {
         Ok((pinned, _))
             if pinned.account_identifier_hash == account_hash

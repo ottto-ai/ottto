@@ -2,7 +2,7 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
-use crate::agent_status::account_reads::AccountRead;
+use crate::agent_status::account_reads::{account_read_held, AccountRead};
 use crate::agent_status::claude_cli_config_path;
 use crate::agent_status::claude_config_slot_for_descriptor;
 use crate::agent_status::claude_credit_pools;
@@ -43,6 +43,7 @@ use crate::agent_status::CLAUDE_OAUTH_USAGE_CACHE_FRESH_AGE_SECONDS;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_CACHE_SCHEMA_VERSION;
 use crate::agent_status::CLAUDE_OAUTH_USAGE_REFRESH_SECONDS;
 use crate::agent_status::CLAUDE_PASS;
+use crate::snapshots::SnapshotSource;
 
 /// The next time, strictly after `now` (unix seconds), that a Claude binding
 /// in `collection` is due its reset read, so the status lane can run its pass
@@ -435,6 +436,10 @@ pub(in crate::agent_status) fn claude_explicit_refresh_requested(
     reading_observed_at: u64,
     now: u64,
 ) -> bool {
+    // A held request is no attempt: it still waits when the reads may run.
+    if account_read_held(SnapshotSource::ClaudeCode, AccountRead::ByHand).is_some() {
+        return false;
+    }
     let requested_at = claude_explicit_refresh_request().at;
     let last = claude_binding_time(
         &claude_explicit_refresh_attempts(),

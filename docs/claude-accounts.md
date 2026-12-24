@@ -493,12 +493,12 @@ logins with a valid access token.
 
 The account reads setting of the Ottto account goes further: while it is off, the
 daemon makes no `oauth/usage` or `oauth/profile` request and starts no `claude`
-run to keep a login signed in, whoever asked, **Refresh limits** included. A
-connected login then shows `collection_paused`, keeps its account, and can still
-start a session; a login that expires needs a new sign-in. Connecting an account
-finishes once its login is proven, without limits. Limits that Claude Code itself
-writes for its status line are still used. How the answer is received and kept:
-[The account reads setting](codex-accounts.md#the-account-reads-setting).
+run to keep a login signed in, whoever asked, **Refresh limits** included. Limits
+that Claude Code itself writes for its status line are still used; a connected
+login without them shows `collection_paused`. Each login keeps its account and can
+still start a session; one that expires needs a new sign-in. Connecting an account
+finishes once that check read its login, without limits. How the answer is
+received and kept: [The account reads setting](codex-accounts.md#the-account-reads-setting).
 
 Residual risks not removed: a server-side 401 makes Claude Code refresh
 regardless of the local clock; a crash or power loss between the provider

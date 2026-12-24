@@ -278,22 +278,26 @@ and OpenAI about your account. The daemon receives it as `account_reads_enabled`
 with the settings answer it already requests. While the answer is off:
 
 - no `codex app-server` limit read starts, by schedule or by **Refresh limits**,
-  and no daily usage totals are requested. The one exception is the check that
-  finishes a Codex sign-in a person started; the limits it returns are saved but
-  not shown or sent;
+  and no daily usage totals are requested. The one exception is the check of a
+  Codex sign-in that a person started and that is still open. It never asks for
+  the list of reset credits; its limits are saved but not shown or sent. A Codex
+  so old that it answers only the full read cannot finish a sign-in meanwhile;
 - saved limits stay on disk but no status shows or uploads them. The account and
   workspace of each home stay known from the last validated reading and the login
   file, so sessions keep counting where they did;
-- a session can start without limits. Every login and account check still
-  applies.
+- a session can start without limits, for a login that an earlier read validated
+  at any time. Every login and account check still applies.
 
-Only an explicit "on" ends an "off": a failed request, a restart, signing out or
-an answer without the field does not. A new connection waits for its first answer
+Only an explicit "on" ends an "off" of the same connection: a failed request, a
+restart, signing out or an answer without the field does not. An "off" of an
+earlier connection holds until the new one has its own answer. A saved answer that
+cannot be read counts as "off". A new connection waits for its first answer
 before any account read; an answer without the field leaves reads as they were
 before the setting existed. The last answer is kept for the current connection in
-`account-reads.json`; **Forget this Mac** deletes it. An "off" reaches the daemon
-with its next settings request, normally within two minutes. A read already
-running finishes.
+`account-reads.json`; **Forget this Mac** deletes it. If the disk refuses every
+write, an "off" lasts until the daemon restarts, and is saved again with the next
+answer that says so. An "off" reaches the daemon with its next settings request,
+normally within two minutes. A read already running finishes.
 
 Pausing Codex stops its automatic limit reads. **Refresh limits** still reads
 while Codex is paused, unless the setting is off.

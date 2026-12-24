@@ -83,8 +83,8 @@ pub use self::provider_read::{
 pub use self::state::{ProviderFailure, StateStore};
 pub(crate) use self::status::control_account_scope;
 pub use self::status::{
-    collector_status, control_token_use_store, status_with_live_binding, CollectorAccountStatusV1,
-    CollectorStatusV1, RuntimeState, COLLECTOR_STATUS_SCHEMA_VERSION,
+    collector_status, control_token_use_store, status_with_account_reads, status_with_live_binding,
+    CollectorAccountStatusV1, CollectorStatusV1, RuntimeState, COLLECTOR_STATUS_SCHEMA_VERSION,
 };
 pub use self::transport::{
     DailyReferenceTransport, DeferredTransport, RelayTransport, UploadError,

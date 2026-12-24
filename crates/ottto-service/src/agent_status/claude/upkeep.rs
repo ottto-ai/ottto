@@ -613,6 +613,19 @@ pub(in crate::agent_status) fn collection_paused_status(
     }
 }
 
+/// This check resolved the slot's own login and stopped only at its limits,
+/// which the account reads setting withholds. A pause for any other reason
+/// may carry the hashes of an earlier check.
+pub(crate) fn claude_login_checked_without_limits(
+    status: &ClaudeConfigSlotCollectionStatusV1,
+) -> bool {
+    status.state == ClaudeConfigSlotCollectionStateV1::CollectionPaused
+        && status
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message == ACCOUNT_READS_OFF_MESSAGE)
+}
+
 pub(in crate::agent_status) fn account_reads_off_status(
     observed_at: &str,
     account_hash: &str,

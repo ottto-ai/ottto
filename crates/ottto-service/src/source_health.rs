@@ -535,6 +535,23 @@ pub(crate) fn detected_uses_for_health(
     detected
 }
 
+/// While account reads are off, a kept health copy loses the limits a
+/// provider gave, here and in the uses derived from them.
+pub(crate) fn withhold_limits(health: &mut SourceHealth) {
+    if !health
+        .agent_status
+        .as_ref()
+        .is_some_and(crate::agent_status::withholds_limits)
+    {
+        return;
+    }
+    health.agent_status = health
+        .agent_status
+        .take()
+        .map(crate::agent_status::without_withheld_limits);
+    health.detected_uses = detected_uses_for_health(&health.source, health.agent_status.as_ref());
+}
+
 pub(crate) fn prune_detected_uses_for_health(
     detected: Vec<DetectedUse>,
     now: OffsetDateTime,

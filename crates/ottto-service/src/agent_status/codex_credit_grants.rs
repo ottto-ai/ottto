@@ -1389,6 +1389,7 @@ for line in sys.stdin:
                     &home,
                     CodexHomeTrust::Managed,
                     &|_, _, _| escalate,
+                    &|| true,
                 )
             };
             let requests = std::fs::read_to_string(&log)
@@ -1492,6 +1493,44 @@ for line in sys.stdin:
             assert_eq!(requests, vec![routine_request(), detail_request()]);
             assert!(observation.details_requested);
             assert!(has_list(&observation));
+        }
+
+        /// [behaviour] While account reads are off, the one read a sign-in may
+        /// make never asks for the reset credits, also not on a server that
+        /// answers only the plain read.
+        #[test]
+        fn a_sign_in_read_never_asks_for_the_list_while_account_reads_are_off() {
+            if !crate::test_isolation::run_here() {
+                return;
+            }
+            let support = ScratchDir::new("codex-credit-held");
+            let _env = EnvGuard::set(&[(
+                "OTTTO_LOCAL_PLATFORM_SUPPORT_DIR",
+                support.as_os_str().to_os_string(),
+            )]);
+            ottto_core::FileDeviceStore::new(
+                support.join(ottto_core::account_store::DEVICE_FILE_NAME),
+            )
+            .save(&ottto_core::LocalDeviceBinding {
+                device_id: "synthetic-device".to_string(),
+                machine_id: None,
+                sources: Vec::new(),
+            })
+            .expect("save device");
+            crate::agent_status::note_account_reads_answer(
+                "synthetic-device",
+                std::time::Instant::now(),
+                Some(false),
+            );
+            let (observation, requests) = run("count", true);
+            assert_eq!(requests, vec![routine_request()]);
+            assert_eq!(
+                available_count(&observation.expect("reading").rate_limits),
+                Some(2)
+            );
+            let (observation, requests) = run("reject", false);
+            assert_eq!(requests, vec![routine_request()]);
+            assert!(observation.is_err());
         }
 
         /// A failed detailed read never costs a routine reading; only when no

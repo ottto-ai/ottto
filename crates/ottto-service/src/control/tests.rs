@@ -17326,6 +17326,7 @@ mod claude_settings;
 mod managed_config_preview;
 mod scan_state;
 use scan_state::setup_scan_state;
+mod account_reads;
 mod admission_matrix;
 mod claude_live_check_login;
 

@@ -4582,7 +4582,7 @@ fn codex_probe_never_forces_a_refresh_on_any_home() {
         (&live, CodexHomeTrust::Managed),
         (&lapsed, CodexHomeTrust::ProviderDefault),
     ] {
-        call_codex_app_server_rate_limits_for_home(home, trust, &|_, _, _| false)
+        call_codex_app_server_rate_limits_for_home(home, trust, &|_, _, _| false, &|| true)
             .expect("rate limits");
     }
     let read = || {
@@ -4596,6 +4596,7 @@ fn codex_probe_never_forces_a_refresh_on_any_home() {
                     &lapsed,
                     CodexHomeTrust::Managed,
                     |_, _| true,
+                    &|| true,
                 )
                 .expect("admitted")
             },
@@ -4702,6 +4703,7 @@ fn codex_probe_passes_the_binary_s_own_bundled_model_list() {
             &home,
             CodexHomeTrust::Managed,
             &|_, _, _| false,
+            &|| true,
         );
         let log = std::fs::read_to_string(bin.join("argv.log")).expect("argv log");
         let argv: Vec<String> = serde_json::from_str(log.lines().last().unwrap()).unwrap();
@@ -4890,6 +4892,7 @@ fn codex_probe_child_ends_by_drain_then_kill() {
                     &home,
                     CodexHomeTrust::Managed,
                     &|_, _, _| false,
+                    &|| true,
                 )
             },
         );
@@ -4957,6 +4960,7 @@ fn codex_cloud_page_never_runs_beside_a_read_of_its_home() {
                 &probe_home,
                 CodexHomeTrust::Managed,
                 |_, _| true,
+                &|| true,
             )
         });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -5041,7 +5045,8 @@ fn codex_probe_confirms_no_identity_when_the_login_switches_during_the_read() {
             std::fs::write(dir.join("switch"), b"").expect("switch");
         }
         let probe =
-            collect_codex_app_server_usage_for_home(&home, CodexHomeTrust::Managed).expect("read");
+            collect_codex_app_server_usage_for_home(&home, CodexHomeTrust::Managed, &|| true)
+                .expect("read");
         assert_eq!(probe.identity.is_some(), !switch, "switched {switch}");
         assert_eq!(
             codex_credit_grants::home_binding(&home).is_some(),
@@ -5188,7 +5193,12 @@ fn run_codex_probe_failure_fake(mode: &str) -> Result<CodexAppServerObservation,
         .expect("fake codex mode");
     let _commands =
         EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", dir.as_os_str().to_os_string());
-    call_codex_app_server_rate_limits_for_home(&home, CodexHomeTrust::Managed, &|_, _, _| false)
+    call_codex_app_server_rate_limits_for_home(
+        &home,
+        CodexHomeTrust::Managed,
+        &|_, _, _| false,
+        &|| true,
+    )
 }
 
 fn assert_no_provider_text(message: &str) {

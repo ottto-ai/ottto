@@ -11,7 +11,8 @@ use std::time::Instant;
 use ottto_core::account_store::DEVICE_FILE_NAME;
 use ottto_core::FileDeviceStore;
 use ottto_protocol::{
-    AgentDiagnosticSeverity, AgentStatusDiagnostic, AgentStatusSnapshot, SourceKind,
+    AgentDiagnosticSeverity, AgentQuotaWindowStatus, AgentStatusDiagnostic, AgentStatusSnapshot,
+    SourceKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,7 +99,8 @@ pub(super) fn forget_memory_for_restart() {
     fences().clear();
 }
 
-/// `Err`: there is a file, but it cannot be used.
+/// `Err`: there is a file, but it cannot be used. It may hold an "off", so it
+/// counts as one until the server says "on".
 fn remembered(dir: &Path) -> Result<Option<Remembered>, ()> {
     match std::fs::read(dir.join(ACCOUNT_READS_FILE)) {
         Ok(bytes) => serde_json::from_slice::<Remembered>(&bytes)
@@ -120,14 +122,16 @@ fn connected_device(dir: &Path) -> Result<Option<String>, ()> {
 }
 
 fn setting_held(dir: &Path, unsaved_off: bool) -> Option<ReadHeld> {
-    let remembered = remembered(dir);
-    if unsaved_off || matches!(&remembered, Ok(Some(saved)) if saved.answer == Answer::Off) {
-        return Some(ReadHeld::Off);
-    }
+    let remembered = match remembered(dir) {
+        _ if unsaved_off => return Some(ReadHeld::Off),
+        Err(()) => return Some(ReadHeld::Off),
+        Ok(Some(saved)) if saved.answer == Answer::Off => return Some(ReadHeld::Off),
+        Ok(remembered) => remembered,
+    };
     match (remembered, connected_device(dir)) {
-        (Ok(Some(saved)), Ok(Some(device))) if saved.device_id == device => None,
+        (Some(saved), Ok(Some(device))) if saved.device_id == device => None,
         // Never connected, or signed out without an "off".
-        (Ok(_), Ok(None)) => None,
+        (_, Ok(None)) => None,
         _ => Some(ReadHeld::Waiting),
     }
 }
@@ -164,9 +168,18 @@ pub(super) fn account_reads_off_in(dir: &Path) -> bool {
     setting_held_now(dir) == Some(ReadHeld::Off)
 }
 
-/// This connection still needs its first answer.
-pub(crate) fn account_reads_waiting() -> bool {
-    setting_held_now(&support_dir()) == Some(ReadHeld::Waiting)
+/// This Mac is connected and this connection has no answer of its own yet,
+/// also while an earlier connection's "off" still holds.
+pub(crate) fn account_reads_unanswered() -> bool {
+    let dir = support_dir();
+    let _fences = fences();
+    match connected_device(&dir) {
+        Ok(None) => false,
+        Ok(Some(device)) => {
+            !matches!(remembered(&dir), Ok(Some(saved)) if saved.device_id == device)
+        }
+        Err(()) => true,
+    }
 }
 
 /// The setting in a hint answered to `device_id`, requested at `requested_at`.
@@ -185,11 +198,14 @@ pub(crate) fn note_account_reads_answer(
     {
         return;
     }
-    if connected_device(&dir) != Ok(Some(device_id.to_string())) {
-        return;
+    match connected_device(&dir) {
+        Ok(Some(device)) if device == device_id => {}
+        // An "off" counts even while the registration cannot be read.
+        Err(()) if enabled == Some(false) => {}
+        _ => return,
     }
     let before = setting_held(&dir, fence.unsaved_off);
-    let saved = remembered(&dir).ok().flatten();
+    let saved = remembered(&dir);
     let answer = match enabled {
         Some(false) => Answer::Off,
         Some(true) => Answer::On,
@@ -199,9 +215,12 @@ pub(crate) fn note_account_reads_answer(
         fence.off_since = Some(Instant::now());
     } else if before == Some(ReadHeld::Off) {
         let own_off = fence.unsaved_off
-            || saved
-                .as_ref()
-                .is_some_and(|saved| saved.device_id == device_id);
+            || match &saved {
+                Ok(saved) => saved
+                    .as_ref()
+                    .is_some_and(|saved| saved.device_id == device_id),
+                Err(()) => true,
+            };
         if (answer == Answer::NotStated && own_off)
             || fence.off_since.is_some_and(|since| requested_at < since)
         {
@@ -213,18 +232,27 @@ pub(crate) fn note_account_reads_answer(
         device_id: device_id.to_string(),
         answer,
     };
-    if saved.as_ref() != Some(&next) || fence.unsaved_off {
+    if saved != Ok(Some(next.clone())) || fence.unsaved_off {
         let path = dir.join(ACCOUNT_READS_FILE);
-        let written = serde_json::to_vec(&next)
-            .map_err(std::io::Error::from)
-            .and_then(|body| ottto_core::write_owner_only_file_atomic(&path, &body));
-        match (written, answer) {
+        let body = serde_json::to_vec(&next).unwrap_or_default();
+        match (
+            ottto_core::write_owner_only_file_atomic(&path, &body),
+            answer,
+        ) {
             (Ok(()), _) => fence.unsaved_off = false,
             (Err(error), Answer::Off) => {
-                // Without the older answer a restart waits instead of reading.
-                fence.unsaved_off = true;
-                let _ = std::fs::remove_file(&path);
-                eprintln!("account reads: off, not saved ({:?})", error.kind());
+                // An older "on" must not outlive a restart: overwrite the file
+                // in place, or else remove it. Every later "off" tries again.
+                fence.unsaved_off = !(path.is_file() && std::fs::write(&path, &body).is_ok());
+                let older_left = fence.unsaved_off
+                    && std::fs::remove_file(&path)
+                        .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
+                if fence.unsaved_off {
+                    eprintln!(
+                        "account reads: off, not saved ({:?}); older answer left: {older_left}",
+                        error.kind()
+                    );
+                }
             }
             (Err(error), _) => {
                 eprintln!("account reads: answer not saved ({:?})", error.kind());
@@ -280,8 +308,11 @@ pub(super) fn marked_account_reads_off(snapshot: &AgentStatusSnapshot) -> bool {
         .any(|diagnostic| diagnostic.code == ACCOUNT_READS_OFF_CODE)
 }
 
+/// Says that the setting withheld provider limits from this status. On a
+/// Claude status it also says that any limits it has are the status line's:
+/// only the collection that knows where they came from may set it then.
 pub(super) fn mark_account_reads_off(snapshot: &mut AgentStatusSnapshot) {
-    if snapshot.source != SourceKind::Pi && !marked_account_reads_off(snapshot) {
+    if !marked_account_reads_off(snapshot) {
         snapshot.diagnostics.push(AgentStatusDiagnostic::source(
             ACCOUNT_READS_OFF_CODE,
             AgentDiagnosticSeverity::Info,
@@ -290,30 +321,38 @@ pub(super) fn mark_account_reads_off(snapshot: &mut AgentStatusSnapshot) {
     }
 }
 
-/// Collects with `collect`, marking the statuses when the setting was off from
-/// start to end.
-pub(crate) fn collect_noting_account_reads(
-    collect: impl FnOnce() -> AgentStatusCollection,
-) -> AgentStatusCollection {
-    let off = account_reads_off();
-    let mut collection = collect();
-    if off && account_reads_off() {
-        collection
-            .snapshots
-            .iter_mut()
-            .for_each(mark_account_reads_off);
-        mark_account_reads_off(&mut collection.source_health_snapshot);
-    }
-    collection
+/// These two name limits in their text.
+fn names_limits(diagnostic: &AgentStatusDiagnostic) -> bool {
+    matches!(
+        diagnostic.code.as_str(),
+        "codex_rate_limit_pools_observed" | "codex_reset_credit_details_observed"
+    )
 }
 
-/// While the setting is off, a status collected before it was turned off loses
-/// its limits. Every status leaves the daemon through here.
-pub(crate) fn without_withheld_limits(mut snapshot: AgentStatusSnapshot) -> AgentStatusSnapshot {
+/// Whether a status has limits that are not known to come from the coding app
+/// itself. Codex saves none of its own; only a marked Claude status does.
+fn has_provider_limits(snapshot: &AgentStatusSnapshot) -> bool {
     if snapshot.source == SourceKind::Pi
-        || marked_account_reads_off(&snapshot)
-        || !account_reads_off()
+        || (snapshot.source == SourceKind::ClaudeCode && marked_account_reads_off(snapshot))
     {
+        return false;
+    }
+    !snapshot.credit_balances.is_empty()
+        || snapshot
+            .quota_windows
+            .iter()
+            .any(|window| window.status != AgentQuotaWindowStatus::Unsupported)
+        || snapshot.diagnostics.iter().any(names_limits)
+}
+
+pub(crate) fn withholds_limits(snapshot: &AgentStatusSnapshot) -> bool {
+    has_provider_limits(snapshot) && account_reads_off()
+}
+
+/// While the setting is off, a status loses the limits a provider gave,
+/// whenever they were read. Every status leaves the daemon through here.
+pub(crate) fn without_withheld_limits(mut snapshot: AgentStatusSnapshot) -> AgentStatusSnapshot {
+    if !withholds_limits(&snapshot) {
         return snapshot;
     }
     snapshot.quota_windows = vec![unsupported_quota_window("usage")];
@@ -321,35 +360,36 @@ pub(crate) fn without_withheld_limits(mut snapshot: AgentStatusSnapshot) -> Agen
     snapshot.capabilities.retain(|capability| {
         !matches!(capability.capability.as_str(), "quota_windows" | "credits")
     });
-    // These two name limits in their text.
-    snapshot.diagnostics.retain(|diagnostic| {
-        !matches!(
-            diagnostic.code.as_str(),
-            "codex_rate_limit_pools_observed" | "codex_reset_credit_details_observed"
-        )
-    });
+    snapshot
+        .diagnostics
+        .retain(|diagnostic| !names_limits(diagnostic));
     mark_account_reads_off(&mut snapshot);
     snapshot
 }
 
-/// [`without_withheld_limits`] for a kept collection.
+/// [`without_withheld_limits`] for every status of a collection.
+pub(super) fn withhold_collection_limits(collection: &mut AgentStatusCollection) {
+    for snapshot in collection
+        .snapshots
+        .iter_mut()
+        .chain(std::iter::once(&mut collection.source_health_snapshot))
+    {
+        if withholds_limits(snapshot) {
+            *snapshot = without_withheld_limits(snapshot.clone());
+        }
+    }
+}
+
+/// [`withhold_collection_limits`] for a kept collection.
 pub(crate) fn collection_without_withheld_limits(
     collection: std::sync::Arc<AgentStatusCollection>,
 ) -> std::sync::Arc<AgentStatusCollection> {
-    let stale = |snapshot: &AgentStatusSnapshot| {
-        snapshot.source != SourceKind::Pi && !marked_account_reads_off(snapshot)
-    };
-    if !(stale(&collection.source_health_snapshot) || collection.snapshots.iter().any(stale))
-        || !account_reads_off()
+    if !withholds_limits(&collection.source_health_snapshot)
+        && !collection.snapshots.iter().any(withholds_limits)
     {
         return collection;
     }
     let mut collection = (*collection).clone();
-    collection.snapshots = collection
-        .snapshots
-        .into_iter()
-        .map(without_withheld_limits)
-        .collect();
-    collection.source_health_snapshot = without_withheld_limits(collection.source_health_snapshot);
+    withhold_collection_limits(&mut collection);
     std::sync::Arc::new(collection)
 }

@@ -85,7 +85,7 @@ use super::{
     codex_last_known, current_unix_seconds, default_codex_home, empty_codex_accounts_status,
     mark_quota_meters_stale, read_codex_auth_credentials_at, read_codex_usage_from_provider,
     unsupported_account, CodexHomeSlot, CodexIdentityHashes, CodexUsageProbe,
-    CODEX_LOGIN_REJECTED_FAILURE_PREFIX, CODEX_NO_ACCOUNT_FAILURE_PREFIX,
+    CODEX_LOGIN_REJECTED_FAILURE_PREFIX, CODEX_NO_ACCOUNT_FAILURE_PREFIX, CODEX_READ_HELD,
 };
 use crate::snapshots::SnapshotSource;
 
@@ -1081,13 +1081,17 @@ fn serve_saved_login(
     let not_read = || CodexQuotaFailure::not_read_yet(now);
     let saved = saved.ok_or_else(not_read)?;
     if let Some(failure) = saved.last_failure.as_ref().filter(|failure| {
+        let rejected = failure
+            .message
+            .starts_with(CODEX_LOGIN_REJECTED_FAILURE_PREFIX);
         !latest_read_succeeded(saved)
-            && (failure.message.starts_with(CODEX_NO_ACCOUNT_FAILURE_PREFIX)
-                || failure
-                    .message
-                    .starts_with(CODEX_LOGIN_REJECTED_FAILURE_PREFIX))
+            && (rejected || failure.message.starts_with(CODEX_NO_ACCOUNT_FAILURE_PREFIX))
             && failure.login.same_login(current)
-            && failure.login.same_credential_file(current)
+            // An unchanged file keeps its verdict at any age. After a rewrite
+            // the ordinary rule counts: no read can clear a rejection now, so
+            // it ends with its age.
+            && (failure.login.same_credential_file(current)
+                || (rejected && servable_at(failure.at_epoch_seconds, now)))
     }) {
         return Err(CodexQuotaFailure {
             message: failure.message.clone(),
@@ -1139,11 +1143,13 @@ fn reading_matches_login(
 
 /// Read `home` from the provider now and save the outcome, when `admit`
 /// (given the saved state under the home's lock, and the time) allows it.
-/// `None` means `admit` declined: another trigger read the home meanwhile.
+/// `None` means `admit` declined (another trigger read the home meanwhile),
+/// or `may_start`, asked again right before the read starts, did.
 pub(super) fn read_provider_and_save(
     home: &Path,
     home_trust: CodexHomeTrust,
     admit: impl FnOnce(Option<&SavedCodexQuota>, u64) -> bool,
+    may_start: &dyn Fn() -> bool,
 ) -> Option<Result<CodexUsageProbe, String>> {
     read_and_save_at(
         &saved_quota_support_dir(),
@@ -1151,7 +1157,7 @@ pub(super) fn read_provider_and_save(
         home_trust,
         current_unix_seconds(),
         admit,
-        || read_codex_usage_from_provider(home, home_trust),
+        || read_codex_usage_from_provider(home, home_trust, may_start),
     )
 }
 
@@ -1224,6 +1230,9 @@ fn read_and_save_noting_reading(
     // retry it on every tick.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
         .unwrap_or_else(|_| Err(CODEX_QUOTA_READ_PANICKED.to_string()));
+    if matches!(&result, Err(message) if message == CODEX_READ_HELD) {
+        return None;
+    }
     let finished_at = read_finished_at(support_dir, now);
     let after = login_mark(home, home_trust);
     // A login that changed while the read ran leaves the reading unsaved: it
@@ -1958,7 +1967,12 @@ fn scheduled_round_due(support_dir: &Path, now: u64) -> ScheduledRound {
             &sessions,
             now,
             || settings.background_quota_refresh_allowed_locked(),
-            |home| read_codex_usage_from_provider(&home.home, home.trust),
+            |home| {
+                read_codex_usage_from_provider(&home.home, home.trust, &|| {
+                    account_read_held_in(support_dir, SnapshotSource::Codex, AccountRead::Automatic)
+                        .is_none()
+                })
+            },
         )
     };
     round.next_due_at = Some(
@@ -2005,7 +2019,12 @@ pub(crate) fn refresh_codex_quota_now() -> CodexExplicitRefresh {
         &support_dir,
         scheduled_homes(&support_dir, now),
         now,
-        |home| read_codex_usage_from_provider(&home.home, home.trust),
+        |home| {
+            read_codex_usage_from_provider(&home.home, home.trust, &|| {
+                account_read_held_in(&support_dir, SnapshotSource::Codex, AccountRead::ByHand)
+                    .is_none()
+            })
+        },
     )
 }
 
@@ -2015,8 +2034,10 @@ fn refresh_homes_now(
     now: u64,
     read: impl Fn(&ScheduledHome) -> Result<CodexUsageProbe, String> + Sync,
 ) -> CodexExplicitRefresh {
-    // Held is not rate limited.
-    if account_read_held_in(support_dir, SnapshotSource::Codex, AccountRead::ByHand).is_some() {
+    // Held is not rate limited, also when it starts during the reads.
+    let held =
+        || account_read_held_in(support_dir, SnapshotSource::Codex, AccountRead::ByHand).is_some();
+    if held() {
         return CodexExplicitRefresh {
             read: 0,
             rate_limited: 0,
@@ -2045,7 +2066,7 @@ fn refresh_homes_now(
     }
     CodexExplicitRefresh {
         read,
-        rate_limited: matching - read,
+        rate_limited: if held() { 0 } else { matching - read },
     }
 }
 

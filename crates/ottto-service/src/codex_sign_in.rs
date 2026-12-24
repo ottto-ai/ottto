@@ -631,7 +631,7 @@ fn check_account(guard: &mut RunGuard) {
         let read = || {
             crate::agent_status::collect_registered_codex_slot_for_setup(
                 &slot_id,
-                crate::agent_status::CodexSetupRead::Validation,
+                crate::agent_status::CodexSetupRead::Validation { operation_id },
             )
         };
         let mut collection = read();

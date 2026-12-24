@@ -1311,7 +1311,7 @@ pub fn spawn_collector_checkin_heartbeat() -> Result<()> {
     std::thread::Builder::new()
         .name("ottto-collector-checkin".to_string())
         .spawn(move || {
-            ask_account_reads_setting_if_waiting();
+            ask_account_reads_setting_if_unanswered();
             std::thread::sleep(phase_offset);
             loop {
                 if let Err(error) = collector_checkin_once() {
@@ -1347,8 +1347,8 @@ pub(super) fn ask_account_reads_setting(
 
 /// A new connection, or a start without a remembered answer, asks at once; a
 /// failure waits for the next check-in.
-pub(super) fn ask_account_reads_setting_if_waiting() {
-    if crate::agent_status::account_reads_waiting() {
+fn ask_account_reads_setting_if_unanswered() {
+    if crate::agent_status::account_reads_unanswered() {
         let asked = load_snapshot_device_credentials().and_then(|(device, device_secret)| {
             let client = SnapshotApiClient::new(snapshot_api_base_url()?);
             ask_account_reads_setting(&client, &device, &device_secret)
@@ -1356,6 +1356,19 @@ pub(super) fn ask_account_reads_setting_if_waiting() {
         if let Err(error) = asked {
             eprintln!("account reads: no answer yet ({})", safe_error(&error));
         }
+    }
+}
+
+/// A connection just made or changed: asks at once, whatever sync is running.
+pub(super) fn spawn_account_reads_question() {
+    if !crate::agent_status::account_reads_unanswered() {
+        return;
+    }
+    if let Err(error) = std::thread::Builder::new()
+        .name("ottto-account-reads".to_string())
+        .spawn(ask_account_reads_setting_if_unanswered)
+    {
+        eprintln!("account reads: not asked yet ({error})");
     }
 }
 

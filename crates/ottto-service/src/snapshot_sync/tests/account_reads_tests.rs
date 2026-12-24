@@ -1,7 +1,7 @@
 //! The account reads setting as the daemon hears it from the server.
 use super::super::status::{ask_account_reads_setting, current_receipt_window_days};
 use super::*;
-use crate::agent_status::{account_reads_off, account_reads_waiting};
+use crate::agent_status::{account_reads_off, account_reads_unanswered};
 
 /// [behaviour] The check-in's settings request and the plain one both carry
 /// the answer, also with every app paused; an answer without the field, or no
@@ -28,7 +28,7 @@ fn a_settings_answer_turns_account_reads_off_and_only_an_explicit_on_ends_it() {
         current_receipt_window_days(&server(extra), "relay", SnapshotSource::Codex, &device)
             .expect("check-in settings")
     };
-    assert!(account_reads_waiting());
+    assert!(account_reads_unanswered());
     check_in(r#","account_reads_enabled":false"#);
     assert!(account_reads_off());
     check_in("");
@@ -46,7 +46,7 @@ fn a_settings_answer_turns_account_reads_off_and_only_an_explicit_on_ends_it() {
         ask_account_reads_setting(&server(extra), &device, "device-secret").expect("settings");
     };
     ask(r#","account_reads_enabled":true"#);
-    assert!(!account_reads_off() && !account_reads_waiting());
+    assert!(!account_reads_off() && !account_reads_unanswered());
     ask(r#","account_reads_enabled":false"#);
     assert!(account_reads_off());
     let _ = std::fs::remove_dir_all(support);

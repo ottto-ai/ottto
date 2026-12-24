@@ -875,7 +875,7 @@ pub(in crate::agent_status) fn custom_claude_snapshot_from_usage(
                     &resolved.account_identifier_hash,
                     &resolved.organization_identifier_hash,
                 )
-            } else if account_reads_off {
+            } else if account_reads_off && credential_available {
                 account_reads_off_status(
                     &captured_at,
                     &resolved.account_identifier_hash,

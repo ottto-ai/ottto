@@ -451,6 +451,7 @@ pub fn spawn_claude_agent_status_refresh(_opportunity: &'static str) {
 pub fn spawn_one_shot_local_snapshot_sync(daemon: LocalDaemon) -> Result<()> {
     let home = home_dir()?;
     let support_dir = default_support_dir();
+    super::status::spawn_account_reads_question();
     if !claim_one_shot_sync_slot() {
         return Ok(());
     }
@@ -458,7 +459,6 @@ pub fn spawn_one_shot_local_snapshot_sync(daemon: LocalDaemon) -> Result<()> {
         .name("ottto-snapshot-sync-now".to_string())
         .stack_size(SNAPSHOT_SYNC_WORKER_STACK_BYTES)
         .spawn(move || {
-            super::status::ask_account_reads_setting_if_waiting();
             match sync_once(&home, &support_dir, &daemon, true) {
                 Ok(()) => crate::net_resilience::handle_sync_success(&daemon),
                 Err(error) => {

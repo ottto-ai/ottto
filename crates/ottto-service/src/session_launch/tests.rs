@@ -893,8 +893,9 @@ fn turn_account_reads_off(support: &Path) {
 }
 
 /// [behaviour] While account reads are off, a Codex session starts without
-/// limits, at any age of the last reading and without one, but only for the
-/// account the login file names.
+/// limits, at any age of the last reading, but only for the account that
+/// reading proved and the login file still names, and not once Codex rejected
+/// the login.
 #[test]
 fn codex_starts_without_limits_only_while_account_reads_are_off() {
     if !crate::test_isolation::run_here() {
@@ -930,9 +931,26 @@ fn codex_starts_without_limits_only_while_account_reads_are_off() {
     turn_account_reads_off(&support);
     assert_eq!(start(&account), None);
     assert_eq!(start(&org), Some(Reason::AccountMismatch));
-    fs::remove_file(&saved).unwrap();
+    // A login file rewritten for the same account clears no rejection.
+    let mut rejected = old.clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    rejected["last_failure"] = serde_json::json!({
+        "at_epoch_seconds": now,
+        "message": "The provider named no signed-in user. Codex asked to sign in again. synthetic",
+        "login": old["reading"]["login"],
+    });
+    fs::write(&saved, serde_json::to_vec(&rejected).unwrap()).unwrap();
+    let auth = root.join("home/.codex/auth.json");
+    fs::write(&auth, format!("{}\n", fs::read_to_string(&auth).unwrap())).unwrap();
+    assert_ne!(start(&account), None, "rejected");
+    fs::write(&saved, serde_json::to_vec(&old).unwrap()).unwrap();
     assert_eq!(start(&account), None);
-    assert_eq!(start(&org), Some(Reason::AccountMismatch));
+    // No reading ever proved this login.
+    fs::remove_file(&saved).unwrap();
+    assert_ne!(start(&account), None, "unproven");
     fs::remove_file(root.join("home/.codex/auth.json")).unwrap();
     assert_ne!(start(&account), None);
 }

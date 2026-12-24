@@ -2,8 +2,9 @@
 //! status still shows while it is off, and that turning it off and on again
 //! leaves accounts and home bindings as they were.
 use super::super::account_reads::{
-    account_read_held, account_reads_connection_changed, account_reads_off, account_reads_waiting,
-    forget_memory_for_restart, note_account_reads_answer, AccountRead, ReadHeld,
+    account_read_held, account_reads_connection_changed, account_reads_off,
+    account_reads_unanswered, forget_memory_for_restart, note_account_reads_answer, AccountRead,
+    ReadHeld,
 };
 use super::*;
 use crate::snapshots::SnapshotSource;
@@ -61,13 +62,14 @@ fn account_reads_follow_the_last_answer_of_the_connection() {
     connect(&support, DEVICE);
     assert_eq!(held(Automatic), Some(ReadHeld::Waiting));
     assert_eq!(held(ByHand), Some(ReadHeld::Waiting));
-    assert!(account_reads_waiting() && !account_reads_off());
+    assert!(account_reads_unanswered() && !account_reads_off());
     note_account_reads_answer("another-device", Instant::now(), Some(true));
     assert_eq!(held(ByHand), Some(ReadHeld::Waiting));
 
     // A server that never states the field, and none did before.
     answer(None);
     assert_eq!(held(Automatic), None);
+    assert!(!account_reads_unanswered());
 
     let before_off = Instant::now();
     answer(Some(false));
@@ -100,6 +102,16 @@ fn account_reads_follow_the_last_answer_of_the_connection() {
     connect(&support, "next-device");
     assert_eq!(held(ByHand), Some(ReadHeld::Waiting));
 
+    // An earlier connection's "off" holds, and the new one asks for its own.
+    connect(&support, DEVICE);
+    answer(Some(false));
+    account_reads_connection_changed(false).expect("sign out");
+    connect(&support, "next-device");
+    assert_eq!(held(ByHand), Some(ReadHeld::Off));
+    assert!(account_reads_unanswered());
+    note_account_reads_answer("next-device", Instant::now(), None);
+    assert_eq!(held(ByHand), None);
+
     // Forgetting this Mac drops an "off" too.
     connect(&support, DEVICE);
     answer(Some(false));
@@ -108,27 +120,53 @@ fn account_reads_follow_the_last_answer_of_the_connection() {
     assert_eq!(held(Automatic), None);
 }
 
-/// [behaviour] An "off" that cannot be saved still counts, and an unusable
-/// file never lets reads run.
+/// [behaviour] An "off" that cannot be saved still counts, and a saved answer
+/// that cannot be read may be one: only an explicit "on" ends it.
 #[test]
-fn an_unsaved_off_counts_and_an_unusable_answer_waits() {
+fn an_unsaved_or_unreadable_answer_never_lets_reads_run() {
     if !crate::test_isolation::run_here() {
         return;
     }
+    use std::os::unix::fs::PermissionsExt;
     let scratch = crate::test_scratch::ScratchDir::new("account-reads-unsaved");
     let (support, _guard) = support_dir(&scratch);
-    connect(&support, DEVICE);
     let file = support.join("account-reads.json");
+    let by_hand = || held(AccountRead::ByHand);
+    connect(&support, DEVICE);
     fs::create_dir(&file).expect("a directory in the file's place");
     answer(Some(false));
-    assert_eq!(held(AccountRead::ByHand), Some(ReadHeld::Off));
-    answer(None);
-    assert_eq!(held(AccountRead::ByHand), Some(ReadHeld::Off));
+    assert_eq!(by_hand(), Some(ReadHeld::Off));
     forget_memory_for_restart();
-    assert_eq!(held(AccountRead::ByHand), Some(ReadHeld::Waiting));
+    assert_eq!(by_hand(), Some(ReadHeld::Off));
     fs::remove_dir(&file).unwrap();
+
     fs::write(&file, "{").unwrap();
-    assert_eq!(held(AccountRead::ByHand), Some(ReadHeld::Waiting));
+    for _ in 0..2 {
+        assert_eq!(by_hand(), Some(ReadHeld::Off));
+        answer(None);
+        account_reads_connection_changed(false).expect("sign out");
+    }
+    answer(Some(true));
+    assert_eq!(by_hand(), None);
+
+    // The older "on" does not come back after a restart, although no file can
+    // be created next to it.
+    fs::set_permissions(&support, fs::Permissions::from_mode(0o500)).unwrap();
+    answer(Some(false));
+    forget_memory_for_restart();
+    let after_restart = by_hand();
+    fs::set_permissions(&support, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(after_restart, Some(ReadHeld::Off));
+    answer(Some(true));
+    assert_eq!(by_hand(), None);
+
+    // An "off" that arrives while the registration cannot be read counts too.
+    let device = support.join(ottto_core::account_store::DEVICE_FILE_NAME);
+    let registration = fs::read(&device).unwrap();
+    fs::write(&device, "{").unwrap();
+    answer(Some(false));
+    fs::write(&device, registration).unwrap();
+    assert_eq!(by_hand(), Some(ReadHeld::Off));
 }
 
 /// [behaviour] Pausing Codex stops its automatic reads; a refresh by hand
@@ -157,6 +195,46 @@ fn a_paused_app_is_read_only_by_hand() {
     assert_eq!(refresh_codex_quota_now().read, 1);
     assert!(codex_app_server_runs() > before);
     let _ = fs::remove_dir_all(root);
+}
+
+/// [behaviour] A managed login without limits is not a connection that needs
+/// attention while the setting withholds them; a signed-out one still is.
+#[test]
+fn a_codex_login_without_limits_needs_no_attention_while_reads_are_off() {
+    let mut candidate = codex_candidate_for_test(
+        "codex_slot_a",
+        CodexAccountSlotOwnershipV1::Managed,
+        "managed_user",
+        "managed_workspace",
+        1,
+    );
+    super::super::account_reads::mark_account_reads_off(&mut candidate.snapshot);
+    candidate.snapshot.quota_windows.clear();
+    candidate.status = codex_collection_status_from_snapshot(&candidate.snapshot);
+    assert_eq!(
+        candidate.status.state,
+        CodexAccountSlotCollectionStateV1::ProviderUnavailable
+    );
+    let codes = |candidate: CodexSlotCandidate| {
+        let health = codex_source_health_snapshot(
+            &[candidate],
+            "2026-08-23T00:00:00Z",
+            "2026-08-23T00:15:00Z",
+        );
+        codex_source_health_codes(&health)
+            .iter()
+            .any(|code| code.starts_with("codex_registered_slot_needs_attention"))
+    };
+    let mut signed_out = codex_candidate_for_test(
+        "codex_slot_b",
+        CodexAccountSlotOwnershipV1::Managed,
+        "managed_user",
+        "managed_workspace",
+        1,
+    );
+    signed_out.status.state = CodexAccountSlotCollectionStateV1::NeedsLogin;
+    assert!(!codes(candidate));
+    assert!(codes(signed_out));
 }
 
 /// The account, workspace and home a session count is placed by.
@@ -190,6 +268,38 @@ fn has_limits(snapshot: &AgentStatusSnapshot) -> bool {
         || !snapshot.credit_balances.is_empty()
 }
 
+const TOKEN: &str = "synthetic-control-token-0123456789abcdef";
+
+fn daemon_with_health(snapshot: AgentStatusSnapshot) -> crate::LocalDaemon {
+    let daemon = crate::LocalDaemon::new(
+        ottto_protocol::MachineIdentity {
+            machine_id: "machine_test".to_string(),
+            installation_id: "install_test".to_string(),
+            display_name: "Test Mac".to_string(),
+            hostname: "test-mac.local".to_string(),
+            os: ottto_protocol::OperatingSystem::Macos,
+            arch: "arm64".to_string(),
+            local_platform_version: "0.1.0".to_string(),
+            hardware_uuid: None,
+            account_scope: None,
+        },
+        crate::ControlToken::new(TOKEN).expect("control token"),
+        "2026-05-05T09:10:00Z",
+    );
+    daemon.record_agent_status_health(snapshot).expect("health");
+    daemon
+}
+
+fn status_health_has_limits(daemon: &crate::LocalDaemon) -> bool {
+    daemon
+        .status(TOKEN)
+        .expect("status")
+        .sources
+        .iter()
+        .filter_map(|health| health.agent_status.as_ref())
+        .any(has_limits)
+}
+
 /// [behaviour] Off: no Codex read by schedule or by hand, no limits in any
 /// status, the same account, workspace and home binding (so sessions count
 /// where they did), and a sign-in still reads. On again: all as before.
@@ -205,6 +315,8 @@ fn codex_off_reads_nothing_hides_limits_and_keeps_the_account() {
     let (on, placed) = codex_collection();
     assert!(on.snapshots.iter().any(has_limits));
     assert_eq!(placed.len(), 1);
+    let daemon = daemon_with_health(on.source_health_snapshot.clone());
+    assert!(status_health_has_limits(&daemon));
 
     answer(Some(false));
     // A status from before the change loses its limits at every way out.
@@ -243,17 +355,26 @@ fn codex_off_reads_nothing_hides_limits_and_keeps_the_account() {
     assert_eq!((refresh.read, refresh.rate_limited), (0, 0));
     assert_eq!(codex_app_server_runs(), before);
 
-    // The read that finishes a sign-in runs.
-    let _ = collect_codex_usage_for_home(
-        &home,
-        CodexHomeTrust::ProviderDefault,
-        CodexQuotaRead::Provider,
-    )
-    .expect("sign-in read");
-    assert_eq!(codex_app_server_runs(), before + 1);
-    assert!(!codex_collection().0.snapshots.iter().any(has_limits));
+    assert!(!status_health_has_limits(&daemon), "a copy from before");
+
+    // A sign-in that nobody has open does not read.
+    let closed = CodexQuotaRead::SignIn {
+        operation_id: "codex_setup_0123456789abcdef0123456789abcdef",
+        slot_id: "default",
+    };
+    assert!(collect_codex_usage_for_home(&home, CodexHomeTrust::Managed, closed).is_err());
+    assert_eq!(codex_app_server_runs(), before);
 
     answer(Some(true));
+    // Turned off after the read was admitted: nothing starts, and the held
+    // read leaves the saved one as it was.
+    assert!(codex_saved_quota::read_provider_and_save(
+        &home,
+        CodexHomeTrust::ProviderDefault,
+        |_, _| true,
+        &|| false,
+    )
+    .is_none());
     let (again, placed_again) = codex_collection();
     assert_eq!(placed_again, placed);
     assert_eq!(account(&again), account(&on));
@@ -307,4 +428,83 @@ fn claude_off_reads_nothing_hides_limits_and_keeps_the_account() {
         |rows: &[AgentStatusSnapshot]| rows.iter().map(snapshot_binding).collect::<Vec<_>>();
     assert_eq!(bindings(&again), bindings(&on));
     assert!(again.iter().any(has_limits));
+}
+
+/// [regress] Off kept an earlier provider reading of the default login and
+/// showed it again as a stale row. Only the status line's limits stay.
+#[test]
+fn claude_default_login_keeps_only_status_line_limits_while_off() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let fixture = ClaudeBindingFixture::new("account-reads-default");
+    let home = fixture.root.join("home");
+    let support = fixture.root.join("support");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    sign_in_slot_dir(&home.join(".claude"), MAX_20X);
+    fs::rename(home.join(".claude/.claude.json"), home.join(".claude.json")).unwrap();
+    connect(&support, DEVICE);
+    answer(Some(true));
+    assert!(fixture.collect().iter().any(has_limits));
+
+    answer(Some(false));
+    let off = fixture.collect();
+    assert!(!off.iter().any(has_limits), "{off:?}");
+    assert!(!off
+        .iter()
+        .flat_map(|row| &row.diagnostics)
+        .any(|diagnostic| diagnostic.code == "claude_oauth_usage_unavailable"));
+
+    let now = current_unix_seconds();
+    write_claude_statusline_cache(
+        &support,
+        &ClaudeStatusLineRateLimitCache {
+            schema_version: CLAUDE_STATUSLINE_RATE_LIMIT_CACHE_SCHEMA_VERSION,
+            observed_under_account_identifier_hash: ClaudeBindingFixture::hashes(MAX_20X).0,
+            observed_under_organization_identifier_hash: None,
+            observed_under_account_method: "config_dir".to_string(),
+            observed_at_epoch_seconds: now,
+            windows: vec![ClaudeStatusLineRateLimitWindow {
+                name: "seven_day".to_string(),
+                used_percent: 44,
+                resets_at_epoch_seconds: now + 7 * 24 * 60 * 60,
+            }],
+        },
+    )
+    .expect("write status line cache");
+    let shown: Vec<_> = crate::snapshot_sync::backend_agent_status_rows(&fixture.collect())
+        .iter()
+        .flat_map(|row| &row.quota_windows)
+        .filter_map(|window| window.used_percent)
+        .collect();
+    assert_eq!(shown, [44]);
+}
+
+/// [behaviour] A Claude setup finishes without limits only when this check
+/// read the login itself; a check stopped earlier may repeat older hashes.
+#[test]
+fn a_claude_login_counts_as_checked_only_when_this_check_read_it() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let fixture = ClaudeBindingFixture::new("account-reads-setup");
+    fixture.sign_in(MAX_20X);
+    let slot_id = fixture.register();
+    let support = fixture.root.join("support");
+    connect(&support, DEVICE);
+    answer(Some(false));
+    let check = || {
+        collect_registered_claude_slot_status(&slot_id, binding_test_time(0), binding_test_time(15))
+    };
+    let checked = check();
+    assert!(claude_login_checked_without_limits(&checked), "{checked:?}");
+    persist_one_claude_slot_collection_state(&slot_id, &checked).unwrap();
+
+    fs::write(support.join(CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE), "").unwrap();
+    let stopped = check();
+    assert_eq!(
+        stopped.state,
+        ClaudeConfigSlotCollectionStateV1::CollectionPaused
+    );
+    assert!(!claude_login_checked_without_limits(&stopped));
 }

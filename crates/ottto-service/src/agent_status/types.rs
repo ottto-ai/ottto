@@ -258,13 +258,17 @@ impl From<&CodexStrongIdentity> for CodexIdentityHashes {
 
 /// Where a Codex home's quota comes from in one collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CodexQuotaRead {
+pub(super) enum CodexQuotaRead<'a> {
     /// The home's saved reading (`codex_saved_quota`); never starts a
     /// provider read. Every status read uses this.
     Saved,
     /// Read the provider now (one `codex app-server` run) and save the
-    /// outcome. Only the refresh schedule, an explicit refresh and setup
-    /// checks use this.
+    /// outcome, for the setup `operation_id` of the slot `slot_id`.
+    SignIn {
+        operation_id: &'a str,
+        slot_id: &'a str,
+    },
+    #[cfg(test)]
     Provider,
 }
 

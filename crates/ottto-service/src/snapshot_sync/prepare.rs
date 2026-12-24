@@ -764,7 +764,13 @@ pub(super) fn prepare_sync_source_inner(
     let mut scan_started_at = current_rfc3339();
     let relay_token = client.issue_status_relay_token(device, device_secret, source)?;
     let hint_issued_at = std::time::SystemTime::now();
+    let hint_requested_at = std::time::Instant::now();
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
+    crate::agent_status::note_account_reads_answer(
+        &device.device_id,
+        hint_requested_at,
+        activity_hint.account_reads_enabled,
+    );
     // Even a deferred pass can withdraw consent for in-memory sender evidence.
     daemon
         .transcript_cache
