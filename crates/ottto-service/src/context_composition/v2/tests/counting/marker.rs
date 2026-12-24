@@ -672,6 +672,97 @@ fn unmeasured_reply_stays_in_its_day_through_same_shard_cold_close() {
     env.cleanup();
 }
 
+/// A reply's line at `time`, with `usage` when the transcript has one.
+fn reply_line(env: &Env, id: &str, time: String, usage: Option<Value>) -> Value {
+    let mut line = json!({"type":"assistant","uuid":format!("{id}-{time}"),"sessionId":"s1",
+        "cwd":env.cwd(),"timestamp":time,"requestId":id,
+        "message":{"id":id,"model":"claude-haiku-4-5","stop_reason":"end_turn","content":[]}});
+    if let Some(usage) = usage {
+        line["message"]["usage"] = usage;
+    }
+    line
+}
+
+fn sized_mark(env: &Env, time: String) -> Value {
+    json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","sessionId":"s1",
+        "cwd":env.cwd(),"timestamp":time,"compactMetadata":{"trigger":"auto","preTokens":120}})
+}
+
+#[test]
+fn a_day_with_only_a_sized_mark_goes_out_with_no_request_and_no_types() {
+    let (env, mut receiver, now, path) = unfinished_reply("mark-only-day");
+    let next = now + time::Duration::days(1);
+    let usage = json!({"input_tokens":100,"output_tokens":0});
+    let lines = [
+        reply_line(&env, "a", format!("{}T23:59:58Z", now.date()), Some(usage)),
+        sized_mark(&env, ts(next.date(), 2)),
+    ];
+    write_records(&path, &lines);
+    let stats = receiver.typed_pass(&env, next);
+    let units: Vec<&Value> = receiver.posts.iter().flatten().collect();
+    let day = |date: Date| *units.iter().find(|u| u["day"] == date.to_string()).unwrap();
+    assert_eq!(units.len(), 2);
+    assert_eq!(day(now.date())["requests"], 1);
+    assert_eq!(totals(day(now.date())), [0, 0, 0, 100, 0]);
+    let marked = day(next.date());
+    assert_eq!(marked["requests"], 0);
+    assert_eq!(marked["compactions"], 1);
+    assert_eq!(marked["compaction_input_sum"], 120);
+    assert_eq!(marked["unplaced_tokens"], 20);
+    // One more read of the window, in the form without types.
+    let rows = marked["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].as_array().unwrap().len(), 17);
+    assert_eq!(rows[0][8], 100);
+    assert!(marked.get("wake_ups").is_none() && marked.get("start_parts").is_none());
+    assert!(!stats.windows.contains_key("unmeasured_capped"));
+    env.cleanup();
+}
+
+/// An unmeasured reply's day can be answered and gone before the reply is
+/// closed. Its late mark then lands on a day that has no request.
+#[test]
+fn a_late_unmeasured_mark_never_passes_the_requests_of_its_day() {
+    let (env, mut receiver, now, path) = unfinished_reply("late-unmeasured");
+    let next = now + time::Duration::days(1);
+    let usage = json!({"input_tokens":0,"cache_creation_input_tokens":100,"output_tokens":9});
+    let before = |second| format!("{}T23:59:{second}Z", now.date());
+    let mut open = reply_line(&env, "a", before(58), Some(usage.clone()));
+    open["message"]["stop_reason"] = Value::Null;
+    let lines = [
+        open,
+        reply_line(&env, "a", ts(next.date(), 2), Some(usage)),
+        reply_line(&env, "b", before(59), None),
+    ];
+    write_records(&path, &lines);
+    receiver.typed_pass(&env, next);
+    let units = |env: &Env| record(env, KEY)["units"].as_object().unwrap().len();
+    assert_eq!(units(&env), 2);
+    let quiet = json!({"type":"system","uuid":"quiet","sessionId":"s1","cwd":env.cwd(),
+        "timestamp":ts(next.date(), 10)});
+    append_records(&path, &[quiet]);
+    receiver.typed_pass(&env, next);
+    assert_eq!(units(&env), 1, "the first day is answered and gone");
+    append_records(&path, &[sized_mark(&env, ts(next.date(), 20))]);
+    let stats = receiver.typed_pass(&env, next);
+    for unit in receiver.posts.iter().flatten() {
+        let count = |name: &str| unit[name].as_u64().unwrap();
+        // The receiver's rule for a unit.
+        assert!(count("unmeasured_requests") <= count("requests"));
+    }
+    let last = &receiver.posts.last().unwrap()[0];
+    assert_eq!(last["day"], next.date().to_string());
+    assert_eq!(
+        (&last["requests"], &last["compactions"]),
+        (&json!(0), &json!(1))
+    );
+    assert_eq!(stats.windows["unmeasured_capped"], 1);
+    assert!(stats
+        .session_days(SOURCE)
+        .contains("\"unmeasured_capped\": 1"));
+    env.cleanup();
+}
+
 fn readable_window(name: &str) -> (Env, Receiver, OffsetDateTime, PathBuf) {
     let (env, mut receiver, now, path) = setup(name);
     let file = install_path(&env.state, SOURCE.label());

@@ -27,7 +27,7 @@ may be null. The reader supplies lengths. A `?` allows JSON null.
 | `reply_item` | `[key, length]` | Queue model output for the next request. |
 | `tool_result` | `[shares, status, hidden?, whole, images]` | Queue an array of `[key, length]` pairs. Only the first carries the call, status (`ok`, `failed`, `unknown`), hidden tokens and images. Non-null hidden marks a cut. Boolean whole says each inner output was found intact. |
 | `tool_list` | array of `[name, size]` | Update tool definitions. Sum duplicate names within the list. |
-| `compacted` | `[input?, ms?]` | A supplied input adds a measured request. Record the time, count the compaction for a nonempty window and close it. Keep the clock, day, limit and model for the next window. |
+| `compacted` | `[input?, ms?]` | A supplied input measures the window once more: it takes the next number in the window and counts reads, but adds no request to the day. Record the time, count the compaction for a nonempty window and close it. Keep the clock, day, limit and model for the next window. |
 | `"close"` | — | If a request exists, settle its missing measurement, pending calls, tools, uncapped lengths and reads. |
 
 Drain collects credited counts including reads. It never implies `"close"`.

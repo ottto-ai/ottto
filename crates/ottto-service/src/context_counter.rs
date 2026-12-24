@@ -346,8 +346,9 @@ impl DaySums {
     /// Whether the day goes out with its tokens by type. When every request
     /// was measured and still no token of any type was credited, nothing was
     /// measured: a zero would read as a count, so the day goes out without types.
+    /// So does a day that holds only a compaction.
     pub(crate) fn sends_types(&self) -> bool {
-        let nothing_credited = self.head[REQUESTS] > 0
+        let nothing_credited = (self.head[REQUESTS] > 0 || self.head[COMPACTIONS] > 0)
             && self.head[UNMEASURED] == 0
             && (self.types.iter()).all(|(_, rows)| rows.iter().all(|row| row.2 == [0; 5]));
         self.counted_by_type() && !nothing_credited
@@ -1648,7 +1649,9 @@ impl Window {
     pub(crate) fn compacted(&mut self, input: Option<u64>, ts_ms: Option<i64>) {
         if input.is_some() {
             self.reply_starts(ts_ms, None);
-            // The size probe is not a new request.
+            // The size probe is not a new request. Only the window's own
+            // number keeps the step: reads and held text are told apart by it.
+            day_sums(&mut self.out, self.day).head[REQUESTS] -= 1;
             self.repeated();
             self.measured(Usage {
                 input,
