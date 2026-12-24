@@ -361,11 +361,13 @@ task, separately from its display title. Only the opaque identifier is uploaded;
 the masked words are temporary local memory. The server issues the tenant key and
 can use it to confirm a task it already knows.
 
-Upload settings apply going forward. Turning a setting on applies to sessions
-that are active after it is turned on: a session that has already ended keeps
-what it uploaded before, and the daemon reads no transcript again to fill it
-in. Daily context is different. When you turn on Readable labels, the Mac can
-upload tool and file names from earlier days using totals it already saved.
+Upload settings apply going forward. Turning a setting on applies to sessions that
+are active after it is turned on. Changing a setting does not by itself make Ottto
+read a transcript again. What happens when Ottto reads an ended session again is
+under **Readable Labels** below. Daily context is different. When you turn on
+Readable labels, the Mac can upload tool and file names from earlier days using
+totals it already saved. Codex cloud tasks are different too: with Readable labels
+on again, a finished task that is listed again gets its title and environment name.
 Turning a setting off takes effect on the Mac when an upload pass next reads the
 setting. Turning Readable labels off also hides names already uploaded. Turning
 session links off stops new links; links already uploaded stay stored.
@@ -763,6 +765,13 @@ unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
 
+When the Mac uploads a Claude Code context read while Readable labels is on, the
+Ottto server can send the names of the MCP tools in it, one list per MCP server, to
+Anthropic's token-count API, only to count their tokens. A list it has already
+counted is normally not sent again. Turning MCP inventory harvesting off does not
+stop this. Turning Readable labels off does, once the server has the change; a
+count already running can still finish.
+
 Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
 from your Mac** is on, the server asks for it and the context read's local
 opt-outs above are not set, the daemon
@@ -967,35 +976,46 @@ from the server, normally at the start of the next pass, so:
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
 
-- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks and
-  lists of MCP tool names at session start.
+- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks, the
+  MCP inventory and lists of MCP tool names at session start. The server also
+  refuses an MCP inventory when it cannot read the setting. It checks the setting
+  before it sends any tool to the token-count APIs and again before storing. If
+  labels are turned off while a count is running, tools can already have been sent
+  for that count, but the inventory is not stored.
 - **Names removed before storing:** the memory folder inventory, the scheduled
   task lists and session-day counts. These counts keep names that are the same for
   every user: built-in tools, common commands, skills bundled with the coding app
   and public connector IDs.
-- **Names stored, and hidden on Ottto's pages while labels are off:** the MCP
-  inventory, and the names of tools, MCP servers, skills, custom agents and files
-  in the daily context and context footprint uploads. Workspace, repository and
-  Codex home names are removed from these two before storing. The server can also
-  send the tools of an MCP inventory it receives this way to the token-count APIs
-  described above.
+- **Names removed before storing, counts and token totals kept:** the daily context
+  and context footprint uploads. This covers the names of tools, MCP servers,
+  skills, custom agents and files, and workspace, repository and Codex home names.
+  When the server cannot read the setting, it stores nothing of these two uploads
+  and the Mac sends them again later. MCP tool names can already have been sent for
+  a count that was running when labels were turned off; that count is not stored.
 
-Turning labels off does not delete names the Ottto server already has. They are
-hidden on Ottto's pages while labels are off, and names that are still stored can
-show again when you turn labels back on. The uploads differ: a later upload
-without names can replace the stored tool and file lists of the daily context, the
-memory folder inventory, the scheduled task lists, the title and environment name
-of a Codex cloud task, and the counts of a session day the server accepts as an
-update. The lists and cloud tasks get names back with later uploads made with
-labels on.
+An ended session keeps what it uploaded before. If Ottto reads that session again
+later, for example because you continue it or its transcript file changes, or for
+another reason, the upload follows the setting as it is at that time. If the
+setting has been turned on since, names or links of that older session can still be
+uploaded. If it has been turned off, they are left out from then on.
+
+Turning labels off does not delete names the Ottto server already has. That
+includes any it stored earlier from uploads that arrived while labels were off.
+They are hidden on Ottto's pages while labels are off, and names that are still
+stored can show again when you turn labels back on. The uploads differ: a later
+upload without names can replace the names of MCP servers and tools in a session,
+the stored tool and file lists of the daily context, the memory folder inventory,
+the scheduled task lists, the title and environment name of a Codex cloud task, and
+the counts of a session day the server accepts as an update. The lists and cloud
+tasks get names back with later uploads made with labels on.
 Session days from before you turned labels back on can stay without them. To have
 stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
 
 The filter **always sends**: it never refuses, drops or delays a body because a
 toggle is off. Transport errors, authentication, money and proof validation, source
-authorization and the server's stale-policy check can still reject a request; that
-is not the filter.
+authorization and the server's own checks of the setting can still reject a request;
+that is not the filter.
 
 ## Local Erasure
 
