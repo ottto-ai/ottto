@@ -207,6 +207,53 @@ fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
 }
 
 #[test]
+fn a_never_read_file_linked_in_two_confirmed_folders_keeps_its_first_path() {
+    use crate::{snapshot_roots::confirmed, snapshots::SnapshotSource};
+    let mut env = Env::uninstalled("history-two-links");
+    let home = env.root.parent().unwrap().canonicalize().unwrap();
+    env.root = home.join("transcripts");
+    let source = Source::Claude;
+    let now = base_now();
+    let first = env.root.join("first");
+    let second = env.root.join("second");
+    let path = first.join("projects/s1.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(source, now, None);
+    let link = second.join("projects/s1.jsonl");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    let app = SnapshotSource::ClaudeCode;
+    let mut registry = confirmed::Registry::load(&home).unwrap();
+    for folder in [&first, &second] {
+        registry.add(&home, app, folder).unwrap();
+    }
+    registry.save(&home).unwrap();
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    let capture = || confirmed::Scope::capture(&home, &home, app).unwrap();
+    let mut roots = Vec::new();
+    capture().append(&mut roots);
+    // Whichever link the walk meets first, the saved path stays where it was.
+    for _ in 0..2 {
+        roots.reverse();
+        let stats = upload_pass(&env, now, &roots, Some(capture()), &mut uploader, None);
+        assert_eq!((stats.bytes_new, stats.moved), (0, 0));
+    }
+    // With only the first folder walked, the answered file is still read whole.
+    record_opening_verdict(&env, source, &path, now, false);
+    roots.retain(|root| root.starts_with(&first));
+    let stats = upload_pass(&env, now, &roots, Some(capture()), &mut uploader, None);
+    assert_eq!(
+        (stats.bytes_new, stats.files_read),
+        (fs::metadata(&path).unwrap().len(), 1)
+    );
+    env.cleanup();
+}
+
+#[test]
 fn imported_session_days_survive_restart_and_repair_without_a_second_upload() {
     let mut env = Env::uninstalled("counting-import");
     let source = Source::Claude;

@@ -414,7 +414,6 @@ pub(super) fn run_source_inner(
     retire_install_backlog(&mut index, &present, &mut stats);
     // An import step offers only its own days; older files may still wait.
     let mut pending_openings = incomplete || cutoff.is_some();
-    let mut waiting_folders = BTreeSet::new();
     for (key, file) in &present {
         // A missing directory entry might hide an unreconciled manifest.
         // Known scopes were probed directly, including newly found files in them.
@@ -563,17 +562,13 @@ pub(super) fn run_source_inner(
             history = answer == Some(true);
             if !history {
                 // Its folder can go while it waits: keep what maps it.
+                pending_openings = true;
                 match head_folders(&file.path, run.deadline, true) {
                     Ok((cwds, bytes)) => {
                         stats.bytes_head += bytes;
                         find_scope(run.resolver, &mut index, &cwds, today);
-                        waiting_folders.extend(cwds);
                     }
-                    // Not read this pass: forget no folder, its own may be among them.
-                    Err(error) => {
-                        pending_openings = true;
-                        stats.cut |= error.kind() == std::io::ErrorKind::TimedOut;
-                    }
+                    Err(error) => stats.cut |= error.kind() == std::io::ErrorKind::TimedOut,
                 }
                 let name = match answer {
                     None => "history_files_skipped",
@@ -896,7 +891,7 @@ pub(super) fn run_source_inner(
         }
     }
     stats.name_lookups_skipped = names.skipped();
-    tidy_index(&mut index, today, pending_openings, &waiting_folders);
+    tidy_index(&mut index, today, pending_openings);
     for (key, pin) in index
         .files
         .iter()
