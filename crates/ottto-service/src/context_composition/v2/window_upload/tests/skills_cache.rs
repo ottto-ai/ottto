@@ -142,7 +142,7 @@ fn restart_mid_reply_compaction_and_restart_at_end() {
                 s.counts
                     .iter()
                     .flat_map(|r| r.units.values())
-                    .flat_map(|(_, d)| d.cache_rows())
+                    .flat_map(|(_, d)| &d.cache)
                     .map(|row| row.1)
                     .sum::<u64>(),
                 1
@@ -200,10 +200,18 @@ fn the_first_reply_after_a_compaction_is_counted_apart() {
         let (_, sums) = counter(&lines, chunked, None);
         assert_eq!(json!(sums.cache_rows()), expected);
         assert_eq!(wire(&sums, true, true)[0]["cache_changes"], expected);
-        // An earlier build reads this saved day: `cache` has its types only.
+        // Saved whole under the reported types, with the moved part beside.
         let saved = json!(sums);
-        assert_eq!(saved["cache"].as_array().unwrap().len(), 2);
-        assert_eq!(saved["after_compaction"], json!([1, 2000, 0]));
+        assert_eq!(
+            saved["cache"],
+            json!([
+                ["messages_changed", 1, 100, 0],
+                ["model_changed", 1, 30, 0],
+                ["system_changed", 1, 2000, 0],
+            ])
+        );
+        let moved = json!([["system_changed", 1, 2000, 0]]);
+        assert_eq!(saved["after_compaction"], moved);
         assert_eq!(serde_json::from_value::<DaySums>(saved).unwrap(), sums);
     }
 
@@ -214,14 +222,21 @@ fn the_first_reply_after_a_compaction_is_counted_apart() {
     twins[3] = twin;
     for chunked in [false, true] {
         let (_, sums) = counter(&twins, chunked, None);
-        assert_eq!(sums.after_compaction, Some((1, 2000, 0)));
-        assert_eq!(sums.cache.len(), 3);
+        assert_eq!(
+            json!(sums.cache_rows()),
+            json!([
+                ["messages_changed", 1, 100, 0],
+                ["model_changed", 1, 30, 0],
+                ["system_changed", 1, 2000, 0],
+                ["after_compaction", 1, 2000, 0],
+            ])
+        );
     }
 
     // The compaction of a copied history opened no window here.
     lines[1] = inherited(boundary());
     let (_, sums) = counter(&lines, true, None);
-    assert_eq!(sums.after_compaction, None);
+    assert_eq!(sums.after_compaction, []);
 
     // The first reply had no reason: the second one's is its own.
     lines[1] = boundary();
@@ -229,8 +244,116 @@ fn the_first_reply_after_a_compaction_is_counted_apart() {
         line["message"]["diagnostics"] = Value::Null;
     }
     let (_, sums) = counter(&lines, true, None);
-    assert_eq!(sums.after_compaction, None);
+    assert_eq!(sums.after_compaction, []);
     assert_eq!(sums.cache.len(), 2);
+}
+
+/// What an earlier build saves back: it does not know the two fields.
+fn saved_by_earlier(state: &mut ParseState) {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                map.remove("after_compaction");
+                map.values_mut().for_each(strip);
+            }
+            Value::Array(list) => list.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut counts = json!(state.counts);
+    strip(&mut counts);
+    state.counts = serde_json::from_value(counts).unwrap();
+}
+
+fn cache_total(rows: &[(CacheChange, u64, u64, u64)]) -> [u64; 3] {
+    rows.iter()
+        .fold([0; 3], |t, r| [t[0] + r.1, t[1] + r.2, t[2] + r.3])
+}
+
+/// An earlier build may read any run of lines between two saves. No change is
+/// lost or counted twice, on any day, and the moved part stays within the type
+/// that reported it.
+#[test]
+fn going_back_to_an_earlier_build_keeps_every_cache_change() {
+    let mut lines = vec![
+        change("a", "messages_changed", 100),
+        boundary(),
+        change("b", "system_changed", 2000),
+        change("c", "system_changed", 7),
+        boundary(),
+        numberless(),
+        change("e", "model_changed", 30),
+    ];
+    lines[5]["requestId"] = json!("d");
+    lines[5]["message"]["id"] = json!("d");
+    for line in &mut lines[4..] {
+        line["timestamp"] = json!("1970-01-12T00:00:00Z");
+    }
+    let days = |back: usize, forward: usize| {
+        let (mut index, mut s) = enabled();
+        index.gate.claude = true;
+        index.gate.current.skills_cache = true;
+        index
+            .begin_counts(&mut s, Mode::Forward, 0, 30, None, 1, 100)
+            .unwrap();
+        with_sink(|out| {
+            for (i, line) in lines.iter().enumerate() {
+                feed(out, &mut s, line);
+                resume(&mut index, &mut s, i as u64 + 1);
+                if (back..forward).contains(&i) {
+                    saved_by_earlier(&mut s);
+                }
+            }
+        });
+        finish(&mut s.counts, 100, true);
+        s.counts[0]
+            .units
+            .iter()
+            .map(|(day, (_, sums))| (*day, sums.clone()))
+            .collect::<Vec<_>>()
+    };
+    let whole = days(0, 0);
+    let sent: Vec<_> = whole.iter().map(|(_, sums)| sums.cache_rows()).collect();
+    assert_eq!(
+        json!(sent),
+        json!([
+            [
+                ["messages_changed", 1, 100, 0],
+                ["system_changed", 1, 7, 0],
+                ["after_compaction", 1, 2000, 0],
+            ],
+            [["model_changed", 1, 30, 0], ["after_compaction", 1, 0, 1],],
+        ])
+    );
+    for back in 0..lines.len() {
+        for forward in back..=lines.len() {
+            let read = days(back, forward);
+            assert_eq!(read.len(), whole.len());
+            for ((day, sums), (same_day, all)) in read.iter().zip(&whole) {
+                assert_eq!(day, same_day);
+                // An earlier build sends `cache` as it is.
+                assert_eq!(sums.cache, all.cache, "{back}..{forward}");
+                assert_eq!(cache_total(&sums.cache_rows()), cache_total(&all.cache));
+                for part in &sums.after_compaction {
+                    let held = sums.cache.iter().find(|row| row.0 == part.0).unwrap();
+                    assert!(part.1 <= held.1 && part.2 <= held.2 && part.3 <= held.3);
+                }
+            }
+        }
+    }
+    // Even a part larger than its type moves no more than the type holds.
+    let mut sums = whole[1].1.clone();
+    sums.after_compaction = vec![
+        (CacheChange::Model, 9, 90, 9),
+        (CacheChange::Tools, 1, 5, 0),
+    ];
+    assert_eq!(
+        json!(sums.cache_rows()),
+        json!([
+            ["messages_changed", 1, 0, 1],
+            ["after_compaction", 1, 30, 0]
+        ])
+    );
 }
 
 #[test]
