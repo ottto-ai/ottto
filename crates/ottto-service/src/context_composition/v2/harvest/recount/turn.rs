@@ -391,10 +391,11 @@ impl Pass<'_, '_> {
                     return Err(reason);
                 }
                 // The refresh for repair delivery can withdraw the request
-                // that selected the next group.
+                // that selected the next group, or what it may send.
                 if repair
                     && self.cut.is_some()
-                    && latest.recount_range(&mut None) != Some((self.today, self.cut))
+                    && (latest.recount_range(&mut None) != Some((self.today, self.cut))
+                        || !self.sender.sends_as(&latest))
                 {
                     return Ok(());
                 }

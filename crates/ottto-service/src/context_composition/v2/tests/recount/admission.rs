@@ -40,21 +40,22 @@ fn a_receipt_that_remembers_a_lost_start_holds_both_repair_and_recount() {
 }
 
 #[test]
-fn a_pause_spends_only_a_read_already_started_and_never_marks_a_post() {
-    for pause in [2, 3] {
+fn a_pause_stops_before_the_read_the_marks_and_the_post() {
+    // The three times a file asks: before its read, its marks and its post.
+    for pause in 1..=3 {
         let mut c = Case::fresh(1);
         let marker = scope_path(&c.env.state, SOURCE, &c.env.scope(SOURCE).scope_id)
             .with_extension("committed");
         let before = fs::read(&marker).unwrap();
         let bytes = checkpoint::TRANSCRIPT_BYTES.get();
-        c.server.checks.set(0);
+        c.server.asked.set(0);
         c.server.pause_at = Some(pause);
         let line = c.step();
         assert!(line.contains("recount_stopped"));
-        assert_eq!(checkpoint::TRANSCRIPT_BYTES.get() > bytes, pause == 3);
-        assert_eq!(c.entry()["tries"], pause - 2);
-        assert_eq!(c.entry()["posted_day"], Value::Null);
-        assert_eq!(fs::read(&marker).unwrap(), before);
+        assert_eq!(checkpoint::TRANSCRIPT_BYTES.get() > bytes, pause > 1);
+        assert_eq!(c.entry()["tries"], usize::from(pause > 1));
+        assert_eq!(c.entry()["posted_day"].is_null(), pause < 3);
+        assert_eq!(fs::read(&marker).unwrap() == before, pause < 3);
         assert!(c.server.marked.is_empty() && c.server.posts.is_empty());
         assert_eq!(c.generation(), c.live);
         c.server.pause_at = None;
@@ -115,16 +116,21 @@ fn no_path_sends_a_recount_body_without_the_servers_request() {
         c.env.cleanup();
     }
 
-    // A refresh during repair delivery can withdraw the request in this very step.
-    let mut c = Case::new("recount-withdraw");
-    c.behind();
-    let other = window_upload::file_key(&c.sibling());
-    c.change(|j, _| j["files"][&other] = json!({"tries":0}));
-    c.server.withdraw_after_hint = true;
-    let line = c.step();
-    assert!(line.contains("todo=1 done=1 repaired=1 watched=0 behind=0 reads=1 posts=0"));
-    assert_eq!(c.saved()["files"][&other]["tries"], 0);
-    assert_eq!(c.server.posts.len(), 1);
-    assert!(c.server.marked.is_empty());
-    c.env.cleanup();
+    // A refresh during repair delivery can withdraw the request in this very
+    // step, or a permission that the next group would still have used.
+    let withdrawals: [fn(&mut Server); 2] = [|s| s.days = 0, |s| s.skills_cache = false];
+    for withdraw in withdrawals {
+        let mut c = Case::new("recount-withdraw");
+        c.behind();
+        let other = window_upload::file_key(&c.sibling());
+        c.change(|j, _| j["files"][&other] = json!({"tries":0}));
+        c.server.skills_cache = true;
+        c.server.withdraw_after_hint = Some(withdraw);
+        let line = c.step();
+        assert!(line.contains("todo=1 done=1 repaired=1 watched=0 behind=0 reads=1 posts=0"));
+        assert_eq!(c.saved()["files"][&other]["tries"], 0);
+        assert_eq!(c.server.posts.len(), 1);
+        assert!(c.server.marked.is_empty());
+        c.env.cleanup();
+    }
 }

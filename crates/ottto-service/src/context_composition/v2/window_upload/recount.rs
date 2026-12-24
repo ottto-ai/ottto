@@ -324,6 +324,13 @@ impl Sender<'_> {
     }
 }
 
+impl Sender<'_> {
+    // A recount keeps the permissions its pass began with.
+    pub(in crate::context_composition::v2) fn sends_as(&self, latest: &Gate) -> bool {
+        self.gate.cache_enabled() == latest.cache_enabled()
+    }
+}
+
 impl Body {
     // Stage a whole file or leave the previous batch intact.
     pub(in crate::context_composition::v2) fn push(
@@ -411,6 +418,11 @@ impl Body {
                 }
                 reserve(&self.marker, self.wire, stats)?;
                 mark(stats)?;
+                // Both writes wait for the disk. Unsent, the marks read as a lost answer.
+                if !target.uploader.source_on() {
+                    stats.count("paused", 1);
+                    return Err(());
+                }
                 Ok::<_, ()>(target.post_windows(&bytes, 1, self.units, n, stats))
             })
             .ok_or_else(|| stats.count("fenced", 1))??;

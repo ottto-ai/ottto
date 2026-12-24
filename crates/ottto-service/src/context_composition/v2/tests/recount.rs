@@ -171,7 +171,8 @@ struct Server {
     next: Option<receiver::Turn>,
     deny_at: Option<usize>,
     pause_at: Option<usize>,
-    withdraw_after_hint: bool,
+    asked: std::cell::Cell<usize>,
+    withdraw_after_hint: Option<fn(&mut Server)>,
     checks: std::cell::Cell<usize>,
     seconds: u64,
     history: Option<checkpoint::Stamp>,
@@ -187,8 +188,8 @@ impl Uploader for Server {
             self.skills_cache,
             self.folders,
         );
-        if self.withdraw_after_hint {
-            self.days = 0;
+        if let Some(withdraw) = self.withdraw_after_hint {
+            withdraw(self);
         }
         Ok(hint)
     }
@@ -203,7 +204,8 @@ impl Uploader for Server {
     }
 
     fn source_on(&self) -> bool {
-        self.pause_at.is_none_or(|at| self.checks.get() < at)
+        self.asked.set(self.asked.get() + 1);
+        self.pause_at.is_none_or(|at| self.asked.get() < at)
     }
 
     fn post_windows(
