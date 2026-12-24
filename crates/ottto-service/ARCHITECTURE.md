@@ -1409,7 +1409,9 @@ Before the first POST, the sender removes any legacy cached pieces from the
 saved acknowledgement and reserves the highest outgoing revision in the
 scope's committed marker. Each new attempt uses a fresh hint and rebuilds
 every piece above the marker and all saved wire revisions.
-Transport retries within a POST reuse the same bytes.
+Transport retries within a POST reuse the same bytes. A POST closes at 512,000
+bytes, and each row takes up at least 100 of them: the server's own limit counts
+a cell that repeats in a whole column once per row. One piece always goes.
 Receipts settle only when every piece has a final answer. A wholly stale
 day is final. If any piece is stale and another is accepted, the pass
 counts `stale_mixed` once and the next pass resends the whole day at a

@@ -938,3 +938,32 @@ fn worked_wake_example_uses_the_sent_reason_and_model_positions() {
         .to_string()
         .contains(r#""wake_ups":[1,9,8,3,20680,10380,0,12]"#));
 }
+
+#[test]
+fn each_row_takes_a_share_of_a_request_when_its_cells_repeat() {
+    // Only the window differs, so a day is small as sent and large by row.
+    let cells = [1; 11];
+    let mut e = Example::new(|record| {
+        record.window = None;
+        for day in 10..13 {
+            let row = |window| (window, vec![(Key::part("user"), None, cells)]);
+            let sums = DaySums {
+                day,
+                windows: (1000..3000).map(row).collect(),
+                ..Default::default()
+            };
+            record.units.insert(day, (7, sums));
+        }
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    e.run(false);
+    let units = |body: &Value| body["units"].as_array().unwrap().len();
+    let sent: Vec<_> = e.relay.bodies.iter().map(units).collect();
+    assert_eq!(sent, [2, 1]);
+    for body in &e.relay.bodies {
+        assert!(inline_names(body.clone()).to_string().len() < POST_BYTES / 4);
+        for unit in body["units"].as_array().unwrap() {
+            assert_eq!(unit["rows"][0], 2000);
+        }
+    }
+}
