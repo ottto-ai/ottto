@@ -4,14 +4,16 @@
 No size, count, byte or entry limit may refuse, drop or hold data. Only pacing,
 wire, safety and display bounds are allowed, apart from the entries in
 DROP_EXCEPTIONS. Name each one and explain what happens at the boundary so a
-reviewer can check it. Use nonlimit for a match that isn't a bound. This is a diff heuristic, not a proof of data retention.
+reviewer can check it. Use nonlimit for a match that isn't a bound. This is a
+diff heuristic, not a proof of data retention.
 
 DROP_EXCEPTIONS is the only way to pass with a limit that drops data. Add an
 entry only with the owner's yes for that one limit, in a pull request of its
 own: the check reads the list from the base commit, so a change can't list its
-own limit. An entry holds for one const at one value, whose name nothing
-else in the repository's Rust code declares or imports under. It must name the
-service log line that says the drop happened.
+own limit. An entry holds for one const at one value. Outside tests the name
+may appear in that file only, and never in an import or behind a path, so it
+can't mean another limit. An entry must name the service log line that says
+the drop happened.
 """
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ ROW = re.compile(r"Caps:\s+(\S+)\s*\|\s*(pacing|wire|safety|display|nonlimit|dro
 
 SELF = "scripts/check_service_caps.py"
 # "<path>::<CONSTANT>": {
-#     "value": the constant's number, as written,
+#     "value": the constant's decimal number, as written,
 #     "drops": one sentence on what is left out,
 #     "log": the service log line that says so,
 #     "date": the day of the owner's yes, YYYY-MM-DD,
@@ -43,7 +45,7 @@ SELF = "scripts/check_service_caps.py"
 DROP_EXCEPTIONS = {}
 EXCEPTION_KEY = re.compile(rf"{re.escape(SCOPE_DIR)}/\S+\.rs::[A-Z][A-Z0-9_]*")
 # Numbers only: another constant's name could change its value unseen.
-NUMBER = r"[0-9][0-9_]*(?:[ui](?:size|[0-9]+))?"
+NUMBER = r"[0-9][0-9_]*(?:[ui](?:size|8|16|32|64|128))?"
 EXCEPTION_FIELDS = {"value": rf"{NUMBER}(?:\s*[*+]\s*{NUMBER})*", "drops": r".*\S.*", "log": r".*\S.*",
                     "date": r"\d{4}-\d{2}-\d{2}"}
 
@@ -62,12 +64,16 @@ def drop_exceptions(repo, rev):
         if not named:
             return {}
         # Any other way of writing the list would be skipped, not checked.
-        [entries] = [ast.literal_eval(node.value) for node in tree.body
-                     if isinstance(node, ast.Assign) and node.targets == named]
-    except (SyntaxError, ValueError, TypeError):
+        [value] = [node.value for node in tree.body if isinstance(node, ast.Assign) and node.targets == named]
+        entries = ast.literal_eval(value)
+        # Python would keep only the last of two equal keys.
+        for node in ast.walk(value):
+            if isinstance(node, ast.Dict) and len(node.keys) != len({key.value for key in node.keys}):
+                raise ValueError
+    except (SyntaxError, ValueError, TypeError, AttributeError):
         entries = None
     if not isinstance(entries, dict):
-        raise BadExceptions("DROP_EXCEPTIONS is not a single plain dictionary.")
+        raise BadExceptions("DROP_EXCEPTIONS is not a single plain dictionary with unique keys.")
     for key, entry in entries.items():
         if not isinstance(key, str) or not EXCEPTION_KEY.fullmatch(key):
             raise BadExceptions(f"{key}: use the constant's full path, <path>::<CONSTANT>.")
@@ -83,19 +89,25 @@ def drop_exceptions(repo, rev):
     return entries
 
 
-def only_declaration(repo, rev, name):
-    """The one place in the Rust code that gives anything this name is a const."""
-    names = []
+def one_meaning(repo, rev, path, name):
+    """Outside tests the name is in this file only: one const, never imported, renamed or qualified."""
+    files = [match.partition(":")[2] for match in
+             rust.git(repo, "grep", "-l", "-w", "-F", name, rev, "--", "*.rs").splitlines()]
+    if [file for file in files if not is_test_file(file)] != [path]:
+        return False
+    consts, last, before, importing = 0, None, None, False
     with closing(rust.GitSource(repo, rev)) as source:
-        for match in rust.git(repo, "grep", "-l", "-w", "-F", name, rev, "--", "*.rs").splitlines():
-            lex = source.lexed(match.partition(":")[2])
-            before, i = None, lex.next_code(0)
-            while i < len(lex.tokens):
-                word = lex.tok(i).removeprefix("r#")
-                if word == name and before in ("const", "static", "mut", "as"):
-                    names.append(before)
-                before, i = word, lex.next_code(i + 1)
-    return names == ["const"]
+        lex = source.lexed(path)
+    i = lex.next_code(0)
+    while i < len(lex.tokens):
+        word = lex.tok(i).removeprefix("r#")
+        importing = word == "use" or (importing and word != ";")
+        if word == name:
+            if importing or last == before == ":" or before in ("static", "mut", "as"):
+                return False
+            consts += before == "const"
+        last, before, i = before, word, lex.next_code(i + 1)
+    return consts == 1
 
 
 class Modules(rust.GitSource):
@@ -230,10 +242,10 @@ def signals(repo, base, head):
 
 
 def usable(repo, rev, found, exceptions):
-    """The listed constants that are declared once, with the listed value."""
+    """The listed constants that have the listed value and mean one thing."""
     return {key for key, entry in exceptions.items() if key in found
             and found[key][3] == {re.sub(r"\s", "", entry["value"])}
-            and only_declaration(repo, rev, found[key][2])}
+            and one_meaning(repo, rev, found[key][0], found[key][2])}
 
 
 def check(found, event, body, excepted):
@@ -254,7 +266,7 @@ def check(found, event, body, excepted):
         if drops and drops[1] not in excepted:
             print(f"{drops[1]}: a limit that refuses, drops or holds data needs the owner's explicit approval. "
                   f"It passes only with an entry for this constant and value in DROP_EXCEPTIONS in {SELF} "
-                  "on the base commit, and only if no other constant or import has its name.")
+                  "on the base commit, and only if the name is used in that file alone, without an import or a path.")
             failed = True
         elif not match or match[1] not in found or match[1] in rows:
             failed = True

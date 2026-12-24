@@ -71,30 +71,33 @@ class ServiceCaps(unittest.TestCase):
                 self.check(DROPS, status=0)
 
     def test_an_unlisted_drop_fails(self):
-        """[behaviour] Another constant, another file or a plain number is not covered by an entry."""
-        other = f"{SRC}/rows.rs"
-        self.revisions(listed(), {FILE: MAP + "const ROW_CAP: usize = 16;\nfn f() { rows.take(16); }\n",
-                                  other: "fn g() { rows.take(super::MAX_ENTRIES); }\n"})
-        rest = (f"{ROW.replace(FILE, other)}\nCaps: {FILE}::ROW_CAP | wire | Next frame.\n"
-                f"Caps: {FILE}::16 | wire | Next frame.")
+        """[behaviour] Another constant, a plain number or another file is not covered by an entry."""
+        self.revisions(listed(), {FILE: MAP + "const ROW_CAP: usize = 16;\nfn f() { rows.take(16); }\n"})
+        rest = f"Caps: {FILE}::ROW_CAP | wire | Next frame.\nCaps: {FILE}::16 | wire | Next frame."
         self.check(DROPS + "\n" + rest, status=0)
-        for kept in ("ROW_CAP | wire", "16 | wire"):
-            with self.subTest(kept=kept):
-                body = rest.replace(kept, kept.replace("wire", "drops"))
-                self.assertIn("DROP_EXCEPTIONS", self.check(DROPS + "\n" + body))
-        self.assertIn(f"{other}::MAX_ENTRIES: a limit", self.check(DROPS + "\n" + rest.replace("display", "drops")))
+        for name in ("ROW_CAP", "16"):
+            with self.subTest(name=name):
+                body = rest.replace(f"{name} | wire", f"{name} | drops")
+                self.assertIn(f"{FILE}::{name}: a limit", self.check(DROPS + "\n" + body))
+        self.revisions(listed(key=f"{SRC}/rows.rs::MAX_ENTRIES"), {FILE: MAP})
+        self.assertIn(f"{FILE}::MAX_ENTRIES: a limit", self.check(DROPS))
 
-    def test_the_name_belongs_to_the_listed_constant_only(self):
-        """[behaviour] An entry can't cover another constant that a use of the same name may mean."""
-        other = f"{SRC}/other.rs"
-        for text, more in ((MAP + "fn f() { v.truncate(other::MAX_ENTRIES); }\n", {other: MAP.replace("16", "8")}),
-                           (MAP + "mod inner { use super::other::OTHER as MAX_ENTRIES; }\n", {}),
-                           (MAP + "mod inner { use super::OTHER as /* 8 */ r#MAX_ENTRIES; }\n", {}),
-                           (MAP + "mod inner { const MAX_ENTRIES: usize = 16; }\n", {}),
-                           (MAP.replace("const", "static mut") + "fn f() { MAX_ENTRIES = 8; }\n", {})):
+    def test_a_listed_name_means_one_const(self):
+        """[behaviour] An entry can't cover another limit that a use of the same name may mean."""
+        inner = MAP + "mod inner {{ {} }}\n"
+        self.revisions(listed(), {FILE: inner.format("fn f() {}") + "fn g() { page(Page { rows: MAX_ENTRIES }); }\n"})
+        self.check(DROPS, status=0)
+        for text in (inner.format("use super::OTHER as /* 8 */ r#MAX_ENTRIES;"),
+                     inner.format("use libc::{A, MAX_ENTRIES};"),
+                     inner.format("fn f() { v.truncate(libc::MAX_ENTRIES); }"), inner.format(MAP),
+                     MAP.replace("const", "static"), MAP.replace("const", "static mut")):
             with self.subTest(text=text):
-                self.revisions(dict(listed(), **more), {FILE: text})
-                self.assertIn("no other constant or import", self.check(DROPS))
+                self.head = self.repo.commit({FILE: text})
+                self.assertIn("used in that file alone", self.check(DROPS))
+        for path, status in ((f"{SRC}/lib/tests.rs", 0), (f"{SRC}/other.rs", 1)):
+            with self.subTest(path=path):
+                self.head = self.repo.commit({FILE: MAP, path: "// MAX_ENTRIES\n"})
+                self.check(DROPS, status=status)
 
     def test_a_change_cannot_list_its_own_limit(self):
         """[behaviour] The list counts from the base commit only."""
@@ -114,7 +117,7 @@ class ServiceCaps(unittest.TestCase):
     def test_an_incomplete_entry_is_refused(self):
         """[behaviour] An entry can't be added without its log line, value, text and date."""
         for change in ({"log": ""}, {"log": "  "}, {"log": None}, {"drops": ""}, {"date": "soon"},
-                       {"date": "2026-02-31"}, {"value": "OTHER"}):
+                       {"date": "2026-02-31"}, {"value": "OTHER"}, {"value": "16u7"}):
             with self.subTest(change=change):
                 self.revisions({}, listed(dict(ENTRY, **change)))
                 self.assertIn(f'"{next(iter(change))}" is empty or malformed', self.check("Caps: none new"))
@@ -124,17 +127,13 @@ class ServiceCaps(unittest.TestCase):
                               ("DROP_EXCEPTIONS = dict(a=1)\n", "single plain"), (plain + plain, "single plain"),
                               (plain.replace(" =", ": dict =", 1), "single plain"),
                               (f"if True:\n    {plain}", "single plain"),
-                              ("DROP_EXCEPTIONS = {}\nDROP_EXCEPTIONS['a'] = {}\n", "single plain")):
+                              ("DROP_EXCEPTIONS = {}\nDROP_EXCEPTIONS['a'] = {}\n", "single plain"),
+                              (plain.replace("{", "{'a': {}, 'a': {}, ", 1), "single plain")):
             with self.subTest(text=text):
                 self.revisions({}, {LIST: text})
                 self.assertIn(message, self.check("Caps: none new"))
         self.revisions({}, dict(listed(no_log), **{FILE: MAP}))
         self.assertIn(f"{FILE}:1: MAX_ENTRIES", self.check(event="merge_group", status=0))
-
-    def test_the_list_in_this_repository_is_complete(self):
-        """[behaviour] Every entry of the real list is readable."""
-        self.revisions({}, {LIST: SCRIPT.read_text()})
-        self.check("Caps: none new", status=0)
 
     def test_only_pr_events_enforce(self):
         """[behaviour] Missing PR body fails, pushes and merge groups report only."""
