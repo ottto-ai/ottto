@@ -119,9 +119,10 @@ pub(super) fn collect_pi_status(captured_at: String, expires_at: String) -> Agen
     snapshot
 }
 
-/// Most different plan readings one Pi status carries. The backend keeps 21
-/// plan identities of a status, its own account included.
-const PI_ROUTE_PLAN_OBSERVATION_MAX: usize = 20;
+/// Most different plan readings of Pi's models one status carries. The backend
+/// keeps 21 plan identities of a status and refuses the whole list above that.
+/// Pi's own account can take two of them: its reading and the account itself.
+const PI_ROUTE_PLAN_OBSERVATION_MAX: usize = 19;
 
 pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapshot) {
     let Some(model) = &snapshot.model else {
@@ -129,11 +130,9 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
     };
     let observed_at = snapshot.captured_at.clone();
     // A reading names no model, so the models of one route and login share one.
+    // It keeps its last place: the backend applies the readings in order.
     let mut observations = Vec::new();
     for detail in &model.available_model_details {
-        if observations.len() == PI_ROUTE_PLAN_OBSERVATION_MAX {
-            break;
-        }
         if detail.subscription_product.is_none()
             && detail.account_identifier_hash.is_none()
             && detail.organization_identifier_hash.is_none()
@@ -171,9 +170,12 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
             },
             is_current: Some(true),
         };
-        if !observations.contains(&observation) {
-            observations.push(observation);
+        if let Some(same) = observations.iter().position(|kept| kept == &observation) {
+            observations.remove(same);
+        } else if observations.len() == PI_ROUTE_PLAN_OBSERVATION_MAX {
+            continue;
         }
+        observations.push(observation);
     }
     snapshot.plan_observations.extend(observations);
 }

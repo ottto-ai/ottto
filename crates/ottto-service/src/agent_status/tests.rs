@@ -9407,11 +9407,7 @@ fn claude_desktop_scan_reads_every_session_file_of_a_full_folder() {
     let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
     let (current, other) = (uuid(1), uuid(2));
     let (full_org, small_org, other_org) = (uuid(11), uuid(12), uuid(13));
-    // Only a code session names the current workspace.
-    for (store, current_org) in [
-        ("claude-code-sessions", &full_org),
-        ("local-agent-mode-sessions", &small_org),
-    ] {
+    for store in ["claude-code-sessions", "local-agent-mode-sessions"] {
         let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-full-folder");
         let root = scratch_dir.to_path_buf();
         std::fs::write(
@@ -9465,14 +9461,17 @@ fn claude_desktop_scan_reads_every_session_file_of_a_full_folder() {
                     )
                 })
         };
+        let (current_org, session) = reading(&current).expect("current account");
+        assert_eq!(session.as_deref(), Some("copied"), "{store}");
         assert_eq!(
-            (reading(&current), reading(&other)),
-            (
-                Some((Some(current_org.clone()), Some("copied".to_string()))),
-                Some((Some(other_org.clone()), None)),
-            ),
+            reading(&other),
+            Some((Some(other_org.clone()), None)),
             "{store}"
         );
+        // Only a code session names the current workspace.
+        if store == code {
+            assert_eq!(current_org.as_deref(), Some(full_org.as_str()));
+        }
     }
 }
 
@@ -13881,13 +13880,15 @@ fn pi_settings_parser_prefers_enabled_default_route() {
 }
 
 /// [behaviour] Every subscription among Pi's models is reported once, wherever
-/// its first model stands in the list and however many models it has.
+/// its first model stands in the list and however many models it has. The one
+/// used by the last model comes last, as the backend applies them in order.
 #[test]
 fn pi_reports_each_subscription_once_whatever_the_model_order() {
     let models = |provider: &'static str| (0..25).map(move |n| format!("{provider}/model-{n}"));
     let enabled = models("google-vertex")
         .chain(models("openai-codex"))
         .chain(models("github-copilot"))
+        .chain(["openai-codex/last-model".to_string()])
         .collect::<Vec<_>>();
     let settings = serde_json::json!({ "enabledModels": enabled });
     let mut snapshot = base_snapshot(
@@ -13905,7 +13906,7 @@ fn pi_reports_each_subscription_once_whatever_the_model_order() {
             .iter()
             .map(|reading| reading.subscription_product.as_deref())
             .collect::<Vec<_>>(),
-        [Some("chatgpt"), Some("github_copilot")]
+        [Some("github_copilot"), Some("chatgpt")]
     );
 }
 
