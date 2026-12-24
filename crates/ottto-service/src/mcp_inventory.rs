@@ -1358,6 +1358,8 @@ mod tests {
         }
         *fixture.policy.policy.credential.lock().unwrap() =
             crate::claude_spawn_gate::ClaudeGateCredential::ReadFailed;
+        // A check under way may hold the old login: it must still find the lock.
+        fixture.wait_login_reads(1);
         fs::remove_file(
             fixture
                 .fake
@@ -1365,7 +1367,7 @@ mod tests {
                 .join(crate::claude_spawn_gate::REFRESH_LOCK_FILE),
         )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(550));
+        fixture.wait_login_reads(2);
         assert!(ProbeFixture::alive(fixture.pid("direct")));
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 1);
         *fixture.policy.policy.credential.lock().unwrap() =
@@ -1373,7 +1375,7 @@ mod tests {
                 has_refresh_token: true,
                 access_expires_at: Some(OffsetDateTime::now_utc() - time::Duration::hours(1)),
             };
-        std::thread::sleep(Duration::from_millis(550));
+        fixture.wait_login_reads(2);
         assert!(ProbeFixture::alive(fixture.pid("direct")));
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 1);
         fixture.release();
