@@ -1,6 +1,6 @@
 //! The files a transcript's results read, and the names they are kept under.
 use super::*;
-use crate::composition_kinds::{repository_hash, MAX_CACHED_FOLDERS};
+use crate::composition_kinds::repository_hash;
 use crate::context_counter::FileRow;
 
 const TEXT: &str = "forty characters of text make ten tokens";
@@ -114,35 +114,24 @@ fn row(path: Option<&str>, kind: &str, reads: u64, tokens: u64) -> FileRow {
 #[test]
 fn a_read_file_is_named_exactly_like_an_instruction_file() {
     let root = folders();
-    let hash = repository_hash(&root.join("repo")).unwrap();
-    let mut cache = GitRootCache::v2();
-    let mut named = 0;
-    for file in [
-        "repo/src/a.rs",
-        "repo/src/plain name.md",
-        "repo/src/two  spaces.md",
-        "repo/src/a:b.rs",
-        "repo/src/gone.rs",
-        "repo/linked/src/a.rs",
-        "outside/inner/src/a.rs",
+    // The forms and refusals of `path_in_repository` and `plain_name`.
+    for (file, expected) in [
+        ("repo/src/a.rs", Some("src/a.rs")),
+        ("repo/src/plain name.md", Some("src/plain name.md")),
+        ("repo/src/two  spaces.md", None),
+        ("repo/src/a:b.rs", None),
+        ("repo/src/gone.rs", None),
+        ("repo/linked/src/a.rs", None),
+        ("outside/inner/src/a.rs", None),
     ] {
         let raw = root.join(file).to_string_lossy().into_owned();
-        // What the start of a window sends for an instruction file here.
-        let instruction = Names::Resolve {
-            cache: &mut cache,
-            workspace: &root,
-            repository_hash: Some(&hash),
-        }
-        .repository_path(&raw, MAX_CACHED_FOLDERS);
         let rows = claude(&root, &[read(&raw)]);
         let [read] = &rows[..] else {
             panic!("one file");
         };
-        assert_eq!(read.0, instruction, "{file}");
+        assert_eq!(read.0.as_deref(), expected, "{file}");
         assert_eq!((read.2, read.3), (1, 10));
-        named += usize::from(read.0.is_some());
     }
-    assert_eq!(named, 2);
 }
 
 #[test]
@@ -155,13 +144,11 @@ fn a_file_outside_the_repository_or_behind_a_link_has_no_path() {
             shell("cat src/a.rs".into()),
             shell(format!("cat {}/outside/inner/src/a.rs", root.display())),
             shell("cat linked/src/a.rs".into()),
-            // By its text this is `src/b.rs`; the disk follows the link first.
-            shell("cat linked/../src/b.rs".into()),
         ],
     );
     assert_eq!(
         rows,
-        [row(None, "rs", 3, 30), row(Some("src/a.rs"), "rs", 1, 10)]
+        [row(None, "rs", 2, 20), row(Some("src/a.rs"), "rs", 1, 10)]
     );
 }
 
@@ -175,6 +162,14 @@ fn reads_without_permission_for_names_count_by_type() {
     assert_eq!(
         call(&[asks(&root, &calls), undated]),
         [row(None, "rs", 2, 20)]
+    );
+
+    // A refused or failed call may not have read its file.
+    let mut refused = answers(2);
+    refused["message"]["content"][0]["is_error"] = json!(true);
+    assert_eq!(
+        call(&[asks(&root, &calls), refused]),
+        [row(None, "rs", 1, 10), row(Some("src/b.rs"), "rs", 1, 10)]
     );
 
     // One of two commands in one output has no time, so no permission.

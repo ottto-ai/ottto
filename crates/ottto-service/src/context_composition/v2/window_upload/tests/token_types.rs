@@ -152,7 +152,7 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
 
 #[test]
 fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
-    let mut sums = rows(4200, 56);
+    let mut sums = rows(4200, 400);
     for (window, items) in &sums.windows {
         let types = items
             .iter()

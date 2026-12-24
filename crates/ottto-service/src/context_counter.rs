@@ -448,10 +448,6 @@ impl DaySums {
         changed
     }
 
-    pub(crate) fn has_files(&self) -> bool {
-        self.files.as_ref().is_some_and(|rows| !rows.is_empty())
-    }
-
     fn add_file(&mut self, (path, kind, reads, tokens): &FileRow) {
         let Some(rows) = &mut self.files else {
             return;

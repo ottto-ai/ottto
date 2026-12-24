@@ -1111,7 +1111,7 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
         // a unit or invalidate a receipt on its own.
         if sums.extras_only() && (sums.cache.is_empty() || !r.skills_cache) {
             if let Some((sent, saved)) = r.units.get_mut(&sums.day) {
-                if sums.has_files() {
+                if sums.files.as_ref().is_some_and(|rows| !rows.is_empty()) {
                     *sent = revision;
                 }
                 saved.merge(&sums);
@@ -1526,7 +1526,7 @@ pub(super) struct Receipt {
     by_column: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     instruction_paths: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip)]
     file_reads: bool,
     #[serde(skip)]
     claude: bool,

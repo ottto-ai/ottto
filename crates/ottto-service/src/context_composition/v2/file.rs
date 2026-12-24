@@ -400,16 +400,7 @@ impl LineSink<'_> {
 
     /// The files a result read, beside the counts and apart from their
     /// totals. A name needs readable labels on the call and on the result.
-    pub(super) fn files_read(
-        &mut self,
-        state: &mut ParseState,
-        copied: bool,
-        cells: &[CellShare],
-        labels: bool,
-    ) {
-        if self.counter(state, copied).is_none() {
-            return;
-        }
+    pub(super) fn files_read(&mut self, w: &mut Window, cells: &[CellShare], labels: bool) {
         for cell in cells {
             if !matches!(cell.part, Part::FileTool | Part::ShellRead) || cell.tokens == 0 {
                 continue;
@@ -418,9 +409,7 @@ impl LineSink<'_> {
             let path = raw
                 .filter(|_| labels)
                 .and_then(|raw| self.names.repository_path(raw, kinds::READ_PATHS));
-            if let Some(w) = self.counter(state, copied) {
-                w.file_read(path, raw.map(|raw| file_type(Some(raw))), cell.tokens);
-            }
+            w.file_read(path, raw.map(|raw| file_type(Some(raw))), cell.tokens);
         }
     }
 

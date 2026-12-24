@@ -1919,9 +1919,15 @@ fn an_instruction_file_is_named_only_by_a_plain_path() {
     ] {
         assert_eq!(name(&mut cache, path), None, "{path}");
     }
-    assert_eq!(cache.path_in_repository("AGENTS.md", &repository, 9), None);
+    assert_eq!(
+        cache.path_in_repository("AGENTS.md", &repository, MAX_CACHED_FOLDERS),
+        None
+    );
     let file = root.join("repo/AGENTS.md").to_string_lossy().into_owned();
-    assert_eq!(cache.path_in_repository(&file, &hash("other"), 9), None);
+    assert_eq!(
+        cache.path_in_repository(&file, &hash("other"), MAX_CACHED_FOLDERS),
+        None
+    );
     assert!(cache.roots.is_empty());
     assert_eq!(cache.skipped(), 0);
 

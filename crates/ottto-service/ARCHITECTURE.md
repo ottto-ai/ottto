@@ -1151,18 +1151,23 @@ When the activity hint's `session_days_file_reads_ok` is true, the first piece
 of a day sent by column also carries `file_reads`: the files the transcript's
 results read, as path, file type, reads and estimated tokens. A path follows the
 rules of an instruction file's path and needs readable labels on the call and on
-the result; one result that mixes both sends no path. A shell path with `..`
-gets none, because the folder before it can be a link. The 200 files with the
-most tokens, each with at least 300, go by path, the rest under their type, and
-a read that names no file under neither. The numbers stand beside the rows and
-are part of no total. A read counts on the day of the request before it. A file
-gone when its line is read has no path. A day partly counted by an earlier build
+the result; one result that mixes both sends no path, nor does a Claude Code
+call that failed or was refused. As in the rows, `..` is resolved in the text: a
+path that goes through a link and back up takes the name that text gives, if
+such a file is in the repository. At most 200 files, those with the most tokens
+and each with at least 300, go by path, the rest under their type, and a read
+that names no file under neither. While a day is counted, a list past 400
+entries is cut to its 200 largest, so a file that grows late can have its first
+tokens under its type. The numbers stand beside the rows and are part of no
+total. A read counts on the day of the request before it. A path is checked once
+per pass; a file gone by then has none. A day partly counted by an earlier build
 goes without the table.
 
 A piece holds at most 5,000 rows and 2 MiB. A day over either still goes in
 several pieces. The pass line counts `days_dropped_unsent`, days dropped at 14
 days old without an answer, when their shard is next committed, and
-`days_given_up`, days this build stops sending after a refusal.
+`days_given_up`, days this build stops sending after a refusal. They are for
+the log only: a pass that cannot save can count a day again.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its

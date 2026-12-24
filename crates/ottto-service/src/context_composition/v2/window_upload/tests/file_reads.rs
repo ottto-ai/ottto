@@ -189,6 +189,17 @@ fn days_that_never_reach_the_server_are_counted() {
         .push_back(json!({"accepted":true,"results":["invalid"]}));
     assert_eq!(e.run(false).windows["days_given_up"], 1);
 
+    // A request refused whole, as for its size, keeps its days owed: each pass
+    // counts the refusal and tries again, until their age ends them.
+    let mut e = Example::new(|_| {});
+    e.relay.status = 413;
+    for sent in 1..=2 {
+        let stats = e.run(false);
+        assert_eq!(stats.windows["refused"], 1);
+        assert!(!stats.windows.contains_key("days_given_up"));
+        assert_eq!(e.relay.bodies.len(), sent);
+    }
+
     let (mut index, mut s) = counted();
     let key = format!("a/{}/10", s.counts[0].generation);
     index.gate.observe(hint("a", 40), 2);

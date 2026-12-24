@@ -852,8 +852,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                             images.count,
                         );
                         weight.hold(w, &key);
+                        // A refused or failed call may have read none of its files.
+                        let ok = block.is_error.bool() != Some(true);
+                        out.files_read(w, &cells, labels && origin_labels && ok);
                     }
-                    out.files_read(state, copied, &cells, labels && origin_labels);
                 }
                 out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
             }
