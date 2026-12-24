@@ -98,6 +98,7 @@ use self::telemetry_only::persist_machine_icon;
 #[cfg(test)]
 use self::telemetry_only::persist_machine_icon_at;
 pub(crate) use self::telemetry_only::reset_relay_authorization_backoff;
+pub(crate) use self::telemetry_only::status_round_outcome;
 pub use self::telemetry_only::upload_agent_status_snapshots;
 pub use self::telemetry_only::upload_local_health_projection_now;
 use self::telemetry_only::upload_local_health_projection_reporting;
