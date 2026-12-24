@@ -1717,9 +1717,9 @@ fn upload_other_scopes(
             continue;
         }
         let ack_path = super::upload::ack_path(&run.state_dir, source, scope_id);
-        let saved = read_json::<super::upload::UploadAck>(&ack_path)
-            .ok()
-            .flatten();
+        let saved = read_json::<super::upload::UploadAck>(&ack_path);
+        let unread = saved.is_err();
+        let saved = saved.ok().flatten();
         if target.start_lost(saved.as_ref()) {
             // Not loaded: it waits for a new sign-in.
             stats.count("uploads_start_lost", 1);
@@ -1741,6 +1741,8 @@ fn upload_other_scopes(
         let mut scope = match loaded {
             Ok(Some(scope)) => scope,
             _ => {
+                // No upload reads the receipts again, so this says it.
+                stats.receipt_unread |= unread;
                 stats.bad_state += 1;
                 quarantine_scope(run, source, scope_id, &path, index, window.today, stats);
                 continue;
