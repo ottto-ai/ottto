@@ -1,12 +1,13 @@
 //! Decode the tables independently, using only column positions to identify names.
 use super::*;
 
-const TEXT_COLUMNS: [(&str, usize); 5] = [
+const TEXT_COLUMNS: [(&str, usize); 6] = [
     ("rows", 5),
     ("tools", 1),
     ("cache_changes", 1),
     ("wake_ups", 2),
     ("start_parts", 5),
+    ("file_reads", 2),
 ];
 
 pub(in crate::context_composition::v2::window_upload) fn inline_names(mut body: Value) -> Value {
@@ -69,7 +70,7 @@ pub(in crate::context_composition::v2::window_upload) fn decode(body: &Value) ->
 }
 
 #[test]
-fn worked_example_round_trips_all_five_tables() {
+fn worked_example_round_trips_every_table() {
     let rows = json!({
         "rows": [
             ["file_tool","Read",null,"py","claude-opus-5-6",2,1300,1300,2600,0,0,0,0,2,1797501600000_i64,1300,0,2600,1300,0,0,0],
@@ -84,14 +85,15 @@ fn worked_example_round_trips_all_five_tables() {
             ["claude-opus-5-6","session_start","fixed_front","system",null,1,7300,14600,7300,0,0,0,36000],
             ["claude-opus-5-6","session_start","fixed_front","tool_full","Read",1,600,1200,600,0,0,0,36000],
             ["claude-opus-5-6","session_start","fixed_front","tool_full","Bash",1,1100,2200,1100,0,0,0,36000]
-        ]
+        ],
+        "file_reads": [["src/a.rs","rs",2,900],[null,"py",1,40]]
     });
     let mut unit = json!({});
     for key in TABLES {
         unit[key] = table(rows[key].as_array().unwrap()).unwrap();
     }
     let names = name_positions(std::slice::from_mut(&mut unit));
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 16);
     assert!(unit
         .to_string()
         .contains(r#""wake_ups":[1,9,8,3,20680,10380,0,12]"#));
