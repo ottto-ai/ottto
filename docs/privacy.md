@@ -481,8 +481,8 @@ about every eight hours.
 
 When enabled by the server, the daemon also counts daily context use per
 session. If a settings request fails, local counting continues under the last
-confirmed settings. Each upload pass requires a fresh settings check: without an
-answer, no daily counts are sent in that pass.
+confirmed settings. Before uploading these counts, Ottto checks the settings again.
+If that check fails, it sends none of them in that pass.
 When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 45 days).
 When a later pass retries an upload, the daemon rebuilds it from saved
 counts using the latest settings. Logout discards the account's
@@ -985,10 +985,10 @@ from the server, normally at the start of the next pass, so:
 - A pass that is already running when you turn labels off can still send names in
   the requests it has left.
 - If the daemon cannot read the setting when a pass starts, only the daily context
-  upload uses the last setting it read. If that was on, it can still send names. With
-  no saved setting, it sends none. The context footprint then goes without names, or
-  waits for the next pass if the last setting was on. The MCP inventory and
-  session-day counts wait for a pass that can read the setting.
+  upload can still send names, based on the last setting it read. With no saved
+  setting, it sends none. The context footprint then goes without names, or waits
+  for the next pass if the last setting was on. The MCP inventory waits too.
+  Session-day counts need their own successful check before they are sent.
 
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
