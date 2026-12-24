@@ -6,9 +6,12 @@ use std::io::Read as _;
 /// The app's own upload request, answered by a server that is busy.
 fn busy_reply(request: &Value) -> anyhow::Result<UploadReceipt> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let mut stream = listener.accept().unwrap().0;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
         let whole = |request: &[u8]| {
             let text = String::from_utf8_lossy(request).to_ascii_lowercase();
@@ -25,8 +28,10 @@ fn busy_reply(request: &Value) -> anyhow::Result<UploadReceipt> {
         write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
         request
     });
-    let answer = crate::snapshot_client::SnapshotApiClient::new(url)
+    let answer = crate::snapshot_client::SnapshotApiClient::new(format!("http://{address}"))
         .upload_context_composition_body("synthetic-relay", &serde_json::to_vec(request)?);
+    // Had the client never connected, this empty connection ends the server.
+    drop(std::net::TcpStream::connect(address));
     assert!(server
         .join()
         .unwrap()
@@ -85,9 +90,8 @@ fn session_days_after_a_busy_daily_upload(earlier: bool) {
     };
     // The first pass only learns the server's settings: it sends no session
     // days, and a daily upload only when the session is already there.
-    let mut records = claude_turn(&env.cwd(), first.date(), 1);
     if earlier {
-        write_records(&path, &records);
+        write_records(&path, &claude_turn(&env.cwd(), first.date(), 1));
     }
     let stats = env.run(Source::Claude, first, Some(&mut relay));
     assert_eq!(stats.uploaded, u64::from(earlier));
@@ -95,10 +99,10 @@ fn session_days_after_a_busy_daily_upload(earlier: bool) {
     let before = earlier.then(|| receipts(&env).unwrap().0);
     let accepted = relay.flip.payloads.len();
 
-    records.push(json!({"type":"system","subtype":"compact_boundary","uuid":"closed"}));
+    let mut records = vec![json!({"type":"system","subtype":"compact_boundary","uuid":"closed"})];
     records.extend(claude_turn(&env.cwd(), second.date(), 2));
     if earlier {
-        append_records(&path, &records[3..]);
+        append_records(&path, &records);
     } else {
         write_records(&path, &records);
     }
@@ -109,9 +113,9 @@ fn session_days_after_a_busy_daily_upload(earlier: bool) {
     assert_eq!(relay.flip.session_days.len(), 1);
     let posted: Value = serde_json::from_slice(&relay.flip.session_days[0]).unwrap();
     let units = posted["units"].as_array().unwrap();
-    assert!(units
-        .iter()
-        .any(|unit| unit["day"] == second.date().to_string()));
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0]["day"], second.date().to_string());
+    assert_eq!(units[0]["requests"], 1);
     let (daily, days) = receipts(&env).unwrap();
     match before {
         Some(before) => assert_eq!(daily, before),
@@ -122,8 +126,10 @@ fn session_days_after_a_busy_daily_upload(earlier: bool) {
         ),
     }
     let answered = days.as_object().unwrap();
-    assert_eq!(answered.len(), units.len());
-    assert!(answered.values().all(|receipt| receipt["answered"] == true));
+    assert_eq!(answered.len(), 1);
+    let day = second.unix_timestamp() / 86400;
+    let key = format!("a/{}/{day}", units[0]["generation"]);
+    assert_eq!(answered[&key]["answered"], true);
 
     // The next pass finds nothing new: it sends the same daily days again,
     // and no session day twice.
@@ -139,9 +145,11 @@ fn session_days_after_a_busy_daily_upload(earlier: bool) {
     for field in ["window_start", "window_end", "daily_aggregates"] {
         assert_eq!(sent[field], relay.refused[0][field], "{field}");
     }
-    assert!(sent["daily_aggregates"].to_string().contains(
-        &super::super::super::super::measure::date_ymd(second.date())
-    ));
+    let rows = sent["daily_aggregates"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows
+        .iter()
+        .all(|row| row["date"] == second.date().to_string()));
     assert_eq!(relay.flip.session_days.len(), 1);
     let (daily_after, days_after) = receipts(&env).unwrap();
     assert_ne!(daily_after, daily);
