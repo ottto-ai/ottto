@@ -877,6 +877,52 @@ fn an_unsure_row_has_a_group_and_no_name() {
     });
 }
 
+/// [behaviour] A logged row that runs over several lines is one part, also
+/// when a line of it is a bullet or starts with another name. Text after it
+/// is not part of it.
+#[test]
+fn a_row_of_several_lines_is_one_part() {
+    let long = "- mine: Helps.\n\n  Use it often.\n- Plan: not a row\n  Plan: more";
+    let system = format!("Base.\nAvailable agent types:\n{long}\n- Plan: Plans\nThe end.\n");
+    let prompt = "Please look at this. ".repeat(40);
+    start_token_meter::with_test_lend(|| {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s1", &system, json!([])),
+            json!({"type":"attachment","attachment":{"type":"agent_listing_delta",
+                "addedLines":[long,"- Plan: Plans"],
+                "addedTypes":["mine","Plan"],"builtInTypes":["Plan"]}}),
+            user(&prompt),
+            body("b1", "user", json!(prompt)),
+            request("r1", "s1", &["b1"]),
+        ]);
+        let mine = format!("{long}\n");
+        let spans = [
+            "Base.\n",
+            "Available agent types:\n",
+            &mine,
+            "- Plan: Plans\n",
+            "The end.\n",
+        ];
+        let cuts: u64 = spans.map(count).iter().sum();
+        let whole = cuts + count(&prompt) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+        let places = file.reply("r1", whole, true).unwrap();
+        let found: Vec<_> = sizes(&places)
+            .into_iter()
+            .filter(|(key, _)| key.contains(" Agent "))
+            .collect();
+        let expected = [
+            (show(&named(YourSetup, Kind::Agent, "mine")), count(&mine)),
+            (
+                show(&named(FixedFront, Kind::Agent, "Plan")),
+                count("- Plan: Plans\n"),
+            ),
+        ];
+        assert_eq!(found, expected);
+    });
+}
+
 /// [behaviour] Quoted rows are the file only from its first line with text,
 /// whole or for two lines with text or more, and the longest run wins.
 #[test]
