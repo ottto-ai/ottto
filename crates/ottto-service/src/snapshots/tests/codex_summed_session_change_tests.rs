@@ -241,8 +241,12 @@ fn changed_summed_session_with_a_lost_file_stays_held() {
 
 /// The usual order of events: a session is counted while its only file is
 /// plain, the person goes back to an earlier message, the provider goes on in a
-/// second file and later compresses both. Ready for the walk that sums them.
-fn session_counted_before_a_revert(c: &Corpus) -> ([PathBuf; 2], StateV2ColdSession, ScanIndex) {
+/// second file and later compresses both. `answer` is the server's answer to the
+/// body of the first file. Ready for the walk that sums them.
+fn session_counted_before_a_revert(
+    c: &Corpus,
+    answer: &str,
+) -> ([PathBuf; 2], StateV2ColdSession, ScanIndex) {
     let archives = reverted_session(c);
     let bodies = archives
         .each_ref()
@@ -253,7 +257,8 @@ fn session_counted_before_a_revert(c: &Corpus) -> ([PathBuf; 2], StateV2ColdSess
     }
     fs::write(&plain[0], &bodies[0]).unwrap();
     let (session, prior) = c.publish();
-    let (_, first, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+    let (working, first, _, _, _) = page(c, prior.clone(), Arc::default());
+    let (_, posts) = working.checkpoint_with_captured_posts(&first, &prior, answer);
     assert_eq!((posts.len(), first.snapshots[0].request_count), (1, 2));
 
     fs::write(&plain[1], &bodies[1]).unwrap();
@@ -286,7 +291,7 @@ fn session_counted_before_a_revert_is_summed_once_compressed() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let c = Corpus::new();
-    let (paths, session, index) = session_counted_before_a_revert(&c);
+    let (paths, session, index) = session_counted_before_a_revert(&c, "accept");
     let (index, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
     assert_eq!(
         (
@@ -298,8 +303,8 @@ fn session_counted_before_a_revert_is_summed_once_compressed() {
         (1, Some(5), true, 0),
         "one summed body and a finished walk"
     );
-    let (_, cold, _, _, _) = page(&c, ScanIndex::default(), Arc::default());
-    money_oracle::assert_equivalent(&emitted(&index, &cold), &route(&index, &scan, posts));
+    let (cold_index, cold, _, _, _) = page(&c, ScanIndex::default(), Arc::default());
+    money_oracle::assert_equivalent(&emitted(&cold_index, &cold), &route(&index, &scan, posts));
 
     let moved = paths
         .each_ref()
@@ -334,27 +339,76 @@ fn session_counted_before_a_revert_is_summed_once_compressed() {
     }
 }
 
-/// [money] The service stops after it saved the pending sum and before it saved
-/// an answer. The next walk sends the same sum once more, and then is quiet.
+/// [money] The sum got no answer: the service stopped after it saved the
+/// pending sum, or the server put the sum off. The next walk sends the same sum
+/// once more, and then is quiet.
 #[test]
-fn first_sum_is_sent_again_after_a_crash_before_the_answer() {
+fn first_sum_is_sent_again_until_it_has_an_answer() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for case in ["stopped", "put off"] {
+        let c = Corpus::new();
+        let (_paths, session, previous) = session_counted_before_a_revert(&c, "accept");
+        let (index, first, _, _, _) = page(&c, previous.clone(), Arc::default());
+        if case == "stopped" {
+            // The walk itself saved the move to the compressed names.
+            let committed = ScanIndex::load(session.path()).unwrap();
+            let (mut captured, changed) =
+                index.stage_codex_recovery_capture(&committed, &first.snapshots);
+            assert!(changed.contains(MAIN), "the sum is pending");
+            drop(session.save_reload(&mut captured));
+            drop(index);
+        } else {
+            let (_, posts) = index.checkpoint_with_captured_posts(&first, &previous, "shed");
+            assert_eq!(posts.len(), 1);
+        }
+
+        let (_, again, posts, _) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+        assert_eq!((posts.len(), again.snapshots.len()), (1, 1), "{case}");
+        assert_eq!(
+            again.snapshots[0].snapshot_fingerprint, first.snapshots[0].snapshot_fingerprint,
+            "{case}: the same sum"
+        );
+        let (_, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+        assert_eq!(
+            (posts.len(), consumed, scan.census_complete),
+            (0, 0, true),
+            "{case}: quiet after the answer"
+        );
+    }
+}
+
+/// [money] The server put off the first file's body, so it never got an answer.
+/// The sum is sent in its place, and that older body is not sent after it.
+#[test]
+fn first_sum_replaces_a_body_that_never_got_an_answer() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let c = Corpus::new();
-    let (_paths, session, previous) = session_counted_before_a_revert(&c);
-    let (index, first, _, _, _) = page(&c, previous.clone(), Arc::default());
-    let (mut captured, changed) = index.stage_codex_recovery_capture(&previous, &first.snapshots);
-    assert!(changed.contains(MAIN), "the sum is pending");
-    drop(session.save_reload(&mut captured));
-    drop(index);
-
-    let (_, again, posts, _) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
-    assert_eq!((posts.len(), again.snapshots.len()), (1, 1));
-    assert_eq!(
-        again.snapshots[0].snapshot_fingerprint, first.snapshots[0].snapshot_fingerprint,
-        "the same sum"
-    );
+    let (_paths, session, index) = session_counted_before_a_revert(&c, "shed");
+    let (_, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+    assert_eq!((posts.len(), scan.snapshots.len()), (1, 1));
+    assert_eq!(scan.snapshots[0].request_count, 5, "the sum, not the first body");
     let (_, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
     assert_eq!((posts.len(), consumed, scan.census_complete), (0, 0, true));
+}
+
+/// [money] A replay of the whole history clears the proof that the sum was
+/// accepted. The session is held then, and its files are not summed again.
+#[test]
+fn first_sum_is_not_repeated_by_a_history_replay() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (_paths, session, index) = session_counted_before_a_revert(&c, "accept");
+    let (_, _, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+    assert_eq!(posts.len(), 1, "the first sum");
+    let mut replay = next_walk(&session);
+    assert!(replay.prepare_historical_replay("a-new-replay".into()));
+    let (_, scan, posts, consumed) = accepted_page(&c.roots(), replay, 100, &[]);
+    assert_eq!((posts.len(), consumed), (0, 0));
+    assert!(scan.ownership_incomplete_file_count > 0, "shown as held");
 }
