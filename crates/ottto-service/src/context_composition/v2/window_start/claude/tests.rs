@@ -963,6 +963,8 @@ fn connectors_take_the_name_their_own_start_logged() {
         let places = file.reply(id, whole, labels).unwrap();
         let saved = saved + &serde_json::to_string(&places).unwrap();
         assert!(!saved.contains(A) && !saved.contains(B));
+        // Nor a word of a connector's own instructions.
+        assert!(!saved.contains("Use it well"));
         let Places(Parts(parts)) = &places;
         let names = parts.iter().filter_map(|(key, _)| match key {
             Key::Start(_, kind, Some(name)) => Some(format!("{kind:?} {name}")),
