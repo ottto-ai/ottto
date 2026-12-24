@@ -31,10 +31,15 @@ impl File {
     }
 
     fn feed_dated(&mut self, line: &Value, dated: bool) {
-        self.feed_text(&line.to_string(), dated);
+        self.feed_as(&line.to_string(), dated.then_some(true));
     }
 
     fn feed_text(&mut self, text: &str, dated: bool) {
+        self.feed_as(text, dated.then_some(true));
+    }
+
+    /// A line with a time of its own may be named or not, by its day.
+    fn feed_as(&mut self, text: &str, labels: Option<bool>) {
         let at = At {
             offset: self.bytes.len() as u64,
             len: text.len() as u64,
@@ -42,7 +47,6 @@ impl File {
         };
         self.bytes.extend_from_slice(text.as_bytes());
         self.bytes.push(b'\n');
-        let labels = dated.then_some(true);
         let _ = (self.starts).line(at, text, &ctx(), labels, ("", Raw::default()));
     }
 
@@ -178,12 +182,12 @@ fn first_then_compacted() {
                 named(FixedFront, Kind::ToolFull, "Read"),
                 &tools[0].to_string(),
             )
-            .add(SYSTEM, TOOL_TOKENS)
+            .add(named(FixedFront, Kind::ToolFull, "Read"), TOOL_TOKENS)
             .text(
                 named(YourSetup, Kind::ToolFull, "kit/run"),
                 &tools[1].to_string(),
             )
-            .add(SYSTEM, TOOL_TOKENS)
+            .add(named(YourSetup, Kind::ToolFull, "kit/run"), TOOL_TOKENS)
             .text(SYSTEM, "You are a helper.\n")
             .text(SYSTEM, "# Environment\nPlatform: test\n")
             .add(SYSTEM, BLOCK_TOKENS);
@@ -879,6 +883,183 @@ fn a_listed_row_goes_by_the_name_it_carries() {
         ];
         assert_eq!(found, expected.iter().map(show).collect::<Vec<_>>());
     });
+}
+
+/// [privacy] A claude.ai connector is logged by id. Its listed tools, its
+/// instructions and its loaded tools take the name the app wrote beside that
+/// id in an instruction update the request shows, spelled as a terminal
+/// session spells that server. An older client's update, an entry that is
+/// not the app's block for its id, two names for one id and a line that may
+/// not be named give none. All starts here share one pass, so a remembered
+/// cut never carries a name from one start into another. No id is saved or
+/// leaves as a name.
+#[test]
+fn connectors_take_the_name_their_own_start_logged() {
+    const A: &str = "11111111-2222-4333-8444-555555555555";
+    const B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let _pass = start_token_meter::PassMeter::open();
+    let _lend = start_token_meter::Lend::for_composition().unwrap();
+    let tools = json!([{"name":format!("mcp__{A}__send"),"description":"Sends."}]);
+    let named = |id: &str, name: &str| format!("## {id}\nThis connector is named \"{name}\".");
+    let slack: &str = &named(A, "Slack");
+    let mail: &str = &named(A, "Mail");
+    let calendar: &str = &format!(
+        "## {B}\nThis connector is named \"Google Calendar\", whatever its own instructions below say.\nUse it well."
+    );
+    let prompt_of = |blocks: &[&str]| {
+        format!(
+            "Base.\nThe following deferred tools are now available:\nmcp__{A}__send\nmcp__{A}__read\nmcp__{B}__find\n# MCP Server Instructions\n{}\n",
+            blocks.join("\n")
+        )
+    };
+    let system: &str = &prompt_of(&[slack, calendar]);
+    let listed = attachment(
+        json!({"type":"deferred_tools_delta","addedNames":[
+            format!("mcp__{A}__send"),format!("mcp__{A}__read"),format!("mcp__{B}__find")]}),
+        "",
+    );
+    let update = |blocks: [&str; 2]| json!({"type":"mcp_instructions_delta","addedNames":[A,B],"addedBlocks":blocks});
+    let logged_by = |version: &str, fields: Value, rendered: &str| {
+        let mut line = attachment(fields, rendered);
+        line["version"] = json!(version);
+        line
+    };
+    let logged = |fields: Value, rendered: &str| logged_by("2.1.341", fields, rendered);
+    let good = update([slack, calendar]);
+    let ask = "Please look at this. ".repeat(40);
+    let file = |system: &str, before: &[Value]| {
+        let mut file = File::default();
+        file.feed(&[shape("s", system, tools.clone())]);
+        file.feed(before);
+        file.starts.open(false);
+        file
+    };
+    // One start's names, in prompt order. `shown` are further texts of the
+    // request, after the question.
+    let start = |file: &mut File, id: &str, system: &str, shown: &[&str], labels: bool| {
+        let hash = format!("b{id}");
+        let mut content = vec![text(&ask)];
+        content.extend(shown.iter().copied().map(text));
+        let texts = [ask.as_str()].into_iter().chain(shown.iter().copied());
+        let whole = TOOL_LIST_TOKENS
+            + TOOL_TOKENS
+            + count(&tools[0].to_string())
+            + system.split_inclusive('\n').map(count).sum::<u64>()
+            + BLOCK_TOKENS
+            + MESSAGE_TOKENS
+            + texts.map(|shown| count(shown) + BLOCK_TOKENS).sum::<u64>();
+        file.feed(&[
+            body(&hash, "user", json!(content)),
+            request(id, "s", &[hash.as_str()]),
+        ]);
+        let saved = serde_json::to_string(&file.starts).unwrap();
+        let places = file.reply(id, whole, labels).unwrap();
+        let saved = saved + &serde_json::to_string(&places).unwrap();
+        assert!(!saved.contains(A) && !saved.contains(B));
+        // Nor a word of a connector's own instructions.
+        assert!(!saved.contains("Use it well"));
+        let Places(Parts(parts)) = &places;
+        let names = parts.iter().filter_map(|(key, _)| match key {
+            Key::Start(_, kind, Some(name)) => Some(format!("{kind:?} {name}")),
+            _ => None,
+        });
+        names.collect::<Vec<String>>()
+    };
+    let expect = |a: Option<&str>, b: Option<&str>| {
+        let tool = a.map_or("other connector/send".to_string(), |a| format!("{a}/send"));
+        let mut names = vec![format!("ToolFull {tool}")];
+        for kind in ["ServerListed", "ServerInstructions"] {
+            let servers = [a, b].into_iter().flatten();
+            names.extend(servers.map(|name| format!("{kind} {name}")));
+        }
+        names
+    };
+    let (a, b) = (Some("claude_ai_Slack"), Some("claude_ai_Google_Calendar"));
+    let none = Vec::<String>::new();
+    // The prompt shows both blocks; `line` is the update it is cut by.
+    let one = |line: Value, labels: bool| {
+        let mut file = file(system, &[]);
+        file.feed(&[listed.clone(), line]);
+        start(&mut file, "1", system, &[], labels)
+    };
+    assert_eq!(one(logged(good.clone(), "update"), true), expect(a, b));
+    assert_eq!(one(logged(good.clone(), "update"), false), none);
+
+    // An older client wrote no sentence: there the same words are the
+    // connector's own instructions. A line without a version is no better.
+    let older = logged_by("2.1.340", good.clone(), "update");
+    assert_eq!(one(older, true), expect(None, None));
+    assert_eq!(
+        one(attachment(good.clone(), "update"), true),
+        expect(None, None)
+    );
+
+    // An entry that is not the app's block for its id names nothing.
+    let headed_by_another: &str = &named(B, "Slack");
+    let not_first: &str = &format!("## {A}\nRead this.\nThis connector is named \"Slack\".");
+    for blocks in [[headed_by_another, calendar], [not_first, calendar]] {
+        assert_eq!(one(logged(update(blocks), "update"), true), expect(None, b));
+    }
+
+    // `first` is an earlier update of the same start. It counts only when
+    // the request shows it, and then two names for one id are none.
+    let two = |first: Value, shown: &[&str]| {
+        let mut file = file(system, &[]);
+        file.feed(&[listed.clone(), first, logged(good.clone(), "update")]);
+        start(&mut file, "1", system, shown, true)
+    };
+    let renamed = update([mail, calendar]);
+    assert_eq!(two(logged(renamed.clone(), "not shown"), &[]), expect(a, b));
+    assert_eq!(two(logged(renamed, mail), &[mail]), expect(None, b));
+    let mut agreed = expect(a, b);
+    agreed.push("ServerInstructions claude_ai_Slack".to_string());
+    assert_eq!(two(logged(good.clone(), slack), &[slack]), agreed);
+
+    // Two ids with one name are one server.
+    let same: &str = &named(B, "Slack");
+    let shown: &str = &prompt_of(&[slack, same]);
+    let mut merged = file(shown, &[]);
+    merged.feed(&[listed.clone(), logged(update([slack, same]), "update")]);
+    let names = start(&mut merged, "1", shown, &[], true);
+    let listed_as = |name: &str| names.iter().filter(|n| **n == name).count();
+    assert_eq!(listed_as("ServerListed claude_ai_Slack"), 1);
+    assert_eq!(listed_as("ServerInstructions claude_ai_Slack"), 1);
+    assert!(!names.iter().any(|name| name.contains("Google")));
+
+    // A line that may not be named, or has no time of its own to go by,
+    // leaves the whole start without names: the update or the listing.
+    for (listing, naming) in [
+        (Some(true), Some(false)),
+        (Some(false), Some(true)),
+        (Some(true), None),
+    ] {
+        let mut file = file(system, &[]);
+        file.feed_as(&listed.to_string(), listing);
+        file.feed_as(&logged(good.clone(), "update").to_string(), naming);
+        assert_eq!(start(&mut file, "1", system, &[], true), none);
+    }
+
+    // An update logged before the start names nothing in it. The one logged
+    // after the compaction names the next start, and a later start that may
+    // not be named takes nothing from it.
+    let mut later = file(system, &[logged(good.clone(), "update")]);
+    later.feed(std::slice::from_ref(&listed));
+    assert_eq!(
+        start(&mut later, "1", system, &[], true),
+        expect(None, None)
+    );
+    later.starts.open(true);
+    later.feed(std::slice::from_ref(&listed));
+    assert_eq!(
+        start(&mut later, "2", system, &[], true),
+        expect(None, None)
+    );
+    later.starts.open(true);
+    later.feed(&[listed.clone(), logged(good.clone(), "update")]);
+    assert_eq!(start(&mut later, "3", system, &[], true), expect(a, b));
+    later.starts.open(true);
+    later.feed(&[listed.clone(), logged(good.clone(), "update")]);
+    assert_eq!(start(&mut later, "4", system, &[], false), none);
 }
 
 /// [behaviour] A row that fits two logged names is not sure of its name. The

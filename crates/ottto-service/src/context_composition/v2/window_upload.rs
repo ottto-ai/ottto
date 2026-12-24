@@ -1599,11 +1599,23 @@ impl Gate {
     }
 }
 
+// Part of the day is on the server and part is not. An invalid piece still
+// parks the build: sending the same bytes again cannot fix it.
+fn stale_mixed(results: &[Answer]) -> bool {
+    results.contains(&Answer::Stale)
+        && results.contains(&Answer::Accepted)
+        && !results.contains(&Answer::Invalid)
+}
+
 impl Receipt {
-    // Only complete revisions settle. A stale or expired revision is final
+    // Only complete revisions settle. A wholly stale or expired revision is final
     // but is not evidence that the server has started serving these rows.
     fn answer(&mut self, results: &[Answer], pieces: usize, build: &str) -> bool {
         if results.len() != pieces || pieces == 0 {
+            return false;
+        }
+        // A newer generation can age out between posts, leaving only part of this day.
+        if stale_mixed(results) {
             return false;
         }
         if results.contains(&Answer::Invalid) {
@@ -1658,6 +1670,7 @@ const NOT_APPLIED_SENDS: u8 = 3;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
     Accepted,
+    Stale,
     Final,
     Invalid,
     // The server kept its earlier count of this file: the unit goes again.
@@ -1672,7 +1685,8 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
         .iter()
         .map(|word| match word.as_str() {
             "stored" | "replaced" | "duplicate" => Some(Answer::Accepted),
-            "expired" | "stale" => Some(Answer::Final),
+            "stale" => Some(Answer::Stale),
+            "expired" => Some(Answer::Final),
             "invalid" => Some(Answer::Invalid),
             "not_applied" => Some(Answer::NotApplied),
             _ => None,
@@ -2754,7 +2768,9 @@ pub(super) fn send(
                         if *piece + 1 == pieces && results.len() == pieces {
                             let accepted = a.answer(&results, pieces, &build);
                             saved.gate.confirmed |= accepted;
-                            if accepted && a.charge_left_waiting {
+                            if stale_mixed(&results) {
+                                stats.count("stale_mixed", 1);
+                            } else if accepted && a.charge_left_waiting {
                                 accepted_waiting += 1;
                             }
                             delivery.dirty = true;

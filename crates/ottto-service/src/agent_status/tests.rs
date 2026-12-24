@@ -1665,6 +1665,9 @@ exit 1
                             "identity_path",
                             "credential_path",
                             "host_apps",
+                            "host_starts",
+                            "last_session_at",
+                            "codex_providers",
                         ]
                         .contains(&key.as_str()),
                         "private field leaked: {key}"

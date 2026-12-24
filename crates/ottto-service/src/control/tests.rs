@@ -17448,6 +17448,60 @@ fn claude_account_replies_carry_t3_settings_only_while_claude_is_on() {
     let shown = host_apps().expect("an approved source shows T3 Code");
     assert_eq!(shown[0]["app"], "t3_code");
     assert_eq!(shown[0]["providers"][0]["label"], "Claude");
+    assert!(shown[0].get("last_session_at").is_none());
+    assert_eq!(shown.as_array().unwrap().len(), 1);
+    crate::test_scratch::write_private_file(
+        &settings,
+        r#"{"providerInstances":{"codex":{"driver":"codex","enabled":false}}}"#,
+    );
+    let activity = root.join("active_sessions");
+    fs::create_dir_all(&activity).unwrap();
+    let codex = activity.join("codex.json");
+    let claude = activity.join("claude_code.json");
+    fs::write(
+        &codex,
+        r#"{"host_starts":{"conductor":172800000000000,"t3_code":259200000000000}}"#,
+    )
+    .unwrap();
+    let shown = host_apps().unwrap();
+    assert!(shown[0].get("codex_providers").is_none());
+    assert!(shown[0].get("last_session_at").is_none());
+    assert_eq!(shown.as_array().unwrap().len(), 1);
+
+    FileDeviceStore::default()
+        .save(&LocalDeviceBinding {
+            device_id: "device".to_string(),
+            machine_id: Some("machine_test".to_string()),
+            sources: vec!["claude_code".into(), "codex".into()],
+        })
+        .unwrap();
+    let shown = host_apps().unwrap();
+    assert_eq!(shown[0]["last_session_at"], "1970-01-04T00:00:00Z");
+    assert_eq!(shown[0]["codex_providers"][0]["enabled"], false);
+    assert_eq!(
+        shown[1],
+        json!({
+            "app":"conductor","last_session_at":"1970-01-03T00:00:00Z","agents":["codex"]
+        })
+    );
+    fs::write(
+        &claude,
+        r#"{"host_starts":{"conductor":86400000000000,"t3_code":86400000000000}}"#,
+    )
+    .unwrap();
+    let both = host_apps().unwrap();
+    assert_eq!(both[1]["agents"], json!(["claude_code", "codex"]));
+    assert_eq!(both[1]["last_session_at"], "1970-01-03T00:00:00Z");
+    let codex_marker = root.join("snapshots/codex.source-disabled");
+    fs::create_dir_all(codex_marker.parent().unwrap()).unwrap();
+    fs::write(&codex_marker, "pending").unwrap();
+    let shown = host_apps().unwrap();
+    assert!(shown[0].get("codex_providers").is_none());
+    assert_eq!(shown[0]["last_session_at"], "1970-01-02T00:00:00Z");
+    assert_eq!(shown[1]["agents"], json!(["claude_code"]));
+    assert_eq!(shown[1]["last_session_at"], "1970-01-02T00:00:00Z");
+    fs::remove_file(&settings).unwrap();
+    assert_eq!(host_apps().unwrap(), json!([shown[1]]));
     let marker = root.join("snapshots/claude_code.source-disabled");
     fs::create_dir_all(marker.parent().expect("snapshots folder")).unwrap();
     fs::write(&marker, "pending").unwrap();

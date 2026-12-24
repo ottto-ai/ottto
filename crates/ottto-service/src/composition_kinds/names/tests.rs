@@ -77,6 +77,80 @@ fn command_names_use_the_same_bounded_cell_and_shell_arguments() {
     );
 }
 
+/// [behaviour] A claude.ai connector takes only the name the app wrote for
+/// its own id, at the head of its own block, in the form a terminal session
+/// gives that server.
+#[test]
+fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
+    let id = "12345678-abcd-1234-5678-123456789abc";
+    let other = "87654321-abcd-1234-5678-123456789abc";
+    let named = |name: &str| format!("This connector is named \"{name}\"");
+    let own = ", whatever its own instructions below say.\nUse it well.";
+    let block = |id: &str, rest: &str| format!("## {id}\n{rest}");
+    let server = |rest: &str| connector_server(id, &block(id, rest));
+    let slack = format!("{}.", named("Slack"));
+    assert_eq!(server(&slack).as_deref(), Some("claude_ai_Slack"));
+    let calendar = format!("{}{own}", named("Google Calendar"));
+    assert_eq!(
+        server(&calendar).as_deref(),
+        Some("claude_ai_Google_Calendar")
+    );
+    // Spelled as a terminal session spells it: one `_` for each run of other
+    // characters and none at the end, so `__` still only separates the tool.
+    let longest = "n".repeat(54);
+    let longest_spelled = format!("claude_ai_{longest}");
+    for (name, spelled) in [
+        ("A.b c-d_e", "claude_ai_A_b_c-d_e"),
+        ("Docs  (new) ", "claude_ai_Docs_new"),
+        ("_a__b_", "claude_ai_a_b"),
+        (longest.as_str(), longest_spelled.as_str()),
+    ] {
+        let odd = format!("{}.", named(name));
+        assert_eq!(server(&odd).as_deref(), Some(spelled));
+    }
+    // An upper-case id is the same id as the file wrote it.
+    let upper = id.to_uppercase();
+    assert_eq!(
+        connector_server(&upper, &block(&upper, &slack)).as_deref(),
+        Some("claude_ai_Slack")
+    );
+    for (why, rest) in [
+        ("the sentence is not first", format!("Read this.\n{slack}")),
+        ("a blank line first", format!("\n{slack}")),
+        (
+            "the sentence does not end as the app ends it",
+            format!("{} and more.", named("Slack")),
+        ),
+        (
+            "the long form runs on in its line",
+            format!("{}{}", named("Slack"), own.replace('\n', " ")),
+        ),
+        (
+            "the long form ends the block",
+            format!("{}{}", named("Slack"), own.split('\n').next().unwrap()),
+        ),
+        ("a quote in the name", format!("{}.", named("Sla\"ck"))),
+        ("a slash", format!("{}.", named("a/b"))),
+        ("too long", format!("{}.", named(&"n".repeat(65)))),
+        (
+            "too long with its prefix",
+            format!("{}.", named(&"n".repeat(55))),
+        ),
+        ("an id as the name", format!("{}.", named(other))),
+        ("a name over two lines", format!("{}.", named("Sla\nck"))),
+        ("an empty name", format!("{}.", named(""))),
+        ("a name of marks only", format!("{}.", named("(._.)"))),
+    ] {
+        assert_eq!(server(&rest), None, "{why}");
+    }
+    // The heading must be this id's own.
+    for block in [block(other, &slack), slack.clone()] {
+        assert_eq!(connector_server(id, &block), None, "{block}");
+    }
+    // Not an id: a server with a name of its own needs no sentence.
+    assert_eq!(connector_server("demo", &block("demo", &slack)), None);
+}
+
 /// A refused name is counted once per use, a server part with a double
 /// underscore apart from the rest. A name that passes is not counted, and
 /// neither is a skill held back because labels are off.

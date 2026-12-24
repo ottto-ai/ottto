@@ -56,6 +56,17 @@ fn upload_history(
     roster: Option<crate::snapshot_roots::confirmed::Scope>,
     uploader: &mut Flip,
 ) -> SourceStats {
+    upload_pass(env, now, roots, roster, uploader, Some((0, 0)))
+}
+
+fn upload_pass(
+    env: &Env,
+    now: OffsetDateTime,
+    roots: &[PathBuf],
+    roster: Option<crate::snapshot_roots::confirmed::Scope>,
+    uploader: &mut Flip,
+    cutoff: Option<checkpoint::Stamp>,
+) -> SourceStats {
     let mut run = Run {
         clock: &env.clock,
         roster,
@@ -82,7 +93,7 @@ fn upload_history(
         names_withheld: false,
         start: None,
     };
-    run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
+    run_source(&mut run, Source::Claude, roots, Some(target), cutoff)
 }
 
 #[test]
@@ -183,6 +194,62 @@ fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
     assert_eq!(units[0]["session_id"], "s1");
     assert_eq!(units[0]["start_offset"], 0);
     assert_eq!(units[0]["requests"], 1);
+    // Ordinary passes offer never-read files too. The saved path stays with
+    // the first-seen folder, or the second pass would take the link's folder.
+    for _ in 0..2 {
+        let roster = confirmed::Scope::capture(&home, &home, app).unwrap();
+        let stats = upload_pass(&env, now, &roots, Some(roster), &mut uploader, None);
+        assert_eq!((stats.bytes_new, stats.moved), (0, 0));
+    }
+    let sent = serde_json::to_string(&uploader.payloads).unwrap();
+    assert!(!sent.contains("outside-session"));
+    env.cleanup();
+}
+
+#[test]
+fn a_never_read_file_linked_in_two_confirmed_folders_keeps_its_first_path() {
+    use crate::{snapshot_roots::confirmed, snapshots::SnapshotSource};
+    let mut env = Env::uninstalled("history-two-links");
+    let home = env.root.parent().unwrap().canonicalize().unwrap();
+    env.root = home.join("transcripts");
+    let source = Source::Claude;
+    let now = base_now();
+    let first = env.root.join("first");
+    let second = env.root.join("second");
+    let path = first.join("projects/s1.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(source, now, None);
+    let link = second.join("projects/s1.jsonl");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    let app = SnapshotSource::ClaudeCode;
+    let mut registry = confirmed::Registry::load(&home).unwrap();
+    for folder in [&first, &second] {
+        registry.add(&home, app, folder).unwrap();
+    }
+    registry.save(&home).unwrap();
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    let capture = || confirmed::Scope::capture(&home, &home, app).unwrap();
+    let mut roots = Vec::new();
+    capture().append(&mut roots);
+    // Whichever link the walk meets first, the saved path stays where it was.
+    for _ in 0..2 {
+        roots.reverse();
+        let stats = upload_pass(&env, now, &roots, Some(capture()), &mut uploader, None);
+        assert_eq!((stats.bytes_new, stats.moved), (0, 0));
+    }
+    // With only the first folder walked, the answered file is still read whole.
+    record_opening_verdict(&env, source, &path, now, false);
+    roots.retain(|root| root.starts_with(&first));
+    let stats = upload_pass(&env, now, &roots, Some(capture()), &mut uploader, None);
+    assert_eq!(
+        (stats.bytes_new, stats.files_read),
+        (fs::metadata(&path).unwrap().len(), 1)
+    );
     env.cleanup();
 }
 
@@ -340,6 +407,64 @@ fn an_ordinary_pass_reads_a_never_read_file_whole_once_its_opening_is_answered()
         assert_eq!(unit["day"], day.date().to_string());
         assert_eq!(unit["start_offset"], 0);
     }
+    env.cleanup();
+}
+
+#[test]
+fn a_finished_file_keeps_its_folder_while_it_waits_for_its_answer() {
+    let env = Env::uninstalled("counting-never-read-folder-gone");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, now, Some(&mut uploader));
+    // Not answered and not growing: counted apart, its folder noted while it exists.
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(
+        (held.bytes_new, held.windows["history_files_unanswered"]),
+        (0, 1)
+    );
+    // An import step that does not reach back to it keeps the note too.
+    env.history(source, now, "synthetic-destination", (i64::MAX, 0));
+    fs::remove_dir_all(&env.workspace).unwrap();
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(held.windows["history_files_unanswered"], 1);
+    record_opening_verdict(&env, source, &path, now, false);
+    let read = env.run(source, now, Some(&mut uploader));
+    let size = fs::metadata(&path).unwrap().len();
+    assert_eq!((read.bytes_new, read.unscoped), (size, 0));
+    env.cleanup();
+}
+
+#[test]
+fn a_waiting_file_has_its_folder_read_stop_at_the_first_folder_it_names() {
+    let env = Env::uninstalled("counting-first-folder");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    // The first folder is gone: a read for a folder that exists would go on.
+    let mut lines = claude_turn("/gone/folder", now.date(), 1);
+    lines.extend(claude_turn(&env.cwd(), now.date(), 2));
+    write_records(&path, &lines);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (folders, read) = file::head_folders(&path, deadline, true).unwrap();
+    assert_eq!(folders, ["/gone/folder"]);
+    assert!(read < file::head_cwds(&path, deadline).unwrap().1);
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, now, Some(&mut uploader));
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(held.windows["history_files_unanswered"], 1);
+    // The pass counts the answer read and that folder read, nothing more.
+    assert_eq!(held.bytes_head, new_parse_state(source, &path, 0).1 + read);
     env.cleanup();
 }
 
