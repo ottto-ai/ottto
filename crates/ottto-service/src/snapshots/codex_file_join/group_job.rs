@@ -1311,6 +1311,12 @@ fn independent_member_eof(
     if !parsed.progress_complete() {
         return Err(GroupEnd::Strict);
     }
+    // Usage lines this member could not decode are lost to the sum too. The
+    // last member's report carries them, as a single file's report does.
+    active.parser.recognized_usage_drop_count = active
+        .parser
+        .recognized_usage_drop_count
+        .saturating_add(parsed.recognized_usage_drop_count);
     for item in &mut parsed.snapshots {
         apply_codex_state_evidence(item, inputs.metadata, &member.path);
     }

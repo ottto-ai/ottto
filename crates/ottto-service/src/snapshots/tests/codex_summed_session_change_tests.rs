@@ -238,3 +238,47 @@ fn changed_summed_session_with_a_lost_file_stays_held() {
     assert!(!scan.census_complete, "the session stays held");
     assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
 }
+
+/// [regress] [money] A usage line that cannot be decoded is reported as lost
+/// once, whichever file of the summed session holds it. The sum has the rest and is
+/// not read again.
+#[test]
+fn summed_session_reports_a_lost_usage_line_in_every_file() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for lossy in [vec![0], vec![1], vec![0, 1]] {
+        let c = Corpus::new();
+        let paths = reverted_session(&c);
+        let mut lost: Value = serde_json::from_str(turn(4).trim_end()).unwrap();
+        for usage in ["total_token_usage", "last_token_usage"] {
+            lost["payload"]["info"][usage] = json!({"input_tokens": "unknown"});
+        }
+        for file in &lossy {
+            let archive = fs::File::open(&paths[*file]).unwrap();
+            let mut body = zstd::stream::decode_all(archive).unwrap();
+            body.extend(format!("{lost}\n").into_bytes());
+            fs::write(
+                &paths[*file],
+                codex_rollout_carry::codex_archive_bytes(&body),
+            )
+            .unwrap();
+        }
+        let (session, prior) = c.publish();
+        let (_, scan, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+        assert_eq!(
+            (
+                posts.len(),
+                scan.snapshots.first().map(|item| item.request_count),
+                scan.dropped_usage_record_count,
+                scan.census_complete
+            ),
+            (1, Some(5), lossy.len() as u64, true),
+            "a lost line in {lossy:?}"
+        );
+        let mut index = ScanIndex::load(session.path()).unwrap();
+        e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+        let (_, _, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
+        assert_eq!((posts.len(), consumed), (0, 0), "not read or sent again");
+    }
+}
