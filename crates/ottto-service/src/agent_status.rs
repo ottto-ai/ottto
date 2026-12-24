@@ -699,6 +699,7 @@ pub(crate) use types::PiModelRoute;
 pub(crate) use types::PiRouteClassification;
 use types::ResolvedClaudeSlot;
 use types::StableClaudeSlotCredential;
+use types::AGENT_STATUS_UPLOAD_SNAPSHOT_MAX;
 use types::CLAUDE_ACCESS_EXPIRY_MARGIN_SECONDS;
 use types::CLAUDE_CONFIG_SLOT_COLLECTION_STATE_LOCK_FILE;
 use types::CLAUDE_CONFIG_SLOT_COLLECTION_STATE_SCHEMA_VERSION;

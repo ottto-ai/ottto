@@ -146,6 +146,9 @@ pub(super) const CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX: usize = 64;
 /// plan observations per snapshot and refuses the whole upload over it.
 pub(super) const CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX: usize = 20;
 
+/// The backend accepts at most this many status snapshots in one upload.
+pub(super) const AGENT_STATUS_UPLOAD_SNAPSHOT_MAX: usize = 10;
+
 // Reuse the daemon's existing detected-use/session retention contract. This
 // warning is a view of the same local activity evidence, not a new lifetime.
 pub(super) const CLAUDE_UNRESOLVED_ACCOUNT_EVIDENCE_MAX_AGE_SECONDS: i64 =

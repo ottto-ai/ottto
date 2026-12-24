@@ -48,6 +48,7 @@ use crate::agent_status::Deserialize;
 use crate::agent_status::Path;
 use crate::agent_status::PathBuf;
 use crate::agent_status::SourceKind;
+use crate::agent_status::AGENT_STATUS_UPLOAD_SNAPSHOT_MAX;
 use crate::agent_status::CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX;
 use crate::agent_status::CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX;
 
@@ -865,8 +866,17 @@ pub(in crate::agent_status) fn append_claude_desktop_pairs_snapshot(
     captured_at: &str,
     expires_at: &str,
 ) {
-    let desktop_pairs = claude_desktop_pairs_snapshot(desktop, snapshots, captured_at, expires_at);
-    snapshots.extend(desktop_pairs);
+    let Some(snapshot) = claude_desktop_pairs_snapshot(desktop, snapshots, captured_at, expires_at)
+    else {
+        return;
+    };
+    // One more snapshot past the backend's per-upload limit would refuse every
+    // Claude upload of the pass, the metered ones included.
+    if snapshots.len() < AGENT_STATUS_UPLOAD_SNAPSHOT_MAX {
+        snapshots.push(snapshot);
+    } else {
+        eprintln!("claude_status desktop_pairs=withheld reason=upload_snapshot_limit");
+    }
 }
 
 impl ClaudeDesktopPairBuilder {
