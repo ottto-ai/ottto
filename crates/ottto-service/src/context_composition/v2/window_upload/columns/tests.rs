@@ -92,6 +92,9 @@ fn worked_example_round_trips_all_five_tables() {
     }
     let names = name_positions(std::slice::from_mut(&mut unit));
     assert_eq!(names.len(), 14);
+    assert!(unit
+        .to_string()
+        .contains(r#""wake_ups":[1,9,8,3,20680,10380,0,12]"#));
     let body = json!({"names": names, "units": [unit]});
     assert_eq!(decode(&body)["units"][0], rows);
 }

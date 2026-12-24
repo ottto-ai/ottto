@@ -1,6 +1,7 @@
 //! One layout per pass, with row width selected independently for each day.
 mod billing;
 use super::*;
+use crate::context_counter::WakeReason;
 use columns::tests::{decode, inline_names};
 
 // A body can grow when most names occur only once. Check the original
@@ -33,6 +34,19 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
             [0, 0, 0, 0, 7],
         ));
         sums.types.push((1000, types));
+        sums.wake_ups = Some(vec![
+            (WakeReason::Unknown, None, [1, 0, 0, 0, 1]),
+            (
+                WakeReason::User,
+                Some("unsafe-0.txt".into()),
+                [1, 1, 2, 3, 4],
+            ),
+            (
+                WakeReason::User,
+                Some("unsafe-1.txt".into()),
+                [2, 5, 5, 1, 1],
+            ),
+        ]);
         record.window = None;
         record.units.insert(10, (7, sums));
     });
@@ -48,6 +62,13 @@ fn masked_tools_and_unsafe_models_merge_before_the_join() {
         assert!(!text.contains(raw));
     }
     let decoded = decode(body);
+    assert_eq!(
+        decoded["units"][0]["wake_ups"],
+        json!([
+            ["user", null, 3, 6, 7, 4, 5],
+            ["unknown", null, 1, 0, 0, 0, 1]
+        ])
+    );
     let rows = decoded["units"][0]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows {
@@ -185,6 +206,10 @@ fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
     }
     assert!(posted.len() > 1);
     assert_eq!(posted[0]["pieces"], posted.len());
+    assert_eq!(posted[0]["wake_ups"], json!([0]));
+    assert!(posted[1..]
+        .iter()
+        .all(|unit| unit.get("wake_ups").is_none()));
     assert!(posted.iter().all(|p| p.get("start_parts").is_none()));
     assert_eq!(count, 4200);
 
@@ -644,6 +669,88 @@ fn closed_day(r: &mut Record) {
 }
 
 #[test]
+fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
+    let (support, highest_before_restart) = {
+        let mut e = Example::new(|r| {
+            closed_day(r);
+            r.units.insert(10, (7, rows(11000, 56)));
+        });
+        e.relay.fail_after = Some(1);
+        let (stats, _) = e.execute(false, Some(true));
+        assert_eq!(e.relay.bodies.len(), 1);
+        let body = &e.relay.bodies[0];
+        assert_eq!(body["counting_version"], 1);
+        let pieces = body["units"].as_array().unwrap();
+        assert!(!pieces.is_empty());
+        assert_eq!(pieces[0]["day"], "1970-01-11");
+        assert_eq!(pieces[0]["generation"], 41);
+        assert!(pieces[0]["pieces"].as_u64().unwrap() > pieces.len() as u64);
+        assert_eq!(stats.windows["stored"], pieces.len());
+        assert!(stats.windows["pieces"] > pieces.len());
+        assert!(e.ack().windows.is_empty());
+        let highest = pieces
+            .iter()
+            .map(|piece| piece["revision"].as_u64().unwrap())
+            .max()
+            .unwrap();
+
+        // The worker saves the index after send, even on timeout.
+        write_json(&index_path(&e.dir, SOURCE), &e.index).unwrap();
+        let lock_path = admission_path(&e.dir).unwrap();
+        admission_cache().unwrap().remove(&lock_path);
+        (e._support, highest)
+    };
+
+    let dir = state_dir(&support);
+    let mut e = Example {
+        _support: support,
+        index: read_json(&index_path(&dir, SOURCE)).unwrap().unwrap(),
+        dir,
+        handed: Handed::default(),
+        now: instant(12 * DAY * 1_000_000),
+        relay: Relay {
+            live: Some(Hint {
+                token_types: true,
+                ..hint("a", 12)
+            }),
+            replies: Default::default(),
+            bodies: Vec::new(),
+            last_body: Vec::new(),
+            compositions: Vec::new(),
+            status: 200,
+            fail_after: None,
+            interrupt_first: false,
+            finished: None,
+        },
+    };
+    e.pass(true);
+    let mut pieces: Vec<&Value> = Vec::new();
+    for body in &e.relay.bodies {
+        assert_eq!(body["counting_version"], TYPE_RULES);
+        pieces.extend(body["units"].as_array().unwrap());
+    }
+    assert!(pieces.len() > 1);
+    assert_eq!(pieces[0]["pieces"], pieces.len());
+    let revision = pieces[0]["revision"].as_u64().unwrap();
+    assert!(revision > highest_before_restart);
+    for (i, piece) in pieces.iter().enumerate() {
+        assert_eq!(piece["day"], "1970-01-11");
+        assert_eq!(piece["generation"], 41);
+        assert_eq!(piece["piece"], i);
+        assert_eq!(piece["revision"], revision);
+    }
+    let ack = e.ack();
+    let receipt = &ack.windows["a/41/10"];
+    assert!(receipt.answered && receipt.by_column);
+    assert_eq!(receipt.wire_revision, Some(revision));
+    assert!(!e.index.owed_windows.contains(SCOPE));
+
+    let posts = e.relay.bodies.len();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), posts);
+}
+
+#[test]
 fn older_same_day_hint_cannot_enable_token_types() {
     let mut legacy = Example::new(closed_day);
     legacy.run(false);
@@ -701,4 +808,143 @@ fn invalid_day_retry(rules: u8, column_width: usize) {
         assert!(next > revision);
         revision = next;
     }
+}
+
+#[test]
+fn wake_table_requires_complete_typed_rows() {
+    let (_, state) = enabled();
+    let pieces = |day: &DaySums| {
+        let mut receipt = Receipt {
+            revision: 1,
+            by_column: true,
+            ..Default::default()
+        };
+        receipt.freeze(&state.counts[0], day, KEY, &info()).unwrap();
+        serde_json::from_str::<Value>(receipt.frozen[0].get()).unwrap()
+    };
+    let mut day = rows(1, 1);
+    assert_eq!(pieces(&day)["wake_ups"], json!([0]));
+    assert!(pieces(&rows(0, 1)).get("wake_ups").is_none());
+    let mut old = json!(day);
+    old.as_object_mut().unwrap().remove("wake_ups");
+    let old: DaySums = serde_json::from_value(old).unwrap();
+    assert!(pieces(&old).get("wake_ups").is_none());
+    day.merge(&old);
+    assert!(pieces(&day).get("wake_ups").is_none());
+    let mut narrow = rows(1, 1);
+    narrow.type_rules = 0;
+    assert!(pieces(&narrow).get("wake_ups").is_none());
+    // Measured requests and no credited token: no types, so no table either.
+    let mut empty = rows(1, 1);
+    empty.head[0] = 2;
+    assert!(pieces(&empty).get("wake_ups").is_none());
+}
+
+#[test]
+fn wake_overflow_keeps_the_whole_day_owed() {
+    let mut e = Example::new(|record| {
+        let mut day = rows(1, 1);
+        day.wake_ups = Some(vec![(WakeReason::Unknown, None, [1, u64::MAX, 0, 0, 0])]);
+        record.window = None;
+        record.units.insert(10, (7, day));
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    assert_eq!(e.run(false).windows["oversize"], 1);
+    assert!(e.relay.bodies.is_empty());
+    assert!(e.index.owed_windows.contains(SCOPE));
+}
+
+#[test]
+fn a_wake_alone_cannot_create_a_unit() {
+    use crate::context_counter::{Charge, Usage};
+    let (_, mut state) = enabled();
+    let w = state.counts[0].window.as_deref_mut().unwrap();
+    for at in [10 * DAY, 11 * DAY] {
+        w.reply_starts(Some(10 * DAY), None);
+        w.measured_with_charge(
+            Usage {
+                input: Some(0),
+                ..Default::default()
+            },
+            Some(Charge {
+                at: Some(at),
+                done: true,
+                ..Default::default()
+            }),
+        );
+    }
+    // A saved unit takes the counts without changing its revision or rows.
+    let mut saved = state.counts.clone();
+    let mut day = rows(1, 1);
+    day.day = 11;
+    saved[0].units.insert(11, (1, day.clone()));
+    finish(&mut saved, 2, false);
+    day.wake_ups = Some(vec![(WakeReason::Unknown, None, [1, 0, 0, 0, 0])]);
+    assert_eq!(saved[0].units[&11], (1, day));
+
+    finish(&mut state.counts, 2, false);
+    assert!(!state.counts[0].units.contains_key(&11));
+    let w = state.counts[0].window.as_deref_mut().unwrap();
+    w.reply_starts(Some(11 * DAY + 1), None);
+    w.measured_with_charge(
+        Usage {
+            input: Some(1),
+            ..Default::default()
+        },
+        Some(Charge {
+            at: Some(11 * DAY + 1),
+            types: [0, 0, 0, 1],
+            ..Default::default()
+        }),
+    );
+    finish(&mut state.counts, 3, true);
+    assert_eq!(
+        json!(state.counts[0].units[&11].1.wake_ups),
+        json!([["unknown", null, [1, 0, 0, 0, 0]]])
+    );
+}
+
+#[test]
+fn worked_wake_example_uses_the_sent_reason_and_model_positions() {
+    let (_, state) = enabled();
+    let mut day = rows(4, 1);
+    let model = Some(Box::<str>::from("claude-opus-5-6"));
+    let keys = [
+        Key(
+            "file_tool".into(),
+            Some("Read".into()),
+            None,
+            Some("py".into()),
+        ),
+        Key(
+            "shell_read".into(),
+            Some("Bash".into()),
+            Some("cat".into()),
+            None,
+        ),
+        Key::part("start_fixed_front"),
+        Key::part("not_placed"),
+    ];
+    for ((key, name, _), expected) in day.windows[0].1.iter_mut().zip(keys) {
+        *key = expected;
+        *name = model.clone();
+    }
+    day.wake_ups = Some(vec![(WakeReason::User, model, [3, 20680, 10380, 0, 12])]);
+    let receipt = Receipt {
+        by_column: true,
+        claude: true,
+        ..Default::default()
+    };
+    let (_, pieces) = receipt
+        .pieces(&state.counts[0], &day, KEY, &info())
+        .unwrap();
+    let mut units: Vec<_> = pieces
+        .map(|piece| serde_json::to_value(piece).unwrap())
+        .collect();
+    let names = columns::name_positions(&mut units);
+    assert_eq!(names[8], "claude-opus-5-6");
+    assert_eq!(names[9], "user");
+    assert!(units[0]
+        .to_string()
+        .contains(r#""wake_ups":[1,9,8,3,20680,10380,0,12]"#));
 }

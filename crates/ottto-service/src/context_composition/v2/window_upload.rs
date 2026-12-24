@@ -1098,14 +1098,15 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
     let mut changed = !matches!(end, End::Settle);
     for mut sums in w.drain() {
         sums.day = sums.day.max(r.floor);
-        // A continuation may add only a diagnostic. With the hint off it
-        // cannot create a plain unit or invalidate an existing receipt.
-        if sums.cache_only() && !r.skills_cache {
+        // A continuation may add only a cache diagnostic or a zero-token
+        // charge across midnight. Only an enabled cache table can create
+        // a unit or invalidate a receipt on its own.
+        if sums.extras_only() && (sums.cache.is_empty() || !r.skills_cache) {
             if let Some((_, saved)) = r.units.get_mut(&sums.day) {
                 saved.merge(&sums);
                 changed = true;
             } else if !close {
-                w.defer_cache(&sums);
+                w.defer_extras(&sums);
             }
             continue;
         }
@@ -1309,7 +1310,7 @@ impl Index {
                 claude_charged: None,
                 codex_charged: None,
                 turn_model_missing: false,
-                window: from_zero.then(Box::default),
+                window: from_zero.then(|| Box::new(Window::file_start())),
                 starts: Saved::default(),
                 extra_other_loads: 0,
                 units: BTreeMap::new(),
@@ -1809,6 +1810,19 @@ impl Receipt {
             } else {
                 json!(s.cache)
             };
+        }
+        if self.by_column
+            && s.sends_types()
+            && !rows.is_empty()
+            && let Some(wakes) = &s.wake_ups
+        {
+            let mut table = Vec::with_capacity(wakes.len());
+            for (reason, model, counts) in wakes {
+                let [requests, read, hour, short, input] = *counts;
+                anyhow::ensure!(counts.iter().all(|&n| i64::try_from(n).is_ok()));
+                table.push((reason, model, requests, read, hour, short, input));
+            }
+            piece["wake_ups"] = columns::table(&table)?;
         }
         let pieces = if self.by_column {
             columns::split(piece, base, &rows)?

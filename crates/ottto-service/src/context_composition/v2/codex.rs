@@ -186,10 +186,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         state.request1_closed = request1_input_closed(line, state.agent_path.as_deref());
     }
     let skipped = codex_never_counted(line);
+    let usage = skipped && codex_usage_record(line);
     if skipped {
         out.stats.prefix_skipped += 1;
         if state.counts.is_empty()
-            || (!codex_usage_record(line)
+            || (!usage
                 && !out
                     .start_counter(&mut state.counts, false)
                     .is_some_and(|(starts, _)| starts.waiting()))
@@ -198,8 +199,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
     }
     let Ok(text) = std::str::from_utf8(line) else {
-        out.stats.bad_lines += u64::from(!skipped);
-        discard_start(out, state);
+        unreadable(out, state, skipped, usage);
         return;
     };
     let text = text.trim();
@@ -208,20 +208,18 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
     if !text.starts_with('{') {
         if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-            out.stats.bad_lines += u64::from(!skipped);
-            discard_start(out, state);
+            unreadable(out, state, skipped, usage);
         }
         return;
     }
     let owned: Option<String>;
     let Some(view) = decode_view!(text, owned, CodexLine) else {
-        out.stats.bad_lines += u64::from(!skipped);
-        discard_start(out, state);
+        unreadable(out, state, skipped, usage);
         return;
     };
     out.stats.lines += u64::from(!skipped);
     let ts = line_timestamp(view.timestamp, view.ts);
-    if out.before_import(ts) {
+    if out.before_import(state, ts) {
         if !is_copied(state.copied, view.ordinal) {
             discard_start(out, state);
         }
@@ -284,6 +282,12 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         return;
     }
     let Some(payload) = payload else {
+        let copied = is_copied(state.copied, view.ordinal);
+        if line_type.as_deref() == Some("token_usage_record")
+            && let Some(w) = out.counter(state, copied)
+        {
+            w.lost_interval();
+        }
         return;
     };
     if state.copied == CopiedMode::UntilTrigger
@@ -723,6 +727,17 @@ fn discard_start(out: &LineSink, state: &mut ParseState) {
     }
 }
 
+/// A line that cannot be read. One the daily reader skips by prefix is not
+/// a bad line, and it resets the pause clock only when it is a usage record.
+fn unreadable(out: &mut LineSink, state: &mut ParseState, skipped: bool, usage: bool) {
+    if !skipped {
+        out.bad_line(state);
+    } else if usage && let Some(w) = out.counter(state, false) {
+        w.lost_interval();
+    }
+    discard_start(out, state);
+}
+
 fn usage_record(
     out: &mut LineSink,
     state: &mut ParseState,
@@ -739,6 +754,9 @@ fn usage_record(
         w.note_time(ts_ms);
     }
     let Some(usage) = value.get("usage").and_then(Value::as_object) else {
+        if let Some(w) = r.window.as_deref_mut() {
+            w.lost_interval();
+        }
         return;
     };
     let number = |key: &str| usage.get(key).and_then(Value::as_u64);
@@ -748,7 +766,7 @@ fn usage_record(
     let read = number("cached_input_tokens").unwrap_or(0);
     let written = number("cache_write_input_tokens").unwrap_or(0);
     let coverage = r.codex_charges();
-    let charged = coverage.bills(value, &state.session);
+    let (charged, continuous) = coverage.admission(value, &state.session);
     if coverage.is_empty() {
         r.codex_charged = None;
     }
@@ -770,7 +788,13 @@ fn usage_record(
                 done: true,
             }
         });
-        reply(w, ts_ms, r.next_model.as_deref()).measured_with_charge(
+        let w = reply(w, ts_ms, r.next_model.as_deref());
+        if !continuous {
+            w.lost_interval();
+        } else if !charged {
+            w.repeated();
+        }
+        w.measured_with_charge(
             Usage {
                 input,
                 output,
