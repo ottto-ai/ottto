@@ -37,32 +37,63 @@ pub(in crate::control) fn load_claude_config_slot_settings(
 pub(in crate::control) fn with_host_app_settings(
     mut status: ottto_protocol::ClaudeAccountsStatusV1,
 ) -> ottto_protocol::ClaudeAccountsStatusV1 {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+    let Ok(Some(device)) = FileDeviceStore::default().load() else {
         return status;
     };
-    if claude_source_reads_allowed() {
-        status.host_apps = crate::agent_configs::t3_settings::host_app_settings(&status, &home)
-            .into_iter()
-            .collect();
+    let support = default_support_dir();
+    let enabled = crate::snapshot_sync::enabled_snapshot_sources_in(&device, &support);
+    let allowed = |kind: SourceKind| {
+        !source_patch_disabled(&kind)
+            && enabled.contains(&crate::snapshot_sync::snapshot_source_of_kind(&kind))
+    };
+    if !allowed(SourceKind::ClaudeCode) {
+        return status;
+    }
+    let codex_allowed = allowed(SourceKind::Codex);
+    let mut t3 = None;
+    let mut conductor = None;
+    let mut agents = Vec::new();
+    for source in crate::snapshots::SnapshotSource::CLAUDE_FIRST {
+        let kind = crate::snapshot_sync::source_kind(source);
+        match kind {
+            SourceKind::ClaudeCode => {}
+            SourceKind::Codex if codex_allowed => {}
+            SourceKind::Codex | SourceKind::Pi => continue,
+        }
+        let starts = crate::active_sessions::host_starts(&support, source);
+        t3 = t3.max(starts.t3_code);
+        if let Some(start) = starts.conductor {
+            conductor = conductor.max(Some(start));
+            agents.push(kind);
+        }
+    }
+    status.host_apps = std::env::var_os("HOME")
+        .and_then(|home| {
+            crate::agent_configs::t3_settings::host_app_settings(
+                &status,
+                Path::new(&home),
+                codex_allowed,
+                t3.and_then(session_time),
+            )
+        })
+        .into_iter()
+        .collect();
+    if let Some(last_session_at) = conductor.and_then(session_time) {
+        status
+            .host_apps
+            .push(ottto_protocol::HostAppSettingsV1::Conductor {
+                last_session_at,
+                agents,
+            });
     }
     status
 }
 
-/// The Claude source is approved on this device and not paused. Reads only
-/// local files: no Keychain item.
-fn claude_source_reads_allowed() -> bool {
-    !source_patch_disabled(&SourceKind::ClaudeCode)
-        && FileDeviceStore::default()
-            .load()
-            .ok()
-            .flatten()
-            .is_some_and(|device| {
-                crate::snapshot_sync::agent_status_source_enabled_in(
-                    &device,
-                    &default_support_dir(),
-                    &SourceKind::ClaudeCode,
-                )
-            })
+fn session_time(nanos: i128) -> Option<String> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
 }
 
 fn complete_claude_registry_mutation(

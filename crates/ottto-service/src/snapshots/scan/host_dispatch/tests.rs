@@ -583,3 +583,64 @@ fn the_paused_share_only_keeps_codex_candidates() {
         assert!(crate::heap_layout_bound::bound(&share, 4096).is_some());
     }
 }
+
+/// [format] A local start survives quiet scans and older pages without
+/// adding anything to the upload or to the active session list.
+#[test]
+fn observed_host_starts_stay_local_across_incremental_scans() {
+    use crate::active_sessions::{host_starts, reconcile_active_sessions};
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+    let home = ScratchDir::canonical("host-starts");
+    let source = SnapshotSource::Codex;
+    let reconcile = |items: &[SnapshotItem]| {
+        reconcile_active_sessions(
+            &home,
+            source,
+            items,
+            None,
+            None,
+            "2026-01-20T00:00:00Z",
+            Duration::from_secs(60),
+        )
+        .unwrap()
+    };
+    let session = |app, start: &str| SnapshotItem {
+        host_dispatch: Some(HostDispatch {
+            app,
+            ..Default::default()
+        }),
+        source_started_at: Some(start.into()),
+        ..Default::default()
+    };
+    let conductor = App::Conductor { fresh: true };
+    let observed = [
+        session(App::T3Code, "2026-01-01T01:00:00+01:00"),
+        session(conductor, "2026-01-02T00:00:00Z"),
+    ];
+    let before = serde_json::to_vec(&observed).unwrap();
+    assert!(reconcile(&observed).sessions.is_empty());
+    assert_eq!(serde_json::to_vec(&observed).unwrap(), before);
+    assert_eq!(
+        json!(observed[1])["host_dispatch"],
+        json!({"version":1,"app":"conductor"})
+    );
+    reconcile(&[
+        session(conductor, "2025-12-31T00:00:00Z"),
+        session(App::T3Code, "9999-01-01T00:00:00Z"),
+        session(conductor, "invalid"),
+        SnapshotItem {
+            source_started_at: Some("2026-01-03T00:00:00Z".into()),
+            ..Default::default()
+        },
+    ]);
+    let local = json!(reconcile(&[]));
+    assert!(local.get("host_starts").is_none());
+    let starts = host_starts(&home, source);
+    let nanos = |at: &str| {
+        OffsetDateTime::parse(at, &Rfc3339)
+            .unwrap()
+            .unix_timestamp_nanos()
+    };
+    assert_eq!(starts.t3_code, Some(nanos("2026-01-01T00:00:00Z")));
+    assert_eq!(starts.conductor, Some(nanos("2026-01-02T00:00:00Z")));
+}
