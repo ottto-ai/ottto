@@ -1586,8 +1586,12 @@ impl Gate {
     }
 }
 
+// Part of the day is on the server and part is not. An invalid piece still
+// parks the build: sending the same bytes again cannot fix it.
 fn stale_mixed(results: &[Answer]) -> bool {
-    results.contains(&Answer::Stale) && results.contains(&Answer::Accepted)
+    results.contains(&Answer::Stale)
+        && results.contains(&Answer::Accepted)
+        && !results.contains(&Answer::Invalid)
 }
 
 impl Receipt {

@@ -1336,7 +1336,8 @@ Transport retries within a POST reuse the same bytes.
 Receipts settle only when every piece has a final answer. A wholly stale
 day is final. If any piece is stale and another is accepted, the pass
 counts `stale_mixed` once and the next pass resends the whole day at a
-higher revision. A pending reply
+higher revision; an invalid piece still holds the day for this build.
+A pending reply
 keeps its request day available for later measurement or close. Seven-day detail
 lists stop on the next pass after a complete accepted revision.
 

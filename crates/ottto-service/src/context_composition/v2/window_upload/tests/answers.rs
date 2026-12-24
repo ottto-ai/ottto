@@ -1,46 +1,63 @@
 //! Answers that leave a unit owed, and where the resending ends.
 use super::*;
 
-fn split_day(second: &str) -> (Example, SourceStats) {
+fn split_day(words: &[&str]) -> (Example, SourceStats) {
     let mut e = Example::new(|r| {
-        r.units.insert(10, (7, rows(PIECE_ROWS + 1, 56)));
+        r.units
+            .insert(10, (7, rows((words.len() - 1) * PIECE_ROWS + 1, 56)));
     });
-    for word in ["stale", second] {
+    for word in words {
         e.relay
             .replies
             .push_back(json!({"accepted":true,"results":[word]}));
     }
     let stats = e.run(false);
-    assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0]["units"][0]["pieces"], 2);
+    assert_eq!(e.relay.bodies.len(), words.len());
+    assert_eq!(e.relay.bodies[0]["units"][0]["pieces"], words.len());
     (e, stats)
 }
 
 #[test]
 fn day_with_stale_and_stored_pieces_stays_owed() {
-    let (mut e, stats) = split_day("stored");
-    assert_eq!(stats.windows["stale_mixed"], 1);
-    assert!(!e.ack().windows.values().next().unwrap().answered);
-    assert!(e.index.owed_windows.contains(SCOPE));
+    for words in [["stale", "stored"], ["stored", "stale"]] {
+        let (mut e, stats) = split_day(&words);
+        assert_eq!(stats.windows["stale_mixed"], 1);
+        assert!(!e.ack().windows.values().next().unwrap().answered);
+        assert!(e.index.owed_windows.contains(SCOPE));
 
-    let first = std::mem::take(&mut e.relay.bodies);
-    assert_eq!(e.run(false).windows["stored"], 2);
-    assert_eq!(e.relay.bodies.len(), 2);
-    for (original, retry) in first.iter().zip(&e.relay.bodies) {
-        marker::assert_retry(original, retry);
+        // The whole day goes again, every piece at one higher revision.
+        let first = std::mem::take(&mut e.relay.bodies);
+        assert_eq!(e.run(false).windows["stored"], 2);
+        assert_eq!(e.relay.bodies.len(), 2);
+        for (original, retry) in first.iter().zip(&e.relay.bodies) {
+            marker::assert_retry(original, retry);
+        }
+        assert_eq!(
+            e.relay.bodies[0]["units"][0]["revision"],
+            e.relay.bodies[1]["units"][0]["revision"]
+        );
+        assert!(e.ack().windows.values().next().unwrap().answered);
+        assert!(!e.index.owed_windows.contains(SCOPE));
     }
-    assert!(e.ack().windows.values().next().unwrap().answered);
-    assert!(!e.index.owed_windows.contains(SCOPE));
 }
 
 #[test]
 fn day_with_only_stale_pieces_is_final() {
-    let (mut e, stats) = split_day("stale");
+    let (mut e, stats) = split_day(&["stale", "stale"]);
     assert_eq!(stats.windows["stale"], 2);
     assert!(!stats.windows.contains_key("stale_mixed"));
     assert!(e.ack().windows.values().next().unwrap().answered);
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 2);
+}
+
+#[test]
+fn an_invalid_piece_parks_the_build_whatever_the_other_pieces_say() {
+    let (e, stats) = split_day(&["stale", "stored", "invalid"]);
+    assert!(!stats.windows.contains_key("stale_mixed"));
+    let ack = e.ack();
+    let receipt = ack.windows.values().next().unwrap();
+    assert!(!receipt.answered && receipt.invalid_build.is_some());
 }
 
 #[test]
