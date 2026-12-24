@@ -907,6 +907,7 @@ impl GroupBoot {
                 previous_receipts,
                 receipt_scope,
                 lines: (0, 0),
+                dropped_usage: 0,
                 charge: 0,
                 probe_bound,
                 probe_limit_bound,
@@ -956,6 +957,9 @@ pub(in crate::snapshots) struct GroupJob {
     receipt_scope: String,
     /// Physical and parsed line counts of the completed members.
     lines: (usize, usize),
+    /// Usage lines the finished independent members could not decode. Only the
+    /// last member reports them: a member without usage would read as failed.
+    dropped_usage: usize,
     charge: u64,
     pub(in crate::snapshots) probe_bound: bool,
     probe_limit_bound: bool,
@@ -978,7 +982,7 @@ pub(in crate::snapshots) struct GroupJob {
     member_seeds: Vec<crate::snapshots::session_start::CodexStartTokens>,
 }
 crate::heap_layout_bound::fields!(GroupJob; key, owner, home, members, stamps, digests, current,
-    finished, previous_receipts, receipt_scope, lines,
+    finished, previous_receipts, receipt_scope, lines, dropped_usage,
     charge, probe_bound, probe_limit_bound, own_page, dependencies, memo_digest, scope,
     consumed_before, independent, contributions, job_template, member_seeds);
 
@@ -1225,6 +1229,7 @@ fn finish_member_report(group: &mut GroupJob, parser: &mut OwnedJsonlParser) -> 
     if last {
         parser.reader.report.physical_line_count = group.lines.0;
         parser.reader.report.parsed_json_line_count = group.lines.1;
+        parser.recognized_usage_drop_count += group.dropped_usage;
         group.finished = true;
     }
     last
@@ -1320,6 +1325,7 @@ fn independent_member_eof(
     if !parsed.progress_complete() {
         return Err(GroupEnd::Strict);
     }
+    group.dropped_usage += parsed.recognized_usage_drop_count;
     for item in &mut parsed.snapshots {
         apply_codex_state_evidence(item, inputs.metadata, &member.path);
     }

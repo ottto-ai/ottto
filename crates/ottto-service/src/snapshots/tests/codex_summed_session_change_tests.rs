@@ -613,3 +613,64 @@ fn first_sum_is_not_repeated_by_a_history_replay() {
     assert_eq!((posts.len(), consumed), (0, 0));
     assert!(scan.ownership_incomplete_file_count > 0, "shown as held");
 }
+
+/// [regress] [money] A usage line that cannot be decoded is reported as lost
+/// once, whichever file of the summed session holds it, also when a file without
+/// usage follows. The sum has the rest and is not read again.
+#[test]
+fn summed_session_reports_a_lost_usage_line_in_every_file() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (lossy, empty_middle) in [
+        (vec![0], false),
+        (vec![1], false),
+        (vec![0, 1], false),
+        (vec![0], true),
+    ] {
+        let c = Corpus::new();
+        let paths = reverted_session(&c);
+        let mut lost: Value = serde_json::from_str(turn(4).trim_end()).unwrap();
+        for usage in ["total_token_usage", "last_token_usage"] {
+            lost["payload"]["info"][usage] = json!({"input_tokens": "unknown"});
+        }
+        for file in &lossy {
+            let archive = fs::File::open(&paths[*file]).unwrap();
+            let mut body = zstd::stream::decode_all(archive).unwrap();
+            body.extend(format!("{lost}\n").into_bytes());
+            fs::write(
+                &paths[*file],
+                codex_rollout_carry::codex_archive_bytes(&body),
+            )
+            .unwrap();
+        }
+        if empty_middle {
+            let archive = fs::File::open(&paths[1]).unwrap();
+            let body = String::from_utf8(zstd::stream::decode_all(archive).unwrap()).unwrap();
+            let header = body.lines().next().unwrap().replace("T09:01:00Z", "T09:00:30Z") + "\n";
+            let name = format!("rollout-2026-10-07T09-00-30-{MAIN}_{SIDE}.jsonl.zst");
+            let bytes = codex_rollout_carry::codex_archive_bytes(header.as_bytes());
+            fs::write(c.sessions.join(name), bytes).unwrap();
+        }
+        let (session, prior) = c.publish();
+        let (_, scan, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+        assert_eq!(
+            (
+                posts.len(),
+                scan.snapshots.first().map(|item| item.request_count),
+                scan.dropped_usage_record_count,
+                scan.census_complete
+            ),
+            (1, Some(5), lossy.len() as u64, true),
+            "a lost line in {lossy:?}, a middle file {empty_middle}"
+        );
+        let mut index = ScanIndex::load(session.path()).unwrap();
+        e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+        let (_, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
+        assert_eq!(
+            (posts.len(), consumed, scan.census_complete),
+            (0, 0, true),
+            "not read or sent again"
+        );
+    }
+}
