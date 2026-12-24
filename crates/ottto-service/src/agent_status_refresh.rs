@@ -630,12 +630,13 @@ fn run(lane: Arc<StatusLane>, source: SourceKind, daemon: LocalDaemon) {
                     return true;
                 }
                 let result = crate::snapshot_sync::upload_agent_status_snapshots(&collection.snapshots);
-                eprintln!("agent status refresh: source={source:?} outcome={} duration_ms={} snapshots={}",
-                    if result.is_ok() { "ok" } else { "error" }, began.elapsed().as_millis(), collection.snapshots.len());
-                if let Err(error) = &result {
+                let (outcome, keeps_time) = crate::snapshot_sync::status_round_outcome(&result);
+                eprintln!("agent status refresh: source={source:?} outcome={outcome} duration_ms={} snapshots={}",
+                    began.elapsed().as_millis(), collection.snapshots.len());
+                if let (Err(error), false) = (&result, keeps_time) {
                     eprintln!("agent status refresh skipped: {}", crate::snapshot_sync::safe_error(error));
                 }
-                result.is_ok()
+                keeps_time
             }, || lane.origin.elapsed());
         if source == SourceKind::ClaudeCode {
             let collection = lane
