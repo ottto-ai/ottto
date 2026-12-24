@@ -602,8 +602,11 @@ images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
 For Claude Code, the Mac estimates the size of visible text locally,
 without a network request, to divide a measured increase between parts. The measured total stays the same.
-These uploads exclude command arguments, transcript text and file names,
-except the instruction file paths described above.
+With readable labels on, the session-day upload can also name files the agent
+read, by their path inside the session's repository. Any other file is counted
+under its file type only. With readable labels off, no file is named. Apart from
+these paths and the instruction file paths above, these uploads exclude command
+arguments, transcript text and file names.
 
 After the server confirms daily counts for an agent and account, the next
 composition pass omits the separate seven-day detail lists. When counting

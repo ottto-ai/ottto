@@ -40,7 +40,7 @@ pub(super) fn project_key(key: &Key, claude: bool, withheld: bool, rich: bool) -
 }
 
 pub(super) fn projected_sums(sums: &DaySums, claude: bool, withheld: bool, rich: bool) -> DaySums {
-    sums.renamed(
+    let mut sums = sums.renamed(
         |key| project_key(key, claude, withheld, rich),
         |name| {
             if withheld {
@@ -49,5 +49,9 @@ pub(super) fn projected_sums(sums: &DaySums, claude: bool, withheld: bool, rich:
                 name.into()
             }
         },
-    )
+    );
+    if withheld {
+        sums.fold_files(0, 0);
+    }
+    sums
 }

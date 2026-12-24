@@ -420,7 +420,9 @@ fn start_reply(
             left = left.checked_sub(at.len)?;
             place.read(at)
         };
-        starts.replied(window, reply, read, |raw| out.names.instruction_path(raw));
+        starts.replied(window, reply, read, |raw| {
+            out.names.repository_path(raw, kinds::MAX_CACHED_FOLDERS)
+        });
     }
 }
 
@@ -851,6 +853,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         );
                         weight.hold(w, &key);
                     }
+                    out.files_read(state, copied, &cells, labels && origin_labels);
                 }
                 out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
             }

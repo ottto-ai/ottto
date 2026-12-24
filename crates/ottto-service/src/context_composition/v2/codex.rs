@@ -558,6 +558,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             // calls and searches), else the call's own shares; an add-on
             // call inside a cell counts under its own tool.
             let cells = kinds::codex_cell(&class, &inner, tokens);
+            // The parts of one output are merged by file: names need them all.
+            let labels = labels && items.iter().all(SavedItem::labels);
+            out.files_read(state, copied, &cells, labels);
             let class = producer
                 .or((inner.len() == 1).then_some(0))
                 .and_then(|i| match inner[i] {

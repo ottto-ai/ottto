@@ -1895,7 +1895,7 @@ fn an_instruction_file_is_named_only_by_a_plain_path() {
     assert_ne!(hash("other"), repository);
     let name = |cache: &mut GitRootCache, path: &str| {
         let raw = root.join(path).to_string_lossy().into_owned();
-        cache.path_in_repository(&raw, &repository)
+        cache.path_in_repository(&raw, &repository, MAX_CACHED_FOLDERS)
     };
     let mut cache = GitRootCache::v2();
     for path in ["AGENTS.md", "docs/a.md"] {
@@ -1919,10 +1919,10 @@ fn an_instruction_file_is_named_only_by_a_plain_path() {
     ] {
         assert_eq!(name(&mut cache, path), None, "{path}");
     }
-    assert_eq!(cache.path_in_repository("AGENTS.md", &repository), None);
+    assert_eq!(cache.path_in_repository("AGENTS.md", &repository, 9), None);
     let file = root.join("repo/AGENTS.md").to_string_lossy().into_owned();
-    assert_eq!(cache.path_in_repository(&file, &hash("other")), None);
-    assert!(cache.roots.is_empty() && cache.hashes.is_empty());
+    assert_eq!(cache.path_in_repository(&file, &hash("other"), 9), None);
+    assert!(cache.roots.is_empty());
     assert_eq!(cache.skipped(), 0);
 
     // Past the most paths one scan remembers, a file has no name and is counted.

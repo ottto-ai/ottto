@@ -262,7 +262,17 @@ pub(crate) struct DaySums {
     /// None when even one interval could not be measured, including old saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wake_ups: Option<Vec<WakeRow>>,
+    /// Files read. None when an earlier build counted part of the day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) files: Option<Vec<FileRow>>,
 }
+
+/// Path in the repository, file type, reads and estimated tokens. Without a
+/// path, all files of the type; without a type too, reads that name no file.
+pub(crate) type FileRow = (Option<Box<str>>, Option<Box<str>>, u64, u64);
+
+/// Files of one session day sent by their path. The rest go by type.
+pub(crate) const NAMED_FILES: usize = 200;
 
 impl Default for DaySums {
     fn default() -> Self {
@@ -278,6 +288,7 @@ impl Default for DaySums {
             type_rules: TYPE_RULES,
             starts: Vec::new(),
             wake_ups: Some(Vec::new()),
+            files: Some(Vec::new()),
         }
     }
 }
@@ -437,6 +448,39 @@ impl DaySums {
         changed
     }
 
+    pub(crate) fn has_files(&self) -> bool {
+        self.files.as_ref().is_some_and(|rows| !rows.is_empty())
+    }
+
+    fn add_file(&mut self, (path, kind, reads, tokens): &FileRow) {
+        let Some(rows) = &mut self.files else {
+            return;
+        };
+        let found = |row: &FileRow| row.0 == *path && row.1 == *kind;
+        let row = slot(rows, found, || (path.clone(), kind.clone(), 0, 0));
+        bump(&mut row.2, *reads);
+        bump(&mut row.3, *tokens);
+        if rows.len() > 2 * NAMED_FILES {
+            self.fold_files(NAMED_FILES, 0);
+        }
+    }
+
+    /// Keeps the paths of the `named` files with the most tokens, each with at
+    /// least `tokens`. The others count under their type.
+    pub(crate) fn fold_files(&mut self, named: usize, tokens: u64) {
+        let Some(rows) = &mut self.files else {
+            return;
+        };
+        rows.sort_unstable_by(|a, b| {
+            (a.0.is_none(), b.3, &a.0, &a.1).cmp(&(b.0.is_none(), a.3, &b.0, &b.1))
+        });
+        let kept = |row: &&FileRow| row.0.is_some() && row.3 >= tokens;
+        let kept = rows.iter().take(named).take_while(kept).count();
+        for (_, kind, reads, tokens) in rows.split_off(kept) {
+            self.add_file(&(None, kind, reads, tokens));
+        }
+    }
+
     fn tool(&mut self, name: &str) -> &mut (Box<str>, u64, u64) {
         slot(&mut self.tools, |t| &*t.0 == name, || (name.into(), 0, 0))
     }
@@ -478,6 +522,11 @@ impl DaySums {
             }
         } else {
             self.wake_ups = None;
+        }
+        if let Some(rows) = &more.files {
+            rows.iter().for_each(|row| self.add_file(row));
+        } else {
+            self.files = None;
         }
         // Days counted under two rule numbers are counted under neither.
         if self.type_rules != more.type_rules {
@@ -571,6 +620,11 @@ impl DaySums {
                         .iter()
                         .map(|r| r.1.as_deref().map_or(0, str::len))
                         .sum::<usize>()
+            })
+            + self.files.as_ref().map_or(0, |rows| {
+                let text = |s: &Option<Box<str>>| s.as_deref().map_or(0, str::len);
+                rows.capacity() * size_of::<FileRow>()
+                    + rows.iter().map(|r| text(&r.0) + text(&r.1)).sum::<usize>()
             })
             + rows_heap(&self.windows)
             + rows_heap(&self.types)
@@ -1488,6 +1542,18 @@ impl Window {
         self.tool_result_weighted(call, shares, status, hidden, whole, images);
     }
 
+    /// A file a result read, on the current request's day.
+    pub(crate) fn file_read(
+        &mut self,
+        path: Option<Box<str>>,
+        kind: Option<Box<str>>,
+        tokens: u64,
+    ) {
+        if self.requests > 0 {
+            day_sums(&mut self.out, self.day).add_file(&(path, kind, 1, tokens));
+        }
+    }
+
     pub(crate) fn tool_result_weighted(
         &mut self,
         call: Option<Key>,
@@ -1547,6 +1613,9 @@ impl Window {
         }
         for (name, ..) in &mut self.tools {
             *name = mask(name);
+        }
+        for day in &mut self.out {
+            day.fold_files(0, 0);
         }
     }
 

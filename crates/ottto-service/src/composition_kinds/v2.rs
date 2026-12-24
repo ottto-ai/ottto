@@ -12,7 +12,8 @@
 //!   servers themselves have a tool called `computer`.
 
 use super::shell::{
-    classify_and_name, classify_shell, is_script_flag, join_to, ShellClass, ShellSegment, SHELLS,
+    classify_and_name, classify_shell, is_script_flag, join_to, normalize_lexically, operand,
+    ShellClass, ShellSegment, SHELLS,
 };
 use super::{
     is_memory_path, names, split_mcp_name, Author, CallClass, CallShare, ContentLabel, InnerItem,
@@ -84,7 +85,9 @@ fn is_memory_file(path: &str) -> bool {
 fn read_share(path: Option<&str>, default: Part, weight: u32) -> CallShare {
     CallShare {
         kind: Kind::FilesRead,
-        part: path.map_or(default, |path| read_part(path, default)),
+        part: path.map_or(default, |path| {
+            read_part(&normalize_lexically(path), default)
+        }),
         weight,
         file: path.map(Into::into),
         tool: None,
@@ -693,7 +696,7 @@ pub(super) fn item_shares(item: &InnerItem) -> Vec<CallShare> {
                 .iter()
                 .map(|entry| match entry.kind {
                     "read" => {
-                        let path = entry.path.and_then(|path| join_to(cwd, path));
+                        let path = entry.path.and_then(|path| operand(cwd, path));
                         read_share(path.as_deref(), Part::ShellRead, 1)
                     }
                     _ => share(Part::Search, 1),

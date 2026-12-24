@@ -1,12 +1,13 @@
 //! Decode the tables independently, using only column positions to identify names.
 use super::*;
 
-const TEXT_COLUMNS: [(&str, usize); 5] = [
+const TEXT_COLUMNS: [(&str, usize); 6] = [
     ("rows", 5),
     ("tools", 1),
     ("cache_changes", 1),
     ("wake_ups", 2),
     ("start_parts", 5),
+    ("file_reads", 2),
 ];
 
 pub(in crate::context_composition::v2::window_upload) fn inline_names(mut body: Value) -> Value {

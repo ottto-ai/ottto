@@ -1397,10 +1397,25 @@ fn eval_reader(
         .filter_map(|word| resolve(word, state))
         // `{}` is `xargs -I{}`'s placeholder, not a file.
         .filter(|text| text != "-" && text != "{}" && !text.contains("://"))
-        .filter_map(|text| join(state.base.as_deref(), &text))
+        .filter_map(|text| operand(state.base.as_deref().map(Path::new), &text))
         .take(MAX_SHELL_PATH_TOKENS)
         .collect();
     Stage::Class(ShellClass::Read, paths)
+}
+
+/// `raw` as a shell command opens it: like `join`, but a `..` stays, because
+/// the folder before it can be a link and only the disk knows where it leads.
+/// Such a path is never proven plain, so it is never sent as a name.
+pub(crate) fn operand(base: Option<&Path>, raw: &str) -> Option<String> {
+    let joined = join_to(base, raw)?;
+    if !joined.starts_with('/') || !raw.split('/').any(|part| part == "..") {
+        return Some(joined);
+    }
+    let base = base.filter(|_| !raw.trim().starts_with('/'));
+    Some(match base {
+        Some(base) => format!("{}/{}", base.display(), raw.trim()),
+        None => raw.trim().to_string(),
+    })
 }
 
 /// `raw` joined to `base` when relative and `base` is known, normalized
