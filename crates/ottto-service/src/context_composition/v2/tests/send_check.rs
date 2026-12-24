@@ -702,3 +702,4 @@ fn codex_starts_again_when_switched_back() {
 
 mod counts;
 mod reader;
+mod start_lost;
