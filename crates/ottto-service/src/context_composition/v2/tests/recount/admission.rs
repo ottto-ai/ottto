@@ -148,7 +148,9 @@ fn a_recount_withdrawn_halfway_keeps_each_file_whole_and_resumes_when_asked_agai
     let saved = |c: &Case, key: &str| json!(c.env.scope(SOURCE).files[key].parse.counts);
     let (kept, before) = (saved(&c, &c.key), saved(&c, &other));
 
-    assert!(c.step().contains("todo=1 done=1 "));
+    let line = c.step();
+    assert!(line.contains("todo=1 done=1 "));
+    assert!(line.contains(r#""held_days": 1"#));
     let done = saved(&c, &other);
     assert_ne!(done, before);
 
@@ -172,5 +174,24 @@ fn a_recount_withdrawn_halfway_keeps_each_file_whole_and_resumes_when_asked_agai
     assert_eq!(saved(&c, &other), done);
     assert!(c.generation() > c.live);
     assert_eq!(c.server.marked.len(), 2);
+    c.env.cleanup();
+}
+
+#[test]
+fn a_file_that_waits_says_why_and_spends_no_try() {
+    let mut c = Case::fresh(1);
+    // Choose the file first: a pin that already waits is not chosen at all.
+    c.server.seconds = 300;
+    assert!(c.step().contains("todo=1 "));
+    c.server.seconds = 600;
+    let mut index = read_index(&c.env.state, SOURCE);
+    index.files.get_mut(&c.key).unwrap().waiting = true;
+    checkpoint::write_json(&harvest::index_path(&c.env.state, SOURCE), &index).unwrap();
+    let line = c.step();
+    assert!(line.contains("todo=1 done=0 "));
+    assert!(line.contains("reads=0 posts=0"));
+    assert!(line.contains(r#""held_full_read": 1"#));
+    assert_eq!(c.entry()["tries"], 0);
+    assert!(c.server.marked.is_empty());
     c.env.cleanup();
 }
