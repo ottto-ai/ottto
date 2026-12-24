@@ -540,7 +540,7 @@ fn session_counted_before_a_revert_is_summed_once_compressed() {
     }
 }
 
-/// [regress] [money] The sum got no answer. The next walk sends the same sum
+/// [regress] [money] The sum got no answer. The next walk sends the same bytes
 /// once more, and then is quiet:
 /// - "stopped": the service stopped after it saved the pending sum;
 /// - "shed": the server put the sum off and nothing else was saved;
@@ -562,12 +562,13 @@ fn first_sum_is_sent_again_until_it_has_an_answer() {
         let (mut captured, changed) =
             index.stage_codex_recovery_capture(&committed, &first.snapshots);
         assert!(changed.contains(MAIN), "the sum is pending");
+        let sum = crate::snapshot_sync::codex_transition_cold_batches(&first.snapshots);
         let captured = session.save_reload(&mut captured);
         if case != "stopped" {
             index.generation = captured.generation;
             index.retain_persistence_baseline_from(&captured);
             let (saved, posts) = index.checkpoint_with_captured_posts(&first, &captured, case);
-            assert_eq!(posts.len(), 1, "{case}: offered once");
+            assert_eq!((posts.len(), &posts), (1, &sum), "{case}: offered once");
             assert_eq!(
                 paths.iter().all(|path| {
                     let entry = saved.files.get(&local_index_key(path)).unwrap();
@@ -585,11 +586,7 @@ fn first_sum_is_sent_again_until_it_has_an_answer() {
             assert_eq!((posts.len(), consumed), (0, 0), "the retry is not due");
             continue;
         }
-        assert_eq!((posts.len(), again.snapshots.len()), (1, 1), "{case}");
-        assert_eq!(
-            again.snapshots[0].snapshot_fingerprint, first.snapshots[0].snapshot_fingerprint,
-            "{case}: the same sum"
-        );
+        assert!(posts == sum, "{case}: the same bytes are sent once");
         let (_, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
         assert_eq!(
             (posts.len(), consumed, scan.census_complete),
@@ -650,16 +647,21 @@ fn accepted_first_sum_is_not_repeated_without_its_proof() {
 
 /// [regress] [money] A usage line that cannot be decoded is reported as lost
 /// once, whichever file of the summed session holds it, also when a file without
-/// usage follows. The sum has the rest and is not read again.
+/// usage follows. The sum has the rest and is not read again: its body is, byte
+/// for byte, the body of the same session without that line. Only the fingerprint
+/// of the file on disk is set aside, which names the longer file.
 #[test]
 fn summed_session_reports_a_lost_usage_line_in_every_file() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut without_lost_lines = BTreeMap::new();
     for (lossy, empty_middle) in [
+        (vec![], false),
         (vec![0], false),
         (vec![1], false),
         (vec![0, 1], false),
+        (vec![], true),
         (vec![0], true),
     ] {
         let c = Corpus::new();
@@ -697,6 +699,17 @@ fn summed_session_reports_a_lost_usage_line_in_every_file() {
             ),
             (1, Some(5), lossy.len() as u64, true),
             "a lost line in {lossy:?}, a middle file {empty_middle}"
+        );
+        let mut sent: Value = serde_json::from_slice(&posts[0]).unwrap();
+        let file = sent["snapshots"][0]["source_file_fingerprint"].take();
+        assert!(file.is_string());
+        let clean = without_lost_lines
+            .entry(empty_middle)
+            .or_insert_with(|| sent.to_string());
+        assert_eq!(
+            &sent.to_string(),
+            clean,
+            "the body with a lost line in {lossy:?}, a middle file {empty_middle}"
         );
         let mut index = ScanIndex::load(session.path()).unwrap();
         e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
