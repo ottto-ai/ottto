@@ -816,95 +816,6 @@ fn m1_named_residue_counts() -> SyncCounts {
 const RESIDUE_ADMITTING_HINT: &str =
     r#","census_residue_status_contract":"census_residue_status:v1""#;
 
-fn claude_usage_authority_index(dispositions: &[(&str, usize)]) -> ScanIndex {
-    let quarantine = dispositions
-        .iter()
-        .enumerate()
-        .map(|(family_index, (disposition, member_count))| {
-            let members = (0..*member_count)
-                .map(|member_index| {
-                    (
-                        format!("session-{family_index}-{member_index}"),
-                        serde_json::Value::String(format!(
-                            "{:064x}",
-                            family_index * 100 + member_index + 1
-                        )),
-                    )
-                })
-                .collect::<serde_json::Map<_, _>>();
-            (
-                format!("root-{family_index}"),
-                serde_json::json!({
-                    "contract": "claude_usage_authority_quarantine:v1",
-                    "proven_witness_fingerprint": format!("{:064x}", family_index + 1_000),
-                    "member_source_file_fingerprints": members,
-                    "failed_reconstruction_count": if *disposition == "unproven_terminal" { 4 } else { 1 },
-                    "disposition": disposition,
-                    "retry_after_unix_seconds": 0,
-                }),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
-    let mut serialized = serde_json::to_value(ScanIndex::default()).expect("serialize index");
-    serialized
-        .as_object_mut()
-        .expect("index is an object")
-        .insert(
-            "claude_usage_authority_quarantine".to_string(),
-            serde_json::Value::Object(quarantine),
-        );
-    serde_json::from_value(serialized).expect("deserialize authority quarantine fixture")
-}
-
-fn claude_usage_authority_census_counts(
-    fixture_name: &str,
-    dispositions: &[(&str, usize)],
-) -> SyncCounts {
-    let root = test_dir(fixture_name);
-    std::fs::create_dir_all(&root).expect("create empty Claude scan root");
-    // A RetryPending family is present on disk: a raw-complete census
-    // retires a wholly absent one (path-(a) bridge), so its debt would
-    // no longer withhold anything.
-    for (family_index, (disposition, _)) in dispositions.iter().enumerate() {
-        if *disposition == "retry_pending" {
-            let session = format!("root-{family_index}");
-            std::fs::write(
-                root.join(format!("{session}.jsonl")),
-                format!(
-                    "{{\"timestamp\":\"2026-06-01T09:00:00Z\",\"type\":\"assistant\",\"sessionId\":\"{session}\",\"requestId\":\"req_{session}\",\"message\":{{\"model\":\"claude-haiku-4-5\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":10}}}}}}\n"
-                ),
-            )
-            .expect("write the held family's present member");
-        }
-    }
-    let mut index = claude_usage_authority_index(dispositions);
-    let (mut scan, close) = stored_proof::observe(|| {
-        crate::snapshots::scan_source_roots(
-            SnapshotSource::ClaudeCode,
-            std::slice::from_ref(&root),
-            &mut index,
-            "2026-06-01T10:00:00Z",
-            183,
-        )
-        .expect("scan empty Claude root")
-    });
-    let pending = dispositions
-        .iter()
-        .filter(|(state, _)| *state == "retry_pending")
-        .count();
-    if pending > 0 {
-        assert!(!scan.census_complete);
-        assert_eq!(close["holds"], pending);
-    }
-    if index.account_claude_usage_authority_census_health(&mut scan) {
-        scan.census_complete = false;
-        scan.scan_cap_hit = true;
-    }
-    let counts = SyncCounts::from_scan_result(&scan, 0, 183);
-    let _ = std::fs::remove_dir_all(root);
-    counts
-}
-
 /// A named mutation of the receipt counts, for table-driven vetoes.
 type CountsMutation = (&'static str, fn(&mut SyncCounts));
 
@@ -999,79 +910,79 @@ fn a_settled_residue_census_reports_census_residue_once_the_backend_admits_it() 
     }
 }
 
-#[test]
-#[serial(source_manifests)]
-fn exhausted_claude_authority_is_terminal_residue() {
-    let _source_manifests = SourceManifestTestGuard::new();
-    let exhausted = claude_usage_authority_census_counts(
-        "exhausted-claude-authority-receipt",
-        &[("unproven_terminal", 3)],
-    );
-    assert!(exhausted.census_complete);
-    assert!(!exhausted.scan_cap_hit);
-    assert_eq!(exhausted.ownership_incomplete_file_count, 3);
-    assert_eq!(exhausted.terminal_ownership_incomplete_file_count, 3);
-    assert_eq!(exhausted.zero_snapshot_usage_evidence_count, 0);
-    assert_eq!(exhausted.dropped_usage_record_count, 0);
-
-    let receipt = captured_terminal_receipt_for_source_under_hint(
-        SnapshotSource::ClaudeCode,
-        exhausted,
-        CollectorState::Success,
-        TerminalManifestSource::Withdraw,
-        183,
-        RESIDUE_ADMITTING_HINT,
-    );
-    assert_eq!(receipt["source"], "claude_code");
-    assert_eq!(receipt["last_error_code"], "census_residue");
-    assert_eq!(receipt["consecutive_failures"], 0);
-    assert!(receipt["last_success_at"].is_string());
-    assert_eq!(receipt["last_success_at"], receipt["last_scan_finished_at"]);
-    assert_eq!(
-        receipt["last_terminal_ownership_incomplete_file_count"],
-        receipt["last_ownership_incomplete_file_count"]
-    );
-    assert_eq!(receipt["last_terminal_ownership_incomplete_file_count"], 3);
+fn claude_usage_authority_index(
+    fixture_name: &str,
+    disposition: &str,
+    member_count: usize,
+) -> ScanIndex {
+    let dispositions = [(disposition, member_count)];
+    let quarantine = dispositions
+        .iter()
+        .enumerate()
+        .map(|(family_index, (disposition, member_count))| {
+            let members = (0..*member_count)
+                .map(|member_index| {
+                    (
+                        format!("session-{family_index}-{member_index}"),
+                        serde_json::Value::String(format!(
+                            "{:064x}",
+                            family_index * 100 + member_index + 1
+                        )),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            (
+                format!("root-{family_index}"),
+                serde_json::json!({
+                    "contract": "claude_usage_authority_quarantine:v1",
+                    "proven_witness_fingerprint": format!("{:064x}", family_index + 1_000),
+                    "member_source_file_fingerprints": members,
+                    "failed_reconstruction_count": if *disposition == "unproven_terminal" { 4 } else { 1 },
+                    "disposition": disposition,
+                    "retry_after_unix_seconds": 0,
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let mut serialized = serde_json::to_value(ScanIndex::default()).unwrap();
+    serialized["claude_usage_authority_quarantine"] = serde_json::Value::Object(quarantine);
+    let decoded: ScanIndex = serde_json::from_value(serialized.clone()).unwrap();
+    let clean = serde_json::to_value(ScanIndex::default()).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), clean);
+    let scratch = crate::test_scratch::ScratchDir::new(fixture_name);
+    let path = scratch.join("index.json");
+    let baseline =
+        crate::snapshots::e2_pipeline_scan_fixture::replace_index_for_test(&decoded, &path);
+    crate::snapshots::e2_pipeline_scan_fixture::assert_claude_retirement_for_test(
+        &path,
+        baseline,
+        &[(
+            "refusal.authority",
+            "root-0",
+            &serialized["claude_usage_authority_quarantine"]["root-0"].to_string(),
+        )],
+    )
 }
 
-/// A RetryPending-only authority family has no per-file residue to count,
-/// but it still vetoes census completion. Exercise the complete production
-/// derivation path so that zero disclosed-loss counters can never turn the
-/// pending family into a clean terminal receipt.
 #[test]
 #[serial(source_manifests)]
-fn retry_pending_only_claude_authority_reports_census_status() {
-    let _source_manifests = SourceManifestTestGuard::new();
-    let retry_pending = claude_usage_authority_census_counts(
-        "retry-pending-only-claude-authority-receipt",
-        &[("retry_pending", 1)],
-    );
-    assert!(!retry_pending.census_complete);
-    assert!(retry_pending.scan_cap_hit);
-    assert_eq!(retry_pending.ownership_incomplete_file_count, 0);
-    assert_eq!(retry_pending.terminal_ownership_incomplete_file_count, 0);
-    assert_eq!(retry_pending.zero_snapshot_usage_evidence_count, 0);
-    assert_eq!(retry_pending.dropped_usage_record_count, 0);
+fn retired_terminal_authority_leaves_no_residue() {
+    let index =
+        claude_usage_authority_index("exhausted-claude-authority-receipt", "unproven_terminal", 3);
+    assert_eq!(index.claude_usage_authority_terminal_entity_count(), 0);
+    assert_eq!(index.claude_usage_authority_pending_count(), 0);
+}
 
-    let receipt = captured_terminal_receipt_for_source_under_hint(
-        SnapshotSource::ClaudeCode,
-        retry_pending,
-        CollectorState::Success,
-        TerminalManifestSource::Withdraw,
-        183,
-        RESIDUE_ADMITTING_HINT,
+#[test]
+#[serial(source_manifests)]
+fn retired_retry_record_leaves_no_census_debt() {
+    let index = claude_usage_authority_index(
+        "retry-pending-only-claude-authority-receipt",
+        "retry_pending",
+        1,
     );
-    assert_eq!(receipt["source"], "claude_code");
-    assert_eq!(receipt["last_census_complete"], false);
-    assert_eq!(receipt["last_scan_cap_hit"], true);
-    let code = receipt["last_error_code"]
-        .as_str()
-        .expect("census status code");
-    assert!(
-        matches!(code, "census_blocked" | "census_incomplete"),
-        "{code}"
-    );
-    assert!(receipt["last_success_at"].is_null());
+    assert_eq!(index.claude_usage_authority_terminal_entity_count(), 0);
+    assert_eq!(index.claude_usage_authority_pending_count(), 0);
 }
 
 fn claude_index_with(entries: serde_json::Value) -> ScanIndex {
@@ -1085,7 +996,7 @@ fn claude_index_with(entries: serde_json::Value) -> ScanIndex {
 
 /// An account-deferred hold is retried every generation. It joins the
 /// public ownership-incomplete count but never the settled share, so even
-/// beside settled terminal authority residue the Claude receipt stays an
+/// beside settled terminal residue the Claude receipt stays an
 /// unsettled `parse_error` while the hold persists.
 #[test]
 #[serial(source_manifests)]
@@ -1095,11 +1006,13 @@ fn account_deferred_holds_keep_the_claude_receipt_unsettled() {
         "claude_account_deferred_holds": {"/opaque/deferred.jsonl": "deferred-source"},
     }));
     assert_eq!(held.claude_account_deferred_hold_count(), 1);
-    let counts = claude_usage_authority_census_counts(
-        "account-deferred-hold-receipt",
-        &[("unproven_terminal", 1)],
-    )
-    .with_snapshot_terminal_counts(&held);
+    let residue = SyncCounts {
+        census_complete: true,
+        ownership_incomplete_file_count: 1,
+        terminal_ownership_incomplete_file_count: 1,
+        ..SyncCounts::default()
+    };
+    let counts = residue.with_snapshot_terminal_counts(&held);
     assert!(counts.census_complete);
     assert_eq!(counts.ownership_incomplete_file_count, 2);
     assert_eq!(counts.terminal_ownership_incomplete_file_count, 1);
@@ -1119,11 +1032,7 @@ fn account_deferred_holds_keep_the_claude_receipt_unsettled() {
     assert_eq!(receipt["last_terminal_ownership_incomplete_file_count"], 1);
 
     // Without a hold the same terminal residue settles.
-    let settled = claude_usage_authority_census_counts(
-        "account-deferred-hold-released-receipt",
-        &[("unproven_terminal", 1)],
-    )
-    .with_snapshot_terminal_counts(&ScanIndex::default());
+    let settled = residue.with_snapshot_terminal_counts(&ScanIndex::default());
     assert_eq!(
         settled.ownership_incomplete_file_count,
         settled.terminal_ownership_incomplete_file_count
@@ -1232,36 +1141,29 @@ fn completed_upload_with_local_holds_settles_only_non_progressing_holds() {
     );
 }
 
-/// Path-(a) bridge: RetryPending debt elsewhere settles a page without
-/// local holds as no debt would and keeps only full completion pending; a
-/// second cause beside the debt (a retryable server conflict) still marks
-/// the sweep.
+/// Without local holds, only the retryable conflict keeps this sweep open.
 #[test]
-fn retry_pending_debt_elsewhere_marks_the_sweep_only_with_a_second_cause() {
+fn settled_pages_finish_but_retryable_conflicts_keep_the_sweep_open() {
     let committed = claude_index_with(serde_json::json!({}));
-    let debt_only = LocalHoldSettlement {
+    let no_holds = LocalHoldSettlement {
         held_entity_count: 0,
-        retry_pending_family_count: 1,
         held_fingerprints: BTreeSet::new(),
         account_deferred_fingerprints: BTreeSet::new(),
         progress_blocking: false,
     };
     let progress = test_upload_progress();
-    let completed = settle_completed_upload(committed.clone(), &committed, &progress, &debt_only);
+    let completed = settle_completed_upload(committed.clone(), &committed, &progress, &no_holds);
     assert!(!completed.index.bounded_sweep_had_unsettled_upload());
     assert!(completed
         .index
         .bounded_sweep_unsettled_cause_names()
         .is_empty());
-    assert!(
-        !completed.fully_settled,
-        "the debt keeps completion pending"
-    );
+    assert!(completed.fully_settled);
     let rejected = settle_checkpointed_upload(
         committed.clone(),
         &committed,
         &progress,
-        &debt_only,
+        &no_holds,
         true,
         UnsettledUploadCause::DeferredConflict,
     );
@@ -1270,23 +1172,23 @@ fn retry_pending_debt_elsewhere_marks_the_sweep_only_with_a_second_cause() {
         .index
         .bounded_sweep_unsettled_cause_names()
         .is_empty());
-    assert!(!rejected.fully_settled);
+    assert!(rejected.fully_settled);
     let deferred = settle_checkpointed_upload(
         committed.clone(),
         &committed,
         &progress,
-        &debt_only,
+        &no_holds,
         false,
         UnsettledUploadCause::DeferredConflict,
     );
     assert!(
         deferred.index.bounded_sweep_had_unsettled_upload(),
-        "a retryable server conflict beside the debt still marks the sweep"
+        "a retryable server conflict marks the sweep"
     );
     assert_eq!(
         deferred.index.bounded_sweep_unsettled_cause_names(),
         ["deferred_conflict"],
-        "the second cause names itself; the debt names nothing"
+        "only the conflict is recorded"
     );
     assert!(!deferred.fully_settled);
 }

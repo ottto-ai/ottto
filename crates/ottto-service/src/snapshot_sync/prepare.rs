@@ -22,6 +22,7 @@ use super::scan_request_window_days;
 use super::small_source_upload;
 use super::snapshot_destination_scoped_index_path;
 use super::snapshot_index_path;
+use super::snapshot_source_on;
 use super::snapshot_upload_context_fingerprint;
 use super::snapshot_upload_destination_namespace;
 use super::snapshot_upload_progress_path;
@@ -838,7 +839,7 @@ pub(super) fn prepare_sync_source_inner(
     )?;
     // Standalone/manual one-shot sync has no periodic daemon owner. Preserve
     // its original status upload without restoring the automatic duplicate.
-    if !crate::agent_status_refresh::active() {
+    if !crate::agent_status_refresh::active() && snapshot_source_on(device, support_dir, source) {
         if let Err(error) = upload_agent_status(
             client,
             &relay_token,

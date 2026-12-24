@@ -375,3 +375,28 @@ pub(crate) fn exhaust_progress_generation_for_test(index: &ScanIndex) {
         );
     });
 }
+
+pub(in crate::snapshots) fn assert_retired_claude_row(
+    index: &ScanIndex,
+    kind: &str,
+    member: &str,
+    present: bool,
+) {
+    assert!(catalogue::retired(kind));
+    runtime::with_session_db(index, |db| {
+        let mut tx = db.begin(TxnMode::Read).unwrap();
+        let raw = kind.starts_with("raw_hold.");
+        let row = mapper::key(kind, member, u64::from(!raw)).unwrap();
+        assert_eq!(tx.get(&row).unwrap().is_some(), present, "{row:?}");
+        if let Some(field) = kind.strip_prefix("raw_hold.") {
+            let key = mapper::key("v1_field.repair_provenance", "", 0).unwrap();
+            let header = tx.get(&key).unwrap().unwrap();
+            let metadata: serde_json::Value = mapper::read(&mut tx, &header, None).unwrap();
+            assert_eq!(metadata["entries"][field].get(member).is_some(), present);
+        } else if !present {
+            let root = mapper::key(kind, "", 0).unwrap();
+            let header = tx.get(&root).unwrap().unwrap();
+            assert_eq!(mapper::bytes(&mut tx, &header).unwrap(), b"0", "{root:?}");
+        }
+    });
+}

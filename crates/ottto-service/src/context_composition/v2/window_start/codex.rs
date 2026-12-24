@@ -3,7 +3,7 @@
 use super::super::codex::{agent_message, content_labels, AgentMessage};
 use super::super::decode::{BlockView, CodexPayload, Raw, ToolView};
 use super::super::file::{loaded_name, tool_entries, Source};
-use super::{checked_name, identifier, Group, Key, Kind, Parts, Places};
+use super::{checked_name, identifier, owner_name, Group, Key, Kind, Parts, Places};
 use crate::codex_prelude_footprint::{
     base_instructions, declares_fork, response_item_kind, ResponseItem, BASE_INSTRUCTIONS_KIND,
     HOST_SKILLS_KIND, PROJECT_DOC_SEPARATOR,
@@ -371,7 +371,7 @@ impl Pending {
                     let labels = labels && identifier(raw);
                     match raw.strip_prefix("mcp__") {
                         Some(server) => {
-                            Key::Start(YourSetup, Kind::ServerListed, checked_name(server, labels))
+                            Key::Start(YourSetup, Kind::ServerListed, owner_name(server, labels))
                         }
                         None => Key::Start(FixedFront, Kind::ToolListed, checked_name(raw, labels)),
                     }
@@ -403,7 +403,7 @@ impl Pending {
                     Key::Start(
                         YourSetup,
                         Kind::ServerInstructions,
-                        checked_name(server, labels),
+                        owner_name(server, labels),
                     )
                 } else {
                     SYSTEM

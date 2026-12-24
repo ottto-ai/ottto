@@ -152,6 +152,81 @@ pub(crate) enum CacheChange {
 // Type, replies, missed input tokens, replies with no reported size.
 type CacheRow = (CacheChange, u64, u64, u64);
 
+/// What arrived before a request, ordered as on the wire. A timer has no
+/// proven arrival in either transcript, so its reserved word is never sent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WakeReason {
+    OtherSession,
+    User,
+    BackgroundCommand,
+    Several,
+    #[default]
+    Unknown,
+}
+
+impl WakeReason {
+    fn include(&mut self, more: Self) {
+        if *self == Self::Unknown {
+            *self = more;
+        } else if more != Self::Unknown && more != *self {
+            *self = Self::Several;
+        }
+    }
+}
+
+type WakeRow = (WakeReason, Model, [u64; 5]);
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+enum Previous {
+    #[default]
+    Unseen,
+    Start,
+    At(i64),
+}
+
+/// One file's clock, carried through compaction. Keep the usage time before
+/// the day limit is applied, and arrivals on either side of the reply.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct WakeClock {
+    previous: Previous,
+    at: Option<i64>,
+    current: Option<WakeReason>,
+    queued: WakeReason,
+}
+
+impl WakeClock {
+    fn start(&mut self) {
+        // Another reply began without a charge for the previous one.
+        if self.current.is_some() {
+            self.previous = Previous::Unseen;
+        }
+        self.current = Some(take(&mut self.queued));
+    }
+
+    fn land(&mut self, sums: &mut DaySums, model: &Model, types: InputTypes) {
+        let reason = self.current.take().unwrap_or_default();
+        let at = self.at.take();
+        let previous = std::mem::replace(
+            &mut self.previous,
+            at.map_or(Previous::Unseen, Previous::At),
+        );
+        match (previous, at) {
+            (Previous::Start, Some(_)) => {}
+            (Previous::At(last), Some(now)) => {
+                if now < last {
+                    self.previous = previous;
+                    sums.wake_ups = None;
+                } else if now.saturating_sub(last) > 3_600_000 {
+                    let [read, hour, short, input] = types;
+                    sums.add_wake(reason, model, [1, read, hour, short, input]);
+                }
+            }
+            _ => sums.wake_ups = None,
+        }
+    }
+}
+
 /// What one UTC day was credited with: its own numbers, the rows of each
 /// window (by the window's start, unix milliseconds) and the listed tools
 /// (name, latest definition size, windows that first listed it this day).
@@ -176,6 +251,9 @@ pub(crate) struct DaySums {
     pub(crate) type_rules: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) starts: Vec<StartCuts>,
+    /// None when even one interval could not be measured, including old saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wake_ups: Option<Vec<WakeRow>>,
 }
 
 impl Default for DaySums {
@@ -190,6 +268,7 @@ impl Default for DaySums {
             types: Vec::new(),
             type_rules: TYPE_RULES,
             starts: Vec::new(),
+            wake_ups: Some(Vec::new()),
         }
     }
 }
@@ -246,11 +325,8 @@ impl DaySums {
         self.head != [0; 9] || !self.windows.is_empty() || !self.tools.is_empty()
     }
 
-    pub(crate) fn cache_only(&self) -> bool {
-        !self.cache.is_empty()
-            && !self.has_ordinary_counts()
-            && self.types.is_empty()
-            && self.starts.is_empty()
+    pub(crate) fn extras_only(&self) -> bool {
+        !self.has_ordinary_counts() && self.types.is_empty() && self.starts.is_empty()
     }
 
     /// Every request credited here was counted by type under today's rules.
@@ -258,10 +334,35 @@ impl DaySums {
         self.type_rules == TYPE_RULES
     }
 
+    /// Whether the day goes out with its tokens by type. When every request
+    /// was measured and still no token of any type was credited, nothing was
+    /// measured: a zero would read as a count, so the day goes out without types.
+    pub(crate) fn sends_types(&self) -> bool {
+        let nothing_credited = self.head[REQUESTS] > 0
+            && self.head[UNMEASURED] == 0
+            && (self.types.iter()).all(|(_, rows)| rows.iter().all(|row| row.2 == [0; 5]));
+        self.counted_by_type() && !nothing_credited
+    }
+
     fn start_cut(&mut self, window: i64, model: &Model, cuts: [u64; 4], requests: u64) {
         let found = |s: &StartCuts| s.0 == window && s.1 == *model && s.2 == cuts;
         let new = || (window, model.clone(), cuts, 0);
         bump(&mut slot(&mut self.starts, found, new).3, requests);
+    }
+
+    fn add_wake(&mut self, reason: WakeReason, model: &Model, counts: [u64; 5]) {
+        let Some(rows) = &mut self.wake_ups else {
+            return;
+        };
+        let i = rows
+            .binary_search_by(|row| (row.0, &row.1).cmp(&(reason, model)))
+            .unwrap_or_else(|i| {
+                rows.insert(i, (reason, model.clone(), [0; 5]));
+                i
+            });
+        for (sum, count) in rows[i].2.iter_mut().zip(counts) {
+            bump(sum, count);
+        }
     }
 
     fn add_cache(&mut self, (kind, replies, tokens, missing): CacheRow) {
@@ -301,6 +402,9 @@ impl DaySums {
             for (_, model, _) in rows {
                 hidden(model);
             }
+        }
+        for (_, model, _) in self.wake_ups.iter_mut().flatten() {
+            hidden(model);
         }
         for (_, model, ..) in &mut self.starts {
             hidden(model);
@@ -349,6 +453,13 @@ impl DaySums {
         sizes_add: bool,
     ) {
         self.cache_counted &= more.cache_counted;
+        if let Some(rows) = &more.wake_ups {
+            for (reason, model, counts) in rows {
+                self.add_wake(*reason, model, *counts);
+            }
+        } else {
+            self.wake_ups = None;
+        }
         // Days counted under two rule numbers are counted under neither.
         if self.type_rules != more.type_rules {
             self.type_rules = 0;
@@ -403,7 +514,7 @@ impl DaySums {
     /// Join the projected lists in wire order. A reply can have only output,
     /// and a call can have no charged tokens. Both belong to their own window.
     pub(crate) fn column_rows(&self) -> Vec<WireRow<'_>> {
-        if !self.counted_by_type() {
+        if !self.sends_types() {
             return self.ordinary_rows(RowEnd::Images);
         }
         let mut rows: BTreeMap<_, (&Cells, &TypeCells)> = BTreeMap::new();
@@ -432,6 +543,13 @@ impl DaySums {
 
     pub(crate) fn heap_bytes(&self) -> usize {
         self.cache.capacity() * size_of::<CacheRow>()
+            + self.wake_ups.as_ref().map_or(0, |rows| {
+                rows.capacity() * size_of::<WakeRow>()
+                    + rows
+                        .iter()
+                        .map(|r| r.1.as_deref().map_or(0, str::len))
+                        .sum::<usize>()
+            })
             + rows_heap(&self.windows)
             + rows_heap(&self.types)
             + self.starts.capacity() * size_of::<StartCuts>()
@@ -700,6 +818,7 @@ pub(crate) struct Window {
     type_rules: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     charge: Option<Charge>,
+    wake: WakeClock,
     /// Only a charged measurement with a matching baseline extends the order.
     #[serde(skip)]
     in_step: bool,
@@ -717,6 +836,35 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 impl Window {
+    /// Only a new file has a known beginning. A restored window missing
+    /// its clock or one reopened after skipped bytes starts unobserved.
+    pub(crate) fn file_start() -> Self {
+        Self {
+            wake: WakeClock {
+                previous: Previous::Start,
+                ..WakeClock::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn arrived(&mut self, reason: WakeReason) {
+        self.wake.queued.include(reason);
+    }
+
+    /// A repeated request did not consume any of the arrivals.
+    pub(crate) fn repeated(&mut self) {
+        if self.charge.is_none()
+            && let Some(reason) = self.wake.current.take()
+        {
+            self.arrived(reason);
+        }
+    }
+
+    pub(crate) fn lost_interval(&mut self) {
+        self.wake = WakeClock::default();
+    }
+
     pub(crate) fn cache_change(&mut self, kind: CacheChange, tokens: Option<u64>) {
         // A copied or synthetic predecessor can suppress the first owned
         // request start. Its diagnostic still belongs to this line's day.
@@ -770,6 +918,7 @@ impl Window {
     /// request's model; a line with no time uses the latest time seen.
     pub(crate) fn reply_starts(&mut self, ts_ms: Option<i64>, model: Option<&str>) {
         self.land();
+        self.wake.start();
         self.may_repeat = false;
         let output = self.output.take();
         let thinking = self.thinking.take();
@@ -877,6 +1026,7 @@ impl Window {
             self.order = Order::default();
             self.type_rules = 0;
             self.charge = None;
+            self.lost_interval();
             for day in &mut self.out {
                 day.type_rules = 0;
             }
@@ -893,6 +1043,10 @@ impl Window {
         }
         if bill.is_some() {
             self.land();
+            // Two distinct request keys can share one ordinary reply.
+            if self.wake.current.is_none() {
+                self.wake.start();
+            }
         }
         self.output = self.output.max(usage.output);
         self.thinking = self.thinking.max(usage.thinking);
@@ -936,6 +1090,7 @@ impl Window {
     pub(crate) fn recharged(&mut self, charge: Charge) {
         self.disown_types();
         let Some(old) = self.charge.take() else {
+            self.repeated();
             return;
         };
         let time = match (old.at, charge.at) {
@@ -947,10 +1102,13 @@ impl Window {
             self.keep_charge(charge);
         } else if time != Ordering::Greater && old.covers(&charge) {
             self.charge = Some(old);
+        } else {
+            self.lost_interval();
         }
     }
 
     fn keep_charge(&mut self, mut charge: Charge) {
+        self.wake.at = charge.at;
         // A cold checkpoint settles without another read to set day_limit.
         // Keep the original day cap across that restore.
         if let Some(limit) = self.day_limit {
@@ -1006,6 +1164,8 @@ impl Window {
         if !self.typed() {
             return;
         }
+        self.wake
+            .land(day_sums(&mut self.out, day), &self.model, charge.types);
         if day != self.day {
             self.credit_types(self.day);
         }
@@ -1427,6 +1587,8 @@ impl Window {
     pub(crate) fn compacted(&mut self, input: Option<u64>, ts_ms: Option<i64>) {
         if input.is_some() {
             self.reply_starts(ts_ms, None);
+            // The size probe is not a new request.
+            self.repeated();
             self.measured(Usage {
                 input,
                 ..Usage::default()
@@ -1444,6 +1606,7 @@ impl Window {
             model: self.model.take(),
             day_limit: self.day_limit,
             out: take(&mut self.out),
+            wake: take(&mut self.wake),
             ..Self::default()
         };
     }
@@ -1469,9 +1632,9 @@ impl Window {
         }
     }
 
-    /// Keep a diagnostic without an uploadable day until a request supplies it.
-    pub(crate) fn defer_cache(&mut self, sums: &DaySums) {
-        debug_assert!(sums.cache_only());
+    /// Keep extra counts without an uploadable day until a request supplies it.
+    pub(crate) fn defer_extras(&mut self, sums: &DaySums) {
+        debug_assert!(sums.extras_only());
         day_sums(&mut self.out, sums.day).merge(sums);
     }
 

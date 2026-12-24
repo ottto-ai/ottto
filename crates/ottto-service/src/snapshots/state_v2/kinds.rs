@@ -4,6 +4,8 @@ use super::*;
 use anyhow::{bail, ensure, Context};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const RETIRED_DIGEST: [u8; 32] = [0; 32];
+
 #[derive(Default)]
 pub(super) struct KindCx {
     pub(super) binding: Option<super::super::scan_index_persistence::Binding>,
@@ -28,6 +30,8 @@ pub(super) struct KindCx {
     /// Rows of retired kinds this hydrate found, by key only: their values are
     /// never read. The baseline names them, so the next save removes them.
     pub(super) retired: BTreeSet<RowKey>,
+    /// Empty values we must write even though they match the logical default.
+    pub(super) missing_compatibility_roots: BTreeSet<RowKey>,
     valid: bool,
 }
 
@@ -90,6 +94,7 @@ pub(super) fn baseline(index: &ScanIndex, cx: &mut KindCx) -> Result<Baseline> {
     stored.retain(|key, _| match key {
         RowKey::Record { kind, .. } => {
             catalogue::introduced(kind.name()).is_ok_and(|v| v <= cx.layout)
+                && !cx.missing_compatibility_roots.contains(key)
         }
         RowKey::Meta(name) => match name.as_str() {
             "catalogue_layout" => cx.layout_recorded && cx.layout == catalogue::LAYOUT,
@@ -98,13 +103,13 @@ pub(super) fn baseline(index: &ScanIndex, cx: &mut KindCx) -> Result<Baseline> {
         },
         _ => true,
     });
-    // Nothing enumerates a retired kind, so the next save's `finish` removes
-    // these rows (releasing their shared sets) in its own transaction. Their
-    // digest is never compared. A failed save leaves them for the next hydrate.
+    // The next save removes retired rows and releases their shared sets.
+    // A nonempty compatibility root is replaced by its exact empty value.
+    // A failed save leaves the old rows for the next hydrate.
     stored.extend(
         std::mem::take(&mut cx.retired)
             .into_iter()
-            .map(|key| (key, [0; 32])),
+            .map(|key| (key, RETIRED_DIGEST)),
     );
     Ok(Baseline {
         generation: index.generation,
@@ -221,7 +226,8 @@ pub(super) fn hydrate_txn(
                 )?);
                 break;
             }
-            if catalogue::retired(kind.name()) && !kinds_misc::empty_counting_root(tx, header)? {
+            if catalogue::retired(kind.name()) && !kinds_misc::empty_compatibility_root(tx, header)?
+            {
                 retired.insert(header.key.clone());
             }
         }

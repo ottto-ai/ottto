@@ -522,6 +522,17 @@ registered folder when the server requests it. Delivery metadata includes
 capture time, contract and software versions, generation, starting byte offset,
 revision, piece numbers and whether names were withheld.
 
+For Claude Code and Codex, `wake_ups` gives daily counts of requests that
+came more than an hour after the previous counted request in the same
+session file, and their input tokens by type. It groups them by checked
+model ID and by what arrived before the request: a message marked as sent by
+the user (`user`), a message from another session (`other_session`), a
+notice that a background command ended (`background_command`), more than one
+of these (`several`), or none that could be shown (`unknown`). `scheduled`
+is reserved and is not sent. Codex uses only `unknown`. These totals include
+no request times, no message or command text, and nothing that identifies
+the other session, the message or the task.
+
 For Claude Code, daily counts can include cache change types, reply counts
 and reported missed input tokens, with each reply counted once per file by
 the same reply key that usage counting uses. If the first qualifying reason
@@ -1011,7 +1022,11 @@ footprint uploads treat the account as one that brought its history, and so does
 the daily context upload for a folder it had not yet looked at under the start.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
-collects again only after your account saves it.
+collects again only after your account saves it. The context, footprint, MCP
+inventory and app status uploads read the pause again right before each request:
+one already on its way finishes, and the rest is not sent. After Resume
+their next pass sends what is due then, as it is then. The context upload's
+report on its own run is dropped if the app is paused before it goes.
 
 **Forget installation** clears the installation identity and credentials, and
 deletes the fingerprints of MCP tool-name lists; all other collected local data

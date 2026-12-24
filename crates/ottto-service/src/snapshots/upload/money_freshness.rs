@@ -12,26 +12,13 @@ pub(in crate::snapshots) const ALARM_AFTER: u64 = 6 * 60 * 60;
 /// is durable: only a restart mid-walk loses the pages already walked.
 #[derive(Debug)]
 pub(in crate::snapshots) struct WalkFold {
-    authority_terminal_files: u64,
-    authority_terminal_oldest_age_s: u64,
     pub(in crate::snapshots) debt: Walk,
 }
 impl WalkFold {
-    pub(in crate::snapshots) const EMPTY: Self = Self {
-        authority_terminal_files: 0,
-        authority_terminal_oldest_age_s: 0,
-        debt: Walk::EMPTY,
-    };
+    pub(in crate::snapshots) const EMPTY: Self = Self { debt: Walk::EMPTY };
 
     pub(in crate::snapshots) fn resume(source: SnapshotSource) -> Self {
         with_walks(|walks| std::mem::replace(&mut walks.folds[source.slot()], Self::EMPTY))
-    }
-
-    /// An authority-terminal file with debt has real unuploaded growth that no
-    /// read can reach, so it carries its own label too.
-    pub(in crate::snapshots) fn authority_terminal_file(&mut self, age_s: u64) {
-        self.authority_terminal_files += 1;
-        self.authority_terminal_oldest_age_s = self.authority_terminal_oldest_age_s.max(age_s);
     }
 
     /// `debt`: the walk's aggregate, `None` for a graph with no Tail store.
@@ -49,7 +36,7 @@ impl WalkFold {
                 walks.backlog_ran[source.slot()] = false;
                 walks.roster[source.slot()] = roster;
             });
-            emit(source, &self, "walk", debt.as_ref());
+            emit(source, "walk", debt.as_ref());
         } else {
             with_walks(|walks| walks.folds[source.slot()] = self);
         }
@@ -171,20 +158,18 @@ pub(in crate::snapshots) fn restart_for_test() {
     with_walks(|walks| *walks = NO_WALKS);
 }
 
-/// Unknown debt alarms: it never reads as fresh. So does any authority-terminal
-/// file, at any age, until its debt settles.
-fn emit(source: SnapshotSource, fold: &WalkFold, basis: &'static str, debt: Option<&Report>) {
+/// Unknown debt alarms: it never reads as fresh.
+fn emit(source: SnapshotSource, basis: &'static str, debt: Option<&Report>) {
     let now_ms = crate::snapshots::sampled_scan::now_seconds().saturating_mul(1000);
     crate::local_resource_diagnostics::traversal_point(
         "freshness_alarm",
         source.api_slug(),
         &serde_json::json!({
-            "authority_terminal_files": fold.authority_terminal_files,
-            "authority_terminal_oldest_age_s": fold.authority_terminal_oldest_age_s,
+            "authority_terminal_files": 0,
+            "authority_terminal_oldest_age_s": 0,
             "basis": basis,
             "debt": debt.map_or(serde_json::Value::Null, |debt| debt.fields(now_ms)),
-            "alarm": fold.authority_terminal_files > 0
-                || debt.map_or(true, |debt| debt.alarm(now_ms)),
+            "alarm": debt.map_or(true, |debt| debt.alarm(now_ms)),
         }),
     );
 }
@@ -193,7 +178,7 @@ fn emit(source: SnapshotSource, fold: &WalkFold, basis: &'static str, debt: Opti
 /// walk aggregate, re-aged now; with none yet it is unknown, never fresh.
 pub(crate) fn report_failed_pass(source: SnapshotSource) {
     let debt = with_walks(|walks| walks.last[source.slot()]).unwrap_or(Report::UNAVAILABLE);
-    emit(source, &WalkFold::EMPTY, "last_walk", Some(&debt));
+    emit(source, "last_walk", Some(&debt));
 }
 
 #[cfg(test)]

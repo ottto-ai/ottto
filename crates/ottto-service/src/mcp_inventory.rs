@@ -1116,6 +1116,11 @@ fn harvest_source(
 
     let payload =
         serde_json::to_value(&inventory).map_err(|error| anyhow!("encode inventory: {error}"))?;
+    // Building it can take a minute. Paused since: nothing is sent or recorded,
+    // so the first harvest after Resume sends it.
+    if !crate::snapshot_sync::snapshot_source_on(device, support_dir, source) {
+        return Ok(());
+    }
     client.upload_mcp_inventory(&relay_token, &payload)?;
 
     write_cache(
@@ -2447,6 +2452,41 @@ done
         assert!(error.is::<crate::snapshot_client::UploadRefused>());
         assert_eq!(inventory_post_count(&captured.lock().unwrap()), 1);
         assert!(!cache_path(&support_dir, SnapshotSource::ClaudeCode).exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    /// [regress] The pause was read only when a harvest began, so an inventory
+    /// built meanwhile still went out. It now is not sent or recorded, and the
+    /// first harvest after Resume sends it.
+    #[test]
+    fn a_pause_during_a_harvest_holds_the_inventory_until_resume() {
+        use std::sync::{Arc, Mutex};
+        let (home, support_dir) = mock_cc_home("harvest-pause");
+        // Paused harvest: token + hint. After Resume: hint + inventory.
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let support = support_dir.clone();
+        let pause: OnHint = Box::new(move |hint| {
+            if hint == 1 {
+                crate::snapshot_sync::disable_snapshot_source(&support, SnapshotSource::ClaudeCode)
+                    .unwrap();
+            }
+        });
+        let (base, server) = mock_backend_with(captured.clone(), 4, HintMode::Enabled, Some(pause));
+        let client = SnapshotApiClient::new(base.clone());
+        let device = cc_device("device_test");
+        let cache = cache_path(&support_dir, SnapshotSource::ClaudeCode);
+
+        run_harvest(&client, &device, &base, &home, &support_dir).expect("paused harvest");
+        assert_eq!(inventory_post_count(&captured.lock().unwrap()), 0);
+        assert!(!cache.exists());
+
+        crate::snapshot_sync::reconnect_snapshot_source(&support_dir, SnapshotSource::ClaudeCode)
+            .unwrap();
+        crate::snapshot_sync::resume_reconnected_sources(&support_dir);
+        run_harvest(&client, &device, &base, &home, &support_dir).expect("resumed harvest");
+        server.join().expect("server thread");
+        assert_eq!(inventory_post_count(&captured.lock().unwrap()), 1);
+        assert!(cache.exists());
         fs::remove_dir_all(home).unwrap();
     }
 

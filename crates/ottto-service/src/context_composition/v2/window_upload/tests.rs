@@ -31,6 +31,20 @@ fn hint(name: &str, day: i64) -> Hint {
     }
 }
 
+pub(in crate::context_composition::v2) fn typed_hint(at: OffsetDateTime) -> FetchedHint {
+    Hint {
+        at: at.unix_timestamp_nanos() as i64,
+        token_types: true,
+        labels_on_since: Some(1),
+        ..hint("a", 0)
+    }
+    .into()
+}
+
+pub(in crate::context_composition::v2) fn decode_columns(body: &Value) -> Value {
+    columns::tests::decode(body)
+}
+
 impl Gate {
     fn observe(&mut self, h: Hint, now: i64) {
         self.update(h.into(), ClockSample::Known(now), now);
@@ -1352,6 +1366,9 @@ type Pause = (u32, Box<dyn FnOnce()>);
 
 thread_local! {
     static LOGOUT: Cell<bool> = const { Cell::new(false) };
+    // A post is built and next waits for its turn.
+    static WAITING: Cell<bool> = const { Cell::new(false) };
+    static BEFORE_SETTLEMENT: Cell<Option<fn(&mut Gate)>> = const { Cell::new(None) };
     static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
 }
 
@@ -1365,7 +1382,17 @@ pub(super) fn before_transport(attempt: u32) {
     }
 }
 
+pub(super) fn before_settlement_publish(run: &Run) {
+    if let Some(change) = BEFORE_SETTLEMENT.take() {
+        let path = install_path(&run.state_dir, SOURCE.label());
+        let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
+        change(&mut saved.gate);
+        write_json(&path, &saved).unwrap();
+    }
+}
+
 pub(super) fn body_prepared(run: &Run) {
+    WAITING.set(true);
     if LOGOUT.replace(false) {
         let (ack, _) = receipts(run, SOURCE, SCOPE);
         assert!(ack.windows.is_empty());
@@ -1396,6 +1423,10 @@ struct Relay {
     compositions: Vec<Value>,
     status: u16,
     fail_after: Option<usize>,
+    /// The app is paused once this many posts went out, while the next one
+    /// waits for its turn.
+    pause_after: Option<usize>,
+    paused: Cell<bool>,
     interrupt_first: bool,
     finished: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -1404,6 +1435,19 @@ impl Uploader for Relay {
     fn names_account(&self) -> Option<String> {
         Some("a".into())
     }
+
+    fn source_on(&self) -> bool {
+        !self.paused.get()
+    }
+
+    // First read after `body_prepared` once the sender holds its turn.
+    fn binding_current(&self, _destination: &str) -> bool {
+        if WAITING.take() && self.pause_after.is_some_and(|n| self.bodies.len() >= n) {
+            self.paused.set(true);
+        }
+        true
+    }
+
     fn window_hint(&mut self) -> Result<FetchedHint> {
         Ok(self.live.clone().map(FetchedHint::from).unwrap_or_default())
     }
@@ -1464,7 +1508,7 @@ impl Uploader for Relay {
             token_types::check_large_body(body);
         }
         self.last_body = body.to_vec();
-        let result = post(&client, "synthetic-relay", body);
+        let result = post(&client, "synthetic-relay", body, &|| true);
         self.bodies.push(server.join().unwrap());
         if let Some(done) = self.finished.take() {
             done.send(()).unwrap();
@@ -1518,6 +1562,8 @@ impl Example {
             compositions: Vec::new(),
             status: 200,
             fail_after: None,
+            pause_after: None,
+            paused: Cell::new(false),
             interrupt_first: false,
             finished: None,
         };
@@ -1587,7 +1633,15 @@ impl Example {
             stats.record_ack(result.ack);
         }
         let (index, handed) = (&mut self.index, &mut self.handed);
-        send(&run, SOURCE, index, &mut target, handed, &mut stats);
+        send(
+            &run,
+            SOURCE,
+            index,
+            &|_| false,
+            &mut target,
+            handed,
+            &mut stats,
+        );
         (stats, target.details_enabled)
     }
 
@@ -2421,6 +2475,72 @@ fn older_hint_holds_future_days_through_real_upload() {
     e.relay.live = Some(hint("a", 13));
     e.pass(true);
     assert_eq!(e.relay.bodies[1]["units"][0]["day"], "1970-01-14");
+}
+
+/// [regress] The app is paused between two posts of a pass: the second is not
+/// sent and not counted as sent, the day already answered keeps its receipt,
+/// and the pass after Resume sends the rest whole.
+#[test]
+fn a_pause_between_two_posts_keeps_the_rest_owed() {
+    let mut e = Example::new(|r| {
+        let day = DaySums {
+            day: 11,
+            ..rows(11000, 56)
+        };
+        r.units.insert(11, (7, day));
+    });
+    e.relay.pause_after = Some(0);
+    let stats = e.run(false);
+    assert!(e.relay.bodies.is_empty());
+    assert_eq!(stats.windows["paused"], 1);
+    assert!(!stats.windows.contains_key("units"));
+
+    e.relay.paused.set(false);
+    e.relay.pause_after = Some(1);
+    let stats = e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
+    assert_eq!(stats.windows["paused"], 1);
+    let first = e.relay.bodies[0]["units"].as_array().unwrap().clone();
+    assert_eq!(stats.windows["pieces"], first.len());
+    assert_eq!(first[0]["day"], "1970-01-11");
+    let answered = |e: &Example| e.ack().windows.values().filter(|r| r.answered).count();
+    assert_eq!(answered(&e), 1);
+    assert!(e.index.owed_windows.contains(SCOPE));
+
+    // Still paused: nothing at all.
+    assert_eq!(e.run(false).windows["paused"], 1);
+    assert_eq!(e.relay.bodies.len(), 1);
+
+    e.relay.paused.set(false);
+    e.relay.pause_after = None;
+    e.run(false);
+    let rest: Vec<_> = e.relay.bodies[1..]
+        .iter()
+        .flat_map(|body| body["units"].as_array().unwrap())
+        .collect();
+    assert!(rest.len() > 1);
+    assert_eq!(rest[0]["pieces"], rest.len());
+    for (i, piece) in rest.iter().enumerate() {
+        assert_eq!(piece["day"], "1970-01-12");
+        assert_eq!(piece["piece"], i);
+    }
+    assert_eq!(answered(&e), 2);
+    assert!(!e.index.owed_windows.contains(SCOPE));
+}
+
+/// [regress] A lost connection is tried again, but not once the app is paused.
+#[test]
+fn a_paused_post_is_not_tried_again() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        drop(listener.accept().unwrap());
+        listener
+    });
+    assert!(post(&client, "synthetic-relay", b"{}", &|| false).is_err());
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 #[test]

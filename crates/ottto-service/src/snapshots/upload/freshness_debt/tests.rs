@@ -673,28 +673,6 @@ fn growth_claim_wait_stays_owed_until_exact_ack() {
     f.close();
 }
 
-/// [behaviour] An authority-terminal file with debt alarms under its own label,
-/// at any age, until its own exact ACK settles the debt.
-#[test]
-fn authority_terminal_debt_has_its_own_label_until_settled() {
-    let mut f = Fixture::new(Source::Claude, "g7-authority-terminal");
-    let held = f.file("family.jsonl", 6);
-    age(&held, 7 * 24 * HOUR);
-    f.index.files.insert(local_index_key(&held), entry(&held));
-    f.index
-        .insert_unproven_terminal_claude_authority_for_test("family", &"1".repeat(64));
-    let row = f.walk();
-    assert_eq!(row["authority_terminal_files"], 1);
-    assert!(row["authority_terminal_oldest_age_s"].as_u64().unwrap() > 6 * 24 * HOUR);
-    assert_eq!(row["alarm"], true);
-    f.save();
-    accept(f.source, &mut f.index, &held);
-    let row = f.walk();
-    assert_eq!(row["authority_terminal_files"], 0);
-    assert_eq!(row["debt"]["outstanding_files"], 0);
-    f.close();
-}
-
 /// [behaviour] The telemetry roster exists only for a complete walk begun in this
 /// process with no walk issue (symlink, unreadable, too wide, disappeared, or
 /// no Tail route).

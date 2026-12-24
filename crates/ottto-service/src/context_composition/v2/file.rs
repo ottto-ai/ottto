@@ -64,6 +64,10 @@ pub(super) struct LineStats {
     pub(super) cache_ignored_late_numbers: usize,
     #[cfg_attr(test, serde(skip))]
     pub(super) replies_before_birth: usize,
+    /// Claude reply lines dated before their file was created (beyond the
+    /// slack `replies_before_birth` covers): read as copies. Counted only.
+    #[cfg_attr(test, serde(skip))]
+    pub(super) reply_lines_older_than_file: usize,
     #[cfg_attr(test, serde(skip))]
     pub(super) history_lines_skipped: usize,
 }
@@ -297,11 +301,25 @@ impl LineSink<'_> {
             || (self.day_known(day, ts) && call.is_some_and(|call| call.day == Some(day)))
     }
 
+    pub(super) fn bad_line(&mut self, state: &mut ParseState) {
+        self.stats.bad_lines += 1;
+        if let Some(w) = self.counter(state, false) {
+            w.lost_interval();
+        }
+    }
+
     // Filter before either daily totals or session days consume this line.
-    pub(super) fn before_import(&mut self, at: Option<time::OffsetDateTime>) -> bool {
+    pub(super) fn before_import(
+        &mut self,
+        state: &mut ParseState,
+        at: Option<time::OffsetDateTime>,
+    ) -> bool {
         if let (Some(since), Some(at)) = (self.history_cutoff, at)
             && (at.unix_timestamp(), at.nanosecond()) < since
         {
+            if let Some(w) = self.counter(state, false) {
+                w.lost_interval();
+            }
             self.stats.history_lines_skipped += 1;
             return true;
         }

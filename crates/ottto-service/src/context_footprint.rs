@@ -25,7 +25,8 @@ pub(crate) use memory_inventory::{
     checked_home_label, end_passes as end_memory_inventory_passes,
     erase_record as erase_memory_inventory_record,
     fence_for_uninstall as fence_memory_inventory_for_uninstall,
-    forget_root as forget_memory_inventory_root, open_regular, sha256_hex_shape, volume_is_local,
+    forget_root as forget_memory_inventory_root, open_regular, plain_text, sha256_hex_shape,
+    volume_is_local,
 };
 pub(crate) use pass_account::{utc_day_of_unix, PassAccount, UtcDay};
 
@@ -677,7 +678,7 @@ fn harvest_recent_workspaces(
                 match upload_if_changed(
                     client,
                     mint_relay_token,
-                    &|| account.still_signed_in(),
+                    &|| account.may_send(support_dir, SnapshotSource::ClaudeCode),
                     support_dir,
                     identity,
                     &mut request,
@@ -2223,12 +2224,12 @@ struct FootprintCacheEntry {
     posted_at: String,
 }
 
-/// `still_signed_in` is read after the token is made, right before the send:
+/// `may_send` is read after the token is made, right before the send:
 /// false sends nothing and records no upload.
 pub(crate) fn upload_if_changed(
     client: &SnapshotApiClient,
     mint_relay_token: &dyn Fn() -> Result<String>,
-    still_signed_in: &dyn Fn() -> bool,
+    may_send: &dyn Fn() -> bool,
     support_dir: &Path,
     identity: &str,
     request: &mut ContextFootprintIngestRequest,
@@ -2249,7 +2250,7 @@ pub(crate) fn upload_if_changed(
     let payload = serde_json::to_value(request)
         .map_err(|error| anyhow!("encode context footprint: {error}"))?;
     let relay_token = mint_relay_token()?;
-    if !still_signed_in() {
+    if !may_send() {
         return Ok(false);
     }
     client.upload_context_footprint(&relay_token, &payload)?;
