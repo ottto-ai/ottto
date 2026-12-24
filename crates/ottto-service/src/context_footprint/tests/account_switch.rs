@@ -348,6 +348,25 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
 /// A folder is left out only when no transcript dates it on a day the
 /// account takes. One that an old transcript and a new one both name goes,
 /// and is not counted as left; one that two old transcripts name counts once.
+/// [behaviour] The whole history is a known person's whose sign-in brought
+/// it. A state file that is gone says neither.
+#[test]
+#[serial_test::serial]
+fn the_whole_history_needs_a_sign_in_that_brought_it() {
+    let mac = Mac::new("whole-history");
+    let device = mac.sign_in("a", None);
+    assert!(mac.pass(&device).takes_whole_history());
+    let device = mac.sign_in("b", Some(mac.noon(-4)));
+    assert!(!mac.pass(&device).takes_whole_history());
+    fs::remove_file(crate::backfill::backfill_state_path(&mac.support)).unwrap();
+    assert!(!mac.pass(&device).takes_whole_history());
+    // No account file: nobody is known to be signed in.
+    let device = mac.sign_in("c", None);
+    assert!(mac.pass(&device).takes_whole_history());
+    fs::remove_file(mac.support.join("account.json")).unwrap();
+    assert!(!mac.pass(&device).takes_whole_history());
+}
+
 #[test]
 #[serial_test::serial]
 fn a_folder_several_transcripts_name_is_taken_or_left_once() {

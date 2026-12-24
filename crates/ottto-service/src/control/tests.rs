@@ -1686,7 +1686,7 @@ fn lock_backend_test_env() -> std::sync::MutexGuard<'static, ()> {
 fn manual_agent_status_upload_dispatch_returns_without_network_wait() {
     let started = Instant::now();
 
-    upload_agent_status_snapshots_in_background(Vec::new());
+    upload_agent_status_snapshots_in_background(Vec::new(), None);
 
     assert!(
         started.elapsed() < Duration::from_secs(1),
@@ -8860,10 +8860,15 @@ fn memory_inventory_waits_out_an_identity_change() {
         crate::context_footprint::memory_inventory_may_run(&account, &device, &support)
     };
     assert!(may_run());
+    let before = crate::account_nicknames::account_epoch();
+    assert!(before.is_some());
     let reservation = reserve_identity_mutation().unwrap();
     assert!(!may_run());
+    assert_eq!(crate::account_nicknames::account_epoch(), None);
     drop(reservation);
     assert!(may_run());
+    // A change that ended leaves another count, even back on the same account.
+    assert!(crate::account_nicknames::account_epoch() > before);
     // A logout that reserves while the device file and source markers are
     // read: the reservation is checked after them.
     let mut reserved = None;
