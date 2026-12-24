@@ -271,6 +271,49 @@ fn same_key_keeps_its_window_and_model_and_omits_all_zero_rows() {
     );
 }
 
+#[test]
+fn a_day_whose_measured_requests_credited_no_tokens_goes_out_without_types() {
+    let width = |sums: &DaySums| json!(sums.column_rows())[0].as_array().unwrap().len();
+    let mut sums = rows(1, 1);
+    let key = sums.windows[0].1[0].0.clone();
+    // Two requests, both measured, and no token of any type credited.
+    sums.head[0] = 2;
+    assert!(sums.counted_by_type());
+    assert_eq!(width(&sums), 17);
+    // A row of zeros is still nothing credited.
+    sums.types = vec![(1000, vec![(key.clone(), None, [0; 5])])];
+    assert_eq!(width(&sums), 17);
+    // An unmeasured request explains the zeros, and so does a day without requests.
+    sums.head[1] = 1;
+    assert_eq!(width(&sums), 22);
+    sums.head = [0; 9];
+    assert_eq!(width(&sums), 22);
+    // One credited token keeps the types.
+    sums.head[0] = 2;
+    sums.types = vec![(1000, vec![(key, None, [0, 0, 0, 0, 1])])];
+    assert_eq!(width(&sums), 22);
+}
+
+#[test]
+fn a_day_sent_without_types_carries_no_start_table() {
+    let (_, state) = counted();
+    let receipt = Receipt {
+        by_column: true,
+        ..Default::default()
+    };
+    let start = |sums: &DaySums| {
+        let (_, mut pieces) = receipt
+            .pieces(&state.counts[0], sums, KEY, &info())
+            .unwrap();
+        pieces.next().unwrap().envelope.get("start_parts").cloned()
+    };
+    let mut sums = rows(1, 1);
+    assert_eq!(start(&sums), Some(json!([0])));
+    // Measured requests and no credited token: no types, so no start table.
+    sums.head[0] = 2;
+    assert_eq!(start(&sums), None);
+}
+
 fn charge_prompt(w: &mut Window, types: [u64; 4], output: u64) {
     w.measured_with_charge(
         crate::context_counter::Usage {

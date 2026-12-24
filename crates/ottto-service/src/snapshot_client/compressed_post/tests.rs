@@ -13,7 +13,7 @@ use std::time::Duration;
 const TOKEN: &str = "synthetic-relay";
 const STATUS: &str = "agent-session-snapshots/status";
 
-fn exchange<T>(
+pub(crate) fn exchange<T>(
     path: &str,
     plain: &[u8],
     gzip: bool,

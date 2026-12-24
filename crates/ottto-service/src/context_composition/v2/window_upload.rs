@@ -1696,7 +1696,7 @@ impl Receipt {
         // Only Codex measures starts. Even an empty result reports that
         // measurement, unless the table is too long for the first piece.
         if self.by_column
-            && s.counted_by_type()
+            && s.sends_types()
             && !self.claude
             && let Ok(pieces) = self.pieces_of(r, s, key, info, Some(&r.starts))
         {
@@ -1959,6 +1959,12 @@ impl SourceStats {
             counts.insert(
                 "replies_before_birth".into(),
                 self.lines.replies_before_birth,
+            );
+        }
+        if self.lines.reply_lines_older_than_file > 0 {
+            counts.insert(
+                "reply_lines_older_than_file".into(),
+                self.lines.reply_lines_older_than_file,
             );
         }
         if self.lines.history_lines_skipped > 0 {
