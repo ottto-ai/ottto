@@ -64,7 +64,8 @@ const WAKE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// A day holds exactly three, so no slot crosses midnight.
 const RUN_SLOT_SECS: i64 = 8 * 60 * 60;
 /// The daemon must have been up this long before a run, so a start-up burst
-/// never stacks on other start-up work.
+/// never stacks on other start-up work. With no saved run, the first import
+/// step ends the wait sooner.
 const MIN_UPTIME: Duration = Duration::from_secs(15 * 60);
 /// Wall-clock cap for one run. A cut run commits the scopes it finished; the
 /// rest continues the next run.

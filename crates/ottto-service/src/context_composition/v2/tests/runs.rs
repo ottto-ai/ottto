@@ -1576,6 +1576,33 @@ fn history_wakes_coalesce_without_consuming_install_or_early_activity() {
 }
 
 #[test]
+fn a_mac_with_no_saved_run_starts_at_its_first_import_step() {
+    use harvest::Wake;
+    let dir = scratch("composition-first-wait");
+    let wake = harvest::RegistrationWake::default();
+    let (short, long) = (Duration::from_millis(50), Duration::from_secs(60));
+    // Registration alone does not end the wait.
+    wake.signal();
+    let start = Instant::now();
+    wake.first(&dir, short);
+    assert!(start.elapsed() >= short);
+    // The step's wake does, and both signals are left for the loop.
+    wake.history();
+    wake.first(&dir, long);
+    assert!(start.elapsed() < long);
+    let until = Instant::now() + long;
+    assert_eq!(wake.wait(&dir, until, until), Wake::Registration);
+    assert_eq!(wake.wait(&dir, until, until), Wake::History);
+    // With a saved run the uptime wait is kept, whatever is signalled.
+    fs::write(dir.join("run.json"), "{}").unwrap();
+    wake.history();
+    let start = Instant::now();
+    wake.first(&dir, short);
+    assert!(start.elapsed() >= short);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn history_uses_saved_backlog_without_reserving_or_spending_the_followup() {
     let at = base_now();
     let env = Env::uninstalled("composition-history-slot");
