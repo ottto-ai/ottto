@@ -1105,10 +1105,20 @@ fn quoted_run(text: &str, content: &str) -> Option<(usize, usize)> {
     best.filter(|_| texts > 1)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lines compared by `follow`, for the test of its work.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The run of the file's first lines that ends with `line`, when `run` of
 /// them end with the row before it. `run` is less than the whole file.
 fn follow(file: &[&str], back: &[usize], mut run: usize, line: &str) -> usize {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.set(steps.get() + 1));
     while run > 0 && file[run] != line {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get() + 1));
         run = back[run - 1];
     }
     run + usize::from(file[run] == line)

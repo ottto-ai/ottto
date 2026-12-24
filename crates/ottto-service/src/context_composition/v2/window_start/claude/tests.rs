@@ -859,10 +859,30 @@ fn quoted_rows_of_a_file() {
     );
     assert_eq!(found("", "a"), None);
     assert_eq!(found("> a", "\n \n"), None);
-    // The same line many times, cut short: each row is read once.
-    let rows = "> a\n".repeat(50_000);
-    let file = "a\n".repeat(50_001);
-    assert_eq!(quoted_run(&rows, &file), Some((0, rows.len() - 1)));
+}
+
+/// [behaviour] The search for quoted notes compares each line at most twice,
+/// also when one line repeats, so its work grows with the lines and not with
+/// their square. Counted in steps, not in time.
+#[test]
+fn quoted_rows_are_compared_once_each() {
+    let steps = |rows: &str, file: &str| {
+        STEPS.with(|steps| steps.set(0));
+        let found = quoted_run(rows, file);
+        (found, STEPS.with(|steps| steps.get()))
+    };
+    for lines in [1_000, 10_000] {
+        let file = "a\n".repeat(lines);
+        let rows = "> a\n".repeat(lines - 1);
+        // Cut short by one line.
+        let (found, work) = steps(&rows, &file);
+        assert_eq!(found, Some((0, rows.len() - 1)));
+        assert!(work <= 4 * lines, "{work} steps for {lines} lines");
+        // The last line never comes: every row falls back.
+        let (found, work) = steps(&rows, &format!("{}b", "a\n".repeat(lines / 2)));
+        assert_eq!(found, Some((0, lines / 2 * 4 - 1)));
+        assert!(work <= 4 * lines, "{work} steps for {lines} lines");
+    }
 }
 
 /// [behaviour] The ordinary view of a reply does not know `requestRef`: a
