@@ -3,6 +3,7 @@
 use super::snapshot_error_indexes;
 use serde_json::Value;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -57,20 +58,34 @@ fn fixed_word(body: &Value, pointer: &str, known: &[&'static str]) -> &'static s
         .unwrap_or("other")
 }
 
+/// Set while a refusal reply is being read, so a reply that never ends holds
+/// one thread and one connection, however many uploads are refused after it.
+static READING: AtomicBool = AtomicBool::new(false);
+
 /// The first `REPLY_BYTES` of the reply, or nothing when they take longer than
-/// `wait`. One read of a chunked or compressed reply can wait on the socket many
-/// times, so a thread of its own does the reading and the upload never waits
-/// longer. That thread ends when the reply ends or its connection goes silent.
-fn reply_excerpt(reader: impl Read + Send + 'static, wait: Duration) -> Vec<u8> {
+/// `wait` or an earlier reply is still being read. One read of a chunked or
+/// compressed reply can wait on the socket many times, so a thread of its own
+/// does the reading and the upload never waits longer.
+fn reply_excerpt(
+    reader: impl Read + Send + 'static,
+    wait: Duration,
+    reading: &'static AtomicBool,
+) -> Vec<u8> {
+    if reading.swap(true, Ordering::AcqRel) {
+        return Vec::new();
+    }
     let (sender, receiver) = mpsc::channel();
-    // A thread that cannot start drops the sender, which ends the wait below.
-    let _ = std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("status-refusal".to_string())
         .spawn(move || {
             let mut reply = Vec::new();
             let _ = reader.take(REPLY_BYTES).read_to_end(&mut reply);
+            reading.store(false, Ordering::Release);
             let _ = sender.send(reply);
         });
+    if started.is_err() {
+        reading.store(false, Ordering::Release);
+    }
     receiver.recv_timeout(wait).unwrap_or_default()
 }
 
@@ -87,8 +102,11 @@ pub(crate) struct StatusRowsRefused {
 
 impl StatusRowsRefused {
     pub(super) fn from_response(reader: impl Read + Send + 'static, rows: usize) -> Self {
-        let reply = reply_excerpt(reader, REPLY_WAIT);
-        let body: Value = serde_json::from_slice(&reply).unwrap_or(Value::Null);
+        Self::from_reply(&reply_excerpt(reader, REPLY_WAIT, &READING), rows)
+    }
+
+    fn from_reply(reply: &[u8], rows: usize) -> Self {
+        let body: Value = serde_json::from_slice(reply).unwrap_or(Value::Null);
         Self {
             rows,
             refused: snapshot_error_indexes(&body, rows).map(|indexes| indexes.len()),
@@ -129,19 +147,27 @@ mod tests {
     }
 
     /// [behaviour] A reply that never ends is cut at the exact size, short
-    /// reads included, and one read that never returns does not hold the caller.
+    /// reads included. One read that never returns holds neither the caller nor
+    /// a second reader, and reading works again once it ends.
     #[test]
     fn a_refusal_reply_is_read_within_its_bounds() {
+        static READING: AtomicBool = AtomicBool::new(false);
+        let long = Duration::from_secs(60);
         let flood = std::io::Cursor::new(b"short").chain(std::io::repeat(b' '));
         assert_eq!(
-            reply_excerpt(flood, Duration::from_secs(60)).len() as u64,
+            reply_excerpt(flood, long, &READING).len() as u64,
             REPLY_BYTES
         );
-        // Only the bound can end this wait: the read ends after the assertion.
+        // Only the bound can end this wait: the read ends when `hold` drops.
         let (hold, release) = mpsc::channel();
         let stalled = Stalled { release };
-        assert!(reply_excerpt(stalled, Duration::from_millis(20)).is_empty());
+        assert!(reply_excerpt(stalled, Duration::from_millis(20), &READING).is_empty());
+        assert!(reply_excerpt(&b"next"[..], long, &READING).is_empty());
         drop(hold);
+        while READING.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert_eq!(reply_excerpt(&b"next"[..], long, &READING), b"next");
     }
 
     /// [format] Only fixed words and counts leave a reply: a deeper name, an
@@ -171,7 +197,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                StatusRowsRefused::from_response(reply.as_bytes(), 2).to_string(),
+                StatusRowsRefused::from_reply(reply.as_bytes(), 2).to_string(),
                 expected
             );
         }
