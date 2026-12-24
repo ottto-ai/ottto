@@ -1,7 +1,7 @@
 //! The start-token meter: exact o200k_base token counts (tiktoken
 //! `encode_ordinary` semantics) for Codex starts and context splits. Claude
 //! context splits use estimated counts from [`ctok`] in the same lent slot,
-//! which then holds only that counter's word memory (1 MiB).
+//! which then holds only that counter's word memory (1.1 MiB).
 //!
 //! The rank table is generated at build time (`build/o200k_table.rs`) and
 //! linked as static bytes, read in place: no vocabulary is parsed or copied
