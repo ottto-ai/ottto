@@ -812,6 +812,59 @@ fn a_listed_row_goes_by_the_name_it_carries() {
     });
 }
 
+/// [behaviour] A row that fits two logged names goes without one. The whole
+/// row wins, also when the name holds a colon and a space.
+#[test]
+fn a_row_that_fits_two_names_has_none() {
+    let logged = BTreeSet::from(["pack", "pack: helper", "pack:helper", "mcp__red__b"]);
+    for (line, name) in [
+        ("- pack: helper", Some("pack: helper")),
+        ("- pack:helper: Helps: a lot", Some("pack:helper")),
+        ("- pack:", Some("pack")),
+        ("  mcp__red__b: Cuts. ", Some("mcp__red__b")),
+        ("- pack: helper: Helps", Some("pack: helper: Helps")),
+        ("- pack:: Helps", None),
+        ("- packs: Helps", None),
+    ] {
+        let found = carried(&logged, line);
+        assert_eq!(found, name, "{line}");
+    }
+    assert!(!logged.contains("pack: helper: Helps"));
+}
+
+/// [behaviour] Quoted rows are the file only from its first line with text,
+/// whole or for two lines with text or more, and the longest run wins.
+#[test]
+fn quoted_rows_of_a_file() {
+    let found =
+        |text: &str, file: &str| quoted_run(text, file).map(|(at, end)| text[at..end].to_string());
+    let some = |text: &str| Some(text.to_string());
+    // Blank lines around the file do not hide it.
+    assert_eq!(
+        found(">\n> # A\n> b\n>", "\n# A\nb\n\n"),
+        some("> # A\n> b")
+    );
+    // One quoted heading is not the file. A file of one line is.
+    assert_eq!(found("> # A\nother", "# A\nb"), None);
+    assert_eq!(found("x\n> # A\r\ny", "# A"), some("> # A\r"));
+    // The run can start inside a shorter one.
+    assert_eq!(
+        found("> a\n> a\n> a\n> b", "a\na\nb"),
+        some("> a\n> a\n> b")
+    );
+    // A file line that is a quote itself.
+    assert_eq!(
+        found("> > a\n> \u{e9}", "> a\n\u{e9}"),
+        some("> > a\n> \u{e9}")
+    );
+    assert_eq!(found("", "a"), None);
+    assert_eq!(found("> a", "\n \n"), None);
+    // The same line many times, cut short: each row is read once.
+    let rows = "> a\n".repeat(50_000);
+    let file = "a\n".repeat(50_001);
+    assert_eq!(quoted_run(&rows, &file), Some((0, rows.len() - 1)));
+}
+
 /// [behaviour] The ordinary view of a reply does not know `requestRef`: a
 /// line it reads today is still read when that field is odd.
 #[test]
