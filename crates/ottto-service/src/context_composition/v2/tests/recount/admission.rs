@@ -134,3 +134,43 @@ fn no_path_sends_a_recount_body_without_the_servers_request() {
         c.env.cleanup();
     }
 }
+
+#[test]
+fn a_recount_withdrawn_halfway_keeps_each_file_whole_and_resumes_when_asked_again() {
+    let mut c = Case::fresh(1);
+    let other = c.sibling();
+    c.server.seconds = 300;
+    assert!(c.step().contains("todo=2 "));
+    c.server.seconds = 600;
+    let tomorrow = c.server.day + 1;
+    c.change(|j, k| j["files"][k]["wait_until"] = json!(tomorrow));
+    let served = c.server.served.clone();
+    let saved = |c: &Case, key: &str| json!(c.env.scope(SOURCE).files[key].parse.counts);
+    let (kept, before) = (saved(&c, &c.key), saved(&c, &other));
+
+    assert!(c.step().contains("todo=1 done=1 "));
+    let done = saved(&c, &other);
+    assert_ne!(done, before);
+
+    // Not asked: the finished file keeps its new count, the other its old one.
+    c.server.day = tomorrow;
+    c.server.days = 0;
+    for _ in 0..2 {
+        let line = c.step();
+        assert!(line.contains("todo=1 done=1 "));
+        assert!(line.contains("reads=0 posts=0"));
+    }
+    assert_eq!(saved(&c, &other), done);
+    assert_eq!(saved(&c, &c.key), kept);
+    assert_eq!(c.server.served, served);
+    assert_eq!(c.server.marked.len(), 1);
+
+    c.server.days = 14;
+    let line = c.step();
+    assert!(line.contains("todo=0 done=2 "));
+    assert!(line.contains("reads=1 posts=1"));
+    assert_eq!(saved(&c, &other), done);
+    assert!(c.generation() > c.live);
+    assert_eq!(c.server.marked.len(), 2);
+    c.env.cleanup();
+}
