@@ -19,6 +19,7 @@ use super::rejection_log;
 use super::safe_error;
 use super::small_source_upload;
 use super::snapshot_upload_destination_namespace;
+use super::status_limits::{cut_to_server_limits, STATUS_ROWS_PER_REQUEST_MAX};
 use super::withdraw_source_manifest;
 use super::without_pre_account_cache;
 use super::AgentStatusSnapshot;
@@ -686,8 +687,9 @@ pub(super) fn read_detected_uses_cache(path: &Path) -> Vec<DetectedUse> {
     }
 }
 
-/// The agent-status rows that leave the machine: redacted, and without a
-/// Claude row that names a login by hash but not by the raw ids proving it.
+/// The agent-status rows that leave the machine: redacted, without a Claude row
+/// that names a login by hash but not by the raw ids proving it, and with every
+/// list inside the server's limits. The service log names each list cut.
 pub(crate) fn backend_agent_status_rows(
     snapshots: &[AgentStatusSnapshot],
 ) -> Vec<AgentStatusSnapshot> {
@@ -696,6 +698,12 @@ pub(crate) fn backend_agent_status_rows(
         .cloned()
         .map(AgentStatusSnapshot::redacted_for_backend)
         .filter(|snapshot| !snapshot.is_unproved_claude_degraded_identity())
+        .map(|mut row| {
+            for cut in cut_to_server_limits(&mut row) {
+                eprintln!("{cut}");
+            }
+            row
+        })
         .collect()
 }
 
@@ -705,20 +713,23 @@ pub(super) fn upload_agent_status(
     machine_id: &str,
     snapshots: &[AgentStatusSnapshot],
 ) -> Result<usize> {
-    let backend_snapshots = backend_agent_status_rows(snapshots);
-    if backend_snapshots.is_empty() {
-        return Ok(0);
+    // The server stores each row by itself, so rows past its request limit can
+    // follow in a further request. A failure ends the round; the next round
+    // sends every row again.
+    let mut accepted = 0;
+    for rows in backend_agent_status_rows(snapshots).chunks(STATUS_ROWS_PER_REQUEST_MAX) {
+        let request = AgentStatusSnapshotUploadRequest {
+            machine_id: machine_id.to_string(),
+            snapshots: rows.to_vec(),
+        };
+        let response = small_source_upload(snapshot_source_of_kind(&snapshots[0].source), || {
+            client.upload_agent_status(relay_token, &request)
+        })?;
+        persist_machine_icon(&response);
+        crate::net_resilience::note_upstream_upload_succeeded("agent_status");
+        accepted += response.accepted as usize;
     }
-    let request = AgentStatusSnapshotUploadRequest {
-        machine_id: machine_id.to_string(),
-        snapshots: backend_snapshots,
-    };
-    let response = small_source_upload(snapshot_source_of_kind(&snapshots[0].source), || {
-        client.upload_agent_status(relay_token, &request)
-    })?;
-    persist_machine_icon(&response);
-    crate::net_resilience::note_upstream_upload_succeeded("agent_status");
-    Ok(response.accepted as usize)
+    Ok(accepted)
 }
 
 pub(crate) fn snapshot_source_of_kind(kind: &SourceKind) -> SnapshotSource {

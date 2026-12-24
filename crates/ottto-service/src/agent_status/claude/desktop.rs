@@ -874,8 +874,7 @@ pub(in crate::agent_status) fn append_claude_desktop_pairs_snapshot(
     else {
         return;
     };
-    // One more snapshot past the backend's per-upload limit would refuse every
-    // Claude upload of the pass, the metered ones included.
+    // Kept to one upload: the logins, with their meters, already fill it.
     if snapshots.len() < AGENT_STATUS_UPLOAD_SNAPSHOT_MAX {
         snapshots.push(snapshot);
     } else {

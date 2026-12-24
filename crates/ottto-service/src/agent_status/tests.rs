@@ -9255,6 +9255,72 @@ fn claude_desktop_metadata_observations_split_current_desktop_account() {
     assert_eq!(old.is_current, Some(false));
 }
 
+/// [behaviour] The default login's row of a Mac whose Desktop sessions were
+/// copied between two account folders leaves inside the server's limit: its own
+/// reading, one for each Desktop account, then the newest copied sessions.
+#[test]
+fn a_default_login_row_with_many_copied_desktop_sessions_is_cut_to_the_newest() {
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-copies");
+    let root = scratch_dir.to_path_buf();
+    for (account, day) in [("desktop-account-a", 8), ("desktop-account-b", 7)] {
+        let folder = root
+            .join("claude-code-sessions")
+            .join(account)
+            .join(format!("{account}-org"));
+        std::fs::create_dir_all(&folder).expect("create session folder");
+        for n in 0..32 {
+            std::fs::write(
+                folder.join(format!("local_{n}.json")),
+                format!(
+                    r#"{{"cliSessionId":"session-{n:02}","lastActivityAt":"2026-07-{day:02}T10:{n:02}:00Z"}}"#
+                ),
+            )
+            .expect("write session");
+        }
+    }
+    let mut row = base_snapshot(
+        SourceKind::ClaudeCode,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::CliJson,
+        "2026-07-08T11:00:00Z".to_string(),
+        "2026-07-08T11:15:00Z".to_string(),
+    );
+    let mut account = unsupported_account("anthropic");
+    account.login_state = AgentLoginState::SignedIn;
+    account.plan_type = Some("max".to_string());
+    row.account = Some(account);
+    append_current_plan_observation(&mut row);
+    append_claude_desktop_plan_observations(
+        &mut row,
+        claude_desktop_plan_observations_from_root(&root, "2026-07-08T11:00:00Z"),
+    );
+    assert_eq!(row.plan_observations.len(), 34);
+
+    let sent = crate::snapshot_sync::backend_agent_status_rows(std::slice::from_ref(&row));
+    let sent = &sent[0].plan_observations;
+    assert_eq!(sent.len(), 20);
+    assert_eq!(sent[0].plan_type.as_deref(), Some("max"));
+    assert_eq!(
+        sent[1..3]
+            .iter()
+            .filter_map(|reading| reading.account_id.as_deref())
+            .collect::<Vec<_>>(),
+        ["desktop-account-a", "desktop-account-b"]
+    );
+    // The account's own reading already names session 31.
+    let newest = (14..31)
+        .rev()
+        .map(|n| format!("session-{n}"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sent[3..]
+            .iter()
+            .filter_map(|reading| reading.source_session_id.clone())
+            .collect::<Vec<_>>(),
+        newest
+    );
+}
+
 #[test]
 fn claude_desktop_duplicate_session_owner_uses_newest_account_bucket() {
     let builders = vec![
