@@ -554,13 +554,19 @@ pub(super) fn run_source_inner(
         // The ordinary six-hour fallback still applies only to new openings.
         let history = file.history.is_some()
             && match super::probe_opening(run, source, file, &mut stats) {
-                Some(accepted) => accepted,
+                Some(accepted) => {
+                    if !accepted {
+                        stats.count("history_files_waiting", 1);
+                    }
+                    accepted
+                }
                 None => {
                     stats.count("history_files_skipped", 1);
                     false
                 }
             };
-        if needs || history {
+        // An offered file waits for its answer: a tail read would give up its start.
+        if history || (needs && file.history.is_none()) {
             if let Some(scope) = resolved
                 && let Some(pin) = index.files.get_mut(key)
             {
@@ -572,11 +578,7 @@ pub(super) fn run_source_inner(
             } else {
                 Mode::Forward
             };
-            let mut item = Work::new(key.clone(), file.clone(), mode);
-            if !history {
-                item.found.history = None;
-            }
-            work.push(item);
+            work.push(Work::new(key.clone(), file.clone(), mode));
         }
     }
     for key in &archived {
@@ -1395,7 +1397,7 @@ fn read_file(
     let size = metadata.len();
     let identity = file_identity(&metadata);
     let file_stamp = stamp(&metadata);
-    let history_end = item.found.history.map(|(end, _)| end);
+    let history_end = item.found.history;
     if history_end.is_some_and(|end| identity != item.found.identity || size < end) {
         return Ok(None);
     }
@@ -1583,7 +1585,6 @@ fn read_file(
     let mut delta = Aggregate::default();
     let before = stats.lines;
     let mut out = LineSink {
-        history_cutoff: item.found.history.map(|(_, since)| since),
         replay: Default::default(),
         replay_seed: (index.gate.counting() && !state.counts.is_empty())
             .then_some((&file, &mut stats.bytes_head)),

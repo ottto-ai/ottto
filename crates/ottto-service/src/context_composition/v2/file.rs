@@ -65,8 +65,6 @@ pub(super) struct LineStats {
     /// slack `replies_before_birth` covers): read as copies. Counted only.
     #[cfg_attr(test, serde(skip))]
     pub(super) reply_lines_older_than_file: usize,
-    #[cfg_attr(test, serde(skip))]
-    pub(super) history_lines_skipped: usize,
 }
 
 /// How the file paths a transcript names become the names kept in state:
@@ -107,7 +105,6 @@ pub(super) struct LineSink<'a> {
     pub(super) copied_before: Option<i64>,
     /// Day for lines without a timestamp: the day they are read.
     pub(super) fallback_day: Day,
-    pub(super) history_cutoff: Option<super::checkpoint::Stamp>,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
@@ -283,24 +280,6 @@ impl LineSink<'_> {
         if let Some(w) = self.counter(state, false) {
             w.lost_interval();
         }
-    }
-
-    // Filter before either daily totals or session days consume this line.
-    pub(super) fn before_import(
-        &mut self,
-        state: &mut ParseState,
-        at: Option<time::OffsetDateTime>,
-    ) -> bool {
-        if let (Some(since), Some(at)) = (self.history_cutoff, at)
-            && (at.unix_timestamp(), at.nanosecond()) < since
-        {
-            if let Some(w) = self.counter(state, false) {
-                w.lost_interval();
-            }
-            self.stats.history_lines_skipped += 1;
-            return true;
-        }
-        false
     }
 
     /// The classifier's context for one line.

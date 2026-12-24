@@ -1570,6 +1570,10 @@ impl Gate {
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
             r.units.retain(|&day, (revision, _)| {
+                // Too old for the server. The floor stays: it would move late credit.
+                if day + super::SESSION_DAYS <= today {
+                    return false;
+                }
                 let key = format!("{}/{}/{day}", r.destination, r.generation);
                 let confirmed = ack
                     .windows
@@ -2007,12 +2011,6 @@ impl SourceStats {
                 self.lines.reply_lines_older_than_file,
             );
         }
-        if self.lines.history_lines_skipped > 0 {
-            counts.insert(
-                "history_lines_skipped".into(),
-                self.lines.history_lines_skipped,
-            );
-        }
         if self.lines.cache_ignored_late_numbers > 0 {
             counts.insert(
                 "cache_ignored_late_numbers".into(),
@@ -2085,7 +2083,8 @@ impl Projections {
         } else {
             CHARGE_HOLD_DAYS
         };
-        for (&day, &(revision, ref sums)) in &record.units {
+        let today = gate.day(&record.destination);
+        for (&day, &(revision, ref sums)) in record.units.range(today + 1 - super::SESSION_DAYS..) {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
             let valid = (1..=i64::MAX as u64).contains(&revision);
@@ -2116,7 +2115,6 @@ impl Projections {
             let by_column = gate.by_column();
             let typed = by_column && sums.counted_by_type();
             let waiting = typed && pending_day == Some(day);
-            let today = gate.day(&record.destination);
             let age = today.saturating_sub(day);
             let owed = record.destination == gate.current.destination
                 && day <= today
