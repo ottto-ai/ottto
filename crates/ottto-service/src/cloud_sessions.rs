@@ -1,9 +1,10 @@
 //! Supported, metadata-only Codex Cloud task collector.
 //!
 //! The collector invokes only `codex cloud list --json` as the effective user.
-//! It never opens `auth.json`, reads OpenAI credentials, or calls provider
-//! endpoints directly. It reads only Ottto's relay device credential for
-//! Ottto backend authentication. Raw CLI JSON, URLs and cursors are used only
+//! It never sends OpenAI credentials or calls provider endpoints directly.
+//! After a run it may read the CLI home's `auth.json`, only to log a local
+//! account hash. Ottto's relay device credential authenticates to the Ottto
+//! backend. Raw CLI JSON, URLs and cursors are used only
 //! in memory. A task's id uploads as its session identifier, the same as a
 //! local session id, and is never logged or written to disk; its title and
 //! environment name leave the Mac only while the metadata policy that governs
@@ -20,7 +21,9 @@ use crate::hex::{encode as hex, is_uuid};
 use crate::local_resource_diagnostics::StageWindow;
 use crate::locked_state_dir::FileLock;
 use crate::snapshot_client::ActivityHintResponse;
+use crate::snapshot_sync::snapshot_source_on;
 use crate::snapshots::state_v2::upload_history::{CloudAck, CloudAckWrite};
+use crate::snapshots::SnapshotSource::Codex;
 use anyhow::{anyhow, Context, Result};
 use getrandom::fill as random_fill;
 use ottto_core::{
@@ -485,6 +488,7 @@ pub struct RelayCloudSessionTransport {
     binding: CloudSessionRuntimeBinding,
     device_secret: String,
     gzip_enabled: AtomicBool,
+    support_dir: PathBuf,
 }
 
 impl RelayCloudSessionTransport {
@@ -494,6 +498,7 @@ impl RelayCloudSessionTransport {
             binding,
             device_secret,
             gzip_enabled: AtomicBool::new(true),
+            support_dir: default_support_dir(),
         }
     }
 
@@ -503,9 +508,13 @@ impl RelayCloudSessionTransport {
         self.client.issue_relay_token_with_timeout(
             &self.binding.device,
             &self.device_secret,
-            crate::snapshots::SnapshotSource::Codex,
+            Codex,
             timeout,
         )
+    }
+
+    fn source_on(&self) -> bool {
+        snapshot_source_on(&self.binding.device, &self.support_dir, Codex)
     }
 
     fn with_relay_retry<T, F>(&self, timeout: Duration, request: F) -> Result<T>
@@ -516,19 +525,20 @@ impl RelayCloudSessionTransport {
             return Err(anyhow!("cloud-session relay transport is not source-bound"));
         }
         let deadline = Instant::now() + timeout;
-        let token = self.token(deadline)?;
-        let request_timeout = remaining_budget(deadline)
-            .ok_or_else(|| anyhow!("cloud-session cycle budget exhausted"))?;
-        match request(&self.client, &token, request_timeout) {
+        // Getting a token is a request too, so a pause stops it as well.
+        let send = || {
+            anyhow::ensure!(self.source_on(), "source paused");
+            let token = self.token(deadline)?;
+            anyhow::ensure!(self.source_on(), "source paused");
+            let timeout = remaining_budget(deadline)
+                .ok_or_else(|| anyhow!("cloud-session cycle budget exhausted"))?;
+            request(&self.client, &token, timeout)
+        };
+        match send() {
             Err(error)
-                if error
-                    .downcast_ref::<crate::snapshot_client::CloudSessionAuthorizationRejected>()
-                    .is_some() =>
+                if error.is::<crate::snapshot_client::CloudSessionAuthorizationRejected>() =>
             {
-                let refreshed = self.token(deadline)?;
-                let retry_timeout = remaining_budget(deadline)
-                    .ok_or_else(|| anyhow!("cloud-session cycle budget exhausted"))?;
-                request(&self.client, &refreshed, retry_timeout)
+                send()
             }
             other => other,
         }
@@ -577,6 +587,7 @@ impl CloudSessionTransport for RelayCloudSessionTransport {
                 &body,
                 request_timeout,
                 &self.gzip_enabled,
+                || self.source_on(),
             )
         })?;
         // The decode error can quote ACK values; keep only its category.
@@ -584,7 +595,9 @@ impl CloudSessionTransport for RelayCloudSessionTransport {
     }
 }
 
-pub struct CodexCloudCliRunner;
+pub struct CodexCloudCliRunner<'a> {
+    pub source_on: &'a dyn Fn() -> bool,
+}
 
 /// One Codex CLI child (`codex cloud list`, the limits probe's `codex
 /// app-server`), started by `Command::process_group(0)` as the leader of its
@@ -764,7 +777,7 @@ impl std::fmt::Display for CodexHomeBusy {
 
 impl std::error::Error for CodexHomeBusy {}
 
-impl CloudSessionRunner for CodexCloudCliRunner {
+impl CloudSessionRunner for CodexCloudCliRunner<'_> {
     fn list_page(&self, cursor: Option<&str>, limit: usize) -> Result<String> {
         self.list_page_bounded(cursor, limit, COMMAND_TIMEOUT)
     }
@@ -826,6 +839,9 @@ impl CloudSessionRunner for CodexCloudCliRunner {
                 .checked_sub(PAGE_START_FLOOR)
                 .unwrap_or_else(Instant::now);
             crate::agent_status::with_codex_home_read_lock_until(&home, wait_until, || {
+                if !(self.source_on)() {
+                    return Err(CodexHomeBusy.into());
+                }
                 let started = Instant::now();
                 let result = run_codex_cloud_command(&mut command, deadline);
                 // A deadline already spent starts nothing.
@@ -2020,7 +2036,7 @@ type ActiveCloudSessionTransport = Option<(
     Box<dyn CloudSessionTransport + Send>,
 )>;
 
-/// `None` while this Mac has no connected account or no Codex relay device:
+/// `None` while this Mac has no connected account or Codex is inactive:
 /// the collector then stays idle without reading any secret. An inconsistent
 /// binding or an untrusted destination is an error.
 fn load_cloud_session_runtime_binding(
@@ -2045,10 +2061,12 @@ fn load_cloud_session_runtime_binding(
     if account.state != LocalAccountState::Connected {
         return Ok(None);
     }
-    let Some(device) = devices
-        .load()?
-        .filter(|device| device.sources.iter().any(|source| source == "codex"))
-    else {
+    let Some(device) = devices.load()?.filter(|device| {
+        devices
+            .path()
+            .parent()
+            .is_some_and(|dir| snapshot_source_on(device, dir, Codex))
+    }) else {
         return Ok(None);
     };
     if !is_uuid(&device.device_id) {
@@ -2098,7 +2116,7 @@ fn validated_cloud_session_api_base_url(raw: &str) -> Result<String> {
 /// The local inputs a composed slice reads before any network call.
 struct ComposedSliceInputs<'a, FLoadCredentials, FComposeTransport> {
     checkpoints: &'a CloudSessionCheckpointStore,
-    runner: &'a dyn CloudSessionRunner,
+    runner: Option<&'a dyn CloudSessionRunner>,
     accounts: &'a FileAccountStore,
     devices: &'a FileDeviceStore,
     connections: &'a FileConnectionStore,
@@ -2109,7 +2127,6 @@ struct ComposedSliceInputs<'a, FLoadCredentials, FComposeTransport> {
 fn collect_composed_cloud_sessions_once(
     collector: &mut CloudCollector,
     checkpoints: &CloudSessionCheckpointStore,
-    runner: &dyn CloudSessionRunner,
     active_transport: &mut ActiveCloudSessionTransport,
     now: Instant,
 ) -> CloudSessionCycleOutcome {
@@ -2126,7 +2143,7 @@ fn collect_composed_cloud_sessions_once(
         active_transport,
         ComposedSliceInputs {
             checkpoints,
-            runner,
+            runner: None,
             accounts: &FileAccountStore::default(),
             devices: &FileDeviceStore::default(),
             connections: &FileConnectionStore::default(),
@@ -2168,7 +2185,7 @@ where
         Ok(None) => {
             active_transport.take();
             collector.reset();
-            collector.report("not_connected");
+            collector.report("inactive");
             return CloudSessionCycleOutcome::Disabled;
         }
         Err(_) => {
@@ -2215,7 +2232,11 @@ where
     let outcome = collector.run_slice(
         &SliceInputs {
             checkpoints: inputs.checkpoints,
-            runner: inputs.runner,
+            runner: inputs.runner.unwrap_or(&CodexCloudCliRunner {
+                source_on: &|| {
+                    snapshot_source_on(&binding.device, &inputs.checkpoints.state_dir, Codex)
+                },
+            }),
             transport,
             destination: &binding.api_base_url,
             organization_id: &binding.organization_id,
@@ -2343,7 +2364,6 @@ pub fn spawn_cloud_session_collector() -> Result<CloudSessionCollectorStartup> {
         .name("ottto-codex-cloud-sessions".to_string())
         .spawn(|| {
             let checkpoints = CloudSessionCheckpointStore::default();
-            let runner = CodexCloudCliRunner;
             let mut active_transport = None;
             let mut collector = CloudCollector::default();
             let mut seen = COLLECTOR_WAKE.count();
@@ -2351,7 +2371,6 @@ pub fn spawn_cloud_session_collector() -> Result<CloudSessionCollectorStartup> {
                 collect_composed_cloud_sessions_once(
                     &mut collector,
                     &checkpoints,
-                    &runner,
                     &mut active_transport,
                     Instant::now(),
                 );

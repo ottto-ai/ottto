@@ -1399,7 +1399,9 @@ impl LineSink<'_> {
             w.compacted(input, at);
         } else if let Some(r) = state.counts.last_mut().filter(|_| !copied) {
             if let Some(limit) = r.limit {
-                r.window.get_or_insert_with(Box::default).limit_day(limit);
+                r.window
+                    .get_or_insert_with(|| Box::new(Window::compaction_start()))
+                    .limit_day(limit);
             }
         }
     }
@@ -1815,9 +1817,9 @@ impl Receipt {
         }
         if self.claude && self.skills_cache && s.cache_counted {
             piece["cache_changes"] = if self.by_column {
-                columns::table(&s.cache)?
+                columns::table(&s.cache_rows())?
             } else {
-                json!(s.cache)
+                json!(s.cache_rows())
             };
         }
         if self.by_column

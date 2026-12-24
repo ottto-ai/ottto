@@ -169,9 +169,263 @@ fn idless_copied_and_other_types() {
         &[
             change("a", "previous_message_not_found", 10),
             change("b", "unavailable", 10),
+            change("d", "after_compaction", 10),
             null,
         ],
         json!([]),
+    );
+}
+
+fn boundary() -> Value {
+    json!({"type":"system","subtype":"compact_boundary","uuid":"boundary"})
+}
+
+#[test]
+fn the_first_reply_after_a_compaction_is_counted_apart() {
+    let opening = change("a", "messages_changed", 100);
+    let first = change("b", "system_changed", 2000);
+    let mut lines = vec![
+        opening,
+        boundary(),
+        first.clone(),
+        first,
+        change("c", "model_changed", 30),
+    ];
+    let expected = json!([
+        ["messages_changed", 1, 100, 0],
+        ["model_changed", 1, 30, 0],
+        ["after_compaction", 1, 2000, 0],
+    ]);
+    for chunked in [false, true] {
+        let (_, sums) = counter(&lines, chunked, None);
+        assert_eq!(json!(sums.cache_rows()), expected);
+        assert_eq!(wire(&sums, true, true)[0]["cache_changes"], expected);
+        // Saved whole under the reported types, with the moved part beside.
+        let saved = json!(sums);
+        assert_eq!(
+            saved["cache"],
+            json!([
+                ["messages_changed", 1, 100, 0],
+                ["model_changed", 1, 30, 0],
+                ["system_changed", 1, 2000, 0],
+            ])
+        );
+        let moved = json!([["system_changed", 1, 2000, 0]]);
+        assert_eq!(saved["after_compaction"], moved);
+        assert_eq!(serde_json::from_value::<DaySums>(saved).unwrap(), sums);
+    }
+
+    // Two replies under one message id: only one can be the first.
+    let mut twin = lines[2].clone();
+    twin["requestId"] = json!("another");
+    let mut twins = lines.clone();
+    twins[3] = twin;
+    for chunked in [false, true] {
+        let (_, sums) = counter(&twins, chunked, None);
+        assert_eq!(
+            json!(sums.cache_rows()),
+            json!([
+                ["messages_changed", 1, 100, 0],
+                ["model_changed", 1, 30, 0],
+                ["system_changed", 1, 2000, 0],
+                ["after_compaction", 1, 2000, 0],
+            ])
+        );
+    }
+
+    // The compaction of a copied history opened no window here.
+    lines[1] = inherited(boundary());
+    let (_, sums) = counter(&lines, true, None);
+    assert_eq!(sums.after_compaction, []);
+
+    // The first reply had no reason: the second one's is its own.
+    lines[1] = boundary();
+    for line in &mut lines[2..4] {
+        line["message"]["diagnostics"] = Value::Null;
+    }
+    let (_, sums) = counter(&lines, true, None);
+    assert_eq!(sums.after_compaction, []);
+    assert_eq!(sums.cache.len(), 2);
+}
+
+/// What an earlier build saves back: it does not know the two fields.
+fn saved_by_earlier(state: &mut ParseState) {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                map.remove("after_compaction");
+                map.values_mut().for_each(strip);
+            }
+            Value::Array(list) => list.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut counts = json!(state.counts);
+    strip(&mut counts);
+    state.counts = serde_json::from_value(counts).unwrap();
+}
+
+fn cache_total(rows: &[(CacheChange, u64, u64, u64)]) -> [u64; 3] {
+    rows.iter()
+        .fold([0; 3], |t, r| [t[0] + r.1, t[1] + r.2, t[2] + r.3])
+}
+
+/// An earlier build may read any run of lines between two saves. No change is
+/// lost or counted twice, on any day, and the moved part stays within the type
+/// that reported it.
+#[test]
+fn going_back_to_an_earlier_build_keeps_every_cache_change() {
+    let mut lines = vec![
+        change("a", "messages_changed", 100),
+        boundary(),
+        change("b", "system_changed", 2000),
+        change("c", "system_changed", 7),
+        boundary(),
+        numberless(),
+        change("e", "model_changed", 30),
+        boundary(),
+        change("f", "tools_changed", 9),
+    ];
+    lines[5]["requestId"] = json!("d");
+    lines[5]["message"]["id"] = json!("d");
+    for line in &mut lines[4..7] {
+        line["timestamp"] = json!("1970-01-12T00:00:00Z");
+    }
+    for line in &mut lines[7..] {
+        line["timestamp"] = json!("1970-01-13T00:00:00Z");
+    }
+    let days = |back: usize, forward: usize| {
+        let (mut index, mut s) = enabled();
+        index.gate.claude = true;
+        index.gate.current.skills_cache = true;
+        index
+            .begin_counts(&mut s, Mode::Forward, 0, 30, None, 1, 100)
+            .unwrap();
+        with_sink(|out| {
+            for (i, line) in lines.iter().enumerate() {
+                feed(out, &mut s, line);
+                let n = i as u64 + 1;
+                s = save(&mut s, n, n);
+                if (back..forward).contains(&i) {
+                    saved_by_earlier(&mut s);
+                }
+                index
+                    .begin_counts(&mut s, Mode::Forward, n, n + 1, None, n + 1, 100)
+                    .unwrap();
+            }
+        });
+        finish(&mut s.counts, 100, true);
+        s.counts[0]
+            .units
+            .iter()
+            .map(|(day, (_, sums))| (*day, sums.clone()))
+            .collect::<Vec<_>>()
+    };
+    let whole = days(0, 0);
+    let sent: Vec<_> = whole.iter().map(|(_, sums)| sums.cache_rows()).collect();
+    assert_eq!(
+        json!(sent),
+        json!([
+            [
+                ["messages_changed", 1, 100, 0],
+                ["system_changed", 1, 7, 0],
+                ["after_compaction", 1, 2000, 0],
+            ],
+            [["model_changed", 1, 30, 0], ["after_compaction", 1, 0, 1]],
+            [["after_compaction", 1, 9, 0]],
+        ])
+    );
+    for back in 0..lines.len() {
+        for forward in back..=lines.len() {
+            let read = days(back, forward);
+            assert_eq!(read.len(), whole.len());
+            for ((day, sums), (same_day, all)) in read.iter().zip(&whole) {
+                assert_eq!(day, same_day);
+                // An earlier build sends `cache` as it is.
+                assert_eq!(sums.cache, all.cache, "{back}..{forward}");
+                assert_eq!(cache_total(&sums.cache_rows()), cache_total(&all.cache));
+                for part in &sums.after_compaction {
+                    let held = sums.cache.iter().find(|row| row.0 == part.0).unwrap();
+                    assert!(part.1 <= held.1 && part.2 <= held.2 && part.3 <= held.3);
+                }
+            }
+        }
+    }
+    // Even a part larger than its type moves no more than the type holds.
+    let mut sums = whole[1].1.clone();
+    sums.after_compaction = vec![
+        (CacheChange::Model, 9, 90, 9),
+        (CacheChange::Tools, 1, 5, 0),
+    ];
+    assert_eq!(
+        json!(sums.cache_rows()),
+        json!([
+            ["messages_changed", 1, 0, 1],
+            ["after_compaction", 1, 30, 0]
+        ])
+    );
+}
+
+#[test]
+fn the_compaction_type_is_the_last_row_of_the_column_layout() {
+    let mut first = change("z", "tools_changed", 9);
+    first["message"]["diagnostics"]["cache_miss_reason"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_missed_input_tokens");
+    let lines = [
+        boundary(),
+        first,
+        change("t", "tools_changed", 4),
+        change("s", "system_changed", 3),
+        change("m", "model_changed", 2),
+        change("a", "messages_changed", 1),
+    ];
+    let (_, sums) = counter(&lines, true, None);
+    let (_, state) = counted();
+    for skills_cache in [true, false] {
+        let mut receipt = Receipt {
+            revision: 7,
+            claude: true,
+            by_column: true,
+            skills_cache,
+            ..Default::default()
+        };
+        receipt
+            .freeze(&state.counts[0], &sums, KEY, &info())
+            .unwrap();
+        let unit: Value = serde_json::from_str(receipt.frozen[0].get()).unwrap();
+        let types = [
+            "messages_changed",
+            "model_changed",
+            "system_changed",
+            "tools_changed",
+            "after_compaction",
+        ];
+        let sent = json!([5, types, 1, [1, 2, 3, 4, 0], [0, 0, 0, 0, 1]]);
+        assert_eq!(unit.get("cache_changes"), skills_cache.then_some(&sent));
+    }
+}
+
+#[test]
+fn a_compaction_after_skipped_bytes_opens_a_window_too() {
+    let (mut index, mut s) = enabled();
+    index
+        .begin_counts(&mut s, Mode::RestartAtEnd, 99, 99, None, 2, 101)
+        .unwrap();
+    index
+        .begin_counts(&mut s, Mode::Forward, 99, 100, None, 3, 102)
+        .unwrap();
+    assert!(s.counts.last().unwrap().window.is_none());
+    with_sink(|out| {
+        feed(out, &mut s, &boundary());
+        feed(out, &mut s, &change("a", "messages_changed", 9));
+    });
+    finish(&mut s.counts, 4, false);
+    let (_, sums) = &s.counts.last().unwrap().units[&10];
+    assert_eq!(
+        json!(sums.cache_rows()),
+        json!([["after_compaction", 1, 9, 0]])
     );
 }
 
@@ -726,6 +980,57 @@ fn checked_at_call_result_body_and_projection_with_labels_off() {
         4
     );
     assert_eq!(withheld_window_tool("Skill/review"), "other");
+}
+
+#[test]
+fn a_skill_loaded_without_a_call_is_named_by_its_folder() {
+    use crate::composition_kinds::names::loaded_skill;
+    let text = |folder: &str| format!("Base directory for this skill: {folder}\n\n# Steps");
+    let cwd = Some(std::path::Path::new("/work/app"));
+    for (folder, name) in [
+        ("/work/app/.claude/skills/demo", Some("Skill/demo")),
+        ("/home/me/.claude/skills/demo", Some("Skill/demo")),
+        ("/tmp/bundled-skills/2.1/ab12/review", Some("Skill/review")),
+        // Named by a call with a prefix, or not a skill the app bundles.
+        ("/work/app/web/.claude/skills/demo", None),
+        ("/home/me/.claude/plugins/cache/p/1.0/skills/demo", None),
+        ("/tmp/bundled-skills/2.1/ab12/demo", None),
+        ("/work/app/bundled-skills/web/.claude/skills/review", None),
+        ("/work/app/bundled-skills/web/x/review", None),
+        ("/work/app/.claude/skills/bearer token", None),
+    ] {
+        assert_eq!(
+            loaded_skill(&text(folder), cwd).as_deref(),
+            name,
+            "{folder}"
+        );
+    }
+    let own = text("/home/me/.claude/skills/demo");
+    assert_eq!(loaded_skill(&own, None), None);
+
+    let mut loaded = body("x");
+    loaded.as_object_mut().unwrap().remove("sourceToolUseID");
+    loaded["cwd"] = json!("/work/app");
+    loaded["message"]["content"] = json!(text("/work/app/.claude/skills/demo"));
+    let named = |line: &Value, tool: &str| {
+        let mut lines = [
+            change("a", "unused", 1),
+            line.clone(),
+            change("b", "unused", 1),
+        ];
+        lines[2]["message"]["usage"]["input_tokens"] = json!(500);
+        cells(&counter(&lines, true, None).1, "skill_file", tool)
+    };
+    let row = named(&loaded, "Skill/demo");
+    assert!(row[0] == 0 && row[1] > 0 && row[2] > 0);
+    // A call that proved no name keeps its text unnamed.
+    let mut unproved = loaded.clone();
+    unproved["sourceToolUseID"] = json!("x");
+    assert_eq!(named(&unproved, "Skill/demo"), [0; 11]);
+    // Labels off: only a bundled name is kept.
+    loaded.as_object_mut().unwrap().remove("timestamp");
+    assert_eq!(named(&loaded, "Skill/demo"), [0; 11]);
+    assert!(named(&loaded, "Skill")[2] > 0);
 }
 
 fn wire(sums: &DaySums, claude: bool, skills_cache: bool) -> Vec<Value> {
