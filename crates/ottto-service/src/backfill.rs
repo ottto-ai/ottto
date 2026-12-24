@@ -643,7 +643,7 @@ pub fn clear_prior_history_unverified(state_dir: &Path) -> Result<()> {
     })
 }
 
-fn parse_rfc3339(value: &str) -> Option<time::OffsetDateTime> {
+pub(crate) fn parse_rfc3339(value: &str) -> Option<time::OffsetDateTime> {
     time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
 }
 
