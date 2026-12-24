@@ -1113,15 +1113,15 @@ and are neither saved nor sent.
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
 window and prompt order stay available until more than fourteen idle
-days have passed. A quiet shard keeps its windows until it is loaded, so
-fourteen days is when a window may go, not when it goes. A session resumed
+days have passed. A quiet shard keeps its windows until the reader loads it,
+so fourteen days is when a window may go, not when it goes. A session resumed
 after up to fourteen idle days continues the same window, so ordinary
 counts also grow where counting previously stopped until the next
 compaction. If only settled keys remain, they share growth equally. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
-Only a day counted under this build's rules waits for its open reply to
-settle, whichever width it would be sent in.
+In a pass that sends columns, only a day counted under this build's rules
+waits for its open reply, with 17 columns or 22.
 For a pending charge on day D, the sender holds the day through server
 day D+2 in UTC. From D+3 it tries to settle the counts in an already
 selected checkpoint, even on a late first visit or after a recent touch.
@@ -1150,6 +1150,27 @@ settlement can send a revised day.
 `charge_days_held` counts the days a pass held past the two-day hold
 because the save of a settled charge failed. It counts per pass, so a day
 held on three passes counts three times.
+
+A change of counting rule can drop the split of a file's last day once
+the file settles, so a rule change is planned together with its recount
+from the start.
+
+After both apps finish their ordinary passes, a fresh server request
+(`session_days_recount_days`) can start a recount. The reader selects
+eligible files changed in the last 14 days once per counting rule.
+A new installation starts on the current rule. For each app the reader
+repairs any counts known to be behind before it sends requested
+replacements. Each replacement covers one file's session
+days from the requested date, limited to the days the account brought
+to this Mac. Daily totals stay unchanged.
+
+Each file gets up to three tries. The journal records each try before
+a read from byte zero through the saved offset. Before posting, it records
+which old count might fall behind. A stop before publication leaves that
+count in place. If the answer was lost and the server later calls the old
+count stale, the reader can repair it even after the request ends. A stop
+after publication leaves the new count due for ordinary delivery. The
+next pass recognizes the published generation without another read.
 
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
