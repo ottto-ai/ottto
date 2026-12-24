@@ -21,9 +21,9 @@
 use ottto_core::ClaudeConfigDirSlot;
 use ottto_protocol::{
     ClaudeAccountsStatusV1, HostAppAutoCompactSourceV1, HostAppAutoCompactV1,
-    HostAppIdleCompactionModeV1, HostAppIdleCompactionSourceV1, HostAppIdleCompactionV1,
-    HostAppMatchBasisV1, HostAppProviderV1, HostAppSettingsFileStateV1, HostAppSettingsV1,
-    HostAppV1,
+    HostAppCodexAccountV1, HostAppCodexProviderV1, HostAppIdleCompactionModeV1,
+    HostAppIdleCompactionSourceV1, HostAppIdleCompactionV1, HostAppMatchBasisV1, HostAppProviderV1,
+    HostAppSettingsFileStateV1, HostAppSettingsV1, T3CodeSettingsV1,
 };
 use serde::de::Visitor;
 use serde::de::{value::MapAccessDeserializer, Deserializer, IgnoredAny, MapAccess, SeqAccess};
@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 const SETTINGS_PATH: &str = ".t3/userdata/settings.json";
 /// T3 Code's driver and built-in provider id for Claude Code.
 const CLAUDE_DRIVER: &str = "claudeAgent";
+const CODEX_DRIVER: &str = "codex";
 /// T3 Code's name for a Claude provider without a display name.
 const DEFAULT_CLAUDE_LABEL: &str = "Claude";
 /// T3 Code's provider id limit and pattern: `^[a-zA-Z][a-zA-Z0-9_-]*$`, 64.
@@ -51,19 +52,23 @@ const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 pub(crate) fn host_app_settings(
     status: &ClaudeAccountsStatusV1,
     home: &Path,
+    codex_allowed: bool,
+    last_session_at: Option<String>,
 ) -> Option<HostAppSettingsV1> {
-    let mut entry = HostAppSettingsV1 {
-        app: HostAppV1::T3Code,
+    let mut entry = T3CodeSettingsV1 {
+        last_session_at,
+        codex_providers: Vec::new(),
         settings_file: HostAppSettingsFileStateV1::Ok,
         observed_at: None,
         background_compaction: None,
         unmatched_providers: 0,
         providers: Vec::new(),
     };
-    let Some(parsed) = read_settings(&home.join(SETTINGS_PATH))? else {
+    let Some(parsed) = read_settings(&home.join(SETTINGS_PATH), codex_allowed)? else {
         entry.settings_file = HostAppSettingsFileStateV1::Unreadable;
-        return Some(entry);
+        return Some(HostAppSettingsV1::T3Code(entry));
     };
+    entry.codex_providers = parsed.codex_providers;
     entry.observed_at = parsed.observed_at;
     entry.background_compaction = parsed.background_compaction;
     let accounts = Accounts::new(status, home);
@@ -98,7 +103,7 @@ pub(crate) fn host_app_settings(
     entry
         .providers
         .sort_by(|left, right| left.slot_id.cmp(&right.slot_id));
-    Some(entry)
+    Some(HostAppSettingsV1::T3Code(entry))
 }
 
 /// The file's facts.
@@ -107,6 +112,7 @@ struct Parsed {
     background_compaction: Option<bool>,
     /// Claude providers in id order, the built-in one included.
     providers: Vec<Provider>,
+    codex_providers: Vec<HostAppCodexProviderV1>,
 }
 
 /// One T3 Code Claude provider, before it is matched to an account. No
@@ -141,7 +147,7 @@ enum AutoCompact {
 /// read it whole into a buffer that is zeroed on drop, and parse it.
 /// `None`: no file. `Some(None)`: unreadable.
 #[cfg(unix)]
-fn read_settings(path: &Path) -> Option<Option<Parsed>> {
+fn read_settings(path: &Path, codex_allowed: bool) -> Option<Option<Parsed>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let opened = std::fs::OpenOptions::new()
         .read(true)
@@ -172,11 +178,11 @@ fn read_settings(path: &Path) -> Option<Option<Parsed>> {
         return Some(None);
     }
     let observed_at = observed_at(&metadata);
-    Some(parse(&body).map(|settings| resolve(settings, observed_at)))
+    Some(parse(&body).map(|settings| resolve(settings, observed_at, codex_allowed)))
 }
 
 #[cfg(not(unix))]
-fn read_settings(_path: &Path) -> Option<Option<Parsed>> {
+fn read_settings(_path: &Path, _codex_allowed: bool) -> Option<Option<Parsed>> {
     None
 }
 
@@ -399,7 +405,7 @@ fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
 
 /// T3 Code's view of the providers (`deriveProviderInstanceConfigMap`,
 /// `resolveProviderInstanceEnabled`, `resolveIdleCompaction`).
-fn resolve(settings: Settings, observed_at: Option<String>) -> Parsed {
+fn resolve(settings: Settings, observed_at: Option<String>, codex_allowed: bool) -> Parsed {
     let global = global_idle_compaction(&settings.idle_compaction, &settings.compact_idle_threads);
     let projects = settings.project_overrides.0.unwrap_or_default().0;
     let mut instances = settings.provider_instances.0.unwrap_or_default();
@@ -410,16 +416,32 @@ fn resolve(settings: Settings, observed_at: Option<String>) -> Parsed {
         };
         instances.insert(CLAUDE_DRIVER.to_owned(), ObjectOr(Some(built_in)));
     }
-    let providers = instances
-        .into_iter()
-        .filter(|(id, _)| valid_slug(id))
-        .filter_map(|(id, ObjectOr(instance))| {
-            let instance = instance?;
-            matches!(&instance.driver, Scalar::Text(driver) if driver == CLAUDE_DRIVER)
-                .then(|| provider(&id, instance, global, &projects))
-        })
-        .collect();
+    let mut providers = Vec::new();
+    let mut codex_providers = Vec::new();
+    for (id, ObjectOr(instance)) in instances {
+        let Some(instance) = instance.filter(|_| valid_slug(&id)) else {
+            continue;
+        };
+        let Scalar::Text(driver) = &instance.driver else {
+            continue;
+        };
+        match driver.as_str() {
+            CLAUDE_DRIVER => providers.push(provider(&id, instance, global, &projects)),
+            CODEX_DRIVER if codex_allowed => {
+                codex_providers.push(HostAppCodexProviderV1 {
+                    label: instance.label("Codex"),
+                    // A folder override already seen by the settings reader
+                    // rules out suggesting the default. Never resolve the path.
+                    account: (id == CODEX_DRIVER && instance.default_folder_possible())
+                        .then_some(HostAppCodexAccountV1::DefaultUnconfirmed),
+                    enabled: instance.enabled(),
+                });
+            }
+            _ => {}
+        }
+    }
     Parsed {
+        codex_providers,
         observed_at,
         background_compaction: match settings.background_compaction {
             Scalar::Absent => Some(false),
@@ -430,15 +452,41 @@ fn resolve(settings: Settings, observed_at: Option<String>) -> Parsed {
     }
 }
 
+impl Instance {
+    fn label(&self, fallback: &str) -> String {
+        match &self.display_name {
+            Scalar::Text(name) if !name.trim().is_empty() => name.trim().to_owned(),
+            _ => fallback.to_owned(),
+        }
+    }
+
+    fn default_folder_possible(&self) -> bool {
+        match self.config.0.as_ref().map(|config| &config.home_path) {
+            None | Some(Scalar::Absent) => true,
+            Some(Scalar::Text(value)) => value.trim().is_empty(),
+            _ => false,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        !matches!(self.enabled, Scalar::Bool(false))
+            && !self
+                .config
+                .0
+                .as_ref()
+                .is_some_and(|config| matches!(config.enabled, Scalar::Bool(false)))
+    }
+}
+
 fn provider(
     id: &str,
     instance: Instance,
     global: HostAppIdleCompactionV1,
     projects: &BTreeMap<String, u16>,
 ) -> Provider {
+    let enabled = instance.enabled();
+    let label = instance.label(DEFAULT_CLAUDE_LABEL);
     let config = instance.config.0.unwrap_or_default();
-    let enabled = !matches!(instance.enabled, Scalar::Bool(false))
-        && !matches!(config.enabled, Scalar::Bool(false));
     let auto_compact = match &config.auto_compact_window {
         Scalar::Absent => AutoCompact::NotSet,
         Scalar::Text(window) if window.trim().is_empty() => AutoCompact::NotSet,
@@ -467,10 +515,6 @@ fn provider(
             })
         }
         _ => global,
-    };
-    let label = match &instance.display_name {
-        Scalar::Text(name) if !name.trim().is_empty() => name.trim().to_owned(),
-        _ => DEFAULT_CLAUDE_LABEL.to_owned(),
     };
     Provider {
         label,

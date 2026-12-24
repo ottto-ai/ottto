@@ -56,6 +56,17 @@ fn upload_history(
     roster: Option<crate::snapshot_roots::confirmed::Scope>,
     uploader: &mut Flip,
 ) -> SourceStats {
+    upload_pass(env, now, roots, roster, uploader, Some((0, 0)))
+}
+
+fn upload_pass(
+    env: &Env,
+    now: OffsetDateTime,
+    roots: &[PathBuf],
+    roster: Option<crate::snapshot_roots::confirmed::Scope>,
+    uploader: &mut Flip,
+    cutoff: Option<checkpoint::Stamp>,
+) -> SourceStats {
     let mut run = Run {
         clock: &env.clock,
         roster,
@@ -82,7 +93,7 @@ fn upload_history(
         names_withheld: false,
         start: None,
     };
-    run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
+    run_source(&mut run, Source::Claude, roots, Some(target), cutoff)
 }
 
 #[test]
@@ -97,14 +108,15 @@ fn history_bounds_frozen_bytes_and_posts_each_day_as_in_one_unbounded_send() {
         ..Default::default()
     };
     let mut lines = Vec::new();
-    for n in 1..=20 {
+    // The server keeps 14 days. Day nine is the edge when midnight passes mid-test.
+    for n in (1..=20).filter(|&n| n != 9) {
         let day = now - time::Duration::days(21 - n);
         lines.extend(claude_turn(&env.cwd(), day.date(), n as u32));
         lines.push(
             json!({"type":"system","subtype":"compact_boundary","uuid":format!("closed-{n}")}),
         );
     }
-    for i in 0..128 {
+    for i in 0..256 {
         let session = format!("session-{i}");
         let path = env.root.join(format!("p/{session}.jsonl"));
         write_records(&path, &as_session(lines.clone(), &session));
@@ -113,7 +125,7 @@ fn history_bounds_frozen_bytes_and_posts_each_day_as_in_one_unbounded_send() {
     env.run(source, now - time::Duration::days(20), Some(&mut uploader));
     pieces::PEAK.set(0);
     let stats = upload_history(&env, now, from_ref(&env.root), None, &mut uploader);
-    assert_eq!(stats.files_read, 128);
+    assert_eq!(stats.files_read, 256);
     assert!(uploader.session_days.len() > 1);
     let posted: Vec<Value> = uploader
         .session_days
@@ -123,7 +135,7 @@ fn history_bounds_frozen_bytes_and_posts_each_day_as_in_one_unbounded_send() {
             std::mem::take(post["units"].as_array_mut().unwrap())
         })
         .collect();
-    assert_eq!(posted.len(), 128 * 20);
+    assert_eq!(posted.len(), 256 * 11);
     pieces::check_history(&env.state, &env.scope(source), &posted);
     env.cleanup();
 }
@@ -182,6 +194,62 @@ fn history_checks_the_confirmed_folder_before_following_a_pin_alias() {
     assert_eq!(units[0]["session_id"], "s1");
     assert_eq!(units[0]["start_offset"], 0);
     assert_eq!(units[0]["requests"], 1);
+    // Ordinary passes offer never-read files too. The saved path stays with
+    // the first-seen folder, or the second pass would take the link's folder.
+    for _ in 0..2 {
+        let roster = confirmed::Scope::capture(&home, &home, app).unwrap();
+        let stats = upload_pass(&env, now, &roots, Some(roster), &mut uploader, None);
+        assert_eq!((stats.bytes_new, stats.moved), (0, 0));
+    }
+    let sent = serde_json::to_string(&uploader.payloads).unwrap();
+    assert!(!sent.contains("outside-session"));
+    env.cleanup();
+}
+
+#[test]
+fn a_never_read_file_linked_in_two_confirmed_folders_keeps_its_first_path() {
+    use crate::{snapshot_roots::confirmed, snapshots::SnapshotSource};
+    let mut env = Env::uninstalled("history-two-links");
+    let home = env.root.parent().unwrap().canonicalize().unwrap();
+    env.root = home.join("transcripts");
+    let source = Source::Claude;
+    let now = base_now();
+    let first = env.root.join("first");
+    let second = env.root.join("second");
+    let path = first.join("projects/s1.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    env.run(source, now, None);
+    let link = second.join("projects/s1.jsonl");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    let app = SnapshotSource::ClaudeCode;
+    let mut registry = confirmed::Registry::load(&home).unwrap();
+    for folder in [&first, &second] {
+        registry.add(&home, app, folder).unwrap();
+    }
+    registry.save(&home).unwrap();
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    let capture = || confirmed::Scope::capture(&home, &home, app).unwrap();
+    let mut roots = Vec::new();
+    capture().append(&mut roots);
+    // Whichever link the walk meets first, the saved path stays where it was.
+    for _ in 0..2 {
+        roots.reverse();
+        let stats = upload_pass(&env, now, &roots, Some(capture()), &mut uploader, None);
+        assert_eq!((stats.bytes_new, stats.moved), (0, 0));
+    }
+    // With only the first folder walked, the answered file is still read whole.
+    record_opening_verdict(&env, source, &path, now, false);
+    roots.retain(|root| root.starts_with(&first));
+    let stats = upload_pass(&env, now, &roots, Some(capture()), &mut uploader, None);
+    assert_eq!(
+        (stats.bytes_new, stats.files_read),
+        (fs::metadata(&path).unwrap().len(), 1)
+    );
     env.cleanup();
 }
 
@@ -216,10 +284,11 @@ fn imported_session_days_survive_restart_and_repair_without_a_second_upload() {
             assert!(stopped.cut);
             assert_eq!(stopped.bytes_failed, body(&lines[..3]).len() as u64);
             assert_eq!(stopped.windows["history_files_skipped"], 1);
-            env.run(source, now, Some(&mut uploader));
-            assert!(uploader.session_days.is_empty());
+            // No wake is needed: the next ordinary pass reads the unread file whole.
+            assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, size);
+        } else {
+            assert_eq!(history().bytes_new, size);
         }
-        assert_eq!(history().bytes_new, size);
         assert_eq!(history().bytes_new, 0);
 
         // The ordinary reader resumes from saved state without a history wake.
@@ -255,42 +324,171 @@ fn imported_session_days_survive_restart_and_repair_without_a_second_upload() {
 }
 
 #[test]
-fn import_skips_only_lines_before_the_finished_cutoff() {
-    let env = Env::uninstalled("counting-import-cutoff");
+fn a_file_chosen_by_an_early_step_is_read_whole_and_sends_the_days_the_server_keeps() {
+    let env = Env::uninstalled("counting-import-steps");
     let source = Source::Claude;
     let first = base_now();
     let second = first + time::Duration::days(1);
     let now = second + time::Duration::days(1);
+    // Too old for a session day, and older than the import window.
+    let stale = first - time::Duration::days(10);
+    let ancient = first - time::Duration::days(60);
     let path = env.root.join("p/session.jsonl");
-    let lines = [
-        claude_turn(&env.cwd(), first.date(), 1).remove(1),
-        claude_turn(&env.cwd(), second.date(), 2).remove(1),
-    ];
+    let mut lines = Vec::new();
+    for (n, day) in [ancient, stale, first, second].into_iter().enumerate() {
+        lines.extend(claude_turn(&env.cwd(), day.date(), n as u32 + 1));
+    }
     write_records(&path, &lines);
+    let size = fs::metadata(&path).unwrap().len();
     let mut uploader = Flip {
         hints: 4,
+        accept: true,
         ..Default::default()
     };
-    env.run(source, first, Some(&mut uploader));
+    // First seen before its oldest line, so no line counts as a copy.
+    env.run(source, ancient, Some(&mut uploader));
     record_opening_verdict(&env, source, &path, now, false);
-    let stats = env.history(
-        source,
-        now,
-        "synthetic-destination",
-        (second.unix_timestamp() + 2, 0),
-    );
-    assert_eq!(stats.lines.history_lines_skipped, 1);
-    assert!(stats
-        .session_days(source)
-        .contains(r#""history_lines_skipped": 1"#));
+    let step = |days| {
+        let since = (now - time::Duration::days(days)).unix_timestamp();
+        env.history(source, now, "synthetic-destination", (since, 0))
+            .bytes_new
+    };
+    // The one-day step chooses the file by its change time. A later step finds it read.
+    assert_eq!(step(1), size);
+    assert_eq!(step(3), 0);
+    let oldest = env.scope(source).agg.days.keys().map(|key| key.0).min();
+    assert_eq!(oldest, Some(day_of(stale.date())));
     env.run(source, now, Some(&mut uploader));
     assert_eq!(uploader.session_days.len(), 1);
     let posted: Value = serde_json::from_slice(&uploader.session_days[0]).unwrap();
     let units = posted["units"].as_array().unwrap();
-    assert_eq!(units.len(), 1);
-    assert_eq!(units[0]["day"], second.date().to_string());
-    assert_eq!(units[0]["requests"], 1);
+    assert_eq!(units.len(), 2);
+    for (unit, day) in units.iter().zip([first, second]) {
+        assert_eq!(unit["day"], day.date().to_string());
+        assert_eq!(unit["start_offset"], 0);
+        assert_eq!(unit["requests"], 1);
+    }
     assert!(!posted.to_string().contains("history_"));
+    env.cleanup();
+}
+
+#[test]
+fn an_ordinary_pass_reads_a_never_read_file_whole_once_its_opening_is_answered() {
+    let env = Env::uninstalled("counting-never-read");
+    let source = Source::Claude;
+    let first = base_now();
+    let now = first + time::Duration::days(1);
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), first.date(), 1));
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, first, Some(&mut uploader));
+    // The session goes on. Until its opening is answered nothing of it is read,
+    // so its start is not given up for a read of the new lines.
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(
+        (held.bytes_new, held.windows["history_files_waiting"]),
+        (0, 1)
+    );
+    assert!(uploader.session_days.is_empty());
+    record_opening_verdict(&env, source, &path, now, false);
+    let size = fs::metadata(&path).unwrap().len();
+    assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, size);
+    assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, 0);
+    assert_eq!(uploader.session_days.len(), 1);
+    let posted: Value = serde_json::from_slice(&uploader.session_days[0]).unwrap();
+    let units = posted["units"].as_array().unwrap();
+    assert_eq!(units.len(), 2);
+    for (unit, day) in units.iter().zip([first, now]) {
+        assert_eq!(unit["day"], day.date().to_string());
+        assert_eq!(unit["start_offset"], 0);
+    }
+    env.cleanup();
+}
+
+#[test]
+fn a_finished_file_keeps_its_folder_while_it_waits_for_its_answer() {
+    let env = Env::uninstalled("counting-never-read-folder-gone");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, now, Some(&mut uploader));
+    // Not answered and not growing: counted apart, its folder noted while it exists.
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(
+        (held.bytes_new, held.windows["history_files_unanswered"]),
+        (0, 1)
+    );
+    // An import step that does not reach back to it keeps the note too.
+    env.history(source, now, "synthetic-destination", (i64::MAX, 0));
+    fs::remove_dir_all(&env.workspace).unwrap();
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(held.windows["history_files_unanswered"], 1);
+    record_opening_verdict(&env, source, &path, now, false);
+    let read = env.run(source, now, Some(&mut uploader));
+    let size = fs::metadata(&path).unwrap().len();
+    assert_eq!((read.bytes_new, read.unscoped), (size, 0));
+    env.cleanup();
+}
+
+#[test]
+fn a_waiting_file_has_its_folder_read_stop_at_the_first_folder_it_names() {
+    let env = Env::uninstalled("counting-first-folder");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    // The first folder is gone: a read for a folder that exists would go on.
+    let mut lines = claude_turn("/gone/folder", now.date(), 1);
+    lines.extend(claude_turn(&env.cwd(), now.date(), 2));
+    write_records(&path, &lines);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (folders, read) = file::head_folders(&path, deadline, true).unwrap();
+    assert_eq!(folders, ["/gone/folder"]);
+    assert!(read < file::head_cwds(&path, deadline).unwrap().1);
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, now, Some(&mut uploader));
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(held.windows["history_files_unanswered"], 1);
+    // The pass counts the answer read and that folder read, nothing more.
+    assert_eq!(held.bytes_head, new_parse_state(source, &path, 0).1 + read);
+    env.cleanup();
+}
+
+#[test]
+fn an_index_older_than_thirty_days_keeps_the_forward_only_rule() {
+    let env = Env::uninstalled("counting-old-index");
+    let source = Source::Claude;
+    let first = base_now();
+    let now = first + time::Duration::days(31);
+    let path = env.root.join("p/session.jsonl");
+    write_records(&path, &claude_turn(&env.cwd(), first.date(), 1));
+    let pinned = fs::metadata(&path).unwrap().len();
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, first, Some(&mut uploader));
+    record_opening_verdict(&env, source, &path, now, false);
+    append_records(&path, &claude_turn(&env.cwd(), now.date(), 2));
+    let size = fs::metadata(&path).unwrap().len();
+    // Answered and changed today, but the install is old: only the new lines are read.
+    let read = env.run(source, now, Some(&mut uploader)).bytes_new;
+    assert_eq!(read, size - pinned);
     env.cleanup();
 }
 
@@ -306,6 +504,8 @@ fn imported_prefix_cannot_cross_a_counting_epoch() {
     window_upload::tests::logout(&env.state);
     env.run(source, now, Some(&mut uploader));
     record_opening_verdict(&env, source, &path, now, false);
+    // A later account never has an ordinary pass read the file from its start.
+    assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, 0);
     let size = fs::metadata(&path).unwrap().len();
     assert_eq!(
         env.history(source, now, "synthetic-destination", (0, 0))
@@ -776,5 +976,18 @@ fn a_failed_atomic_write_removes_only_its_own_partial_file() {
     assert_eq!(failed.unwrap_err().to_string(), "no space");
     assert_eq!(names(), [std::ffi::OsString::from("x.json")]);
     assert_eq!(std::fs::read(&path).unwrap(), b"good");
+    env.cleanup();
+}
+
+#[test]
+fn unreadable_saved_verdicts_are_counted_on_the_pass() {
+    let env = Env::new("composition-verdicts-unreadable");
+    let (_, born, _) = opening_verdict_fixture(&env, Source::Claude);
+    let stats = env.run(Source::Claude, born, None);
+    assert!(!stats.windows.contains_key("verdicts_unreadable"));
+    fs::create_dir_all(&env.state).unwrap();
+    fs::write(env.state.join("composition-start-verdicts.jsonl"), "torn\n").unwrap();
+    let stats = env.run(Source::Claude, born, None);
+    assert_eq!(stats.windows["verdicts_unreadable"], 1);
     env.cleanup();
 }

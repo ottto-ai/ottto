@@ -219,12 +219,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     };
     out.stats.lines += u64::from(!skipped);
     let ts = line_timestamp(view.timestamp, view.ts);
-    if out.before_import(state, ts) {
-        if !is_copied(state.copied, view.ordinal) {
-            discard_start(out, state);
-        }
-        return;
-    }
     let ts_secs = ts.map(|ts| ts.unix_timestamp());
     let ts_ms = ts.and_then(line_timestamp_ms);
     let line_type = view.kind.str();

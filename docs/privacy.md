@@ -484,7 +484,7 @@ When enabled by the server, the daemon also counts daily context use per
 session. If a settings request fails, local counting continues under the last
 confirmed settings. Before uploading these counts, Ottto checks the settings again.
 If that check fails, it sends none of them in that pass.
-When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 45 days).
+When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 14 days).
 When a later pass retries an upload, the daemon rebuilds it from saved
 counts using the latest settings. Logout discards the account's
 pending counts from future uploads unless a storage error prevents the device
@@ -588,9 +588,11 @@ the upload has its size in tokens, how many windows started with it, the
 time of the latest one, the checked model ID and the tokens charged for it
 by type. With readable labels on, a part can include the checked name of
 the tool, MCP server, skill or agent, and the path of an instruction file
-inside its repository. An instruction file outside the repository is
-counted without a name. With readable labels off, parts have no names. The
-text of a part never leaves the Mac.
+inside its repository. For a connector added through claude.ai, the name is
+the one the Claude app wrote beside the connector's own id in the session
+log. That id never leaves the Mac. An instruction file outside the
+repository is counted without a name. With readable labels off, parts have
+no names. The text of a part never leaves the Mac.
 
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of

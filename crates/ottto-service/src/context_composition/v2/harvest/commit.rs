@@ -4,7 +4,9 @@ use super::super::checkpoint::{
     file_identity, fingerprints, fingerprints_match, install_path, read_json, stamp, write_json,
     Checkpoint, Index, Pin, Stamp, Status, StoredParse, COLD_AFTER_SECS,
 };
-use super::super::file::{head_cwds, new_parse_state, read_lines, LineSink, Names, Source};
+use super::super::file::{
+    head_cwds, head_folders, new_parse_state, read_lines, LineSink, Names, Source,
+};
 use super::super::scope::{
     checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
     scope_path, set_aside, shard_id, update_members, verify_commit, Handed, Scope, ScopeInfo,
@@ -276,6 +278,9 @@ pub(super) fn run_source_inner(
         upload_start: target.as_ref().and_then(|target| target.start),
         ..Default::default()
     };
+    if run.start_verdicts.unreadable() {
+        stats.count("verdicts_unreadable", 1);
+    }
     let today = day_of(run.now.date());
     let window = Window::ending(today);
     let now_secs = run.now.unix_timestamp();
@@ -410,7 +415,8 @@ pub(super) fn run_source_inner(
         present.insert(key, chosen);
     }
     retire_install_backlog(&mut index, &present, &mut stats);
-    let mut pending_openings = incomplete;
+    // An import step offers only its own days; older files may still wait.
+    let mut pending_openings = incomplete || cutoff.is_some();
     for (key, file) in &present {
         // A missing directory entry might hide an unreconciled manifest.
         // Known scopes were probed directly, including newly found files in them.
@@ -528,7 +534,8 @@ pub(super) fn run_source_inner(
                     continue;
                 }
                 let path_text = file.path.to_string_lossy().into_owned();
-                if same && pin.path != path_text {
+                // Only the walk moves a never-read pin's path: it checks the old one.
+                if same && pin.path != path_text && pin.head.len != 0 {
                     stats.moved += 1;
                     pin.path = path_text.clone();
                 }
@@ -552,15 +559,30 @@ pub(super) fn run_source_inner(
         };
         // Only an explicit answer for this destination permits a prefix read.
         // The ordinary six-hour fallback still applies only to new openings.
-        let history = file.history.is_some()
-            && match super::probe_opening(run, source, file, &mut stats) {
-                Some(accepted) => accepted,
-                None => {
-                    stats.count("history_files_skipped", 1);
-                    false
+        let mut history = false;
+        if let Some(start) = file.history {
+            let answer = super::probe_opening(run, source, file, &mut stats);
+            history = answer == Some(true);
+            if !history {
+                // Its folder can go while it waits: keep what maps it.
+                pending_openings = true;
+                match head_folders(&file.path, run.deadline, true) {
+                    Ok((cwds, bytes)) => {
+                        stats.bytes_head += bytes;
+                        find_scope(run.resolver, &mut index, &cwds, today);
+                    }
+                    Err(error) => stats.cut |= error.kind() == std::io::ErrorKind::TimedOut,
                 }
-            };
-        if needs || history {
+                let name = match answer {
+                    None => "history_files_skipped",
+                    Some(_) if file.size > start => "history_files_waiting",
+                    Some(_) => "history_files_unanswered",
+                };
+                stats.count(name, 1);
+            }
+        }
+        // An offered file waits for its answer: a tail read would give up its start.
+        if history || (needs && file.history.is_none()) {
             if let Some(scope) = resolved
                 && let Some(pin) = index.files.get_mut(key)
             {
@@ -572,11 +594,7 @@ pub(super) fn run_source_inner(
             } else {
                 Mode::Forward
             };
-            let mut item = Work::new(key.clone(), file.clone(), mode);
-            if !history {
-                item.found.history = None;
-            }
-            work.push(item);
+            work.push(Work::new(key.clone(), file.clone(), mode));
         }
     }
     for key in &archived {
@@ -1395,7 +1413,7 @@ fn read_file(
     let size = metadata.len();
     let identity = file_identity(&metadata);
     let file_stamp = stamp(&metadata);
-    let history_end = item.found.history.map(|(end, _)| end);
+    let history_end = item.found.history;
     if history_end.is_some_and(|end| identity != item.found.identity || size < end) {
         return Ok(None);
     }
@@ -1583,7 +1601,6 @@ fn read_file(
     let mut delta = Aggregate::default();
     let before = stats.lines;
     let mut out = LineSink {
-        history_cutoff: item.found.history.map(|(_, since)| since),
         replay: Default::default(),
         place: None,
         replay_seed: (index.gate.counting() && !state.counts.is_empty())
@@ -1592,7 +1609,10 @@ fn read_file(
             base: &scope.agg,
             agg: &mut delta,
             contribution: &mut contribution,
-            window,
+            // A first read keeps daily totals inside the import window.
+            window: history_end.map_or(window, |_| {
+                window.starting(window.today + 1 - crate::snapshots::FIRST_READ_WINDOW_DAYS as i32)
+            }),
             generation,
         },
         // Without a birth time (available on APFS), older Claude lines may count only as residency.

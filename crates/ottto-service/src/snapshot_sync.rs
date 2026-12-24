@@ -90,6 +90,7 @@ use self::status::PermanentRefusalCounts;
 use self::status::SyncCounts;
 use self::status::TerminalManifestSource;
 pub(crate) use self::telemetry_only::agent_status_source_enabled;
+#[cfg(test)]
 pub(crate) use self::telemetry_only::agent_status_source_enabled_in;
 #[cfg(test)]
 use self::telemetry_only::clear_setup_run_refresh_hold;
