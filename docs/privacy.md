@@ -504,8 +504,8 @@ the same reply key that usage counting uses. If the first qualifying reason
 omits the token count, the reply stays in a separate count of replies
 missing that number. Reply keys stay local. Skill rows may include checked
 skill names. With readable labels off, new uploads keep only bundled
-skill names. Other skills appear as `Skill`. A network retry within the
-same upload pass can still carry a name checked before labels were turned off.
+skill names. Other skills appear as `Skill`. An upload pass that is already
+running when labels are turned off can still send other names.
 While labels are off, the server replaces custom skill names with `Skill`
 on receipt.
 
@@ -925,7 +925,7 @@ it waits until the Claude sign-in changes.
 The **Readable labels** setting applies only to what is uploaded. Local data stays
 on the Mac either way, and the Mac app keeps showing it.
 
-With Readable labels off:
+With Readable labels off, in the upload passes that start after the change:
 
 - Session titles and workspace and repository names are not uploaded.
 - Per-item names are not uploaded: skills, custom agents, memory and instruction
@@ -945,14 +945,43 @@ With Readable labels off:
 Workspace and repository path hashes still upload: they are the identity keys that
 group a user's sessions, and an unchanged path always gives the same hash.
 
-Turning the setting off applies going forward; names uploaded earlier are not
-recalled by the daemon.
+Turning the setting off takes effect with the next upload pass. The daemon reads
+the setting from the server when a pass starts, so:
+
+- A pass that is already running when you turn labels off can still send names in
+  the requests it has left.
+- If the daemon cannot read the setting when a pass starts, the daily context,
+  context footprint and MCP inventory uploads use the last setting it read. If
+  that was on, they can still send names.
+
+What the Ottto server does with names that arrive while labels are off depends on
+the upload:
+
+- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks and
+  lists of MCP tool names at session start.
+- **Names removed before storing:** the memory folder inventory, the scheduled
+  task lists and session-day counts. These counts keep the names of skills
+  bundled with the coding app.
+- **Names stored, and hidden on Ottto's pages while labels are off:** the MCP
+  inventory, and the names of tools, MCP servers, skills, custom agents and files
+  in the daily context and context footprint uploads. Workspace and repository
+  names are removed from these two before storing. The server can also send the
+  tools of an MCP inventory it receives this way to the token-count APIs
+  described above.
+
+Turning labels off does not delete names the Ottto server already has. They are
+hidden on Ottto's pages while labels are off, and most show again when you turn
+labels back on. The uploads differ in one way: a later upload without names
+replaces the stored tool and file lists of the daily context, the memory folder
+inventory, the scheduled task lists, and the counts of any session day that is
+sent again. Those names show again only after the same data is uploaded with
+labels on. To have stored names deleted, delete your account in Ottto's settings,
+under **Danger zone**.
 
 The filter **always sends**: it never refuses, drops or delays a body because a
 toggle is off. Transport errors, authentication, money and proof validation, source
 authorization and the server's stale-policy check can still reject a request; that
-is not the filter. A retry inside one upload pass can carry the earlier policy's
-bytes once after a setting changes, and the server rejects those bytes.
+is not the filter.
 
 ## Local Erasure
 
