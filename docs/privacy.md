@@ -323,7 +323,8 @@ backend advertises support, a template or skill fact may additionally include
 one display label: either a sanitized prompt prefix of at most 96 bytes or an
 allowlisted skill name of at most 64 bytes. New daemons default this capability
 off with older backends. Turning off the existing setting strips these labels
-and session titles before upload while preserving opaque grouping identifiers.
+and session titles before upload while preserving opaque prompt and template
+grouping identifiers.
 The daemon does not upload a full prompt, response, scheduled-task prompt,
 definition path, transcript path, or HMAC key. Path-like prompt fragments are
 replaced with `[path]`. Provider schedule inventory is bounded, cached for six
@@ -640,19 +641,18 @@ Codex it also reports whether the bundled browser, Chrome and computer-use
 plugins are enabled. Server commands, arguments, working directories,
 environment values and URLs are not sent. HTTP and SSE servers are not
 contacted and upload no tools, and disabled servers are not started. An
-unchanged inventory is uploaded again at most weekly. Each time the Ottto server
-accepts an inventory upload, it sends the name, description and input schema of
-each Claude Code tool in it to Anthropic's token-count API, only to count how
-many tokens those tool definitions add to every session. Anthropic's commercial
-terms do not allow it to train models on data sent to its API. Setting
+unchanged inventory is uploaded again at most weekly. The Ottto server can send the
+name, description and input schema of the Claude Code tools in an inventory upload
+to Anthropic's token-count API, only to count the tokens in those tool definitions.
+Anthropic's commercial terms do not allow it to train models on data sent to its
+API. Setting
 `OTTTO_MCP_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/mcp_inventory/disabled` turns this off on
 the Mac. The inventory waits for a successful server settings check when it has
 no saved decision for the current destination and uses its last known settings
-when a later check fails. Each time the Ottto server
-accepts an inventory upload, it sends the name, description and input schema of
-each Codex tool in it to OpenAI's input-token count API, only to count how many
-tokens those tool definitions add to every session. OpenAI's
+when a later check fails. The Ottto server can send the name, description and input
+schema of the Codex tools in an inventory upload to OpenAI's input-token count API,
+only to count the tokens in those tool definitions. OpenAI's
 [API data guide](https://developers.openai.com/api/docs/guides/your-data) says
 data sent to its API is not used to train models unless you opt in.
 
@@ -948,16 +948,19 @@ With Readable labels off, in upload passes that start after the change and can
 read the setting:
 
 - Session titles and workspace and repository names are not uploaded.
-- Per-item names are not uploaded: skills, custom agents, memory and instruction
-  files, MCP servers and tools, and the files that entered a session's context.
-  Token totals per category still upload, so "MCP tools use 12k tokens" stays
-  visible without naming a tool. Once the server accepts them, unnamed counts and
-  token totals per kind upload too: sizes and counts, not names, and not anonymity.
+- Private per-item names are not uploaded: skills, custom agents, memory and
+  instruction files, MCP servers and tools, and the files that entered a session's
+  context. Some fixed names still are: bundled skill names, instruction file names
+  such as `CLAUDE.md` and `AGENTS.md`, and the public connector IDs described
+  above. Token totals per category still upload, so "MCP tools use 12k tokens"
+  stays visible without naming a tool. Once the server accepts them, unnamed counts
+  and token totals per kind upload too: sizes and counts, not names, and not
+  anonymity.
 - Per-skill attribution identifiers are not uploaded. Prompt and template grouping
   identifiers still are, so repeated workflows keep grouping.
-- Tool activity keeps its call counts, with every MCP tool counted under one
-  hidden name. Agent roles outside the providers' built-in set are sent as
-  `custom`.
+- A session's tool activity keeps its call counts, with every MCP tool counted
+  under one hidden name. Agent roles outside the providers' built-in set are sent
+  as `custom`.
 - The MCP inventory (server and plugin names, tool names, descriptions and
   input schemas) is not collected, so no MCP server is started for it. Lists
   of MCP tool names at session start are not uploaded either.
