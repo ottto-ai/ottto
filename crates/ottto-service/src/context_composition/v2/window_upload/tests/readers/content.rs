@@ -158,14 +158,22 @@ fn a_reminder_and_its_text_are_two_items_with_one_total() {
 fn an_open_window_keeps_its_types_over_the_change() {
     let mut middle = reply("middle", 90);
     middle["message"]["model"] = json!(MODEL);
+    middle["timestamp"] = json!("2026-01-01T00:00:01Z");
     let items = vec![behind_reminder("sdk"), middle, behind_reminder("human")];
-    let lines: Vec<String> = (step(MODEL, items, 60).iter())
-        .map(Value::to_string)
-        .collect();
+    let mut lines = step(MODEL, items, 60);
+    lines.last_mut().unwrap()["timestamp"] = json!("2026-01-01T00:00:02Z");
+    let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
     let whole = pages(Source::Claude, &lines, 0);
     assert!(row(&whole, "by_you").2[1] > 0);
     assert_eq!(cell_sum(&whole, 1), 120);
-    assert!(!whole.types.is_empty());
+    let input = |part: Option<&str>| -> u64 {
+        let rows = whole.types.iter().flat_map(|(_, rows)| rows);
+        let own = rows.filter(|(key, ..)| part.is_none_or(|part| *key == Key::part(part)));
+        own.map(|(_, _, cells)| cells[3]).sum()
+    };
+    // Three requests, charged 60, 90 and 120.
+    assert_eq!(input(None), 270);
+    assert!(input(Some("by_you")) > 0 && input(Some("reminders")) > 0);
     for split in 1..lines.len() {
         let resumed = pages(Source::Claude, &lines, split);
         assert_eq!(json!(whole.wire_rows()), json!(resumed.wire_rows()));

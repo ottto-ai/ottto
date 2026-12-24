@@ -1055,17 +1055,22 @@ fn a_message_behind_a_reminder_keeps_its_own_part() {
         ),
         ("human", notice, "other_tools/background_reports"),
         ("human", output, "automatic_additions/other"),
-        ("human", " ", "automatic_additions/reminders"),
     ] {
         let block = |text: &str| json!({"type": "text", "text": text});
         for content in [
             json!(format!("{reminder}\n{text}")),
             json!([block(reminder), block(text)]),
+            json!([block(text), block(reminder)]),
         ] {
             let line = sent(Some(origin), content);
             assert_eq!(ids(claude_user_text(&claude(), &line)), expected, "{line}");
         }
     }
+    let alone = sent(Some("human"), json!(reminder));
+    assert_eq!(
+        ids(claude_user_text(&claude(), &alone)),
+        "automatic_additions/reminders"
+    );
     let mut meta = sent(Some("human"), json!(format!("{reminder}fix it")));
     meta["isMeta"] = json!(true);
     assert_eq!(

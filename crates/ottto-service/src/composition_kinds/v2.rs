@@ -326,24 +326,16 @@ const REMINDER: &str = "<system-reminder>";
 const REMINDER_END: &str = "</system-reminder>";
 
 /// The texts of a message's content: a string, or its text blocks.
-pub(crate) fn message_texts(content: &Value) -> Vec<&str> {
-    match content {
-        Value::String(text) => vec![text.as_str()],
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-            .collect(),
-        _ => Vec::new(),
-    }
+pub(crate) fn message_texts(content: &Value) -> impl Iterator<Item = &str> {
+    let blocks = content.as_array().into_iter().flatten();
+    let texts = blocks.filter(|block| block["type"] == "text");
+    (content.as_str().into_iter()).chain(texts.filter_map(|block| block["text"].as_str()))
 }
 
 /// The first text of a user record's message, `None` when it has none (a
 /// record of tool results only).
 pub(super) fn claude_user_text_head(line: &Value) -> Option<&str> {
-    message_texts(&line["message"]["content"])
-        .into_iter()
-        .next()
+    message_texts(&line["message"]["content"]).next()
 }
 
 /// The reminders the app put in front of a text, and the text behind them.
@@ -359,22 +351,23 @@ pub(crate) fn split_reminders(text: &str) -> (&str, &str) {
     text.split_at(text.len() - rest.len())
 }
 
-/// The first text behind the reminders in front of a message. `None` when
-/// the message is one item: no reminder in front, nothing behind it, or a
-/// record that does not say who sent it in a way known here.
+/// The first text of a message that is not reminder, when a reminder stands
+/// in front of one of its texts. `None` when the message is one item: no
+/// such reminder, nothing else in it, or no sender known here.
 pub(crate) fn claude_behind_reminders(line: &Value) -> Option<&str> {
     let known = matches!(
         line["turnOrigin"].as_str(),
         Some("human" | CLAUDE_WRITTEN_BY_APP)
     );
-    if !known || truthy(line, "isMeta") || truthy(line, "isCompactSummary") {
+    let content = &line["message"]["content"];
+    if !known
+        || truthy(line, "isMeta")
+        || truthy(line, "isCompactSummary")
+        || !message_texts(content).any(|text| text.trim_start().starts_with(REMINDER))
+    {
         return None;
     }
-    let texts = message_texts(&line["message"]["content"]);
-    if !texts.first()?.trim_start().starts_with(REMINDER) {
-        return None;
-    }
-    let mut behind = texts.into_iter().map(|text| split_reminders(text).1);
+    let mut behind = message_texts(content).map(|text| split_reminders(text).1);
     behind.find(|text| !text.trim_start().is_empty())
 }
 
