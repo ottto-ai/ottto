@@ -1073,6 +1073,31 @@ A reply crossing midnight can leave only type totals on its last day.
 Layouts that omit those totals skip the empty unit. A later hint can
 release it if the day was counted under this build's rules.
 
+The first piece of such a day also carries `start_parts` (below), `[0]`
+when no start in it could be divided. It is left out only when it is too
+long for the piece, or would leave the first piece without a row; the starts
+then stay whole. The receiver takes the table only beside rows of its own
+piece.
+
+A server's name in that table is one label, or the two labels its first
+double underscore or its slash separates (`codex_apps__github` is sent as
+`codex_apps/github`). A name of any other form goes unsent, because a name
+the receiver refuses costs the whole unit. The names each kind can carry are
+listed in `fixtures/context_counter/start_part_names.json`, which a test
+here and the receiver's own name rule are both held to; each side pins the
+file's SHA-256. An instruction file's path goes unsent when it holds a
+character the receiver does not print (a control, format or private use
+character), such as the joiner inside some emoji.
+
+A tool, server, agent or skill name the name rule refuses goes unsent: its
+tokens stay under the general label, or its start part under no name. Each
+such use adds one to `names_refused` on the source's
+`context_composition_v2_metrics` line, or to `server_names_ambiguous` when
+the reason is a server whose own name holds a double underscore (the tools
+of such a connector go by the general label today). The counts are per pass
+and are neither saved nor sent. A path of an instruction file inside the
+repository that goes unsent for its form counts in `names_refused` too.
+
 A nonempty day with 22 columns can also carry `wake_ups` on piece zero.
 Each row groups requests by reason and checked model. It counts requests
 whose last accepted usage time is more than one hour after the previous
@@ -1086,29 +1111,6 @@ more charges keeps its count. A measured day without a long pause sends `[0]`.
 Claude Code uses explicit human and peer markers and command completion
 notices. Several distinct arrivals count once under `several`. With no
 proven arrival the reason is `unknown`, including every Codex request.
-
-For Codex days with 22-column rows, the first piece also carries
-`start_parts`, with `[0]` when no start could be divided. If the table
-would exceed the piece size limit, or would leave the first piece without
-a row, the sender omits it and keeps the openings whole. The receiver takes
-the table only beside rows of its own piece. Claude Code always sends whole
-openings without this table.
-
-A server's name in that table is one label, or the two labels its first
-double underscore or its slash separates (`codex_apps__github` is sent as
-`codex_apps/github`). A name of any other form goes unsent, because a name
-the receiver refuses costs the whole unit. The names each kind can carry are
-listed in `fixtures/context_counter/start_part_names.json`, which a test
-here and the receiver's own name rule are both held to; each side pins the
-file's SHA-256.
-
-A tool, server, agent or skill name the name rule refuses goes unsent: its
-tokens stay under the general label, or its start part under no name. Each
-such use adds one to `names_refused` on the source's
-`context_composition_v2_metrics` line, or to `server_names_ambiguous` when
-the reason is a server whose own name holds a double underscore (the tools
-of such a connector go by the general label today). The counts are per pass
-and are neither saved nor sent.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
@@ -1170,13 +1172,39 @@ Closing a window drops pending evidence. Places remain while that window
 is open or a retained day still names it. Label withdrawal masks names in
 both pending and fitted parts.
 
+The Claude Code reader instead indexes the client's own log of a request:
+its shape (system text and tools), each message body and the request that
+names them. The file's count record keeps, by hash, only their places in the
+file, and only while a window waits for its first reply; shapes stay for the
+file, because a request after a compaction can use an earlier one. The first
+measured reply reads that one request's lines again by place, weighs them
+and drops the index. Neither the index nor a checkpoint holds text.
+
+Within the composition pass, the lent meter can also reuse successful cuts of
+tool lists, system sections and rendered attachments. It keeps at most 512
+digests and 8,192 weighted parts (219,136 bytes of array storage inside the
+meter allowance). Names are byte ranges into the current inputs. Each cut
+depends on the exact text and fields, the kind, label permission and whether
+the window follows a compaction. Repository paths are resolved on every use.
+The reader still verifies the indexed lines and fits each measurement anew.
+A full table or an unrepresentable name just means doing the cut again.
+
 Dividing happens on a unit's sums when its rows are made for sending
 (`window_start/unit.rs`). Each start's `opening` row becomes one row per
 group (`start_*` for a file's first window, `restart_*` after a compaction)
 and `by_you` for a first typed message, and the parts of a group add up to
-its row for each token type. If evidence is incomplete, any weight is
-unknown or zero, or the total differs from the measurement by 10% or more,
-the start keeps its one `opening` row and sends no parts.
+its row for each token type. A start whose request is not in the file, that
+holds a block with no known weight, or whose parts miss the measured size by
+10% or more keeps its one `opening` row and sends no parts.
+
+A Claude Code part takes a name only from a line whose own time allows it. A
+body has no time in the log and goes by the last line with one. A line that
+is skipped or cannot be read withdraws that permission until the next line
+with a time. An instruction file is named only when its path is provably
+plain: real folders from the checkout root down, no link at any step, no
+`..`, no other checkout on the way and a real file at the end. Anything else
+is counted without a name. Each path is checked once per scan and nothing is
+saved. A checkout that appears while a scan runs is seen by the next one.
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the
@@ -1189,8 +1217,8 @@ open step saves that weight, as before, and uploads carry the shares made
 from it.
 Rebuilt attachment fields, documents, tool references, ToolSearch results
 and items with a text block over 2 MiB keep their previous weights. Replies still split by
-length, and session starts do not use it. New vocabularies come only from
-public ctok releases.
+length. Window starts use the same counter to size their parts, never the whole.
+New vocabularies come only from public ctok releases.
 
 An item enters with its length weight and its text is held in memory, at
 most 256 KiB per window with its entries, and as much for the item being

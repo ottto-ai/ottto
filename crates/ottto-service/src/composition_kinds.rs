@@ -718,7 +718,9 @@ const MAX_CACHED_FOLDERS: usize = 4096;
 /// without running git), so a file in another checkout of the same
 /// repository keeps its repo-relative path. Once a map holds
 /// `MAX_CACHED_FOLDERS` entries, new folders and roots are not looked up
-/// (the file keeps its basename) and `skipped` counts them.
+/// (the file keeps its basename) and `skipped` counts them. The same holds
+/// for instruction file paths: past that many in one scan, a file is counted
+/// without a name.
 #[derive(Debug)]
 pub(crate) struct GitRootCache {
     lookup: bool,
@@ -729,6 +731,9 @@ pub(crate) struct GitRootCache {
     /// Lookups not made because a map was full.
     skipped: u64,
     repository_hash: fn(&Path) -> Option<String>,
+    /// Instruction files already checked, by the path as logged: the hash of
+    /// the repository and the path in it, when that path is plain.
+    plain_paths: std::collections::HashMap<String, Option<(String, String)>>,
 }
 
 impl Default for GitRootCache {
@@ -739,6 +744,7 @@ impl Default for GitRootCache {
             hashes: Default::default(),
             skipped: 0,
             repository_hash,
+            plain_paths: Default::default(),
         }
     }
 }
@@ -868,6 +874,56 @@ impl GitRootCache {
             .map(|rel| rel.to_string_lossy().into_owned())
             .filter(|rel| !rel.is_empty())
     }
+}
+
+impl GitRootCache {
+    /// An instruction file's path in the checkout of this repository that
+    /// holds it, or `None` unless the path is provably plain (`plain_path`).
+    /// Each path is checked once per scan. Nothing is kept for the next one.
+    pub(crate) fn path_in_repository(&mut self, raw: &str, hash: &str) -> Option<String> {
+        if !self.lookup {
+            return None;
+        }
+        if !self.plain_paths.contains_key(raw) {
+            if self.plain_paths.len() >= MAX_CACHED_FOLDERS {
+                self.skipped += 1;
+                return None;
+            }
+            let plain = plain_path(raw).and_then(|(root, relative)| {
+                Some(((self.repository_hash)(root)?, relative.to_string()))
+            });
+            self.plain_paths.insert(raw.to_string(), plain);
+        }
+        let (repository, relative) = self.plain_paths.get(raw)?.as_ref()?;
+        (repository == hash).then(|| relative.clone())
+    }
+}
+
+/// The checkout root and the path below it, for a path that is plain: a real
+/// file at the end, real folders from the root down to it, no link at any
+/// step, no `..`, and no other checkout on the way. This proves the good case
+/// and lists no bad ones: whatever is not proven, also by an error, is `None`.
+fn plain_path(raw: &str) -> Option<(&Path, &str)> {
+    let normal = |part: &str| !matches!(part, "" | "." | "..");
+    if !raw.strip_prefix('/')?.split('/').all(normal) {
+        return None;
+    }
+    let file = Path::new(raw);
+    if !file.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    // The first folder with a `.git` is the root, so none lies below it.
+    for folder in file.ancestors().skip(1) {
+        if !folder.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        match folder.join(".git").symlink_metadata() {
+            Ok(_) => return Some((folder, file.strip_prefix(folder).ok()?.to_str()?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Make a transcript-referenced path safe for the aggregate payload: strip the
