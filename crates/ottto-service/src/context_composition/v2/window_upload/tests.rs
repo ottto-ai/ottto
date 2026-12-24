@@ -16,8 +16,6 @@ impl From<Hint> for FetchedHint {
         Self {
             server_time: Some(hint.at),
             settings: Some(hint),
-            names_first: None,
-            account: None,
         }
     }
 }
@@ -67,10 +65,9 @@ pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
 
 fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
     f(&mut LineSink {
-        names_all_days: true,
-        names_through: None,
         replay: Default::default(),
         replay_seed: None,
+        place: None,
         history_cutoff: None,
         sink: Sink {
             base: &Default::default(),
@@ -128,6 +125,21 @@ fn checkpoint(s: &ParseState) -> Checkpoint {
         last_seen: 12,
         cold: None,
     }
+}
+
+#[test]
+fn generation_unique_after_index_loss_and_same_clock() {
+    let (mut index, mut s) = counted();
+    let first = s.counts[0].generation;
+    index
+        .begin_counts(&mut s, Mode::Full, 0, 0, None, 2, 100)
+        .unwrap();
+    assert!(s.counts[1].generation > first);
+    assert!(s.counts[1].window.is_none());
+    let (_, new) = enabled();
+    assert_ne!(first, new.counts[0].generation);
+    assert_eq!(first >> 21, 100);
+    assert!(generation(&mut 0, 1 << 42).is_none());
 }
 
 #[test]
@@ -1422,6 +1434,8 @@ struct Relay {
     last_body: Vec<u8>,
     compositions: Vec<Value>,
     status: u16,
+    /// Statuses for the next posts, before `status` applies.
+    statuses: VecDeque<u16>,
     fail_after: Option<usize>,
     /// The app is paused once this many posts went out, while the next one
     /// waits for its turn.
@@ -1432,10 +1446,6 @@ struct Relay {
 }
 
 impl Uploader for Relay {
-    fn names_account(&self) -> Option<String> {
-        Some("a".into())
-    }
-
     fn source_on(&self) -> bool {
         !self.paused.get()
     }
@@ -1465,7 +1475,7 @@ impl Uploader for Relay {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let scripted = self.replies.pop_front();
-        let status = self.status;
+        let status = self.statuses.pop_front().unwrap_or(self.status);
         let interrupt_first = self.interrupt_first;
         let server = std::thread::spawn(move || {
             if interrupt_first {
@@ -1561,6 +1571,7 @@ impl Example {
             last_body: Vec::new(),
             compositions: Vec::new(),
             status: 200,
+            statuses: Default::default(),
             fail_after: None,
             pause_after: None,
             paused: Cell::new(false),
@@ -1612,7 +1623,7 @@ impl Example {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
-            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+            names_first: i32::MIN,
             start: None,
         };
         let mut stats = SourceStats {
@@ -2249,7 +2260,6 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod answers;
-mod gate_answers;
 pub(in crate::context_composition::v2) mod marker;
 mod masks;
 pub(in crate::context_composition::v2) mod pieces;
@@ -2802,7 +2812,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         policy: Default::default(),
         details_enabled: true,
         names_withheld: false,
-        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+        names_first: i32::MIN,
         start: None,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);

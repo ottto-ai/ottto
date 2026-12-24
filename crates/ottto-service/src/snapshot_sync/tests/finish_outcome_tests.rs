@@ -268,7 +268,7 @@ fn pause_before_plain_resend_keeps_batch_owed() {
         .script
         .lock()
         .unwrap()
-        .push_back(AckScriptedPost::RefuseEncoding("415 Unsupported Media Type"));
+        .push_back(AckScriptedPost::RefuseEncoding);
     let encodings = || server.observer.lock().unwrap().as_ref().unwrap().gzip.clone();
     let (prep, index, scan) = home.prepare_raw();
     let index_path = prep.index_path.clone();
@@ -326,12 +326,64 @@ fn enabled_source_retries_refused_gzip_batch_in_plain() {
         .script
         .lock()
         .unwrap()
-        .push_back(AckScriptedPost::RefuseEncoding("400 Bad Request"));
+        .push_back(AckScriptedPost::RefuseEncoding);
     let (prep, index, scan) = home.prepare_raw();
     home.finish(prep, index, scan).unwrap();
     let observed = server.observer.lock().unwrap().take().unwrap();
     assert_eq!(observed.gzip, [true, false]);
     assert_eq!(observed.requests[0], observed.requests[1]);
+}
+
+/// [behaviour] A 400 to a gzip batch is not an encoding refusal: one POST, gzip
+/// stays on, and the batch stays owed until a later pass is acknowledged.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn bad_request_keeps_gzip_batch_owed_for_a_later_pass() {
+    // A regression would turn gzip off for the process; keep it in this child.
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let server = AckScriptedServer::new();
+    let mut home = AckFinishHome::new(&server);
+    *server.observer.lock().unwrap() = Some(AckBatchObserver::default());
+    server
+        .script
+        .lock()
+        .unwrap()
+        .push_back(AckScriptedPost::BadRequest);
+    let encodings = || server.observer.lock().unwrap().as_ref().unwrap().gzip.clone();
+    let offered = |post: usize| {
+        server.offered.lock().unwrap()[post]["snapshot_fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (prep, index, scan) = home.prepare_raw();
+    let index_path = prep.index_path.clone();
+    let progress_path = prep.upload_progress_path.clone();
+    home.finish(prep, index, scan).unwrap_err();
+    assert_eq!(encodings(), [true], "no plain resend in the same pass");
+    assert!(crate::snapshot_client::snapshot_upload_gzip_enabled());
+    let fingerprint = offered(0);
+    let progress = reload_progress(&home, &index_path, &progress_path);
+    assert!(progress.accepted_fingerprints.is_empty());
+    assert!(progress.quarantined_fingerprints.is_empty());
+    assert!(!ScanIndex::load(&index_path)
+        .unwrap()
+        .accepted_snapshot_fingerprint_recorded(&fingerprint));
+
+    let (prep, index, scan) = home.prepare_raw();
+    home.finish(prep, index, scan).unwrap();
+    assert_eq!(encodings(), [true, true], "the next pass sends gzip again");
+    assert_eq!(offered(1), fingerprint);
+    assert!(ScanIndex::load(&index_path)
+        .unwrap()
+        .accepted_snapshot_fingerprint_recorded(&fingerprint));
+
+    let (prep, index, scan) = home.prepare_raw();
+    home.finish(prep, index, scan).unwrap();
+    assert_eq!(encodings(), [true, true], "the ACK settled the batch");
 }
 
 #[derive(Clone, Copy, Debug)]

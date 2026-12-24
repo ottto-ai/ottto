@@ -10,7 +10,7 @@ use super::file::{LineSink, Source};
 use super::harvest::{index_path, state_dir, Mode, Run, SourceStats};
 use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
-use super::window_start::Saved;
+use super::window_start::{NameRules, Saved};
 use crate::composition_kinds::names::masked;
 use crate::context_counter::{DaySums, Window, TYPE_RULES};
 use crate::snapshot_client::{
@@ -44,11 +44,9 @@ pub(super) struct Hint {
     // Only a live response can select the upload layout. Both readers always count.
     #[serde(skip)]
     token_types: bool,
-}
-
-/// The signed-in account as the saved state names it.
-pub(super) fn account_key() -> Option<String> {
-    destination().ok().flatten()
+    // Only a live response can let an instruction file be named by its path.
+    #[serde(skip)]
+    instruction_paths: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -76,23 +74,6 @@ pub(super) fn binding_current(
 pub(super) struct FetchedHint {
     settings: Option<Hint>,
     server_time: Option<i64>,
-    /// The first day names may go, when this answer gives one.
-    names_first: Option<super::aggregate::Day>,
-    /// The account that day is kept for, when no upload of this pass says.
-    account: Option<String>,
-}
-
-/// Where a pass gets its first day with names: only from the refresh that
-/// also keeps it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Named {
-    /// There is no record to keep a day in. Names are left out of the pass;
-    /// its counts still go.
-    #[default]
-    Unsaved,
-    /// The day kept for the account, with this pass's answers in it. None:
-    /// no answer gave one, or the account could not be read.
-    Kept(Option<super::aggregate::Day>),
 }
 
 fn server_nanos(value: &str) -> Option<i64> {
@@ -104,32 +85,6 @@ fn server_nanos(value: &str) -> Option<i64> {
 }
 
 impl FetchedHint {
-    /// An answer that carries only the server's time.
-    #[cfg(test)]
-    pub(in crate::context_composition::v2) fn at(seconds: i64) -> Self {
-        Self {
-            settings: None,
-            server_time: Some(seconds * 1_000_000_000),
-            names_first: None,
-            account: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::context_composition::v2) fn named(&self) -> Option<super::aggregate::Day> {
-        self.names_first
-    }
-
-    /// The same answer, with the first day names may go.
-    #[cfg(test)]
-    pub(in crate::context_composition::v2) fn naming(
-        mut self,
-        day: Option<super::aggregate::Day>,
-    ) -> Self {
-        self.names_first = day;
-        self
-    }
-
     pub(super) fn live(h: crate::snapshot_client::ActivityHintResponse) -> Result<Self> {
         Self::from_response(h, destination)
     }
@@ -141,8 +96,6 @@ impl FetchedHint {
         let mut fetched = Self {
             server_time: server_nanos(&h.server_time),
             settings: None,
-            names_first: super::upload::first_named_day(h.names_first_day),
-            account: None,
         };
         if !h.context_footprint_harvest_enabled || h.session_days == Some(false) {
             fetched.settings = Some(Hint::default());
@@ -165,6 +118,7 @@ impl FetchedHint {
             // The server names the lowest counting rules it accepts. A
             // build under them sends no tokens by type.
             token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
+            instruction_paths: h.workspace_labels_explicit == Some(true),
         });
         Ok(fetched)
     }
@@ -189,11 +143,6 @@ pub(super) struct Gate {
     erased_through: BTreeMap<String, u64>,
     erased_all_through: u64,
     checked_at: i64,
-    /// The latest first day names may go that an answer gave, per account
-    /// (the key of `latest`). Read by `first_named_day` only. A build from
-    /// before this field skips it, and drops it when it next saves.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    names_first: BTreeMap<String, super::aggregate::Day>,
     #[serde(skip)]
     fresh_hint: bool,
     #[serde(skip)]
@@ -201,17 +150,6 @@ pub(super) struct Gate {
     // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
-    /// Names and totals of every day may go, also the names of late results.
-    #[serde(skip)]
-    named: Named,
-    /// The account `named` was worked out for, for the pass's later refresh.
-    #[serde(skip)]
-    account: Option<String>,
-    #[serde(skip)]
-    pub(super) names_all_days: bool,
-    /// The server's UTC day in this pass's answer, when it gave one.
-    #[serde(skip)]
-    pub(super) names_through: Option<super::aggregate::Day>,
 }
 
 fn uninterrupted(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -806,15 +744,7 @@ impl Gate {
         Ok(true)
     }
 
-    /// Counting is switched off for this app. The answer's first day with
-    /// names is still kept.
-    pub(super) fn disable(
-        run: &Run,
-        source: Source,
-        server_time: &str,
-        named: Option<super::aggregate::Day>,
-        stats: &mut SourceStats,
-    ) {
+    pub(super) fn disable(run: &Run, source: Source, server_time: &str, stats: &mut SourceStats) {
         Gate::refresh(
             (&run.state_dir, run.clock),
             OffsetDateTime::now_utc,
@@ -822,8 +752,6 @@ impl Gate {
             FetchedHint {
                 settings: Some(Hint::default()),
                 server_time: server_nanos(server_time),
-                names_first: named,
-                account: named.and_then(|_| account_key()),
             },
             None,
             None,
@@ -917,7 +845,6 @@ impl Gate {
             Some(t) => t.uploader.window_hint().ok()?,
             None => FetchedHint::default(),
         };
-        let answered_at = hint.server_time;
         let mut gate = Self::refresh(
             (&run.state_dir, run.clock),
             OffsetDateTime::now_utc,
@@ -928,56 +855,10 @@ impl Gate {
             stats,
         )?;
         gate.restore_check(index);
-        gate.answered(answered_at);
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
-            match gate.named {
-                Named::Kept(day) => target.names_first = day,
-                Named::Unsaved => {
-                    target.names_first = None;
-                    target.policy.session_titles_enabled = false;
-                    target.policy.workspace_labels_enabled = false;
-                    stats.count("uploads_names_unsaved", 1);
-                }
-            }
-            gate.names_all_days =
-                target.start.is_none() && target.names_from() == Some(super::upload::ALL_DAYS);
         }
         Some(gate)
-    }
-
-    /// The server's day, from the time of this pass's answer.
-    fn answered(&mut self, at: Option<i64>) {
-        self.names_through = at
-            .and_then(|at| OffsetDateTime::from_unix_timestamp_nanos(at.into()).ok())
-            .map(|at| super::aggregate::day_of(at.date()));
-    }
-
-    /// The first day names may go in this pass, and whether the saved one
-    /// moved. The server decides the day; an answer can arrive out of order,
-    /// so a day already seen for this account is never moved back. Without
-    /// an answer in this pass there is none, whatever is saved. An answer
-    /// that sets no limit has nothing to keep.
-    fn first_named_day(
-        &mut self,
-        account: &str,
-        answered: Option<super::aggregate::Day>,
-    ) -> (Option<super::aggregate::Day>, bool) {
-        let Some(answered) = answered else {
-            return (None, false);
-        };
-        match self.names_first.get_mut(account) {
-            Some(saved) if *saved >= answered => (Some(*saved), false),
-            Some(saved) => {
-                *saved = answered;
-                (Some(answered), true)
-            }
-            None if answered == super::upload::ALL_DAYS => (Some(answered), false),
-            None => {
-                self.names_first.insert(account.to_owned(), answered);
-                (Some(answered), true)
-            }
-        }
     }
 
     fn same_pass(&self, pass: &Self) -> bool {
@@ -1044,24 +925,7 @@ impl Gate {
         let sample = samples.record(result, stats);
         // An out-of-range sample still has to apply settings such as opt-out.
         let now = now.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
-        // Every answer counts, the one before the session-day send too: an
-        // older answer in a later pass must not bring an earlier day back.
-        // The account is read once, here, and kept for the pass.
-        let answered = [hint.names_first, target.and_then(|t| t.names_first)];
-        let account = (hint.account.clone())
-            .or_else(|| pass.and_then(|p| p.account.clone()))
-            .or_else(|| target.and_then(|t| t.uploader.names_account()));
         dirty |= gate.update(hint, sample, now);
-        let mut day = None;
-        for answered in answered.into_iter().flatten() {
-            let Some(account) = &account else { break };
-            let (kept, moved) = gate.first_named_day(account, Some(answered));
-            (day, dirty) = (kept, dirty | moved);
-        }
-        // What the pass uses is what was kept: without the save below there
-        // is no pass.
-        gate.named = Named::Kept(day);
-        gate.account = account;
         if dirty {
             stats.record_install(write_json(&path, &saved).ok()?);
         }
@@ -1425,7 +1289,10 @@ impl Index {
                 call.skill = None;
             }
             finish(records, revision, true);
-            records.retain(|r| !r.units.is_empty());
+            records.retain_mut(|r| {
+                r.starts.forget_lines();
+                !r.units.is_empty()
+            });
             if !gate.counting() || !plain_session_id(&s.session) {
                 return Ok(());
             }
@@ -1650,6 +1517,8 @@ pub(super) struct Receipt {
     // Freeze the whole unit's layout, including pieces rebuilt from the shard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     by_column: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    instruction_paths: bool,
     #[serde(skip)]
     claude: bool,
     #[serde(skip)]
@@ -1873,16 +1742,14 @@ impl Receipt {
         key: &str,
         info: &ScopeInfo,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
-        // Only Codex measures starts. Even an empty result reports that
-        // measurement, unless the table is too long for the first piece.
+        // Parts too long for the first piece must not hold back the counts.
         if self.by_column
             && s.sends_types()
-            && !self.claude
-            && let Ok(pieces) = self.pieces_of(r, s, key, info, Some(&r.starts))
+            && let Ok(pieces) = self.pieces_of(r, s, key, info, true)
         {
             return Ok(pieces);
         }
-        self.pieces_of(r, s, key, info, None)
+        self.pieces_of(r, s, key, info, false)
     }
 
     fn pieces_of(
@@ -1891,16 +1758,18 @@ impl Receipt {
         s: &DaySums,
         key: &str,
         info: &ScopeInfo,
-        starts: Option<&Saved>,
+        divided: bool,
     ) -> Result<(usize, std::vec::IntoIter<Piece>)> {
-        let (s, hidden) = self.project(s);
-        let (s, start_parts) = match starts {
-            Some(starts) => {
-                let (divided, parts) = starts.divide_openings(s, !self.withheld);
-                (divided, Some(parts))
-            }
-            None => (s, None),
-        };
+        let (mut s, hidden) = self.project(s);
+        let start_parts = divided.then(|| {
+            let names = NameRules {
+                labels: !self.withheld,
+                paths: self.instruction_paths,
+            };
+            let (divided, parts) = r.starts.divide_openings(std::mem::take(&mut s), names);
+            s = divided;
+            parts
+        });
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
@@ -2287,6 +2156,7 @@ impl Projections {
                 charge_left_waiting: waiting,
                 skills_cache,
                 by_column,
+                instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
@@ -2739,10 +2609,10 @@ pub(super) fn send(
         return None;
     }
     // A same-day hint can be newer in the pass than in the install record.
-    gate.current.token_types &= pass
-        .latest
-        .get(&gate.current.destination)
-        .is_none_or(|&at| gate.current.at >= at);
+    let newest =
+        (pass.latest.get(&gate.current.destination)).is_none_or(|&at| gate.current.at >= at);
+    gate.current.token_types &= newest;
+    gate.current.instruction_paths &= newest;
     let build =
         ottto_core::compiled_build_id().unwrap_or_else(ottto_core::compiled_release_version);
     let folders = if gate.current.folders {

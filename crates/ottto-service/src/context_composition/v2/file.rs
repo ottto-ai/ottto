@@ -4,11 +4,12 @@
 
 use super::super::image_size::Images;
 use super::aggregate::{stable_hash, Day, Entered, Sink, Slot};
-use super::checkpoint::{OpenCall, ParseState};
+use super::checkpoint::ParseState;
 use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
 use super::replay::ReplayWatch;
 use super::upload::safe_file_name;
+use super::window_start::claude::At;
 use super::{claude, codex};
 use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Request1,
@@ -51,9 +52,6 @@ pub(super) struct LineStats {
     /// File names left out of the totals: not display-safe (the tokens
     /// still count, under no file).
     pub(super) unnamed_files: u64,
-    /// Tool results counted without their names: read in a later pass than
-    /// their call, or on another day, while names have to belong to a day.
-    pub(super) unnamed_results: u64,
     /// Codex `web_search_end` events inside an open call: the call's output
     /// holds the search, so it counts once, there.
     pub(super) web_search_in_call: u64,
@@ -101,6 +99,66 @@ impl Names<'_> {
             Names::Raw => Some(raw.to_string()),
         }
     }
+
+    /// The path of an instruction file inside the scope's repository, in the
+    /// form the server takes; anything else has no name.
+    pub(super) fn instruction_path(&mut self, raw: &str) -> Option<Box<str>> {
+        let path = match self {
+            Names::Resolve {
+                cache,
+                repository_hash,
+                ..
+            } => cache.path_in_repository(raw, (*repository_hash)?)?,
+            #[cfg(test)]
+            Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
+        };
+        // A file outside the repository has no path to send: not counted.
+        instruction_name(&path).or_else(kinds::names::refused)
+    }
+}
+
+/// The path of an instruction file as the server takes it, unchanged, or
+/// `None`. The server wants every character printable; `is_plain_path` has
+/// refused control characters and odd spaces, `unprintable` refuses the rest.
+pub(super) fn instruction_name(path: &str) -> Option<Box<str>> {
+    let parts = || path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+    (kinds::shell::is_plain_path(path)
+        && !path.contains(|ch: char| ch == ':' || unprintable(ch))
+        && parts())
+    .then(|| path.into())
+}
+
+/// Unicode's format characters (Cf) and private use areas (Co). Letters,
+/// accents, vowel signs, emoji and dashes are none of these. A character no
+/// Unicode version has assigned passes here and is refused by the server.
+fn unprintable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{AD}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61C}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
+    )
 }
 
 /// What line handlers write to: the scope's totals and the counters.
@@ -111,16 +169,32 @@ pub(super) struct LineSink<'a> {
     /// Day for lines without a timestamp: the day they are read.
     pub(super) fallback_day: Day,
     pub(super) history_cutoff: Option<super::checkpoint::Stamp>,
-    /// `Gate::names_all_days`: no name has to belong to a day.
-    pub(super) names_all_days: bool,
-    /// `Gate::names_through`: the server's UTC day when this pass began.
-    pub(super) names_through: Option<Day>,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
     pub(super) replay: ReplayWatch,
     /// Defer the overlap read until a complete new Claude line exists.
     pub(super) replay_seed: Option<(&'a File, &'a mut u64)>,
+    /// The file and the current line's place in it (Claude only).
+    pub(super) place: Option<Place>,
+}
+
+/// Lets a window start read its earlier lines again, without moving the
+/// reader. A line is held only while it is weighed.
+pub(super) struct Place {
+    pub(super) file: File,
+    pub(super) at: At,
+    pub(super) bytes: u64,
+}
+
+impl Place {
+    pub(super) fn read(&mut self, at: At) -> Option<String> {
+        use std::os::unix::fs::FileExt;
+        let mut line = vec![0; usize::try_from(at.len).ok()?];
+        self.file.read_exact_at(&mut line, at.offset).ok()?;
+        self.bytes += at.len;
+        String::from_utf8(line).ok()
+    }
 }
 
 /// A standalone tool list or all the lists installed by a compaction.
@@ -285,22 +359,6 @@ pub(super) fn result_key(
 }
 
 impl LineSink<'_> {
-    /// Whether a line's names may be stored under its day. Under a day limit
-    /// the line has to be dated, and on a day the server had begun: a line
-    /// dated after the server's own day comes from a clock that runs ahead,
-    /// and that day may not have begun when labels were still off.
-    pub(super) fn day_known(&self, day: Day, ts: Option<i64>) -> bool {
-        self.names_all_days || (ts.is_some() && self.names_through.is_none_or(|last| day <= last))
-    }
-
-    /// Whether a result's names may be stored under its day: its call was made
-    /// on that day too, and was read in this pass. Uploads name whole days, so
-    /// a name has to belong to the day it is stored under.
-    pub(super) fn may_name(&self, day: Day, ts: Option<i64>, call: Option<&OpenCall>) -> bool {
-        self.names_all_days
-            || (self.day_known(day, ts) && call.is_some_and(|call| call.day == Some(day)))
-    }
-
     pub(super) fn bad_line(&mut self, state: &mut ParseState) {
         self.stats.bad_lines += 1;
         if let Some(w) = self.counter(state, false) {
@@ -366,9 +424,7 @@ impl LineSink<'_> {
         copied: bool,
         ctx: &LineCtx<'_>,
         images: Images,
-        named: bool,
     ) {
-        let slot = |kind, part, tool: &str| Slot::new(kind, part, if named { tool } else { "" });
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
         for cell in &cells {
@@ -376,13 +432,14 @@ impl LineSink<'_> {
                 .tool
                 .as_ref()
                 .map_or(call.tool.as_str(), |tool| tool.as_str());
+            let slot = Slot::new(cell.kind, cell.part, tool);
             self.composition(
                 state,
                 day,
-                slot(cell.kind, cell.part, tool),
+                slot,
                 cell.tokens,
                 0,
-                cell.file.as_deref().filter(|_| named),
+                cell.file.as_deref(),
                 ts,
                 copied,
             );
@@ -403,15 +460,10 @@ impl LineSink<'_> {
             && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
         {
             image_tokens = images.tokens;
-            let slot = slot(kind, part, call.tool.as_str());
+            let slot = Slot::new(kind, part, call.tool.as_str());
             self.composition(state, day, slot, image_tokens, count, None, ts, copied);
         }
         if copied {
-            return;
-        }
-        if !named {
-            self.stats.unnamed_results += 1;
-            self.sink.unnamed_tool(day, &state.session);
             return;
         }
         for (tool, tokens, kind, _) in tools {
@@ -462,21 +514,15 @@ impl LineSink<'_> {
         &mut self,
         state: &mut ParseState,
         day: Day,
-        mut slot: Slot,
+        slot: Slot,
         tokens: u64,
         images: u64,
-        mut file: Option<&str>,
+        file: Option<&str>,
         ts: Option<i64>,
         copied: bool,
     ) {
         if !self.sink.window.contains(day) {
             return;
-        }
-        // Counted on the day it is read, which is not known to be its own, or
-        // on a day the server has not begun.
-        if !self.day_known(day, ts) {
-            slot.server = None;
-            file = None;
         }
         debug_assert!(
             Kind::V2.contains(&slot.kind),
@@ -546,6 +592,14 @@ pub(super) fn read_lines(
     out: &mut LineSink,
     deadline: Instant,
 ) -> Result<ReadEnd, ReadError> {
+    let again = (source == Source::Claude && !state.counts.is_empty())
+        .then(|| file.try_clone().ok())
+        .flatten();
+    out.place = again.map(|file| Place {
+        file,
+        at: At::default(),
+        bytes: 0,
+    });
     let mut reader = LineReader::open(file, offset, end).map_err(|_| ReadError { bytes: 0 })?;
     // A compaction can activate the window partway through this page.
     let _meter = if state.counts.is_empty() {
@@ -568,6 +622,7 @@ pub(super) fn read_lines(
             break;
         }
         count += 1;
+        let from = reader.position();
         let event = match reader.next_event() {
             Ok(event) => event,
             Err(_) => {
@@ -586,6 +641,13 @@ pub(super) fn read_lines(
                         out.replay = watch;
                         *bytes += read;
                     }
+                    if let Some(place) = &mut out.place {
+                        place.at = At {
+                            offset: from,
+                            len: line.len() as u64,
+                            digest: 0,
+                        };
+                    }
                     claude::handle_line(out, state, line);
                 }
                 Source::Codex => codex::handle_line(out, state, line),
@@ -595,9 +657,10 @@ pub(super) fn read_lines(
     }
     // Text is never saved, and the counter is lent only until here.
     out.settle_text(state);
+    let again = out.place.take().map_or(0, |place| place.bytes);
     Ok(ReadEnd {
         offset: reader.position(),
-        bytes: reader.position() - offset,
+        bytes: reader.position() - offset + again,
         cut: cut && reader.position() < end,
         buffer_bytes,
     })

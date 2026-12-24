@@ -11,6 +11,10 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- When the settings check at the start of an upload pass fails, session-start sizes with names and the MCP inventory now wait for the next pass instead of using the last saved Readable labels setting.
+- Usage uploads now switch from compressed to uncompressed only when the server
+  says it cannot read the compressed data. A general bad-request answer no longer
+  does this: the usage stays pending and a later pass sends it again.
 - Pausing Codex now stops daily comparisons, cloud task listing and their uploads
   for all Codex logins on this Mac. Data, permissions and exclusions stay.
   Requests already sent and commands already running can finish. After Resume,

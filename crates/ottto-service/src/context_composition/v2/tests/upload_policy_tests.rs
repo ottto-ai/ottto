@@ -87,7 +87,7 @@ fn a_label_flip_alone_uploads_once_and_an_old_ack_stays_quiet() {
             policy: labels(on),
             details_enabled: false,
             names_withheld: false,
-            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+            names_first: Day::MIN,
             start: None,
         };
         upload_scope(&dir, Source::Claude, &scope, &mut target, now, window).outcome
@@ -121,7 +121,7 @@ fn withheld_payload(scope: &Scope, names_withheld: bool, on: bool) -> Value {
         policy: labels(on),
         details_enabled: true,
         names_withheld,
-        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+        names_first: Day::MIN,
         start: None,
     };
     let (request, _) = build_request(scope, Source::Claude, &target, now, window, 0);
@@ -196,7 +196,7 @@ fn a_changed_roster_defers_a_saved_scope_without_an_ack() {
         policy: labels(true),
         details_enabled: false,
         names_withheld: false,
-        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+        names_first: Day::MIN,
         start: None,
     };
     confirmed::tests::change_roster(&dir, SnapshotSource::ClaudeCode);

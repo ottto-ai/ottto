@@ -40,9 +40,6 @@ impl Receiver {
 }
 
 impl Uploader for Receiver {
-    fn names_account(&self) -> Option<String> {
-        Some("a".into())
-    }
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         if let Some(at) = self.typed_at {
             return Ok(window_upload::tests::typed_hint(at));

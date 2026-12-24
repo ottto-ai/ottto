@@ -151,21 +151,6 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
 }
 
 #[test]
-fn only_the_first_codex_piece_reports_an_empty_start_table() {
-    let (_, state) = counted();
-    let receipt = Receipt {
-        by_column: true,
-        ..Default::default()
-    };
-    let (_, mut pieces) = receipt
-        .pieces(&state.counts[0], &rows(PIECE_ROWS + 1, 1), KEY, &info())
-        .unwrap();
-    assert!(pieces.len() > 1);
-    assert_eq!(pieces.next().unwrap().envelope["start_parts"], json!([0]));
-    assert!(pieces.all(|p| p.envelope.get("start_parts").is_none()));
-}
-
-#[test]
 fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
     let mut sums = rows(4200, 56);
     for (window, items) in &sums.windows {
@@ -206,11 +191,13 @@ fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
     }
     assert!(posted.len() > 1);
     assert_eq!(posted[0]["pieces"], posted.len());
+    // Measured, with no start in it to divide; only the first piece says so.
+    assert_eq!(posted[0]["start_parts"], json!([0]));
+    assert!(posted[1..].iter().all(|p| p.get("start_parts").is_none()));
     assert_eq!(posted[0]["wake_ups"], json!([0]));
     assert!(posted[1..]
         .iter()
         .all(|unit| unit.get("wake_ups").is_none()));
-    assert!(posted.iter().all(|p| p.get("start_parts").is_none()));
     assert_eq!(count, 4200);
 
     let receipt = e.ack().windows.into_values().next().unwrap();
@@ -718,6 +705,7 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
             last_body: Vec::new(),
             compositions: Vec::new(),
             status: 200,
+            statuses: Default::default(),
             fail_after: None,
             pause_after: None,
             paused: Cell::new(false),

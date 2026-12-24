@@ -166,10 +166,11 @@ timestamps, usage totals, model usage, hashed workspace identity, and
 display-safe account or plan evidence.
 
 Snapshots also carry per-session activity counts, whatever the Readable labels
-setting: tool calls, shell commands, patch operations, files changed, lines
-added and removed, web searches, MCP calls and subagent starts. These are
-numbers only; the commands, arguments, paths, patches and tool output behind
-them stay local.
+setting: tool calls, shell commands, patch operations, files changed, lines added
+and removed, web searches, MCP calls and subagent starts. Tool calls are counted
+per tool name (with Readable labels off, only built-in tools by name); the rest are
+numbers only. The commands, arguments, patches and tool output behind them stay
+local.
 
 Session links are off by default. When they are on, each session can upload up
 to 50 links to pull requests, issues or merge requests (the URL's host,
@@ -323,7 +324,8 @@ backend advertises support, a template or skill fact may additionally include
 one display label: either a sanitized prompt prefix of at most 96 bytes or an
 allowlisted skill name of at most 64 bytes. New daemons default this capability
 off with older backends. Turning off the existing setting strips these labels
-and session titles before upload while preserving opaque grouping identifiers.
+and session titles before upload while preserving opaque prompt and template
+grouping identifiers.
 The daemon does not upload a full prompt, response, scheduled-task prompt,
 definition path, transcript path, or HMAC key. Path-like prompt fragments are
 replaced with `[path]`. Provider schedule inventory is bounded, cached for six
@@ -361,49 +363,32 @@ task, separately from its display title. Only the opaque identifier is uploaded;
 the masked words are temporary local memory. The server issues the tenant key and
 can use it to confirm a task it already knows.
 
-Upload settings apply going forward. Turning a setting on applies to sessions
-that are active after it is turned on: a session that has already ended keeps
-what it uploaded before, and the daemon reads no transcript again to fill it
-in. The next paragraph says which days the daily context can name. Turning a
-setting off takes effect on the Mac when an upload pass next reads the setting.
-Turning Readable labels off also hides names already uploaded. Turning session
-links off stops new links; links already uploaded stay stored.
+Upload settings apply going forward. Turning a setting on applies to sessions that
+are active after it is turned on. Changing a setting does not by itself make Ottto
+read a transcript again. What happens when Ottto reads an ended session again is
+under **Readable Labels** below. The next paragraph says which days the daily
+context can name. Codex cloud tasks are different: with Readable labels on again, a
+finished task that is listed again can get its title and environment name.
+Turning a setting off takes effect on the Mac when an upload pass next reads the
+setting. Turning Readable labels off also hides names already uploaded. Turning
+session links off stops new links; links already uploaded stay stored.
 
 Daily context composition uploads name tools, MCP servers, files and folders
-only for the UTC days the server allows for this account on this Mac. Its
-settings answer gives the first such day: the day after readable labels were
-last switched on, and after this account last connected this Mac following
-another account. The server decides this from its own record of the Mac's
-connections; the Mac keeps no record of earlier accounts for it. When the
-server sets no limit and the Mac has no such day saved, names go for every day.
-Otherwise a folder's label goes only once a tool was used there on an allowed
-day, and a session's largest tool only when all its uploaded days are allowed.
-The seven-day and 30-day file lists go by name once all their days are allowed.
-Totals of other days, and all-time totals, go without names. The daemon then
-keeps a result's names only if it read the tool call in the same pass and both
-happened on the same UTC day, and only for a day the server had already begun
-when the daemon read it. Days are told by the Mac's clock. If that clock runs
-ahead, work done in the last minutes of a UTC day, before labels were switched
-on in those same minutes, can be dated on the next day and named when it is
-first read, or read again, after midnight. If a pass gets no first day while
-readable labels are on (the settings check fails, an older server, an answer
-the Mac cannot read, or a server that cannot tell), the daily context upload
-waits, totals included, for an answer that does. A result read in such a pass
-goes without names if its call was read in an earlier pass, also when the
-server sets no limit. The Mac saves the latest first day it was given for each
-account, in the state of its session counter under the account key that state
-already holds, and does not go back to an earlier one. A pass uses only a day
-it could keep there: if the account cannot be read, the folders wait for the
-next pass, and on a Mac that has lost that state the daily context upload goes
-without names, totals as before. Each folder's upload receipt holds the first
-day its last upload was built with; when the day in force is another one, or
-the receipt does not say, the folder is checked again in the next pass. It then
-uploads again, also when its names stay the same; only without a limit, then
-and now, does an unchanged folder not upload. One case stays as an earlier
-version left it: that version stored a tool's name under the day its result
-arrived, so a call made while labels were off, whose result came on a later,
-allowed day, can still go with its name: in the tool list until that day is 30
-days old, and as a session's largest tool until it is 92 days old.
+only from a first UTC day on, which the server gives in each settings answer.
+Names go from the second UTC day after readable labels were last switched on. If
+the server cannot rule out that another account was once connected on this Mac,
+they also go only from the second UTC day after this account last connected it.
+The day in between goes without names, because a tool result counts on the day
+it arrives and its call may be from the day before. If neither applies, names go
+for every day. A folder's label goes once the folder was used on a day with
+names, and a session's largest tool only when all its uploaded days have names.
+The seven-day and 30-day file lists go by name once all their days do. Totals of
+earlier days, and all-time totals while there is a first day, go without names.
+If the first day moves later, a folder with new work uploads without the earlier
+names in the next pass, and a quiet folder within about a week. If an answer
+gives no first day, the totals go without names. One case remains: the result of
+a tool call that stayed open for more than a whole UTC day can go with its name
+although the call was made before names could go.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks
@@ -503,15 +488,17 @@ The workspace's **Usage check from your Mac** switch controls context reading,
 including Claude Code context and auto memory, Codex session-start footprints,
 and context composition (including its linked-worktree metadata). These
 harvesters wait for a successful server settings check when they have no saved
-decision for the current destination. If a later check fails, footprint and
-composition can use the last saved setting. Auto memory and scheduled-task
+decision for the current destination. If a later check fails, composition can
+use the last saved setting; a footprint uses it only when it sends no names, and
+otherwise waits for the next pass. Auto memory and scheduled-task
 lists require a fresh response that asks for them. Hourly linked-worktree
 mapping uses the saved setting, which composition refreshes during each scan,
 about every eight hours.
 
 When enabled by the server, the daemon also counts daily context use per
 session. If a settings request fails, local counting continues under the last
-confirmed settings. Each upload pass requires a fresh settings check.
+confirmed settings. Before uploading these counts, Ottto checks the settings again.
+If that check fails, it sends none of them in that pass.
 When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 45 days).
 When a later pass retries an upload, the daemon rebuilds it from saved
 counts using the latest settings. Logout discards the account's
@@ -607,15 +594,18 @@ and disabled labels also mask those names. A result can use a name only
 if the call and any inner tool that supplied it also qualify. A change to
 either time masks pending counts.
 
-When daily counts include tokens by type, Ottto can break down the start
-of a Codex context window into parts. These include instructions, tools,
-MCP server and skill listings, memory, hook output, a compaction summary
-and conversation kept after compaction. For each part, the upload includes
-the checked model ID, token charges by type, how many windows started with
-it, its size at the latest such start and the time of that start. With
-readable labels on, a part can include the checked name of a tool, MCP
-server or skill. With labels off, parts have no names. The text of each
-part stays on the Mac.
+For each context window, daily counts also divide its start into parts. A
+part can be the app's own instructions, a tool definition, the tools an
+MCP server lists, an MCP server's instructions, a skill's listing line, an
+agent's listing line, an instruction file, memory, hook output, the
+summary after a compaction, or conversation kept after it. For each part
+the upload has its size in tokens, how many windows started with it, the
+time of the latest one, the checked model ID and the tokens charged for it
+by type. With readable labels on, a part can include the checked name of
+the tool, MCP server, skill or agent, and the path of an instruction file
+inside its repository. An instruction file outside the repository is
+counted without a name. With readable labels off, parts have no names. The
+text of a part never leaves the Mac.
 
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
@@ -625,7 +615,8 @@ images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
 For Claude Code, the Mac estimates the size of visible text locally,
 without a network request, to divide a measured increase between parts. The measured total stays the same.
-These uploads exclude file names, command arguments and transcript text.
+These uploads exclude command arguments, transcript text and file names,
+except the instruction file paths described above.
 
 After the server confirms daily counts for an agent and account, the next
 composition pass omits the separate seven-day detail lists. When counting
@@ -672,19 +663,25 @@ Codex it also reports whether the bundled browser, Chrome and computer-use
 plugins are enabled. Server commands, arguments, working directories,
 environment values and URLs are not sent. HTTP and SSE servers are not
 contacted and upload no tools, and disabled servers are not started. An
-unchanged inventory is uploaded again at most weekly. Each time the Ottto server
-accepts an inventory upload, it sends the name, description and input schema of
-each Claude Code tool in it to Anthropic's token-count API, only to count how
-many tokens those tool definitions add to every session. Anthropic's commercial
-terms do not allow it to train models on data sent to its API. Setting
+unchanged inventory is uploaded again at most weekly. Before it stores an inventory
+upload, the Ottto server can send the name, description and input schema of the
+Claude Code tools in it to Anthropic's token-count API, only to count the tokens in
+those tool definitions. It does not do this for an upload that it refuses because
+Readable labels or MCP inventory harvesting is off when the upload arrives. If either
+is turned off while a count is running, the definitions can already have been sent for
+that count, and the inventory is not stored. Anthropic's commercial terms do not allow
+it to train models on data sent to its API. Setting
 `OTTTO_MCP_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/mcp_inventory/disabled` turns this off on
-the Mac. The inventory waits for a successful server settings check when it has
-no saved decision for the current destination and uses its last known settings
-when a later check fails. Each time the Ottto server
-accepts an inventory upload, it sends the name, description and input schema of
-each Codex tool in it to OpenAI's input-token count API, only to count how many
-tokens those tool definitions add to every session. OpenAI's
+the Mac. For each app, an inventory pass starts with a server settings check. If
+that check fails, the pass starts no MCP server, sends no inventory and waits
+for the next pass. Before it stores an inventory upload, the Ottto server
+can send the name, description and input schema of the Codex tools in it to
+OpenAI's input-token count API, only to count the tokens in those tool definitions.
+It does not do this for an upload that it refuses because Readable labels or MCP
+inventory harvesting is off when the upload arrives. If either is turned off while a
+count is running, the definitions can already have been sent for that count, and the
+inventory is not stored. OpenAI's
 [API data guide](https://developers.openai.com/api/docs/guides/your-data) says
 data sent to its API is not used to train models unless you opt in.
 
@@ -797,6 +794,13 @@ MCP tools it lists with their token counts, when the result changes (an
 unchanged result at most weekly); setting
 `OTTTO_CONTEXT_FOOTPRINT_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/context_footprint/disabled` turns it off.
+
+When the Mac uploads a Claude Code context read while Readable labels is on, the
+Ottto server can send the names of the MCP tools in it, one list per MCP server, to
+Anthropic's token-count API, only to count their tokens. A list it has already
+counted is normally not sent again. Turning Readable labels or MCP inventory
+harvesting off stops this once the server has the change; a count already running
+can still finish.
 
 Claude Code auto memory folders: while Claude is on for this Mac, **Usage check
 from your Mac** is on, the server asks for it and the context read's local
@@ -966,23 +970,28 @@ it waits until the Claude sign-in changes.
 
 ## Readable Labels
 
-The **Readable labels** setting applies only to what is uploaded. Local data stays
-on the Mac either way, and the Mac app keeps showing it.
+The **Readable labels** setting controls what is uploaded and what Ottto's pages
+show. Local data stays on the Mac either way, and the Mac app keeps showing it.
 
 With Readable labels off, in upload passes that start after the change and can
 read the setting:
 
 - Session titles and workspace and repository names are not uploaded.
-- Per-item names are not uploaded: skills, custom agents, memory and instruction
-  files, MCP servers and tools, and the files that entered a session's context.
-  Token totals per category still upload, so "MCP tools use 12k tokens" stays
-  visible without naming a tool. Once the server accepts them, unnamed counts and
-  token totals per kind upload too: sizes and counts, not names, and not anonymity.
+- Private per-item names are not uploaded: skills, custom agents, memory and
+  instruction files, MCP servers and tools, and the files that entered a session's
+  context. Some fixed names still are: bundled skill names, instruction file names
+  such as `CLAUDE.md` and `AGENTS.md`, and the public connector IDs described
+  above. The names of the apps' built-in tools are still uploaded too, from a fixed
+  list. A tool you added yourself is not named, unless it has the same name as a
+  built-in tool. Token totals per category still upload, so "MCP tools use 12k
+  tokens" stays visible without naming a tool. Once the server accepts them,
+  unnamed counts and token totals per kind upload too: sizes and counts, not names,
+  and not anonymity.
 - Per-skill attribution identifiers are not uploaded. Prompt and template grouping
   identifiers still are, so repeated workflows keep grouping.
-- Tool activity keeps its call counts, with every MCP tool counted under one
-  hidden name. Agent roles outside the providers' built-in set are sent as
-  `custom`.
+- A session's tool activity keeps its call counts. Tools recognized as MCP tools are
+  counted under one hidden name, and all other tools that are not on the list under
+  `other`. Agent roles outside the providers' built-in set are sent as `custom`.
 - The MCP inventory (server and plugin names, tool names, descriptions and
   input schemas) is not collected, so no MCP server is started for it. Lists
   of MCP tool names at session start are not uploaded either.
@@ -995,44 +1004,61 @@ from the server, normally at the start of the next pass, so:
 
 - A pass that is already running when you turn labels off can still send names in
   the requests it has left.
-- If the daemon cannot read the setting when a pass starts, the context footprint
-  and MCP inventory uploads use the last setting it read. If that was on, they can
-  still send names. With no saved setting, they send none. The daily context
-  upload waits for a pass that can read it; if the last setting was off, or none
-  is saved, it goes without names.
+- If the daemon cannot read the setting when a pass starts, no upload sends names
+  based on the last setting it read. The daily context upload waits for a pass that
+  can read it; if the last setting was off, or none is saved, it goes without names.
+  The context footprint goes without names, or waits for the next pass if the last
+  setting was on. The MCP inventory waits too. Session-day counts need their own
+  successful check before they are sent.
 
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
 
-- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks and
-  lists of MCP tool names at session start.
+- **Refused as a whole, nothing stored:** session uploads, Codex cloud tasks, the
+  MCP inventory and lists of MCP tool names at session start. The server also
+  refuses an MCP inventory when it cannot read the setting. It checks the setting
+  before it sends any tool to the token-count APIs and again before storing. If
+  labels are turned off while a count is running, tools can already have been sent
+  for that count, but the inventory is not stored.
 - **Names removed before storing:** the memory folder inventory, the scheduled
   task lists and session-day counts. These counts keep names that are the same for
   every user: built-in tools, common commands, skills bundled with the coding app
   and public connector IDs.
-- **Names stored, and hidden on Ottto's pages while labels are off:** the MCP
-  inventory, and the names of tools, MCP servers, skills, custom agents and files
-  in the daily context and context footprint uploads. Workspace, repository and
-  Codex home names are removed from these two before storing. The server can also
-  send the tools of an MCP inventory it receives this way to the token-count APIs
-  described above.
+- **Names removed before storing, counts and token totals kept:** the daily context
+  and context footprint uploads. This covers the names of tools, MCP servers,
+  skills, custom agents and files, and workspace, repository and Codex home names.
+  When the server cannot read the setting, it stores nothing of these two uploads
+  and the Mac tries again later. MCP tool names can already have been sent for a
+  count that was running when labels were turned off; that count is not stored.
 
-Turning labels off does not delete names the Ottto server already has. They are
-hidden on Ottto's pages while labels are off, and names that are still stored can
-show again when you turn labels back on. The uploads differ: a later upload
-without names can replace the stored tool and file lists of the daily context, the
-memory folder inventory, the scheduled task lists, the title and environment name
-of a Codex cloud task, and the counts of a session day the server accepts as an
-update. The lists and cloud tasks get names back with later uploads made with
-labels on, the daily context only for the days it can name then.
+An ended session keeps what it uploaded before. If Ottto reads that session again
+later, for example because you continue it, its transcript file changes or an Ottto
+update needs to read it once more, or for another reason, the session upload
+follows the setting as it is at that time. If the setting has been turned on since,
+that upload can still include names or links of the older session. If it has been
+turned off, the Mac leaves them out from its next round of uploads. A round that is
+already running can still send them.
+
+Turning labels off does not delete names the Ottto server already has. That
+includes any it stored earlier from uploads that arrived while labels were off.
+They are hidden on Ottto's pages while labels are off, except the names of custom
+agent types, which can still show there and in answers from the Ottto connector.
+Names that are still stored can show again when you turn labels back on. The
+uploads differ: a later upload without names can replace the names of MCP servers,
+tools and custom agents and the paths of opening files in a session, the stored
+tool and file lists of the daily context, the memory folder inventory, the
+scheduled task lists, the title and environment name of a Codex cloud task, and the
+counts of a session day the server accepts as an update. The lists and cloud tasks
+can get names back with later uploads made with labels on, the daily context only
+for the days it can name then.
 Session days from before you turned labels back on can stay without them. To have
 stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
 
 The filter **always sends**: it never refuses, drops or delays a body because a
 toggle is off. Transport errors, authentication, money and proof validation, source
-authorization and the server's stale-policy check can still reject a request; that
-is not the filter.
+authorization and the server's own checks of the setting can still reject a request;
+that is not the filter.
 
 ## Local Erasure
 

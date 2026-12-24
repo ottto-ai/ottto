@@ -854,24 +854,19 @@ pub(super) fn run_source_inner(
             continue;
         };
         if let Some(target) = target.as_mut() {
-            if target.names_unknown() {
-                // Here as an upload would, before the pass can be cut short.
-                note_start(run, source, &scope_id, target, window, &mut stats);
-            } else {
-                crate::start_token_meter::assert_no_meter("composition upload");
-                let result = upload_checked(
-                    &run.state_dir,
-                    source,
-                    &scope,
-                    target,
-                    run.now,
-                    window,
-                    run.roster.as_ref(),
-                    Some((&*run, &index.gate)),
-                    Some(&mut handed),
-                );
-                count_upload(source, result, &mut stats);
-            }
+            crate::start_token_meter::assert_no_meter("composition upload");
+            let result = upload_checked(
+                &run.state_dir,
+                source,
+                &scope,
+                target,
+                run.now,
+                window,
+                run.roster.as_ref(),
+                Some((&*run, &index.gate)),
+                Some(&mut handed),
+            );
+            count_upload(source, result, &mut stats);
             uploaded.insert(scope_id);
         }
         #[cfg(test)]
@@ -893,33 +888,13 @@ pub(super) fn run_source_inner(
         stats.full_read_backlog_bytes += present.get(key).map_or(pin.size, |file| file.size);
     }
 
-    // For the pass line: results kept without their names.
-    let unnamed = stats.lines.unnamed_results as usize;
-    if unnamed > 0 {
-        stats.count("results_unnamed", unnamed);
-    }
     if let Some(target) = target.as_mut() {
-        // While names wait, the folders are not checked for a lost start: the
-        // report gives no number then.
-        if target.names_unknown() {
-            stats.count("uploads_wait_labels_time", 1);
-            // The scopes this run did not read, chosen as for an upload.
-            for scope_id in index.scope_generations.keys() {
-                if !uploaded.contains(scope_id)
-                    && !scope_retired(&index, scope_id, window.today)
-                    && !index.quarantined_scopes.contains_key(scope_id)
-                {
-                    note_start(run, source, scope_id, target, window, &mut stats);
-                }
-            }
-        } else {
-            let looked = upload_other_scopes(
-                run, source, &mut index, &uploaded, target, window, &mut stats,
-            );
-            if looked && !incomplete && !stats.receipt_unread {
-                let waiting = stats.windows.get("uploads_start_lost").copied();
-                stats.uploads_start_lost = Some(waiting.unwrap_or(0) as u64);
-            }
+        let looked = upload_other_scopes(
+            run, source, &mut index, &uploaded, target, window, &mut stats,
+        );
+        if looked && !incomplete && !stats.receipt_unread {
+            let waiting = stats.windows.get("uploads_start_lost").copied();
+            stats.uploads_start_lost = Some(waiting.unwrap_or(0) as u64);
         }
         let upload_clock = || {
             #[cfg(test)]
@@ -1609,9 +1584,8 @@ fn read_file(
     let before = stats.lines;
     let mut out = LineSink {
         history_cutoff: item.found.history.map(|(_, since)| since),
-        names_all_days: index.gate.names_all_days,
-        names_through: index.gate.names_through,
         replay: Default::default(),
+        place: None,
         replay_seed: (index.gate.counting() && !state.counts.is_empty())
             .then_some((&file, &mut stats.bytes_head)),
         sink: super::aggregate::Sink {
@@ -1762,26 +1736,6 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
     stats.upload_dropped_unsafe += result.dropped_unsafe;
 }
 
-/// A pass that waits for the first day with names sends nothing. The scope
-/// still remembers the account's start, once its first day has come.
-fn note_start(
-    run: &Run,
-    source: Source,
-    scope_id: &str,
-    target: &UploadTarget,
-    window: Window,
-    stats: &mut SourceStats,
-) {
-    if target.start.is_none_or(|first| first > window.today) {
-        return;
-    }
-    let path = super::upload::ack_path(&run.state_dir, source, scope_id);
-    match super::upload::note_start(&path, target) {
-        Ok(write) => stats.record_ack(write),
-        Err(_) => stats.count("starts_not_noted", 1),
-    }
-}
-
 /// Scopes not read in this run: retry an unacknowledged change, or refresh
 /// a week-old upload. A scope no pin named for `KEEP_DAYS` is left alone.
 /// Whether the scopes were looked at: not before the start's first day.
@@ -1817,7 +1771,7 @@ fn upload_other_scopes(
         let ack = saved.filter(|ack| ack.destination == target.receipt_key());
         let due = ack.as_ref().map_or(true, |ack| {
             ack.generation < generation
-                || ack.upload_shape_changed(target, run.now.unix_timestamp())
+                || ack.upload_shape_changed(target)
                 || run.now.unix_timestamp() - ack.posted_at >= super::UPLOAD_STALENESS_SECS
         });
         if !due {

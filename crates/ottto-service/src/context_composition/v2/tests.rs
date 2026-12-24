@@ -123,9 +123,8 @@ impl Reading {
             }
             let contribution = self.contributions.entry(file_id).or_default();
             let mut out = LineSink {
-                names_all_days: true,
-                names_through: None,
                 replay_seed: None,
+                place: None,
                 history_cutoff: None,
                 sink: Sink {
                     base: &base,
@@ -441,6 +440,17 @@ fn claude_fixtures_read_the_same_in_any_split() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn codex_fixtures_read_the_same_in_any_split() {
+    let dir = scratch("composition-v2-codex-goldens");
+    for (name, records) in fixture_readings::codex_parity_fixtures() {
+        let path = dir.join(format!("{name}.jsonl"));
+        write_records(&path, &records);
+        assert_split_parity(Reading::default, Source::Codex, &[&path]);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// [behaviour] A message another agent sent this Codex thread is input: its
 /// plain text counts as a prompt written by an agent (request 1's while that
 /// request is open), it never starts a request, and an encrypted block adds
@@ -731,9 +741,6 @@ struct Capture {
 }
 
 impl Uploader for Capture {
-    fn names_account(&self) -> Option<String> {
-        Some("a".into())
-    }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         if self.fail {
             anyhow::bail!("offline");
@@ -851,7 +858,7 @@ impl Env {
             policy: crate::snapshots::SnapshotUploadPolicy::default(),
             details_enabled: false,
             names_withheld: false,
-            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+            names_first: Day::MIN,
             start: None,
         });
         fs::create_dir_all(&self.root).unwrap();
@@ -2634,7 +2641,7 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
         )
     };
     for n in 4096..5000 {
-        state.open_call(format!("c{n:05}").into(), class(), false, None);
+        state.open_call(format!("c{n:05}").into(), class(), false);
     }
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
     assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));
@@ -3160,7 +3167,7 @@ fn upload_labels_need_a_fetched_hint_that_allows_them() {
             policy,
             details_enabled: false,
             names_withheld: false,
-            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+            names_first: Day::MIN,
             start: None,
         };
         let (request, _) =
@@ -3347,7 +3354,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
-        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+        names_first: Day::MIN,
         start: None,
     };
     let (request, dropped) =
@@ -4607,8 +4614,8 @@ mod codex_compaction;
 mod details;
 mod fixture_readings;
 mod full_reads;
-mod labels_forward;
 mod line_reads;
+mod names_from_day;
 mod runs;
 mod send_check;
 mod upload_policy_tests;

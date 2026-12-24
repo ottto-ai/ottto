@@ -18,7 +18,7 @@ pub(super) fn payload(scope: &Scope, enabled: bool, labels: bool) -> Value {
         },
         details_enabled: enabled,
         names_withheld: false,
-        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+        names_first: Day::MIN,
         start: None,
     };
     let now = base_now();
@@ -377,7 +377,7 @@ fn actual_reader_stored_state_and_wire_agree_on_session_winner() {
         policy: SnapshotUploadPolicy::default(),
         details_enabled: true,
         names_withheld: false,
-        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+        names_first: Day::MIN,
         start: None,
     };
     let now = base_now();
@@ -424,7 +424,7 @@ fn capability_change_refreshes_acked_scope_without_transcript_changes() {
             policy: SnapshotUploadPolicy::default(),
             details_enabled: enabled,
             names_withheld: false,
-            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+            names_first: Day::MIN,
             start: None,
         };
         assert_eq!(

@@ -888,26 +888,18 @@ pub(super) fn run_for_device(
         ) {
             let mut stats = SourceStats::default();
             if let Some(hint) = fetched {
-                // An answer for another app says nothing about this one's names.
-                let named = Some(&hint)
-                    .filter(|hint| hint.source == snapshot_source.api_slug())
-                    .and_then(|hint| super::upload::first_named_day(hint.names_first_day));
-                Gate::disable(&run, source, &hint.server_time, named, &mut stats);
+                Gate::disable(&run, source, &hint.server_time, &mut stats);
             }
             clock.finish_source(&mut stats);
             eprintln!("{}", stats.session_days(source));
             health.remove(agent_source_label(snapshot_source));
             continue;
         }
-        let rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
+        let mut rules = FootprintRules::for_pass(support_dir, &destination, fetched.as_ref());
+        let names_first = super::upload::names_first(&mut rules.policy, fetched.as_ref());
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
-        let names_first = fetched
-            .as_ref()
-            // An answer for another app says nothing about this one's names.
-            .filter(|hint| hint.source == snapshot_source.api_slug())
-            .and_then(|hint| super::upload::first_named_day(hint.names_first_day));
         let mut uploader = relay_token.map(|token| ClientUploader {
             clock,
             state_dir: &dir,
@@ -918,16 +910,19 @@ pub(super) fn run_for_device(
             client: &client,
             relay_token: token,
         });
-        let target = uploader.as_mut().map(|uploader| UploadTarget {
-            uploader: uploader as &mut dyn Uploader,
-            machine_id: &machine_id,
-            destination: &destination,
-            policy: rules.policy,
-            details_enabled,
-            names_withheld: rules.names_withheld,
-            names_first,
-            start,
-        });
+        let target = uploader
+            .as_mut()
+            .zip(names_first)
+            .map(|(uploader, names_first)| UploadTarget {
+                uploader: uploader as &mut dyn Uploader,
+                machine_id: &machine_id,
+                destination: &destination,
+                policy: rules.policy,
+                details_enabled,
+                names_withheld: rules.names_withheld,
+                names_first,
+                start,
+            });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
         let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
@@ -1578,8 +1573,8 @@ pub(super) struct SourceStats {
     /// File-name lookups not made because the scan's folder cache was full
     /// (those files keep their basename).
     pub(super) name_lookups_skipped: u64,
-    /// Tool, server, agent and skill names the name rule refused in this
-    /// pass, once per use: each went unsent. Counted only. Those of a server
+    /// Tool, server, agent and skill names and instruction file paths the
+    /// name rules refused in this pass, once per use: each went unsent. Counted only. Those of a server
     /// whose own name holds a double underscore are counted apart.
     #[cfg_attr(test, serde(default))]
     pub(super) names_refused: u64,

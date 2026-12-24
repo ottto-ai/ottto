@@ -1,6 +1,7 @@
 //! Pass-level consent and upload receipt isolation.
 use super::*;
 
+mod busy_server;
 mod marker;
 
 #[derive(Default)]
@@ -19,9 +20,6 @@ pub(super) fn enabled() -> impl Uploader {
 }
 
 impl Uploader for Flip {
-    fn names_account(&self) -> Option<String> {
-        Some("a".into())
-    }
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         self.hints += 1;
         // After the warmup, the server changes labels twice between GETs.
@@ -82,7 +80,7 @@ fn upload_history(
         policy: crate::snapshots::SnapshotUploadPolicy::default(),
         details_enabled: false,
         names_withheld: false,
-        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
+        names_first: Day::MIN,
         start: None,
     };
     run_source(&mut run, Source::Claude, roots, Some(target), Some((0, 0)))
@@ -435,9 +433,6 @@ fn failed_clock_writes_allow_due_composition_uploads_with_counting_off() {
 fn composition_with_failed_clock(fail_write: bool) {
     struct Off(Capture);
     impl Uploader for Off {
-        fn names_account(&self) -> Option<String> {
-            Some("a".into())
-        }
         fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
             Ok(window_upload::Hint::default().into())
         }
@@ -540,9 +535,6 @@ fn local_pass_failure_leaves_open_window_and_checkpoint_untouched() {
         account: bool,
     }
     impl Uploader for Unavailable {
-        fn names_account(&self) -> Option<String> {
-            Some("a".into())
-        }
         fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
             if self.account {
                 anyhow::bail!("unreadable account")

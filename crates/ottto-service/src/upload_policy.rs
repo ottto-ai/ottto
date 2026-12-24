@@ -26,13 +26,18 @@ use crate::snapshots::{
     MAX_SESSION_ARTIFACT_VALUE_CHARS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The one MCP entry a snapshot sends while names are hidden. Both segments must
 /// stay non-empty for the server's `mcp__<server>__<tool>` split.
 pub(crate) const HIDDEN_MCP_NAME: &str = "mcp__names-hidden__names-hidden";
+/// Every other tool that is not on the list below, here and in session days.
+const OTHER_TOOL: &str = "other";
+/// What an opening file names instead of a tool: the collector's own words.
+const OPENING_FILE_SOURCES: [&str; 4] =
+    ["mcp", "unknown", "nested_memory", "hook_additional_context"];
 const CUSTOM: &str = "custom";
 
 /// Claude Code's own agent types and this daemon's collector-owned kinds.
@@ -71,7 +76,7 @@ pub(crate) fn withheld_window_tool(name: &str) -> &'static str {
     WINDOW_BUILTINS
         .split_ascii_whitespace()
         .find(|&tool| tool == name)
-        .unwrap_or("other")
+        .unwrap_or(OTHER_TOOL)
 }
 
 /// `names_withheld_contract` from a server that accepts the withheld totals. Its
@@ -141,6 +146,13 @@ impl SnapshotUploadPolicy {
     /// settings that together are Readable labels.
     pub(crate) fn names(self) -> bool {
         self.titles() && self.workspace()
+    }
+
+    /// Whether a pass waits for the next one: its settings request failed and
+    /// the saved setting sends folder or item names, which may have been turned
+    /// off since. The names setting needs both switches, so folder names decide.
+    pub(crate) fn waits_for_answer(self, hint: Option<&ActivityHintResponse>) -> bool {
+        hint.is_none() && self.workspace()
     }
 
     /// Prompt-prefix and skill labels on attribution facts, which the server
@@ -484,11 +496,11 @@ fn apply_released_rules(
 fn hide_names(item: &mut SnapshotItem) -> bool {
     let mut changed = false;
     if let Some(summary) = item.activity_summary.as_mut() {
-        changed |= merge_mcp_rows(&mut summary.mcp_tool_counts, |_| true);
-        changed |= merge_mcp_rows(&mut summary.tool_counts, is_mcp_tool_name);
+        changed |= merge_tool_rows(&mut summary.mcp_tool_counts, |_| HIDDEN_MCP_NAME);
+        changed |= merge_tool_rows(&mut summary.tool_counts, withheld_tool);
     }
     if let Some(rows) = item.tool_usage.as_mut() {
-        changed |= merge_mcp_rows(rows, is_mcp_tool_name);
+        changed |= merge_tool_rows(rows, withheld_tool);
     }
     // One opaque id per skill. Prompt and template group ids are a grouping class,
     // not a name list, so they stay.
@@ -513,44 +525,52 @@ fn hide_names(item: &mut SnapshotItem) -> bool {
         }
     }
     if let Some(start) = item.session_start.as_mut() {
-        // A digest of the raw skill and MCP configuration. Outside the fingerprint.
+        // Both outside the fingerprint. The first is a digest of the raw skill
+        // and MCP configuration.
         start.start_config_fingerprint = None;
+        for file in &mut start.opening_files {
+            if !OPENING_FILE_SOURCES.contains(&file.tool.as_str()) {
+                file.tool = withheld_tool(&file.tool).to_string();
+            }
+        }
     }
     changed
 }
 
-/// Codex sends both `mcp__<server>__<tool>` and a `tools.`-prefixed spelling.
-fn is_mcp_tool_name(name: &str) -> bool {
-    name.contains("mcp__")
+/// The name a session upload may give a tool while names are off: a name on the
+/// fixed list of the apps' built-in tools, else one of two shared names. An
+/// unknown kind of tool is therefore hidden until it is listed.
+fn withheld_tool(name: &str) -> &'static str {
+    // Codex sends both `mcp__<server>__<tool>` and a `tools.`-prefixed spelling.
+    // The server counts every such name as an MCP call, so nothing else joins it.
+    if name.contains("mcp__") {
+        return HIDDEN_MCP_NAME;
+    }
+    // A Codex code cell calls the listed `web.run` as `web__run`; both count there.
+    withheld_window_tool(&name.replacen("__", ".", 1))
 }
 
-/// Replaces every MCP row with one hidden row carrying their summed count, in the
-/// collector's order (highest count first, then name).
-fn merge_mcp_rows(rows: &mut Vec<SnapshotActivityCount>, is_mcp: impl Fn(&str) -> bool) -> bool {
-    if !rows
-        .iter()
-        .any(|row| is_mcp(&row.name) && row.name != HIDDEN_MCP_NAME)
-    {
+/// Sums the rows that `label` gives one name, in the collector's order (highest
+/// count first, then name). False when no name changes.
+fn merge_tool_rows(
+    rows: &mut Vec<SnapshotActivityCount>,
+    label: impl Fn(&str) -> &'static str,
+) -> bool {
+    if rows.iter().all(|row| label(&row.name) == row.name) {
         return false;
     }
-    let mut total = 0_u64;
-    rows.retain(|row| {
-        let mcp = is_mcp(&row.name);
-        if mcp {
-            total = total.saturating_add(row.count);
-        }
-        !mcp
-    });
-    rows.push(SnapshotActivityCount {
-        name: HIDDEN_MCP_NAME.to_string(),
-        count: total,
-    });
-    rows.sort_by(|left, right| {
-        right
-            .count
-            .cmp(&left.count)
-            .then_with(|| left.name.cmp(&right.name))
-    });
+    let mut merged = BTreeMap::<String, u64>::new();
+    for row in rows.drain(..) {
+        let total = merged.entry(label(&row.name).to_string()).or_default();
+        *total = total.saturating_add(row.count);
+    }
+    rows.extend(
+        merged
+            .into_iter()
+            .map(|(name, count)| SnapshotActivityCount { name, count }),
+    );
+    // Stable, so equal counts keep the map's name order.
+    rows.sort_by_key(|row| std::cmp::Reverse(row.count));
     true
 }
 

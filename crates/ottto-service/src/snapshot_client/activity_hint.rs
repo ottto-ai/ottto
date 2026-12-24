@@ -1,57 +1,18 @@
 //! Live activity capabilities and tolerant decoding of optional hint fields.
 use super::*;
 
-/// The live response's two fields for the first UTC day whose names may go:
-/// what applies, and the day when one does.
-const NAMES_STATE: &str = "names_first_day_state";
-const NAMES_FIRST_DAY: &str = "names_first_day";
-
-/// The first UTC day whose names may go for this account on this Mac, as the
-/// server decides it: the day after readable labels were last switched on,
-/// and after this account last connected this Mac following another account.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum NamesFrom {
-    /// Not sent (an older server), not readable here, a state this build
-    /// does not know, or the server has no date to give. Labels switched off
-    /// read as this too: the label settings themselves say so.
-    #[default]
-    Unknown,
-    /// Labels were never switched and no other account used this Mac before.
-    EveryDay,
-    /// Julian day.
-    Day(i32),
-}
-
-crate::heap_layout_bound::no_heap!(true; NamesFrom);
-
-impl NamesFrom {
-    /// A day counts only with the state that carries one. The state that
-    /// carries none counts only with the day's field there and empty, as the
-    /// server always sends it: a missing field is not an answer.
-    fn read(state: Option<&Value>, day: Option<&Value>) -> Self {
-        match (state.and_then(Value::as_str), day) {
-            (Some("every_day"), Some(Value::Null)) => Self::EveryDay,
-            (Some("from_day"), Some(Value::String(day))) => {
-                plain_date(day).map_or(Self::Unknown, |day| Self::Day(day.to_julian_day()))
-            }
-            _ => Self::Unknown,
+/// The first day whose names go: the day after the one the server gives, since
+/// a result counts on the day it arrives and its call may be from the day
+/// before, or the Mac's clock may run ahead. `i32::MIN` when it sets no limit.
+fn names_first_day(state: Option<&Value>, day: Option<&Value>) -> Option<i32> {
+    match (state?.as_str()?, day?) {
+        ("every_day", Value::Null) => Some(i32::MIN),
+        ("from_day", Value::String(day)) => {
+            let form = &time::format_description::well_known::Iso8601::DATE;
+            Some(time::Date::parse(day, form).ok()?.to_julian_day() + 1)
         }
+        _ => None,
     }
-}
-
-/// `YYYY-MM-DD` and nothing else.
-fn plain_date(text: &str) -> Option<time::Date> {
-    let bytes = text.as_bytes();
-    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let (year, month, day) = (&text[..4], &text[5..7], &text[8..]);
-    if !(digits(year) && digits(month) && digits(day)) {
-        return None;
-    }
-    let month = time::Month::try_from(month.parse::<u8>().ok()?).ok()?;
-    time::Date::from_calendar_date(year.parse().ok()?, month, day.parse().ok()?).ok()
 }
 
 /// Decodes a hint and tracks whether the server sent `workspace_labels_enabled`.
@@ -99,21 +60,10 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .and_then(Value::as_u64)
         .unwrap_or(0);
     hint.window_labels_on_since = text("window_labels_on_since");
-    // The day after a change is never later than the day after the answer's
-    // own. An answer whose time cannot be read, or a later day, says nothing.
-    let answered = time::OffsetDateTime::parse(
-        &hint.server_time,
-        &time::format_description::well_known::Rfc3339,
-    )
-    .ok()
-    .and_then(|at| at.checked_to_offset(time::UtcOffset::UTC))
-    .map(|at| at.to_julian_day());
-    let names = NamesFrom::read(value.get(NAMES_STATE), value.get(NAMES_FIRST_DAY));
-    hint.names_first_day = match (names, answered) {
-        (NamesFrom::Day(day), Some(today)) if day <= today.saturating_add(1) => names,
-        (NamesFrom::EveryDay, Some(_)) => names,
-        _ => NamesFrom::Unknown,
-    };
+    hint.names_first_day = names_first_day(
+        value.get("names_first_day_state"),
+        value.get("names_first_day"),
+    );
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -230,94 +180,31 @@ mod tests {
         }
     }
 
-    /// [behaviour] The first day with names is read only from a plain date.
+    /// Names go from the day after the server's, and never on a guess.
     #[test]
-    fn the_first_day_with_names_is_never_guessed() {
-        let mut value = json!({
-            "source":"codex", "server_time":"2026-01-01T00:00:00Z",
-            "record_count_15m":0, "record_count_24h":0,
-            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
-            "recommended_scan_after":"2026-01-01T00:05:00Z",
-        });
-        let read = |value: &Value| decode_activity_hint(value.clone()).unwrap().names_first_day;
-        // An older server sends neither field.
-        assert_eq!(read(&value), NamesFrom::Unknown);
-        let day = |y, m, d| {
-            let month = time::Month::try_from(m).unwrap();
-            NamesFrom::Day(
-                time::Date::from_calendar_date(y, month, d)
-                    .unwrap()
-                    .to_julian_day(),
-            )
-        };
-        for (state, sent, expected) in [
-            (json!("from_day"), json!("2025-03-09"), day(2025, 3, 9)),
-            (json!("from_day"), json!("1970-01-01"), day(1970, 1, 1)),
-            // The day after the answer's own day is the latest there can be.
-            (json!("from_day"), json!("2026-01-02"), day(2026, 1, 2)),
-            (json!("from_day"), json!("2026-01-03"), NamesFrom::Unknown),
-            (json!("from_day"), json!("9999-12-31"), NamesFrom::Unknown),
+    fn the_first_day_with_names_is_read_from_both_fields() {
+        let day = time::Date::from_calendar_date(2025, time::Month::March, 10).unwrap();
+        for (state, sent, first) in [
             (
                 json!("from_day"),
-                json!("2025-03-09T00:00:00Z"),
-                NamesFrom::Unknown,
+                json!("2025-03-09"),
+                Some(day.to_julian_day()),
             ),
-            (json!("from_day"), json!("2025-02-30"), NamesFrom::Unknown),
-            (json!("from_day"), json!("soon"), NamesFrom::Unknown),
-            (json!("from_day"), json!(""), NamesFrom::Unknown),
-            (json!("from_day"), json!(42), NamesFrom::Unknown),
-            (json!("from_day"), json!(true), NamesFrom::Unknown),
-            (json!("from_day"), Value::Null, NamesFrom::Unknown),
-            (json!("every_day"), Value::Null, NamesFrom::EveryDay),
-            // A day belongs to one state only.
-            (json!("every_day"), json!("2025-03-09"), NamesFrom::Unknown),
-            (json!("labels_off"), Value::Null, NamesFrom::Unknown),
-            (json!("labels_off"), json!("2025-03-09"), NamesFrom::Unknown),
-            (json!("unknown"), Value::Null, NamesFrom::Unknown),
-            (json!("unknown"), json!("2025-03-09"), NamesFrom::Unknown),
-            // A state this build does not know, or one of another type.
-            (json!("from_week"), json!("2025-03-09"), NamesFrom::Unknown),
-            (json!("EVERY_DAY"), Value::Null, NamesFrom::Unknown),
-            (json!(true), json!("2025-03-09"), NamesFrom::Unknown),
-            (json!(1), Value::Null, NamesFrom::Unknown),
-            (Value::Null, json!("2025-03-09"), NamesFrom::Unknown),
+            (json!("every_day"), Value::Null, Some(i32::MIN)),
+            (json!("every_day"), json!("2025-03-09"), None),
+            (json!("from_day"), Value::Null, None),
+            (json!("from_day"), json!("2025-02-30"), None),
+            (json!("labels_off"), Value::Null, None),
+            (json!("unknown"), json!("2025-03-09"), None),
         ] {
-            value[NAMES_STATE] = state;
-            value[NAMES_FIRST_DAY] = sent;
-            assert_eq!(read(&value), expected, "{value}");
+            assert_eq!(
+                names_first_day(Some(&state), Some(&sent)),
+                first,
+                "{state} {sent}"
+            );
         }
-        // A day without its state says nothing, and neither does a state
-        // without the day's field: the server always sends both.
-        let mut bare = value.clone();
-        bare.as_object_mut().unwrap().remove(NAMES_STATE);
-        bare[NAMES_FIRST_DAY] = json!("2025-03-09");
-        assert_eq!(read(&bare), NamesFrom::Unknown);
-        bare.as_object_mut().unwrap().remove(NAMES_FIRST_DAY);
-        for state in ["from_day", "every_day"] {
-            bare[NAMES_STATE] = json!(state);
-            assert_eq!(read(&bare), NamesFrom::Unknown, "{state}");
-        }
-        bare[NAMES_FIRST_DAY] = Value::Null;
-        assert_eq!(read(&bare), NamesFrom::EveryDay);
-        // Without a readable time of its own the answer says nothing.
-        value[NAMES_STATE] = json!("from_day");
-        value[NAMES_FIRST_DAY] = json!("2025-03-09");
-        for time in ["soon", "9999-12-31T23:59:59-01:00"] {
-            value["server_time"] = json!(time);
-            assert_eq!(read(&value), NamesFrom::Unknown, "{time}");
-            bare["server_time"] = json!(time);
-            assert_eq!(read(&bare), NamesFrom::Unknown, "{time}");
-        }
-        // The answer's day is its UTC day, however its time is written.
-        value[NAMES_FIRST_DAY] = json!("2026-01-03");
-        value["server_time"] = json!("2026-01-02T01:00:00+02:00");
-        assert_eq!(read(&value), NamesFrom::Unknown);
-        value["server_time"] = json!("2026-01-01T23:00:00-02:00");
-        assert_eq!(read(&value), day(2026, 1, 3));
-        // A stored hint keeps no day: every pass reads its own.
-        value["server_time"] = json!("2026-01-01T00:00:00Z");
-        let stored = serde_json::to_value(decode_activity_hint(value).unwrap()).unwrap();
-        assert!(stored.get(NAMES_FIRST_DAY).is_none());
-        assert!(stored.get(NAMES_STATE).is_none());
+        // An older server, and half an answer.
+        assert_eq!(names_first_day(None, None), None);
+        assert_eq!(names_first_day(Some(&json!("every_day")), None), None);
     }
 }

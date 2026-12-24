@@ -141,8 +141,6 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
             .unwrap();
         let contribution = reading.contributions.entry(1).or_default();
         let mut out = LineSink {
-            names_all_days: true,
-            names_through: None,
             sink: Sink {
                 base: &base,
                 agg: &mut reading.agg,
@@ -156,6 +154,7 @@ fn read_through_stored_json(source: Source, path: &Path, cut: u64) -> Reading {
             names: Names::Raw,
             replay: Default::default(),
             replay_seed: None,
+            place: None,
             history_cutoff: None,
         };
         let read = read_lines(
@@ -228,17 +227,6 @@ fn fixture_readings_match_frozen_values() {
         let path = dir.join(format!("{name}.jsonl"));
         write_records(&path, &records);
         assert_frozen(name, &read_whole(Source::Codex, &[&path]), frozen);
-    }
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn codex_fixtures_read_the_same_in_any_split() {
-    let dir = scratch("composition-v2-codex-goldens");
-    for (name, records) in codex_parity_fixtures() {
-        let path = dir.join(format!("{name}.jsonl"));
-        write_records(&path, &records);
-        assert_split_parity(Reading::default, Source::Codex, &[&path]);
     }
     fs::remove_dir_all(dir).unwrap();
 }

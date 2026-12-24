@@ -22,10 +22,12 @@ use std::time::{Duration, Instant};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 mod activity_hint;
-pub(crate) use activity_hint::{decode_activity_hint, NamesFrom};
+pub(crate) use activity_hint::decode_activity_hint;
 mod compressed_post;
 mod relay_inventory_uploads;
 mod session_days;
+mod status_refusal;
+pub(crate) use status_refusal::StatusRowsRefused;
 
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_SESSION_ACCOUNT_VERSION: u64 = 7;
 pub(crate) const SNAPSHOT_BODY_WITNESS_PUBLIC_EXCLUSIVE_SESSION_ACCOUNT_VERSION: u64 = 8;
@@ -193,11 +195,11 @@ fn gzip_snapshot_batch(body: &[u8], enabled: bool, item_cap: usize) -> Option<Ve
 }
 
 /// A rejection that means "I could not read your encoding", as opposed to "your
-/// payload is wrong". A server without request decompression cannot parse the
-/// body at all, so it answers 400 (unreadable JSON) or 415 (unsupported media
-/// type) — never 422, which requires having parsed the body first.
+/// payload is wrong". Only 415 says so: the server answers it to a gzip body it
+/// cannot decode. A 400 or 422 refuses the request itself: the caller handles it
+/// like any rejected batch, and gzip stays on.
 fn encoding_was_refused(outcome: &Result<ureq::Response, ureq::Error>) -> bool {
-    matches!(outcome, Err(ureq::Error::Status(400 | 415, _)))
+    matches!(outcome, Err(ureq::Error::Status(415, _)))
 }
 
 /// The backend shed this request instead of failing it: 429 or 503, with the
@@ -619,9 +621,9 @@ pub struct UploadFailureDiagnostics {
     operation: &'static str,
     endpoint: &'static str,
     status_family: &'static str,
-    // Retain the exact HTTP status only for in-process retry policy. It never
-    // appears in the redacted field diagnostic, so log cardinality and the
-    // privacy-safe public error surface remain unchanged.
+    // The exact HTTP status serves in-process retry policy and the cause line
+    // of a failed status upload. `safe_message` never shows it, so its log
+    // cardinality and public error surface remain unchanged.
     http_status: Option<u16>,
     retryable: bool,
     request_id_present: bool,
@@ -663,6 +665,16 @@ impl UploadFailureDiagnostics {
     /// `net_resilience` keys the transport-layer outage streak on this.
     pub(crate) fn status_family(&self) -> &'static str {
         self.status_family
+    }
+
+    /// The answer's exact status; `None` when no HTTP answer came.
+    pub(crate) fn http_status(&self) -> Option<u16> {
+        self.http_status
+    }
+
+    /// Whether a later attempt of the same request may succeed.
+    pub(crate) fn retryable(&self) -> bool {
+        self.retryable
     }
 
     /// A batch HTTP response proves a send; transport/token failures do not.
@@ -815,8 +827,9 @@ pub struct ActivityHintResponse {
     pub(crate) session_days_token_types_ok: u64,
     #[serde(skip)]
     pub(crate) window_labels_on_since: Option<String>,
+    /// The first Julian day whose names may go in the daily context.
     #[serde(skip)]
-    pub(crate) names_first_day: NamesFrom,
+    pub(crate) names_first_day: Option<i32>,
     #[serde(skip)]
     pub agent_memory_inventory_folders: bool,
     #[serde(skip)]
@@ -1562,10 +1575,10 @@ impl SnapshotApiClient {
                 relay_sent(relay_token, post.send_bytes(&body))
             }
         };
-        // A server that does not decompress request bodies cannot tell us so in
-        // advance; it just fails to parse. Fall back to identity encoding once,
-        // remember it for the process, and let the batch through instead of
-        // stalling every upload behind a capability mismatch.
+        // A 415 means the compressed body did not reach the server readable,
+        // for example through a proxy that changes it. Fall back to identity
+        // encoding once, remember it for the process, and let the batch through
+        // instead of stalling every upload behind that path.
         let refused_gzip = compressed.is_some() && encoding_was_refused(&outcome);
         if refused_gzip {
             disable_snapshot_upload_gzip();
@@ -1950,6 +1963,19 @@ impl SnapshotApiClient {
                 });
                 crate::account_nicknames::apply_upload(generation.as_ref(), admitted.as_deref());
                 Ok(response)
+            }
+            Err(ureq::Error::Status(422, response)) => {
+                let diagnostics = UploadFailureDiagnostics::http(
+                    "agent status upload",
+                    "agent_status",
+                    422,
+                    &response,
+                );
+                let refused = StatusRowsRefused::from_response(
+                    response.into_reader(),
+                    request.snapshots.len(),
+                );
+                Err(anyhow::Error::new(refused).context(diagnostics))
             }
             Err(error) => Err(small_upload_error(
                 error,
@@ -2517,7 +2543,7 @@ pub fn load_snapshot_device_credentials() -> Result<(LocalDeviceBinding, String)
 #[cfg(test)]
 pub(crate) use compressed_post::tests::exchange as exchange_json_upload;
 #[cfg(test)]
-pub(crate) use tests::config_upload_backend;
+pub(crate) use tests::{config_upload_backend, read_http_bytes};
 
 #[cfg(test)]
 mod tests {
@@ -2729,7 +2755,7 @@ mod tests {
         String::from_utf8_lossy(&read_http_bytes(stream)).into_owned()
     }
 
-    pub(super) fn read_http_bytes(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    pub(crate) fn read_http_bytes(stream: &mut std::net::TcpStream) -> Vec<u8> {
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
         let mut request = Vec::new();
         let mut buffer = [0_u8; 1024];
@@ -3202,10 +3228,9 @@ mod tests {
 
     #[test]
     fn only_unreadable_encodings_trigger_the_identity_fallback() {
-        // 422 means the server parsed the body and disliked its contents, so the
-        // encoding worked; falling back would hide a real validation failure.
-        // 400/415 are the answers a server without request decompression gives.
-        assert!(encoding_was_refused(&Err(ureq::Error::Status(
+        // 400 and 422 refuse the request's contents, so falling back would hide
+        // a real validation failure. Only 415 refuses the encoding.
+        assert!(!encoding_was_refused(&Err(ureq::Error::Status(
             400,
             ureq::Response::new(400, "Bad Request", "{}").expect("response")
         ))));
@@ -4587,7 +4612,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_token_types_ok, names_first_day, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_first_day, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

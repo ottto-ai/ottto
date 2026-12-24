@@ -707,8 +707,6 @@ fn status_unknown(status: &CallStatus) -> bool {
 pub(super) struct OpenCall {
     /// Permission for session-day names on the originating line only.
     pub(super) labels: bool,
-    /// The day of the call's own line; known in the pass that read it.
-    pub(super) day: Option<Day>,
     pub(super) command: Option<Box<str>>,
     pub(super) skill: Option<Box<str>>,
     pub(super) view_type: Option<Box<str>>,
@@ -795,20 +793,13 @@ impl ParseState {
 
     /// Open a call. It stays open until its result arrives, its turn ends or
     /// the history is compacted.
-    pub(super) fn open_call(
-        &mut self,
-        id: Box<str>,
-        class: CallClass,
-        labels: bool,
-        day: Option<Day>,
-    ) {
+    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass, labels: bool) {
         let seq = self.call_seq;
         self.call_seq += 1;
         self.open_calls.insert(
             id,
             OpenCall {
                 labels,
-                day,
                 command: None,
                 skill: None,
                 view_type: None,
@@ -1122,7 +1113,6 @@ impl StoredParse {
                 call.id.into(),
                 OpenCall {
                     labels: call.labels,
-                    day: None,
                     command: call.command,
                     skill: call.skill,
                     view_type: call.view_type,

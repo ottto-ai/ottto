@@ -1032,29 +1032,26 @@ fn harvest_source(
 
     let marker = org_disabled_marker_path(support_dir, source);
     let catalog = tool_catalog::Inventory::new(support_dir, source, device, &identity);
-    let first = crate::snapshot_sync::small_source_upload(source, || {
+    // An inventory is nothing but names, and the saved setting may be older than
+    // the current one: without an answer this pass waits for the next.
+    let Ok(first) = crate::snapshot_sync::small_source_upload(source, || {
         client.get_activity_hint(&relay_token)
-    })
-    .ok();
+    }) else {
+        eprintln!("mcp inventory waits for the settings: request failed");
+        return Ok(());
+    };
     // The catalog's send-time recheck is the newer answer: an opt-out or
     // Readable labels turned off since the first answer stops this pass too.
     // A recheck older than an Off seen meanwhile stops it as well.
-    let recheck = first
-        .as_ref()
-        .map(|hint| catalog.observe(client, &relay_token, home, hint));
-    let hint = match recheck {
-        Some(tool_catalog::Recheck::Stale) => return Ok(()),
-        Some(tool_catalog::Recheck::Newer(newer)) => Some(*newer),
-        _ => first,
+    let hint = match catalog.observe(client, &relay_token, home, &first) {
+        tool_catalog::Recheck::Stale => return Ok(()),
+        tool_catalog::Recheck::Newer(newer) => *newer,
+        tool_catalog::Recheck::Unchanged => first,
     };
-    // Remembered before any stop, so a later pass whose hint fails reads the
+    // Remembered before any stop, so another upload whose hint fails reads the
     // newest answer.
-    let policy = remembered_policy(support_dir, &identity, hint.as_ref());
-    if !harvest_allowed(
-        &marker,
-        &identity,
-        hint.as_ref().map(inventory_harvest_enabled),
-    ) {
+    let policy = remembered_policy(support_dir, &identity, Some(&hint));
+    if !harvest_allowed(&marker, &identity, Some(inventory_harvest_enabled(&hint))) {
         return Ok(());
     }
     // An inventory is nothing but names, and building one launches MCP servers.
@@ -1361,6 +1358,8 @@ mod tests {
         }
         *fixture.policy.policy.credential.lock().unwrap() =
             crate::claude_spawn_gate::ClaudeGateCredential::ReadFailed;
+        // A check under way may hold the old login: it must still find the lock.
+        fixture.wait_login_reads(1);
         fs::remove_file(
             fixture
                 .fake
@@ -1368,7 +1367,7 @@ mod tests {
                 .join(crate::claude_spawn_gate::REFRESH_LOCK_FILE),
         )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(550));
+        fixture.wait_login_reads(2);
         assert!(ProbeFixture::alive(fixture.pid("direct")));
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 1);
         *fixture.policy.policy.credential.lock().unwrap() =
@@ -1376,7 +1375,7 @@ mod tests {
                 has_refresh_token: true,
                 access_expires_at: Some(OffsetDateTime::now_utc() - time::Duration::hours(1)),
             };
-        std::thread::sleep(Duration::from_millis(550));
+        fixture.wait_login_reads(2);
         assert!(ProbeFixture::alive(fixture.pid("direct")));
         assert_eq!(crate::claude_spawn_gate::probe::active_count(), 1);
         fixture.release();
@@ -2209,7 +2208,8 @@ done
     pub(super) enum HintMode {
         Enabled,
         Disabled,
-        Error,
+        /// The first hint fails; later ones answer as `Enabled`.
+        ErrorOnce,
         UploadError,
         SourceDisabled,
         NamesOff,
@@ -2226,7 +2226,7 @@ done
 
     /// Mock backend accepting exactly `count` requests, dispatching by path:
     /// `/relay-token` → token, `/activity-hints` → an activity hint carrying the
-    /// requested `mcp_inventory_harvest_enabled` (or HTTP 500 for `Error`), and
+    /// requested `mcp_inventory_harvest_enabled` (or HTTP 500 for `ErrorOnce`), and
     /// anything else → an inventory ack. Each captured request (line + headers +
     /// full body) is pushed to `captured`.
     pub(super) fn mock_backend(
@@ -2295,7 +2295,7 @@ done
                         on_hint(hints);
                     }
                     match hint {
-                        HintMode::Error => {
+                        HintMode::ErrorOnce if hints == 1 => {
                             ("500 Internal Server Error", r#"{"error":"x"}"#.to_string())
                         }
                         HintMode::CatalogRecheck { names, harvest } => (
@@ -2321,6 +2321,7 @@ done
                                 matches!(
                                     mode,
                                     HintMode::Enabled
+                                        | HintMode::ErrorOnce
                                         | HintMode::UploadError
                                         | HintMode::SourceDisabled
                                         | HintMode::NamesOff
@@ -2622,47 +2623,40 @@ done
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// A failed hint needs a grant for this destination even when names were
-    /// already allowed by another collector.
+    /// [regress] A harvest whose settings request failed sent the inventory under
+    /// the saved setting, so names could go out after Readable labels were turned
+    /// off. It now starts no MCP server and sends nothing; the next one does.
     #[test]
-    fn harvest_source_uses_only_the_destinations_saved_grant_on_hint_failure() {
+    fn a_failed_settings_request_holds_the_inventory_for_the_next_harvest() {
         use std::sync::{Arc, Mutex};
 
-        for (name, saved, foreign, posts) in [
-            ("never", None, false, 0),
-            ("off", Some(false), false, 0),
-            ("on", Some(true), false, 1),
-            ("other-destination", Some(true), true, 0),
-        ] {
-            let (home, support_dir) = mock_cc_home(name);
-            let captured = Arc::new(Mutex::new(Vec::new()));
-            let (base, server) = mock_backend(captured.clone(), 2 + posts, HintMode::Error);
-            let client = SnapshotApiClient::new(base.clone());
-            let device = cc_device("device_test");
-            let saved_device = if foreign {
-                cc_device("device_other")
-            } else {
-                device.clone()
-            };
-            let marker = org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode);
-            if let Some(saved) = saved {
-                harvest_allowed(
-                    &marker,
-                    &destination_identity(&saved_device, "otm_test", &base),
-                    Some(saved),
-                );
-            }
-            remember_names_on(&support_dir, &device, &base);
+        let (home, support_dir) = mock_cc_home("harvest-no-answer");
+        // Token + failed hint. Then hint + inventory.
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (base, server) = mock_backend(captured.clone(), 4, HintMode::ErrorOnce);
+        let client = SnapshotApiClient::new(base.clone());
+        let device = cc_device("device_test");
+        harvest_allowed(
+            &org_disabled_marker_path(&support_dir, SnapshotSource::ClaudeCode),
+            &destination_identity(&device, "otm_test", &base),
+            Some(true),
+        );
+        remember_names_on(&support_dir, &device, &base);
+        let harvest = || run_harvest(&client, &device, &base, &home, &support_dir).unwrap();
+        let sent = || inventory_post_count(&captured.lock().unwrap());
+        let cache = cache_path(&support_dir, SnapshotSource::ClaudeCode);
 
-            run_harvest(&client, &device, &base, &home, &support_dir).unwrap();
-            assert_eq!(
-                inventory_post_count(&captured.lock().unwrap()),
-                posts,
-                "{name}"
-            );
-            server.join().unwrap();
-            fs::remove_dir_all(home).unwrap();
-        }
+        harvest();
+        assert_eq!(sent(), 0);
+        assert!(!home.join("mock_mcp.sh.started").exists() && !cache.exists());
+
+        harvest();
+        // Before the join: a missing request would leave the server waiting.
+        assert_eq!(captured.lock().unwrap().len(), 4);
+        assert_eq!(sent(), 1);
+        assert!(cache.exists());
+        server.join().unwrap();
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -58,8 +58,7 @@ fn composition_totals(lines: Vec<Value>, type_first: bool) -> (u64, u64, u64, u6
     let mut agg = aggregate::Aggregate::default();
     let mut stats = Default::default();
     let mut out = LineSink {
-        names_all_days: true,
-        names_through: None,
+        place: None,
         replay: Default::default(),
         replay_seed: None,
         history_cutoff: None,
