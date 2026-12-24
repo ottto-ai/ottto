@@ -484,7 +484,7 @@ When enabled by the server, the daemon also counts daily context use per
 session. If a settings request fails, local counting continues under the last
 confirmed settings. Before uploading these counts, Ottto checks the settings again.
 If that check fails, it sends none of them in that pass.
-When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 45 days).
+When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 14 days).
 When a later pass retries an upload, the daemon rebuilds it from saved
 counts using the latest settings. Logout discards the account's
 pending counts from future uploads unless a storage error prevents the device
