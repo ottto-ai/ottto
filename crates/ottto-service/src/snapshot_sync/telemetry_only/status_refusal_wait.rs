@@ -6,7 +6,8 @@
 //! only: a restart sends at once, and the short ceiling lets a fix on the
 //! server reach this Mac without one.
 
-use super::{backend_agent_status_rows, AgentStatusSnapshot, FailureClass, SnapshotSource};
+use super::{AgentStatusSnapshot, FailureClass, SnapshotSource};
+use crate::snapshot_sync::status::rows_inside_limits;
 use crate::snapshots::PerSource;
 use serde_json::Value;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -77,7 +78,7 @@ pub(super) fn content(binding: impl Hash, rows: &[AgentStatusSnapshot]) -> u64 {
     }
     let mut hasher = DefaultHasher::new();
     binding.hash(&mut hasher);
-    for row in backend_agent_status_rows(rows) {
+    for row in rows_inside_limits(rows).0 {
         let row = serde_json::to_value(row).unwrap_or_default();
         "row".hash(&mut hasher);
         for (name, value) in row.as_object().into_iter().flatten() {
@@ -139,6 +140,7 @@ mod tests {
     use super::super::{status_round_outcome, StatusUploadFailure, StatusUploadsFailed};
     use super::*;
     use crate::scan_clock::with_clock;
+    use crate::snapshot_client::UploadFailureDiagnostics;
     use ottto_protocol::{AgentDiagnosticSeverity, AgentQuotaWindow, AgentStatusDiagnostic};
 
     fn row(minute: u64, windows: &[&str]) -> AgentStatusSnapshot {
@@ -283,6 +285,14 @@ mod tests {
             let class = FailureClass::for_test(status);
             assert_eq!(note_failure(SnapshotSource::Pi, 1, class), None, "{status}");
         }
+        let timeout = FailureClass::of(&anyhow::Error::new(UploadFailureDiagnostics::for_test(
+            "agent status upload",
+            "agent_status",
+            "transport_timeout",
+            true,
+            false,
+        )));
+        assert_eq!(note_failure(SnapshotSource::Pi, 1, timeout), None);
         let round = |failures| status_round_outcome(&Err(StatusUploadsFailed(failures).into()));
         let waiting = ("pi", StatusUploadFailure::SameContentRefused);
         let backoff = ("codex", StatusUploadFailure::UploadBackoff);

@@ -36,7 +36,7 @@ const STATUS_DIAGNOSTICS_MAX: usize = 50;
 /// What was left out of one row. Fixed words and counts only; `row` is its
 /// place, from 1, among the app's rows of this round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct StatusCut {
+pub(in crate::snapshot_sync) struct StatusCut {
     source: SnapshotSource,
     row: usize,
     field: &'static str,

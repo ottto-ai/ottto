@@ -694,19 +694,29 @@ pub(super) fn read_detected_uses_cache(path: &Path) -> Vec<DetectedUse> {
 pub(crate) fn backend_agent_status_rows(
     snapshots: &[AgentStatusSnapshot],
 ) -> Vec<AgentStatusSnapshot> {
-    snapshots
+    let (rows, cuts) = rows_inside_limits(snapshots);
+    for cut in cuts {
+        eprintln!("{cut}");
+    }
+    rows
+}
+
+/// [`backend_agent_status_rows`] with its cuts, for a caller that does not send.
+pub(super) fn rows_inside_limits(
+    snapshots: &[AgentStatusSnapshot],
+) -> (Vec<AgentStatusSnapshot>, Vec<limits::StatusCut>) {
+    let mut rows = snapshots
         .iter()
         .cloned()
         .map(AgentStatusSnapshot::redacted_for_backend)
         .filter(|snapshot| !snapshot.is_unproved_claude_degraded_identity())
+        .collect::<Vec<_>>();
+    let cuts = rows
+        .iter_mut()
         .enumerate()
-        .map(|(index, mut row)| {
-            for cut in limits::cut_to_server_limits(index + 1, &mut row) {
-                eprintln!("{cut}");
-            }
-            row
-        })
-        .collect()
+        .flat_map(|(index, row)| limits::cut_to_server_limits(index + 1, row))
+        .collect();
+    (rows, cuts)
 }
 
 pub(super) fn upload_agent_status(
