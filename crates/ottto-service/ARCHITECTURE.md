@@ -1066,6 +1066,7 @@ Until compaction it adds no type totals and marks every day it credits zero.
 Rules 2 use the request checks above. Two items entering on the same request can
 share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
+Rules 3 give a command line one name, which changes the items that share a key.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
@@ -1073,7 +1074,7 @@ one through this build's rule number selects columns for the entire pass.
 Otherwise the original body stays byte for byte the same, with no `names`
 and only rows with nonzero ordinary counts, 16 cells plus images when nonzero.
 Shared cases and by-row bodies keep `counting_version` 1, while a by-column
-body carries the rule number of its typed days (`TYPE_RULES`, currently 2).
+body carries the rule number of its typed days (`TYPE_RULES`, currently 3).
 
 Each table by column is `[row count, column, ...]`. Equal cells share one
 value, other columns list one cell per row and an empty table is `[0]`.
@@ -1357,10 +1358,8 @@ Earlier call text keeps its original classification. Command names always
 use the same closed list, regardless of readable labels. A command line has
 one name: the first program of each pipe that prints, and of several the one
 with the largest line limit and `other`, or one of the fixed pairs. A program
-that prints one line names only a line that shows nothing else. A new name
-applies to calls read from then on. Rows already in a window keep theirs, so
-a window open across an update can hold both. Counting continues
-at the same offset and generation. The sender publishes changed checkpoint
+that prints one line names only a line that shows nothing else. Counting
+continues at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
 A withheld receipt from an older writer invalidates the record's label

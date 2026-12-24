@@ -227,8 +227,8 @@ struct Naming {
     saw_rtk: bool,
 }
 
-/// A program by its name on the closed list, and the most lines it shows
-/// where the line sets a limit.
+/// A program by its name on the closed list, and the most lines it shows:
+/// one for a one-line program, else where the line sets a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shown {
     pub(super) name: &'static str,
@@ -236,23 +236,18 @@ pub(crate) struct Shown {
 }
 
 impl Naming {
-    /// Notes one stage of the pipe whose names begin at `pipe`; those of a
-    /// script nested in the stage begin at `own`. The first program that
-    /// prints names the pipe, and a later one can only limit it.
-    fn note_stage(&mut self, pipe: usize, own: usize, prints: bool) {
-        let typed = |stage: &Shown| matches!(stage.name, "echo" | "printf");
-        let mut stage = self.stage.take().filter(|stage| prints && !typed(stage));
+    /// Notes one stage of a pipe. The pipe's names begin at `pipe_start`,
+    /// those of a script nested in the stage at `stage_start`. The first
+    /// program that prints names the pipe, and a later one can only limit it.
+    fn note_stage(&mut self, pipe_start: usize, stage_start: usize, prints: bool) {
+        let stage = self.stage.take().filter(|_| prints);
         if std::mem::take(&mut self.xargs) && prints {
-            // It prints in place of what fed it, with a limit for each line.
-            self.shown.drain(pipe..own);
-            stage = stage.map(|stage| Shown {
-                lines: None,
-                ..stage
-            });
-        } else if own > pipe {
-            self.shown.truncate(own);
+            // It prints in place of what fed it.
+            self.shown.drain(pipe_start..stage_start);
+        } else if stage_start > pipe_start {
+            self.shown.truncate(stage_start);
             let limit = stage.and_then(|stage| stage.lines);
-            for shown in &mut self.shown[pipe..] {
+            for shown in &mut self.shown[pipe_start..] {
                 shown.lines = shown.lines.into_iter().chain(limit).min();
             }
             return;
@@ -261,39 +256,27 @@ impl Naming {
     }
 }
 
-/// The most lines `head`, `tail` or `sed -n 'a,bp'` shows of one file.
+/// The most lines `head`, `tail` or `sed -n 'a,bp'` shows, with its limit
+/// as the first argument.
 fn line_limit(program: &str, args: &[Word]) -> Option<u64> {
-    let number = |text: &str| {
-        let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-        digits.then(|| text.parse::<u64>().ok()).flatten()
-    };
-    match (program, args) {
-        ("sed", [flag, script, files @ ..]) if flag.text == "-n" && files.len() < 2 => {
+    // `+30` is a first line and no limit.
+    let number = |text: &str| text.parse::<u64>().ok().filter(|_| !text.starts_with('+'));
+    let (lines, files) = match (program, args) {
+        ("sed", [flag, script, ..]) if flag.text == "-n" => {
             let range = script.text.strip_suffix('p')?;
             let (first, last) = range.split_once(',').unwrap_or((range, range));
-            number(last)?.checked_add(1)?.checked_sub(number(first)?)
+            return number(last)?.checked_add(1)?.checked_sub(number(first)?);
         }
-        ("head" | "tail", _) => {
-            let (mut lines, mut files) = (Some(10), 0);
-            let mut args = args.iter();
-            while let Some(word) = args.next() {
-                match word.text.strip_prefix('-') {
-                    None => files += 1 + usize::from(word.glob),
-                    Some("n" | "-lines") => lines = args.next().and_then(|n| number(&n.text)),
-                    Some(flag) if flag.starts_with('c') || flag.starts_with("-bytes") => {
-                        return None;
-                    }
-                    Some(flag) if flag.contains(|ch: char| ch.is_ascii_digit()) => {
-                        let flag = flag.strip_prefix("-lines=").unwrap_or(flag);
-                        lines = number(flag.strip_prefix('n').unwrap_or(flag));
-                    }
-                    Some(_) => {}
-                }
-            }
-            lines.filter(|_| files < 2)
+        ("head" | "tail", [flag, n, files @ ..]) if flag.text == "-n" => (number(&n.text), files),
+        ("head" | "tail", [flag, files @ ..]) if flag.text.starts_with('-') => {
+            let forms = ["--lines=", "-n", "-"];
+            let n = forms.iter().find_map(|form| flag.text.strip_prefix(form))?;
+            (number(n), files)
         }
-        _ => None,
-    }
+        ("head" | "tail", files) => (Some(10), files),
+        _ => return None,
+    };
+    lines.filter(|_| files.len() < 2 && files.iter().all(|file| !file.glob))
 }
 
 pub(super) fn shown_programs(script: &str) -> Vec<Shown> {
@@ -753,6 +736,7 @@ fn eval_pipeline(
     let mut filters = false;
     if let Some(naming) = &mut state.naming {
         // `(a; b) | tail`, `done | tail`: the group before the pipe prints.
+        // Such a filter never names, and its limit is not read.
         let closes = |word: &Word| matches!(word.text.as_str(), "}" | "done" | "fi" | "esac");
         let piped = stages.len() > 1;
         filters = std::mem::take(&mut naming.open_pipe)
@@ -771,15 +755,15 @@ fn eval_pipeline(
     let mut result: Option<(ShellClass, Vec<String>)> = None;
     let mut extra_reads: Vec<String> = Vec::new();
     let mut prints = false;
-    let pipe = state.naming.as_ref().map_or(0, |naming| naming.shown.len());
+    let pipe_start = state.naming.as_ref().map_or(0, |naming| naming.shown.len());
     for (index, stage) in stages.into_iter().enumerate() {
-        let own = state.naming.as_ref().map_or(0, |naming| naming.shown.len());
+        let stage_start = state.naming.as_ref().map_or(0, |naming| naming.shown.len());
         let stage = eval_command(stage, index, state, depth);
         let printed = !matches!(stage, Stage::Silent);
         if let Some(naming) = &mut state.naming {
-            naming.note_stage(pipe, own, printed);
+            naming.note_stage(pipe_start, stage_start, printed);
             if filters || !reaches_model {
-                naming.shown.truncate(pipe);
+                naming.shown.truncate(pipe_start);
             }
         }
         prints |= printed;
@@ -1064,9 +1048,13 @@ fn eval_words(
             }
             _ => super::names::fixed_command(program, None),
         };
-        let one = super::names::shows_one_line(name).then_some(1);
-        let lines = one.or_else(|| line_limit(program, args));
-        naming.stage = Some(Shown { name, lines });
+        let one = super::names::ONE_LINE.contains(&name).then_some(1);
+        // A limit behind `xargs` holds for one run of many.
+        let limit = one.or_else(|| line_limit(program, args));
+        let lines = limit.filter(|_| !naming.xargs);
+        // What the line itself types is not a program's output.
+        let typed = matches!(program, "echo" | "printf") || heredoc && program == "cat";
+        naming.stage = (!typed).then_some(Shown { name, lines });
         naming.xargs |= program == "xargs";
     }
     let rest_after = |skip: usize| &words[skip.min(words.len())..];
@@ -1342,8 +1330,7 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
         return Stage::Class(ShellClass::Git, Vec::new());
     };
     if let Some(naming) = &mut state.naming {
-        // `git add` prints nothing, the other two one line.
-        let short = matches!(subcommand, "add" | "rev-parse" | "merge-base");
+        let short = super::names::ONE_LINE_GIT.contains(&subcommand);
         naming.stage = Some(Shown {
             name: super::names::fixed_command("git", Some(subcommand)),
             lines: short.then_some(1),

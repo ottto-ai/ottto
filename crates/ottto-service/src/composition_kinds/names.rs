@@ -2,6 +2,7 @@
 
 use super::shell::{self, Shown};
 use super::{is_provider, plain_text, provider, safe_text, split_mcp_name};
+use std::cmp::Reverse;
 use std::path::Path;
 
 /// How the text of a loaded skill begins.
@@ -14,7 +15,7 @@ fn sorted(names: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
     names
 }
 
-/// A part chain: at most three kinds, else `overflow`.
+/// Names joined sorted: at most three, else `overflow`.
 pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: &str) -> Box<str> {
     let names = sorted(names);
     match names.len() {
@@ -24,8 +25,11 @@ pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: 
     }
 }
 
-/// Programs whose whole output is one line.
-const ONE_LINE: &str = "pwd date whoami which hostname uname uptime basename dirname wc";
+/// Programs, and `git` commands, that show one line or nothing.
+pub(super) const ONE_LINE: [&str; 10] = [
+    "pwd", "date", "whoami", "which", "hostname", "uname", "uptime", "basename", "dirname", "wc",
+];
+pub(super) const ONE_LINE_GIT: [&str; 3] = ["add", "rev-parse", "merge-base"];
 
 /// Two programs that often print side by side and keep both names.
 const PAIRS: &str = "cat + grep|cat + ls|cat + sed|git grep + git show|git grep + sed|\
@@ -33,10 +37,6 @@ const PAIRS: &str = "cat + grep|cat + ls|cat + sed|git grep + git show|git grep 
 
 /// How a program without a line limit ranks: the usual limit where one is set.
 const USUAL_LINES: u64 = 20;
-
-pub(super) fn shows_one_line(name: &str) -> bool {
-    ONE_LINE.split(' ').any(|program| program == name)
-}
 
 /// The one name of a command line, from what its pipes show: the program,
 /// one of the fixed pairs, or the program with the largest line limit and
@@ -55,13 +55,10 @@ pub(super) fn one_command(shown: &[Shown]) -> Box<str> {
         1 => joined.into(),
         2 if PAIRS.split('|').any(|pair| pair == joined) => joined.into(),
         _ => {
-            // From the back: of equals the maximum is the last one seen.
-            let known = long().rev().filter(|shown| shown.name != "other");
-            let main = known.max_by_key(|shown| shown.lines.unwrap_or(USUAL_LINES));
-            combined(
-                main.map(|shown| shown.name).into_iter().chain(["other"]),
-                "other",
-            )
+            // The first of those with the largest limit.
+            let known = long().filter(|shown| shown.name != "other");
+            let main = known.min_by_key(|shown| Reverse(shown.lines.unwrap_or(USUAL_LINES)));
+            combined([main.map_or("other", |shown| shown.name), "other"], "other")
         }
     }
 }

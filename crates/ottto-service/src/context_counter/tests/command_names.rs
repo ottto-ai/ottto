@@ -64,7 +64,7 @@ fn row(day: &mut DaySums, key: &Key) -> (u64, TypeCells) {
 }
 
 #[test]
-fn names_that_join_move_tokens_between_rows_and_never_between_days_types() {
+fn totals_by_type_are_the_same_under_either_name() {
     let file = Key::part("read");
     for (idle, total, before, after) in [
         (
@@ -93,13 +93,40 @@ fn names_that_join_move_tokens_between_rows_and_never_between_days_types() {
 }
 
 #[test]
-fn a_window_open_across_the_update_keeps_its_rows() {
-    let mut day = read([BEFORE, AFTER], false);
-    assert_eq!(by_type(&day), [224, 0, 110, 38, 0]);
-    // What entered before stands under its names, divided as it was.
-    let [first, second] = BEFORE.map(shell);
-    assert_eq!(row(&mut day, &first), (8, [8, 0, 8, 0, 0]));
-    assert_eq!(row(&mut day, &second), (8, [8, 0, 0, 8, 0]));
-    assert_eq!(row(&mut day, &shell(AFTER[0])), (16, [0, 0, 0, 16, 0]));
-    assert_eq!(row(&mut day, &Key::part("read")), (16, [8, 0, 2, 14, 0]));
+fn a_window_started_under_rules_2_is_not_sent_by_type_after_the_update() {
+    const DAY: i64 = 86_400_000;
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 100, 0], Some(0));
+    w.entered(shell(BEFORE[0]), 8);
+    w.idle();
+    let [mut day, mut saved] = [json!(w.drain().remove(0)), json!(w)];
+    day["type_rules"] = json!(2);
+    saved["type_rules"] = json!(2);
+
+    // The first day goes on after the update, and the window a day longer.
+    let mut w: Window = serde_json::from_value(saved).unwrap();
+    for (at, types) in [(2, [100, 0, 0, 24]), (DAY + 1, [124, 0, 0, 24])] {
+        w.entered(shell(AFTER[0]), 8);
+        w.reply_starts(Some(at), None);
+        charged(&mut w, types, Some(0));
+    }
+    w.close();
+    w.reply_starts(Some(2 * DAY + 1), None);
+    charged(&mut w, [0, 0, 50, 0], Some(0));
+    w.close();
+    let mut days = w.drain();
+    let mut first: DaySums = serde_json::from_value(day).unwrap();
+    first.merge(&days[0]);
+    days[0] = first;
+
+    assert_eq!(days.len(), 3);
+    let sent: Vec<_> = days.iter().map(DaySums::sends_types).collect();
+    assert_eq!(sent, [false, false, true]);
+    // The totals go as always: all of the 24 and 24 tokens that came in.
+    let entered = |day: &DaySums| -> u64 {
+        let rows = day.windows.iter().flat_map(|(_, rows)| rows);
+        rows.map(|(_, _, cells)| cells[TOKENS]).sum()
+    };
+    assert_eq!([entered(&days[0]), entered(&days[1])], [124, 24]);
 }

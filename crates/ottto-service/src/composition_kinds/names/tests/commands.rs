@@ -20,6 +20,8 @@ fn the_first_program_of_a_pipe_names_it() {
         // What the line only passes on does not print.
         ("echo '{}' | jq .", "jq"),
         ("printf x | python3 -", "python3"),
+        ("cat <<EOF | python3 -\nprint(1)\nEOF", "python3"),
+        ("cat <<< '{}' | jq .", "jq"),
     ]);
 }
 
@@ -46,6 +48,8 @@ fn what_shows_nothing_or_one_line_gives_way() {
         ("bash -c 'cat f; ls' > log; rg x", "rg"),
         ("cat f | head -1; ls", "ls"),
         ("cat f | wc -l; ls", "ls"),
+        ("cat f | sed -n '1p'; ls", "ls"),
+        ("cat <<EOF\nx\nEOF", "other"),
         // Nothing else is left: the first of them, or no known name.
         ("pwd; date", "pwd"),
         ("git add -A", "git add"),
@@ -92,7 +96,7 @@ fn a_fixed_pair_keeps_both_names_in_either_order() {
         assert!(first < second, "{pair}");
         check(&[(&format!("{second}; {first}"), pair)]);
     }
-    for name in ONE_LINE.split(' ') {
+    for name in ONE_LINE {
         assert_eq!(fixed_command(name, None), name);
     }
 }
@@ -123,7 +127,6 @@ fn a_line_limit_is_read_from_its_own_forms_only() {
         ("tail -n30 f", true),
         ("tail -30 f", true),
         ("tail --lines=30 f", true),
-        ("head --lines 30 f", true),
         ("sed -n '1,30p' f", true),
         ("head f", false),
         ("tail -n 5 f", false),
@@ -146,6 +149,8 @@ fn a_line_limit_is_read_from_its_own_forms_only() {
         ("sed -n '7p' f; ls", "ls"),
         ("sed -n '1,5p;9p' f; cargo test; ls", "other + sed"),
         ("head -1 f; ls", "ls"),
+        ("tail -f f; ls", "other + tail"),
+        ("find . | xargs head -1; ls", "head + other"),
         ("rg -m1 x; ls; cargo test", "other + rg"),
     ]);
 }

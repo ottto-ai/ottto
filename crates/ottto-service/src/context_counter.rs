@@ -123,7 +123,7 @@ const OUTPUT: usize = 4;
 /// The rules tokens are counted by type under. Raise it whenever a change
 /// moves a token between rows or types: a day or a window counted under
 /// other rules, or by a build that had none (zero), is never sent by type.
-pub(crate) const TYPE_RULES: u8 = 2;
+pub(crate) const TYPE_RULES: u8 = 3;
 
 /// Numbers per window (its start), key and model.
 pub(crate) type Windows<T> = Vec<(i64, Vec<(Key, Model, T)>)>;
