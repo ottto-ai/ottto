@@ -283,11 +283,16 @@ fn going_back_to_an_earlier_build_keeps_every_cache_change() {
         boundary(),
         numberless(),
         change("e", "model_changed", 30),
+        boundary(),
+        change("f", "tools_changed", 9),
     ];
     lines[5]["requestId"] = json!("d");
     lines[5]["message"]["id"] = json!("d");
-    for line in &mut lines[4..] {
+    for line in &mut lines[4..7] {
         line["timestamp"] = json!("1970-01-12T00:00:00Z");
+    }
+    for line in &mut lines[7..] {
+        line["timestamp"] = json!("1970-01-13T00:00:00Z");
     }
     let days = |back: usize, forward: usize| {
         let (mut index, mut s) = enabled();
@@ -299,10 +304,14 @@ fn going_back_to_an_earlier_build_keeps_every_cache_change() {
         with_sink(|out| {
             for (i, line) in lines.iter().enumerate() {
                 feed(out, &mut s, line);
-                resume(&mut index, &mut s, i as u64 + 1);
+                let n = i as u64 + 1;
+                s = save(&mut s, n, n);
                 if (back..forward).contains(&i) {
                     saved_by_earlier(&mut s);
                 }
+                index
+                    .begin_counts(&mut s, Mode::Forward, n, n + 1, None, n + 1, 100)
+                    .unwrap();
             }
         });
         finish(&mut s.counts, 100, true);
@@ -322,7 +331,8 @@ fn going_back_to_an_earlier_build_keeps_every_cache_change() {
                 ["system_changed", 1, 7, 0],
                 ["after_compaction", 1, 2000, 0],
             ],
-            [["model_changed", 1, 30, 0], ["after_compaction", 1, 0, 1],],
+            [["model_changed", 1, 30, 0], ["after_compaction", 1, 0, 1]],
+            [["after_compaction", 1, 9, 0]],
         ])
     );
     for back in 0..lines.len() {
