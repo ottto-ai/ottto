@@ -1696,6 +1696,7 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
 
 pub(super) enum Reply {
     Refused,
+    TooLarge,
     Answers(Vec<String>),
 }
 
@@ -1727,8 +1728,10 @@ pub(super) fn post(
             "unexpected session-day response"
         );
     }
-    if matches!(sent, Err(ureq::Error::Status(400 | 403 | 413, _))) {
-        return Ok(Reply::Refused);
+    match &sent {
+        Err(ureq::Error::Status(400 | 403, _)) => return Ok(Reply::Refused),
+        Err(ureq::Error::Status(413, _)) => return Ok(Reply::TooLarge),
+        _ => {}
     }
     let reply = match relay_token_upload_response(sent, "session days") {
         Err(error) if error.is::<crate::snapshot_client::UploadRefused>() => {
@@ -2693,6 +2696,7 @@ pub(super) fn send(
         };
         let mut queue = delivery.queue.as_slice();
         let mut results = Vec::new();
+        let mut held = BTreeSet::new();
         let mut accepted_waiting = 0;
         let mut stop = false;
         'posts: while !queue.is_empty() {
@@ -2761,6 +2765,13 @@ pub(super) fn send(
                     stats.count("refused", 1);
                     saved.gate.confirmed = false;
                     stop = true;
+                }
+                // Its days stay owed; the requests behind it still go.
+                Reply::TooLarge => {
+                    results.clear();
+                    let days = keys.iter().map(|(key, ..)| key);
+                    let days = days.filter(|key| held.insert(*key)).count();
+                    stats.count("days_held_for_size", days);
                 }
                 Reply::Answers(words) => {
                     let Some(valid) = answers(&words, keys.len()) else {

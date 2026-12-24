@@ -2186,7 +2186,7 @@ fn detail_lists_resume_only_on_whole_refusal_after_confirmation() {
             .push_back(json!({"accepted":true, "results":["invalid"]}));
         assert!(!example.pass(true));
         assert_eq!(example.relay.bodies.len(), 2);
-        assert_eq!(example.pass(true), matches!(status, 400 | 403 | 413));
+        assert_eq!(example.pass(true), matches!(status, 400 | 403));
     }
 }
 
