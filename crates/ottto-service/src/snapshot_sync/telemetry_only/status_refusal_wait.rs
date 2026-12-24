@@ -208,11 +208,13 @@ mod tests {
         let credit = |remaining: &str| {
             let mut row = first.clone();
             row.credit_balances = vec![ottto_protocol::AgentCreditBalance {
+                name: "credits".to_string(),
                 remaining: ottto_protocol::CreditAmount::from_decimal(remaining),
                 ..Default::default()
             }];
             content("binding", &[row])
         };
+        assert_ne!(credit("5"), same, "the balance leaves this Mac");
         assert_eq!(credit("5"), credit("4.25"));
 
         let changed = |change: &dyn Fn(&mut AgentStatusSnapshot)| {
