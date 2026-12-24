@@ -637,9 +637,20 @@ impl Case {
         days: i32,
         prepare: impl FnOnce(&mut Vec<Value>),
     ) -> Self {
-        let env = Env::uninstalled(name);
         // Put each synthetic usage after file birth, even on a coarse clock.
         let first = (OffsetDateTime::now_utc().unix_timestamp() / 86_400) as i32 + 1;
+        Self::import_at(name, source, first, days, None, prepare)
+    }
+
+    fn import_at(
+        name: &str,
+        source: Source,
+        first: i32,
+        days: i32,
+        confirmed: Option<i64>,
+        prepare: impl FnOnce(&mut Vec<Value>),
+    ) -> Self {
+        let env = Env::uninstalled(name);
         let last = first + days - 1;
         let now = midnight(last);
         let mut server = Server::new(last, true, 14);
@@ -669,7 +680,15 @@ impl Case {
             write_records(&path, &lines);
             path
         };
-        env.run(source, now, Some(&mut server));
+        if let Some(at) = confirmed {
+            env.run(source, midnight(first), Some(&mut server));
+            let file = install_path(&env.state, source.label());
+            let mut install = checkpoint::read_json::<Value>(&file).unwrap().unwrap();
+            install["gate"]["labels_confirmed_at"] = json!(at);
+            checkpoint::write_json(&file, &install).unwrap();
+        } else {
+            env.run(source, now, Some(&mut server));
+        }
         record_opening_verdict(&env, source, &path, now, false);
         let imported = env.history(source, now, "synthetic-destination", (0, 0));
         assert_eq!(imported.bytes_new, fs::metadata(&path).unwrap().len());

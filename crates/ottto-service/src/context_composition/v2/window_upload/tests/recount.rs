@@ -58,3 +58,11 @@ pub(in crate::context_composition::v2) fn rejected(
         .push_back(serde_json::json!({"accepted":false}));
     example.relay.post_windows(body, attempts)
 }
+
+// Model a counter that missed names on otherwise eligible lines.
+pub(in crate::context_composition::v2) fn omit_names(r: &mut super::Record, claude: bool) {
+    for (_, sums) in r.units.values_mut() {
+        *sums = super::projected_sums(sums, claude, true, true);
+    }
+    r.starts.hide_names();
+}

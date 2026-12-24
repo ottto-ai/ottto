@@ -107,3 +107,77 @@ fn a_recount_settles_a_three_day_old_reply_once_in_the_same_step() {
     assert!(sent.next().is_none());
     c.env.cleanup();
 }
+
+#[test]
+fn a_recount_restores_an_eligible_tool_name_and_codex_start_part_name() {
+    let first = (base_now().unix_timestamp() / 86_400) as i32 + 5;
+    for source in [SOURCE, Source::Codex] {
+        let mut c = Case::import_at("recount-names", source, first, 2, Some(1), |lines| {
+            lines[1]["message"]["content"][0]["name"] = json!("garden");
+        });
+        c.reset_selection();
+        let (table, column, name) = if source == SOURCE {
+            ("rows", 1, "garden")
+        } else {
+            ("start_parts", 4, "blue")
+        };
+        let named = |unit: &Value| {
+            unit[table]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[column] == name)
+        };
+        let day = midnight(first).date().to_string();
+        assert!(named(&c.server.served[&day]));
+        c.edit_checkpoint(&c.key, |cp| {
+            window_upload::tests::recount::omit_names(&mut cp.parse.counts[0], source == SOURCE);
+        });
+        let saved = json!(c.checkpoint().parse.counts[0]);
+        let field = if source == SOURCE { "units" } else { "starts" };
+        assert!(!saved[field].to_string().contains(name));
+        assert_eq!(saved["withheld"], false);
+        c.server.day += 3;
+        assert!(c.step().contains("reads=1 posts=1"));
+        assert!(named(&c.server.marked[0]["units"][0]));
+        assert!(named(&c.server.served[&day]));
+        assert!(json!(c.checkpoint().parse.counts[0])[field]
+            .to_string()
+            .contains(name));
+        c.env.cleanup();
+    }
+}
+
+#[test]
+fn a_recount_restores_the_split_of_an_idle_day_from_an_earlier_rule() {
+    let mut c = Case::fresh(1);
+    let mut open = turn(&c.env.cwd(), c.first, 2);
+    open[1]["message"]["stop_reason"] = Value::Null;
+    append_records(&c.path, &open[..2]);
+    c.normal();
+    let day = c.first.to_string();
+    c.edit_checkpoint(&c.key, |cp| {
+        let mut record = json!(cp.parse.counts[0]);
+        assert!(record["window"]["charge"].is_object());
+        record["window"]["type_rules"] = json!(TYPE_RULES - 1);
+        record["units"][&day][1]["type_rules"] = json!(TYPE_RULES - 1);
+        cp.parse.counts[0] = serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+    });
+    c.server.day += 3;
+    let now = midnight(c.server.day).unix_timestamp();
+    let revision = c.env.scope(SOURCE).generation + 1;
+    c.edit_checkpoint(&c.key, |cp| {
+        assert!(cp.compact_idle(revision, now));
+        assert_eq!(cp.parse.counts[0].pending_day(), None);
+    });
+    let date = midnight(c.first).date().to_string();
+    c.normal();
+    let old = &c.server.served[&date];
+    assert_eq!(old["requests"], 2);
+    assert_eq!(old["rows"][0].as_array().unwrap().len(), 17);
+    assert!(c.step().contains("reads=1 posts=1"));
+    let expected = [0, 0, 0, 203, 8];
+    assert_eq!(tokens(&c.server.marked[0]["units"][0]), expected);
+    assert_eq!(tokens(&c.server.served[&date]), expected);
+    c.env.cleanup();
+}
