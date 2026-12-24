@@ -146,14 +146,12 @@ pub(super) const CLAUDE_DESKTOP_AGENT_MODE_MAX_FILES_PER_ORG: usize = 200;
 pub(super) const CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX: usize = 64;
 
 /// Most plan observations one Desktop pair status carries: exact pairs first,
-/// then their duplicate-session observations: what the backend accepts in one
-/// snapshot, the limit every other row is cut to as well.
-pub(super) const CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX: usize =
-    crate::snapshot_sync::status_limits::STATUS_PLAN_OBSERVATIONS_MAX;
+/// then their duplicate-session observations. The backend accepts at most 20
+/// plan observations per snapshot and refuses the whole upload over it.
+pub(super) const CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX: usize = 20;
 
 /// The backend accepts at most this many status snapshots in one upload.
-pub(super) const AGENT_STATUS_UPLOAD_SNAPSHOT_MAX: usize =
-    crate::snapshot_sync::status_limits::STATUS_ROWS_PER_REQUEST_MAX;
+pub(super) const AGENT_STATUS_UPLOAD_SNAPSHOT_MAX: usize = 10;
 
 // Reuse the daemon's existing detected-use/session retention contract. This
 // warning is a view of the same local activity evidence, not a new lifetime.

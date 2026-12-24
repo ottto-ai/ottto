@@ -1634,7 +1634,7 @@ fn per_source_agent_status_upload_batches_two_claude_accounts() {
     let mut second = test_agent_status(SourceKind::ClaudeCode);
     second.account = Some(test_agent_account("account-hash-b", "organization-hash-b"));
 
-    upload_agent_status(&client, "relay-token-claude", "otm_test", &[first, second])
+    upload_agent_status(&client, "relay-token-claude", "otm_test", &[first, second], || true)
         .expect("upload two-account batch");
 
     let requests = captured.lock().expect("captured batch requests");
@@ -1656,7 +1656,7 @@ fn per_source_agent_status_upload_batches_two_claude_accounts() {
 #[test]
 fn empty_agent_status_upload_is_a_noop_and_reconciliation_keeps_default_owner() {
     let client = SnapshotApiClient::new("http://127.0.0.1:1".to_string());
-    upload_agent_status(&client, "unused", "otm_test", &[])
+    upload_agent_status(&client, "unused", "otm_test", &[], || true)
         .expect("empty upload must not touch the network or abort scanning");
 
     let mut default_health = test_agent_status(SourceKind::ClaudeCode);

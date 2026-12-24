@@ -845,6 +845,7 @@ pub(super) fn prepare_sync_source_inner(
             &relay_token,
             machine_id,
             &scan_agent_status_collection.snapshots,
+            || snapshot_source_on(device, support_dir, source),
         ) {
             transport_cycle.note_error(&error);
             eprintln!("local agent status upload skipped: {}", safe_error(&error));

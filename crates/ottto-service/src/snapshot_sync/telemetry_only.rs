@@ -774,10 +774,17 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
         };
         // Paused while an earlier app was sent: not a failure, and the next
         // round after Resume reads and sends its status again.
-        if !snapshot_source_on(&device, &default_support_dir(), source) {
+        let source_on = || snapshot_source_on(&device, &default_support_dir(), source);
+        if !source_on() {
             continue;
         }
-        match upload_agent_status(&client, &relay_token, &machine_id, &source_snapshots) {
+        match upload_agent_status(
+            &client,
+            &relay_token,
+            &machine_id,
+            &source_snapshots,
+            source_on,
+        ) {
             Ok(accepted) => {
                 uploaded += accepted;
                 transport_cycle.note_success();

@@ -82,9 +82,6 @@ fn owner_return_presence_uses_only_selected_source_custody() {
 mod upload_error_tests {
     include!("upload_error_tests.rs");
 }
-mod status_limits_tests {
-    include!("status_limits_tests.rs");
-}
 pub(super) mod codex_archive_tests {
     include!("codex_archive_tests.rs");
 }

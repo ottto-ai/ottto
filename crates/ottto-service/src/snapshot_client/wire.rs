@@ -455,6 +455,10 @@ pub struct AgentStatusSnapshotUploadResponse {
     pub accepted: u64,
     pub machine_id: String,
     pub sources: Vec<String>,
+    /// What the server left out of the rows it accepted. Any shape parses: it is
+    /// only logged and must never fail an accepted upload.
+    #[serde(default)]
+    pub source_plan_diagnostics: Value,
     /// AI-generated machine icon the web shows, echoed back by the backend so the
     /// daemon can surface it on `status.machine.icon_url`. Absent on older
     /// backends (serde default → None).

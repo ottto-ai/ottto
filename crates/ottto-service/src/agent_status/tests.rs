@@ -9256,10 +9256,10 @@ fn claude_desktop_metadata_observations_split_current_desktop_account() {
 }
 
 /// [behaviour] The default login's row of a Mac whose Desktop sessions were
-/// copied between two account folders leaves inside the server's limit: its own
-/// reading, one for each Desktop account, then the newest copied sessions.
+/// copied between two account folders leaves whole: its own reading, one for
+/// each Desktop account and every copied session's.
 #[test]
-fn a_default_login_row_with_many_copied_desktop_sessions_is_cut_to_the_newest() {
+fn a_default_login_row_with_many_copied_desktop_sessions_leaves_whole() {
     let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-copies");
     let root = scratch_dir.to_path_buf();
     for (account, day) in [("desktop-account-a", 8), ("desktop-account-b", 7)] {
@@ -9297,27 +9297,15 @@ fn a_default_login_row_with_many_copied_desktop_sessions_is_cut_to_the_newest() 
     assert_eq!(row.plan_observations.len(), 34);
 
     let sent = crate::snapshot_sync::backend_agent_status_rows(std::slice::from_ref(&row));
-    let sent = &sent[0].plan_observations;
-    assert_eq!(sent.len(), 20);
-    assert_eq!(sent[0].plan_type.as_deref(), Some("max"));
-    assert_eq!(
-        sent[1..3]
+    let sessions = |readings: &[AgentStatusPlanObservation]| {
+        readings
             .iter()
-            .filter_map(|reading| reading.account_id.as_deref())
-            .collect::<Vec<_>>(),
-        ["desktop-account-a", "desktop-account-b"]
-    );
-    // The account's own reading already names session 31.
-    let newest = (14..31)
-        .rev()
-        .map(|n| format!("session-{n}"))
-        .collect::<Vec<_>>();
+            .map(|reading| reading.source_session_id.clone())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        sent[3..]
-            .iter()
-            .filter_map(|reading| reading.source_session_id.clone())
-            .collect::<Vec<_>>(),
-        newest
+        sessions(&sent[0].plan_observations),
+        sessions(&row.plan_observations)
     );
 }
 

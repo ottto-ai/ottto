@@ -106,7 +106,6 @@ use self::telemetry_only::NoHeartbeatSource;
 #[cfg(test)]
 use crate::snapshots::sampled_scan::transition_fixture::money_oracle::kept_v1_pair;
 mod status;
-pub(crate) mod status_limits;
 
 /// Rest-heap diagnostics: counted poison scopes and fingerprints, or None while busy.
 pub(crate) fn counted_poison_entries() -> Option<(usize, usize)> {

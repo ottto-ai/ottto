@@ -1,5 +1,7 @@
 //! move snapshot status reporting into status.
 
+mod limits;
+
 use super::aggregate_detected_uses;
 use super::anyhow;
 use super::cached_source_manifest;
@@ -19,7 +21,6 @@ use super::rejection_log;
 use super::safe_error;
 use super::small_source_upload;
 use super::snapshot_upload_destination_namespace;
-use super::status_limits::{cut_to_server_limits, STATUS_ROWS_PER_REQUEST_MAX};
 use super::withdraw_source_manifest;
 use super::without_pre_account_cache;
 use super::AgentStatusSnapshot;
@@ -698,8 +699,9 @@ pub(crate) fn backend_agent_status_rows(
         .cloned()
         .map(AgentStatusSnapshot::redacted_for_backend)
         .filter(|snapshot| !snapshot.is_unproved_claude_degraded_identity())
-        .map(|mut row| {
-            for cut in cut_to_server_limits(&mut row) {
+        .enumerate()
+        .map(|(index, mut row)| {
+            for cut in limits::cut_to_server_limits(index + 1, &mut row) {
                 eprintln!("{cut}");
             }
             row
@@ -712,21 +714,39 @@ pub(super) fn upload_agent_status(
     relay_token: &str,
     machine_id: &str,
     snapshots: &[AgentStatusSnapshot],
+    source_on: impl Fn() -> bool,
 ) -> Result<usize> {
-    // The server stores each row by itself, so rows past its request limit can
-    // follow in a further request. A failure ends the round; the next round
-    // sends every row again.
+    let Some(source) = snapshots
+        .first()
+        .map(|row| snapshot_source_of_kind(&row.source))
+    else {
+        return Ok(0);
+    };
+    let (requests, left_out) = limits::split_into_requests(backend_agent_status_rows(snapshots));
+    for row in left_out {
+        eprintln!("{row}");
+    }
+    // The server stores each row by itself, so rows past one request can follow
+    // in the next. A failure ends the round; the next one sends every row again.
     let mut accepted = 0;
-    for rows in backend_agent_status_rows(snapshots).chunks(STATUS_ROWS_PER_REQUEST_MAX) {
+    for snapshots in requests {
+        // Paused while the request before it was sent.
+        if !source_on() {
+            break;
+        }
         let request = AgentStatusSnapshotUploadRequest {
             machine_id: machine_id.to_string(),
-            snapshots: rows.to_vec(),
+            snapshots,
         };
-        let response = small_source_upload(snapshot_source_of_kind(&snapshots[0].source), || {
-            client.upload_agent_status(relay_token, &request)
-        })?;
+        let response =
+            small_source_upload(source, || client.upload_agent_status(relay_token, &request))?;
         persist_machine_icon(&response);
         crate::net_resilience::note_upstream_upload_succeeded("agent_status");
+        if let Some(line) =
+            limits::shortened_by_the_server(source, &response.source_plan_diagnostics)
+        {
+            eprintln!("{line}");
+        }
         accepted += response.accepted as usize;
     }
     Ok(accepted)

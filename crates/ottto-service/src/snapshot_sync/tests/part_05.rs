@@ -285,7 +285,7 @@ fn http_request_json(request: &str) -> serde_json::Value {
         .expect("JSON request body")
 }
 
-fn read_complete_http_request(stream: &mut std::net::TcpStream) -> String {
+pub(super) fn read_complete_http_request(stream: &mut std::net::TcpStream) -> String {
     read_http_request_with_encoding(stream).0
 }
 
