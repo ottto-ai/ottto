@@ -355,6 +355,9 @@ fn a_claude_connector_name_stays_with_labels_off() {
     early[2] = early[2].replace("1970-01-11T23:59:02Z", "1969-12-31T23:59:02Z");
     let read = page_record(Source::Claude, &early, 0, |_, _, _| {});
     unnamed(&read, true, &both[..1], "logged before labels were on");
+    let (_, parts) = project(&read, &read.units[&10].1, true);
+    let kept = |p: &Value| p[1] == both[1] && p[3] == "tool_full" && p[4] == "blue/run";
+    assert!(parts.iter().any(kept), "{}", json!(parts));
 
     for split in 1..lines.len() {
         let read = page_record(Source::Claude, &lines, split, |index, _, resumed| {
