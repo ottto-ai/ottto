@@ -118,6 +118,8 @@
   conventional title with no internal tracking tags. The guard refuses a title
   that matches the local deny list in `OTTTO_PR_TITLE_DENY_FILE` (default
   `${XDG_CONFIG_HOME:-~/.config}/ottto/pr-title-deny.ere`) when that file exists.
+  It does the same for each line of the description with `OTTTO_PR_BODY_DENY_FILE`
+  (default `pr-body-deny.ere` in the same folder).
 - `main` has a merge queue: the guard enqueues the PR and waits for the merge (default timeout 2 h; rerunning it for a queued PR resumes the wait). The queue retests the PR on top of `main` and the PRs ahead of it, including the children of `Rust contracts` that the change needs; a PR that fails there is removed (exit 4, with the failing run): fix it, push and rerun the guard.
 - The author merges its own reviewed, green, mergeable PR; no merge window, slot
   or extra approval is needed. Wait only for a real dependency or conflict, an

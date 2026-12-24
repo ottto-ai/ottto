@@ -232,7 +232,28 @@ Use `ottto cloud status --source bedrock --json` to find an attempt,
 `ottto cloud status --attempt ID --json` to read it, and
 `ottto cloud cancel --attempt ID --json` if the user asks to cancel.
 
-Google Vertex AI setup starts at <https://app.ottto.net/connections>.
+For Google Vertex AI, first run `ottto cloud status --source vertex --json`.
+Unless `agent_connect.enabled` is `true`, send the person directly to
+<https://app.ottto.net/connections> and stop.
+
+Before running `ottto cloud connect --source vertex`, tell the person what
+Ottto will create in their Google Cloud project and ask them to confirm.
+It creates one identity link with no keys, one read-only view over AI billing
+rows, read grants on that view, and permission to run queries in the billing
+project. Each requested `--metrics-project P` adds read access to Cloud
+Monitoring numbers in that project. Google grants access to all time series
+there. Ottto reads Vertex AI usage.
+
+Wait for confirmation, then run `ottto cloud connect --source vertex --json --watch`.
+Add `--table P.D.T` to select an export. If the command returns `choices`, ask
+which table to use. The person approves saving with Touch ID in the Ottto app.
+
+When an unsaved setup ends, use the printed cancel command to check whether
+cleanup is available. Before running `ottto cloud cancel --attempt ID --undo --json`,
+explain that it removes the setup's identity link, view, read grants, query
+permission and any requested monitoring grants. Ask for separate confirmation
+and wait for it. Never run undo automatically.
+
 Keep AWS keys, session tokens, setup links, paste codes and Mac setup codes
 out of chat and agent tools.
 

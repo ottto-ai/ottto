@@ -67,31 +67,33 @@ fn fit_requires_positive_close_evidence() {
     }
 }
 
-/// [format] With labels off every named kind loses its name.
+/// [format] Every name needs readable labels, and nothing else but the path
+/// of an instruction file does: a listed server is named like a loaded one.
 #[test]
 fn names_need_readable_labels() {
-    let mut parts = Parts::default();
-    for kind in [
-        Kind::ToolFull,
-        Kind::ToolListed,
-        Kind::Skill,
-        Kind::ServerListed,
-        Kind::ServerInstructions,
-    ] {
-        parts.push(Key::Start(Group::YourSetup, kind, Some("name".into())), 1);
+    for (labels, paths) in [(true, true), (true, false), (false, true), (false, false)] {
+        for kind in [
+            Kind::ToolFull,
+            Kind::ToolListed,
+            Kind::Skill,
+            Kind::ServerListed,
+            Kind::ServerInstructions,
+            Kind::Instructions,
+        ] {
+            let mut parts = Parts::default();
+            parts.push(Key::Start(Group::YourSetup, kind, Some("name".into())), 1);
+            parts.hide_names(NameRules { labels, paths });
+            let kept = labels && (paths || kind != Kind::Instructions);
+            assert!(matches!(&parts.0[0].0, Key::Start(_, _, name) if name.is_some() == kept));
+        }
     }
-    parts.hide_names();
-    assert!(parts
-        .0
-        .iter()
-        .all(|(key, _)| matches!(key, Key::Start(_, _, None))));
 }
 
 /// The bytes of the shared list of start part names. The receiver's test
 /// holds its copy to the same digest, so the list changes on both sides or
 /// on neither.
 const START_PART_NAMES_SHA256: &str =
-    "199e08c055cd865503cad3f79041cdf52139ef888df08ed60327c703c995bacb";
+    "727a4a7845363061df2d70639dd436923e914491fc9b29f70e690f92f930cd81";
 
 /// [format] Every name a start part can carry follows the shared list. The
 /// receiver's own name rule is held to the same list, so a name it would
@@ -121,6 +123,7 @@ fn part_names_follow_the_shared_list() {
                     .as_deref()
                     .and_then(|name| name.strip_prefix("Skill/"))
                     .map(Into::into),
+                "instructions" => crate::context_composition::v2::file::instruction_name(raw),
                 other => panic!("unknown kind {other}"),
             };
             assert_eq!(sent.as_deref(), case[2].as_str(), "{kind}: {raw}");
@@ -148,7 +151,7 @@ fn a_server_name_has_at_most_one_slash() {
 #[test]
 fn hidden_rows_count_starts_once() {
     let mut places = parts(&[4, 6]).fit(10, true).unwrap();
-    places.hide_names();
+    places.hide_names(NameRules::default());
     let tally = [Tally {
         length: 10,
         read_end: 5,

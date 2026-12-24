@@ -78,6 +78,42 @@ fn unlocated_validation_failure_keeps_whole_batch_pending() {
     assert!(progress.quarantined_fingerprints.is_empty());
 }
 
+/// [behaviour] A final 400 that names no item ends the pass: the batch is not
+/// split, later batches do not go, and their sessions stay pending. The server
+/// answers so when it refuses a batch for carrying names.
+#[test]
+fn a_batch_refused_whole_with_400_ends_the_pass() {
+    let items = test_fingerprints(3 * SNAPSHOT_BATCH_LIMIT);
+    let mut progress = test_upload_progress();
+    let mut accepted = 0;
+    let mut attempts = 0;
+    let error = upload_resumable_batches(
+        &items,
+        &unique_poison_scope(),
+        &mut progress,
+        &mut accepted,
+        String::as_str,
+        |batch| {
+            attempts += 1;
+            if attempts == 1 {
+                return Ok(accept_fingerprints(batch));
+            }
+            Err(anyhow::Error::new(BatchRejected::from_response(
+                400,
+                br#"{"detail":"synthetic whole-batch refusal"}"#.as_slice(),
+                batch.len(),
+            )))
+        },
+        |_| Ok(()),
+    )
+    .expect_err("the refusal ends the pass");
+    assert_eq!(error.downcast_ref::<BatchRejected>().unwrap().status, 400);
+    assert_eq!(attempts, 2);
+    assert_eq!(accepted as usize, SNAPSHOT_BATCH_LIMIT);
+    assert_eq!(progress.accepted_fingerprints.len(), SNAPSHOT_BATCH_LIMIT);
+    assert!(progress.quarantined_fingerprints.is_empty());
+}
+
 #[test]
 fn held_validation_rejection_prunes_old_accepted_revisions_from_progress() {
     let poison_scope = &unique_poison_scope();
@@ -1722,7 +1758,10 @@ fn manual_agent_status_upload_attempts_remaining_sources_after_failure() {
     ])
     .expect_err("partial upload should report aggregate failure");
 
-    assert_eq!(safe_error(&error), "agent status upload failed");
+    assert_eq!(
+        safe_error(&error),
+        "agent status upload failed; codex: cause=relay_token, status_family=http_5xx, http_status=500, retryable=true"
+    );
     let requests = captured.lock().expect("captured requests").clone();
     assert_eq!(requests.len(), 3);
     assert!(requests[0].contains("\"source\":\"codex\""));

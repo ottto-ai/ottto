@@ -170,6 +170,7 @@ run_guard() {
   MERGE_GUARD_TEST_DIR="$case_dir" PATH="$FAKE_BIN:$PATH" \
     MERGE_GUARD_TEST_SECOND_SHA="$NEW_SHA" \
     OTTTO_PR_TITLE_DENY_FILE="${DENY_FILE:-$TMP_DIR/no-title-deny-file}" \
+    OTTTO_PR_BODY_DENY_FILE="${BODY_DENY_FILE:-$TMP_DIR/no-body-deny-file}" \
     bash "$GUARD" "$@" > "$case_dir/out" 2>&1 || status=$?
   if [ "$status" -ne "$expected" ]; then
     fail "exit $status, expected $expected; output:"
@@ -546,6 +547,45 @@ run_guard 3 7
 expect_output 'could not be evaluated'
 expect_no_log 'gh enqueue'
 unset DENY_FILE
+
+# set_body <file> <body>
+set_body() {
+  jq --arg t "$2" '.body = $t' "$case_dir/$1" > "$case_dir/$1.next"
+  mv "$case_dir/$1.next" "$case_dir/$1"
+}
+
+# The description has its own list, matched line by line; the message gives the
+# line number, never the pattern. The list does not apply to the title.
+BODY_DENY_FILE="$TMP_DIR/body-deny.ere"
+printf '# private wording\n\nTAG[0-9]\n' > "$BODY_DENY_FILE"
+green_case denied-body-refused
+pr_json pr OPEN true "$SHA" MERGEABLE
+set_body pr $'## Summary\n\nA change (TAG1)'
+run_guard 3 7
+expect_output 'description matches the description deny list'
+expect_output 'in line 3'
+if grep -F -q 'TAG[0-9]' "$case_dir/out"; then
+  fail "output prints the deny pattern"
+fi
+expect_no_log 'gh pr ready'
+expect_no_log 'gh enqueue'
+
+# A browser edit leaves CRLF line ends; a pattern with $ still matches.
+printf 'TAG[0-9]$\n' > "$BODY_DENY_FILE"
+green_case denied-crlf-body-refused
+set_body pr $'## Summary\r\n\r\nA change TAG1\r\n'
+run_guard 3 7
+expect_output 'in line 3'
+
+# A description longer than one command argument may be (128 KiB on Linux).
+green_case clean-long-body-with-body-list
+set_title pr "fix: a change TAG1"
+jq '.body = ("## Summary\n\n" + ("A change. \n" * 20000))' "$case_dir/pr" > "$case_dir/pr.next"
+mv "$case_dir/pr.next" "$case_dir/pr"
+queue_json queue MERGED "$SHA" ""
+run_guard 0 7
+expect_count "$ENQUEUE_CALL" 1
+unset BODY_DENY_FILE
 
 new_case usage-errors
 run_guard 2

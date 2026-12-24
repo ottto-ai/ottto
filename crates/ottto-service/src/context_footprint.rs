@@ -552,6 +552,11 @@ fn harvest_source(
         Err(_) => {}
     }
 
+    let rules = FootprintRules::for_pass(support_dir, &identity, None);
+    if rules.policy.waits_for_answer(None) {
+        eprintln!("context footprint waits for the settings: request failed");
+        return Ok(ContextHarvestOutcome::default());
+    }
     harvest_recent_workspaces(
         client,
         &mint,
@@ -559,7 +564,7 @@ fn harvest_source(
         &identity,
         home,
         machine_id,
-        FootprintRules::for_pass(support_dir, &identity, None),
+        rules,
         inventory_paths(None),
         projection,
         &account,
