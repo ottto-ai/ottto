@@ -1426,8 +1426,12 @@ fn codex_compaction_counts_classified_images_once() {
 }
 
 #[test]
-fn quoted_text_in_a_codex_script_adds_no_command_name() {
-    for script in ["git commit -m tidy", "git commit -m 'tidy; cargo test'"] {
+fn a_codex_script_is_named_by_the_programs_it_runs() {
+    for (script, part, name) in [
+        ("git commit -m tidy", "git", "git commit"),
+        ("git commit -m 'tidy; cargo test'", "git", "git commit"),
+        ("cd src && cat a.rs", "shell_read", "cat"),
+    ] {
         let r = codex_days([
             cell(1, "id"),
             usage(2, 1, 100, 10, 0),
@@ -1435,8 +1439,7 @@ fn quoted_text_in_a_codex_script_adds_no_command_name() {
             cell_output(3, "id", &["done"]),
             usage(4, 2, 220, 0, 0),
         ]);
-        let name = row(&r, "git").0 .2.as_deref();
-        assert_eq!(name, Some("git commit"), "{script}");
+        assert_eq!(row(&r, part).0 .2.as_deref(), Some(name), "{script}");
     }
 }
 

@@ -1206,8 +1206,9 @@ fn eval_words(
             if depth >= MAX_NESTING {
                 return Stage::Class(ShellClass::Other, Vec::new());
             }
-            // A quoted script is one word; a command array joined by spaces
-            // (`zsh -lc cat a.md`) leaves the script as the remaining words.
+            // A quoted script is one word. A call saved by an older build holds
+            // the array joined by spaces (`zsh -lc cat a.md`): the script is
+            // the remaining words.
             let script = match &args[flag + 1..] {
                 [] => return Stage::Class(ShellClass::Other, Vec::new()),
                 [script] => script.text.clone(),
