@@ -179,7 +179,6 @@ struct Server {
     no_answer: bool,
     checks: std::cell::Cell<usize>,
     seconds: u64,
-    history: Option<checkpoint::Stamp>,
     pieces: std::collections::VecDeque<&'static str>,
 }
 
@@ -280,15 +279,7 @@ impl Server {
             large_turn: None,
             large_set_aside: None,
         };
-        let history = self.history;
-        harvest::recount::step(
-            &mut run,
-            source,
-            &roots,
-            &mut self.target(start),
-            cut,
-            history,
-        )
+        harvest::recount::step(&mut run, source, &roots, &mut self.target(start), cut)
     }
 }
 
@@ -666,6 +657,21 @@ impl Case {
         confirmed: Option<i64>,
         prepare: impl FnOnce(&mut Vec<Value>),
     ) -> Self {
+        Self::import_limited(name, source, first, days, confirmed, (0, 0), prepare)
+    }
+
+    /// An import that reads with the time limit `limit`. An import picks a
+    /// file only when it changed at or after the limit, so a file with a
+    /// limit is dated one day before the pass.
+    fn import_limited(
+        name: &str,
+        source: Source,
+        first: i32,
+        days: i32,
+        confirmed: Option<i64>,
+        limit: checkpoint::Stamp,
+        prepare: impl FnOnce(&mut Vec<Value>),
+    ) -> Self {
         let env = Env::uninstalled(name);
         let last = first + days - 1;
         let now = midnight(last);
@@ -696,6 +702,12 @@ impl Case {
             write_records(&path, &lines);
             path
         };
+        if limit.0 > 0 {
+            let changed = midnight(last - 1).unix_timestamp() as u64;
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(changed))
+                .unwrap();
+        }
         if let Some(at) = confirmed {
             env.run(source, midnight(first), Some(&mut server));
             let file = install_path(&env.state, source.label());
@@ -706,7 +718,7 @@ impl Case {
             env.run(source, now, Some(&mut server));
         }
         record_opening_verdict(&env, source, &path, now, false);
-        let imported = env.history(source, now, "synthetic-destination", (0, 0));
+        let imported = env.history(source, now, "synthetic-destination", limit);
         // Only a divided Claude Code start has lines that are read once more.
         let length = fs::metadata(&path).unwrap().len();
         assert!(imported.bytes_new >= length);
@@ -1223,15 +1235,17 @@ fn a_refused_day_after_an_empty_read_does_not_reset_the_repair_limit() {
     install["gate"]["since_nanos"] = json!(i64::MAX);
     checkpoint::write_json(&file, &install).unwrap();
     c.behind();
-    c.server.history = Some((midnight(c.first + 3).unix_timestamp(), 0));
     for attempt in 1..=3 {
+        // Each read comes three or more days after the post it repairs, so
+        // it no longer waits for that day. The account's start is the day
+        // of the read: every day of the file lies before it.
+        let today = c.first + 2 + attempt;
         if attempt > 1 {
-            assert_eq!(
-                c.grow(c.first + attempt - 1, attempt as u32).windows["stale"],
-                1
-            );
+            assert_eq!(c.grow(today - 1, attempt as u32).windows["stale"], 1);
         }
-        let line = c.step();
+        c.server.day = today;
+        let start = Some(midnight(today).date().to_julian_day());
+        let line = c.server.step(&c.env, SOURCE, start, &mut None).unwrap();
         assert_eq!(c.generation(), c.live);
         if attempt < 3 {
             assert!(line.contains("nothing_in_range"));

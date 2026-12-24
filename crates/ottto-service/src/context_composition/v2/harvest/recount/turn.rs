@@ -202,10 +202,6 @@ impl Pass<'_, '_> {
         if state.session.as_ref() != ready.session.as_str() {
             return Err(Held::Ended("rewritten"));
         }
-        let history = match ready.first {
-            FirstRead::Imported => self.history,
-            FirstRead::Born(_) => None,
-        };
         let revision = ready.revision;
         begin_read(
             self.run,
@@ -234,8 +230,10 @@ impl Pass<'_, '_> {
             Aggregate::default(),
             Contribution::default(),
         );
+        // No import limit: every line feeds the count on every wake, and
+        // `first` alone bounds the days that go.
         let mut out = line_sink(
-            history,
+            None,
             Some((&file, &mut bytes)),
             Sink {
                 base: &base,

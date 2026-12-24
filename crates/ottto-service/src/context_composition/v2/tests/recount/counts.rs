@@ -58,6 +58,66 @@ fn recount_matches_live_ownership_for_a_held_file_and_first_import_for_a_new_one
     c.env.cleanup();
 }
 
+// The import's time limit is not an input of the recount. Two readers
+// hold the same file: one imported it with a limit before its first line,
+// the other with a limit inside it, as an early step of an import does.
+#[test]
+fn a_recount_reads_the_file_whole_whatever_limit_its_import_had() {
+    let first = (OffsetDateTime::now_utc().unix_timestamp() / 86_400) as i32 + 1;
+    let day = |n: i32| json!(midnight(first + n).date().to_string());
+    let all = (0..5).map(day).collect::<Vec<_>>();
+    let days = |units: &[Value]| units.iter().map(|u| u["day"].clone()).collect::<Vec<_>>();
+    let numbers = |units: &[Value]| {
+        units
+            .iter()
+            .map(|u| {
+                (
+                    u["day"].clone(),
+                    u["requests"].clone(),
+                    tokens(u),
+                    u["rows"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let case = |name, limit: i32| {
+        let limit = (midnight(first + limit).unix_timestamp(), 0);
+        let c = Case::import_limited(name, SOURCE, first, 5, None, limit, |_| {});
+        // The import sent the days from its limit on and no other.
+        let sent = c.server.served.values().cloned().collect::<Vec<_>>();
+        (c, sent)
+    };
+    let (mut wide, sent) = case("recount-limit-wide", -1);
+    assert_eq!(days(&sent), all);
+    wide.reset_selection();
+    let line = wide.step();
+    assert!(line.contains("done=1 repaired=0 watched=0 behind=0 reads=1 posts=1"));
+    let whole = numbers(&wide.server.posts);
+    assert_eq!(days(&wide.server.posts), all);
+    assert!(whole
+        .iter()
+        .all(|(_, _, tokens, _)| tokens.iter().sum::<u64>() > 0));
+    wide.env.cleanup();
+
+    // A first read and a repair after the narrow import: the same days as
+    // after the wide one, none fewer, with the same numbers in each.
+    for repair in [false, true] {
+        let (mut narrow, sent) = case("recount-limit-narrow", 2);
+        assert_eq!(days(&sent), all[2..]);
+        if repair {
+            narrow.behind();
+            assert!(narrow.step().contains("repaired=1"));
+        } else {
+            narrow.reset_selection();
+            let line = narrow.step();
+            assert!(line.contains("done=1 repaired=0 watched=0 behind=0 reads=1 posts=1"));
+        }
+        assert_eq!(days(&narrow.server.posts), all, "repair={repair}");
+        assert_eq!(numbers(&narrow.server.posts), whole, "repair={repair}");
+        narrow.env.cleanup();
+    }
+}
+
 fn tokens(unit: &Value) -> [u64; 5] {
     let mut totals = [0; 5];
     for row in unit["rows"].as_array().unwrap() {

@@ -948,8 +948,7 @@ pub(super) fn run_for_device(
         let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
         let Some(reservation) = reservation else {
             if let Some(mut target) = target
-                && let Some(line) =
-                    recount::step(run, source, &roots, &mut target, &mut cut, cutoff)
+                && let Some(line) = recount::step(run, source, &roots, &mut target, &mut cut)
             {
                 eprintln!("{line}");
             }

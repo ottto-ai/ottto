@@ -6,7 +6,7 @@ mod turn;
 
 pub(in crate::context_composition::v2) use turn::NewCount;
 
-use super::super::checkpoint::{read_json, write_json, Index, Stamp};
+use super::super::checkpoint::{read_json, write_json, Index};
 use super::super::file::Source;
 use super::super::upload::UploadTarget;
 use super::super::window_upload::recount::{valid_days, Binding};
@@ -160,7 +160,6 @@ struct Pass<'a, 'r> {
     roots: &'a [PathBuf],
     today: Day,
     cut: Option<Day>,
-    history: Option<Stamp>,
     path: PathBuf,
 }
 
@@ -319,7 +318,6 @@ pub(in crate::context_composition::v2) fn step(
     roots: &[PathBuf],
     target: &mut UploadTarget,
     cut: &mut Option<(u64, Day)>,
-    history: Option<Stamp>,
 ) -> Option<String> {
     let mut report = Report::default();
     let mut index = read_json::<Index>(&index_path(&run.state_dir, source))
@@ -378,7 +376,6 @@ pub(in crate::context_composition::v2) fn step(
             roots,
             today,
             cut,
-            history,
             path,
         };
         journal.choose(&pass, &index, binding, &mut report);
