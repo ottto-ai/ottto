@@ -149,13 +149,17 @@ fn enabled(collector: &Collector) -> DailyReferenceGrant {
 }
 
 /// [behaviour] A rejected cached relay token is replaced for the one auth retry;
-/// a 403 evicts it for the next batch without adding a retry to that batch.
+/// a 403 evicts it for the next batch without adding a retry to that batch. A
+/// pause while the 401 is on its way asks for no new token.
 #[test]
+#[serial_test::serial]
 fn relay_transport_reacquires_after_authorization_rejection() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
-    for rejected in [401, 403] {
+    for (rejected, pause) in [(401, false), (403, false), (401, true)] {
+        let support_dir = temp_dir("relay-pause");
+        let server_support_dir = support_dir.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -172,7 +176,10 @@ fn relay_transport_reacquires_after_authorization_rejection() {
                 ),
                 (200, r#"{"accepted":true}"#),
                 (200, r#"{"accepted":true}"#),
-            ] {
+            ]
+            .into_iter()
+            .take(if pause { 2 } else { 5 })
+            {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
@@ -213,11 +220,15 @@ fn relay_transport_reacquires_after_authorization_rejection() {
                         "POST /api/v1/telemetry/devices/{INSTALLATION_ID}/relay-token "
                     )));
                 }
+                if pause && status == rejected {
+                    crate::snapshot_sync::disable_snapshot_source(&server_support_dir, Codex)
+                        .unwrap();
+                }
                 write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
-            uploads
+            (uploads, listener)
         });
-        let transport = RelayTransport::new(
+        let mut transport = RelayTransport::new(
             format!("http://{address}"),
             LocalDeviceBinding {
                 device_id: INSTALLATION_ID.to_string(),
@@ -226,7 +237,22 @@ fn relay_transport_reacquires_after_authorization_rejection() {
             },
             "daily-reference-device-secret".to_string(),
         );
+        transport.support_dir = support_dir;
         let batch = json!({"schema_version": SCHEMA_VERSION});
+        if pause {
+            assert!(matches!(
+                transport.send_batch(&batch),
+                Err(UploadError::Unavailable(_))
+            ));
+            let (uploads, listener) = server.join().unwrap();
+            assert_eq!(uploads.len(), 1);
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            continue;
+        }
         if rejected == 403 {
             assert!(matches!(
                 transport.send_batch(&batch),
@@ -241,7 +267,7 @@ fn relay_transport_reacquires_after_authorization_rejection() {
             transport.send_batch(&batch).unwrap(),
             json!({"accepted": true})
         );
-        let uploads = server.join().unwrap();
+        let (uploads, _) = server.join().unwrap();
         assert_eq!(uploads.len(), 3);
         assert!(uploads[0].0.contains("Authorization: Bearer daily-ref-old"));
         for (headers, body) in &uploads[1..] {

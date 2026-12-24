@@ -35,10 +35,14 @@
 use crate::grant_rebind::{self, GrantKind};
 use crate::hex::{encode as hex, is_uuid};
 use crate::local_resource_diagnostics::StageWindow;
+use crate::snapshot_sync::snapshot_source_on;
+use crate::snapshots::SnapshotSource::Codex;
 use anyhow::{anyhow, Context, Result};
 use getrandom::fill as random_fill;
 use hmac::{Hmac, Mac};
-use ottto_core::{default_support_dir, FileAccountStore, FileConnectionStore, FileDeviceStore};
+use ottto_core::{
+    default_support_dir, FileAccountStore, FileConnectionStore, FileDeviceStore, LocalDeviceBinding,
+};
 use ottto_protocol::{AgentStatusDiagnostic, LocalAccountState};
 use serde::Serialize;
 use sha2::Sha256;
@@ -225,9 +229,15 @@ pub fn collect_composed_once(now: OffsetDateTime) -> Cycle {
         return cycle;
     }
 
-    let (runtime, api_base_url) = match load_runtime_binding() {
+    let (binding, api_base_url) = match load_runtime_binding() {
         Ok(binding) => binding,
         Err(reason) => return deferred(reason),
+    };
+    if !snapshot_source_on(&binding, &default_support_dir(), Codex) {
+        return Cycle::new(CycleOutcome::Noop);
+    }
+    let runtime = Runtime {
+        installation_id: binding.device_id,
     };
     // Every Codex home is read once here, after consent and the destination
     // are validated and before any device credential or network use.
@@ -342,7 +352,7 @@ pub fn collect_composed_once(now: OffsetDateTime) -> Cycle {
 /// The account, device, connection and destination a cycle collects with. A
 /// gap is a closed reason code so a waiting cycle can say which piece is
 /// missing without naming any of its contents. No credential is read here.
-fn load_runtime_binding() -> std::result::Result<(Runtime, String), &'static str> {
+fn load_runtime_binding() -> std::result::Result<(LocalDeviceBinding, String), &'static str> {
     let account = FileAccountStore::default()
         .load()
         .map_err(|_| "account_state_unreadable")?;
@@ -370,12 +380,7 @@ fn load_runtime_binding() -> std::result::Result<(Runtime, String), &'static str
     // can never receive one.
     let api_base_url =
         validated_api_base_url(&connection.api_base_url).map_err(|_| "api_base_url_refused")?;
-    Ok((
-        Runtime {
-            installation_id: device.device_id,
-        },
-        api_base_url,
-    ))
+    Ok((device, api_base_url))
 }
 
 fn validated_api_base_url(raw: &str) -> Result<String> {

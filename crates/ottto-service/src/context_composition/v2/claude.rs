@@ -920,9 +920,14 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     && line_value["isMeta"] == true
                     && !view.is_compact_summary.truthy()
                 {
-                    line_value["sourceToolUseID"]
-                        .as_str()
-                        .and_then(|id| state.skill_links.remove(id))
+                    match line_value.get("sourceToolUseID") {
+                        Some(id) => id.as_str().and_then(|id| state.skill_links.remove(id)),
+                        // Loaded without a call: only its folder can name it.
+                        None if part == Part::SkillFile => {
+                            kinds::claude_loaded_skill(&ctx, &line_value)
+                        }
+                        None => None,
+                    }
                 } else {
                     None
                 };

@@ -15,8 +15,8 @@ use super::shell::{
     classify_and_name, classify_shell, is_script_flag, join_to, ShellClass, ShellSegment, SHELLS,
 };
 use super::{
-    is_memory_path, split_mcp_name, Author, CallClass, CallShare, ContentLabel, InnerItem, Kind,
-    LineCtx, Part, Request1, SkipReason, Surface, ToolKey, Verdict,
+    is_memory_path, names, split_mcp_name, Author, CallClass, CallShare, ContentLabel, InnerItem,
+    Kind, LineCtx, Part, Request1, SkipReason, Surface, ToolKey, Verdict,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -319,7 +319,7 @@ const CLAUDE_SDK_ENTRYPOINTS: [&str; 3] = ["sdk-cli", "sdk-ts", "sdk-py"];
 
 /// The first text of a user record's message, `None` when it has none (a
 /// record of tool results only).
-fn claude_user_text_head(line: &Value) -> Option<&str> {
+pub(super) fn claude_user_text_head(line: &Value) -> Option<&str> {
     match line.pointer("/message/content")? {
         Value::String(text) => Some(text),
         Value::Array(blocks) => blocks.iter().find_map(|block| {
@@ -356,7 +356,7 @@ pub(super) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
     }
     if truthy(line, "isMeta") {
         // A skill's body, loaded when the skill is used.
-        return if text.starts_with("Base directory for this skill:") {
+        return if text.starts_with(names::SKILL_TEXT) {
             count(Part::SkillFile)
         } else {
             count(Part::Other)

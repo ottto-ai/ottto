@@ -147,6 +147,10 @@ pub(crate) enum CacheChange {
     System,
     #[serde(rename = "tools_changed")]
     Tools,
+    /// Our own type, never a reported or a saved one: any of the reasons above
+    /// on the first reply after a compaction. Only `cache_rows` makes it.
+    #[serde(rename = "after_compaction", skip_deserializing)]
+    AfterCompaction,
 }
 
 // Type, replies, missed input tokens, replies with no reported size.
@@ -238,6 +242,10 @@ pub(crate) struct DaySums {
     pub(crate) tools: Vec<(Box<str>, u64, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) cache: Vec<CacheRow>,
+    /// The part of `cache` that first replies after a compaction hold, by
+    /// reported type. An earlier build ignores it and sends `cache` whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) after_compaction: Vec<CacheRow>,
     // Absent in older checkpoints, where coverage is unknown.
     #[serde(default)]
     pub(crate) cache_counted: bool,
@@ -264,6 +272,7 @@ impl Default for DaySums {
             windows: Vec::new(),
             tools: Vec::new(),
             cache: Vec::new(),
+            after_compaction: Vec::new(),
             cache_counted: true,
             types: Vec::new(),
             type_rules: TYPE_RULES,
@@ -365,19 +374,28 @@ impl DaySums {
         }
     }
 
-    fn add_cache(&mut self, (kind, replies, tokens, missing): CacheRow) {
-        let i = self
-            .cache
-            .binary_search_by_key(&kind, |row| row.0)
-            .unwrap_or_else(|i| {
-                self.cache.insert(i, (kind, 0, 0, 0));
-                i
-            });
-        let row = &mut self.cache[i];
-        let sum = |a: u64, b| a.saturating_add(b).min(i64::MAX as u64);
-        row.1 = sum(row.1, replies);
-        row.2 = sum(row.2, tokens);
-        row.3 = sum(row.3, missing);
+    /// The cache changes as sent: the part in `after_compaction` moves from
+    /// its reported types to one row of its own, the last. The totals stay.
+    pub(crate) fn cache_rows(&self) -> Vec<CacheRow> {
+        let mut rows = self.cache.clone();
+        let mut after = Vec::new();
+        for &(kind, replies, tokens, missing) in &self.after_compaction {
+            if let Some(row) = rows.iter_mut().find(|row| row.0 == kind) {
+                let part = (
+                    CacheChange::AfterCompaction,
+                    replies.min(row.1),
+                    tokens.min(row.2),
+                    missing.min(row.3),
+                );
+                row.1 -= part.1;
+                row.2 -= part.2;
+                row.3 -= part.3;
+                add_cache(&mut after, part);
+            }
+        }
+        rows.retain(|row| row.1 > 0);
+        rows.append(&mut after);
+        rows
     }
 
     pub(crate) fn cells(&mut self, window: i64, key: &Key, model: &Model) -> &mut Cells {
@@ -476,7 +494,10 @@ impl DaySums {
             self.start_cut(*window, model, *cuts, *requests);
         }
         for row in &more.cache {
-            self.add_cache(*row);
+            add_cache(&mut self.cache, *row);
+        }
+        for row in &more.after_compaction {
+            add_cache(&mut self.after_compaction, *row);
         }
         for (a, b) in self.head.iter_mut().zip(more.head) {
             *a = a.saturating_add(b);
@@ -542,7 +563,7 @@ impl DaySums {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.cache.capacity() * size_of::<CacheRow>()
+        (self.cache.capacity() + self.after_compaction.capacity()) * size_of::<CacheRow>()
             + self.wake_ups.as_ref().map_or(0, |rows| {
                 rows.capacity() * size_of::<WakeRow>()
                     + rows
@@ -741,6 +762,21 @@ fn is_unset(split: &[Option<u64>; 4]) -> bool {
     split.iter().all(Option::is_none)
 }
 
+/// Rows stay sorted by type, one row each.
+fn add_cache(rows: &mut Vec<CacheRow>, (kind, replies, tokens, missing): CacheRow) {
+    let i = rows
+        .binary_search_by_key(&kind, |row| row.0)
+        .unwrap_or_else(|i| {
+            rows.insert(i, (kind, 0, 0, 0));
+            i
+        });
+    let row = &mut rows[i];
+    let sum = |a: u64, b| a.saturating_add(b).min(i64::MAX as u64);
+    row.1 = sum(row.1, replies);
+    row.2 = sum(row.2, tokens);
+    row.3 = sum(row.3, missing);
+}
+
 fn day_sums(out: &mut Vec<DaySums>, day: Day) -> &mut DaySums {
     let new = || DaySums {
         day,
@@ -825,6 +861,10 @@ pub(crate) struct Window {
     /// The open request may repeat an earlier one: its size opens no start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     may_repeat: bool,
+    /// A compaction opened this window, and no reply is counted as the first
+    /// after it yet. Absent in older checkpoints.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    after_compaction: bool,
 }
 
 fn no_rules(rules: &u8) -> bool {
@@ -848,6 +888,14 @@ impl Window {
         }
     }
 
+    /// A window a compaction opened.
+    pub(crate) fn compaction_start() -> Self {
+        Self {
+            after_compaction: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn arrived(&mut self, reason: WakeReason) {
         self.wake.queued.include(reason);
     }
@@ -866,6 +914,10 @@ impl Window {
     }
 
     pub(crate) fn cache_change(&mut self, kind: CacheChange, tokens: Option<u64>) {
+        // A compaction replaces the prompt: its first reply is counted apart,
+        // whatever the reported reason, and only one reply can be the first.
+        // Zero requests: see below.
+        let first = self.requests <= 1 && std::mem::take(&mut self.after_compaction);
         // A copied or synthetic predecessor can suppress the first owned
         // request start. Its diagnostic still belongs to this line's day.
         let day = if self.requests == 0 {
@@ -873,12 +925,17 @@ impl Window {
         } else {
             self.day
         };
-        day_sums(&mut self.out, day).add_cache((
+        let row = (
             kind,
             1,
             tokens.unwrap_or_default(),
             u64::from(tokens.is_none()),
-        ));
+        );
+        let sums = day_sums(&mut self.out, day);
+        add_cache(&mut sums.cache, row);
+        if first {
+            add_cache(&mut sums.after_compaction, row);
+        }
     }
 
     pub(crate) fn model(&self) -> Option<&str> {
@@ -1611,7 +1668,7 @@ impl Window {
             day_limit: self.day_limit,
             out: take(&mut self.out),
             wake: take(&mut self.wake),
-            ..Self::default()
+            ..Self::compaction_start()
         };
     }
 
