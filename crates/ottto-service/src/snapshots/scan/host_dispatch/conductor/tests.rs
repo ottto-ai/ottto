@@ -66,6 +66,11 @@ fn claude_marker_is_exact_and_fails_closed() {
         ),
         (json!("sdk-ts"), "mcp__conductor__DiffComment", true),
         (json!("sdk-ts"), "mcp__conductor__GetDiffComments", true),
+        (
+            json!("sdk-ts"),
+            "mcp__conductor_other__GetWorkspaceDiff",
+            false,
+        ),
         (json!("cli"), MARKER, false),
         (Value::Null, MARKER, false),
         (json!("sdk-ts"), "mcp__conductor__create_session", false),
@@ -75,6 +80,25 @@ fn claude_marker_is_exact_and_fails_closed() {
             matches
         );
     }
+    for name in [
+        "mcp__conductor_app__GetTerminalOutput",
+        "mcp__conductor_app__GetWorkspaceDiff",
+        "mcp__conductor_app__DiffComment",
+        "mcp__conductor_app__GetDiffComments",
+    ] {
+        assert_eq!(
+            claude_member(&child(json!("sdk-ts"), name, AFTER))["app"],
+            "conductor"
+        );
+    }
+    let mut mixed = child(json!("sdk-ts"), MARKER, AFTER);
+    apply_claude_code_line(
+        &json!({"sessionId":CHILD,"type":"attachment","attachment":{"type":"deferred_tools_delta",
+            "addedNames":["mcp__conductor__GetTerminalOutput","mcp__conductor_app__DiffComment",
+                "mcp__conductor_app__GetDiffComments"]}}),
+        &mut mixed,
+    );
+    assert!(claude_member(&mixed).is_null());
     assert!(!conductor_app(Pi, &acc.origin, &acc.session_start, None));
     let mut copied = native(ClaudeCode);
     apply_claude_code_line(
@@ -137,6 +161,7 @@ fn claude_links_cross_pages_without_changing_lineage() {
         "copied",
         "wrong tool",
         "trimmed",
+        "other namespace",
         "wrong owner",
     ] {
         let (mut request, mut result) = pair("CreateSession", case, "claude", "create");
@@ -163,6 +188,10 @@ fn claude_links_cross_pages_without_changing_lineage() {
             "copied" => result["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"}),
             "trimmed" => {
                 request["message"]["content"][0]["name"] = json!("mcp__conductor__CreateSession ")
+            }
+            "other namespace" => {
+                request["message"]["content"][0]["name"] =
+                    json!("mcp__conductor_other__CreateSession")
             }
             "wrong tool" => block["tool_use_id"] = json!("unrelated"),
             _ => result["sessionId"] = json!("other"),
@@ -218,6 +247,12 @@ fn codex_requires_all_legs_on_the_opening() {
     let tools = json!({"mcp__conductor":"local"});
     for (origin, cwd, world, expected) in [
         ("codex_sdk_ts", json!(CWD), tools.clone(), true),
+        (
+            "codex_sdk_ts",
+            json!(CWD),
+            json!({"mcp__conductor_other":"local"}),
+            false,
+        ),
         ("cli", json!(CWD), tools.clone(), false),
         ("codex_sdk_ts", json!(CWD), json!({}), false),
         ("codex_sdk_ts", Value::Null, tools.clone(), false),
@@ -255,13 +290,22 @@ fn codex_target_with_followup(
     followup: &str,
     at: &str,
 ) -> SnapshotAccumulator {
-    let mut acc = rollout(
+    let acc = rollout(
         id,
         "codex_sdk_ts",
         json!(CWD),
         json!({"mcp__conductor":"local"}),
         at,
     );
+    with_messages(acc, opening, followup, at)
+}
+
+fn with_messages(
+    mut acc: SnapshotAccumulator,
+    opening: &str,
+    followup: &str,
+    at: &str,
+) -> SnapshotAccumulator {
     let mut read = 0;
     reading(&mut read, || {
         for text in [opening, followup] {
@@ -275,6 +319,43 @@ fn codex_target_with_followup(
     });
     validated(read, &acc);
     acc
+}
+
+/// [regress] The renamed tools identify both targets and bind both kinds of successful calls.
+#[test]
+fn conductor_app_namespace_preserves_sender_links() {
+    let cache = Arc::default();
+    let _page = page(&cache);
+    let claude = child(
+        json!("sdk-ts"),
+        "mcp__conductor_app__GetWorkspaceDiff",
+        AFTER,
+    );
+    let codex = rollout(
+        CHILD,
+        "codex_sdk_ts",
+        json!(CWD),
+        json!({"mcp__conductor_app":"local"}),
+        AFTER,
+    );
+    assert!(codex
+        .session_start
+        .has_opening_namespace("mcp__conductor_app"));
+    assert!(!codex.session_start.has_opening_namespace("mcp__conductor"));
+    let codex = with_messages(codex, "context start", "follow", AFTER);
+    let base = json!({"app":"conductor","version":1});
+    assert_eq!(claude_member(&claude), base);
+    assert_eq!(json!(codex_member(&codex)), base);
+    for agent in ["claude", "codex"] {
+        for (kind, text) in [("CreateSession", "start"), ("SendSessionMessage", "follow")] {
+            let (mut request, result) = pair(kind, &format!("{agent}-{kind}"), agent, text);
+            request["message"]["content"][0]["name"] = json!(format!("mcp__conductor_app__{kind}"));
+            deliver(&cache, (request, result));
+        }
+    }
+    let expected = json!({"app":"conductor","version":1,"opening_sender":"agent","followup_senders":["agent"]});
+    assert_eq!(claude_member(&claude), expected);
+    assert_eq!(json!(codex_member(&codex)), expected);
 }
 
 /// [behaviour] Matching is symmetric until the upload boundary and must

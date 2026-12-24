@@ -605,9 +605,11 @@ Size pressure drops them before identity evidence.
 ## Conductor sender evidence
 
 The same live attribution and receiver gates enable Conductor detection.
-Claude needs a nonterminal entrypoint and a local Conductor tool in the
-stored roster. Codex needs the TypeScript SDK, the opening Conductor
-namespace and a first-header directory below the default workspaces root.
+The accepted namespaces are exactly `mcp__conductor` and `mcp__conductor_app`.
+Claude needs a nonterminal entrypoint and at least one local marker tool
+in the stored roster. Markers from both namespaces together are ambiguous.
+Codex needs the TypeScript SDK, either namespace in the opening roster
+and a first-header directory below the default workspaces root.
 Pi has no matching host signal. A custom Codex workspace stays unclassified.
 
 Owned Claude tool calls pair with a single successful result by caller and
