@@ -63,3 +63,55 @@ fn a_pause_spends_only_a_read_already_started_and_never_marks_a_post() {
         c.env.cleanup();
     }
 }
+
+#[test]
+fn no_path_sends_a_recount_body_without_the_servers_request() {
+    for (field, withdraw) in [(None, false), (Some(0), false), (Some(0), true)] {
+        let mut hint = json!({
+            "source":"claude_code", "server_time":"2026-01-01T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"2026-01-01T00:05:00Z",
+            "context_composition_session_days_contract":"context_composition_session_days:v2",
+            "session_days_token_types_ok":1
+        });
+        if let Some(days) = field {
+            hint["session_days_recount_days"] = json!(days);
+        }
+        let days = crate::snapshot_client::decode_activity_hint(hint)
+            .unwrap()
+            .session_days_recount_days;
+        assert_eq!(days, 0);
+
+        let mut c = Case::fresh(1);
+        if withdraw {
+            c.server.seconds = 300;
+            assert!(c.step().contains("todo=1 "));
+            c.server.seconds = 600;
+            assert_eq!(c.entry()["tries"], 0);
+        }
+        c.server.days = days;
+        assert_eq!(c.grow(c.first + 1, 2).windows["stored"], 1);
+        let line = c.server.step(&c.env, SOURCE, None, &mut None);
+        assert_eq!(line.is_some(), withdraw);
+        if withdraw {
+            assert_eq!(c.entry()["tries"], 0);
+        }
+        assert_eq!(c.generation(), c.live);
+        assert!(!c.server.posts.is_empty());
+        assert!(c.server.marked.is_empty());
+        c.env.cleanup();
+
+        // A stale answer still calls for a repair of a previous lost post.
+        let mut c = Case::new("recount-unasked");
+        c.server.days = days;
+        assert_eq!(c.grow(c.first + 1, 2).windows["stale"], 1);
+        c.server.posts.clear();
+        assert!(c
+            .step()
+            .contains("repaired=1 watched=0 behind=0 reads=1 posts=0"));
+        assert_eq!(c.server.posts.len(), 2);
+        assert!(c.server.marked.is_empty());
+        c.env.cleanup();
+    }
+}
