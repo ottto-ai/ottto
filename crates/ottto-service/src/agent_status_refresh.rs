@@ -1776,8 +1776,8 @@ mod tests {
         assert!(pass(&lane, 300, 307, true));
         assert_eq!(lane.state.lock().unwrap().generation, 2);
     }
-    /// [regress] A retry and the setup scan took the last reading whatever
-    /// account it was read for.
+    /// [behaviour] A retry and the setup scan use the last reading only for the
+    /// account it was read for; for another one the lane reads again.
     #[test]
     fn a_reading_is_used_only_for_the_account_it_was_read_for() {
         let lane = StatusLane::new();
@@ -1793,8 +1793,8 @@ mod tests {
         assert!(!Arc::ptr_eq(state.collection.as_ref().unwrap(), &first));
         assert!(state.is_for(lane.account()));
     }
-    /// A caller that comes while the earlier account's reading is still being
-    /// taken waits for the next one.
+    /// [behaviour] A caller that comes after an account change waits for a
+    /// reading that starts after it.
     #[test]
     fn a_caller_after_a_change_does_not_share_the_reading_in_flight() {
         let lane = Arc::new(StatusLane::new());

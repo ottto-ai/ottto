@@ -1832,9 +1832,9 @@ fn run_git(repo: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
-/// [regress] The saved repository record was used for every account. It is used
-/// for the account it was saved under, and for one that takes this Mac's whole
-/// history; any other gets a repository once its folder is used again.
+/// [behaviour] The saved repository record is used for the account it was saved
+/// under and for one that takes this Mac's whole history; for any other a store
+/// gets its repository once the folder is used again.
 #[test]
 fn the_saved_repository_is_used_only_for_the_account_it_was_saved_under() {
     let tree = Tree::new("binding-account");

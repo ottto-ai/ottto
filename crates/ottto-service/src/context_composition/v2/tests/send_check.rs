@@ -627,8 +627,8 @@ fn claude_limited_rows_cover_the_same_days() {
     handover.env.cleanup();
 }
 
-/// [regress] A session begun before the start and first counted after it went
-/// out from its first day. Context days before the start are left out.
+/// [behaviour] Context days before the start date are left out, also of a
+/// session first counted after it.
 #[test]
 fn session_days_before_the_start_are_left_out() {
     for start in [Some(0), None] {

@@ -1577,8 +1577,9 @@ fn manual_agent_status_upload_posts_granted_refreshed_snapshots() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// [regress] A status round went on with a reading after the account changed,
-/// before the round or while its token was made.
+/// [behaviour] Status readings are tied to the account they were read for: a
+/// change before the round or while its token is made ends the round, and the
+/// next one reads again.
 #[test]
 #[serial]
 fn status_readings_go_out_only_for_the_account_they_were_read_for() {
