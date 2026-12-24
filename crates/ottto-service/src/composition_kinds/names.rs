@@ -83,11 +83,19 @@ pub(crate) const BUILTIN_SKILLS: [&str; 29] = [
 pub(crate) fn skill_name(raw: &str, labels: bool) -> Option<Box<str>> {
     let raw = raw.trim();
     let name = raw.strip_prefix('/').unwrap_or(raw);
-    if !labels && !BUILTIN_SKILLS.contains(&name) || name.chars().count() > 58 {
+    if !labels && !BUILTIN_SKILLS.contains(&name) {
         return None;
     }
+    if name.chars().count() > 58 {
+        return refused();
+    }
     let tool = format!("Skill/{name}");
-    tool_name(&tool).filter(|checked| checked.as_ref() == tool)
+    let checked = tool_name(&tool)?;
+    if checked.as_ref() == tool {
+        Some(checked)
+    } else {
+        refused()
+    }
 }
 
 pub(crate) fn skill_tool(tool: &str, labels: bool) -> &str {
@@ -158,9 +166,30 @@ pub(super) fn fixed_command(program: &str, sub: Option<&str>) -> &'static str {
         .unwrap_or("other")
 }
 
+thread_local! {
+    /// Names this thread asked for and the rules below refused, since the
+    /// last `take_refused`: those refused for a server part that holds a
+    /// double underscore, then all others.
+    static REFUSED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// How many names the rules below refused on this thread since the last
+/// call: each went unsent, its tokens under the general label or under no
+/// name. First those of a server whose own name holds a double underscore
+/// (a known open naming item), then all others. Counts for the pass line;
+/// nothing is saved or sent.
+pub(crate) fn take_refused() -> (u64, u64) {
+    REFUSED.with(|count| count.replace((0, 0)))
+}
+
+fn refused<T>() -> Option<T> {
+    REFUSED.with(|count| count.set((count.get().0, count.get().1 + 1)));
+    None
+}
+
 fn label(raw: &str) -> Option<String> {
     if raw.contains(['/', '\\']) || raw.chars().count() > 64 {
-        return None;
+        return refused();
     }
     // An opaque connector id may also have a namespace prefix.
     if raw
@@ -171,11 +200,13 @@ fn label(raw: &str) -> Option<String> {
             .split(|c: char| !c.is_ascii_hexdigit())
             .any(|s| s.len() == 32)
     {
-        return None;
+        return refused();
     }
     // The receiver refuses a control or direction character in a name, and
     // the whole unit with it.
-    safe_text(raw, usize::MAX).filter(|name| plain_text(name))
+    safe_text(raw, usize::MAX)
+        .filter(|name| plain_text(name))
+        .or_else(refused)
 }
 
 pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
@@ -183,6 +214,7 @@ pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
         Some((server, tool)) => {
             let server = server.strip_prefix("mcp__").unwrap_or(server);
             if server.contains("__") {
+                REFUSED.with(|count| count.set((count.get().0 + 1, count.get().1)));
                 return None;
             }
             Some((server, tool))
@@ -193,7 +225,10 @@ pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
         Some((server, tool)) => format!("{}/{}", label(server)?, label(tool)?),
         None => label(raw_tool)?,
     };
-    (name.chars().count() <= 64).then(|| name.into_boxed_str())
+    if name.chars().count() > 64 {
+        return refused();
+    }
+    Some(name.into_boxed_str())
 }
 
 pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {

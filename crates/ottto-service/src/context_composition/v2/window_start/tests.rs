@@ -87,16 +87,27 @@ fn names_need_readable_labels() {
         .all(|(key, _)| matches!(key, Key::Start(_, _, None))));
 }
 
+/// The bytes of the shared list of start part names. The receiver's test
+/// holds its copy to the same digest, so the list changes on both sides or
+/// on neither.
+const START_PART_NAMES_SHA256: &str =
+    "199e08c055cd865503cad3f79041cdf52139ef888df08ed60327c703c995bacb";
+
 /// [format] Every name a start part can carry follows the shared list. The
 /// receiver's own name rule is held to the same list, so a name it would
 /// refuse, and the whole unit with it, shows up here first.
 #[test]
 fn part_names_follow_the_shared_list() {
-    let list: serde_json::Value = serde_json::from_str(include_str!(concat!(
+    let text = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/fixtures/context_counter/start_part_names.json"
-    )))
-    .unwrap();
+    ));
+    assert_eq!(
+        crate::hex::sha256_lower(text.as_bytes()),
+        START_PART_NAMES_SHA256,
+        "list edited without the pin the receiver shares"
+    );
+    let list: serde_json::Value = serde_json::from_str(text).unwrap();
     let cases = list["cases"].as_array().unwrap();
     assert!(!cases.is_empty());
     for case in cases {
