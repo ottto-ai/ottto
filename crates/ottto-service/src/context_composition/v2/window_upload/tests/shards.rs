@@ -390,3 +390,44 @@ fn send_uses_kept_receipts_only_while_their_file_is_unchanged() {
     assert!(!e.run(false).windows.contains_key("ack_handed"));
     assert_eq!(e.relay.bodies, plain.relay.bodies);
 }
+
+#[test]
+fn a_failed_replacement_discards_only_unpublished_shards() {
+    use super::super::super::scope::{load_manifest, DAMAGE_REPLACEMENT};
+
+    let (e, other) = two_shards(10);
+    let path = scope_path(&e.dir, SOURCE, SCOPE);
+    let load = || load_manifest(&path, SOURCE, SCOPE, false).unwrap().unwrap();
+    let mut scope = load();
+    let generation = scope.replacement_generation(&path, &mut None).unwrap();
+    let ids = [shard_id(KEY), other];
+    for id in ids {
+        scope.files.clear();
+        scope.load_shard(&path, id).unwrap();
+        scope.save_shard(&path, id, generation, |_, _| {}).unwrap();
+    }
+    // One damaged shard also leaves a complete sibling to reclaim.
+    DAMAGE_REPLACEMENT.set(true);
+    assert!(scope
+        .publish_replacements(&path, SOURCE, generation, &mut 0)
+        .is_err());
+    for id in ids {
+        assert!(!path
+            .with_extension(format!("s{id:03}.{generation}.zst"))
+            .exists());
+        load().load_shard(&path, id).unwrap();
+    }
+
+    // A failed check of a generation already named by the manifest must
+    // leave every file intact. Give one shard the other shard's hash.
+    let mut saved = load();
+    saved
+        .shards
+        .insert(other, saved.shards[&shard_id(KEY)].clone());
+    assert!(saved
+        .publish_replacements(&path, SOURCE, 1, &mut 0)
+        .is_err());
+    for id in ids {
+        load().load_shard(&path, id).unwrap();
+    }
+}

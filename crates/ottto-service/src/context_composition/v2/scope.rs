@@ -651,11 +651,23 @@ impl Scope {
         if DAMAGE_REPLACEMENT.take() {
             std::fs::write(shard_path(path, changed[0], generation), b"damaged").unwrap();
         }
-        if !self.verify_shards(path, changed).is_empty() {
-            return Err(());
-        }
+        let verified = self.verify_shards(path, changed.iter().copied()).is_empty();
         manifest.shards = self.shards.clone();
-        *state_bytes += write_json(path, &manifest).map_err(|_| ())?;
+        let written = verified.then(|| write_json(path, &manifest));
+        let Some(Ok(bytes)) = written else {
+            // The write can fail after rename. Under the worker lease, discard
+            // only a generation still newer than every saved shard.
+            if let Ok(Some(saved)) = load_manifest(path, source, &self.scope_id, false)
+                && saved.generation < generation
+                && saved.shards.values().all(|r| r.generation < generation)
+            {
+                for id in changed {
+                    let _ = std::fs::remove_file(shard_path(path, id, generation));
+                }
+            }
+            return Err(());
+        };
+        *state_bytes += bytes;
         let saved = read_json::<StoredScope>(path)?.ok_or(())?;
         if saved.shards != self.shards
             || saved.totals != manifest.totals
