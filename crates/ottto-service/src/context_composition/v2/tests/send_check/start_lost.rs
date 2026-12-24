@@ -194,13 +194,14 @@ fn a_lost_start_and_an_account_change_send_nothing_old(source: Source) {
 }
 
 /// One pass of "b" on day `n` that does not learn from which day names go.
-fn waiting_pass(handover: &Handover, n: i64) {
+fn waiting_pass(handover: &Handover, n: i64) -> SourceStats {
     let mut pass = pass_for("b", &handover.signed_in);
     pass.names_first = None;
     let stats = run_pass(&handover.env, handover.source, n, "device-b", &mut pass);
     assert_eq!(pass.attempts, 0, "day {n}");
     assert_eq!(stats.windows["uploads_wait_labels_time"], 1);
     assert_eq!(stats.windows.get("starts_not_noted"), None);
+    stats
 }
 
 /// The account has a start, and for several passes the server does not say
@@ -251,14 +252,15 @@ fn a_waiting_pass_notes_the_start_at_once(source: Source) {
     harvest::tests::set_crash_after(Some(1));
     let mut cut = pass_for("b", &handover.signed_in);
     cut.names_first = None;
-    run_pass(env, source, 2, "device-b", &mut cut);
+    let stats = run_pass(env, source, 2, "device-b", &mut cut);
     harvest::tests::set_crash_after(None);
+    assert_eq!(stats.scopes_committed, 1);
     assert!(noted(), "cut short");
     waiting_pass(&handover, 2);
 
     // Nothing new in the folder, and the receipt is the earlier account's.
     checkpoint::write_json(&file, &earlier).unwrap();
-    waiting_pass(&handover, 2);
+    assert_eq!(waiting_pass(&handover, 2).scopes_committed, 0);
     assert!(noted(), "not read");
 
     fs::remove_file(crate::backfill::backfill_state_path(&env.state)).unwrap();
