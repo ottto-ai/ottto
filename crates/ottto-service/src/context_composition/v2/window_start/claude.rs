@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use Group::{ConversationKept, FixedFront, Summary, YourSetup};
 
-// Fitted on two thirds of 1,435 logged starts without images; the rest missed by 0.20% median.
+// Fitted on two thirds of the logged starts checked, without images; the rest missed by 0.20% median.
 const TOOL_LIST_TOKENS: u64 = 369;
 const TOOL_TOKENS: u64 = 22;
 const MESSAGE_TOKENS: u64 = 4;
