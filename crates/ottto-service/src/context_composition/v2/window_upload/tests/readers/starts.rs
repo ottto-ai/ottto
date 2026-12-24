@@ -233,7 +233,7 @@ fn a_rewritten_file_leaves_no_places_behind() {
 }
 
 /// [behaviour] A reply that names no logged request leaves its own opening
-/// whole, and a tool list logged before names were allowed stays unnamed.
+/// whole, and a tool list from before the account's first day stays unnamed.
 #[test]
 fn claude_starts_without_a_request_or_consent() {
     let mut lines = claude_sequence();
@@ -245,7 +245,7 @@ fn claude_starts_without_a_request_or_consent() {
 
     let mut lines = claude_sequence();
     lines[1] = lines[1].replace("1970-01-11T23:59:02Z", "1969-12-31T23:59:02Z");
-    let record = page_record(Source::Claude, &lines, 0, |_, _, _| {});
+    let record = page_record(Source::Claude, &lines, 0, from_1970);
     let (_, parts) = project(&record, &record.units[&10].1, true);
     assert!(parts.iter().any(|p| p[3] == "tool_full"));
     assert!(parts.iter().all(|p| p[4].is_null()));
