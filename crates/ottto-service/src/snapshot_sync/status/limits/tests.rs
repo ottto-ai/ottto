@@ -137,28 +137,42 @@ fn whole_identities_go_past_the_identity_limit() {
 }
 
 /// [money] One account under two plans is two identities, a raw id counts when
-/// there is no hash, and readings that name nothing count one by one.
+/// there is no hash, and readings of a plan without a login count one by one.
 #[test]
 fn identities_are_counted_no_lower_than_the_server_counts_them() {
     let mut raw = reading(0, "max", None);
     raw.account_id = raw.account_identifier_hash.take();
-    let mut nameless = reading(0, "", None);
-    nameless.account_identifier_hash = None;
-    nameless.organization_identifier_hash = None;
+    let mut plan_only = reading(0, "max", None);
+    plan_only.account_identifier_hash = None;
+    plan_only.organization_identifier_hash = None;
     for (readings, identities) in [
         (vec![reading(0, "max", None), reading(0, "max", Some(1))], 1),
         (vec![reading(0, "max", None), reading(0, "pro", Some(1))], 2),
         (vec![reading(0, "max", None), raw], 2),
-        (vec![nameless.clone(), nameless], 3),
+        (vec![plan_only.clone(), plan_only.clone()], 3),
     ] {
         let mut row = row(readings);
         let (counted, _) = cut_plan_readings(row.account.as_ref(), &mut row.plan_observations);
         assert_eq!(counted, (identities, 0));
     }
+
+    // An account without an id, and a plan reading for each of 21 models.
+    let mut weak = row(vec![plan_only; 21]);
+    let account = weak.account.as_mut().expect("account");
+    account.account_identifier_hash = None;
+    account.organization_identifier_hash = None;
+    assert_eq!(
+        cuts(&mut weak),
+        [
+            "claude_code: row=2, field=plan_identities, kept=21, left_out=1",
+            "claude_code: row=2, field=plan_observations, kept=20, left_out=1",
+        ]
+    );
 }
 
-/// [behaviour] Ten large rows go in two requests, none over the size limit. A
-/// row over it by itself is left out and named; the rows after it still go.
+/// [behaviour] Ten large rows go in two requests, none over the shared size. A
+/// row over that goes alone. One the route would refuse is left out and named;
+/// the rows after it still go.
 #[test]
 fn requests_are_split_by_size_as_well_as_by_count() {
     let sized = |bytes: usize| {
@@ -177,11 +191,25 @@ fn requests_are_split_by_size_as_well_as_by_count() {
         assert!(serde_json::to_vec(&request).unwrap().len() <= STATUS_REQUEST_BYTES_MAX + 1);
     }
 
-    let (requests, left_out) = split_into_requests(vec![sized(1), sized(800_000), sized(2)]);
-    assert_eq!(requests, [[sized(1), sized(2)]]);
+    let rows = vec![
+        sized(1),
+        sized(800_000),
+        sized(2),
+        sized(1_050_000),
+        sized(3),
+    ];
+    let (requests, left_out) = split_into_requests(rows);
+    assert_eq!(
+        requests,
+        [
+            vec![sized(1)],
+            vec![sized(800_000)],
+            vec![sized(2), sized(3)]
+        ]
+    );
     assert_eq!(
         left_out[0].to_string(),
-        "agent status cut to server limits: codex: row=2, field=row_bytes, kept=0, left_out=1"
+        "agent status cut to server limits: codex: row=4, field=row_bytes, kept=0, left_out=1"
     );
 }
 
@@ -191,7 +219,7 @@ fn requests_are_split_by_size_as_well_as_by_count() {
 fn a_status_shortened_by_the_server_is_logged_in_fixed_words() {
     let answer = |diagnostics: serde_json::Value| {
         let mut body = json!({"accepted": 2, "machine_id": "machine", "sources": ["codex"]});
-        if !diagnostics.is_null() {
+        if diagnostics != json!("absent") {
             body["source_plan_diagnostics"] = diagnostics;
         }
         let response: crate::snapshot_client::AgentStatusSnapshotUploadResponse =
@@ -211,7 +239,7 @@ fn a_status_shortened_by_the_server_is_logged_in_fixed_words() {
         .as_deref(),
         Some("agent status shortened by the server: codex: entries=2, code=other")
     );
-    for quiet in [json!(null), json!([]), json!("private")] {
+    for quiet in [json!("absent"), json!(null), json!([]), json!("private")] {
         assert_eq!(answer(quiet), None);
     }
 }

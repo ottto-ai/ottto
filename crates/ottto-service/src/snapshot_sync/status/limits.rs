@@ -14,9 +14,11 @@ use std::collections::BTreeSet;
 
 /// `AgentStatusSnapshotsRequest.snapshots`.
 const STATUS_ROWS_PER_REQUEST_MAX: usize = 10;
-/// The route takes at most 1 MiB. Measured on the JSON before compression, and
-/// kept a quarter below it for the request's own fields.
+/// Rows share a request up to here, well inside the route's limit.
 const STATUS_REQUEST_BYTES_MAX: usize = 768 * 1024;
+/// The route takes a body of at most 1 MiB, measured after it is unpacked. The
+/// last 1 KiB is for the request's own fields around the row.
+const STATUS_ROW_BYTES_MAX: usize = 1023 * 1024;
 /// `AgentStatusSnapshot.quota_windows`.
 const STATUS_QUOTA_WINDOWS_MAX: usize = 20;
 /// `AgentStatusSnapshot.credit_balances`.
@@ -103,9 +105,9 @@ pub(super) fn cut_to_server_limits(row: usize, status: &mut AgentStatusSnapshot)
 
 /// What the server tells plan identities apart by
 /// (`SOURCE_PLAN_PROFILE_IDENTITY_FIELDS`): plan, account, workspace and
-/// credential. It hashes a raw id that has no hash, and may join two of these
-/// into one, so this never counts fewer than the server does. `None` names
-/// nothing, and the server counts each such reading by itself.
+/// credential. It hashes a raw id that has no hash. `None` has no account,
+/// workspace or credential: the server never joins such a reading to another,
+/// so each one counts by itself.
 type PlanIdentity = Option<[String; 5]>;
 
 fn plan_identity(
@@ -115,23 +117,29 @@ fn plan_identity(
     credential: &Option<String>,
     provider: &Option<String>,
 ) -> PlanIdentity {
-    let word = |value: &Option<String>| value.as_deref().unwrap_or_default().trim().to_string();
+    let word = |value: &Option<String>| {
+        value
+            .clone()
+            .filter(|word| !word.trim().is_empty())
+            .unwrap_or_default()
+    };
     let id = |[hash, raw]: [&Option<String>; 2]| match (word(hash), word(raw)) {
         (hash, _) if !hash.is_empty() => hash,
         (_, raw) if !raw.is_empty() => format!("{}:{raw}", word(provider)),
         _ => String::new(),
     };
-    let identity = [
+    let strong = [id(account), id(organization), word(credential)];
+    if strong.iter().all(String::is_empty) {
+        return None;
+    }
+    let [account, organization, credential] = strong;
+    Some([
         word(plan[0]),
         word(plan[1]),
-        id(account),
-        id(organization),
-        word(credential),
-    ];
-    identity
-        .iter()
-        .any(|part| !part.is_empty())
-        .then_some(identity)
+        account,
+        organization,
+        credential,
+    ])
 }
 
 fn account_identity(account: &AgentAccountStatus) -> PlanIdentity {
@@ -156,7 +164,11 @@ fn reading_identity(reading: &AgentStatusPlanObservation) -> PlanIdentity {
             &reading.organization_id,
         ],
         &reading.credential_fingerprint_hash,
-        &reading.provider,
+        if reading.billing_provider.is_some() {
+            &reading.billing_provider
+        } else {
+            &reading.provider
+        },
     )
 }
 
@@ -217,8 +229,8 @@ fn cut_plan_readings(
 }
 
 /// The rows of each request: at most [`STATUS_ROWS_PER_REQUEST_MAX`] and
-/// [`STATUS_REQUEST_BYTES_MAX`], in order. A row over the size by itself would
-/// only be refused and hold up the rows after it: it is left out and named.
+/// [`STATUS_REQUEST_BYTES_MAX`], in order. A larger row goes alone, and one the
+/// route would refuse is left out and named: it would hold up the rows after it.
 pub(super) fn split_into_requests(
     rows: Vec<AgentStatusSnapshot>,
 ) -> (Vec<Vec<AgentStatusSnapshot>>, Vec<StatusCut>) {
@@ -227,7 +239,7 @@ pub(super) fn split_into_requests(
     for (index, row) in rows.into_iter().enumerate() {
         // The comma between rows counts too.
         let bytes = serde_json::to_vec(&row).map_or(0, |body| body.len() + 1);
-        if bytes > STATUS_REQUEST_BYTES_MAX {
+        if bytes > STATUS_ROW_BYTES_MAX {
             left_out.push(StatusCut {
                 source: snapshot_source_of_kind(&row.source),
                 row: index + 1,
