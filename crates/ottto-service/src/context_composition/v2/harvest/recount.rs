@@ -367,6 +367,14 @@ pub(in crate::context_composition::v2) fn step(
         };
         journal.choose(&pass, &index, binding, &mut report);
         if journal.save(&pass.path, &mut report.stats).is_ok() {
+            // The read stage of the ordinary pass has closed. A step with a
+            // file to read writes a stage row of its own, in the same shape.
+            let _stage = (journal.todo() != 0).then(|| {
+                crate::local_resource_diagnostics::StageWindow::begin_jsonl(
+                    super::stage_source(source),
+                    "context_composition_recount",
+                )
+            });
             if let Err(reason) = pass.process(&mut journal, &mut index, target, &mut report) {
                 report.stats.count(reason, 1);
             }

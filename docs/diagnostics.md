@@ -327,6 +327,13 @@ count. Sum `builds` by the UTC date of `at` for daily builds. The line includes 
 and `alive_at_boundary`. The peak should be at most one, with both boundary
 counts zero. The main process reports its own peak separately.
 
+A recount of session days runs in the same worker after the ordinary passes
+and outside their `context_composition_read` stage; the two never overlap. A
+recount step that has a file to read writes one `context_composition_recount`
+stage row per app, in the same shape as the read stage's row,
+`observation.stage_peak_footprint_bytes` included: the worker's highest sampled
+footprint while that step ran. A step with nothing to read writes no row.
+
 The same line reports total milliseconds holding built meters (`held_ms`).
 It counts overflows (`count_failed`), caught counting panics (`panicked`),
 calls without a lend (`out_of_scope`), pieces exceeding the merge limit
