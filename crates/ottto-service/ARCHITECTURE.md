@@ -1059,17 +1059,23 @@ A day also keeps how its requests cut each window's start (`starts`: one
 entry per distinct cut, with the start's length, where each cache type ended
 inside it and a request count), which is what dividing a start into parts
 needs.
-The rules above carry a number (`TYPE_RULES`), raised whenever a change
-moves a token between keys or types. A day keeps the number its requests
-were counted under, and zero when they differ or a build without these
-rules counted one. A window records the number at its first request because
-a charge can arrive before the ordinary prompt size. An open window with
-missing or different rules drops its order, number and waiting charge.
-Until compaction it adds no type totals and marks every day it credits zero.
+The rules above carry a number (`TYPE_RULES`). Raise it when numbers counted
+under both rules would be wrong together: a changed request check, type, day
+or model. A change of names only is not one; saved rows keep their names. A
+window open across such a change can hold a command's tokens under an old and
+a new name, order rows around a cache boundary differently, and share and
+round differently by row, until its next compaction. A raise has a price:
+whoever proposes one shows how many days and tokens it leaves without types on
+a real Mac, and it goes out together with any other planned raise.
+A day keeps the number its requests were counted under, and zero when they
+differ or a build without these rules counted one. A window records the number
+at its first request because a charge can arrive before the ordinary prompt
+size. An open window with missing or different rules drops its order, number
+and waiting charge. Until compaction it adds no type totals and marks every
+day it credits zero.
 Rules 2 use the request checks above. Two items entering on the same request can
 share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
-Rules 3 give a command line one name, which changes the items that share a key.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
@@ -1077,7 +1083,7 @@ one through this build's rule number selects columns for the entire pass.
 Otherwise the original body stays byte for byte the same, with no `names`
 and only rows with nonzero ordinary counts, 16 cells plus images when nonzero.
 Shared cases and by-row bodies keep `counting_version` 1, while a by-column
-body carries the rule number of its typed days (`TYPE_RULES`, currently 3).
+body carries the rule number of its typed days (`TYPE_RULES`, currently 2).
 
 Each table by column is `[row count, column, ...]`. Equal cells share one
 value, other columns list one cell per row and an empty table is `[0]`.
@@ -1361,8 +1367,8 @@ Earlier call text keeps its original classification. Command names always
 use the same closed list, regardless of readable labels. A command line has
 one name: the first program of each pipe that prints, and of several the one
 with the largest line limit and `other`, or one of the fixed pairs. A program
-that usually prints one line gives way to a listed one that prints more. Counting
-continues at the same offset and generation. The sender publishes changed checkpoint
+that usually prints one line gives way to a listed one that prints more.
+Counting continues at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
 A withheld receipt from an older writer invalidates the record's label

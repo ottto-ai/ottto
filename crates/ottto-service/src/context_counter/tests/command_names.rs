@@ -64,7 +64,7 @@ fn row(day: &mut DaySums, key: &Key) -> (u64, TypeCells) {
 }
 
 #[test]
-fn totals_by_type_are_the_same_under_either_name() {
+fn totals_by_type_are_the_same_under_either_name_and_both() {
     let file = Key::part("read");
     for (idle, total, before, after) in [
         (
@@ -83,7 +83,12 @@ fn totals_by_type_are_the_same_under_either_name() {
         ),
     ] {
         let [mut old, mut new] = [read([BEFORE; 2], idle), read([AFTER; 2], idle)];
-        assert_eq!([by_type(&old), by_type(&new)], [total; 2]);
+        // A window saved under the earlier names goes on under the new one.
+        let mut both = read([BEFORE, AFTER], idle);
+        assert_eq!([&old, &new, &both].map(by_type), [total; 3]);
+        for name in ["cat + head", "cat + tail", "cat"] {
+            assert!(row(&mut both, &shell(name)).0 > 0);
+        }
         assert_eq!(row(&mut old, &file), before);
         assert_eq!(row(&mut new, &file), after);
         let opening = Key::part("opening");
@@ -92,42 +97,80 @@ fn totals_by_type_are_the_same_under_either_name() {
     }
 }
 
-#[test]
-fn a_window_started_under_rules_2_is_not_sent_by_type_after_the_update() {
-    const DAY: i64 = 86_400_000;
+/// Each request of one window: when, its model, its input by type and output.
+const REQUESTS: [(i64, &str, InputTypes, u64); 4] = [
+    (1, "model-a", [0, 0, 100, 0], 4),
+    (2, "model-a", [100, 0, 10, 18], 4),
+    (DAY_MS + 1, "model-a", [128, 0, 0, 28], 4),
+    (DAY_MS + 2, "model-b", [100, 28, 28, 28], 4),
+];
+
+/// Tokens by type, by day and model.
+type Landed = Vec<(i64, String, TypeCells)>;
+
+/// The tokens by type the rows got for each request, by day and model. The
+/// window is saved and read again before every request but the first, and
+/// `names` are those of the shell results each of these brings.
+fn landed(names: [[&str; 2]; 3]) -> (Vec<Landed>, DaySums) {
     let mut w = Window::default();
-    w.reply_starts(Some(1), None);
-    charged(&mut w, [0, 0, 100, 0], Some(0));
-    w.entered(shell(BEFORE[0]), 8);
-    w.idle();
-    let [mut day, mut saved] = [json!(w.drain().remove(0)), json!(w)];
-    day["type_rules"] = json!(2);
-    saved["type_rules"] = json!(2);
-
-    // The first day goes on after the update, and the window a day longer.
-    let mut w: Window = serde_json::from_value(saved).unwrap();
-    for (at, types) in [(2, [100, 0, 0, 24]), (DAY + 1, [124, 0, 0, 24])] {
-        w.entered(shell(AFTER[0]), 8);
-        w.reply_starts(Some(at), None);
-        charged(&mut w, types, Some(0));
-    }
-    // Only the window after the next compaction counts by type again.
-    w.compacted(None, None);
-    w.reply_starts(Some(2 * DAY + 1), None);
-    charged(&mut w, [0, 0, 50, 0], Some(0));
-    w.close();
-    let mut days = w.drain();
-    let mut first: DaySums = serde_json::from_value(day).unwrap();
-    first.merge(&days[0]);
-    days[0] = first;
-
-    assert_eq!(days.len(), 3);
-    let sent: Vec<_> = days.iter().map(DaySums::sends_types).collect();
-    assert_eq!(sent, [false, false, true]);
-    // The totals go as always: all of the 24 and 24 tokens that came in.
-    let entered = |day: &DaySums| -> u64 {
-        let rows = day.windows.iter().flat_map(|(_, rows)| rows);
-        rows.map(|(_, _, cells)| cells[TOKENS]).sum()
+    let mut requests = Vec::new();
+    let mut all = DaySums::default();
+    let mut collect = |w: &mut Window, sums: &mut Landed| {
+        for day in w.drain() {
+            let rows = day.types.iter().flat_map(|(_, rows)| rows);
+            for (_, model, cells) in rows.filter(|row| row.2 != TypeCells::default()) {
+                let (at, model) = (i64::from(day.day), model.as_deref().unwrap().to_owned());
+                let place = sums.iter().position(|(d, m, _)| (*d, m) == (at, &model));
+                let place = place.unwrap_or_else(|| {
+                    sums.push((at, model, TypeCells::default()));
+                    sums.len() - 1
+                });
+                for (sum, tokens) in sums[place].2.iter_mut().zip(cells) {
+                    *sum += tokens;
+                }
+            }
+            all.merge(&day);
+        }
     };
-    assert_eq!([entered(&days[0]), entered(&days[1])], [124, 24]);
+    for (i, (at, model, input, output)) in REQUESTS.into_iter().enumerate() {
+        let mut sums = Vec::new();
+        if i > 0 {
+            w.entered(shell(names[i - 1][0]), 8);
+            w.entered(Key::part("read"), 8);
+            w.entered(shell(names[i - 1][1]), 8);
+            w.idle();
+            collect(&mut w, &mut sums);
+            w = serde_json::from_value(json!(w)).unwrap();
+        }
+        // The request before this one lands here at the latest.
+        w.reply_starts(Some(at), Some(model));
+        collect(&mut w, &mut sums);
+        requests.push(sums);
+        charged(&mut w, input, Some(output));
+    }
+    let mut sums = Vec::new();
+    w.close();
+    collect(&mut w, &mut sums);
+    requests.push(sums);
+    (requests, all)
+}
+
+#[test]
+fn a_window_that_changes_names_keeps_every_requests_tokens_by_type() {
+    // Nothing lands before the first request. After that the rows hold each
+    // request's own numbers, on its day and under its model.
+    let mut own = vec![Vec::new()];
+    for (at, model, [read, hour, short, input], output) in REQUESTS {
+        let types = [read, hour, short, input, output];
+        own.push(vec![(at / DAY_MS, model.to_owned(), types)]);
+    }
+    let changed = [BEFORE, AFTER, AFTER];
+    for names in [[BEFORE; 3], [AFTER; 3], changed] {
+        let (requests, mut all) = landed(names);
+        assert_eq!(requests, own);
+        for name in names.into_iter().flatten() {
+            let model = Some("model-a".into());
+            assert!(all.cells(1, &shell(name), &model)[TOKENS] > 0, "{name}");
+        }
+    }
 }
