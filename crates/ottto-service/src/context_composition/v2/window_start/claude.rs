@@ -11,11 +11,11 @@
 //! The lines are read again by place at the reply, not weighed as they pass.
 //! What a body block is depends on attachment and user lines that can come
 //! before or after it, and an instruction block is cut by its files' contents,
-//! so cutting needs both texts at once. Waiting holds an 8-byte key and a
-//! 16-byte place per indexed line and per attachment or typed text, and no
-//! weight. Weighing as lines pass would hold a weight and a key per block and
-//! section, and would weigh the bodies of requests no reply accepts. The cost
-//! is one more read of one request's lines per start.
+//! so cutting needs both texts at once. Waiting holds a key and a place per
+//! indexed line and per attachment or typed text, and no weight. Weighing as
+//! lines pass would hold a weight and a key per block and section, and would
+//! weigh the bodies of requests no reply accepts. The cost is one more read of
+//! one request's lines per start.
 
 use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::loaded_name;
@@ -791,8 +791,6 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             Part::CompactionSummary => SUMMARY,
             Part::Environment | Part::Reminders => SYSTEM,
             Part::HookOutput => HOOKS,
-            Part::MemoryReloaded => MEMORY,
-            Part::InstructionsLater => Key::Start(YourSetup, Kind::Instructions, None),
             Part::InstructionsReloaded | Part::SkillFile => kept(Kind::KeptSkill),
             Part::FilesMentioned | Part::FilesChanged => kept(Kind::KeptFiles),
             Part::BackgroundReports => kept(Kind::KeptMessages),
@@ -875,12 +873,17 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     /// A file starts a line: its words in the path above it are not the file.
     /// Memory notes may come quoted line by line (`quoted_run`).
     fn instructions(&mut self, text: &str, fields: &Value) -> Option<()> {
-        let find = |mut from: usize, needle: &str, inside: bool| loop {
-            let at = from + find_block(&text[from..], needle)?;
-            if inside || at == 0 || text[..at].ends_with('\n') {
-                return Some((at, at + needle.len()));
-            }
-            from = at + needle.chars().next()?.len_utf8();
+        let find = |from: usize, needle: &str, memory: bool| {
+            let rest = &text[from..];
+            let starts = from == 0 || text[..from].ends_with('\n');
+            let at = if memory || (starts && rest.starts_with(needle)) {
+                find_block(rest, needle)?
+            } else if needle.is_empty() {
+                return None;
+            } else {
+                find_block(rest, &format!("\n{needle}"))? + 1
+            };
+            Some((from + at, from + at + needle.len()))
         };
         let mut ends = Vec::new();
         let mut from = 0;

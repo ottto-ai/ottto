@@ -108,6 +108,12 @@ impl Saved {
         changed
     }
 
+    /// No later line of the file belongs to this record: a place in the file
+    /// is of no use any more. Divided starts stay for the upload.
+    pub(in super::super) fn forget_lines(&mut self) {
+        self.claude = None;
+    }
+
     pub(in super::super) fn compacted(&mut self, raw: Raw, input: &Input) {
         self.pending = self
             .previous

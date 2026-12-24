@@ -212,6 +212,26 @@ fn claude_bodies_with_their_type_first_divide_the_same_starts() {
     }
 }
 
+/// [behaviour] Once its file is read anew, a record keeps its divided starts
+/// for the upload and no places in the file that was there before.
+#[test]
+fn a_rewritten_file_leaves_no_places_behind() {
+    let record = page_record(Source::Claude, &claude_sequence(), 0, |_, _, _| {});
+    let saved = |record: &Record| serde_json::to_value(&record.starts).unwrap();
+    let before = saved(&record);
+    assert!(before["claude"]["shapes"].is_object());
+    let units = record.units.len();
+    let (mut index, mut state) = enabled();
+    state.counts = vec![record];
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 40, None, 4, 200)
+        .unwrap();
+    let old = &state.counts[0];
+    assert!(saved(old)["claude"].is_null());
+    assert_eq!(saved(old)["windows"], before["windows"]);
+    assert_eq!(old.units.len(), units);
+}
+
 /// [behaviour] A reply that names no logged request leaves its own opening
 /// whole, and a tool list logged before names were allowed stays unnamed.
 #[test]

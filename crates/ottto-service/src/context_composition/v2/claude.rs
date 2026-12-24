@@ -420,10 +420,9 @@ fn start_body(out: &LineSink, state: &mut ParseState, line: &[u8], named: bool) 
         return;
     };
     let Some(at) = at.filter(|_| starts.reads_line(BODY)) else {
-        starts.allow_names(named);
         return;
     };
-    // A line that is not text gives the permission to nothing after it.
+    // A line not read as text gives the permission to nothing after it.
     if let Ok(text) = std::str::from_utf8(line) {
         starts.allow_names(named);
         starts

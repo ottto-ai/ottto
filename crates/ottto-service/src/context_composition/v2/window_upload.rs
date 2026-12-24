@@ -1289,7 +1289,10 @@ impl Index {
                 call.skill = None;
             }
             finish(records, revision, true);
-            records.retain(|r| !r.units.is_empty());
+            records.retain_mut(|r| {
+                r.starts.forget_lines();
+                !r.units.is_empty()
+            });
             if !gate.counting() || !plain_session_id(&s.session) {
                 return Ok(());
             }
