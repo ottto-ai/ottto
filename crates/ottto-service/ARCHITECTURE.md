@@ -1028,7 +1028,10 @@ of one minute does not apply. A reply dated before file birth is charged
 by the file it was copied from. If that file is gone before counting,
 the day's type totals can fall below cost. If two folders store the same
 session under the same name, replies written after the later file's
-creation can count twice, once in each file. The pass log's
+creation can count twice, once in each file. So can a copied reply in a file
+created while a pass is already running: a new file is dated no later than
+the start of the pass, so a reply written between that start and the file's
+creation looks like its own. It is read once, so the count stays. The pass log's
 `replies_before_birth` counts only declined replies dated within 60 seconds
 before file creation because the reader treats older lines as copies.
 `reply_lines_older_than_file` counts those older reply lines as a pass
@@ -1358,7 +1361,7 @@ Earlier call text keeps its original classification. Command names always
 use the same closed list, regardless of readable labels. A command line has
 one name: the first program of each pipe that prints, and of several the one
 with the largest line limit and `other`, or one of the fixed pairs. A program
-that prints one line names only a line that shows nothing else. Counting
+that usually prints one line gives way to a listed one that prints more. Counting
 continues at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.

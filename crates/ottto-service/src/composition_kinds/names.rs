@@ -43,12 +43,8 @@ const USUAL_LINES: u64 = 20;
 /// `other`. A part that shows one line counts only when nothing else does.
 /// Names are joined sorted, as the server expects them.
 pub(super) fn one_command(shown: &[Shown]) -> Box<str> {
-    let long = || {
-        shown
-            .iter()
-            .filter(|shown| shown.lines.is_none_or(|n| n > 1))
-    };
-    let names = sorted(long().map(|shown| shown.name));
+    let long = shown.iter().filter(|s| s.lines.is_none_or(|n| n > 1));
+    let names = sorted(long.clone().map(|shown| shown.name));
     let joined = names.join(" + ");
     match names.len() {
         0 => shown.first().map_or("other", |shown| shown.name).into(),
@@ -56,7 +52,7 @@ pub(super) fn one_command(shown: &[Shown]) -> Box<str> {
         2 if PAIRS.split('|').any(|pair| pair == joined) => joined.into(),
         _ => {
             // The first of those with the largest limit.
-            let known = long().filter(|shown| shown.name != "other");
+            let known = long.filter(|shown| shown.name != "other");
             let main = known.min_by_key(|shown| Reverse(shown.lines.unwrap_or(USUAL_LINES)));
             combined([main.map_or("other", |shown| shown.name), "other"], "other")
         }

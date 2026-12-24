@@ -215,7 +215,7 @@ pub(crate) fn classify_shell(script: &str, cwd: Option<&Path>) -> Vec<ShellSegme
 struct Naming {
     /// The program this stage of a pipe runs, below its wrappers.
     stage: Option<Shown>,
-    /// `xargs` runs it, once for each of many lines.
+    /// `xargs` runs it, possibly many times.
     xargs: bool,
     /// Loops open here: a limit inside one holds for one round of many.
     loops: usize,
@@ -238,10 +238,11 @@ pub(crate) struct Shown {
 }
 
 impl Naming {
-    /// Behind `xargs` or in a loop a limit holds for one run of many.
-    fn runs(&mut self, name: &'static str, lines: Option<u64>) {
+    /// The program of this stage, or none when it shows nothing of its own.
+    /// Behind `xargs` or in a loop it may run many times, so no limit holds.
+    fn runs(&mut self, name: Option<&'static str>, lines: Option<u64>) {
         let lines = lines.filter(|_| !self.xargs && self.loops == 0);
-        self.stage = Some(Shown { name, lines });
+        self.stage = name.map(|name| Shown { name, lines });
     }
 
     /// Notes one stage of a pipe. The pipe's names begin at `pipe_start`,
@@ -746,11 +747,10 @@ fn eval_pipeline(
     let empty = matches!(&stages[..], [only] if only.words.is_empty());
     if let Some(naming) = state.naming.as_mut().filter(|_| !empty) {
         // `(a; b) | tail`, `done | tail`: the group before the pipe prints.
-        // Such a filter never names, and its limit is not read.
+        // Such a filter never names the line, and its limit does not count.
         let closes = |word: &Word| matches!(word.text.as_str(), "}" | "done" | "fi" | "esac");
         let piped = stages.len() > 1;
-        filters = std::mem::take(&mut naming.open_pipe)
-            || piped && stages[0].words.first().is_none_or(closes);
+        filters = naming.open_pipe || piped && stages[0].words.first().is_none_or(closes);
         naming.open_pipe = piped && stages.last().is_some_and(|last| last.words.is_empty());
     }
     let stages: Vec<SimpleCommand> = stages
@@ -1068,12 +1068,11 @@ fn eval_words(
             _ => super::names::fixed_command(program, None),
         };
         let one = super::names::ONE_LINE.contains(&name).then_some(1);
-        naming.runs(name, one.or_else(|| line_limit(program, args)));
         // What the line itself types is not a program's output.
-        let typed_cat = heredoc && program == "cat" && !naming.xargs;
-        if typed_cat || matches!(program, "echo" | "printf") {
-            naming.stage = None;
-        }
+        let typed =
+            heredoc && program == "cat" && !naming.xargs || matches!(program, "echo" | "printf");
+        let lines = one.or_else(|| line_limit(program, args));
+        naming.runs((!typed).then_some(name), lines);
         naming.xargs |= program == "xargs";
     }
     let rest_after = |skip: usize| &words[skip.min(words.len())..];
@@ -1250,7 +1249,7 @@ fn eval_words(
         if let Some(naming) = &mut state.naming {
             let sub = args.iter().find(|word| !word.text.starts_with('-'));
             let name = super::names::fixed_command("gh", sub.map(|w| w.text.as_str()));
-            naming.runs(name, None);
+            naming.runs(Some(name), None);
         }
         return Stage::Class(ShellClass::Git, Vec::new());
     }
@@ -1352,11 +1351,8 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
     if let Some(naming) = &mut state.naming {
         let short = super::names::ONE_LINE_GIT.contains(&subcommand);
         let name = super::names::fixed_command("git", Some(subcommand));
-        naming.runs(name, short.then_some(1));
-        if subcommand == "add" {
-            // It shows nothing.
-            naming.stage = None;
-        }
+        // `git add` shows nothing.
+        naming.runs((subcommand != "add").then_some(name), short.then_some(1));
     }
     let rest = &args[index + 1..];
     match subcommand {
