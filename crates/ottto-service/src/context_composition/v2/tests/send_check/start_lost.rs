@@ -256,6 +256,7 @@ fn a_waiting_pass_notes_the_start_at_once(source: Source) {
     let stats = run_pass(env, source, 2, "device-b", &mut cut);
     harvest::tests::set_crash_after(None);
     assert_eq!(stats.scopes_committed, 1);
+    assert_eq!(stats.uploads_start_lost, None);
     assert!(noted(), "cut short");
     waiting_pass(&handover, 2);
 
