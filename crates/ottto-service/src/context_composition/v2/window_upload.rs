@@ -2082,6 +2082,8 @@ struct Delivery {
 }
 
 struct Projections {
+    /// The first day that may go, in days since 1970.
+    first_day: Option<i32>,
     prior: BTreeMap<String, Receipt>,
     sequence: u64,
     bad_days: BTreeSet<String>,
@@ -2109,10 +2111,6 @@ impl Projections {
             CHARGE_HOLD_DAYS
         };
         let today = gate.day(&record.destination);
-        // Session days count from 1970, the start is a Julian day.
-        let first_day = stats
-            .upload_start
-            .map(|first| first.saturating_sub(OffsetDateTime::UNIX_EPOCH.date().to_julian_day()));
         for (&day, &(revision, ref sums)) in record.units.range(today + 1 - super::SESSION_DAYS..) {
             let id = format!("{}/{}/{day}", record.destination, record.generation);
             let prior = self.prior.get(&id);
@@ -2147,7 +2145,7 @@ impl Projections {
             let age = today.saturating_sub(day);
             // Days before the account's start are left out, in every count.
             let owed = record.destination == gate.current.destination
-                && first_day.is_none_or(|first| day >= first)
+                && self.first_day.is_none_or(|first| day >= first)
                 && day <= today
                 && receipt.owed(revision, sender.build, by_column);
             if !owed || (waiting && age <= hold_days) {
@@ -2272,6 +2270,9 @@ impl Replay {
 
 struct Sender<'a> {
     gate: &'a Gate,
+    /// The upload target's start and destination.
+    start: Option<super::aggregate::Day>,
+    destination: &'a str,
     build: &'a str,
     folders: Option<crate::snapshot_roots::folders::Page>,
 }
@@ -2384,7 +2385,13 @@ impl Sender<'_> {
         if ack.windows.values().any(|a| a.legacy.is_some()) {
             stats.record_ack(save_receipts(&ack, &file).map_err(|_| ())?);
         }
+        // The folder's days wait with its totals once a saved start is lost.
+        let lost = super::upload::start_lost(self.start, self.destination, Some(&ack));
+        let start = if lost { Some(i32::MAX) } else { self.start };
+        // Session days count from 1970, the start is a Julian day.
+        let epoch = OffsetDateTime::UNIX_EPOCH.date().to_julian_day();
         let mut staged = Projections {
+            first_day: start.map(|first| first.saturating_sub(epoch)),
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
             bad_days: BTreeSet::new(),
@@ -2650,6 +2657,8 @@ pub(super) fn send(
     };
     let sender = Sender {
         gate: &gate,
+        start: target.start,
+        destination: target.destination,
         folders,
         build: &build,
     };

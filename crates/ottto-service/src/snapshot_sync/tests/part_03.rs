@@ -1593,10 +1593,12 @@ fn status_readings_go_out_only_for_the_account_they_were_read_for() {
         let _secrets = EnvVarGuard::set_path(OTTTO_SECRET_FALLBACK_DIR_ENV, &secrets_dir);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind status backend");
         let address = listener.local_addr().expect("local address");
-        // The first round: the token only. The next, read again: both.
+        // The first round: the token only, or nothing when the change came
+        // before it. The next, read again: both.
+        let requests = if during_token { 3 } else { 2 };
         let server = std::thread::spawn(move || {
             let mut posts = Vec::new();
-            for index in 0..3 {
+            for index in 0..requests {
                 let (mut stream, _) = listener.accept().expect("accept status request");
                 let request = read_complete_http_request(&mut stream);
                 if index == 0 && during_token {
@@ -1638,7 +1640,7 @@ fn status_readings_go_out_only_for_the_account_they_were_read_for() {
         let sent = upload_agent_status_snapshots(&status, read_for).expect("not a failure");
         assert_eq!(sent, 0);
         assert_eq!(upload_status_now(&status).expect("read again"), 1);
-        assert_eq!(server.join().expect("server"), [2]);
+        assert_eq!(server.join().expect("server"), [requests - 1]);
         let _ = std::fs::remove_dir_all(root);
     }
 }

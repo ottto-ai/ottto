@@ -1793,6 +1793,27 @@ mod tests {
         assert!(!Arc::ptr_eq(state.collection.as_ref().unwrap(), &first));
         assert!(state.is_for(lane.account()));
     }
+    /// [behaviour] A scan that comes after an account change does not get the
+    /// warm reading: it waits for the next one.
+    #[test]
+    fn a_scan_after_a_change_does_not_get_the_warm_reading() {
+        let lane = Arc::new(StatusLane::new());
+        assert!(pass(&lane, 0, 5, true));
+        let first = lane.collection_at(seconds(6), false).unwrap();
+        lane.test_account
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let requester = lane.clone();
+        let scan = std::thread::spawn(move || requester.collection_at(seconds(6), false).unwrap());
+        let state = lane.state.lock().unwrap();
+        let (state, timeout) = lane
+            .changed
+            .wait_timeout_while(state, seconds(2), |state| !state.manual)
+            .unwrap();
+        assert!(!timeout.timed_out());
+        drop(state);
+        assert!(pass(&lane, 7, 8, true));
+        assert!(!Arc::ptr_eq(&scan.join().unwrap(), &first));
+    }
     /// [behaviour] A caller that comes after an account change waits for a
     /// reading that starts after it.
     #[test]

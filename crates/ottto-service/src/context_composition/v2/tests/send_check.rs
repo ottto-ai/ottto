@@ -658,6 +658,34 @@ fn session_days_before_the_start_are_left_out() {
     }
 }
 
+/// [behaviour] Session days wait with the folder's totals once a saved start
+/// is gone, and go again when it is back.
+#[test]
+fn session_days_wait_while_the_start_is_lost() {
+    let env = Env::uninstalled("send-check-session-days-lost");
+    let source = Source::Claude;
+    let signed_in = Rc::new(Cell::new("b"));
+    save_start(&env, "b", Some(0));
+    let path = transcript(&env, source, "session");
+    write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
+    run_pass(&env, source, 0, "device-b", &mut pass_for("b", &signed_in));
+    append_records(&path, &work(source, &env.cwd(), 1, AFTER));
+    record_opening_verdict(&env, source, &path, day(1), false);
+    let days = |n: i64| {
+        let mut pass = pass_for("b", &signed_in);
+        run_pass(&env, source, n, "device-b", &mut pass);
+        pass.days_sent
+    };
+    assert!(!days(1).is_empty());
+    let start = crate::backfill::backfill_state_path(&env.state);
+    let saved = fs::read(&start).unwrap();
+    fs::remove_file(&start).unwrap();
+    assert!(days(1).is_empty());
+    fs::write(&start, saved).unwrap();
+    assert!(!days(1).is_empty());
+    env.cleanup();
+}
+
 /// The next account takes the history over: every day goes, as before.
 fn brings_the_history(source: Source) {
     let handover = Handover::new("bring", source, None);

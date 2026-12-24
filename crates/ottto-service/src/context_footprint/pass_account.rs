@@ -83,6 +83,12 @@ impl PassAccount {
         }
     }
 
+    /// Whether this Mac's whole history is this account's: a known person,
+    /// and no start saved.
+    pub(crate) fn takes_whole_history(&self) -> bool {
+        self.days.is_none() && self.signed_in.1.is_some()
+    }
+
     /// What the pass's log line says about the saved start, for the check
     /// after an install: how many went (`sent`), how many the start left out
     /// (`left_no_day`), whether nothing can go because the start is unclear,
