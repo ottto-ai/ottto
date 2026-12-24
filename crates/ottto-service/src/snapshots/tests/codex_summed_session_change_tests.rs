@@ -540,32 +540,51 @@ fn session_counted_before_a_revert_is_summed_once_compressed() {
     }
 }
 
-/// [money] The sum got no answer: the service stopped after it saved the
-/// pending sum, or the server put the sum off. The next walk sends the same sum
-/// once more, and then is quiet.
+/// [regress] [money] The sum got no answer. The next walk sends the same sum
+/// once more, and then is quiet:
+/// - "stopped": the service stopped after it saved the pending sum;
+/// - "shed": the server put the sum off and nothing else was saved;
+/// - "outage", "outage over": a 503 put the sum off and the finish step held it
+///   for a retry, which marks both files as summed. Nothing is read or sent
+///   until the retry is due.
 #[test]
 fn first_sum_is_sent_again_until_it_has_an_answer() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for case in ["stopped", "put off"] {
+    for case in ["stopped", "shed", "outage", "outage over"] {
         let c = Corpus::new();
-        let (_paths, session, previous) = session_counted_before_a_revert(&c, "accept");
-        let (index, first, _, _, _) = page(&c, previous.clone(), Arc::default());
-        if case == "stopped" {
-            // The walk itself saved the move to the compressed names.
-            let committed = ScanIndex::load(session.path()).unwrap();
-            let (mut captured, changed) =
-                index.stage_codex_recovery_capture(&committed, &first.snapshots);
-            assert!(changed.contains(MAIN), "the sum is pending");
-            drop(session.save_reload(&mut captured));
-            drop(index);
-        } else {
-            let (_, posts) = index.checkpoint_with_captured_posts(&first, &previous, "shed");
-            assert_eq!(posts.len(), 1);
+        let (paths, session, previous) = session_counted_before_a_revert(&c, "accept");
+        let (mut index, first, _, _, _) = page(&c, previous, Arc::default());
+        // The pending sum is saved before the upload. The walk itself already
+        // saved the move to the compressed names.
+        let committed = ScanIndex::load(session.path()).unwrap();
+        let (mut captured, changed) =
+            index.stage_codex_recovery_capture(&committed, &first.snapshots);
+        assert!(changed.contains(MAIN), "the sum is pending");
+        let captured = session.save_reload(&mut captured);
+        if case != "stopped" {
+            index.generation = captured.generation;
+            index.retain_persistence_baseline_from(&captured);
+            let (saved, posts) = index.checkpoint_with_captured_posts(&first, &captured, case);
+            assert_eq!(posts.len(), 1, "{case}: offered once");
+            assert_eq!(
+                paths.iter().all(|path| {
+                    let entry = saved.files.get(&local_index_key(path)).unwrap();
+                    entry.codex_joined_member_set.is_some()
+                }),
+                case != "shed",
+                "{case}: an outage saves the files as summed"
+            );
         }
 
-        let (_, again, posts, _) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+        let before = next_walk(&session);
+        let (working, again, _, consumed, _) = page(&c, before.clone(), Arc::default());
+        let (_, posts) = working.checkpoint_with_captured_posts(&again, &before, "retry");
+        if case == "outage" {
+            assert_eq!((posts.len(), consumed), (0, 0), "the retry is not due");
+            continue;
+        }
         assert_eq!((posts.len(), again.snapshots.len()), (1, 1), "{case}");
         assert_eq!(
             again.snapshots[0].snapshot_fingerprint, first.snapshots[0].snapshot_fingerprint,
@@ -596,22 +615,37 @@ fn first_sum_replaces_a_body_that_never_got_an_answer() {
     assert_eq!((posts.len(), consumed, scan.census_complete), (0, 0, true));
 }
 
-/// [money] A replay of the whole history clears the proof that the sum was
-/// accepted. The session is held then, and its files are not summed again.
+/// [money] A replay of the whole history, or cache details that are owed after
+/// the sum was accepted, clear the proof that it was accepted. The session is
+/// held then, and its files are not summed again.
 #[test]
-fn first_sum_is_not_repeated_by_a_history_replay() {
+fn accepted_first_sum_is_not_repeated_without_its_proof() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let c = Corpus::new();
-    let (_paths, session, index) = session_counted_before_a_revert(&c, "accept");
-    let (_, _, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
-    assert_eq!(posts.len(), 1, "the first sum");
-    let mut replay = next_walk(&session);
-    assert!(replay.prepare_historical_replay("a-new-replay".into()));
-    let (_, scan, posts, consumed) = accepted_page(&c.roots(), replay, 100, &[]);
-    assert_eq!((posts.len(), consumed), (0, 0));
-    assert!(scan.ownership_incomplete_file_count > 0, "shown as held");
+    for cleared_by in ["history replay", "owed cache details"] {
+        let c = Corpus::new();
+        let (_paths, session, index) = session_counted_before_a_revert(&c, "accept");
+        let (_, _, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+        assert_eq!(posts.len(), 1, "the first sum");
+        let mut index = next_walk(&session);
+        if cleared_by == "history replay" {
+            assert!(index.prepare_historical_replay("a-new-replay".into()));
+        } else {
+            // What `reselect_pending_cache_heads` does to the file's entry.
+            for (_, entry) in index.files.slots_mut() {
+                let entry = entry.make_mut();
+                entry.last_snapshot_fingerprint = None;
+                entry.last_upload_body_witness = None;
+            }
+        }
+        let (_, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
+        assert_eq!((posts.len(), consumed), (0, 0), "{cleared_by}");
+        assert!(
+            scan.ownership_incomplete_file_count > 0,
+            "{cleared_by}: shown as held"
+        );
+    }
 }
 
 /// [regress] [money] A usage line that cannot be decoded is reported as lost

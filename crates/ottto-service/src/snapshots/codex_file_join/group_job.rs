@@ -480,10 +480,15 @@ impl GroupBoot {
                     // count, also under its compressed name. The first sum
                     // counts every member from its first line, so it needs no
                     // clean store. A session already summed does not start
-                    // over: a history replay clears its other proof.
+                    // over, also when a history replay or owed cache details
+                    // cleared its other proof. A sum that still waits for its
+                    // answer is offered again.
                     let summed = self.group.members.iter().any(|member| {
                         let entry = index.files.get(&local_index_key(&member.path));
-                        entry.is_some_and(|entry| entry.codex_joined_member_set.is_some())
+                        entry.is_some_and(|entry| {
+                            entry.codex_joined_member_set.is_some()
+                                && entry.codex_captured_joined_member_set.is_none()
+                        })
                     });
                     for member in &self.group.members {
                         match state_v2::load_head(index, &local_index_key(&member.path),
