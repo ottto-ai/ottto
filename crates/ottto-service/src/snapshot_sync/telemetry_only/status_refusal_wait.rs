@@ -7,7 +7,7 @@
 //! server reach this Mac without one.
 
 use super::{AgentStatusSnapshot, FailureClass, SnapshotSource};
-use crate::snapshot_sync::status::rows_inside_limits;
+use crate::snapshot_sync::status::agent_status_requests;
 use crate::snapshots::PerSource;
 use serde_json::Value;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -34,12 +34,12 @@ struct RefusedStatus {
     until: Instant,
 }
 
-/// The rows the server would get and the device `binding` they are sent with,
+/// The rows the server would get and the device they are sent with,
 /// without what moves on every read: times, meters, credit amounts, context
 /// counts and the numbers in a diagnostic's text. Anything else is a change.
 /// A new field that moves on every read ends the wait early, which only sends
 /// again with the next pass.
-pub(super) fn content(binding: impl Hash, rows: &[AgentStatusSnapshot]) -> u64 {
+pub(super) fn content(binding: impl Hash, machine_id: &str, rows: &[AgentStatusSnapshot]) -> u64 {
     fn visit(name: &str, value: &Value, meters: bool, hasher: &mut DefaultHasher) {
         match value {
             Value::Number(_) if meters => "meter".hash(hasher),
@@ -77,8 +77,9 @@ pub(super) fn content(binding: impl Hash, rows: &[AgentStatusSnapshot]) -> u64 {
         }
     }
     let mut hasher = DefaultHasher::new();
-    binding.hash(&mut hasher);
-    for row in rows_inside_limits(rows).0 {
+    (binding, machine_id).hash(&mut hasher);
+    let (requests, _) = agent_status_requests(machine_id, rows);
+    for row in requests.into_iter().flatten() {
         let row = serde_json::to_value(row).unwrap_or_default();
         "row".hash(&mut hasher);
         for (name, value) in row.as_object().into_iter().flatten() {
@@ -196,7 +197,7 @@ mod tests {
     #[test]
     fn only_what_moves_on_every_read_is_the_same_content() {
         let first = row(0, &["week"]);
-        let same = content("binding", std::slice::from_ref(&first));
+        let same = content("binding", "machine", std::slice::from_ref(&first));
         let mut withheld = first.clone();
         withheld.source = ottto_protocol::SourceKind::ClaudeCode;
         let mut account = super::super::super::tests::test_agent_account("account", "organization");
@@ -204,8 +205,14 @@ mod tests {
             Some(ottto_protocol::ClaudeQuotaAccessState::ReconnectRequired);
         withheld.account = Some(account);
         assert!(withheld.is_unproved_claude_degraded_identity());
-        for rows in [vec![row(5, &["week"])], vec![first.clone(), withheld]] {
-            assert_eq!(content("binding", &rows), same);
+        let mut too_large = first.clone();
+        too_large.diagnostics[0].message = "a".repeat(1 << 20);
+        for rows in [
+            vec![row(5, &["week"])],
+            vec![first.clone(), withheld],
+            vec![first.clone(), too_large],
+        ] {
+            assert_eq!(content("binding", "machine", &rows), same);
         }
         let credit = |remaining: &str| {
             let mut row = first.clone();
@@ -214,7 +221,7 @@ mod tests {
                 remaining: ottto_protocol::CreditAmount::from_decimal(remaining),
                 ..Default::default()
             }];
-            content("binding", &[row])
+            content("binding", "machine", &[row])
         };
         assert_ne!(credit("5"), same, "the balance leaves this Mac");
         assert_eq!(credit("5"), credit("4.25"));
@@ -222,7 +229,7 @@ mod tests {
         let changed = |change: &dyn Fn(&mut AgentStatusSnapshot)| {
             let mut row = first.clone();
             change(&mut row);
-            content("binding", &[row])
+            content("binding", "machine", &[row])
         };
         let model = |name: &str, compact: u64| {
             changed(&|row| {
@@ -257,9 +264,10 @@ mod tests {
         };
         let all = [
             same,
-            content("another binding", std::slice::from_ref(&first)),
-            content("binding", &[row(0, &["week", "day"])]),
-            content("binding", &[row(0, &["day"])]),
+            content("another binding", "machine", std::slice::from_ref(&first)),
+            content("binding", "another machine", std::slice::from_ref(&first)),
+            content("binding", "machine", &[row(0, &["week", "day"])]),
+            content("binding", "machine", &[row(0, &["day"])]),
             model("model-1", 1),
             model("model-2", 1),
             model("model-2", 2),

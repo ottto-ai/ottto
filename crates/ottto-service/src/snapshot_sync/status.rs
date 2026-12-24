@@ -701,8 +701,7 @@ pub(crate) fn backend_agent_status_rows(
     rows
 }
 
-/// [`backend_agent_status_rows`] with its cuts, for a caller that does not send.
-pub(super) fn rows_inside_limits(
+fn rows_inside_limits(
     snapshots: &[AgentStatusSnapshot],
 ) -> (Vec<AgentStatusSnapshot>, Vec<limits::StatusCut>) {
     let mut rows = snapshots
@@ -719,6 +718,17 @@ pub(super) fn rows_inside_limits(
     (rows, cuts)
 }
 
+/// The requests that carry an app's rows, and everything left out of them.
+pub(super) fn agent_status_requests(
+    machine_id: &str,
+    snapshots: &[AgentStatusSnapshot],
+) -> (Vec<Vec<AgentStatusSnapshot>>, Vec<limits::StatusCut>) {
+    let (rows, mut cuts) = rows_inside_limits(snapshots);
+    let (requests, too_large) = limits::split_into_requests(machine_id, rows);
+    cuts.extend(too_large);
+    (requests, cuts)
+}
+
 pub(super) fn upload_agent_status(
     client: &SnapshotApiClient,
     relay_token: &str,
@@ -732,10 +742,9 @@ pub(super) fn upload_agent_status(
     else {
         return Ok(0);
     };
-    let (requests, left_out) =
-        limits::split_into_requests(machine_id, backend_agent_status_rows(snapshots));
-    for row in left_out {
-        eprintln!("{row}");
+    let (requests, cuts) = agent_status_requests(machine_id, snapshots);
+    for cut in cuts {
+        eprintln!("{cut}");
     }
     // The server stores each row by itself, so rows past one request can follow
     // in the next. A failure ends the round; the next one sends every row again.

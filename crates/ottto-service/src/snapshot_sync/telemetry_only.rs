@@ -894,7 +894,7 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
             continue;
         }
         let binding = client.relay_auth_binding(&device, &device_secret, source);
-        let content = status_refusal_wait::content((binding, &machine_id), &source_snapshots);
+        let content = status_refusal_wait::content(binding, &machine_id, &source_snapshots);
         if status_refusal_wait::waits(source, content) {
             failures.push((source.api_slug(), StatusUploadFailure::SameContentRefused));
             continue;
