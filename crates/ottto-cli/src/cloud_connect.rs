@@ -479,6 +479,14 @@ fn daemon_unavailable_because(error: &CliError) -> Failure {
     failure
 }
 
+fn service_outdated() -> Failure {
+    Failure::new(
+        "service_outdated",
+        "Update the Ottto app or connect on the web.",
+        "use_web",
+    )
+}
+
 fn daemon_failure(error: CliError) -> Failure {
     let code = match error.code {
         CliErrorCode::InvalidRequest
@@ -487,11 +495,7 @@ fn daemon_failure(error: CliError) -> Failure {
                 .contains("unsupported local control protocol_version")
                 || error.message.contains("unknown variant `cloud_connect_") =>
         {
-            return Failure::new(
-                "service_outdated",
-                "Update the Ottto app or connect on the web.",
-                "use_web",
-            );
+            return service_outdated();
         }
         CliErrorCode::InvalidRequest if error.message.contains("connected to Ottto") => {
             return Failure::new("not_paired", "Pair this Mac with Ottto first.", "pair_mac");
@@ -1863,7 +1867,30 @@ mod tests {
             let (sent, _) = budgeted(&invocation, deadline, &|_| command.clone()).unwrap();
             assert_eq!(serde_json::to_vec(&sent).unwrap(), wire.as_bytes());
         }
-        assert_eq!(expected_local_control_protocol_version(&features(0)), 15);
+    }
+
+    /// Feature status must cross an update in either direction.
+    #[test]
+    fn cloud_status_matches_version_15() {
+        let invocation = cloud_invocation(absent_socket("status-wire"));
+        for source in ["bedrock", "vertex"] {
+            let wire = format!(
+                r#"{{"request_id":"req_cloud_budget","protocol_version":15,"command":"cloud_status","source":"{source}"}}"#
+            );
+            let received: LocalControlRequest = serde_json::from_str(&wire).unwrap();
+            ottto_protocol::validate_local_control_protocol_version(
+                received.protocol_version,
+                &received.command,
+            )
+            .unwrap();
+            let (sent, _) = budgeted(&invocation, Instant::now() + COMMAND_BUDGET, &|_| {
+                Command::CloudStatus {
+                    source: Some(source.into()),
+                }
+            })
+            .unwrap();
+            assert_eq!(serde_json::to_vec(&sent).unwrap(), wire.as_bytes());
+        }
     }
 
     fn status(timeout_ms: u64) -> Command {

@@ -59,6 +59,13 @@ Remove by hand after verifying the resources belong to this setup.
 esac
 "#;
 
+pub(in crate::cloud_connect::gcp::runner) fn assert_setup_allowed() {
+    assert!(
+        std::env::var_os("OTTTO_VERTEX_NO_SETUP").is_none(),
+        "unexpected tool lookup or work directory"
+    );
+}
+
 fn serve(listener: UnixListener, home: PathBuf, case: String) {
     let mut events = OpenOptions::new()
         .append(true)
@@ -76,6 +83,10 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
         let name = request["command"].as_str().unwrap();
         writeln!(events, "{name}").unwrap();
         let version = match name {
+            "cloud_status" => {
+                assert_eq!(request["source"], "vertex");
+                15
+            }
             "cloud_connect_status" | "cloud_connect_cancel" => 29,
             _ => 30,
         };
@@ -96,20 +107,37 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
             _ if case.ends_with("-failed") => json!({"cloud_error":{
                 "code":"server_unavailable","message":"Try again.","next_action":"run_again"
             }}),
+            "cloud_status" if case == "no-answer" => continue,
+            "cloud_status" if case == "legacy-server" => {
+                json!({"signer":"available","approval_kinds":[]})
+            }
+            "cloud_status" if case.ends_with("service29") => json!({"signer":"available",
+                "agent_connect":{"enabled":true,"keys":{"device":true},"approval_methods":["mac"]}}),
             "cloud_status" => {
                 let kinds = if ensured && case != "old" {
                     vec!["gcp_billing_export"]
                 } else {
                     vec![]
                 };
-                json!({"signer":"available","agent_connect":{"enabled":true,"keys":{"device":true},
+                json!({"signer":"available","agent_connect":{"enabled":!case.ends_with("off"),"keys":{"device":true},
                     "approval_methods":["mac"]},"approval_kinds":kinds})
             }
             "cloud_connect_ensure" => {
                 ensured = true;
-                json!({"source":"vertex","attempt_id":ID,"state":"cli_pending","input_revision":1,
+                let state = if case == "repeat-approval" {
+                    "cli_approval"
+                } else {
+                    "cli_pending"
+                };
+                let hash = if case.starts_with("repeat-") {
+                    assert_eq!(request["body"]["client_request_id"], "retry");
+                    "changed"
+                } else {
+                    GCP_SCRIPT_PIN.1
+                };
+                json!({"source":"vertex","attempt_id":ID,"state":state,"input_revision":1,
                     "approval_methods":["mac"],"plan":[],"gcp":{"setup_code":CODE,
-                    "script":{"version":GCP_SCRIPT_PIN.0,"sha256":GCP_SCRIPT_PIN.1}}})
+                    "script":{"version":GCP_SCRIPT_PIN.0,"sha256":hash}}})
             }
             "cloud_connect_status" => json!({"source":"vertex","attempt_id":ID,
                 "state":if case.starts_with("poll") {"cli_approval"} else {"cli_pending"},"input_revision":1}),
@@ -127,9 +155,9 @@ fn serve(listener: UnixListener, home: PathBuf, case: String) {
                     "location":"EU","view":"my-test.ottto_ai_billing_eu.vertex_rows_abcdefgh","metrics_projects":[]}}),
             _ => panic!("unexpected command {name}"),
         };
-        let error = (case == "service29").then(|| ottto_protocol::CliError {
+        let error = (case == "unpaired").then(|| ottto_protocol::CliError {
             code: ottto_protocol::CliErrorCode::InvalidRequest,
-            message: "unsupported local control protocol_version 30; expected 15".into(),
+            message: "ottto cloud requires this Mac to be connected to Ottto".into(),
             retryable: false,
             details: Default::default(),
         });
@@ -162,7 +190,10 @@ fn invoke(case: &str) {
             _ => "600",
         };
         args.extend(["connect", "--source", "vertex", "--timeout", timeout]);
-        if matches!(case, "poll" | "poll-refused" | "pending") {
+        if case.starts_with("repeat-") {
+            args.extend(["--request-id", "retry"]);
+        }
+        if case.starts_with("resume-") || matches!(case, "poll" | "poll-refused" | "pending") {
             args.extend([
                 "--attempt",
                 ID,
@@ -189,12 +220,18 @@ fn invoke(case: &str) {
 
 fn exercise(case: &str, expected: &[&str]) -> String {
     let home = Work::new().unwrap();
-    for tool in ["gcloud", "jq"] {
-        let mut file = home.file(tool).unwrap();
-        file.write_all(b"#!/bin/sh\necho test@example.com\n")
-            .unwrap();
-        file.set_permissions(fs::Permissions::from_mode(0o700))
-            .unwrap();
+    let passive = !expected.contains(&"discover") && !expected.contains(&"undo");
+    let support = home.0.join("Library/Application Support/Ottto");
+    fs::create_dir_all(&support).unwrap();
+    fs::write(support.join("existing"), b"previous release").unwrap();
+    if !passive {
+        for tool in ["gcloud", "jq"] {
+            let mut file = home.file(tool).unwrap();
+            file.write_all(b"#!/bin/sh\necho test@example.com\n")
+                .unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
     }
     drop(home.file("events").unwrap());
     fs::write(home.0.join("case"), case).unwrap();
@@ -203,12 +240,17 @@ fn exercise(case: &str, expected: &[&str]) -> String {
     let dir = home.0.clone();
     let name = case.to_owned();
     let server = std::thread::spawn(move || serve(listener, dir, name));
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    if passive && case != "resume-missing" {
+        child.env("OTTTO_VERTEX_NO_SETUP", "1");
+    }
+    let output = child
         .args([
             "--exact",
             std::thread::current().name().unwrap(),
             "--nocapture",
         ])
+        .env("HOME", &home.0)
         .env(HOME, &home.0)
         .env(CASE, case)
         .output()
@@ -216,6 +258,14 @@ fn exercise(case: &str, expected: &[&str]) -> String {
     drop(UnixStream::connect(path).unwrap());
     server.join().unwrap();
     assert!(output.status.success(), "{case}: {output:?}");
+    if passive {
+        assert_eq!(fs::read_dir(&support).unwrap().count(), 1, "{case}");
+        assert_eq!(
+            fs::read(support.join("existing")).unwrap(),
+            b"previous release"
+        );
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 4, "{case}");
+    }
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("1 passed"), "{stdout}");
     let events = fs::read_to_string(home.0.join("events")).unwrap();
@@ -233,6 +283,60 @@ fn payload(output: &str) -> Value {
         .next()
         .unwrap()
         .unwrap()
+}
+
+/// [regress] A refused setup ends with a single passive feature read.
+#[test]
+fn vertex_off_stops_before_local_setup() {
+    if let Ok(case) = std::env::var(CASE) {
+        invoke(&case);
+        return;
+    }
+    for (case, code) in [
+        ("off", "source_web_only"),
+        ("legacy-server", "server_unsupported"),
+        ("no-answer", "daemon_unavailable"),
+        ("unpaired", "not_paired"),
+        ("service29", "service_outdated"),
+    ] {
+        let failed = payload(&exercise(case, &["cloud_status"]));
+        assert_eq!(failed["code"], code, "{case}: {failed}");
+        assert!(failed["cleanup"].is_null());
+    }
+}
+
+/// [regress] A targeted resume or a replayed ensure may already have made grants.
+#[test]
+fn vertex_resume_preserves_settlement() {
+    if let Ok(case) = std::env::var(CASE) {
+        invoke(&case);
+        return;
+    }
+    let status = &["cloud_status"][..];
+    let ensured = &["cloud_status", "discover", "cloud_connect_ensure"][..];
+    for (case, code, events) in [
+        ("resume-off", "source_web_only", status),
+        ("resume-service29", "service_outdated", status),
+        (
+            "resume-missing",
+            "local_tools_missing",
+            &["cloud_status", "cloud_connect_status"],
+        ),
+        ("repeat-pending", "gcp_script_unverified", ensured),
+        ("repeat-approval", "gcp_script_unverified", ensured),
+    ] {
+        let failed = payload(&exercise(case, events));
+        assert_eq!(failed["code"], code, "{case}: {failed}");
+        assert!(failed["message"]
+            .as_str()
+            .unwrap()
+            .contains("Google access may already exist."));
+        assert_eq!(failed["cleanup"]["verified"], false);
+        assert_eq!(
+            failed["cleanup"]["settle_argv"],
+            json!(["ottto", "cloud", "cancel", "--attempt", ID, "--json"])
+        );
+    }
 }
 
 /// [regress] Exercise the actual connect and cancel arms, including human and
@@ -284,8 +388,6 @@ fn vertex_command_flow() {
         .contains("Google access may already exist."));
     assert_eq!(refused["cleanup"]["verified"], false);
 
-    let outdated = payload(&exercise("service29", &["cloud_status"]));
-    assert_eq!(outdated["code"], "service_outdated");
     let old = payload(&exercise(
         "old",
         &[

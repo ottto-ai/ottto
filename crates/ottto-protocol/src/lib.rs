@@ -2958,12 +2958,7 @@ pub fn expected_local_control_protocol_version(command: &LocalControlCommand) ->
         | LocalControlCommand::SessionLaunchRecentFolders { .. }
         | LocalControlCommand::AccountNicknames
         | LocalControlCommand::AccountNicknameSet { .. } => SESSION_LAUNCH_CONTROL_PROTOCOL_VERSION,
-        // Vertex status carries the local signer's approval capability. Check the
-        // version before discovery so an old service cannot start a new setup.
-        LocalControlCommand::CloudStatus {
-            source: Some(source),
-        }
-        | LocalControlCommand::CloudConnectEnsure {
+        LocalControlCommand::CloudConnectEnsure {
             body: CloudConnectEnsure { source, .. },
             ..
         } if source == "vertex" => VERTEX_CONTROL_PROTOCOL_VERSION,

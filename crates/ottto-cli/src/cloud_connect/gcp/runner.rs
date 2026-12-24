@@ -154,6 +154,8 @@ impl Drop for Work {
 
 impl Work {
     pub(super) fn new() -> Result<Self, Failure> {
+        #[cfg(test)]
+        tests::flow::assert_setup_allowed();
         let dir =
             Path::new("/tmp").join(format!("ottto-{}", crate::cloud_connect::new_request_id()?));
         fs::DirBuilder::new()
@@ -196,7 +198,11 @@ impl Runner {
     pub(super) fn new(human: bool) -> Result<Self, Failure> {
         #[cfg(test)]
         if let Some(home) = std::env::var_os(tests::flow::HOME) {
+            tests::flow::assert_setup_allowed();
             let home = PathBuf::from(home);
+            if !home.join("gcloud").exists() {
+                return Err(missing());
+            }
             return Ok(Self {
                 path: format!("{}:{SYSTEM}", home.display()),
                 user: LaunchUser {

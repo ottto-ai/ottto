@@ -41,6 +41,9 @@ fn status(
         source: Some("vertex".into()),
     })?;
     result.web_url = web_url(&status);
+    if status.get("approval_kinds").is_none() {
+        return Err(super::service_outdated());
+    }
     if status["agent_connect"]["enabled"] == false {
         return Err(Failure::new(
             "source_web_only",
@@ -249,7 +252,7 @@ pub(super) fn connect(
     deadline: Instant,
     result: &mut ResultState,
 ) -> Result<(), Failure> {
-    let mut may_exist = false;
+    let mut may_exist = args.attempt.is_some();
     set_up(invocation, args, deadline, result, &mut may_exist).map_err(|mut error| {
         if may_exist {
             if result.cleanup.is_none() {
@@ -280,7 +283,6 @@ fn set_up(
     progress(invocation, "checking_ottto", json!({}));
     let features = status(invocation, deadline, result)?;
     let human = invocation.output_mode == OutputMode::Human;
-    let runner = Runner::new(human)?;
     // The signed ensure wakes the app. Check its live hello only before apply.
     require_mac(&features["agent_connect"])?;
     let request_id = match &args.request_id {
@@ -297,7 +299,6 @@ fn set_up(
             )
         })?;
         result.target = Some(summary(&expect.target)?);
-        *may_exist = true;
         let current = call(invocation, deadline, |timeout_ms| {
             Command::CloudConnectStatus {
                 attempt_id: Some(id.clone()),
@@ -314,18 +315,13 @@ fn set_up(
                 Some("saved" | "cli_ready" | "cli_approval")
             )
         {
-            return poll(
-                invocation,
-                deadline,
-                result,
-                current,
-                id,
-                &Expect::Gcp(expect),
-            );
+            let expect = Expect::Gcp(expect);
+            return poll(invocation, deadline, result, current, id, &expect);
         }
         check_setup_timeout(args.timeout)?;
     }
 
+    let runner = Runner::new(human)?;
     let (target, account) = discover(&runner, args, deadline, result)?;
     args.table = Some(target.export_table.clone());
     result.target = Some(summary(&target)?);
@@ -369,6 +365,8 @@ fn set_up(
         return Err(invalid_server());
     }
     result.attempt_id = Some(id.clone());
+    // A replay can return an attempt whose previous apply stopped before submit.
+    *may_exist |= args.request_id.is_some() || attempt["state"] != "cli_pending";
     if attempt["state"] == "saved" {
         return Ok(());
     }
@@ -441,14 +439,8 @@ fn set_up(
         {
             drop(lock);
             *may_exist = true;
-            return poll(
-                invocation,
-                deadline,
-                result,
-                current,
-                &id,
-                &Expect::Gcp(expect),
-            );
+            let expect = Expect::Gcp(expect);
+            return poll(invocation, deadline, result, current, &id, &expect);
         }
         if deadline.saturating_duration_since(Instant::now()) < APPLY_BUDGET {
             return Err(Failure::new(
@@ -489,16 +481,8 @@ fn set_up(
         })?;
         progress(invocation, "submitted", json!({"attempt_id":id}));
     }
-    // An attempt past setup already has Google resources, also when another run made them.
-    *may_exist = true;
-    poll(
-        invocation,
-        deadline,
-        result,
-        attempt,
-        &id,
-        &Expect::Gcp(expect),
-    )
+    let expect = Expect::Gcp(expect);
+    poll(invocation, deadline, result, attempt, &id, &expect)
 }
 
 #[derive(Deserialize)]
@@ -819,29 +803,5 @@ mod tests {
         attempt["ended_attempt_cleanup"]["attempt_id"] =
             json!("55555555-5555-4555-8555-555555555555");
         assert!(cleanup(&attempt, Reply::Settled, OutputMode::Json).is_none());
-    }
-
-    /// [behaviour] Old services fail the preflight before any Google work.
-    #[test]
-    fn old_service() {
-        let command = Command::CloudStatus {
-            source: Some("vertex".into()),
-        };
-        assert_eq!(
-            ottto_protocol::expected_local_control_protocol_version(&command),
-            30
-        );
-        let message =
-            ottto_protocol::validate_local_control_protocol_version(29, &command).unwrap_err();
-        let error = super::super::daemon_failure(ottto_protocol::CliError {
-            code: ottto_protocol::CliErrorCode::InvalidRequest,
-            message,
-            retryable: false,
-            details: Default::default(),
-        });
-        assert_eq!(
-            (error.code.as_str(), error.next_action.as_str()),
-            ("service_outdated", "use_web")
-        );
     }
 }
