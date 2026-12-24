@@ -236,7 +236,7 @@ fn a_failed_status_round_names_each_apps_cause() {
             .cloned()
             .map(test_agent_status)
             .collect::<Vec<_>>();
-        let text = safe_error(&upload_agent_status_snapshots(&snapshots).unwrap_err());
+        let text = safe_error(&upload_status_now(&snapshots).unwrap_err());
         let mut parts = text.split("; ").map(str::to_string).collect::<Vec<_>>();
         assert_eq!(parts.remove(0), "agent status upload failed");
         parts.sort();

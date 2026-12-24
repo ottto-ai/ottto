@@ -403,9 +403,9 @@ pub(super) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass
 /// window row name (`names::command_name`), from one shell pass.
 pub(super) fn claude_bash_named(ctx: &LineCtx, input: &Value) -> (CallClass, Option<Box<str>>) {
     let script = input.get("command").and_then(Value::as_str);
-    let (segments, names) = classify_and_name(script.unwrap_or(""), ctx.cwd);
+    let (segments, shown) = classify_and_name(script.unwrap_or(""), ctx.cwd);
     let class = CallClass::from_shares(ToolKey::new("Bash"), shell_shares(&segments));
-    let name = script.map(|_| super::names::every_command(names));
+    let name = script.map(|_| super::names::one_command(&shown));
     (class, name)
 }
 

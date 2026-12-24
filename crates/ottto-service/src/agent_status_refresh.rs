@@ -158,8 +158,16 @@ struct LaneState {
     stopped: bool,
     generation: u64,
     collection: Option<Arc<AgentStatusCollection>>,
+    /// The account the last collection started for
+    /// ([`crate::account_nicknames::account_epoch`]).
+    read_for: Option<u64>,
 }
 impl LaneState {
+    /// Whether the last collection is `account`'s: only then is it served
+    /// again or its upload retried.
+    fn is_for(&self, account: Option<u64>) -> bool {
+        account.is_some() && self.read_for == account
+    }
     /// Whether a caller at `now` is served the last collection instead of
     /// waiting for a pass: an automatic caller for the timer's period, a
     /// manual one for [`MANUAL_COALESCE`].
@@ -190,6 +198,9 @@ struct StatusLane {
     /// Shared by the lane's full and saved-only passes, which never overlap;
     /// only the collector locks it.
     desktop_metadata: Mutex<ClaudeDesktopMetadataCache>,
+    /// The account of this lane alone: tests run beside others that change it.
+    #[cfg(test)]
+    test_account: std::sync::atomic::AtomicU64,
 }
 impl StatusLane {
     fn new() -> Self {
@@ -199,6 +210,18 @@ impl StatusLane {
             state: Mutex::new(LaneState::default()),
             changed: Condvar::new(),
             desktop_metadata: Mutex::default(),
+            #[cfg(test)]
+            test_account: Default::default(),
+        }
+    }
+    fn account(&self) -> Option<u64> {
+        #[cfg(test)]
+        {
+            Some(self.test_account.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        #[cfg(not(test))]
+        {
+            crate::account_nicknames::account_epoch()
         }
     }
     fn for_source(source: &SourceKind) -> Self {
@@ -359,19 +382,22 @@ impl StatusLane {
                 "agent status acquisition failed".into(),
             ));
         }
-        if state.serves_cached(now, manual) {
+        let account = self.account();
+        if state.is_for(account) && state.serves_cached(now, manual) {
             if let Some(collection) = &state.collection {
                 return Ok(collection.clone());
             }
         }
-        let generation = state.generation;
         // Concurrent callers share the in-flight collection. No new thread,
-        // unbounded request queue or independent uploader is created.
-        if !state.collecting {
+        // unbounded request queue or independent uploader is created. One that
+        // started for another account is not shared: wait for the next.
+        let shared = state.collecting && state.read_for == account;
+        let wanted = state.generation + if state.collecting && !shared { 2 } else { 1 };
+        if !shared {
             state.manual = true;
             self.changed.notify_all();
         }
-        while !state.stopped && state.generation == generation {
+        while !state.stopped && state.generation < wanted {
             state = self
                 .changed
                 .wait(state)
@@ -422,7 +448,9 @@ impl StatusLane {
             // Transport retries reuse the exact collected body until the next
             // normal acquisition. A lost response cannot multiply provider
             // reads or change observed_at/captured_at on the retried body.
-            let reuse = !state.collection_failed
+            let account = self.account();
+            let reuse = state.is_for(account)
+                && !state.collection_failed
                 && !state.manual
                 && !state.schedule.pending
                 && state.schedule.retry_not_before != Duration::ZERO
@@ -438,6 +466,9 @@ impl StatusLane {
             state.manual = false;
             state.running = true;
             state.collecting = reused.is_none();
+            if reused.is_none() {
+                state.read_for = account;
+            }
             let first_pass = !app_only && !state.startup_pass_ran;
             state.startup_pass_ran |= first_pass;
             if app_only {
@@ -615,6 +646,9 @@ fn run(lane: Arc<StatusLane>, source: SourceKind, daemon: LocalDaemon) {
         // quota schedule included. Manual diagnostics retain their old behavior.
         let enabled = crate::snapshot_sync::agent_status_source_enabled(&source);
         let began = Instant::now();
+        // Taken before the lane's own look, so a change between the two sends
+        // nothing.
+        let account = crate::account_nicknames::account_epoch();
         lane.pass(lane.origin.elapsed(), enabled,
             || {
                 let captured = OffsetDateTime::now_utc();
@@ -629,7 +663,7 @@ fn run(lane: Arc<StatusLane>, source: SourceKind, daemon: LocalDaemon) {
                 if !enabled {
                     return true;
                 }
-                let result = crate::snapshot_sync::upload_agent_status_snapshots(&collection.snapshots);
+                let result = crate::snapshot_sync::upload_agent_status_snapshots(&collection.snapshots, account);
                 let (outcome, keeps_time) = crate::snapshot_sync::status_round_outcome(&result);
                 eprintln!("agent status refresh: source={source:?} outcome={outcome} duration_ms={} snapshots={}",
                     began.elapsed().as_millis(), collection.snapshots.len());
@@ -736,14 +770,17 @@ pub(crate) fn collection(
 }
 /// The setup scan's status row for `source`: the row the upload selected for
 /// the default login in the lane's collection (warm, shared in flight, or one
-/// pass of the existing owner), redacted for the backend. An acquisition error
-/// or no selected row omits it; cached data keeps its own timestamps.
+/// pass of the existing owner), redacted for the backend. An acquisition error,
+/// no selected row or an account change during the read omits it; cached data
+/// keeps its own timestamps.
 pub(crate) fn setup_snapshot(
     source: &SourceKind,
     captured_at: String,
     expires_at: String,
 ) -> Option<ottto_protocol::AgentStatusSnapshot> {
+    let account = crate::account_nicknames::account_epoch()?;
     setup_snapshot_of(collection(source, captured_at, expires_at, false))
+        .filter(|_| crate::account_nicknames::account_epoch() == Some(account))
 }
 
 fn setup_snapshot_of(
@@ -1738,6 +1775,78 @@ mod tests {
         assert_eq!(lane.state.lock().unwrap().generation, 1);
         assert!(pass(&lane, 300, 307, true));
         assert_eq!(lane.state.lock().unwrap().generation, 2);
+    }
+    /// [behaviour] A retry and the setup scan use the last reading only for the
+    /// account it was read for; for another one the lane reads again.
+    #[test]
+    fn a_reading_is_used_only_for_the_account_it_was_read_for() {
+        let lane = StatusLane::new();
+        assert!(pass(&lane, 0, 15, false));
+        assert!(setup_snapshot_of(lane.collection_at(seconds(16), false)).is_some());
+        let first = lane.state.lock().unwrap().collection.clone().unwrap();
+        lane.test_account
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(!lane.state.lock().unwrap().is_for(lane.account()));
+        assert!(pass(&lane, 75, 80, true));
+        let state = lane.state.lock().unwrap();
+        assert_eq!(state.generation, 2);
+        assert!(!Arc::ptr_eq(state.collection.as_ref().unwrap(), &first));
+        assert!(state.is_for(lane.account()));
+    }
+    /// [behaviour] A scan that comes after an account change does not get the
+    /// warm reading: it waits for the next one.
+    #[test]
+    fn a_scan_after_a_change_does_not_get_the_warm_reading() {
+        let lane = Arc::new(StatusLane::new());
+        assert!(pass(&lane, 0, 5, true));
+        let first = lane.collection_at(seconds(6), false).unwrap();
+        lane.test_account
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let requester = lane.clone();
+        let scan = std::thread::spawn(move || requester.collection_at(seconds(6), false).unwrap());
+        let state = lane.state.lock().unwrap();
+        let (state, timeout) = lane
+            .changed
+            .wait_timeout_while(state, seconds(2), |state| !state.manual)
+            .unwrap();
+        assert!(!timeout.timed_out());
+        drop(state);
+        assert!(pass(&lane, 7, 8, true));
+        assert!(!Arc::ptr_eq(&scan.join().unwrap(), &first));
+    }
+    /// [behaviour] A caller that comes after an account change waits for a
+    /// reading that starts after it.
+    #[test]
+    fn a_caller_after_a_change_does_not_share_the_reading_in_flight() {
+        let lane = Arc::new(StatusLane::new());
+        let caller = std::cell::RefCell::new(None);
+        assert!(lane.pass(
+            Duration::ZERO,
+            true,
+            || {
+                lane.test_account
+                    .store(1, std::sync::atomic::Ordering::SeqCst);
+                let requester = lane.clone();
+                *caller.borrow_mut() = Some(std::thread::spawn(move || {
+                    requester.collection_at(seconds(1), false).unwrap()
+                }));
+                let state = lane.state.lock().unwrap();
+                let (state, timeout) = lane
+                    .changed
+                    .wait_timeout_while(state, seconds(2), |state| !state.manual)
+                    .unwrap();
+                assert!(!timeout.timed_out());
+                drop(state);
+                specimen(SourceKind::Codex)
+            },
+            |_| true,
+            || seconds(2),
+        ));
+        let first = lane.state.lock().unwrap().collection.clone().unwrap();
+        assert!(pass(&lane, 3, 4, true));
+        let served = caller.into_inner().unwrap().join().unwrap();
+        assert!(!Arc::ptr_eq(&served, &first));
+        assert!(lane.state.lock().unwrap().is_for(Some(1)));
     }
     /// [behaviour] Claude's automatic passes acquire only while the source is
     /// granted and not paused: a pause or a missing grant reads no provider

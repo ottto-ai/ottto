@@ -470,6 +470,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let producer = items
                 .iter()
                 .position(|i| matches!(i, SavedItem::Mcp { image: true, .. }));
+            // Split over the inner items (a code cell's commands, add-on
+            // calls and searches), else the call's own shares; an add-on
+            // call inside a cell counts under its own tool.
+            let cells = kinds::codex_cell(&class, &inner, tokens);
             if let Some(w) = out.counter(state, copied) {
                 let (hidden, whole, weight, within) = inspect_output(payload.output, &items, chars);
                 let lengths = kinds::codex_item_tokens(&inner, tokens);
@@ -553,11 +557,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 shares[0].1 = shares[0].1.saturating_add(images.tokens);
                 shares[0].2 = shares[0].2.saturating_add(images.tokens);
                 w.tool_result_weighted(None, shares, status, hidden, whole, images.count);
+                // The parts of one output are merged by file: names need them all.
+                let labels = labels && items.iter().all(SavedItem::labels);
+                out.files_read(w, &cells, labels);
             }
-            // Split over the inner items (a code cell's commands, add-on
-            // calls and searches), else the call's own shares; an add-on
-            // call inside a cell counts under its own tool.
-            let cells = kinds::codex_cell(&class, &inner, tokens);
             let class = producer
                 .or((inner.len() == 1).then_some(0))
                 .and_then(|i| match inner[i] {

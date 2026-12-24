@@ -106,17 +106,26 @@ impl UploadTarget<'_> {
     /// destination of its own. Nothing saved beside the receipt is trusted to
     /// say otherwise.
     pub(super) fn start_lost(&self, receipt: Option<&UploadAck>) -> bool {
-        let from_a_start = |ack: &UploadAck| {
-            let rest = ack.destination.strip_prefix(self.destination);
-            rest.is_some_and(|rest| rest.starts_with("|from "))
-        };
-        self.start.is_none() && receipt.is_some_and(from_a_start)
+        start_lost(self.start, self.destination, receipt)
     }
 
     /// Whether this upload replaces its file rows with withheld totals.
     fn sends_files_withheld(&self) -> bool {
         self.names_withheld && !self.policy.names()
     }
+}
+
+/// [`UploadTarget::start_lost`], for the session days of the same folder.
+pub(super) fn start_lost(
+    start: Option<Day>,
+    destination: &str,
+    receipt: Option<&UploadAck>,
+) -> bool {
+    let from_a_start = |ack: &UploadAck| {
+        let rest = ack.destination.strip_prefix(destination);
+        rest.is_some_and(|rest| rest.starts_with("|from "))
+    };
+    start.is_none() && receipt.is_some_and(from_a_start)
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

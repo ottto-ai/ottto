@@ -1162,9 +1162,11 @@ fn process_scope(
             if !checkpoint.parse.counts.is_empty() {
                 let (receipts, _) =
                     ack.get_or_insert_with(|| window_upload::receipts(run, source, scope_id));
-                index
-                    .gate
-                    .clear(&mut checkpoint.parse.counts, receipts, caught_up);
+                let counts = &mut checkpoint.parse.counts;
+                let unsent = index.gate.clear(counts, receipts, caught_up);
+                if unsent > 0 {
+                    stats.count("days_dropped_unsent", unsent);
+                }
             }
             let can_settle = || {
                 if pin.restart_at_end || failed_reads.contains(key) {

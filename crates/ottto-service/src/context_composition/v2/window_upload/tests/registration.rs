@@ -17,11 +17,14 @@ fn delayed_day_keeps_legacy_receipts_and_never_serializes_a_registration_id() {
     let (index, state) = counted();
     let project = |page: Page, file: &Path, old: UploadAck| {
         let sender = Sender {
+            start: None,
+            destination: "",
             gate: &index.gate,
             build: "test",
             folders: Some(page),
         };
         let mut stage = Projections {
+            first_day: None,
             prior: old.windows,
             sequence: 12,
             bad_days: BTreeSet::new(),
