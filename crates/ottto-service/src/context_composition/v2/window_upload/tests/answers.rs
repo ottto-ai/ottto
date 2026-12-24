@@ -51,6 +51,32 @@ fn day_with_only_stale_pieces_is_final() {
     assert_eq!(e.relay.bodies.len(), 2);
 }
 
+// Nothing counts the tries of a mixed day. It ends when the server no
+// longer keeps the day, if not sooner.
+#[test]
+fn a_day_that_stays_mixed_ends_when_the_server_no_longer_keeps_it() {
+    let (mut e, _) = split_day(&["stale", "stored"]);
+    let answer = |e: &mut Example, words: [&str; 2]| {
+        for word in words {
+            e.relay
+                .replies
+                .push_back(json!({"accepted":true,"results":[word]}));
+        }
+        e.run(false)
+    };
+    assert_eq!(
+        answer(&mut e, ["stored", "stale"]).windows["stale_mixed"],
+        1
+    );
+    assert!(e.index.owed_windows.contains(SCOPE));
+
+    assert_eq!(answer(&mut e, ["expired", "expired"]).windows["expired"], 2);
+    assert!(e.ack().windows.values().next().unwrap().answered);
+    let sent = e.relay.bodies.len();
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), sent);
+}
+
 #[test]
 fn an_invalid_piece_parks_the_build_whatever_the_other_pieces_say() {
     let (e, stats) = split_day(&["stale", "stored", "invalid"]);
