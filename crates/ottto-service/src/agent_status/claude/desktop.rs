@@ -49,8 +49,6 @@ use crate::agent_status::Path;
 use crate::agent_status::PathBuf;
 use crate::agent_status::SourceKind;
 use crate::agent_status::AGENT_STATUS_UPLOAD_SNAPSHOT_MAX;
-use crate::agent_status::CLAUDE_DESKTOP_AGENT_MODE_MAX_FILES_PER_ORG;
-use crate::agent_status::CLAUDE_DESKTOP_CODE_SESSION_MAX_FILES_PER_ORG;
 use crate::agent_status::CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX;
 use crate::agent_status::CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX;
 
@@ -356,7 +354,6 @@ pub(in crate::agent_status) fn collect_claude_desktop_code_sessions(
             for file in files
                 .flatten()
                 .filter(|entry| looks_like_local_json_file(entry.path().as_path()))
-                .take(CLAUDE_DESKTOP_CODE_SESSION_MAX_FILES_PER_ORG)
             {
                 let metadata = claude_desktop_session_metadata(file.path(), previous, current);
                 let metadata_activity = metadata.as_ref().and_then(|metadata| {
@@ -440,7 +437,6 @@ pub(in crate::agent_status) fn collect_claude_desktop_agent_mode_sessions(
             for file in files
                 .flatten()
                 .filter(|entry| looks_like_local_json_file(entry.path().as_path()))
-                .take(CLAUDE_DESKTOP_AGENT_MODE_MAX_FILES_PER_ORG)
             {
                 let Some(metadata) =
                     claude_desktop_session_metadata(file.path(), previous, current)

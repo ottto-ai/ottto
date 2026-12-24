@@ -9399,6 +9399,83 @@ fn write_claude_desktop_pairs_fixture(root: &Path) {
     );
 }
 
+/// [behaviour] The newest file of a folder with 600 files is found wherever the
+/// folder lists it. It decides the current workspace, and which account owns a
+/// session whose older copy is in a small folder of another account.
+#[test]
+fn claude_desktop_scan_reads_every_session_file_of_a_full_folder() {
+    let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let (current, other) = (uuid(1), uuid(2));
+    let (full_org, small_org, other_org) = (uuid(11), uuid(12), uuid(13));
+    // Only a code session names the current workspace.
+    for (store, current_org) in [
+        ("claude-code-sessions", &full_org),
+        ("local-agent-mode-sessions", &small_org),
+    ] {
+        let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-full-folder");
+        let root = scratch_dir.to_path_buf();
+        std::fs::write(
+            root.join("config.json"),
+            format!(r#"{{"lastKnownAccountUuid":"{current}"}}"#),
+        )
+        .expect("write config");
+        let folder = |store: &str, account: &str, org: &str| {
+            let folder = root.join(store).join(account).join(org);
+            std::fs::create_dir_all(&folder).expect("create folder");
+            folder
+        };
+        let write = |path: &Path, id: &str, activity: i64| {
+            let body = format!(r#"{{"cliSessionId":"{id}","lastActivityAt":{activity}}}"#);
+            write_desktop_file(path, &body, 1_780_000_000);
+        };
+        let full = folder(store, &current, &full_org);
+        for n in 0..600 {
+            write(
+                &full.join(format!("local_{n}.json")),
+                &format!("old-{n}"),
+                100,
+            );
+        }
+        let last_listed = std::fs::read_dir(&full)
+            .expect("list folder")
+            .flatten()
+            .last()
+            .expect("a listed file")
+            .path();
+        write(&last_listed, "copied", 400);
+        let code = "claude-code-sessions";
+        let small = folder(code, &current, &small_org);
+        write(&small.join("local_a.json"), "small", 200);
+        let elsewhere = folder(code, &other, &other_org);
+        write(&elsewhere.join("local_b.json"), "copied", 300);
+
+        let scan = claude_desktop_scan_from_root(
+            &root,
+            "2026-08-12T08:00:00Z",
+            &mut ClaudeDesktopMetadataCache::default(),
+        );
+        let reading = |account: &str| {
+            scan.observations
+                .iter()
+                .find(|reading| reading.account_id.as_deref() == Some(account))
+                .map(|reading| {
+                    (
+                        reading.organization_id.clone(),
+                        reading.source_session_id.clone(),
+                    )
+                })
+        };
+        assert_eq!(
+            (reading(&current), reading(&other)),
+            (
+                Some((Some(current_org.clone()), Some("copied".to_string()))),
+                Some((Some(other_org.clone()), None)),
+            ),
+            "{store}"
+        );
+    }
+}
+
 #[test]
 fn claude_desktop_pairs_are_exact_native_uuid_folders() {
     let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-pairs");
