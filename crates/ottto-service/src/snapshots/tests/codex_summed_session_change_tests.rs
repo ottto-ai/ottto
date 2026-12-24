@@ -238,3 +238,130 @@ fn changed_summed_session_with_a_lost_file_stays_held() {
     assert!(!scan.census_complete, "the session stays held");
     assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
 }
+
+/// Codex goes on in a compressed rollout: it unpacks the file under its plain
+/// name, removes the compressed one and appends `later`.
+fn resume_compressed(path: &Path, later: &str) -> PathBuf {
+    let plain = path.with_extension("");
+    let body = zstd::stream::decode_all(fs::File::open(path).unwrap()).unwrap();
+    fs::write(&plain, [body, later.as_bytes().to_vec()].concat()).unwrap();
+    fs::remove_file(path).unwrap();
+    plain
+}
+
+/// The provider compresses a resumed rollout again.
+fn compress_again(plain: &Path) {
+    let body = fs::read(plain).unwrap();
+    let path = plain.with_extension("jsonl.zst");
+    fs::write(path, codex_rollout_carry::codex_archive_bytes(&body)).unwrap();
+    fs::remove_file(plain).unwrap();
+}
+
+/// Two walks over a session resumed after its usage was accepted. Each one
+/// completes, counts the resumed file as not fully counted, keeps the saved
+/// records and reads and sends no usage.
+fn assert_resume_is_disclosed(
+    c: &Corpus,
+    session: &StateV2ColdSession,
+    mut index: ScanIndex,
+) -> ScanIndex {
+    let files = serde_json::to_value(&index.files).unwrap();
+    let accepted = index.accepted_snapshot_fingerprints.clone();
+    for walk in 1..=2 {
+        e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+        let (next, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
+        assert!(posts.is_empty(), "walk {walk}: nothing is sent");
+        assert_eq!(consumed, 0, "walk {walk}: no usage is read");
+        assert_eq!(
+            (
+                scan.census_complete,
+                scan.unreadable_path_count,
+                scan.ownership_incomplete_file_count,
+                scan.terminal_ownership_incomplete_file_count
+            ),
+            (true, 0, 1, 1),
+            "walk {walk}"
+        );
+        assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
+        assert_eq!(next.accepted_snapshot_fingerprints, accepted);
+        index = ScanIndex::load(session.path()).unwrap();
+    }
+    index
+}
+
+/// [regress] [money] The person goes on in one file of a settled summed
+/// session. Its compressed name is gone, but the file is not lost.
+#[test]
+fn resumed_summed_session_is_disclosed_and_the_walk_completes() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (paths, session, index) = settled_reverted_session(&c);
+    resume_compressed(&paths[1], &turn(4));
+    assert_resume_is_disclosed(&c, &session, index);
+}
+
+/// [regress] [money] The person goes on in a compressed session whose saved
+/// record protects a priority tier. The walk completes while the file is
+/// plain, and the later request counts once the file is compressed again.
+#[test]
+fn resumed_priority_session_completes_and_counts_after_compression() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let path = c
+        .sessions
+        .join(format!("rollout-2026-10-07T09-00-00-{MAIN}.jsonl.zst"));
+    let mut priority: Value = serde_json::from_str(turn(2).trim_end()).unwrap();
+    priority["payload"]["service_tier"] = json!("priority");
+    let body = header(MAIN, Some("a")) + &turn(1) + &priority.to_string() + "\n";
+    fs::write(
+        &path,
+        codex_rollout_carry::codex_archive_bytes(body.as_bytes()),
+    )
+    .unwrap();
+    let (session, prior) = c.publish();
+    let (_, first, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+    assert_eq!((posts.len(), first.snapshots[0].request_count), (1, 2));
+    let index = ScanIndex::load(session.path()).unwrap();
+    assert!(
+        index.files[&local_index_key(&path)].codex_applied_tier_receipt_required,
+        "the saved record protects the tier"
+    );
+    let plain = resume_compressed(&path, &turn(3));
+    let mut index = assert_resume_is_disclosed(&c, &session, index);
+    compress_again(&plain);
+    e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+    let (_, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+    assert_eq!((posts.len(), scan.snapshots[0].request_count), (1, 3));
+    assert_eq!(
+        (scan.census_complete, scan.ownership_incomplete_file_count),
+        (true, 0)
+    );
+}
+
+/// [money] A resumed file of a summed session that is then deleted is lost:
+/// the walk stays open and the saved record stays.
+#[test]
+fn resumed_session_that_then_disappears_stays_held() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (paths, session, mut index) = settled_reverted_session(&c);
+    let files = serde_json::to_value(&index.files).unwrap();
+    let plain = resume_compressed(&paths[1], "");
+    for lost in [false, true] {
+        if lost {
+            fs::remove_file(&plain).unwrap();
+        }
+        e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+        let (next, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+        assert!(posts.is_empty(), "lost {lost}: nothing is sent");
+        assert_eq!(scan.census_complete, !lost);
+        assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
+        index = ScanIndex::load(session.path()).unwrap();
+    }
+}
