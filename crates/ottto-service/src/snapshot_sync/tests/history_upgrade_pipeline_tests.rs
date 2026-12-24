@@ -1298,15 +1298,23 @@ fn different_user_cutoff_excludes_history_without_the_gate() {
 /// ungated.
 #[test]
 fn same_user_reclaim_keeps_the_cutoff_but_gates_the_new_destination() {
-    same_user_reclaim_is_gated(true);
+    same_user_reclaim_is_gated("history-upgrade-same-user-reclaim", "full", None);
 }
 
-fn same_user_reclaim_is_gated(complete_bootstrap: bool) {
-    let fixture = HistoryFixture::new(if complete_bootstrap {
-        "history-upgrade-same-user-reclaim"
-    } else {
-        "history-upgrade-same-user-reclaim-interrupted"
-    });
+/// After "Forget installation" the Mac still has its start, but the server
+/// sees a new installation and sends the same start again. That is no move to
+/// another account: the user's own history is paced, not held.
+#[test]
+fn the_same_start_again_paces_the_new_destination() {
+    same_user_reclaim_is_gated(
+        "history-upgrade-same-start-again",
+        "from",
+        Some("2026-08-02T07:00:15Z"),
+    );
+}
+
+fn same_user_reclaim_is_gated(name: &str, policy: &str, cutoff_at: Option<&str>) {
+    let fixture = HistoryFixture::new(name);
     fixture.baseline();
     fixture.cycle(
         "2026-08-02T08:30:00Z",
@@ -1338,16 +1346,14 @@ fn same_user_reclaim_is_gated(complete_bootstrap: bool) {
         "the claim's own destination keeps the cutoff exception"
     );
     // Completion is irrelevant to the already durable claim binding.
-    if complete_bootstrap {
-        fixture.cycle(
-            "2026-08-02T09:30:00Z",
-            HistoryCycle {
-                destination: Some("history-upgrade-destination-b"),
-                bootstrapped: true,
-                ..HISTORY_CURRENT
-            },
-        );
-    }
+    fixture.cycle(
+        "2026-08-02T09:30:00Z",
+        HistoryCycle {
+            destination: Some("history-upgrade-destination-b"),
+            bootstrapped: true,
+            ..HISTORY_CURRENT
+        },
+    );
     let state = crate::backfill::load_backfill_state(&fixture.support);
     assert_eq!(
         state.backfill_cutoff_destination_namespace.as_deref(),
@@ -1356,8 +1362,8 @@ fn same_user_reclaim_is_gated(complete_bootstrap: bool) {
 
     crate::backfill::apply_claim_backfill_policy_for_destination(
         &fixture.support,
-        Some("full"),
-        None,
+        Some(policy),
+        cutoff_at,
         "user-b",
         Some("history-upgrade-destination-c"),
     )
@@ -1388,7 +1394,7 @@ fn same_user_reclaim_is_gated(complete_bootstrap: bool) {
     assert_eq!(
         reclaimed(11, HISTORY_SESSIONS.len()),
         BTreeSet::from([HISTORY_SESSIONS[0].to_string()]),
-        "and paced: the re-claim was an explicit full claim"
+        "and paced: the re-claim is no move to another account"
     );
 }
 
