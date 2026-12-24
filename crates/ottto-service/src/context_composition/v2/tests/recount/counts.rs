@@ -209,3 +209,31 @@ fn sending_a_recount_cannot_settle_an_unread_tail_or_an_unvisited_sibling() {
     }
     c.env.cleanup();
 }
+
+#[test]
+fn a_recounted_day_counts_the_first_reply_after_a_compaction_apart() {
+    let first = (OffsetDateTime::now_utc().unix_timestamp() / 86_400) as i32 + 1;
+    let mut c = Case::import_at("recount-cache-type", SOURCE, first, 1, None, |lines| {
+        let mut after = turn(lines[0]["cwd"].as_str().unwrap(), first, 5);
+        after[1]["message"]["diagnostics"] = json!({"cache_miss_reason":{
+            "type":"messages_changed", "cache_missed_input_tokens":7
+        }});
+        lines.push(
+            json!({"type":"system","subtype":"compact_boundary","uuid":"boundary",
+            "timestamp":ts(midnight(first).date(), 4)}),
+        );
+        lines.extend(after);
+    });
+    c.reset_selection();
+    c.server.skills_cache = true;
+    c.edit_checkpoint(&c.key, |cp| {
+        window_upload::tests::recount::reported_type(&mut cp.parse.counts[0]);
+    });
+    c.server.day += 3;
+    assert!(c.step().contains("reads=1 posts=1"));
+    let expected = json!([["after_compaction", 1, 7, 0]]);
+    let day = midnight(first).date().to_string();
+    assert_eq!(c.server.marked[0]["units"][0]["cache_changes"], expected);
+    assert_eq!(c.server.served[&day]["cache_changes"], expected);
+    c.env.cleanup();
+}

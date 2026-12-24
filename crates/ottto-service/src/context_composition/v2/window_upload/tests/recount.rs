@@ -66,3 +66,15 @@ pub(in crate::context_composition::v2) fn omit_names(r: &mut super::Record, clau
     }
     r.starts.hide_names();
 }
+
+// Model a day saved by a build without the type `after_compaction`.
+pub(in crate::context_composition::v2) fn reported_type(r: &mut super::Record) {
+    let (_, sums) = r.units.values_mut().next().unwrap();
+    let (replies, tokens, missing) = sums.after_compaction.take().unwrap();
+    sums.cache.push((
+        crate::context_counter::CacheChange::Messages,
+        replies,
+        tokens,
+        missing,
+    ));
+}
