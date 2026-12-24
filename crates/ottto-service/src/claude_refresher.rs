@@ -319,7 +319,13 @@ impl ConsentGate for SettingsConsentGate {
     ) -> Option<std::io::Result<Child>> {
         FileClaudeConfigSlotSettingsStore::default()
             .with_locked_status(|status| {
-                (status.consent == ClaudeAccountUpkeepConsentState::Granted).then(spawn)
+                (status.consent == ClaudeAccountUpkeepConsentState::Granted
+                    && crate::agent_status::account_read_held(
+                        crate::snapshots::SnapshotSource::ClaudeCode,
+                        crate::agent_status::AccountRead::Automatic,
+                    )
+                    .is_none())
+                .then(spawn)
             })
             .ok()
             .flatten()

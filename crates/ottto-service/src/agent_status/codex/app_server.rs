@@ -53,7 +53,9 @@ use crate::agent_status::CODEX_APP_SERVER_RUNS;
 #[cfg(test)]
 use crate::agent_status::CODEX_APP_SERVER_TEST_TIMEOUTS;
 use crate::agent_status::CODEX_APP_SERVER_TIMEOUT;
+use crate::agent_status::{account_read_held, AccountRead};
 use crate::agent_status::{CODEX_LOGIN_REJECTED_FAILURE_PREFIX, CODEX_NO_ACCOUNT_FAILURE_PREFIX};
+use crate::snapshots::SnapshotSource;
 
 pub(in crate::agent_status) fn collect_codex_app_server_usage_for_home(
     codex_home: &Path,
@@ -68,6 +70,9 @@ pub(in crate::agent_status) fn collect_codex_app_server_usage_for_home(
                 })
                 .map(|identity| codex_credit_binding(&identity));
             codex_credit_grants::routine_read_needs_details(binding.as_deref(), rate_limits, now)
+                // While account reads are off, a sign-in's read asks no more
+                // than the sign-in needs.
+                && account_read_held(SnapshotSource::Codex, AccountRead::ByHand).is_none()
         };
     let started = Instant::now();
     let observation =

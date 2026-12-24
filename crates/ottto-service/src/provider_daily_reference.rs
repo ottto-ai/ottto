@@ -204,6 +204,12 @@ pub fn network_disabled() -> bool {
 // Composition and supervisor
 // ---------------------------------------------------------------------------
 
+/// Daily totals are an automatic account read, held as the limits are.
+fn account_reads_allowed(support_dir: &Path) -> bool {
+    use crate::agent_status::{account_read_held_in, AccountRead};
+    account_read_held_in(support_dir, Codex, AccountRead::Automatic).is_none()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectorStartup {
     Started,
@@ -233,7 +239,9 @@ pub fn collect_composed_once(now: OffsetDateTime) -> Cycle {
         Ok(binding) => binding,
         Err(reason) => return deferred(reason),
     };
-    if !snapshot_source_on(&binding, &default_support_dir(), Codex) {
+    if !(snapshot_source_on(&binding, &default_support_dir(), Codex)
+        && account_reads_allowed(&default_support_dir()))
+    {
         return Cycle::new(CycleOutcome::Noop);
     }
     let runtime = Runtime {

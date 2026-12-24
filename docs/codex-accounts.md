@@ -271,6 +271,33 @@ switch. A client sets it with `codex_account_set_quota_refresh_consent`
 (`schema_version`, `consent`) at protocol version 27; older daemons reject that
 command.
 
+## The account reads setting
+
+The Ottto account can carry a setting that says whether Ottto may ask Anthropic
+and OpenAI about your account. The daemon receives it as `account_reads_enabled`
+with the settings answer it already requests. While the answer is off:
+
+- no `codex app-server` limit read starts, by schedule or by **Refresh limits**,
+  and no daily usage totals are requested. The one exception is the check that
+  finishes a Codex sign-in a person started; the limits it returns are saved but
+  not shown or sent;
+- saved limits stay on disk but no status shows or uploads them. The account and
+  workspace of each home stay known from the last validated reading and the login
+  file, so sessions keep counting where they did;
+- a session can start without limits. Every login and account check still
+  applies.
+
+Only an explicit "on" ends an "off": a failed request, a restart, signing out or
+an answer without the field does not. A new connection waits for its first answer
+before any account read; an answer without the field leaves reads as they were
+before the setting existed. The last answer is kept for the current connection in
+`account-reads.json`; **Forget this Mac** deletes it. An "off" reaches the daemon
+with its next settings request, normally within two minutes. A read already
+running finishes.
+
+Pausing Codex stops its automatic limit reads. **Refresh limits** still reads
+while Codex is paused, unless the setting is off.
+
 ## Product language
 
 The shared Claude Code and Codex action should be phrased as **Keep limits

@@ -25,8 +25,9 @@ const CODEX_ACCOUNTS_STATUS_READ_REUSE: Duration = Duration::from_secs(30);
 
 struct CachedCodexAccountsStatus {
     settings: ottto_protocol::CodexAccountsStatusV1,
-    /// [`crate::agent_status::saved_codex_quota_generation`] when annotated.
-    saved_quota_generation: u64,
+    /// [`crate::agent_status::saved_codex_quota_generation`] when annotated,
+    /// and whether the account reads setting was off.
+    saved_quota_generation: (u64, bool),
     annotated: ottto_protocol::CodexAccountsStatusV1,
     annotated_at: Instant,
 }
@@ -44,7 +45,10 @@ pub(in crate::control) fn load_codex_account_settings_for_status_read(
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let saved_quota_generation = crate::agent_status::saved_codex_quota_generation();
+    let saved_quota_generation = (
+        crate::agent_status::saved_codex_quota_generation(),
+        crate::agent_status::account_reads_off(),
+    );
     if let Some(cached) = cache.as_ref() {
         if status_read_reusable(
             &(&cached.settings, cached.saved_quota_generation),

@@ -2,6 +2,7 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::account_reads_off;
 use crate::agent_status::annotate_claude_accounts_status;
 use crate::agent_status::append_claude_desktop_pairs_snapshot;
 use crate::agent_status::append_registered_claude_plan_observations;
@@ -519,8 +520,12 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
             .filter(|status| claude_slot_connection_usable(status, OffsetDateTime::now_utc()))
             .count(),
     );
-    let has_actionable_custom_slot =
-        custom_slot_states.any(|status| claude_custom_slot_needs_attention(&status.state));
+    let account_reads_off = account_reads_off();
+    let has_actionable_custom_slot = custom_slot_states.any(|status| {
+        claude_custom_slot_needs_attention(&status.state)
+            && !(account_reads_off
+                && status.state == ClaudeConfigSlotCollectionStateV1::CollectionPaused)
+    });
     let default_has_full_meter_evidence = default_snapshot
         .quota_windows
         .iter()

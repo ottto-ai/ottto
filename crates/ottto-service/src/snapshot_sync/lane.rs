@@ -458,6 +458,7 @@ pub fn spawn_one_shot_local_snapshot_sync(daemon: LocalDaemon) -> Result<()> {
         .name("ottto-snapshot-sync-now".to_string())
         .stack_size(SNAPSHOT_SYNC_WORKER_STACK_BYTES)
         .spawn(move || {
+            super::status::ask_account_reads_setting_if_waiting();
             match sync_once(&home, &support_dir, &daemon, true) {
                 Ok(()) => crate::net_resilience::handle_sync_success(&daemon),
                 Err(error) => {

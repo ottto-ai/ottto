@@ -402,6 +402,7 @@ pub(super) struct ClaudeOAuthUsageOutcome {
 
 /// One source scan can now produce several Claude account snapshots while
 /// local source health remains one row per source.
+#[derive(Clone)]
 pub(crate) struct AgentStatusCollection {
     pub snapshots: Vec<AgentStatusSnapshot>,
     pub source_health_snapshot: AgentStatusSnapshot,
@@ -440,6 +441,7 @@ impl AgentStatusCollection {
 }
 
 /// Hash-only identity observed for an exact Codex transcript home.
+#[derive(Clone)]
 pub(crate) struct CodexHomeBinding {
     pub home: PathBuf,
     pub account_identifier_hash: String,

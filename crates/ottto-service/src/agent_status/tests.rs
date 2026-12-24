@@ -1,6 +1,8 @@
 use super::*;
 
 #[cfg(unix)]
+mod account_reads;
+#[cfg(unix)]
 mod claude_collection_oracle_tests;
 #[cfg(unix)]
 mod claude_default_slot_binding;

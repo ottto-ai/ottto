@@ -1131,7 +1131,14 @@ where
         && direct_slot_status.last_full_quota_read_at.is_some()
         && direct_slot_status.has_account_windows
         && direct_slot_status.has_scoped_limits;
-    let result = if full_read {
+    // While account reads are off no limits can follow: the proven login
+    // completes the connection.
+    let identity_only = direct_slot_status.state
+        == ClaudeConfigSlotCollectionStateV1::CollectionPaused
+        && observed_account_hash.is_some()
+        && observed_organization_hash.is_some()
+        && crate::agent_status::account_reads_off();
+    let result = if full_read || identity_only {
         let (Some(account_hash), Some(organization_hash)) =
             (observed_account_hash, observed_organization_hash)
         else {
@@ -1157,7 +1164,11 @@ where
             ClaudeAccountSetupOperationState::Complete,
             Some(account_hash),
             Some(organization_hash),
-            Some("Claude account identity and full quota read are complete."),
+            Some(if full_read {
+                "Claude account identity and full quota read are complete."
+            } else {
+                "Claude account identity is complete; Ottto does not read its limits."
+            }),
         )
     } else if let (Some(account_hash), Some(organization_hash)) =
         (observed_account_hash, observed_organization_hash)

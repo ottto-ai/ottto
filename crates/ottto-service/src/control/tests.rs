@@ -5663,6 +5663,8 @@ fn account_binding_payloads_include_persistent_installation_identity() {
                 .and_then(serde_json::Value::as_str),
             Some("install_test")
         );
+        // The Mac's own name is no session name: no setting takes it out.
+        assert_eq!(payload["machine_name"], machine.display_name.as_str());
     }
 }
 

@@ -2,6 +2,10 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::{
+    account_read_held, account_reads_off, ACCOUNT_READS_OFF_CODE, ACCOUNT_READS_OFF_MESSAGE,
+};
+use crate::agent_status::claude_account_read;
 use crate::agent_status::claude_background_read_withheld;
 use crate::agent_status::claude_credit_pools;
 use crate::agent_status::claude_explicit_refresh_request;
@@ -77,6 +81,7 @@ use crate::agent_status::CLAUDE_OAUTH_USAGE_REFRESH_SECONDS;
 #[cfg(test)]
 use crate::agent_status::CLAUDE_SLOT_AFTER_PRE_GATE_HOOK;
 use crate::agent_status::COMMAND_TIMEOUT;
+use crate::snapshots::SnapshotSource;
 
 #[cfg(test)]
 pub(in crate::agent_status) fn collect_claude_oauth_usage_with_access_token(
@@ -196,6 +201,19 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
                 "claude_oauth_usage_network_disabled",
                 AgentDiagnosticSeverity::Info,
                 "Claude subscription quota is read from Claude Code's local statusLine only: the Claude OAuth usage network read is switched off on this machine.",
+            )],
+        };
+    }
+
+    // The server's account reads setting is off: as above, no stored provider
+    // reading is served either. Limits Claude Code itself saved still are.
+    if account_reads_off() {
+        return ClaudeOAuthUsageOutcome {
+            result: Err(ACCOUNT_READS_OFF_MESSAGE.to_string()),
+            diagnostics: vec![AgentStatusDiagnostic::source(
+                ACCOUNT_READS_OFF_CODE,
+                AgentDiagnosticSeverity::Info,
+                ACCOUNT_READS_OFF_MESSAGE,
             )],
         };
     }
@@ -682,6 +700,23 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
         return ClaudeOAuthUsageOutcome::from(result).with_check_outcome(
             "claude_oauth_usage_cache_reused",
             "A status read served the stored quota reading; the daemon's own schedule makes the provider requests.",
+            now,
+        );
+    }
+    if account_read_held(
+        SnapshotSource::ClaudeCode,
+        claude_account_read(explicit_refresh_due),
+    )
+    .is_some()
+    {
+        drop(token);
+        let result = match exact_stale_fallback {
+            Some(cache) => Ok(claude_oauth_usage_from_cache(cache, now)),
+            None => Err("Ottto may not ask about this account now.".to_string()),
+        };
+        return ClaudeOAuthUsageOutcome::from(result).with_check_outcome(
+            "claude_oauth_usage_check_suppressed",
+            "Account checks are held on this Mac: no provider request was made, and any served readings are last-known local readings.",
             now,
         );
     }

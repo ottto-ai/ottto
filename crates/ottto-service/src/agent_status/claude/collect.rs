@@ -2,6 +2,7 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::{account_read_held, AccountRead};
 use crate::agent_status::append_claude_desktop_plan_observations;
 use crate::agent_status::append_current_plan_observation;
 use crate::agent_status::base_snapshot;
@@ -94,6 +95,7 @@ use crate::agent_status::CLAUDE_DEFAULT_HOME_SPLIT_LOGIN_CODE;
 use crate::agent_status::CLAUDE_RELOGIN_APPROACHING_CODE;
 use crate::agent_status::CLAUDE_SETTINGS_FAILURE_BOUND;
 use crate::agent_status::COMMAND_TIMEOUT;
+use crate::snapshots::SnapshotSource;
 
 /// macOS enterprise/MDM policy settings for Claude Code. Highest precedence in
 /// Claude Code's own chain and not overridable by a developer, so it is applied
@@ -535,6 +537,10 @@ pub(crate) fn claude_refresher_skip_reason(
     live: &ClaudeLiveLogin,
     now: OffsetDateTime,
 ) -> Option<&'static str> {
+    // The renewal asks Claude Code for the account's usage, always unasked.
+    if account_read_held(SnapshotSource::ClaudeCode, AccountRead::Automatic).is_some() {
+        return Some("account_reads_held");
+    }
     if !live
         .metadata
         .as_ref()

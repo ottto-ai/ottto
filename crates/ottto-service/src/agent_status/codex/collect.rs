@@ -2,6 +2,7 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::{account_reads_off, mark_account_reads_off};
 use crate::agent_status::append_codex_workspace_observations_at;
 use crate::agent_status::append_current_plan_observation;
 use crate::agent_status::apply_codex_candidate_statuses;
@@ -1022,6 +1023,7 @@ pub(in crate::agent_status) fn collect_codex_status_for_home(
     );
     let mut strong_identity = None;
     let mut probe_failed = false;
+    let account_reads_off = quota_read == CodexQuotaRead::Saved && account_reads_off();
     match collect_codex_usage_for_home(codex_home, home_trust, quota_read) {
         Ok(usage) => {
             if usage.credential_read_failed {
@@ -1118,11 +1120,13 @@ pub(in crate::agent_status) fn collect_codex_status_for_home(
             // No usable saved reading yet (first start, or the local login
             // changed): the schedule reads it shortly. Not a failed read.
             snapshot.quota_windows = vec![unsupported_quota_window("usage")];
-            snapshot.diagnostics.push(AgentStatusDiagnostic::source(
-                "codex_quota_not_read_yet",
-                AgentDiagnosticSeverity::Info,
-                failure.message,
-            ));
+            if !account_reads_off {
+                snapshot.diagnostics.push(AgentStatusDiagnostic::source(
+                    "codex_quota_not_read_yet",
+                    AgentDiagnosticSeverity::Info,
+                    failure.message,
+                ));
+            }
         }
         Err(failure)
             if failure.message == codex_saved_quota::CODEX_QUOTA_BACKGROUND_REFRESH_OFF =>
@@ -1168,6 +1172,9 @@ pub(in crate::agent_status) fn collect_codex_status_for_home(
                 ),
             );
         }
+    }
+    if account_reads_off {
+        mark_account_reads_off(&mut snapshot);
     }
     snapshot.context = Some(unsupported_context(
         "codex_cli_v1",

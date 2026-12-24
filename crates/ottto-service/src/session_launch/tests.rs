@@ -596,6 +596,15 @@ fn fresh_identity_switch_and_needs_login_are_refused_without_spawning() {
         Reason::SlotNotVerified
     );
     collection.upkeep = None;
+    // Limits that may not be read stop no session, but only then.
+    collection.state = ottto_protocol::ClaudeConfigSlotCollectionStateV1::CollectionPaused;
+    save(&collection);
+    assert_eq!(
+        binding::recheck(&binding).unwrap_err().reason,
+        Reason::SlotNotVerified
+    );
+    turn_account_reads_off(&support);
+    assert!(binding::recheck(&binding).is_ok());
     collection.state = ottto_protocol::ClaudeConfigSlotCollectionStateV1::Fresh;
     save(&collection);
     write_login(root);
@@ -864,6 +873,68 @@ fn prepare_consume_rechecks_settings_binding_folder_and_retry() {
     }
     unsafe { std::env::remove_var("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR") };
     unsafe { std::env::remove_var("OTTTO_COMMAND_SEARCH_PATH") };
+}
+
+fn turn_account_reads_off(support: &Path) {
+    let device_id = "synthetic-device";
+    ottto_core::FileDeviceStore::new(support.join(ottto_core::account_store::DEVICE_FILE_NAME))
+        .save(&ottto_core::LocalDeviceBinding {
+            device_id: device_id.to_string(),
+            machine_id: None,
+            sources: Vec::new(),
+        })
+        .unwrap();
+    crate::agent_status::note_account_reads_answer(
+        device_id,
+        std::time::Instant::now(),
+        Some(false),
+    );
+    assert!(crate::agent_status::account_reads_off());
+}
+
+/// [behaviour] While account reads are off, a Codex session starts without
+/// limits, at any age of the last reading and without one, but only for the
+/// account the login file names.
+#[test]
+fn codex_starts_without_limits_only_while_account_reads_are_off() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let scratch = crate::test_scratch::ScratchDir::new("codex-launch-reads-off");
+    let canonical_root = scratch.canonicalize().expect("canonical scratch directory");
+    let root = canonical_root.as_path();
+    let (account, org) = codex_login_fixture(root);
+    let support = root.join("support");
+    let user = LaunchUser {
+        home: root.join("home"),
+        name: "synthetic".into(),
+    };
+    let start = |account: &str| {
+        binding::resolve(Provider::Codex, "default", account, &org, user.clone())
+            .err()
+            .map(|block| block.reason)
+    };
+    let homes = support.join("codex-quota/homes");
+    let saved = fs::read_dir(&homes)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("saved-quota.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+    old["reading"]["observed_at_epoch_seconds"] = serde_json::json!(1_000_000_000);
+    fs::write(&saved, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(start(&account), Some(Reason::SlotNotVerified));
+
+    turn_account_reads_off(&support);
+    assert_eq!(start(&account), None);
+    assert_eq!(start(&org), Some(Reason::AccountMismatch));
+    fs::remove_file(&saved).unwrap();
+    assert_eq!(start(&account), None);
+    assert_eq!(start(&org), Some(Reason::AccountMismatch));
+    fs::remove_file(root.join("home/.codex/auth.json")).unwrap();
+    assert_ne!(start(&account), None);
 }
 
 /// A Codex ChatGPT login with saved quota proof in `root/home`, and the

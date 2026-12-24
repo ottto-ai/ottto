@@ -19,6 +19,9 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         hint.claude_otel_only_sessions_contract = None;
     }
     hint.workspace_labels_explicit = flag("workspace_labels_enabled");
+    hint.account_reads_enabled = value
+        .get("account_reads_enabled")
+        .map(|enabled| enabled.as_bool().unwrap_or(false));
     hint.codex_cloud_tasks_enabled = flag("codex_cloud_tasks_enabled").unwrap_or(false);
     hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
     hint.host_dispatch_supported = flag("host_dispatch_supported") == Some(true);
@@ -61,6 +64,33 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [behaviour] Only an absent field means "not stated"; a value that is no
+    /// boolean never lets account reads run.
+    #[test]
+    fn account_reads_field_is_on_off_or_absent() {
+        let mut value = json!({
+            "source":"codex", "server_time":"2026-01-01T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"2026-01-01T00:05:00Z"
+        });
+        let decoded = |value: &Value| {
+            decode_activity_hint(value.clone())
+                .unwrap()
+                .account_reads_enabled
+        };
+        assert_eq!(decoded(&value), None);
+        for (sent, expected) in [
+            (json!(true), true),
+            (json!(false), false),
+            (json!("true"), false),
+            (Value::Null, false),
+        ] {
+            value["account_reads_enabled"] = sent;
+            assert_eq!(decoded(&value), Some(expected));
+        }
+    }
 
     /// [behaviour] A malformed element disables the whole field. A live
     /// opt-in cannot turn into consent on the next pass through cached JSON.

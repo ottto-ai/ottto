@@ -939,6 +939,15 @@ sent. Turning off **Keep my Claude accounts signed in** stops the scheduled
 requests; **Refresh limits**, setup and account checks still make them. Details:
 [How Ottto sees your Claude accounts](claude-accounts.md).
 
+Account reads setting: when the setting for account reads of your Ottto account
+is off, the daemon asks Anthropic and OpenAI nothing about your account: no plan
+limits, no owner check, no daily usage totals, and no `claude` run that keeps a
+login signed in. Limits can be missing, and saved accounts are no longer kept
+signed in. Finishing a Codex sign-in you started still makes its check. What your
+coding apps save on your Mac themselves can still be uploaded. The Mac keeps the
+last answer in `account-reads.json`. Details:
+[The account reads setting](codex-accounts.md#the-account-reads-setting).
+
 Claude Code runs started by the daemon: while **Keep my Claude accounts signed
 in** is on (it is on until you turn it off), when a Claude login's access token
 is within five minutes of expiring or has expired, the daemon runs

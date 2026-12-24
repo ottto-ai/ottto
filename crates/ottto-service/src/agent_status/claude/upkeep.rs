@@ -2,6 +2,7 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::{marked_account_reads_off, ACCOUNT_READS_OFF_MESSAGE};
 use crate::agent_status::bounded_claude_collection_timestamp;
 use crate::agent_status::claude_snapshot_has_account_windows;
 use crate::agent_status::local_claude_quota_snapshot;
@@ -125,6 +126,9 @@ pub(in crate::agent_status) fn claude_default_slot_collection_status(
                 status.has_scoped_limits,
             ));
             status
+        }
+        Some((account_hash, organization_hash)) if marked_account_reads_off(snapshot) => {
+            account_reads_off_status(&snapshot.captured_at, account_hash, organization_hash)
         }
         Some((account_hash, organization_hash)) => {
             let mut status =
@@ -607,6 +611,18 @@ pub(in crate::agent_status) fn collection_paused_status(
         }],
         ..Default::default()
     }
+}
+
+pub(in crate::agent_status) fn account_reads_off_status(
+    observed_at: &str,
+    account_hash: &str,
+    organization_hash: &str,
+) -> ClaudeConfigSlotCollectionStatusV1 {
+    let mut status = collection_paused_status(observed_at, account_hash, organization_hash);
+    for diagnostic in &mut status.diagnostics {
+        diagnostic.message = ACCOUNT_READS_OFF_MESSAGE.to_string();
+    }
+    status
 }
 
 pub(in crate::agent_status) fn collection_in_progress_status(

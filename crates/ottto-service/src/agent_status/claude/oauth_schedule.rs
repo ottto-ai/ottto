@@ -2,6 +2,7 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::AccountRead;
 use crate::agent_status::claude_cli_config_path;
 use crate::agent_status::claude_config_slot_for_descriptor;
 use crate::agent_status::claude_credit_pools;
@@ -576,6 +577,17 @@ pub(crate) fn with_claude_pass<T>(
 /// Whether this thread's collection serves stored Claude readings only.
 pub(crate) fn claude_pass_saved_only() -> bool {
     CLAUDE_PASS.with(|pass| pass.get().is_some_and(|pass| pass.saved_only))
+}
+
+/// Why a Claude read of this thread's collection wants to start: the daemon's
+/// own passes and an app's status request are automatic; an explicit refresh
+/// and the setup and account checks, which run outside a pass, are not.
+pub(in crate::agent_status) fn claude_account_read(explicit_refresh: bool) -> AccountRead {
+    if explicit_refresh || CLAUDE_PASS.with(|pass| pass.get().is_none()) {
+        AccountRead::ByHand
+    } else {
+        AccountRead::Automatic
+    }
 }
 
 pub(in crate::agent_status) const CLAUDE_BACKGROUND_REFRESH_OFF_MESSAGE: &str =

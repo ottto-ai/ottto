@@ -66,6 +66,7 @@ fn write_owner_only_file_atomic_if_changed(path: &Path, bytes: &[u8]) -> std::io
     )
 }
 
+mod account_reads;
 mod claude;
 mod codex;
 mod collect;
@@ -73,6 +74,11 @@ mod pi;
 mod redaction;
 mod selection;
 mod types;
+pub(crate) use account_reads::{
+    account_read_held, account_read_held_in, account_reads_connection_changed, account_reads_off,
+    account_reads_waiting, collection_without_withheld_limits, note_account_reads_answer,
+    without_withheld_limits, AccountRead,
+};
 #[cfg(test)]
 use claude::collect::apply_claude_statusline_context_provenance;
 use claude::collect::apply_claude_token_owner;
@@ -191,6 +197,7 @@ use claude::oauth_cache::fresh_quota_windows;
 pub(crate) use claude::oauth_cache::ottto_user_agent;
 use claude::oauth_cache::read_claude_oauth_usage_cache;
 use claude::oauth_cache::write_claude_oauth_usage_cache;
+use claude::oauth_schedule::claude_account_read;
 use claude::oauth_schedule::claude_background_read_withheld;
 #[cfg(test)]
 use claude::oauth_schedule::claude_explicit_refresh_attempts;
@@ -411,6 +418,7 @@ use claude::statusline::prefer_newer_exact_claude_statusline_windows;
 use claude::statusline::ClaudeStatusLineQuota;
 #[cfg(test)]
 use claude::statusline::ClaudeStatusLineUnattributable;
+use claude::upkeep::account_reads_off_status;
 use claude::upkeep::append_claude_upkeep_result_receipt;
 use claude::upkeep::apply_claude_upkeep_observation;
 use claude::upkeep::apply_credential_metadata;

@@ -2,6 +2,9 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::{
+    account_reads_off, marked_account_reads_off, ACCOUNT_READS_OFF_CODE, ACCOUNT_READS_OFF_MESSAGE,
+};
 use crate::agent_status::apply_codex_dead_login;
 use crate::agent_status::base_snapshot;
 use crate::agent_status::chatgpt_subscription_product;
@@ -26,8 +29,8 @@ use crate::agent_status::remember_codex_last_known_reading;
 use crate::agent_status::safe_display_label;
 use crate::agent_status::session_launch_codex_identity;
 use crate::agent_status::thread;
-#[cfg(test)]
 use crate::agent_status::unsupported_account;
+use crate::agent_status::AgentAccountStatus;
 use crate::agent_status::AgentDiagnosticSeverity;
 use crate::agent_status::AgentLoginState;
 use crate::agent_status::AgentQuotaWindowFreshness;
@@ -100,7 +103,9 @@ pub(in crate::agent_status) fn session_launch_codex_candidate(
         captured.to_string(),
         captured.to_string(),
     );
-    if session_launch_codex_identity(&slot.home, trust).is_none() {
+    let account_reads_off = account_reads_off();
+    let identity = session_launch_codex_identity(&slot.home, trust);
+    if identity.is_none() {
         snapshot.status = AgentStatusState::AuthRequired;
     } else {
         // A dead login reads as it does in status: needs a new sign-in.
@@ -125,6 +130,21 @@ pub(in crate::agent_status) fn session_launch_codex_candidate(
                     }
                 }
                 (account_absent, false)
+            }
+            // Never read since this login, and no read may start: the account
+            // its live credential names, as the start's own check uses.
+            Err(failure)
+                if account_reads_off
+                    && failure.message == codex_saved_quota::CODEX_QUOTA_NOT_READ_YET =>
+            {
+                snapshot.status = AgentStatusState::Available;
+                snapshot.account = identity.map(|(account, workspace)| AgentAccountStatus {
+                    login_state: AgentLoginState::SignedIn,
+                    account_identifier_hash: Some(account),
+                    organization_identifier_hash: Some(workspace),
+                    ..unsupported_account("openai")
+                });
+                (false, false)
             }
             Err(failure) => (
                 failure.message.starts_with(CODEX_NO_ACCOUNT_FAILURE_PREFIX),
@@ -1199,6 +1219,14 @@ pub(in crate::agent_status) fn codex_collection_status_from_snapshot(
             message: "Codex did not provide a complete active user and workspace identity."
                 .to_string(),
         }],
+        CodexAccountSlotCollectionStateV1::ProviderUnavailable
+            if marked_account_reads_off(snapshot) =>
+        {
+            vec![CodexAccountSlotDiagnosticV1 {
+                code: ACCOUNT_READS_OFF_CODE.to_string(),
+                message: ACCOUNT_READS_OFF_MESSAGE.to_string(),
+            }]
+        }
         CodexAccountSlotCollectionStateV1::ProviderUnavailable => {
             vec![CodexAccountSlotDiagnosticV1 {
                 code: "codex_quota_unavailable".to_string(),

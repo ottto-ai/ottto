@@ -78,14 +78,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+use super::account_reads::{account_read_held_in, account_reads_off_in, AccountRead};
 use super::{
     chatgpt_subscription_product, codex_credential_claim_lapses_at,
     codex_credential_claimed_binding, codex_credit_grants, codex_home_slots_checked,
     codex_last_known, current_unix_seconds, default_codex_home, empty_codex_accounts_status,
     mark_quota_meters_stale, read_codex_auth_credentials_at, read_codex_usage_from_provider,
     unsupported_account, CodexHomeSlot, CodexIdentityHashes, CodexUsageProbe,
-    CODEX_NO_ACCOUNT_FAILURE_PREFIX,
+    CODEX_LOGIN_REJECTED_FAILURE_PREFIX, CODEX_NO_ACCOUNT_FAILURE_PREFIX,
 };
+use crate::snapshots::SnapshotSource;
 
 /// In use on this Mac: one provider read per 5 min.
 pub(super) const IN_USE_REFRESH_SECONDS: u64 = 5 * 60;
@@ -904,7 +906,9 @@ pub(super) fn serve_saved(
     now: u64,
 ) -> Result<CodexUsageProbe, CodexQuotaFailure> {
     serve_saved_at(&saved_quota_support_dir(), home, home_trust, now).map_err(|failure| {
-        if failure.message != CODEX_QUOTA_NOT_READ_YET {
+        if failure.message != CODEX_QUOTA_NOT_READ_YET
+            || account_reads_off_in(&saved_quota_support_dir())
+        {
             failure
         } else if !quota_refresh_settings().background_quota_refresh_allowed() {
             CodexQuotaFailure {
@@ -953,6 +957,9 @@ fn serve_saved_at(
 ) -> Result<CodexUsageProbe, CodexQuotaFailure> {
     let current = login_mark(home, home_trust);
     let saved = read_saved_at(support_dir, home);
+    if account_reads_off_in(support_dir) {
+        return serve_saved_login(saved.as_ref(), &current, now);
+    }
     let own = serve_saved_copy(saved.as_ref(), &current, now);
     let shared = || serve_same_login_reading(support_dir, home, saved.as_ref(), &current, now);
     match own {
@@ -1061,6 +1068,45 @@ fn serve_saved_copy(
         mark_quota_meters_stale(&mut probe.quota_windows, &mut probe.credit_balances);
     }
     Ok(ServedReading { observed_at, probe })
+}
+
+/// While account reads are off: only whose login the home holds, as its last
+/// read proved it, at any age, and a login that read found dead. No limits,
+/// credits or read times.
+fn serve_saved_login(
+    saved: Option<&SavedCodexQuota>,
+    current: &LoginMark,
+    now: u64,
+) -> Result<CodexUsageProbe, CodexQuotaFailure> {
+    let not_read = || CodexQuotaFailure::not_read_yet(now);
+    let saved = saved.ok_or_else(not_read)?;
+    if let Some(failure) = saved.last_failure.as_ref().filter(|failure| {
+        !latest_read_succeeded(saved)
+            && (failure.message.starts_with(CODEX_NO_ACCOUNT_FAILURE_PREFIX)
+                || failure
+                    .message
+                    .starts_with(CODEX_LOGIN_REJECTED_FAILURE_PREFIX))
+            && failure.login.same_login(current)
+            && failure.login.same_credential_file(current)
+    }) {
+        return Err(CodexQuotaFailure {
+            message: failure.message.clone(),
+            at_epoch_seconds: failure.at_epoch_seconds,
+        });
+    }
+    let reading = saved
+        .reading
+        .as_ref()
+        .filter(|reading| reading_matches_login(saved, reading, current))
+        .ok_or_else(not_read)?;
+    Ok(CodexUsageProbe {
+        quota_windows: Vec::new(),
+        credit_balances: Vec::new(),
+        response_completed_at: None,
+        reset_credit_detail_summary: None,
+        rate_limit_pool_summary: None,
+        ..reading.to_probe()
+    })
 }
 
 /// The home has a reading and no failed read newer than it.
@@ -1678,6 +1724,7 @@ fn read_homes(
     support_dir: &Path,
     homes: Vec<ScheduledHome>,
     now: u64,
+    kind: AccountRead,
     due: impl Fn(Option<&SavedCodexQuota>, &ScheduledHome, u64) -> bool + Sync,
     read: impl Fn(&ScheduledHome) -> Result<CodexUsageProbe, String> + Sync,
 ) -> HomeReads {
@@ -1695,7 +1742,15 @@ fn read_homes(
                             &home.home,
                             home.trust,
                             now,
-                            |saved, now| due(saved, &home, now),
+                            |saved, now| {
+                                due(saved, &home, now)
+                                    && account_read_held_in(
+                                        support_dir,
+                                        SnapshotSource::Codex,
+                                        kind,
+                                    )
+                                    .is_none()
+                            },
                             || read(&home),
                         )
                         .map(|(_, saved)| saved)
@@ -1801,6 +1856,7 @@ fn scheduled_round_for(
         support_dir,
         due,
         now,
+        AccountRead::Automatic,
         |saved, home, now| {
             scheduled_read_due_every(
                 saved,
@@ -1878,7 +1934,15 @@ fn scheduled_round_due(support_dir: &Path, now: u64) -> ScheduledRound {
     let next_scan_at = PROCESS_SCANNED_AT
         .load(Ordering::Relaxed)
         .saturating_add(PROCESS_SCAN_MIN_GAP_SECONDS);
-    let homes = scheduled_homes(support_dir, now);
+    // Held reads leave no home due: the scheduler sleeps to the next scan. A
+    // setting turned on wakes it; a resumed app waits for that scan at most.
+    let homes = if account_read_held_in(support_dir, SnapshotSource::Codex, AccountRead::Automatic)
+        .is_some()
+    {
+        Vec::new()
+    } else {
+        scheduled_homes(support_dir, now)
+    };
     let mut round = if homes.is_empty() {
         ScheduledRound::default()
     } else {
@@ -1951,6 +2015,13 @@ fn refresh_homes_now(
     now: u64,
     read: impl Fn(&ScheduledHome) -> Result<CodexUsageProbe, String> + Sync,
 ) -> CodexExplicitRefresh {
+    // Held is not rate limited.
+    if account_read_held_in(support_dir, SnapshotSource::Codex, AccountRead::ByHand).is_some() {
+        return CodexExplicitRefresh {
+            read: 0,
+            rate_limited: 0,
+        };
+    }
     let readers = same_login_readers(support_dir, &homes, now);
     publish_same_login_readers(support_dir, &homes, &readers);
     let homes = homes
@@ -1964,6 +2035,7 @@ fn refresh_homes_now(
         support_dir,
         homes,
         now,
+        AccountRead::ByHand,
         |saved, _, now| explicit_refresh_allowed(saved, now),
         read,
     )

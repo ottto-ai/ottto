@@ -2,6 +2,8 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::ACCOUNT_READS_OFF_CODE;
+use crate::agent_status::account_reads_off_status;
 use crate::agent_status::annotate_claude_accounts_status;
 use crate::agent_status::append_claude_upkeep_result_receipt;
 use crate::agent_status::append_current_plan_observation;
@@ -861,11 +863,20 @@ pub(in crate::agent_status) fn custom_claude_snapshot_from_usage(
             let collection_paused = diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.code == "claude_oauth_usage_network_disabled");
+            let account_reads_off = diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == ACCOUNT_READS_OFF_CODE);
             let collection_in_progress = diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.code == "claude_oauth_usage_collection_in_progress");
             let mut status = if collection_paused {
                 collection_paused_status(
+                    &captured_at,
+                    &resolved.account_identifier_hash,
+                    &resolved.organization_identifier_hash,
+                )
+            } else if account_reads_off {
+                account_reads_off_status(
                     &captured_at,
                     &resolved.account_identifier_hash,
                     &resolved.organization_identifier_hash,
