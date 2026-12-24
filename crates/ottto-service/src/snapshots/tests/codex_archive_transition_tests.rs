@@ -3454,3 +3454,151 @@ fn continuation_preserves_dispatch_across_narrowing() {
         assert!(acc.t3_dispatch(&c.path(MAIN), frozen).is_some());
     });
 }
+
+/// One session in two compressed files: the person went back to an earlier
+/// message, and the provider went on in a second file named after both ids.
+fn reverted_session(c: &Corpus) -> [PathBuf; 2] {
+    let paths = [
+        c.sessions
+            .join(format!("rollout-2026-10-07T09-00-00-{MAIN}.jsonl.zst")),
+        c.sessions.join(format!(
+            "rollout-2026-10-07T09-01-00-{MAIN}_{OTHER}.jsonl.zst"
+        )),
+    ];
+    let mut second: Value = serde_json::from_str(header(MAIN, Some("a")).trim_end()).unwrap();
+    second["timestamp"] = json!("2026-10-07T09:01:00Z");
+    second["payload"]["timestamp"] = json!("2026-10-07T09:01:00Z");
+    second["payload"]["history_base"] =
+        json!({"thread_id": MAIN, "end_ordinal_exclusive": 1, "end_byte_offset": 1});
+    let later = (turn(1) + &turn(2) + &turn(3)).replace("T10:00:00Z", "T10:01:00Z");
+    let bodies = [
+        rollout(MAIN, Some("a")),
+        (second.to_string() + "\n" + &later).into_bytes(),
+    ];
+    for (path, body) in paths.iter().zip(bodies) {
+        fs::write(path, codex_rollout_carry::codex_archive_bytes(&body)).unwrap();
+    }
+    paths
+}
+
+/// [regress] [money] The provider moves every file of a settled summed session
+/// to its archive folder. The saved records follow the files: the next walk
+/// completes with no loss, reads no transcript byte and sends nothing again.
+#[test]
+fn moved_summed_session_keeps_its_records_and_the_walk_completes() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let paths = reverted_session(&c);
+    let (session, prior) = c.publish();
+    let (mut index, first, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+    assert_eq!(posts.len(), 1, "one summed body");
+    assert_eq!(first.snapshots.len(), 1);
+    assert_eq!(first.snapshots[0].request_count, 5);
+    assert_eq!(
+        index
+            .files
+            .values()
+            .filter(|entry| entry.codex_joined_member_set.is_some())
+            .count(),
+        2
+    );
+    let moved = paths.each_ref().map(|path| {
+        let to = c.archived.join(path.file_name().unwrap());
+        fs::rename(path, &to).unwrap();
+        to
+    });
+    // What each file's own carry answers, named in the failure below.
+    let carries = paths.iter().zip(&moved).map(|(from, to)| {
+        let from = local_index_key(from);
+        let head = state_v2::load_head(&index, &from, REVISION).unwrap();
+        let shape = head.map(|head| {
+            (
+                head.metadata_only,
+                head.common.job.is_some(),
+                head.table.contains_key(&state_v2::Collection::Revisions),
+                codex_rollout_carry::physical_matches(&head, &fs::metadata(to).unwrap()),
+            )
+        });
+        let owners = codex_session_id_candidates_from_path(to)
+            .iter()
+            .map(|id| {
+                Some(codex_protected_owner(id)) == index.files[&from].codex_protected_owner
+            })
+            .collect::<Vec<_>>();
+        let candidate = codex_file_join::header_candidate(
+            c.archived.clone(),
+            to.clone(),
+            &fs::metadata(to).unwrap(),
+        );
+        let answer = index
+            .clone()
+            .carry_codex_rollout_with_cache(
+                session.path(),
+                &candidate,
+                vec![(from, c.sessions.clone(), MAIN.to_owned())],
+                None,
+            )
+            .map_err(|error| error.to_string());
+        format!("metadata_only/job/revisions/same_file={shape:?} owner_by_name={owners:?} carry={answer:?}")
+    });
+    let carries = carries.collect::<Vec<_>>();
+    e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+    let (index, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
+    assert!(posts.is_empty(), "nothing is sent again");
+    assert_eq!(consumed, 0, "no transcript byte is read");
+    assert_eq!(
+        (
+            scan.census_complete,
+            scan.unreadable_path_count,
+            scan.ownership_incomplete_file_count
+        ),
+        (true, 0, 0),
+        "{carries:#?}"
+    );
+    assert_eq!(
+        index.files.keys().cloned().collect::<BTreeSet<_>>(),
+        moved.iter().map(|path| local_index_key(path)).collect()
+    );
+}
+
+/// [regress] [money] One file of a settled summed session grows after its sum
+/// was sent. The walk completes and names both files as not fully counted; the
+/// sent sum stays as it is, and nothing is read or sent, now or next time.
+#[test]
+fn grown_summed_session_is_disclosed_and_the_walk_completes() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let paths = reverted_session(&c);
+    let (session, prior) = c.publish();
+    let (mut index, _, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+    assert_eq!(posts.len(), 1, "one summed body");
+    let files = serde_json::to_value(&index.files).unwrap();
+    let grown = [
+        zstd::stream::decode_all(fs::File::open(&paths[1]).unwrap()).unwrap(),
+        turn(4).into_bytes(),
+    ]
+    .concat();
+    fs::write(&paths[1], codex_rollout_carry::codex_archive_bytes(&grown)).unwrap();
+    for pass in ["first", "restarted"] {
+        e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+        let (next, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
+        assert!(posts.is_empty(), "{pass}: nothing is sent");
+        assert_eq!(consumed, 0, "{pass}: no transcript byte is read");
+        assert_eq!(
+            (
+                scan.census_complete,
+                scan.unreadable_path_count,
+                scan.ownership_incomplete_file_count,
+                scan.terminal_ownership_incomplete_file_count
+            ),
+            (true, 0, 2, 2),
+            "{pass}"
+        );
+        assert_eq!(serde_json::to_value(&next.files).unwrap(), files, "{pass}");
+        index = ScanIndex::load(session.path()).unwrap();
+    }
+}
