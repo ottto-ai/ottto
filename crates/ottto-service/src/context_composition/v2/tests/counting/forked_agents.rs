@@ -48,9 +48,17 @@ fn file(first: &[&str]) -> Vec<String> {
 /// The file's days and its own and copied lines, read with a stop after each
 /// line in `cuts`.
 fn read(lines: &[String], cuts: &[usize]) -> (Vec<Value>, [u64; 2]) {
+    read_on(lines, lines, cuts)
+}
+
+/// As `read`, with the file holding `then` from the first stop on.
+fn read_on(lines: &[String], then: &[String], cuts: &[usize]) -> (Vec<Value>, [u64; 2]) {
     // The reader compares the file's first bytes with exactly these.
-    let first = lines.iter().find(|line| line.contains("fork-context-ref"));
-    assert!(first.is_none_or(|line| line.starts_with(r#"{"type":"fork-context-ref""#)));
+    let names = |lines: &[String]| lines.iter().any(|l| l.contains("fork-context-ref"));
+    let first = r#"{"type":"fork-context-ref""#;
+    for lines in [lines, then] {
+        assert!(!names(lines) || lines.iter().any(|l| l.starts_with(first)));
+    }
     let dir = scratch("forked-agent");
     let path = dir.join("agent-a1.jsonl");
     fs::write(&path, lines.join("\n") + "\n").unwrap();
@@ -59,6 +67,7 @@ fn read(lines: &[String], cuts: &[usize]) -> (Vec<Value>, [u64; 2]) {
     let mut offset = 0;
     for n in cuts.iter().copied().chain([lines.len()]) {
         if offset > 0 {
+            fs::write(&path, then.join("\n") + "\n").unwrap();
             state = StoredParse::from_state(&state).into_state().unwrap();
             index
                 .begin_counts(
@@ -244,32 +253,44 @@ fn a_reply_as_old_as_its_file_is_the_agents_own() {
     assert_eq!(counted(&[NAMES_PARENT, &reply]), [3, 900]);
 }
 
-/// The one thing skipping the copy moves by type. Items of one reply stand
-/// in the order their rows were first made, and the copy no longer makes the
-/// row of its call first. So a reply that launches an agent too gives the odd
+/// A first line that names no parent, as long as the one that does. The copy
+/// after it is counted, as builds before the rule counted every copy.
+fn names_no_parent() -> String {
+    let [open, close] = [r#"{"type":"custom-title","customTitle":""#, r#""}"#];
+    let title = "a".repeat(NAMES_PARENT.len() - open.len() - close.len());
+    format!("{open}{title}{close}")
+}
+
+/// The copy holds the call that launched the agent. The agent's first reply
+/// makes such a call too, beside a text of the same length.
+fn launches_another(first: &str) -> Vec<String> {
+    let call = json!({"type":"tool_use","id":"t","name":"Agent","input":{}});
+    let mut copy = launching();
+    copy["message"]["content"] = json!([call]);
+    let mut launches = reply("one", 1000, 0, 1200, 101);
+    launches["message"]["content"] = json!([{"type":"text","text":"all done"}, call]);
+    vec![
+        first.to_string(),
+        copy.to_string(),
+        user(-50, "look at the first folder"),
+        launches.to_string(),
+        user(2000, "now the second"),
+        // Its cache boundary stands 51 tokens into the reply above.
+        reply("two", 3000, 1251, 149, 10).to_string(),
+        user(4000, "and the third"),
+        reply("three", 5000, 1400, 110, 20).to_string(),
+    ]
+}
+
+/// What skipping an ordinary copy moves by type. Items of one reply stand in
+/// the order their rows were first made, and the copy no longer makes the row
+/// of its call first. So a reply that launches an agent too gives the odd
 /// token to its other item, and a cache boundary inside it cuts them the
 /// other way round.
 #[test]
 fn a_reply_that_launches_an_agent_swaps_its_two_items() {
-    let call = json!({"type":"tool_use","id":"t","name":"Agent","input":{}});
-    let mut copy = launching();
-    copy["message"]["content"] = json!([call]);
-    // Two items of the same length share 101 tokens.
-    let mut launches = reply("one", 1000, 0, 1200, 101);
-    launches["message"]["content"] = json!([{"type":"text","text":"all done"}, call]);
     let rows = |first: &str| {
-        let lines = [
-            first.to_string(),
-            copy.to_string(),
-            user(-50, "look at the first folder"),
-            launches.to_string(),
-            user(2000, "now the second"),
-            // Its cache boundary stands 51 tokens into the reply above.
-            reply("two", 3000, 1251, 149, 10).to_string(),
-            user(4000, "and the third"),
-            reply("three", 5000, 1400, 110, 20).to_string(),
-        ];
-        let days = days(&lines, &[]);
+        let days = days(&launches_another(first), &[]);
         assert_eq!(by_type(&days), [2651, 0, 1459, 0, 131]);
         let rows = days[0]["types"][0][1].as_array().unwrap();
         let row = |part| rows.iter().find(|row| row[0][0] == part).unwrap()[2].clone();
@@ -277,7 +298,7 @@ fn a_reply_that_launches_an_agent_swaps_its_two_items() {
     };
     let same = [json!([2400, 0, 1200, 0, 0]), json!([99, 0, 199, 0, 0])];
     // As counted before: the call stands first, with 51 tokens.
-    let [opening, by_you, text, call] = rows(r#"{"type":"custom-title","customTitle":"a"}"#);
+    let [opening, by_you, text, call] = rows(&names_no_parent());
     assert_eq!([opening, by_you], same);
     assert_eq!(text, json!([50, 0, 60, 0, 80]));
     assert_eq!(call, json!([102, 0, 0, 0, 51]));
@@ -286,4 +307,29 @@ fn a_reply_that_launches_an_agent_swaps_its_two_items() {
     assert_eq!([opening, by_you], same);
     assert_eq!(text, json!([102, 0, 10, 0, 81]));
     assert_eq!(call, json!([50, 0, 50, 0, 50]));
+}
+
+/// The build that reads the copy decides for the whole window, after an
+/// update and after a step back to an earlier build.
+#[test]
+fn a_window_read_on_by_another_build_is_counted_one_way() {
+    let before = launches_another(&names_no_parent());
+    let now = launches_another(NAMES_PARENT);
+    let [as_before, as_now] = [&before, &now].map(|lines| days(lines, &[]));
+    assert_ne!(as_before, as_now);
+    for cut in 1..now.len() {
+        let updated = read_on(&before, &now, &[cut]).0;
+        let stepped_back = read_on(&now, &before, &[cut]).0;
+        // Only a stop before the copy leaves it to the second build.
+        let [first, second] = if cut == 1 {
+            [&stepped_back, &updated]
+        } else {
+            [&updated, &stepped_back]
+        };
+        assert_eq!(
+            [first, second],
+            [&as_before, &as_now],
+            "cut after line {cut}"
+        );
+    }
 }
