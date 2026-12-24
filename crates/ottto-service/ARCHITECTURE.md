@@ -1064,9 +1064,9 @@ replaces text cells with positions in one `names` list per body.
 Item tables always include exact tokens and images, giving 17 columns.
 Days counted under this build's rules have 22, adding the five totals
 in the order above. A day with requests, none of them unmeasured,
-and no credited token of any type is sent with 17 and without a start
-table, because a zero would read as a count. After masking and merging, rows join on window start,
-key and model. Either set of counts can keep a row, including `not_placed`
+and no credited token of any type is sent with 17 and without `wake_ups`
+or a start table, because a zero would read as a count. After masking
+and merging, rows join on window start, key and model. Either set of counts can keep a row, including `not_placed`
 and output no later request carried. Missing counts are zero.
 A reply crossing midnight can leave only type totals on its last day.
 Layouts that omit those totals skip the empty unit. A later hint can

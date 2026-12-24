@@ -1783,7 +1783,7 @@ impl Receipt {
             };
         }
         if self.by_column
-            && s.counted_by_type()
+            && s.sends_types()
             && !rows.is_empty()
             && let Some(wakes) = &s.wake_ups
         {

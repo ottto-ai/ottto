@@ -612,6 +612,10 @@ fn wake_table_requires_complete_typed_rows() {
     let mut narrow = rows(1, 1);
     narrow.type_rules = 0;
     assert!(pieces(&narrow).get("wake_ups").is_none());
+    // Measured requests and no credited token: no types, so no table either.
+    let mut empty = rows(1, 1);
+    empty.head[0] = 2;
+    assert!(pieces(&empty).get("wake_ups").is_none());
 }
 
 #[test]
