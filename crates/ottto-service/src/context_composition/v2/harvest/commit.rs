@@ -1592,7 +1592,10 @@ fn read_file(
             base: &scope.agg,
             agg: &mut delta,
             contribution: &mut contribution,
-            window,
+            // A first read keeps daily totals inside the import window.
+            window: history_end.map_or(window, |_| {
+                window.starting(window.today + 1 - crate::snapshots::FIRST_READ_WINDOW_DAYS as i32)
+            }),
             generation,
         },
         // Without a birth time (available on APFS), older Claude lines may count only as residency.
