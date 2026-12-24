@@ -187,18 +187,18 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
         (&mut previous.agent_mode, &mut metadata_cache.agent_mode),
     );
 
-    let mut builders = builders
-        .into_values()
-        .filter(|builder| {
-            builder.code_session_count > 0
-                || last_known_account_uuid.as_deref() == Some(builder.account_uuid.as_str())
-        })
-        .collect::<Vec<_>>();
+    // Every account seen takes part in ownership, also one without a reading.
+    let mut builders = builders.into_values().collect::<Vec<_>>();
     let duplicate_session_owners = claude_desktop_unambiguous_duplicate_session_owners(&builders);
+    builders.retain(|builder| {
+        builder.code_session_count > 0
+            || last_known_account_uuid.as_deref() == Some(builder.account_uuid.as_str())
+    });
     let mut observations = Vec::new();
 
     // The account's newest session can be in another workspace than the current
-    // one. The reading then names the current workspace's own newest session.
+    // one. The reading then names the current workspace's own newest session,
+    // never one whose newest copy is another account's.
     for builder in &mut builders {
         let may_name =
             |session_id: &str| claude_desktop_reading_may_name(builder, &pair_builders, session_id);
@@ -208,7 +208,16 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
         let newest = builder
             .session_activity_by_id
             .iter()
-            .filter(|(session_id, _)| may_name(session_id))
+            .filter(|(session_id, _)| {
+                may_name(session_id)
+                    && duplicate_session_owners
+                        .get(*session_id)
+                        .map_or(true, |owner| {
+                            owner
+                                .as_ref()
+                                .is_some_and(|(account, _)| account == &builder.account_uuid)
+                        })
+            })
             .map(|(session_id, activity)| (*activity, session_id.clone()))
             .max();
         builder.latest_session_id = newest.as_ref().map(|(_, session_id)| session_id.clone());

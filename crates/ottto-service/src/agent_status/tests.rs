@@ -9520,6 +9520,12 @@ fn claude_desktop_current_account_names_sessions_of_the_current_workspace() {
     write(agent_mode, &current, &second_org, "copied-there", 450);
     write(code, &other, &other_org, "copied-here", 100);
     write(code, &other, &other_org, "copied-there", 100);
+    // An account with agent-mode files only has no reading, but a newer or
+    // equally new copy in it still keeps the current account from naming one.
+    write(code, &current, &current_org, "taken", 350);
+    write(agent_mode, &uuid(3), &uuid(14), "taken", 400);
+    write(code, &current, &current_org, "tied", 340);
+    write(agent_mode, &uuid(3), &uuid(14), "tied", 340);
 
     let readings = claude_desktop_plan_observations_from_root(&root, "2026-08-12T08:00:00Z")
         .into_iter()
@@ -13974,6 +13980,37 @@ fn pi_reports_each_subscription_once_whatever_the_model_order() {
             .collect::<Vec<_>>(),
         [Some("github_copilot"), Some("chatgpt")]
     );
+}
+
+/// [behaviour] Above the limit a reading that names an account stays, wherever
+/// its model stands in the list: the backend can refuse a list without one.
+#[test]
+fn pi_keeps_the_reading_that_names_an_account_above_the_limit() {
+    let enabled = (0..25)
+        .map(|n| format!("github-copilot/p{n:02}.model"))
+        .collect::<Vec<_>>();
+    let settings = serde_json::json!({ "enabledModels": enabled });
+    for place in [0, 19, 24] {
+        let mut model = collect_pi_model_status_from_settings(&settings, None);
+        model.available_model_details[place].account_identifier_hash = Some("account".to_string());
+        let mut snapshot = base_snapshot(
+            SourceKind::Pi,
+            AgentStatusState::Available,
+            AgentStatusCollectionMethod::ConfigFile,
+            "2026-08-12T08:00:00Z".to_string(),
+            "2026-08-12T08:15:00Z".to_string(),
+        );
+        snapshot.model = Some(model);
+        pi::append_pi_route_plan_observations(&mut snapshot);
+        let readings = &snapshot.plan_observations;
+        assert_eq!(readings.len(), 19, "{place}");
+        assert!(
+            readings
+                .iter()
+                .any(|reading| reading.account_identifier_hash.as_deref() == Some("account")),
+            "{place}"
+        );
+    }
 }
 
 /// [behaviour] Pi's agent directory as Pi resolves it: an empty or unset

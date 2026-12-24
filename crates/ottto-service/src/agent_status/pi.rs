@@ -172,10 +172,17 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
         };
         if let Some(same) = observations.iter().position(|kept| kept == &observation) {
             observations.remove(same);
-        } else if observations.len() == PI_ROUTE_PLAN_OBSERVATION_MAX {
-            continue;
         }
         observations.push(observation);
+        // Over the limit, a reading that names an account goes last: without
+        // one the backend can refuse the whole list of a status.
+        if observations.len() > PI_ROUTE_PLAN_OBSERVATION_MAX {
+            let dropped = observations
+                .iter()
+                .rposition(|kept| kept.account_identifier_hash.is_none())
+                .unwrap_or(PI_ROUTE_PLAN_OBSERVATION_MAX);
+            observations.remove(dropped);
+        }
     }
     snapshot.plan_observations.extend(observations);
 }
