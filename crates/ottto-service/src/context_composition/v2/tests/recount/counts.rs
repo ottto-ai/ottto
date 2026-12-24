@@ -359,3 +359,59 @@ fn a_step_whose_chosen_file_waits_writes_no_stage_row() {
     assert!(rows.is_empty());
     c.env.cleanup();
 }
+
+// A file that exists when counting begins is not counted by the ordinary
+// read until its context is next replaced. The recount reads it from its
+// first line: every kept day goes, with the numbers of that day's replies.
+#[test]
+fn a_file_first_counted_from_a_later_point_is_recounted_whole() {
+    let first = (OffsetDateTime::now_utc().unix_timestamp() / 86_400) as i32 + 1;
+    let date = |n: i32| midnight(first + n).date();
+    let env = Env::uninstalled("recount-later-point");
+    let path = env.root.join("projects/session.jsonl");
+    // Two days are in the file when counting begins here.
+    let old = (0..2)
+        .flat_map(|i| turn(&env.cwd(), first + i, i as u32 + 1))
+        .collect::<Vec<_>>();
+    write_records(&path, &old);
+    let mut server = Server::new(first + 1, true, 14);
+    env.run(SOURCE, midnight(first + 1), Some(&mut server));
+    record_opening_verdict(&env, SOURCE, &path, midnight(first + 1), false);
+    // It goes on the next day, and its context is replaced the day after.
+    let mut more = turn(&env.cwd(), first + 2, 3);
+    more.extend([
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary",
+            "timestamp":ts(date(3), 1)}),
+        json!({"type":"user","isCompactSummary":true,"parentUuid":"boundary",
+            "timestamp":ts(date(3), 2)}),
+    ]);
+    more.extend(turn(&env.cwd(), first + 3, 4));
+    append_records(&path, &more);
+    server.day = first + 3;
+    env.run(SOURCE, midnight(first + 3), Some(&mut server));
+    // The ordinary read began at the replaced context: no earlier day.
+    let counted = server.served.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(counted, [date(3).to_string()]);
+    assert_eq!(server.served[&date(3).to_string()]["requests"], 1);
+
+    let _ = fs::remove_file(journal(&env));
+    server.posts.clear();
+    let line = server.step(&env, SOURCE, None, &mut None).unwrap();
+    assert!(line.contains("done=1 repaired=0 watched=0 behind=0 reads=1 posts=1"));
+    let sent = server
+        .posts
+        .iter()
+        .map(|u| (u["day"].clone(), u["requests"].clone(), tokens(u)))
+        .collect::<Vec<_>>();
+    let whole = (0..4)
+        .map(|n| {
+            (
+                json!(date(n).to_string()),
+                json!(1),
+                [0, 0, 0, 101 + n as u64, 4],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sent, whole);
+    env.cleanup();
+}
