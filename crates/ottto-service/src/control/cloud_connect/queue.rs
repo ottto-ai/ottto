@@ -235,6 +235,15 @@ impl SignQueue {
         self.lock().last_hello = Some(Instant::now());
     }
 
+    #[cfg(test)]
+    pub(in crate::control) fn assert_idle_after_hello(&self) {
+        let state = self.lock();
+        assert!(state.last_hello.is_some());
+        assert!(state.last_wake.is_none());
+        assert!(state.requests.is_empty());
+        assert_eq!(state.next_id, 0);
+    }
+
     /// Hands every live request no other connection holds to `connection`.
     pub(super) fn poll(&self, connection: u64, vertex: bool) -> Vec<PolledSignRequest> {
         let mut state = self.lock();

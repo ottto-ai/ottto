@@ -1114,6 +1114,90 @@ fn assert_boundary(
     response
 }
 
+/// A new hello adds only a live capability. Reconnecting an older app
+/// sees the same files and ordinary status traffic in either direction.
+#[test]
+#[serial]
+fn vertex_hello_and_disabled_status_leave_no_state() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    use crate::control::cloud_connect::{
+        approval_kinds, handle_signer_request_json, sign_queue, signer_connection_closed,
+    };
+
+    let fixture = Fixture::new(200, r#"{"agent_connect":{"enabled":false}}"#.into());
+    let new = json!({"approval_kinds":["aws_account","gcp_billing_export"]});
+    let extended =
+        json!({"approval_kinds":["aws_account","gcp_billing_export"], "future_field":true});
+    for paired in [false, true] {
+        let binding =
+            paired.then(|| connected_binding_fixture("vertex-hello", fixture.backend.url.clone()));
+        let unpaired = fixture.daemon();
+        let (root, daemon) = binding
+            .as_ref()
+            .map_or((&fixture.root, &unpaired), |(root, _, daemon, _)| {
+                (root, daemon)
+            });
+        let before = tree_snapshot(root);
+        let mut original = None;
+        for args in [
+            json!({}),
+            new.clone(),
+            extended.clone(),
+            json!({}),
+            new.clone(),
+        ] {
+            let vertex = args.get("approval_kinds").is_some();
+            let hello =
+                json!({"signer_protocol":1,"id":"hello","command":"signer_hello","args":args});
+            let count = fixture.backend.count();
+            let response: serde_json::Value =
+                serde_json::from_str(&handle_signer_request_json(daemon, 1, &hello.to_string()))
+                    .unwrap();
+            assert_eq!(response["ok"], true);
+            assert_eq!(&response, original.get_or_insert_with(|| response.clone()));
+            assert_eq!(!approval_kinds().is_empty(), vertex);
+            // Both paired hellos already read general status. Neither requests Vertex.
+            assert_eq!(fixture.backend.count(), count + usize::from(paired));
+            if paired {
+                assert!(
+                    fixture.backend.requests.lock().unwrap()[count].contains("/cloud/status HTTP/")
+                );
+            }
+            sign_queue().assert_idle_after_hello();
+            assert_eq!(tree_snapshot(root), before);
+            signer_connection_closed(1);
+            assert!(approval_kinds().is_empty());
+        }
+        for source in ["bedrock", "vertex"] {
+            let count = fixture.backend.count();
+            let (mut request, peer) = request_for(
+                LocalControlCommand::CloudStatus {
+                    source: Some(source.into()),
+                },
+                Column::GoodTokenCli,
+            );
+            request.protocol_version = 15;
+            let reply = handle_request_with_peer(daemon, request, peer);
+            assert_eq!(reply.ok, paired, "{reply:?}");
+            if paired {
+                let payload = reply.payload.unwrap();
+                assert_eq!(payload["agent_connect"]["enabled"], false);
+                assert_eq!(payload.get("approval_kinds").is_some(), source == "vertex");
+                assert!(fixture.backend.requests.lock().unwrap()[count]
+                    .contains(&format!("/cloud/status?source={source} HTTP/")));
+            }
+            assert_eq!(fixture.backend.count(), count + usize::from(paired));
+            sign_queue().assert_idle_after_hello();
+            assert_eq!(tree_snapshot(root), before);
+        }
+        if paired {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
 #[test]
 fn matrix_names_are_unique_exhaustive_and_cells_match_authority() {
     let names: BTreeSet<_> = ROWS.iter().map(|row| row.name).collect();
