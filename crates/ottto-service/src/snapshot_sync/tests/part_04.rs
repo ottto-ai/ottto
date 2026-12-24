@@ -2129,7 +2129,7 @@ fn test_dir(name: &str) -> PathBuf {
     crate::test_scratch::unique_path(&format!("ottto-{name}"))
 }
 
-fn test_agent_status(source: SourceKind) -> AgentStatusSnapshot {
+pub(super) fn test_agent_status(source: SourceKind) -> AgentStatusSnapshot {
     AgentStatusSnapshot {
         source,
         status: AgentStatusState::Available,
@@ -2148,7 +2148,7 @@ fn test_agent_status(source: SourceKind) -> AgentStatusSnapshot {
     }
 }
 
-fn test_agent_account(account_hash: &str, organization_hash: &str) -> AgentAccountStatus {
+pub(super) fn test_agent_account(account_hash: &str, organization_hash: &str) -> AgentAccountStatus {
     AgentAccountStatus {
         login_state: AgentLoginState::SignedIn,
         provider: Some("anthropic".to_string()),
