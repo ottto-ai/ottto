@@ -1088,7 +1088,8 @@ where
         .slot_id
         .as_deref()
         .ok_or(LocalApiError::StatePoisoned)?;
-    let direct_slot_status = collector(slot_id, captured_at.clone(), expires_at);
+    let kept = crate::agent_status::claude_slot_observed_at(slot_id);
+    let direct_slot_status = collector(slot_id, captured_at, expires_at);
     crate::agent_status::persist_one_claude_slot_collection_state(slot_id, &direct_slot_status)
         .or_state_poisoned()?;
     let refreshed = store
@@ -1133,10 +1134,11 @@ where
         && direct_slot_status.has_scoped_limits;
     // While account reads are off no limits can follow: the proven login
     // completes the connection.
-    let identity_only =
-        crate::agent_status::claude_login_checked_without_limits(&direct_slot_status, &captured_at)
-            && observed_account_hash.is_some()
-            && observed_organization_hash.is_some();
+    let identity_only = crate::agent_status::claude_login_checked_without_limits(
+        &direct_slot_status,
+        kept.as_deref(),
+    ) && observed_account_hash.is_some()
+        && observed_organization_hash.is_some();
     let result = if full_read || identity_only {
         let (Some(account_hash), Some(organization_hash)) =
             (observed_account_hash, observed_organization_hash)

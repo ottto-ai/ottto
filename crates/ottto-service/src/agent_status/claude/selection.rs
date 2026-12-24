@@ -518,7 +518,9 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
         account_reads_off && claude_limits_withheld(status)
     };
     let has_healthy_custom_account = custom_slot_states.clone().any(|status| {
-        status.state == ClaudeConfigSlotCollectionStateV1::Fresh || limits_withheld(status)
+        status.state == ClaudeConfigSlotCollectionStateV1::Fresh
+            || (limits_withheld(status)
+                && claude_slot_connection_usable(status, OffsetDateTime::now_utc()))
     });
     let signed_in = claude_ottto_accounts_signed_in(
         custom_slot_states
@@ -537,7 +539,7 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
     let default_full_meter_needs_attention = claude_default_full_meter_needs_attention(
         default_has_full_meter_evidence,
         &default_state.state,
-    );
+    ) && !limits_withheld(&default_state);
     if has_actionable_custom_slot || default_full_meter_needs_attention {
         let current_login_available = source_health_snapshot.status == AgentStatusState::Available;
         if current_login_available {

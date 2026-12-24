@@ -291,6 +291,13 @@ fn off_clears_every_copy_of_a_provider_limit() {
     let claude = crate::agent_status::without_withheld_limits(claude);
     assert!(claude.capabilities.is_empty());
 
+    // A kept status that had no limits to lose says why it has none.
+    let bare = crate::agent_status::without_withheld_limits(codex_no_limits());
+    assert!(bare
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "account_reads_off"));
+
     let mut list = empty_codex_accounts_status();
     list.default_slot.collection.quota_snapshot = Some(CodexAccountSlotQuotaSnapshotV1 {
         captured_at: "2026-08-23T00:00:00Z".to_string(),
@@ -580,22 +587,44 @@ fn claude_default_login_keeps_only_status_line_limits_while_off() {
         .any(|diagnostic| diagnostic.code == "claude_oauth_usage_unavailable"));
 
     let now = current_unix_seconds();
-    write_claude_statusline_cache(
-        &support,
-        &ClaudeStatusLineRateLimitCache {
-            schema_version: CLAUDE_STATUSLINE_RATE_LIMIT_CACHE_SCHEMA_VERSION,
-            observed_under_account_identifier_hash: ClaudeBindingFixture::hashes(MAX_20X).0,
-            observed_under_organization_identifier_hash: None,
-            observed_under_account_method: "config_dir".to_string(),
-            observed_at_epoch_seconds: now,
-            windows: vec![ClaudeStatusLineRateLimitWindow {
-                name: "seven_day".to_string(),
-                used_percent: 44,
-                resets_at_epoch_seconds: now + 7 * 24 * 60 * 60,
-            }],
-        },
-    )
-    .expect("write status line cache");
+    let (account, organization) = ClaudeBindingFixture::hashes(MAX_20X);
+    let save_status_line = |organization: Option<String>, seconds_ago: u64| {
+        write_claude_statusline_cache(
+            &support,
+            &ClaudeStatusLineRateLimitCache {
+                schema_version: CLAUDE_STATUSLINE_RATE_LIMIT_CACHE_SCHEMA_VERSION,
+                observed_under_account_identifier_hash: account.clone(),
+                observed_under_organization_identifier_hash: organization,
+                observed_under_account_method: "config_dir".to_string(),
+                observed_at_epoch_seconds: now - seconds_ago,
+                windows: vec![ClaudeStatusLineRateLimitWindow {
+                    name: "seven_day".to_string(),
+                    used_percent: 44,
+                    resets_at_epoch_seconds: now + 7 * 24 * 60 * 60,
+                }],
+            },
+        )
+        .expect("write status line cache");
+    };
+    // An older window of the status line is no reason to repair the login.
+    save_status_line(Some(organization), 16 * 60);
+    let stale = collect_agent_status_collection(
+        &SourceKind::ClaudeCode,
+        crate::current_rfc3339_timestamp(),
+        crate::current_rfc3339_timestamp(),
+    );
+    assert!(stale
+        .source_health_snapshot
+        .quota_windows
+        .iter()
+        .any(|window| window.organization_identifier_hash.is_some()));
+    assert!(!stale
+        .source_health_snapshot
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code.contains("needs_attention")));
+
+    save_status_line(None, 0);
     let shown: Vec<_> = crate::snapshot_sync::backend_agent_status_rows(&fixture.collect())
         .iter()
         .flat_map(|row| &row.quota_windows)
@@ -621,20 +650,33 @@ fn a_claude_login_counts_as_checked_only_when_this_check_read_it() {
         collect_registered_claude_slot_status(&slot_id, at.to_string(), binding_test_time(15))
     };
     let (first, second) = (binding_test_time(0), binding_test_time(1));
+    assert_eq!(claude_slot_observed_at(&slot_id), None);
     let checked = check(&first);
     assert!(
-        claude_login_checked_without_limits(&checked, &first),
+        claude_login_checked_without_limits(&checked, None),
         "{checked:?}"
     );
-    // The same status handed back by a later check that read nothing.
-    assert!(!claude_login_checked_without_limits(&checked, &second));
-    persist_one_claude_slot_collection_state(&slot_id, &checked).unwrap();
+    // A later check that read nothing hands the kept status back, also when it
+    // runs in the same second.
+    let kept = claude_slot_observed_at(&slot_id);
+    assert_eq!(kept.as_ref(), Some(&first));
+    assert!(!claude_login_checked_without_limits(
+        &checked,
+        kept.as_deref()
+    ));
+    assert!(claude_login_checked_without_limits(
+        &check(&second),
+        kept.as_deref()
+    ));
 
     fs::write(support.join(CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE), "").unwrap();
-    let stopped = check(&second);
+    let stopped = check(&binding_test_time(2));
     assert_eq!(
         stopped.state,
         ClaudeConfigSlotCollectionStateV1::CollectionPaused
     );
-    assert!(!claude_login_checked_without_limits(&stopped, &second));
+    assert!(!claude_login_checked_without_limits(
+        &stopped,
+        Some(&second)
+    ));
 }

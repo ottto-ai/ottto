@@ -664,6 +664,12 @@ fn check_account(guard: &mut RunGuard) {
         .map_err(|_| ())
     })();
     match ended {
+        // A stop request keeps the next read from running; that is no failure.
+        Ok(Some(
+            CodexSetupValidationEnd::WorkspaceNotKept | CodexSetupValidationEnd::ReadFailed,
+        )) if run.cancelled() => {
+            guard.finish(CodexAccountSignInOutcomeV1::Cancelled, CANCELLED_MESSAGE)
+        }
         Ok(Some(end)) => guard.finish(validation_outcome(end), ""),
         Ok(None) => guard.finish(CodexAccountSignInOutcomeV1::Cancelled, CANCELLED_MESSAGE),
         Err(()) => {

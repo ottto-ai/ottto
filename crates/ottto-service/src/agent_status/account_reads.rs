@@ -365,8 +365,16 @@ fn has_provider_limits(snapshot: &AgentStatusSnapshot) -> bool {
             .any(|capability| names_missing_limit(&capability.capability))
 }
 
+/// An account's status without limits says why, also when it had none to lose.
+fn lacks_reason(snapshot: &AgentStatusSnapshot) -> bool {
+    snapshot.source != SourceKind::Pi
+        && snapshot.account.is_some()
+        && !has_limits(snapshot)
+        && !marked_account_reads_off(snapshot)
+}
+
 fn withholds_limits(snapshot: &AgentStatusSnapshot) -> bool {
-    has_provider_limits(snapshot) && account_reads_off()
+    (has_provider_limits(snapshot) || lacks_reason(snapshot)) && account_reads_off()
 }
 
 /// While the setting is off, a status loses the limits a provider gave,
@@ -375,25 +383,23 @@ pub(crate) fn without_withheld_limits(mut snapshot: AgentStatusSnapshot) -> Agen
     if !withholds_limits(&snapshot) {
         return snapshot;
     }
-    snapshot.quota_windows = vec![unsupported_quota_window("usage")];
-    snapshot.credit_balances.clear();
-    snapshot.capabilities.retain(|capability| {
-        !matches!(capability.capability.as_str(), "quota_windows" | "credits")
-            && !names_missing_limit(&capability.capability)
-    });
-    snapshot
-        .diagnostics
-        .retain(|diagnostic| !names_limits(diagnostic));
+    if has_provider_limits(&snapshot) {
+        snapshot.quota_windows = vec![unsupported_quota_window("usage")];
+        snapshot.credit_balances.clear();
+        snapshot.capabilities.retain(|capability| {
+            !matches!(capability.capability.as_str(), "quota_windows" | "credits")
+                && !names_missing_limit(&capability.capability)
+        });
+        snapshot
+            .diagnostics
+            .retain(|diagnostic| !names_limits(diagnostic));
+    }
     mark_account_reads_off(&mut snapshot);
     snapshot
 }
 
-/// [`without_withheld_limits`] for every status of a collection. An account's
-/// status without limits says why, also when it had none to lose.
+/// [`without_withheld_limits`] for every status of a collection.
 pub(super) fn withhold_collection_limits(collection: &mut AgentStatusCollection) {
-    if !account_reads_off() {
-        return;
-    }
     for snapshot in collection
         .snapshots
         .iter_mut()
@@ -401,10 +407,6 @@ pub(super) fn withhold_collection_limits(collection: &mut AgentStatusCollection)
     {
         if withholds_limits(snapshot) {
             *snapshot = without_withheld_limits(snapshot.clone());
-        }
-        if snapshot.source != SourceKind::Pi && snapshot.account.is_some() && !has_limits(snapshot)
-        {
-            mark_account_reads_off(snapshot);
         }
     }
 }

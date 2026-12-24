@@ -661,6 +661,14 @@ pub(in crate::agent_status) fn projected_claude_anchor_health(
     }
 }
 
+/// When the kept status of a slot was collected.
+pub(crate) fn claude_slot_observed_at(slot_id: &str) -> Option<String> {
+    read_persisted_claude_slot_collection_state()
+        .slots
+        .remove(slot_id)?
+        .observed_at
+}
+
 pub(crate) fn annotate_claude_accounts_status(
     mut status: ClaudeAccountsStatusV1,
 ) -> ClaudeAccountsStatusV1 {
@@ -687,16 +695,20 @@ pub(crate) fn annotate_claude_accounts_status(
         }
     }
     // Provider limits from before the setting was turned off; limits Claude
-    // Code itself saved never have this copy.
+    // Code itself saved never have this copy, scoped limits or credits.
     if account_reads_off() {
         for descriptor in std::iter::once(&mut status.default_slot)
             .chain(status.managed_slots.iter_mut())
             .chain(status.external_slots.iter_mut())
         {
-            if descriptor.collection.quota_snapshot.take().is_some() {
-                descriptor.collection.has_account_windows = false;
-                descriptor.collection.has_scoped_limits = false;
-                descriptor.collection.has_credit_balances = false;
+            let collection = &mut descriptor.collection;
+            if collection.quota_snapshot.take().is_some()
+                || collection.has_scoped_limits
+                || collection.has_credit_balances
+            {
+                collection.has_account_windows = false;
+                collection.has_scoped_limits = false;
+                collection.has_credit_balances = false;
             }
         }
     }

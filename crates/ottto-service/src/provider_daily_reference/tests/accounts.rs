@@ -361,7 +361,8 @@ fn split_payload() -> Value {
 
 /// [regress] A pause before admission, while the attempt is saved, during the
 /// provider read, while a batch waits for its token or after one batch stops
-/// the whole tick without clearing consent or earning proof.
+/// the whole tick without clearing consent or earning proof. An attempt held
+/// before its request is put back, also a login's first one.
 #[test]
 #[serial_test::serial]
 fn pause_stops_due_logins_until_resume() {
@@ -420,12 +421,13 @@ fn pause_stops_due_logins_until_resume() {
         }
     }
 
-    for (pause, reads, sends) in [
-        ("admission", 0, 0),
-        ("save", 0, 0),
-        ("read", 1, 0),
-        ("token", 1, 0),
-        ("batch", 1, 1),
+    for (pause, reads, sends, read_before) in [
+        ("admission", 0, 0, true),
+        ("save", 0, 0, true),
+        ("save", 0, 0, false),
+        ("read", 1, 0, true),
+        ("token", 1, 0, true),
+        ("batch", 1, 1, true),
     ] {
         let collector = collector("pause-logins");
         enabled(&collector);
@@ -445,6 +447,13 @@ fn pause_stops_due_logins_until_resume() {
         let ids = &before.discovery.as_ref().unwrap().accounts;
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().all(|id| before.entries[id].proof.is_some()));
+        let mut before = before.clone();
+        if !read_before {
+            for id in ids {
+                collector.state.restore(id, &Default::default()).unwrap();
+            }
+            before.entries.clear();
+        }
         if pause == "admission" {
             disable_snapshot_source(root, Codex).unwrap();
         }
@@ -484,28 +493,6 @@ fn pause_stops_due_logins_until_resume() {
         assert_eq!(resumed.calls.borrow().len(), 2);
         assert_eq!(io.transport.batches.borrow().len(), sends + 2);
     }
-}
-
-/// [regress] The first attempt of a login, held before its request, left its
-/// attempt time behind and the login waited out the cadence.
-#[test]
-fn a_first_attempt_that_was_held_leaves_no_entry() {
-    let collector = collector("held-first-attempt");
-    let before = collector.state.load_file();
-    let mut attempt = collector.state.load("identity");
-    let unread = attempt.clone();
-    attempt.identity = "identity".to_string();
-    attempt.last_fetch_epoch_seconds = unix_seconds(now());
-    collector.state.save(&attempt).unwrap();
-    collector.state.restore("identity", &unread).unwrap();
-    assert_eq!(collector.state.load_file(), before);
-
-    collector.state.save(&attempt).unwrap();
-    let earlier = attempt.clone();
-    attempt.last_fetch_epoch_seconds += 1;
-    collector.state.save(&attempt).unwrap();
-    collector.state.restore("identity", &earlier).unwrap();
-    assert!(collector.state.load("identity") == earlier);
 }
 
 pub(super) fn set_disclosure(collector: &Collector, disclosure: &str) {

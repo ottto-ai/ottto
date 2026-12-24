@@ -285,7 +285,9 @@ with the settings answer it already requests. While the answer is off:
 - saved limits stay on disk but no status shows or uploads them. The account and
   workspace of each home stay known from the last validated reading while the
   login file still names them. Sessions already counted keep their account. A new
-  session can get its account from an older reading than it would with reads on;
+  session without stronger evidence can gain or lose its account compared with
+  reads on: an older matching reading stays usable after a failure or once it
+  has aged, and so does a recent rejection of that login;
 - a session can start without limits, for a login that an earlier read validated
   at any time. Every login and account check still applies.
 

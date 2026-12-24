@@ -324,6 +324,7 @@ use claude::slot_state::bounded_claude_collection_timestamp;
 use claude::slot_state::claude_anchor_target_id;
 #[cfg(test)]
 use claude::slot_state::claude_slot_collection_state_path;
+pub(crate) use claude::slot_state::claude_slot_observed_at;
 #[cfg(test)]
 use claude::slot_state::derive_claude_account_anchor_coverage;
 use claude::slot_state::derive_unresolved_claude_accounts;
