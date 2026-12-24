@@ -1433,6 +1433,8 @@ struct Relay {
     last_body: Vec<u8>,
     compositions: Vec<Value>,
     status: u16,
+    /// Statuses for the next posts, before `status` applies.
+    statuses: VecDeque<u16>,
     fail_after: Option<usize>,
     /// The app is paused once this many posts went out, while the next one
     /// waits for its turn.
@@ -1472,7 +1474,7 @@ impl Uploader for Relay {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let scripted = self.replies.pop_front();
-        let status = self.status;
+        let status = self.statuses.pop_front().unwrap_or(self.status);
         let interrupt_first = self.interrupt_first;
         let server = std::thread::spawn(move || {
             if interrupt_first {
@@ -1568,6 +1570,7 @@ impl Example {
             last_body: Vec::new(),
             compositions: Vec::new(),
             status: 200,
+            statuses: Default::default(),
             fail_after: None,
             pause_after: None,
             paused: Cell::new(false),
