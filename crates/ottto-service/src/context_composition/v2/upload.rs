@@ -224,6 +224,8 @@ pub(super) struct UploadResult {
     pub(super) start_lost: bool,
     /// Left out under a start date: the folder has no day since the start.
     pub(super) left_no_day: bool,
+    /// The receipts could not be read, so a lost start would not show.
+    pub(super) receipt_unread: bool,
 }
 
 impl UploadResult {
@@ -236,6 +238,7 @@ impl UploadResult {
             receipt: None,
             start_lost: false,
             left_no_day: false,
+            receipt_unread: false,
         }
     }
 }
@@ -301,7 +304,12 @@ pub(super) fn upload_checked(
         Some((ack, stamp)) => (Some(ack), Some(stamp)),
         None => match UploadAck::load_stamped(&path) {
             Ok(read) => read,
-            Err(_) => return UploadResult::only(UploadOutcome::Failed),
+            Err(_) => {
+                return UploadResult {
+                    receipt_unread: true,
+                    ..UploadResult::only(UploadOutcome::Failed)
+                };
+            }
         },
     };
     let mut disk = OnDisk::Prior;
@@ -420,6 +428,7 @@ fn upload_known(
         receipt: None,
         start_lost: false,
         left_no_day: false,
+        receipt_unread: false,
     };
     let Ok(payload) = serde_json::to_value(&request) else {
         return failed;

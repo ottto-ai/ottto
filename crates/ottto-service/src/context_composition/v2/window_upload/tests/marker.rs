@@ -49,7 +49,7 @@ pub(super) fn assert_marker_only(e: &mut Example) {
     );
 }
 
-fn saved_record(e: &Example) -> Record {
+pub(super) fn saved_record(e: &Example) -> Record {
     let path = scope_path(&e.dir, SOURCE, SCOPE);
     let mut scope = super::super::super::scope::load_scope(&path, SOURCE, SCOPE)
         .unwrap()

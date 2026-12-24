@@ -193,6 +193,40 @@ fn a_lost_start_and_an_account_change_send_nothing_old(source: Source) {
     handover.env.cleanup();
 }
 
+/// The run health report says how many folders wait, 0 included. A pass that
+/// did not look at every folder, because the start is unclear or its first
+/// day has not come, reports no number.
+fn the_report_counts_the_folders_that_wait(source: Source) {
+    let handover = Handover::new("start-lost-report", source, Some(1));
+    let env = &handover.env;
+    let reported = |n| {
+        let mut pass = pass_for("b", &handover.signed_in);
+        let stats = run_pass(env, source, n, "device-b", &mut pass);
+        let entry = health::HealthEntry::finished("agent", &stats, 0, day(n));
+        let worker = health::WorkerCounts::default();
+        let body = health::body(&entry, day_of(day(n).date()), "m", worker).unwrap();
+        body.get("uploads_start_lost").cloned()
+    };
+    append_records(&handover.path, &handover.work(2, AFTER));
+    assert_eq!(reported(2), Some(json!(0)));
+
+    let saved = crate::backfill::backfill_state_path(&env.state);
+    fs::write(&saved, b"{ not json").unwrap();
+    assert_eq!(reported(3), None, "an unclear start");
+
+    fs::remove_file(&saved).unwrap();
+    append_records(&handover.path, &handover.work(3, AFTER));
+    // Held after it was read, then held without being read. Each run counts
+    // from zero, and the folder once.
+    for _ in 0..2 {
+        assert_eq!(reported(3), Some(json!(1)));
+    }
+
+    save_start(env, "b", Some(5));
+    assert_eq!(reported(4), None, "before the first day");
+    handover.env.cleanup();
+}
+
 /// An account that never had a start is not held back by this: its receipts
 /// name no start, and those of the account before it are for another device.
 fn an_account_without_a_start_never_waits(source: Source) {
@@ -255,4 +289,14 @@ fn claude_without_a_start_never_waits() {
 #[test]
 fn codex_without_a_start_never_waits() {
     an_account_without_a_start_never_waits(Source::Codex);
+}
+
+#[test]
+fn claude_reports_how_many_folders_wait() {
+    the_report_counts_the_folders_that_wait(Source::Claude);
+}
+
+#[test]
+fn codex_reports_how_many_folders_wait() {
+    the_report_counts_the_folders_that_wait(Source::Codex);
 }

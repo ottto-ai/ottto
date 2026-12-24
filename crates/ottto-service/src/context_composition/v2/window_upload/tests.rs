@@ -29,6 +29,20 @@ fn hint(name: &str, day: i64) -> Hint {
     }
 }
 
+pub(in crate::context_composition::v2) fn typed_hint(at: OffsetDateTime) -> FetchedHint {
+    Hint {
+        at: at.unix_timestamp_nanos() as i64,
+        token_types: true,
+        labels_on_since: Some(1),
+        ..hint("a", 0)
+    }
+    .into()
+}
+
+pub(in crate::context_composition::v2) fn decode_columns(body: &Value) -> Value {
+    columns::tests::decode(body)
+}
+
 impl Gate {
     fn observe(&mut self, h: Hint, now: i64) {
         self.update(h.into(), ClockSample::Known(now), now);
@@ -1365,6 +1379,7 @@ thread_local! {
     static LOGOUT: Cell<bool> = const { Cell::new(false) };
     // A post is built and next waits for its turn.
     static WAITING: Cell<bool> = const { Cell::new(false) };
+    static BEFORE_SETTLEMENT: Cell<Option<fn(&mut Gate)>> = const { Cell::new(None) };
     static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
 }
 
@@ -1375,6 +1390,15 @@ pub(super) fn before_transport(attempt: u32) {
         } else {
             PAUSE.set(Some((on, pause)));
         }
+    }
+}
+
+pub(super) fn before_settlement_publish(run: &Run) {
+    if let Some(change) = BEFORE_SETTLEMENT.take() {
+        let path = install_path(&run.state_dir, SOURCE.label());
+        let mut saved = read_json::<InstallRecord>(&path).unwrap().unwrap();
+        change(&mut saved.gate);
+        write_json(&path, &saved).unwrap();
     }
 }
 
@@ -1615,7 +1639,15 @@ impl Example {
             stats.record_ack(result.ack);
         }
         let (index, handed) = (&mut self.index, &mut self.handed);
-        send(&run, SOURCE, index, &mut target, handed, &mut stats);
+        send(
+            &run,
+            SOURCE,
+            index,
+            &|_| false,
+            &mut target,
+            handed,
+            &mut stats,
+        );
         (stats, target.details_enabled)
     }
 

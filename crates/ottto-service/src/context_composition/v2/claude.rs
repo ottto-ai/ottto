@@ -24,7 +24,7 @@ use crate::composition_kinds::{
     self as kinds, Author, ClaudeAttachment, Kind, LineCtx, Part, Verdict,
 };
 use crate::context_counter::{
-    CacheChange, CallStatus, Charge, HeldText, InputTypes, Key, Usage, Window,
+    CacheChange, CallStatus, Charge, HeldText, InputTypes, Key, Usage, WakeReason, Window,
 };
 use crate::snapshots::claude_request_money::{claude_cache_creation, CacheCreation};
 use crate::snapshots::{claude_fork_line_provenance, ClaudeForkLineProvenance};
@@ -382,7 +382,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         return;
     }
     let Ok(text) = std::str::from_utf8(line) else {
-        out.stats.bad_lines += 1;
+        out.bad_line(state);
         return;
     };
     let text = text.trim();
@@ -392,25 +392,25 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     if !text.starts_with('{') {
         // Valid JSON that is not an object carries nothing the reader uses.
         if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-            out.stats.bad_lines += 1;
+            out.bad_line(state);
         }
         return;
     }
     let owned: Option<String>;
     let Some(view) = decode_view!(text, owned, ClaudeLine) else {
-        out.stats.bad_lines += 1;
+        out.bad_line(state);
         return;
     };
     // A malformed fork marker leaves the record's origin unknown: skipped.
     let fork = fork_provenance(view.forked_from);
     if fork == ClaudeForkLineProvenance::Invalid {
-        out.stats.bad_lines += 1;
+        out.bad_line(state);
         return;
     }
     out.stats.lines += 1;
 
     let ts = line_timestamp(view.timestamp, view.ts);
-    if out.before_import(ts) {
+    if out.before_import(state, ts) {
         return;
     }
     let ts_secs = ts.map(|ts| ts.unix_timestamp());
@@ -418,6 +418,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());
     let line_type = view.kind.str();
     let line_type = line_type.as_deref().unwrap_or("");
+    // A copy of messages already read, with its keys in another order.
+    if line_type == "api-request-blob" {
+        return;
+    }
 
     // A branch or fork stamps each record it copies with `forkedFrom`. A
     // copy without the marker (a resume, a restored file) keeps its original
@@ -447,8 +451,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let synthetic = line_type == "assistant"
         && message.as_ref().and_then(|m| m.model.str()).as_deref() == Some("<synthetic>");
     let labels = out.counter_labels(state, ts);
-    let window =
-        !synthetic && line_type != "api-request-blob" && out.counter(state, copied).is_some();
+    let window = !synthetic && out.counter(state, copied).is_some();
     let ts_ms = ts.and_then(line_timestamp_ms);
     if window && let Some(w) = out.counter(state, copied) {
         w.note_time(ts_ms);
@@ -562,7 +565,16 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         w.measured(usage);
                         w.recharged(charge);
                     }
-                    _ => w.measured(usage),
+                    Some((ChargedLine::BeforeBirth, _)) => {
+                        w.repeated();
+                        w.measured(usage);
+                    }
+                    Some((ChargedLine::No, _)) | None => {
+                        // A declined usage line may hide a distinct request,
+                        // even under the same message ID.
+                        w.lost_interval();
+                        w.measured(usage);
+                    }
                 }
             }
         }
@@ -640,7 +652,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             w.reply_item(key, tokens_for_chars(chars));
         }
         let Some(id) = id else { continue };
-        if (copied || synthetic || line_type == "api-request-blob" || (window && !reply))
+        if (copied || synthetic || (window && !reply))
             && state
                 .open_calls
                 .get(id.as_ref())
@@ -810,11 +822,72 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     Some(tool) => skill_key(kinds::names::skill_tool(&tool, labels)),
                     None => Key::part(part.as_str()),
                 };
+                if let Some(w) = out.counter(state, copied) {
+                    arrival(w, part, &line_value, &line_value["message"]["content"]);
+                }
                 entered(out, state, copied, key, tokens, weight);
                 out.composition(state, day, slot, tokens, 0, None, ts_secs, copied);
             }
         }
     }
+}
+
+/// Only metadata on the receiving item can establish who sent it.
+fn arrival(w: &mut Window, part: Part, item: &Value, content: &Value) {
+    let origin = &item["origin"];
+    match origin["kind"].as_str() {
+        Some("peer") => w.arrived(WakeReason::OtherSession),
+        Some("task-notification") if origin["producer"] == "session-task" => {
+            let text = content.as_str().or_else(|| {
+                content.as_array()?.iter().find_map(|block| {
+                    if block["type"] == "text" {
+                        block["text"].as_str()
+                    } else {
+                        None
+                    }
+                })
+            });
+            if part == Part::BackgroundReports && text.is_some_and(command_notice) {
+                w.arrived(WakeReason::BackgroundCommand);
+            }
+        }
+        Some("human") => w.arrived(WakeReason::User),
+        None if matches!(part, Part::ByYou | Part::ByAgent) && item["humanTurn"] == true => {
+            w.arrived(WakeReason::User);
+        }
+        _ => {}
+    }
+}
+
+/// A task notice can also be an agent's answer. Check only the outer
+/// status and summary, never a quotation in the output.
+fn command_notice(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.next() == Some("<task-notification>")
+        && [
+            ("<task-id>", "</task-id>"),
+            ("<tool-use-id>", "</tool-use-id>"),
+            ("<output-file>", "</output-file>"),
+        ]
+        .into_iter()
+        .all(|(open, close)| {
+            lines
+                .next()
+                .and_then(|line| line.strip_prefix(open)?.strip_suffix(close))
+                .is_some_and(|value| !value.is_empty() && !value.contains('<'))
+        })
+        && matches!(
+            lines.next(),
+            Some(
+                "<status>completed</status>"
+                    | "<status>failed</status>"
+                    | "<status>killed</status>"
+                    | "<status>stopped</status>"
+            )
+        )
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("<summary>Background command "))
 }
 
 fn entered(
@@ -935,6 +1008,11 @@ fn attachment(
                     }
                     return;
                 }
+            }
+            if att_type == "queued_command"
+                && let Some(w) = out.counter(state, copied)
+            {
+                arrival(w, part, &att, &att["prompt"]);
             }
             // Only files read are listed (the top-file parts); a mentioned
             // or changed file is context, not a read.

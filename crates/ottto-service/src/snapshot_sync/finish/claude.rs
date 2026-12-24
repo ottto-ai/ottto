@@ -10,13 +10,13 @@ use super::{
 /// Folds Claude's local request and telemetry evidence into this pass's bodies:
 /// root accounts, the telemetry seed and accepted identity rows, the evidence
 /// fold with its side-call re-read queue and the copy-derived ledger save. Returns
-/// the usage-authority disposition and whether the census withheld a body.
+/// the usage-authority disposition.
 pub(super) fn fold_usage_authority(
     env: &FinishEnv<'_>,
     index: &mut ScanIndex,
     scan_result: &mut SourceScanResult,
     upload_progress: &mut SnapshotUploadProgress,
-) -> Result<(crate::snapshots::ClaudeUsageAuthorityDisposition, bool)> {
+) -> Result<crate::snapshots::ClaudeUsageAuthorityDisposition> {
     let FinishEnv {
         machine_id,
         support_dir,
@@ -54,18 +54,17 @@ pub(super) fn fold_usage_authority(
             0
         }
     };
-    let (mut disposition, census_withheld, stats) =
-        apply_claude_local_evidence_to_scan_with_ledger_and_budget(
-            support_dir,
-            scan_result,
-            index,
-            Some(&upload_progress.accepted_identity_buckets),
-            crate::snapshots::claude_request_identity::WireBudget {
-                max_item_bytes: identity_item_cap,
-                reservation: Some(&reserve_cache_bytes),
-            },
-            telemetry_window.zip(telemetry_ledger.as_deref_mut()),
-        );
+    let (mut disposition, stats) = apply_claude_local_evidence_to_scan_with_ledger_and_budget(
+        support_dir,
+        scan_result,
+        index,
+        Some(&upload_progress.accepted_identity_buckets),
+        crate::snapshots::claude_request_identity::WireBudget {
+            max_item_bytes: identity_item_cap,
+            reservation: Some(&reserve_cache_bytes),
+        },
+        telemetry_window.zip(telemetry_ledger.as_deref_mut()),
+    );
     upload_progress.telemetry_only = telemetry_ledger;
     scan_result.queue_side_call_hints(
         index,
@@ -92,5 +91,5 @@ pub(super) fn fold_usage_authority(
     if let Ok(counts) = serde_json::to_string(&stats.context_file_birth) {
         eprintln!("local snapshot sync: claude context basis counts={counts}");
     }
-    Ok((disposition, census_withheld))
+    Ok(disposition)
 }

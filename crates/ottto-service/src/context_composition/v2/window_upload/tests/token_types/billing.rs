@@ -622,6 +622,7 @@ fn copied_replies_are_billed_once_on_the_owning_file() {
             assert_eq!(item_totals(&first), owner);
             assert_eq!(item_totals(&next), other);
             assert_eq!(next.units.values().next().unwrap().1.head[0], 2);
+            assert_eq!(next.units.values().next().unwrap().1.wake_ups, Some(vec![]));
         }
     }
 }
@@ -654,13 +655,17 @@ fn quiet_window_survives_fourteen_days_but_never_skipped_bytes() {
     index
         .begin_counts(&mut resumed, Mode::Forward, 30, 60, None, 4, 102)
         .unwrap();
-    let line = assistant("b", "10:01:00", 100, 10, 3);
+    let line = assistant("b", "12:01:00", 100, 10, 3);
     with_sink(|out| claude::handle_line(out, &mut resumed, line.to_string().as_bytes()));
     finish(&mut resumed.counts, 4, true);
     let record = &resumed.counts[0];
     assert_eq!(record.generation, cp.parse.counts[0].generation);
     let day = &record.units.values().next().unwrap().1;
     assert_eq!((day.head[0], day.head[2]), (2, 1));
+    assert_eq!(
+        json!(day.wake_ups),
+        json!([["unknown", "claude-haiku-4-5", [1, 100, 0, 10, 0]]])
+    );
     assert_eq!(
         item_totals(record).values().copied().collect::<Vec<_>>(),
         [[100, 0, 110, 0, 8]]
@@ -670,6 +675,326 @@ fn quiet_window_survives_fourteen_days_but_never_skipped_bytes() {
     assert!(cp.parse.counts[0].window.is_none());
     assert_eq!(&cp.parse.counts[0].units, expected);
     assert!(!cp.compact_idle(6, 15 * DAY_SECS));
+    let mut resumed = cp.parse.into_state().unwrap();
+    index
+        .begin_counts(&mut resumed, Mode::Forward, 30, 60, None, 7, 103)
+        .unwrap();
+    with_sink(|out| {
+        out.compacted(&mut resumed, false, None, None);
+        claude::handle_line(out, &mut resumed, line.to_string().as_bytes());
+    });
+    finish(&mut resumed.counts, 7, true);
+    assert!(resumed.counts[0]
+        .units
+        .values()
+        .next()
+        .unwrap()
+        .1
+        .wake_ups
+        .is_none());
+}
+
+#[test]
+fn wake_inputs_match_the_charge_on_its_own_day() {
+    let first = assistant("a", "22:59:59", 0, 100, 5);
+    let mut next = assistant("b", "00:00:00", 90, 30, 7);
+    next["timestamp"] = json!("2026-08-03T00:00:00Z");
+    next["message"]["usage"]["input_tokens"] = json!(8);
+    next["message"]["usage"]["cache_creation"] = json!({
+        "ephemeral_1h_input_tokens": 20, "ephemeral_5m_input_tokens": 10
+    });
+    let case = Case {
+        name: "overnight",
+        source: Source::Claude,
+        lines: vec![first, next],
+    };
+    let cost = claude_cost(&money::billed_items(&case.lines, None));
+    let [read, hour, short, input, output] = *cost.values().next_back().unwrap();
+    assert_eq!([read, hour, short, input, output], [90, 20, 10, 8, 7]);
+    for cuts in [false, true] {
+        let record = read_from(&case, cuts, money::birth());
+        assert_eq!(item_totals(&record), cost);
+        let (_, day) = record.units.values().next_back().unwrap();
+        assert_eq!(
+            json!(day.wake_ups),
+            json!([["unknown", "claude-haiku-4-5", [1, read, hour, short, input]]])
+        );
+    }
+}
+
+#[test]
+fn claude_arrivals_need_proof_and_count_each_reason_once() {
+    let user = json!({"type":"user","origin":{"kind":"human"},"message":{"content":"x"}});
+    let reminder = json!([
+        {"type":"text","text":"<system-reminder>notice</system-reminder>"},
+        {"type":"text","text":"typed text"}
+    ]);
+    let peer = json!({"type":"attachment","attachment":{"type":"queued_command",
+        "commandMode":"prompt","origin":{"kind":"peer"},"prompt":"x"}});
+    let notice = |summary: &str| {
+        json!({"type":"user",
+        "origin":{"kind":"task-notification","producer":"session-task"},
+        "message":{"content":format!("<task-notification>\n<task-id>x</task-id>\n<tool-use-id>y</tool-use-id>\n<output-file>z</output-file>\n<status>completed</status>\n<summary>{summary}</summary>\n</task-notification>")}})
+    };
+    for (reason, arrivals) in [
+        ("other_session", vec![peer.clone(), peer.clone()]),
+        ("user", vec![user.clone()]),
+        (
+            "user",
+            vec![json!({"type":"user","origin":{"kind":"human"},
+            "message":{"content":reminder}})],
+        ),
+        (
+            "unknown",
+            vec![json!({"type":"user","humanTurn":true,
+            "message":{"content":reminder}})],
+        ),
+        (
+            "user",
+            vec![json!({"type":"user","humanTurn":true,"message":{"content":"x"}})],
+        ),
+        ("several", vec![peer, user]),
+        (
+            "background_command",
+            vec![notice("Background command finished")],
+        ),
+        ("unknown", vec![notice("Agent finished")]),
+        (
+            "unknown",
+            vec![notice("Agent quoted Background command finished")],
+        ),
+        (
+            "unknown",
+            vec![json!({"type":"user","message":{"content":"<cross-session-message>"}})],
+        ),
+        (
+            "unknown",
+            vec![json!({"type":"attachment","attachment":{"type":"session_cron_carry"}})],
+        ),
+    ] {
+        let mut lines = vec![assistant("a", "10:00:00", 0, 100, 0)];
+        lines.extend(arrivals);
+        lines.push(assistant("b", "11:00:00.001", 100, 0, 0));
+        let case = Case {
+            name: "arrival",
+            source: Source::Claude,
+            lines,
+        };
+        let record = read(&case, true);
+        let (_, day) = record.units.values().next_back().unwrap();
+        assert_eq!(
+            json!(day.wake_ups),
+            json!([[reason, "claude-haiku-4-5", [1, 100, 0, 0, 0]]])
+        );
+    }
+}
+
+#[test]
+fn codex_restatement_does_not_move_the_clock_or_prove_a_reason() {
+    let mut case = codex_cases().remove(0);
+    assert_eq!(case.name, "restated");
+    let n = case.lines.len();
+    case.lines[n - 3]["timestamp"] = json!("2026-10-18T10:30:00Z");
+    case.lines[n - 2]["timestamp"] = json!("2026-10-18T11:00:00Z");
+    case.lines[n - 1]["timestamp"] = json!("2026-10-18T11:30:00.001Z");
+    case.lines
+        .insert(n - 1, json!({"type":"compacted","payload":{}}));
+    case.lines.insert(
+        n,
+        json!({"type":"response_item","payload":{"type":"message",
+        "role":"user","content":[{"type":"input_text","text":"x"}]}}),
+    );
+    for cuts in [false, true] {
+        let record = read(&case, cuts);
+        let (_, day) = record.units.values().next_back().unwrap();
+        assert_eq!(
+            json!(day.wake_ups),
+            json!([["unknown", "gpt-5.6-sol", [1, 0, 0, 0, 228308]]])
+        );
+    }
+}
+
+#[test]
+fn a_copied_reply_cannot_interrupt_a_pause() {
+    let mut copy = assistant("copy", "11:15:00", 0, 50, 0);
+    copy["forkedFrom"] = json!({"sessionId":"parent","messageUuid":"copy"});
+    let case = Case {
+        name: "copy",
+        source: Source::Claude,
+        lines: vec![
+            assistant("a", "10:00:00", 0, 100, 0),
+            copy,
+            assistant("b", "11:30:00", 100, 0, 0),
+        ],
+    };
+    for cuts in [false, true] {
+        let record = read(&case, cuts);
+        let (_, day) = record.units.values().next_back().unwrap();
+        assert_eq!(
+            json!(day.wake_ups),
+            json!([["unknown", "claude-haiku-4-5", [1, 100, 0, 0, 0]]])
+        );
+    }
+}
+
+#[test]
+fn a_gap_in_codex_usage_withholds_the_table() {
+    let mut case = codex_cases().remove(0);
+    let last = case.lines.last_mut().unwrap();
+    last["timestamp"] = json!("2026-10-18T12:00:00Z");
+    let totals = &mut last["payload"]["thread_token_usage"];
+    for key in ["input_tokens", "total_tokens"] {
+        totals[key] = json!(totals[key].as_u64().unwrap() + 1);
+    }
+    let record = read(&case, true);
+    let (_, day) = record.units.values().next_back().unwrap();
+    assert!(day.wake_ups.is_none());
+}
+
+#[test]
+fn claude_lost_interval_omits_only_the_next_charged_day() {
+    let mut declined = assistant("other", "09:00:00", 0, 50, 0);
+    declined["message"]["id"] = json!("a");
+    let mut without_usage = assistant("b", "12:30:00", 100, 20, 0);
+    without_usage["message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("usage");
+    for (kind, between) in [
+        (
+            "cancelled",
+            vec![
+                assistant("b", "12:30:00", 100, 20, 0).to_string(),
+                assistant("b", "12:30:01", 100, 10, 0).to_string(),
+            ],
+        ),
+        ("declined", vec![declined.to_string()]),
+        ("no usage", vec![without_usage.to_string()]),
+        ("malformed", vec!["{".to_owned()]),
+        (
+            "cutoff",
+            vec![assistant("b", "06:00:00", 0, 50, 0).to_string()],
+        ),
+    ] {
+        let (_, mut state) = enabled();
+        state.counts[0].window.as_mut().unwrap().limit_day(21000);
+        with_sink(|out| {
+            out.history_cutoff = Some((money::birth(), 0));
+            let first = assistant("a", "10:00:00", 0, 100, 0);
+            claude::handle_line(out, &mut state, first.to_string().as_bytes());
+            finish(&mut state.counts, 1, false);
+            for line in between {
+                claude::handle_line(out, &mut state, line.as_bytes());
+            }
+            assert_eq!(out.stats.bad_lines, u64::from(kind == "malformed"));
+            assert_eq!(
+                out.stats.history_lines_skipped,
+                usize::from(kind == "cutoff")
+            );
+            for (id, date) in [("c", "2026-08-03"), ("d", "2026-08-04")] {
+                let mut line = assistant(id, "10:00:00", 100, 0, 0);
+                line["timestamp"] = json!(format!("{date}T10:00:00Z"));
+                claude::handle_line(out, &mut state, line.to_string().as_bytes());
+            }
+        });
+        finish(&mut state.counts, 2, true);
+        let record = &state.counts[0];
+        let mut receipt = Receipt {
+            by_column: true,
+            claude: true,
+            ..Default::default()
+        };
+        let units: Vec<Value> = record
+            .units
+            .values()
+            .map(|(_, day)| {
+                receipt.freeze(record, day, KEY, &info()).unwrap();
+                serde_json::from_str(receipt.frozen[0].get()).unwrap()
+            })
+            .collect();
+        assert_eq!(units.len(), 3, "{kind}");
+        assert_eq!(units[0]["wake_ups"], json!([0]), "{kind}");
+        assert!(units[1].get("wake_ups").is_none(), "{kind}");
+        assert_eq!(
+            units[2]["wake_ups"],
+            json!([1, "unknown", "claude-haiku-4-5", 1, 100, 0, 0, 0]),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn claude_keeps_arrivals_for_the_next_distinct_request_key() {
+    let mut synthetic = assistant("s", "11:15:00", 0, 80, 0);
+    synthetic["message"]["model"] = json!("<synthetic>");
+    for kind in ["synthetic", "repeat", "same message"] {
+        let first = assistant("a", "10:00:00", 0, 100, 0);
+        let mut lines = vec![first.clone()];
+        let mut next = assistant("b", "11:30:00", 100, 10, 0);
+        if kind == "same message" {
+            next["message"]["id"] = json!("a");
+        } else {
+            // A different message ID makes the repeated line open a reply.
+            lines.push(synthetic.clone());
+        }
+        lines.push(json!({"type":"user","origin":{"kind":"human"},"message":{"content":"x"}}));
+        if kind == "repeat" {
+            lines.push(first);
+        }
+        lines.push(next);
+        let case = Case {
+            name: kind,
+            source: Source::Claude,
+            lines,
+        };
+        for cuts in [false, true] {
+            let record = read(&case, cuts);
+            let (_, day) = record.units.values().next().unwrap();
+            assert_eq!(
+                json!(day.wake_ups),
+                json!([["user", "claude-haiku-4-5", [1, 100, 0, 10, 0]]]),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_backwards_time_keeps_the_later_clock_across_midnight() {
+    let mut case = codex_cases().remove(0);
+    let n = case.lines.len();
+    case.lines.remove(n - 2); // Remove the restatement.
+    case.lines[n - 4]["timestamp"] = json!("2026-10-18T23:50:00Z");
+    case.lines[n - 3]["timestamp"] = json!("2026-10-18T22:40:00Z");
+    case.lines[n - 2]["timestamp"] = json!("2026-10-19T00:00:00Z");
+    let record = read(&case, true);
+    let days: Vec<_> = record.units.values().map(|(_, day)| day).collect();
+    assert_eq!(days.len(), 2);
+    assert!(days[0].wake_ups.is_none());
+    assert_eq!(days[1].wake_ups, Some(vec![]));
+}
+
+#[test]
+fn codex_outside_turn_or_reset_breaks_the_interval() {
+    for reset in [false, true] {
+        let mut case = codex_cases().remove(0);
+        let n = case.lines.len();
+        case.lines.remove(n - 2);
+        if reset {
+            let payload = &mut case.lines[n - 2]["payload"];
+            payload["thread_token_usage"] = payload["usage"].clone();
+        } else {
+            case.lines[n - 3]["payload"]["turn_id"] = json!("2");
+        }
+        case.lines[n - 2]["timestamp"] = json!("2026-10-19T00:00:00Z");
+        let record = read(&case, true);
+        let (_, day) = record.units.values().next_back().unwrap();
+        assert!(day.wake_ups.is_none());
+        assert_eq!(
+            *item_totals(&record).values().next_back().unwrap(),
+            [0, 0, 0, 228308, 782]
+        );
+    }
 }
 
 #[test]

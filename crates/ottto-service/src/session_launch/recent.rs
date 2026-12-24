@@ -408,8 +408,9 @@ fn codex_folder_rows(connection: &Connection) -> Result<Vec<(String, Option<i64>
     if !columns.iter().any(|column| column == "archived") {
         return Err("codex_schema");
     }
-    let query = format!("SELECT cwd, {timestamp} AS stamp FROM threads WHERE archived=0 AND cwd IS NOT NULL ORDER BY stamp DESC LIMIT 200");
-    let mut statement = connection.prepare(&query).map_err(|_| "codex_schema")?;
+    let mut statement = connection
+        .prepare(&codex_folder_query(timestamp))
+        .map_err(|_| "codex_schema")?;
     let rows = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .map_err(|_| "codex_database")?;
@@ -417,9 +418,50 @@ fn codex_folder_rows(connection: &Connection) -> Result<Vec<(String, Option<i64>
         .map_err(|_| "codex_database")
 }
 
+fn codex_folder_query(timestamp: &str) -> String {
+    format!(
+        "SELECT cwd, {timestamp} AS stamp FROM threads WHERE archived=0 AND cwd IS NOT NULL ORDER BY stamp DESC LIMIT 200"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// [regress] The query reads the table once and sorts once, with or without
+    /// an index. Codex owns this database, so the query cannot name an index.
+    #[test]
+    fn codex_folder_query_reads_threads_once() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, updated_at INTEGER, updated_at_ms INTEGER, archived INTEGER);",
+            )
+            .unwrap();
+        for index in ["", "CREATE INDEX by_archived ON threads(archived);"] {
+            connection.execute_batch(index).unwrap();
+            for timestamp in ["updated_at_ms / 1000", "updated_at", "NULL"] {
+                let plan = connection
+                    .prepare(&format!(
+                        "EXPLAIN QUERY PLAN {}",
+                        codex_folder_query(timestamp)
+                    ))
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let reads = plan.iter().filter(|step| step.contains("threads")).count();
+                assert_eq!(reads, 1, "{timestamp}: {plan:?}");
+                assert!(
+                    plan[1..]
+                        .iter()
+                        .all(|step| step == "USE TEMP B-TREE FOR ORDER BY"),
+                    "{timestamp}: {plan:?}"
+                );
+                assert!(plan.len() <= 2, "{timestamp}: {plan:?}");
+            }
+        }
+    }
     #[test]
     fn timed_out_folder_scan_still_answers_cli_launchable() {
         let support = std::env::temp_dir().join(format!(

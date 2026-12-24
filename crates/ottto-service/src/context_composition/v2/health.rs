@@ -79,6 +79,9 @@ pub(super) struct HealthEntry {
     /// an old time (`replay`). Suspects found while re-reading a file whole
     /// stay on the pass log: a re-read of old history is not a new event.
     pub(super) replay_suspect_requests: u64,
+    /// Folders whose daily upload waits because the account's start is lost.
+    /// `None`: the run did not look at every folder, so nothing is reported.
+    pub(super) uploads_start_lost: Option<u64>,
 }
 
 impl HealthEntry {
@@ -118,6 +121,7 @@ impl HealthEntry {
             agent_resets: stats.agent_resets,
             checkpoint_restarts: stats.checkpoint_restarts,
             replay_suspect_requests: stats.lines.replay_suspect_requests,
+            uploads_start_lost: stats.uploads_start_lost,
         }
     }
 }
@@ -221,7 +225,7 @@ pub(super) fn body(
         .ok()?
         .format(&Rfc3339)
         .ok()?;
-    Some(json!({
+    let mut body = json!({
         "agent_source": entry.agent_source,
         "machine_id": machine_id,
         "run_date": super::super::measure::date_ymd(run_date),
@@ -243,7 +247,11 @@ pub(super) fn body(
         "worker_timeouts": worker.timeouts.min(MAX_INT),
         "worker_failures": worker.failures.min(MAX_INT),
         "replay_suspect_requests": entry.replay_suspect_requests.min(MAX_INT),
-    }))
+    });
+    if let Some(waiting) = entry.uploads_start_lost {
+        body["uploads_start_lost"] = json!(waiting.min(MAX_INT));
+    }
+    Some(body)
 }
 
 pub(super) trait HealthPoster {

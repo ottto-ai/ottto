@@ -274,13 +274,13 @@ impl ScanIndex {
 /// One content-free line per load or save that repaired anything: the
 /// source kind and a separate count per conversion kind; never per entry.
 fn note_scan_index_record_drops(stage: &str, source: &str, drops: ScanIndexLoadDrops) {
-    note_scan_index_record_drops_and_decode(stage, source, drops, [0; 4]);
+    note_scan_index_record_drops_and_decode(stage, source, drops, [0; 3]);
 }
 fn note_scan_index_record_drops_and_decode(
     stage: &str,
     source: &str,
     drops: ScanIndexLoadDrops,
-    decode: [usize; 4],
+    decode: [usize; 3],
 ) {
     #[cfg(test)]
     SCAN_INDEX_LOAD_DROPS_FOR_TEST.with(|cell| {
@@ -291,7 +291,7 @@ fn note_scan_index_record_drops_and_decode(
             quarantine: total.quarantine + drops.quarantine,
         });
     });
-    let records = drops.records() + decode[0] + decode[3];
+    let records = drops.records() + decode[0];
     if records == 0 {
         return;
     }
@@ -301,7 +301,7 @@ fn note_scan_index_record_drops_and_decode(
     emit_scan_index_containment_line(format!(
         "local snapshot scan index {stage} dropped or normalized invalid record(s); index kept: \
          source={source} activity_dropped={} accepted_dropped={} \
-         quarantine_normalized={} record_repairs_this_process={process_total} decode_held={} file_records_held={} family_records_held={} authority_normalized={}",
-        drops.activity, drops.accepted, drops.quarantine, decode[0], decode[1], decode[2], decode[3]
+         quarantine_normalized={} record_repairs_this_process={process_total} decode_held={} file_records_held={} family_records_held={} authority_normalized=0",
+        drops.activity, drops.accepted, drops.quarantine, decode[0], decode[1], decode[2]
     ));
 }

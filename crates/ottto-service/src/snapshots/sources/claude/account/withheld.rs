@@ -640,120 +640,6 @@ impl ScanIndex {
             .collect()
     }
 
-    /// Held keys with no committed entry that still name a present member of
-    /// a committed Claude family whose terminal authority quarantine is bound
-    /// to the retained witness and records exactly this scanned revision. Such
-    /// a member cannot progress within the traversal, and its family's root
-    /// entry is committed, so the revert keeps a delivery-free membership
-    /// entry for it instead of dropping it: the family census then sees every
-    /// present member, and the candidate gate skips the unchanged member at
-    /// the quarantine gate instead of reparsing it as a new file. The root
-    /// itself, a family whose root entry is not committed (as after a
-    /// historical replay reset), and account deferrals are never included.
-    fn claude_terminal_member_placeholder_keys(
-        &self,
-        previous: &ScanIndex,
-        held_keys: &BTreeSet<String>,
-        reparse_held: &BTreeSet<String>,
-    ) -> BTreeSet<String> {
-        let mut committed_roots = None;
-        held_keys
-            .iter()
-            .filter(|key| !previous.files.contains_key(*key))
-            .filter(|key| {
-                let Some((root_session_id, member)) =
-                    claude_index_path_family_member(Path::new(key.as_str()))
-                else {
-                    return false;
-                };
-                let Some(entry) = self.files.get(*key) else {
-                    return false;
-                };
-                let account_held = self
-                    .file_snapshot_fingerprints
-                    .get(*key)
-                    .is_some_and(|fingerprints| !fingerprints.is_disjoint(reparse_held))
-                    || entry
-                        .last_snapshot_fingerprint
-                        .as_ref()
-                        .is_some_and(|fingerprint| reparse_held.contains(fingerprint));
-                if member == root_session_id
-                    || account_held
-                    || entry.source_file_fingerprint.is_empty()
-                {
-                    return false;
-                }
-                let bound = self
-                    .claude_usage_authority_quarantine
-                    .get(&root_session_id)
-                    .zip(self.claude_usage_family_witnesses.get(&root_session_id))
-                    .is_some_and(|(record, witness)| {
-                        record.disposition
-                            == ClaudeUsageAuthorityQuarantineDisposition::UnprovenTerminal
-                            && claude_usage_authority_preserves_pending(record, witness)
-                            && record.member_source_file_fingerprints.get(&member)
-                                == Some(&entry.source_file_fingerprint)
-                    });
-                bound
-                    && committed_roots
-                        .get_or_insert_with(|| {
-                            previous
-                                .files
-                                .keys()
-                                .filter_map(|index_key| {
-                                    claude_index_path_family_member(Path::new(index_key))
-                                })
-                                .filter(|(root, member)| root == member)
-                                .map(|(root, _)| root)
-                                .collect::<BTreeSet<_>>()
-                        })
-                        .contains(&root_session_id)
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Whether `with_locally_held_keys_reverted` keeps every held Claude
-    /// family that still carries authority evidence in the census. The revert
-    /// drops a held key that has no committed entry, and a later complete page
-    /// of the same traversal would then read its still-present family as
-    /// vanished or incomplete: it drops the retained witness, resolves the
-    /// quarantine against partial membership, and omits the family from the
-    /// manifest. A historical replay reset clears ordinary committed entries
-    /// but keeps that evidence, so such a hold must stay progress-blocking
-    /// instead. A bound terminal member of a committed family is the one
-    /// exception: the revert keeps its delivery-free membership entry.
-    pub(crate) fn locally_held_keys_restorable(
-        &self,
-        previous: &ScanIndex,
-        held: &BTreeSet<String>,
-        reparse_held: &BTreeSet<String>,
-    ) -> bool {
-        let held_keys = self.locally_held_keys(held);
-        let placeholders =
-            self.claude_terminal_member_placeholder_keys(previous, &held_keys, reparse_held);
-        held_keys.iter().all(|key| {
-            if previous.files.contains_key(key) || placeholders.contains(key) {
-                return true;
-            }
-            let Some((root_session_id, _)) = claude_index_path_family_member(Path::new(key)) else {
-                return true;
-            };
-            let restorable = [self, previous].iter().all(|index| {
-                !index
-                    .claude_usage_family_witnesses
-                    .contains_key(&root_session_id)
-                    && !index
-                        .claude_usage_authority_quarantine
-                        .contains_key(&root_session_id)
-            });
-            if !restorable {
-                crate::local_resource_diagnostics::stored_proof::holds(1);
-            }
-            restorable
-        })
-    }
-
     /// The commit for a `Completed` upload whose only unsettled entities are
     /// locally held, non-progressing revisions. Every uploaded entity was
     /// accepted or unchanged, so each key without a held entity commits
@@ -763,11 +649,7 @@ impl ScanIndex {
     /// and the activity and accepted ledger for those
     /// restored entities. A held body therefore never enters the committed
     /// entity set, the manifest, or the accepted ledger, and a held key that
-    /// was never committed stays absent; `locally_held_keys_restorable` says
-    /// whether that absence is safe to settle. The one exception is a bound
-    /// terminal member of a committed family
-    /// (`claude_terminal_member_placeholder_keys`): it keeps only its scanned
-    /// file identity, with no entity, body witness, activity, or acceptance.
+    /// was never committed stays absent.
     ///
     /// `reparse_held` names held entities whose key every later generation
     /// must retry (account deferrals). A recorded account hold preserves the
@@ -795,11 +677,8 @@ impl ScanIndex {
     ) -> ScanIndex {
         self.claude_money_birth_store
             .preserve_missing_from(&previous.claude_money_birth_store);
-        let empty_advances = self.claude_empty_map_advances(previous);
         let held_keys = self.locally_held_keys(held);
         self.note_claude_history_not_accepted(previous, &held_keys);
-        let placeholders =
-            self.claude_terminal_member_placeholder_keys(previous, &held_keys, reparse_held);
         for key in &held_keys {
             let reparse = self
                 .files
@@ -835,13 +714,6 @@ impl ScanIndex {
                         committed.source_file_fingerprint.clear();
                     }
                     self.files.insert(key.clone(), committed);
-                }
-                None if placeholders.contains(key) => {
-                    if let Some(entry) = self.files.get_mut(key) {
-                        entry.last_snapshot_fingerprint = None;
-                        entry.last_upload_body_witness = None;
-                    }
-                    self.re_owe_effective_upload_body_witness_revision(key, 0);
                 }
                 None => {
                     self.files.remove(key);
@@ -900,7 +772,6 @@ impl ScanIndex {
                     .insert(fingerprint.clone());
             }
         }
-        self.restore_claude_empty_map_advances(empty_advances);
         let current = self.current_snapshot_fingerprints();
         self.snapshot_activity_at
             .retain(|fingerprint, _| current.contains(fingerprint));
