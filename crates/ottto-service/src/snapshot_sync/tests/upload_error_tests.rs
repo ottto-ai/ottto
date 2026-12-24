@@ -206,7 +206,7 @@ fn a_failed_status_round_names_each_apps_cause() {
                 match status_posts {
                     1 => (
                         "422 Unprocessable Entity",
-                        r#"{"errors":[{"loc":["body","snapshots",1,"account","private_key"],"type":"extra_forbidden","msg":"private reply"}]}"#,
+                        r#"{"errors":[{"type":"too_long","loc":["body","snapshots",1,"plan_observations"],"msg":"private reply","input":["private value"]}]}"#,
                     ),
                     2 => (
                         "422 Unprocessable Entity",
@@ -252,7 +252,7 @@ fn a_failed_status_round_names_each_apps_cause() {
             SourceKind::Pi
         ]),
         [
-            "claude_code: cause=status_upload, status_family=http_4xx, http_status=422, retryable=false, rows=2, refused_rows=1, field=account, check=extra_forbidden",
+            "claude_code: cause=status_upload, status_family=http_4xx, http_status=422, retryable=false, rows=2, refused_rows=1, field=plan_observations, check=too_long",
             "codex: cause=upload_backoff",
             "pi: cause=relay_token, status_family=http_4xx, http_status=403, retryable=false",
         ]
