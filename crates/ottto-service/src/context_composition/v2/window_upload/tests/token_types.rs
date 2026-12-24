@@ -706,6 +706,8 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
             compositions: Vec::new(),
             status: 200,
             fail_after: None,
+            pause_after: None,
+            paused: Cell::new(false),
             interrupt_first: false,
             finished: None,
         },

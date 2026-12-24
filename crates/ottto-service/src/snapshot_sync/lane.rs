@@ -911,6 +911,16 @@ pub(crate) fn enabled_snapshot_sources_in(
         .collect()
 }
 
+/// Whether `source` may send now. An upload that runs long asks right before
+/// each request, so a pause stops it there and not only at its next pass.
+pub(crate) fn snapshot_source_on(
+    device: &LocalDeviceBinding,
+    support_dir: &Path,
+    source: SnapshotSource,
+) -> bool {
+    enabled_snapshot_sources_in(device, support_dir).contains(&source)
+}
+
 pub(super) fn source_granted(device: &LocalDeviceBinding, source: SnapshotSource) -> bool {
     device.sources.iter().any(|slug| slug == source.api_slug())
 }

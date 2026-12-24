@@ -1676,7 +1676,13 @@ pub(super) enum Reply {
     Answers(Vec<String>),
 }
 
-pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Result<Reply> {
+/// `may_retry` is read before a second try: a pause ends the post there.
+pub(super) fn post(
+    client: &SnapshotApiClient,
+    token: &str,
+    body: &[u8],
+    may_retry: &dyn Fn() -> bool,
+) -> Result<Reply> {
     let encoded = gzip(body).ok_or_else(|| anyhow!("window compression failed"))?;
     let mut attempts = 0;
     let sent = loop {
@@ -1685,7 +1691,10 @@ pub(super) fn post(client: &SnapshotApiClient, token: &str, body: &[u8]) -> Resu
         #[cfg(test)]
         tests::before_transport(attempts);
         let sent = relay_sent(token, request.send_bytes(&encoded));
-        if attempts == POST_ATTEMPTS || !matches!(sent, Err(ureq::Error::Transport(_))) {
+        if attempts == POST_ATTEMPTS
+            || !matches!(sent, Err(ureq::Error::Transport(_)))
+            || !may_retry()
+        {
             break sent;
         }
     };
@@ -2687,14 +2696,24 @@ pub(super) fn send(
             let bytes = serde_json::to_vec(&body).ok()?;
             #[cfg(test)]
             tests::body_prepared(run);
-            let Some(reply) = sender.admitted(run, source, target, |target| {
+            let Some(sent) = sender.admitted(run, source, target, |target| {
+                if !target.uploader.source_on() {
+                    return None;
+                }
                 stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
                 stats.count("pieces", keys.len());
                 stats.count("bytes", bytes.len());
-                target.uploader.post_windows(&bytes)
+                Some(target.uploader.post_windows(&bytes))
             }) else {
                 stats.count("fenced", 1);
                 return None;
+            };
+            // Paused since the last post: this one and the rest stay owed, and
+            // the answers so far are saved below.
+            let Some(reply) = sent else {
+                stats.count("paused", 1);
+                stop = true;
+                break;
             };
             let Ok(reply) = reply else {
                 stop = true;

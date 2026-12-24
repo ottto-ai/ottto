@@ -991,7 +991,11 @@ footprint uploads treat the account as one that brought its history, and so does
 the daily context upload for a folder it had not yet looked at under the start.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
-collects again only after your account saves it.
+collects again only after your account saves it. The context, footprint, MCP
+inventory and app status uploads read the pause again right before each request:
+one already on its way finishes, and the rest is not sent. After Resume
+their next pass sends what is due then, as it is then. The context upload's
+report on its own run is dropped if the app is paused before it goes.
 
 **Forget installation** clears the installation identity and credentials, and
 deletes the fingerprints of MCP tool-name lists; all other collected local data

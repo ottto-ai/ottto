@@ -53,6 +53,11 @@ pub(super) trait Uploader {
     fn binding_current(&self, _destination: &str) -> bool {
         true
     }
+    /// Read right before each upload: false once the app is paused. What was
+    /// not sent stays owed.
+    fn source_on(&self) -> bool {
+        true
+    }
     fn window_hint(&mut self) -> Result<super::window_upload::FetchedHint> {
         Ok(Default::default())
     }
@@ -431,12 +436,15 @@ fn upload_known(
     if roster.is_some_and(|r| !r.current()) {
         return failed;
     }
-    // The account can change between two folders of one pass.
+    // The account can change, and the app can be paused, between two folders
+    // of one pass. The pause is read last, after any wait for an account change.
+    let send = |target: &mut UploadTarget| {
+        let on = target.uploader.source_on();
+        on.then(|| target.uploader.upload(&payload).ok()).flatten()
+    };
     let sent = match pass {
-        Some((run, gate)) => gate.admitted(run, source, target, |target| {
-            target.uploader.upload(&payload).ok()
-        }),
-        None => Some(target.uploader.upload(&payload).ok()),
+        Some((run, gate)) => gate.admitted(run, source, target, send),
+        None => Some(send(target)),
     };
     let Some(receipt) = sent.flatten() else {
         return failed;

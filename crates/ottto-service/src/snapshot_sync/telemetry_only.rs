@@ -772,6 +772,11 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
                 continue;
             }
         };
+        // Paused while an earlier app was sent: not a failure, and the next
+        // round after Resume reads and sends its status again.
+        if !snapshot_source_on(&device, &default_support_dir(), source) {
+            continue;
+        }
         match upload_agent_status(&client, &relay_token, &machine_id, &source_snapshots) {
             Ok(accepted) => {
                 uploaded += accepted;
