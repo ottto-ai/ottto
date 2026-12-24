@@ -69,6 +69,15 @@ fn tokens(unit: &Value) -> [u64; 5] {
     totals
 }
 
+// Each row's tokens by type under its names. A row can also hold sizes alone.
+fn tokens_by_row(unit: &Value) -> BTreeMap<String, Vec<Value>> {
+    let rows = unit["rows"].as_array().unwrap().iter();
+    rows.map(|row| row.as_array().unwrap())
+        .filter(|row| row[17..].iter().any(|n| *n != 0))
+        .map(|row| (json!(row[..5]).to_string(), row[17..].to_vec()))
+        .collect()
+}
+
 #[test]
 fn a_recount_settles_a_three_day_old_reply_once_in_the_same_step() {
     let mut c = Case::fresh(1);
@@ -262,10 +271,13 @@ fn a_recounted_claude_day_gains_its_start_parts_and_keeps_its_tokens_by_type() {
     let whole = content(c.server.served[&day].clone());
     c.reset_selection();
     let mut saved = [0; 5];
+    let mut index = Value::Null;
     c.edit_checkpoint(&c.key, |cp| {
+        index = json!(cp.parse.counts[0].starts)["claude"].clone();
         saved = window_upload::tests::recount::forget_starts(&mut cp.parse.counts[0]);
     });
     assert!(saved[3] > 0);
+    assert!(index.is_object());
     c.server.day += 3;
     assert!(c.step().contains("reads=1 posts=1"));
     for unit in [&c.server.marked[0]["units"][0], &c.server.served[&day]] {
@@ -274,12 +286,14 @@ fn a_recounted_claude_day_gains_its_start_parts_and_keeps_its_tokens_by_type() {
             assert!(parts.iter().any(|part| part[1] == origin), "{origin}");
         }
         assert_eq!(tokens(unit), saved);
+        assert_eq!(tokens_by_row(unit), tokens_by_row(&whole));
         // The quiet file has settled since: its last call now has its size.
         let mut unit = content(unit.clone());
         unit["rows"] = whole["rows"].clone();
         assert_eq!(unit, whole);
     }
-    assert!(!c.checkpoint().parse.counts[0].starts.is_empty());
+    let starts = json!(c.checkpoint().parse.counts[0].starts);
+    assert_eq!(starts["claude"], index);
     c.env.cleanup();
 }
 

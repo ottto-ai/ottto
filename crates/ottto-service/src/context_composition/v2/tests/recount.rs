@@ -162,6 +162,7 @@ struct Server {
     skills_cache: bool,
     roster: Option<confirmed::Scope>,
     folders: bool,
+    instruction_paths: bool,
     days: u64,
     generation: u64,
     served: BTreeMap<String, Value>,
@@ -191,6 +192,7 @@ impl Uploader for Server {
             self.days,
             self.skills_cache,
             self.folders,
+            self.instruction_paths,
         );
         if self.labels_off {
             window_upload::tests::recount::labels_off(&mut hint);
@@ -705,8 +707,10 @@ impl Case {
         }
         record_opening_verdict(&env, source, &path, now, false);
         let imported = env.history(source, now, "synthetic-destination", (0, 0));
-        // The lines of a divided start are read once more.
-        assert!(imported.bytes_new >= fs::metadata(&path).unwrap().len());
+        // Only a divided Claude Code start has lines that are read once more.
+        let length = fs::metadata(&path).unwrap().len();
+        assert!(imported.bytes_new >= length);
+        assert_eq!(imported.bytes_new > length, name == "recount-claude-start");
         env.run(source, now, Some(&mut server));
         assert!(!server.served.is_empty());
         let live = server.generation;

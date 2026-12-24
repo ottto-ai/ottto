@@ -1588,6 +1588,10 @@ impl Gate {
         self.fresh_hint && self.current.token_types
     }
 
+    fn instruction_paths(&self) -> bool {
+        self.fresh_hint && self.current.instruction_paths
+    }
+
     fn mask_stamp(&self) -> MaskStamp {
         (
             self.current.destination.clone(),
@@ -2397,7 +2401,7 @@ impl Sender<'_> {
             claude: gate.claude,
             skills_cache,
             by_column,
-            instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
+            instruction_paths: gate.instruction_paths(),
             shard: prior.shard,
             withheld: gate.clock_unreadable || record.withheld || prior.withheld,
             folder: self.folders.as_ref().and_then(|p| p.transcript_id(file)),

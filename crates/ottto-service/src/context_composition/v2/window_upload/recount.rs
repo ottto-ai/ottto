@@ -337,6 +337,7 @@ impl Sender<'_> {
     // A recount keeps the permissions its pass began with.
     pub(in crate::context_composition::v2) fn sends_as(&self, latest: &Gate) -> bool {
         self.gate.cache_enabled() == latest.cache_enabled()
+            && self.gate.instruction_paths() == latest.instruction_paths()
     }
 }
 
