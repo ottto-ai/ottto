@@ -281,48 +281,22 @@ pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {
         .map_or_else(|| product.into(), String::into_boxed_str)
 }
 
-/// The first Claude Code version seen to write the sentence that names a
-/// claude.ai connector. Before it a block held only the connector's own
-/// instructions, which must never name anything.
-const CONNECTOR_SENTENCE_SINCE: [u64; 3] = [2, 1, 341];
-
-/// Whether a line logged by `version` can name a claude.ai connector: three
-/// numbers of digits only, at or after the first version that writes the
-/// sentence. Anything else names nothing.
-pub(crate) fn names_connectors(version: &str) -> bool {
-    let mut numbers = [0u64; 3];
-    let mut parts = version.split('.');
-    for number in &mut numbers {
-        let digits = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-        let Some(Ok(part)) = parts.next().filter(digits).map(str::parse::<u64>) else {
-            return false;
-        };
-        *number = part;
-    }
-    parts.next().is_none() && numbers >= CONNECTOR_SENTENCE_SINCE
-}
-
 /// The server name of a claude.ai connector the Claude app logged by id, in
 /// the form a terminal session gives that server: `claude_ai_` and the
 /// display name, with one `_` for each run of characters other than ASCII
 /// letters, digits and `-`, and none at the end. So `__` never occurs inside
 /// it and still only separates the tool in `mcp__<server>__<tool>`.
 ///
-/// `block` is the instructions block logged for `id` and `own` the same
-/// entry of the line's server instructions. The app writes the heading and
-/// then one sentence with the name; a connector's own instructions only
-/// follow. So the name counts only when the block opens with this id's
-/// heading, the sentence comes at once in one of the app's two forms, and
-/// `own` is the block without its heading. A heading or sentence further
-/// down is another server's text or the connector's own. The caller checks
-/// the line's version first (`names_connectors`): an older client wrote no
-/// sentence, so the same words there are the connector's own.
+/// `block` is the instructions block the Claude app logged for `id`: the
+/// id's heading, then one sentence with the name in one of two forms, then
+/// the connector's own instructions. Only that first sentence counts; the
+/// same words further down are the connector's own. The caller checks the
+/// line's version: an older client wrote no sentence.
 ///
 /// The display name is free text a person typed, so it passes `label` like
-/// any server name, and so does the whole `claude_ai_<Name>` that is sent
-/// (`MAX_LABEL_CHARS`, prefix included). A name that fails either check
-/// names nothing; no part of it is sent.
-pub(crate) fn connector_server(id: &str, block: &str, own: &str) -> Option<Box<str>> {
+/// any server name, and so does the whole `claude_ai_<Name>` that is sent. A
+/// name that fails either check names nothing; no part of it is sent.
+pub(crate) fn connector_server(id: &str, block: &str) -> Option<Box<str>> {
     const NAMED: &str = "This connector is named \"";
     const WITH_OWN: &str = ", whatever its own instructions below say.\n";
     const CLAUDE_AI: &str = "claude_ai";
@@ -333,9 +307,6 @@ pub(crate) fn connector_server(id: &str, block: &str, own: &str) -> Option<Box<s
         .strip_prefix("## ")?
         .strip_prefix(id)?
         .strip_prefix('\n')?;
-    if own != rest {
-        return None;
-    }
     let (name, after) = rest.strip_prefix(NAMED)?.split_once('"')?;
     if name.contains('\n') || !(after == "." || after.starts_with(WITH_OWN)) {
         return None;

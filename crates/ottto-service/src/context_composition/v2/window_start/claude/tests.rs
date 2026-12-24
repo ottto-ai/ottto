@@ -885,22 +885,18 @@ fn a_listed_row_goes_by_the_name_it_carries() {
     });
 }
 
-/// [privacy] A claude.ai connector is logged by id. Where the request's own
-/// text opens the connector's block as the app wrote it, from a line start
-/// and to the end of the naming line, and the update that very text is cut
-/// by names the id, its parts take the name a terminal session gives that
-/// server: its listed tools, its instructions and its loaded tools. An older
-/// client, an entry that is not the app's block for its id, a prompt that
-/// differs from the line, two places that disagree, a heading under a line
-/// with no entry for the id or a line that may not be named, a message line
-/// included, name nothing. All starts here share one pass, so a remembered cut
-/// never carries a name from one start into another. No id is saved or
+/// [privacy] A claude.ai connector is logged by id. Its listed tools, its
+/// instructions and its loaded tools take the name the app wrote beside that
+/// id in an instruction update the request shows, spelled as a terminal
+/// session spells that server. An older client's update, an entry that is
+/// not the app's block for its id, two names for one id and a line that may
+/// not be named give none. All starts here share one pass, so a remembered
+/// cut never carries a name from one start into another. No id is saved or
 /// leaves as a name.
 #[test]
 fn connectors_take_the_name_their_own_start_logged() {
     const A: &str = "11111111-2222-4333-8444-555555555555";
     const B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    const OWN: &str = "addedServerInstructions";
     let _pass = start_token_meter::PassMeter::open();
     let _lend = start_token_meter::Lend::for_composition().unwrap();
     let tools = json!([{"name":format!("mcp__{A}__send"),"description":"Sends."}]);
@@ -922,10 +918,7 @@ fn connectors_take_the_name_their_own_start_logged() {
             format!("mcp__{A}__send"),format!("mcp__{A}__read"),format!("mcp__{B}__find")]}),
         "",
     );
-    let update = |blocks: [&str; 2]| {
-        json!({"type":"mcp_instructions_delta","addedNames":[A,B],"addedBlocks":blocks,
-            OWN:blocks.map(|block| block.split_once('\n').unwrap().1)})
-    };
+    let update = |blocks: [&str; 2]| json!({"type":"mcp_instructions_delta","addedNames":[A,B],"addedBlocks":blocks});
     let logged_by = |version: &str, fields: Value, rendered: &str| {
         let mut line = attachment(fields, rendered);
         line["version"] = json!(version);
@@ -1001,104 +994,26 @@ fn connectors_take_the_name_their_own_start_logged() {
         expect(None, None)
     );
 
-    // An entry that is not the app's block for its id names nothing, whether
-    // the prompt shows the app's block or the entry's own text.
+    // An entry that is not the app's block for its id names nothing.
     let headed_by_another: &str = &named(B, "Slack");
     let not_first: &str = &format!("## {A}\nRead this.\nThis connector is named \"Slack\".");
     for blocks in [[headed_by_another, calendar], [not_first, calendar]] {
         assert_eq!(one(logged(update(blocks), "update"), true), expect(None, b));
-        let shown: &str = &prompt_of(&blocks);
-        let mut file = file(shown, &[]);
-        file.feed(&[listed.clone(), logged(update(blocks), "update")]);
-        assert_eq!(start(&mut file, "1", shown, &[], true), expect(None, b));
     }
-    // The prompt must open the block as the line has it,
-    let renamed = update([mail, calendar]);
-    assert_eq!(
-        one(logged(renamed.clone(), "update"), true),
-        expect(None, b)
-    );
-    // from the start of a line and to the end of the naming line.
-    for first in [format!("Note: {slack}"), format!("{slack} And more.")] {
-        let shown: &str = &prompt_of(&[first.as_str(), calendar]);
-        let mut file = file(shown, &[]);
-        file.feed(&[listed.clone(), logged(good.clone(), "update")]);
-        assert_eq!(start(&mut file, "1", shown, &[], true), expect(None, b));
-    }
-    // The line's other field must be the block without its heading.
-    let edited = |field: &str, value: Value| {
-        let mut fields = good.clone();
-        fields[field] = value;
-        one(logged(fields, "update"), true)
-    };
-    let own_of_calendar = calendar.split_once('\n').unwrap().1;
-    let differs = json!(["This connector is named \"Mail\".", own_of_calendar]);
-    assert_eq!(edited(OWN, differs), expect(None, b));
-    for value in [json!([]), json!("text"), Value::Null] {
-        assert_eq!(edited(OWN, value), expect(None, None));
-    }
-    assert_eq!(edited("addedBlocks", json!([])), expect(None, None));
-    // A block belongs to the name at its own position in the line.
-    assert_eq!(edited("addedNames", json!([7, A, B])), expect(None, None));
 
-    // Only the updates this request's text is cut by count. `first` is an
-    // earlier update of the same start; the prompt is cut by the last one.
+    // `first` is an earlier update of the same start. It counts only when
+    // the request shows it, and then two names for one id are none.
     let two = |first: Value, shown: &[&str]| {
         let mut file = file(system, &[]);
         file.feed(&[listed.clone(), first, logged(good.clone(), "update")]);
         start(&mut file, "1", system, shown, true)
     };
-    // One the request does not show neither names nor unnames.
+    let renamed = update([mail, calendar]);
     assert_eq!(two(logged(renamed.clone(), "not shown"), &[]), expect(a, b));
-    // Shown, it names the id differently: the id has no name.
     assert_eq!(two(logged(renamed, mail), &[mail]), expect(None, b));
-    // Shown and agreeing, its block takes the name too.
     let mut agreed = expect(a, b);
     agreed.push("ServerInstructions claude_ai_Slack".to_string());
     assert_eq!(two(logged(good.clone(), slack), &[slack]), agreed);
-    // Shown by an older client's line, the same block settles no name, and
-    // the newer line cannot give the id one elsewhere in the request.
-    let by_older = logged_by("2.1.340", good.clone(), slack);
-    assert_eq!(two(by_older, &[slack]), expect(None, b));
-    // Shown under a line that has no entry for the id, the heading takes
-    // the name away: a line that lists nothing, or only the other id.
-    let nothing = json!({"type":"mcp_instructions_delta","addedNames":[],"addedBlocks":[]});
-    assert_eq!(two(logged(nothing, slack), &[slack]), expect(None, b));
-    let only_other = json!({"type":"mcp_instructions_delta","addedNames":[B],
-        "addedBlocks":[calendar],OWN:[own_of_calendar]});
-    let both: &str = &format!("{slack}\n{calendar}");
-    let mut other_twice = expect(None, b);
-    other_twice.push("ServerInstructions claude_ai_Google_Calendar".to_string());
-    assert_eq!(two(logged(only_other, both), &[both]), other_twice);
-    // So does a text that does not open the block its line has for the id.
-    let unlike: &str = &format!("## {A}\nUse it well.");
-    assert_eq!(
-        two(logged(good.clone(), unlike), &[unlike]),
-        expect(None, b)
-    );
-    // So does the id's heading once more, outside the blocks all found,
-    let again: &str = &format!("{slack}\n{calendar}\n## {A}\nUse it well.");
-    assert_eq!(two(logged(good.clone(), again), &[again]), other_twice);
-    // and a heading the line has no entry for, also where the line's
-    // entries were found at one place twice and one not at all.
-    let repeated = |block: &str| {
-        let own = block.split_once('\n').unwrap().1;
-        json!({"type":"mcp_instructions_delta","addedNames":[B,B,"docs"],
-            "addedBlocks":[block,block,"## docs\nRead."],OWN:[own,own,"Read."]})
-    };
-    let stray: &str = &format!("{calendar}\n## {A}\nUse it well.");
-    assert_eq!(
-        two(logged(repeated(calendar), stray), &[stray]),
-        other_twice
-    );
-    // That heading does not make a known server's heading inside a found
-    // block cut it.
-    let with_sub: &str = &format!("{calendar}\n## docs\nMore.");
-    let stray: &str = &format!("{with_sub}\n## {A}\nUse it well.");
-    assert_eq!(
-        two(logged(repeated(with_sub), stray), &[stray]),
-        other_twice
-    );
 
     // Two ids with one name are one server.
     let same: &str = &named(B, "Slack");
@@ -1123,16 +1038,6 @@ fn connectors_take_the_name_their_own_start_logged() {
         file.feed_as(&logged(good.clone(), "update").to_string(), naming);
         assert_eq!(start(&mut file, "1", system, &[], true), none);
     }
-
-    // A message line that may not be named leaves every connector of its
-    // request without a name. A message goes by the line before it.
-    let mut unnamed = file(system, &[]);
-    unnamed.feed(&[listed.clone(), logged(good.clone(), "update")]);
-    unnamed.feed_as(&user("Earlier.").to_string(), Some(false));
-    assert_eq!(
-        start(&mut unnamed, "1", system, &[], true),
-        expect(None, None)
-    );
 
     // An update logged before the start names nothing in it. The one logged
     // after the compaction names the next start, and a later start that may

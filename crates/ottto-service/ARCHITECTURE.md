@@ -1209,26 +1209,13 @@ saved. A checkout that appears while a scan runs is seen by the next one.
 
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session
-gives it (`claude_ai_<Name>`, one `_` for each run of other characters) only
-when the request's own text opens the connector's block as the app wrote it,
-from a line start and to the end of the naming line, and the instruction
-update that very text is cut by names the id: every entry the line has for
-the id opens with the id's heading and then the app's own sentence with the
-name, and the line's other copy of the block agrees
-(`names::connector_server`). The name is settled at that place, from that
-line (`Walk::settle`). A client older than the sentence settles no name
-(`names::names_connectors`), because there the same words would be the
-connector's own. A heading of the id that stands anywhere else in such text
-(under a line with no entry for the id, or not opening the block its line
-has) settles the id without a name; only a heading inside another
-connector's block is passed over, as that connector's own text. An id that
-two places of one request settle differently, or that any place settles
-without a name, has none, and neither has any connector of a request one of
-whose messages may not be named. An update the request does
-not show, an earlier start and another file are never used, and the lines
-are read once, with the rest of the start. The id is neither saved nor
-sent: the parts hold it only until the walk ends, where every one takes its
-name or none (`Walk::name_connectors`).
+gives it (`claude_ai_<Name>`, one `_` for each run of other characters). The
+name is the one the app wrote beside that id in an instruction update the
+request shows (`names::connector_server`). An update from a client older
+than that sentence names nothing, because there the same words would be the
+connector's own, and an id with two names has none. The id is neither saved
+nor sent: the parts hold it only until the walk ends, where every one takes
+its name or none (`Walk::name_connectors`).
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

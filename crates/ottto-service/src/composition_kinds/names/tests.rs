@@ -87,8 +87,7 @@ fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
     let named = |name: &str| format!("This connector is named \"{name}\"");
     let own = ", whatever its own instructions below say.\nUse it well.";
     let block = |id: &str, rest: &str| format!("## {id}\n{rest}");
-    // The line's other field holds the block without its heading.
-    let server = |rest: &str| connector_server(id, &block(id, rest), rest);
+    let server = |rest: &str| connector_server(id, &block(id, rest));
     let slack = format!("{}.", named("Slack"));
     assert_eq!(server(&slack).as_deref(), Some("claude_ai_Slack"));
     let calendar = format!("{}{own}", named("Google Calendar"));
@@ -112,7 +111,7 @@ fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
     // An upper-case id is the same id as the file wrote it.
     let upper = id.to_uppercase();
     assert_eq!(
-        connector_server(&upper, &block(&upper, &slack), &slack).as_deref(),
+        connector_server(&upper, &block(&upper, &slack)).as_deref(),
         Some("claude_ai_Slack")
     );
     for (why, rest) in [
@@ -144,62 +143,12 @@ fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
     ] {
         assert_eq!(server(&rest), None, "{why}");
     }
-    // The heading and the line's other field must both be this id's own.
-    for (why, block, own) in [
-        ("another id's heading", block(other, &slack), slack.clone()),
-        ("no heading", slack.clone(), slack.clone()),
-        (
-            "the line's other field names it differently",
-            block(id, &slack),
-            format!("{}.", named("Mail")),
-        ),
-        (
-            "the line's other field only starts alike",
-            block(id, &slack),
-            format!("{slack} And more."),
-        ),
-        (
-            "the line's other field is empty",
-            block(id, &slack),
-            String::new(),
-        ),
-    ] {
-        assert_eq!(connector_server(id, &block, &own), None, "{why}");
+    // The heading must be this id's own.
+    for block in [block(other, &slack), slack.clone()] {
+        assert_eq!(connector_server(id, &block), None, "{block}");
     }
     // Not an id: a server with a name of its own needs no sentence.
-    assert_eq!(
-        connector_server("demo", &block("demo", &slack), &slack),
-        None
-    );
-}
-
-/// [behaviour] Only a client that writes the naming sentence can name a
-/// connector: before it the same words are the connector's own instructions.
-#[test]
-fn only_a_client_that_writes_the_sentence_names_a_connector() {
-    for version in ["2.1.341", "2.1.342", "2.2.0", "3.0.0", "2.10.1"] {
-        assert!(names_connectors(version), "{version}");
-    }
-    for version in [
-        "2.1.340",
-        "2.1.99",
-        "2.0.999",
-        "1.9.999",
-        "",
-        "2.1",
-        "2.1.341.1",
-        "2.1.x",
-        "2.1.341-beta",
-        "v2.1.341",
-        " 2.1.341",
-        "2.1.-1",
-        "2.1.+341",
-        "+2.1.341",
-        "2..341",
-        "2.1.341.",
-    ] {
-        assert!(!names_connectors(version), "{version}");
-    }
+    assert_eq!(connector_server("demo", &block("demo", &slack)), None);
 }
 
 /// A refused name is counted once per use, a server part with a double
