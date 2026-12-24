@@ -916,7 +916,7 @@ fn compaction_measures_its_own_input_and_starts_another_window() {
         next,
     ]);
     assert_eq!(r.windows.len(), 2);
-    assert_eq!(&r.head[..6], &[3, 0, 2, 120, 1, 120]);
+    assert_eq!(&r.head[..6], &[2, 0, 2, 120, 1, 120]);
     assert_eq!(row(&r, "compaction_summary").2[2], 2);
 }
 

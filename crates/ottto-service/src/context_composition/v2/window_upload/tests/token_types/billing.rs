@@ -268,7 +268,7 @@ fn ordinary_unit_bytes_include_growth_at_compaction() {
     w.compacted(Some(1200), Some(10 * DAY + 1));
     let expected = DaySums {
         day: 10,
-        head: [2, 0, 1, 1150, 1, 1200, 50, 0, 0],
+        head: [1, 0, 1, 1150, 1, 1200, 50, 0, 0],
         windows: vec![(
             10 * DAY,
             vec![(

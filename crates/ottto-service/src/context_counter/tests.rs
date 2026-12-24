@@ -104,6 +104,14 @@ enum Mode {
     RolledAndSavedEachEvent,
 }
 
+const MODES: [Mode; 5] = [
+    Mode::Straight,
+    Mode::SavedEachEvent,
+    Mode::DrainedEachEvent,
+    Mode::IdleAndSavedEachEvent,
+    Mode::RolledAndSavedEachEvent,
+];
+
 fn replay(events: &[Event], mode: Mode) -> Vec<DaySums> {
     fn take_into(w: &mut Window, days: &mut Vec<DaySums>) {
         for delta in w.drain() {
@@ -219,13 +227,7 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
             "{}: counting_version",
             path.display()
         );
-        for mode in [
-            Mode::Straight,
-            Mode::SavedEachEvent,
-            Mode::DrainedEachEvent,
-            Mode::IdleAndSavedEachEvent,
-            Mode::RolledAndSavedEachEvent,
-        ] {
+        for mode in MODES {
             let days = replay(&case.events, mode);
             // A case states its units, its tokens by type, or both.
             if let Some(expect) = case.expect.get("units") {
@@ -239,6 +241,37 @@ fn shared_cases_give_their_units_however_the_window_is_saved_or_drained() {
         seen += 1;
     }
     assert!(seen >= 14 && typed >= 5);
+}
+
+/// A size in a compaction mark measures the window. It is not a reply.
+#[test]
+fn a_day_with_replies_and_sized_marks_reports_the_replies() {
+    let reply = |at, input| {
+        [
+            Event::Reply(Some(at), Some("model".into())),
+            Event::Measured(Some(input), None, None),
+        ]
+    };
+    let mut events = Vec::new();
+    events.extend(reply(1, 100));
+    events.extend(reply(2, 120));
+    events.push(Event::Compacted(Some(130), Some(3)));
+    events.extend(reply(4, 40));
+    events.push(Event::Compacted(None, Some(5)));
+    events.extend(reply(6, 30));
+    events.push(Event::Compacted(Some(35), Some(7)));
+    // A mark before any reply of its window, then one on the next day.
+    events.push(Event::Compacted(Some(20), Some(8)));
+    events.extend(reply(9, 50));
+    events.push(Event::Compacted(Some(60), Some(DAY_MS + 1)));
+    for mode in MODES {
+        let days = replay(&events, mode);
+        let counts = |day: &DaySums| [REQUESTS, UNMEASURED, COMPACTIONS].map(|i| day.head[i]);
+        assert_eq!(
+            days.iter().map(counts).collect::<Vec<_>>(),
+            [[5, 0, 4], [0, 0, 1]]
+        );
+    }
 }
 
 /// Paths in `source` (comments skipped) that start outside std, serde and

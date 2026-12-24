@@ -1817,7 +1817,9 @@ impl Receipt {
         let h = s.head;
         let values = json!({
             "requests": h[0],
-            "unmeasured_requests": h[1],
+            // A late mark can move to a day without its request; the receiver
+            // refuses more of these than requests.
+            "unmeasured_requests": h[1].min(h[0]),
             "windows_started": h[2],
             "start_input_sum": h[3],
             "compactions": h[4],
@@ -2215,6 +2217,10 @@ impl Projections {
                 );
             }
             stats.count("nulled", hidden);
+            let capped = sums.head[1].saturating_sub(sums.head[0]);
+            if capped > 0 {
+                stats.count("unmeasured_capped", capped as usize);
+            }
             *receipt = next;
             self.delivery
                 .queue
