@@ -213,15 +213,82 @@ pub(crate) fn classify_shell(script: &str, cwd: Option<&Path>) -> Vec<ShellSegme
 /// its own wrapper rules and does no name lookup.
 #[derive(Default)]
 struct Naming {
-    stage: Option<&'static str>,
-    names: Vec<&'static str>,
+    /// The program this stage of a pipe runs, below its wrappers.
+    stage: Option<Shown>,
+    /// `xargs` runs it, possibly many times.
+    xargs: bool,
+    /// Loops open here: a limit inside one holds for one round of many.
+    loops: usize,
+    /// The program that names each pipe so far.
+    shown: Vec<Shown>,
+    /// The line ended in a pipe, so what follows only filters.
+    open_pipe: bool,
     /// Strip a leading `rtk` (the naming pass). Without it the names ride on
     /// the classification pass, which keeps `rtk` and notes that it saw one.
     strip_rtk: bool,
     saw_rtk: bool,
 }
 
-pub(super) fn command_names(script: &str) -> Vec<&'static str> {
+/// A program by its name on the closed list, and the most lines it shows:
+/// one for a one-line program, else where the line sets a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(super) name: &'static str,
+    pub(super) lines: Option<u64>,
+}
+
+impl Naming {
+    /// The program of this stage, or none when it shows nothing of its own.
+    /// Behind `xargs` or in a loop it may run many times, so no limit holds.
+    fn runs(&mut self, name: Option<&'static str>, lines: Option<u64>) {
+        let lines = lines.filter(|_| !self.xargs && self.loops == 0);
+        self.stage = name.map(|name| Shown { name, lines });
+    }
+
+    /// Notes one stage of a pipe. The pipe's names begin at `pipe_start`,
+    /// those of a script nested in the stage at `stage_start`. The first
+    /// program that prints names the pipe, and a later one can only limit it.
+    fn note_stage(&mut self, pipe_start: usize, stage_start: usize, prints: bool) {
+        let stage = self.stage.take().filter(|_| prints);
+        if std::mem::take(&mut self.xargs) && prints {
+            // It prints in place of what fed it.
+            self.shown.drain(pipe_start..stage_start);
+        } else if stage_start > pipe_start {
+            self.shown.truncate(stage_start);
+            let limit = stage.and_then(|stage| stage.lines);
+            for shown in &mut self.shown[pipe_start..] {
+                shown.lines = shown.lines.into_iter().chain(limit).min();
+            }
+            return;
+        }
+        self.shown.extend(stage);
+    }
+}
+
+/// The most lines `head`, `tail` or `sed -n 'a,bp'` shows, with its limit
+/// as the first argument.
+fn line_limit(program: &str, args: &[Word]) -> Option<u64> {
+    // `+30` is a first line and no limit.
+    let number = |text: &str| text.parse::<u64>().ok().filter(|_| !text.starts_with('+'));
+    let (lines, files) = match (program, args) {
+        ("sed", [flag, script, ..]) if flag.text == "-n" => {
+            let range = script.text.strip_suffix('p')?;
+            let (first, last) = range.split_once(',').unwrap_or((range, range));
+            return number(last)?.checked_add(1)?.checked_sub(number(first)?);
+        }
+        ("head" | "tail", [flag, n, files @ ..]) if flag.text == "-n" => (number(&n.text), files),
+        ("head" | "tail", [flag, files @ ..]) if flag.text.starts_with('-') => {
+            let forms = ["--lines=", "-n", "-"];
+            let n = forms.iter().find_map(|form| flag.text.strip_prefix(form))?;
+            (number(n), files)
+        }
+        ("head" | "tail", files) => (Some(10), files),
+        _ => return None,
+    };
+    lines.filter(|_| files.len() < 2 && files.iter().all(|file| !file.glob))
+}
+
+pub(super) fn shown_programs(script: &str) -> Vec<Shown> {
     let mut state = EvalState {
         base: None,
         vars: Vec::new(),
@@ -231,16 +298,16 @@ pub(super) fn command_names(script: &str) -> Vec<&'static str> {
         }),
     };
     eval_script(script, &mut state, &mut Vec::new(), 0);
-    state.naming.unwrap().names
+    state.naming.unwrap().shown
 }
 
-/// `classify_shell(script, cwd)` and `command_names(script)` from one pass.
+/// `classify_shell(script, cwd)` and `shown_programs(script)` from one pass.
 /// The two passes differ only where the naming pass strips `rtk` (the folder
 /// changes paths, never names), so a script with one is named in its own pass.
 pub(crate) fn classify_and_name(
     script: &str,
     cwd: Option<&Path>,
-) -> (Vec<ShellSegment>, Vec<&'static str>) {
+) -> (Vec<ShellSegment>, Vec<Shown>) {
     let mut state = EvalState {
         base: cwd.map(|cwd| normalize_lexically(&cwd.to_string_lossy())),
         vars: Vec::new(),
@@ -249,12 +316,12 @@ pub(crate) fn classify_and_name(
     let mut out = Vec::new();
     eval_script(script, &mut state, &mut out, 0);
     let naming = state.naming.unwrap();
-    let names = if naming.saw_rtk {
-        command_names(script)
+    let shown = if naming.saw_rtk {
+        shown_programs(script)
     } else {
-        naming.names
+        naming.shown
     };
-    (out, names)
+    (out, shown)
 }
 
 struct EvalState {
@@ -675,6 +742,17 @@ fn eval_pipeline(
     out: &mut Vec<ShellSegment>,
     depth: u8,
 ) {
+    let mut filters = false;
+    // An empty line or a comment changes nothing.
+    let empty = matches!(&stages[..], [only] if only.words.is_empty());
+    if let Some(naming) = state.naming.as_mut().filter(|_| !empty) {
+        // `(a; b) | tail`, `done | tail`: the group before the pipe prints.
+        // Such a filter never names the line, and its limit does not count.
+        let closes = |word: &Word| matches!(word.text.as_str(), "}" | "done" | "fi" | "esac");
+        let piped = stages.len() > 1;
+        filters = naming.open_pipe || piped && stages[0].words.first().is_none_or(closes);
+        naming.open_pipe = piped && stages.last().is_some_and(|last| last.words.is_empty());
+    }
     let stages: Vec<SimpleCommand> = stages
         .into_iter()
         .filter(|stage| !stage.words.is_empty() || stage.heredoc || !stage.inputs.is_empty())
@@ -687,15 +765,18 @@ fn eval_pipeline(
     let mut result: Option<(ShellClass, Vec<String>)> = None;
     let mut extra_reads: Vec<String> = Vec::new();
     let mut prints = false;
+    let pipe_start = state.naming.as_ref().map_or(0, |naming| naming.shown.len());
     for (index, stage) in stages.into_iter().enumerate() {
+        let stage_start = state.naming.as_ref().map_or(0, |naming| naming.shown.len());
         let stage = eval_command(stage, index, state, depth);
+        let printed = !matches!(stage, Stage::Silent);
         if let Some(naming) = &mut state.naming {
-            let name = naming.stage.take();
-            if !matches!(stage, Stage::Silent) || name == Some("cat") {
-                naming.names.extend(name);
+            naming.note_stage(pipe_start, stage_start, printed);
+            if filters || !reaches_model {
+                naming.shown.truncate(pipe_start);
             }
         }
-        prints |= !matches!(stage, Stage::Silent);
+        prints |= printed;
         match stage {
             Stage::Silent | Stage::Filter => {}
             Stage::Nested(segments) => {
@@ -921,6 +1002,15 @@ fn eval_command(command: SimpleCommand, index: usize, state: &mut EvalState, dep
             break;
         }
     }
+    if let Some(naming) = &mut state.naming {
+        for word in words.iter().take(start + 1) {
+            match word.text.as_str() {
+                "for" | "while" | "until" => naming.loops += 1,
+                "done" => naming.loops = naming.loops.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
     let words = &words[start..];
     let Some(first) = words.first() else {
         // An assignment-only command sets shell variables.
@@ -965,10 +1055,26 @@ fn eval_words(
         return Stage::Silent;
     };
     let program = program_name(&first.text);
-    if let Some(naming) = &mut state.naming {
-        naming.stage = Some(super::names::fixed_command(program, None));
-    }
     let args = &words[1..];
+    if let Some(naming) = &mut state.naming {
+        let name = match args {
+            // `python -m X` is `X` when the closed list has it.
+            [flag, module, ..] if program.starts_with("python") && flag.text == "-m" => {
+                match super::names::fixed_command(&module.text, None) {
+                    "other" => "python3",
+                    module => module,
+                }
+            }
+            _ => super::names::fixed_command(program, None),
+        };
+        let one = super::names::ONE_LINE.contains(&name).then_some(1);
+        // What the line itself types is not a program's output.
+        let typed =
+            heredoc && program == "cat" && !naming.xargs || matches!(program, "echo" | "printf");
+        let lines = one.or_else(|| line_limit(program, args));
+        naming.runs((!typed).then_some(name), lines);
+        naming.xargs |= program == "xargs";
+    }
     let rest_after = |skip: usize| &words[skip.min(words.len())..];
     match program {
         "cd" | "pushd" => {
@@ -1117,6 +1223,7 @@ fn eval_words(
                 vars: state.vars.clone(),
                 naming: state.naming.as_ref().map(|naming| Naming {
                     strip_rtk: naming.strip_rtk,
+                    loops: naming.loops + usize::from(naming.xargs),
                     ..Naming::default()
                 }),
             };
@@ -1126,7 +1233,7 @@ fn eval_words(
                 let nested = nested.naming.unwrap();
                 naming.stage = None;
                 naming.saw_rtk |= nested.saw_rtk;
-                naming.names.extend(nested.names);
+                naming.shown.extend(nested.shown);
             }
             return Stage::Nested(segments);
         }
@@ -1141,10 +1248,8 @@ fn eval_words(
     if program == "gh" {
         if let Some(naming) = &mut state.naming {
             let sub = args.iter().find(|word| !word.text.starts_with('-'));
-            naming.stage = Some(super::names::fixed_command(
-                "gh",
-                sub.map(|w| w.text.as_str()),
-            ));
+            let name = super::names::fixed_command("gh", sub.map(|w| w.text.as_str()));
+            naming.runs(Some(name), None);
         }
         return Stage::Class(ShellClass::Git, Vec::new());
     }
@@ -1244,7 +1349,10 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
         return Stage::Class(ShellClass::Git, Vec::new());
     };
     if let Some(naming) = &mut state.naming {
-        naming.stage = Some(super::names::fixed_command("git", Some(subcommand)));
+        let short = super::names::ONE_LINE_GIT.contains(&subcommand);
+        let name = super::names::fixed_command("git", Some(subcommand));
+        // `git add` shows nothing.
+        naming.runs((subcommand != "add").then_some(name), short.then_some(1));
     }
     let rest = &args[index + 1..];
     match subcommand {

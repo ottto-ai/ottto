@@ -1028,7 +1028,10 @@ of one minute does not apply. A reply dated before file birth is charged
 by the file it was copied from. If that file is gone before counting,
 the day's type totals can fall below cost. If two folders store the same
 session under the same name, replies written after the later file's
-creation can count twice, once in each file. The pass log's
+creation can count twice, once in each file. So can a copied reply in a file
+created while a pass is already running: when the file's creation falls in a
+later second than the pass's start, the start is used instead, so a reply
+written between the two looks like the file's own. The pass log's
 `replies_before_birth` counts only declined replies dated within 60 seconds
 before file creation because the reader treats older lines as copies.
 `reply_lines_older_than_file` counts those older reply lines as a pass
@@ -1039,7 +1042,11 @@ treats that reply as a copy when it is the file's first, follows no other
 counted line and is dated before the file. To know the opening line after a
 resume it reads the file's first bytes again, only when the rest holds. A
 copy that does not match counts as a request, like any recent copy without
-a marker. If the line is ever renamed, `replies_before_birth` rises.
+a marker. When the parent's reply was written on several lines, this check
+skips the first. Recent later lines without a marker add no request, no charge
+and no opening, but their lengths and a cache change they report can count in
+the agent's day.
+If the line is ever renamed, `replies_before_birth` rises.
 The replay age check remains a diagnostic and guards the first charge.
 A record summing several prompts cannot supply one order.
 
@@ -1067,23 +1074,25 @@ A day also keeps how its requests cut each window's start (`starts`: one
 entry per distinct cut, with the start's length, where each cache type ended
 inside it and a request count), which is what dividing a start into parts
 needs.
-The rules above carry a number (`TYPE_RULES`), raised whenever a change
-moves a token between keys or types. A day keeps the number its requests
-were counted under, and zero when they differ or a build without these
-rules counted one. A window records the number at its first request because
-a charge can arrive before the ordinary prompt size. An open window with
-missing or different rules drops its order, number and waiting charge.
-Until compaction it adds no type totals and marks every day it credits zero.
+The rules above carry a number (`TYPE_RULES`). Raise it when numbers counted
+under both rules would be wrong together: a changed request check, type, day
+or model. A change of names only is not one; saved rows keep their names. A
+window open across such a change can hold a command's tokens under an old and
+a new name, order rows around a cache boundary differently, and share and
+round differently by row, until its next compaction. A raise has a price: a
+day that loses its split by type can drop out of the complete days until it
+leaves the period, for every Mac of the account. Whoever proposes a raise shows
+how many days and tokens it leaves without types on a real Mac, and it goes out
+together with any other planned raise.
+A day keeps the number its requests were counted under, and zero when they
+differ or a build without these rules counted one. A window records the number
+at its first request because a charge can arrive before the ordinary prompt
+size. An open window with missing or different rules drops its order, number
+and waiting charge. Until compaction it adds no type totals and marks every
+day it credits zero.
 Rules 2 use the request checks above. Two items entering on the same request can
 share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
-Skipping a forked agent's copied reply is a named exception. It can move
-tokens between keys and types, which by the line above raises the number,
-and the number was not raised, because the copy's first line is either
-counted or skipped for the whole of a window, never both. A test pins that,
-and others pin that for the shapes they cover a day's totals by type are the
-same. Single rows can differ from the earlier build in forked agents'
-windows.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
@@ -1372,8 +1381,14 @@ whether to read a surface tag. It must match that call unless the call
 is an open code cell or its wait. The checkpoint keeps that tag until
 output arrives. Tagged results use the provider ID even with labels on.
 Earlier call text keeps its original classification. Command names always
-use the same closed list, regardless of readable labels. Counting continues
-at the same offset and generation. The sender publishes changed checkpoint
+use the same closed list, regardless of readable labels. A command line has
+one name, from the first program of each pipe that prints, or from the one
+`xargs` runs in the same pipe, outside a group or a line that ends in a pipe.
+Of several names it keeps the listed one with the largest line limit, where no
+limit ranks as 20 lines and the first wins a tie, with `other`, or one of the
+fixed pairs. A program that usually prints one line gives way to a listed one
+that prints more.
+Counting continues at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
 A withheld receipt from an older writer invalidates the record's label

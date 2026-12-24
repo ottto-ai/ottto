@@ -655,41 +655,15 @@ fn closed_day(r: &mut Record) {
     r.units.insert(10, (7, rows(1, 1)));
 }
 
-#[test]
-fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
-    let (support, highest_before_restart) = {
-        let mut e = Example::new(|r| {
-            closed_day(r);
-            r.units.insert(10, (7, rows(11000, 56)));
-        });
-        e.relay.fail_after = Some(1);
-        let (stats, _) = e.execute(false, Some(true));
-        assert_eq!(e.relay.bodies.len(), 1);
-        let body = &e.relay.bodies[0];
-        assert_eq!(body["counting_version"], 1);
-        let pieces = body["units"].as_array().unwrap();
-        assert!(!pieces.is_empty());
-        assert_eq!(pieces[0]["day"], "1970-01-11");
-        assert_eq!(pieces[0]["generation"], 41);
-        assert!(pieces[0]["pieces"].as_u64().unwrap() > pieces.len() as u64);
-        assert_eq!(stats.windows["stored"], pieces.len());
-        assert!(stats.windows["pieces"] > pieces.len());
-        assert!(e.ack().windows.is_empty());
-        let highest = pieces
-            .iter()
-            .map(|piece| piece["revision"].as_u64().unwrap())
-            .max()
-            .unwrap();
-
-        // The worker saves the index after send, even on timeout.
-        write_json(&index_path(&e.dir, SOURCE), &e.index).unwrap();
-        let lock_path = admission_path(&e.dir).unwrap();
-        admission_cache().unwrap().remove(&lock_path);
-        (e._support, highest)
-    };
-
+/// The same state folder in a new process, with nothing kept in memory.
+fn restarted(e: Example) -> Example {
+    // The worker saves the index after send, even on timeout.
+    write_json(&index_path(&e.dir, SOURCE), &e.index).unwrap();
+    let lock_path = admission_path(&e.dir).unwrap();
+    admission_cache().unwrap().remove(&lock_path);
+    let support = e._support;
     let dir = state_dir(&support);
-    let mut e = Example {
+    Example {
         _support: support,
         index: read_json(&index_path(&dir, SOURCE)).unwrap().unwrap(),
         dir,
@@ -712,7 +686,37 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
             interrupt_first: false,
             finished: None,
         },
+    }
+}
+
+#[test]
+fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
+    let (mut e, highest_before_restart) = {
+        let mut e = Example::new(|r| {
+            closed_day(r);
+            r.units.insert(10, (7, rows(11000, 56)));
+        });
+        e.relay.fail_after = Some(1);
+        let (stats, _) = e.execute(false, Some(true));
+        assert_eq!(e.relay.bodies.len(), 1);
+        let body = &e.relay.bodies[0];
+        assert_eq!(body["counting_version"], 1);
+        let pieces = body["units"].as_array().unwrap();
+        assert!(!pieces.is_empty());
+        assert_eq!(pieces[0]["day"], "1970-01-11");
+        assert_eq!(pieces[0]["generation"], 41);
+        assert!(pieces[0]["pieces"].as_u64().unwrap() > pieces.len() as u64);
+        assert_eq!(stats.windows["stored"], pieces.len());
+        assert!(stats.windows["pieces"] > pieces.len());
+        assert!(e.ack().windows.is_empty());
+        let highest = pieces
+            .iter()
+            .map(|piece| piece["revision"].as_u64().unwrap())
+            .max()
+            .unwrap();
+        (restarted(e), highest)
     };
+
     e.pass(true);
     let mut pieces: Vec<&Value> = Vec::new();
     for body in &e.relay.bodies {
@@ -738,6 +742,29 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
     let posts = e.relay.bodies.len();
     e.run(false);
     assert_eq!(e.relay.bodies.len(), posts);
+}
+
+#[test]
+fn an_unanswered_day_gets_a_higher_revision_after_a_restart() {
+    // Counted under this build's rules, and under those of the build before.
+    for (rules, width) in [(TYPE_RULES, 22), (TYPE_RULES - 1, 17)] {
+        let mut e = Example::new(|r| {
+            closed_day(r);
+            r.units.get_mut(&10).unwrap().1.type_rules = rules;
+        });
+        e.relay.live.as_mut().unwrap().token_types = true;
+        e.relay.replies.push_back(json!({"accepted":false}));
+        e.run(false);
+        let before = e.relay.bodies[0]["units"][0]["revision"].as_u64().unwrap();
+
+        let mut e = restarted(e);
+        e.pass(true);
+        assert_eq!(e.relay.bodies.len(), 1);
+        let unit = &decode(&e.relay.bodies[0])["units"][0];
+        assert_eq!(unit["pieces"], 1);
+        assert!(unit["revision"].as_u64().unwrap() > before);
+        assert_eq!(unit["rows"][0].as_array().unwrap().len(), width);
+    }
 }
 
 #[test]
