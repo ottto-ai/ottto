@@ -474,7 +474,7 @@ session. If a settings request fails, local counting continues under the last
 confirmed settings. Each upload pass requires a fresh settings check.
 When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 14 days).
 
-When the server asks for a recount, Ottto reads each session file that changed in the last 14 days once more from its start and sends those days again, in place of the counts sent before. A recount sends the same kinds of counts as any other pass and nothing else: no prompt or reply text. It sends no day that Ottto would not also send when you first connect: when an account started on this Mac without its earlier history, nothing from before that start. A file is tried at most three times, and a recount that cannot finish leaves the earlier counts as they are.
+When the server asks for a recount, Ottto reads each session file that changed in the last 14 days again from its start and sends those days again, in place of the counts sent before. A recount sends the same kinds of counts as any other pass and nothing else: no prompt or reply text. It sends no day that Ottto would not also send when you first connect: when an account started on this Mac without its earlier history, nothing from before that start. For a recount, a file is read at most three times. If the server's answer is lost, it may be read up to three more times to put its counts right. A recount that cannot finish leaves the earlier counts as they are, or the new ones if the server had already taken them.
 
 When a later pass retries an upload, the daemon rebuilds it from saved
 counts using the latest settings. Logout discards the account's

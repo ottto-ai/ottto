@@ -1164,7 +1164,8 @@ replacements. Each replacement covers one file's session
 days from the requested date, limited to the days the account brought
 to this Mac. Daily totals stay unchanged.
 
-Each file gets up to three tries. The journal records each try before
+Each file gets up to three tries for a recount, and up to three more for a
+repair after a lost answer. The journal records each try before
 a read from byte zero through the saved offset. Before posting, it records
 which old count might fall behind. A stop before publication leaves that
 count in place. If the answer was lost and the server later calls the old
