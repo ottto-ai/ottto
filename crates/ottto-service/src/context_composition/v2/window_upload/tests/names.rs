@@ -50,6 +50,8 @@ fn import(e: &mut Example) -> (ParseState, [bool; 3]) {
             call("1", "early_tool", early, 100),
             call("2", "undated_tool", None, 200),
             call("3", "late_tool", Some(LATE), 300),
+            // A call is counted at the next request.
+            call("4", "Read", Some(LATE), 400),
         ],
     );
     let state = save(&mut state, 1, 30);
@@ -94,6 +96,35 @@ fn an_unknown_first_day_gives_types_only() {
     e.relay.start_known = true;
     e.pass(true);
     assert_eq!(import(&mut e).1, [true; 3]);
+}
+
+/// The saved sign-in answer says which day is the first, or that none is.
+#[test]
+fn the_first_day_is_known_only_from_a_saved_answer() {
+    use crate::{backfill, context_composition::v2::harvest};
+    let dir = ScratchDir::new("first-day");
+    let known = || {
+        let state = backfill::load_backfill_state(&dir);
+        let start = harvest::saved_start(&state, Some("b"));
+        (start.is_some(), harvest::start_known(&state, start))
+    };
+    let answer = |policy, at| {
+        backfill::apply_claim_backfill_policy(&dir, Some(policy), at, "b").unwrap();
+    };
+    assert_eq!(known(), (false, false));
+    // Damaged: a day that is never reached. Once that is cleared, unknown.
+    fs::write(backfill::backfill_state_path(&dir), "damaged").unwrap();
+    assert_eq!(known(), (true, true));
+    backfill::clear_prior_history_unverified(&dir).unwrap();
+    assert_eq!(known(), (false, false));
+    // The history was brought along: there is no first day.
+    answer("full", None);
+    assert_eq!(known(), (false, true));
+    answer("from", Some("2026-07-06T10:00:00Z"));
+    assert_eq!(known(), (true, true));
+    // Signing in again keeps the day.
+    answer("full", None);
+    assert_eq!(known(), (true, true));
 }
 
 #[test]
@@ -213,12 +244,21 @@ fn a_days_totals_by_type_are_the_same_with_names_from_part_way() {
         state.counts.remove(0).units.pop_first().unwrap().1 .1
     };
     let by_type = |sums: &DaySums| {
-        let mut totals = BTreeMap::<String, [u64; 11]>::new();
-        for (key, _, cells) in sums.windows.iter().flat_map(|(_, rows)| rows) {
+        let mut totals = BTreeMap::<String, [u64; 16]>::new();
+        let mut add = |key: &Key, from: usize, cells: &[u64]| {
             let total = totals.entry(key.0.to_string()).or_default();
-            for (sum, cell) in total.iter_mut().zip(cells) {
+            for (sum, cell) in total[from..].iter_mut().zip(cells) {
                 *sum += cell;
             }
+        };
+        for (key, _, cells) in sums.windows.iter().flat_map(|(_, rows)| rows) {
+            let mut cells = *cells;
+            // The number of a name's first request: no total.
+            cells[8] = 0;
+            add(key, 0, &cells);
+        }
+        for (key, _, cells) in sums.types.iter().flat_map(|(_, rows)| rows) {
+            add(key, 11, cells);
         }
         totals
     };
