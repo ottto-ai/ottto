@@ -48,6 +48,7 @@ pub(in crate::context_composition::v2) struct Ready {
 }
 
 pub(in crate::context_composition::v2) struct NewCount {
+    caught_up: bool,
     pub(in crate::context_composition::v2) ready: Ready,
     pub(in crate::context_composition::v2) state: ParseState,
 }
@@ -278,7 +279,11 @@ impl Pass<'_, '_> {
         if !record.has_units() {
             return Err(Held::Ended("nothing_in_range"));
         }
-        Ok(NewCount { ready, state })
+        Ok(NewCount {
+            caught_up: after.len() == ready.end,
+            ready,
+            state,
+        })
     }
 }
 
@@ -320,6 +325,19 @@ impl Pass<'_, '_> {
         self.save_index(index, stats)
     }
 
+    pub(super) fn publish(
+        &self,
+        new: NewCount,
+        target: &UploadTarget,
+        report: &mut Report,
+    ) -> Result<(), ()> {
+        let key = new.caught_up.then(|| new.ready.key.clone());
+        self.sender
+            .swap(self.run, self.source, target, new, &mut report.stats)?;
+        report.caught_up.extend(key);
+        Ok(())
+    }
+
     pub(super) fn process(
         &self,
         journal: &mut Journal,
@@ -335,6 +353,7 @@ impl Pass<'_, '_> {
             if (repair && !journal.needs_repair()) || (!repair && self.cut.is_none()) {
                 continue;
             }
+            report.caught_up.clear();
             let before = journal.done;
             let result = self.group(journal, index, target, report, repair);
             let reason = if repair {
@@ -355,8 +374,9 @@ impl Pass<'_, '_> {
                     self.run,
                     self.source,
                     index,
-                    // Nothing is being read here; a settled file is still checked against its pin.
-                    &|_| false,
+                    // A failed or deferred read can leave an old pin and checkpoint
+                    // in agreement even when the file has grown.
+                    &|key| !report.caught_up.contains(key),
                     target,
                     &mut Handed::default(),
                     &mut report.stats,
@@ -505,8 +525,7 @@ impl Pass<'_, '_> {
                     continue;
                 }
                 Ok(new) => {
-                    self.sender
-                        .swap(self.run, self.source, target, new, &mut report.stats)?;
+                    self.publish(new, target, report)?;
                     journal.close(key);
                 }
                 Err(Held::StartLost) => report.start_unclear = true,

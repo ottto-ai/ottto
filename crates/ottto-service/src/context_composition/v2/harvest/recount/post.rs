@@ -116,8 +116,7 @@ impl Batch {
         let mut unknown = false;
         for (((key, new), prior), outcome) in files.into_iter().zip(previous).zip(outcomes) {
             if matches!(outcome, Outcome::Applied) {
-                pass.sender
-                    .swap(pass.run, pass.source, target, new, &mut report.stats)?;
+                pass.publish(new, target, report)?;
                 journal.close(&key);
                 continue;
             }

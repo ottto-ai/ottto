@@ -133,6 +133,7 @@ struct Report {
     reads: usize,
     posts: usize,
     start_unclear: bool,
+    caught_up: BTreeSet<String>,
 }
 
 struct Pass<'a, 'r> {

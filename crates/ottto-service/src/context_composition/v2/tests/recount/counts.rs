@@ -181,3 +181,31 @@ fn a_recount_restores_the_split_of_an_idle_day_from_an_earlier_rule() {
     assert_eq!(tokens(&c.server.served[&date]), expected);
     c.env.cleanup();
 }
+
+#[test]
+fn sending_a_recount_cannot_settle_an_unread_tail_or_an_unvisited_sibling() {
+    let mut c = Case::fresh(1);
+    let mut open = turn(&c.env.cwd(), c.first, 2);
+    open[1]["message"]["stop_reason"] = Value::Null;
+    append_records(&c.path, &open[..2]);
+    c.normal();
+    assert_eq!(c.checkpoint().parse.counts[0].pending_day(), Some(c.first));
+    let other = c.sibling();
+    // Both pins cover the same prefix. Only the second is selected.
+    c.server.seconds = 300;
+    assert!(c.step().contains("todo=2 "));
+    c.change(|j, k| {
+        j["files"].as_object_mut().unwrap().remove(k);
+    });
+    c.server.seconds = 600;
+    c.server.day += 3;
+    append_records(&c.path, &open[2..]);
+    assert!(c.step().contains("reads=1 posts=1"));
+    let scope = c.env.scope(SOURCE);
+    for key in [&c.key, &other] {
+        let cp = &scope.files[key];
+        assert!(cp.offset < fs::metadata(&c.path).unwrap().len());
+        assert_eq!(cp.parse.counts[0].pending_day(), Some(c.first));
+    }
+    c.env.cleanup();
+}
