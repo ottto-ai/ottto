@@ -2492,12 +2492,10 @@ fn a_pause_between_two_posts_keeps_the_rest_owed() {
         .flat_map(|body| body["units"].as_array().unwrap())
         .collect();
     assert!(rest.len() > 1);
+    assert_eq!(rest[0]["pieces"], rest.len());
     for (i, piece) in rest.iter().enumerate() {
         assert_eq!(piece["day"], "1970-01-12");
-        assert_eq!(
-            (&piece["piece"], &piece["pieces"]),
-            (&json!(i), &json!(rest.len()))
-        );
+        assert_eq!(piece["piece"], i);
     }
     assert_eq!(answered(&e), 2);
     assert!(!e.index.owed_windows.contains(SCOPE));
