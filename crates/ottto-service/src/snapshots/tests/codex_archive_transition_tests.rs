@@ -3494,7 +3494,7 @@ fn settled_reverted_session(c: &Corpus) -> ([PathBuf; 2], StateV2ColdSession, Sc
 }
 
 /// How often this test counted `label` for joined Codex sessions.
-fn joined_count(label: &str) -> u64 {
+fn joined_count(label: &'static str) -> u64 {
     tail_source::counters::total("codex_joined_session", label)
 }
 
