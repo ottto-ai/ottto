@@ -277,7 +277,8 @@ refuse_denied_field() {
   patterns="$(grep -Ev '^[[:space:]]*(#|$)' "$file")" || status=$?
   [ "$status" -le 1 ] \
     || die "$EXIT_REFUSED" "the $name deny list ($file) could not be read; fix it and rerun"
-  text="$(pr_field "$field")"
+  # Descriptions edited in the browser have CRLF line ends.
+  text="$(pr_field "$field" | tr -d '\r')"
   while IFS= read -r pattern; do
     [ -n "$pattern" ] || continue
     status=0
@@ -306,7 +307,7 @@ refuse_denied_text() {
 # fork PRs, so for a cross-repository PR a run with no PR links counts when its
 # head repository and branch match the PR's.
 checks_status() {
-  local sha="$1" checks runs
+  local sha="$1" checks runs pr_view
   checks="$(gh api "repos/{owner}/{repo}/commits/$sha/check-runs?filter=all&per_page=100" \
     --paginate --jq '{total_count, check_runs}')" || return 1
   checks="$(printf '%s\n' "$checks" | jq -s '{
@@ -314,11 +315,13 @@ checks_status() {
     check_runs: (map(.check_runs // []) | add // [] | unique_by(.id))}')" || return 1
   runs="$(gh api "repos/{owner}/{repo}/actions/runs?head_sha=$sha&event=pull_request&per_page=100")" \
     || return 1
+  # Without the description, which can be too long for a command argument.
+  pr_view="$(printf '%s' "$pr_json" | jq -c 'del(.body)')" || return 1
   jq -nr \
     --argjson required "$REQUIRED_CHECKS" \
     --arg sha "$sha" \
     --argjson pr "$pr" \
-    --argjson pr_view "$pr_json" \
+    --argjson pr_view "$pr_view" \
     --argjson checks "$checks" \
     --argjson runs "$runs" '
       $pr_view.baseRefName as $base

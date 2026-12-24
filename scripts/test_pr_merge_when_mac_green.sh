@@ -570,9 +570,18 @@ fi
 expect_no_log 'gh pr ready'
 expect_no_log 'gh enqueue'
 
-green_case clean-body-with-body-list
-set_title pr "fix: a change (TAG1)"
-set_body pr $'## Summary\n\nA change'
+# A browser edit leaves CRLF line ends; a pattern with $ still matches.
+printf 'TAG[0-9]$\n' > "$BODY_DENY_FILE"
+green_case denied-crlf-body-refused
+set_body pr $'## Summary\r\n\r\nA change TAG1\r\n'
+run_guard 3 7
+expect_output 'in line 3'
+
+# A description longer than one command argument may be (128 KiB on Linux).
+green_case clean-long-body-with-body-list
+set_title pr "fix: a change TAG1"
+jq '.body = ("## Summary\n\n" + ("A change. \n" * 20000))' "$case_dir/pr" > "$case_dir/pr.next"
+mv "$case_dir/pr.next" "$case_dir/pr"
 queue_json queue MERGED "$SHA" ""
 run_guard 0 7
 expect_count "$ENQUEUE_CALL" 1
