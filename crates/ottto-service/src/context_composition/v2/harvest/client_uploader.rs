@@ -60,6 +60,9 @@ impl Uploader for ClientUploader<'_> {
         };
         window_upload::FetchedHint::live(h)
     }
+    fn names_account(&self) -> Option<String> {
+        window_upload::account_key()
+    }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
         let body = serde_json::to_vec(request)?;
         let response = self

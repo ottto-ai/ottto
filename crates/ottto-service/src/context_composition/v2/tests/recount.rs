@@ -243,6 +243,7 @@ impl Server {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
+            names_first: Some(upload::ALL_DAYS),
             start,
         }
     }

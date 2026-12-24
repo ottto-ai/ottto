@@ -4,7 +4,7 @@
 
 use super::super::image_size::Images;
 use super::aggregate::{stable_hash, Day, Entered, Sink, Slot};
-use super::checkpoint::ParseState;
+use super::checkpoint::{OpenCall, ParseState};
 use super::decode::{decode_view, tokens_for_chars, Raw, ToolView};
 use super::reader::{LineEvent, LineReader};
 use super::replay::ReplayWatch;
@@ -51,6 +51,9 @@ pub(super) struct LineStats {
     /// File names left out of the totals: not display-safe (the tokens
     /// still count, under no file).
     pub(super) unnamed_files: u64,
+    /// Tool results counted without their names: read in a later pass than
+    /// their call, or on another day, while names have to belong to a day.
+    pub(super) unnamed_results: u64,
     /// Codex `web_search_end` events inside an open call: the call's output
     /// holds the search, so it counts once, there.
     pub(super) web_search_in_call: u64,
@@ -108,6 +111,10 @@ pub(super) struct LineSink<'a> {
     /// Day for lines without a timestamp: the day they are read.
     pub(super) fallback_day: Day,
     pub(super) history_cutoff: Option<super::checkpoint::Stamp>,
+    /// `Gate::names_all_days`: no name has to belong to a day.
+    pub(super) names_all_days: bool,
+    /// `Gate::names_through`: the server's UTC day when this pass began.
+    pub(super) names_through: Option<Day>,
     pub(super) stats: &'a mut LineStats,
     pub(super) names: Names<'a>,
     /// The newest time read in this file (Claude only).
@@ -278,6 +285,22 @@ pub(super) fn result_key(
 }
 
 impl LineSink<'_> {
+    /// Whether a line's names may be stored under its day. Under a day limit
+    /// the line has to be dated, and on a day the server had begun: a line
+    /// dated after the server's own day comes from a clock that runs ahead,
+    /// and that day may not have begun when labels were still off.
+    pub(super) fn day_known(&self, day: Day, ts: Option<i64>) -> bool {
+        self.names_all_days || (ts.is_some() && self.names_through.is_none_or(|last| day <= last))
+    }
+
+    /// Whether a result's names may be stored under its day: its call was made
+    /// on that day too, and was read in this pass. Uploads name whole days, so
+    /// a name has to belong to the day it is stored under.
+    pub(super) fn may_name(&self, day: Day, ts: Option<i64>, call: Option<&OpenCall>) -> bool {
+        self.names_all_days
+            || (self.day_known(day, ts) && call.is_some_and(|call| call.day == Some(day)))
+    }
+
     pub(super) fn bad_line(&mut self, state: &mut ParseState) {
         self.stats.bad_lines += 1;
         if let Some(w) = self.counter(state, false) {
@@ -343,7 +366,9 @@ impl LineSink<'_> {
         copied: bool,
         ctx: &LineCtx<'_>,
         images: Images,
+        named: bool,
     ) {
+        let slot = |kind, part, tool: &str| Slot::new(kind, part, if named { tool } else { "" });
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
         for cell in &cells {
@@ -351,14 +376,13 @@ impl LineSink<'_> {
                 .tool
                 .as_ref()
                 .map_or(call.tool.as_str(), |tool| tool.as_str());
-            let slot = Slot::new(cell.kind, cell.part, tool);
             self.composition(
                 state,
                 day,
-                slot,
+                slot(cell.kind, cell.part, tool),
                 cell.tokens,
                 0,
-                cell.file.as_deref(),
+                cell.file.as_deref().filter(|_| named),
                 ts,
                 copied,
             );
@@ -379,10 +403,15 @@ impl LineSink<'_> {
             && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
         {
             image_tokens = images.tokens;
-            let slot = Slot::new(kind, part, call.tool.as_str());
+            let slot = slot(kind, part, call.tool.as_str());
             self.composition(state, day, slot, image_tokens, count, None, ts, copied);
         }
         if copied {
+            return;
+        }
+        if !named {
+            self.stats.unnamed_results += 1;
+            self.sink.unnamed_tool(day, &state.session);
             return;
         }
         for (tool, tokens, kind, _) in tools {
@@ -433,15 +462,21 @@ impl LineSink<'_> {
         &mut self,
         state: &mut ParseState,
         day: Day,
-        slot: Slot,
+        mut slot: Slot,
         tokens: u64,
         images: u64,
-        file: Option<&str>,
+        mut file: Option<&str>,
         ts: Option<i64>,
         copied: bool,
     ) {
         if !self.sink.window.contains(day) {
             return;
+        }
+        // Counted on the day it is read, which is not known to be its own, or
+        // on a day the server has not begun.
+        if !self.day_known(day, ts) {
+            slot.server = None;
+            file = None;
         }
         debug_assert!(
             Kind::V2.contains(&slot.kind),

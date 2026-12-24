@@ -389,7 +389,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     reply(w, ts_ms, model.as_deref()).reply_item(key, weight);
                 }
                 let id: Box<str> = call_id.as_ref().into();
-                state.open_call(id.clone(), class, labels);
+                state.open_call(id.clone(), class, labels, ts_secs.map(|_| day));
                 state.open_calls.get_mut(&id).unwrap().command = command;
                 state.last_call = Some(id);
             }
@@ -446,6 +446,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             }
             // A result can restrict the saved permission, never restore it.
             let labels = labels && call.as_ref().is_none_or(|call| call.labels);
+            let may_name = out.may_name(day, ts_secs, call.as_ref());
             let (class, items, command, view_type) = match call {
                 Some(call) => (call.class, call.items, call.command, call.view_type),
                 // A result whose call is not in the file: the classifier's
@@ -571,9 +572,14 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     _ => None,
                 })
                 .unwrap_or(class);
-            out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
+            out.result(
+                state, day, &class, cells, ts_secs, copied, &ctx, images, may_name,
+            );
         }
         "mcp_tool_call_end" => {
+            let call_id = payload.call_id.str();
+            let call = call_id.and_then(|id| state.open_calls.get(id.as_ref()));
+            let may_name = out.may_name(day, ts_secs, call);
             let invocation = payload.invocation.value().unwrap_or_default();
             let result = payload.result.value();
             let meta = result.as_ref().and_then(|r| r.pointer("/Ok/_meta"));
@@ -595,7 +601,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     images.count,
                 );
             }
-            out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
+            out.result(
+                state, day, &class, cells, ts_secs, copied, &ctx, images, may_name,
+            );
         }
         "message" => {
             if reply_line
@@ -621,6 +629,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             });
             let item = saved_item(&view, counting, labels, tagged, &mut view_type);
             if let Some(call) = call {
+                // An item from another day, or without one, could carry a
+                // name of that day into the result's: the result goes unnamed.
+                if item.is_some() && ts_secs.map(|_| day) != call.day {
+                    call.day = None;
+                }
                 call.items.extend(item);
                 if view_type.is_some() {
                     call.view_type = view_type;

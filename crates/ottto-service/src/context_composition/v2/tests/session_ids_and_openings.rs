@@ -261,6 +261,8 @@ fn far_apart_compaction_pair_clears_residency_once_across_checkpoint() {
     let mut contribution = Contribution::default();
     let mut stats = LineStats::default();
     let mut out = LineSink {
+        names_all_days: true,
+        names_through: None,
         sink: Sink {
             base: &base,
             agg: &mut agg,

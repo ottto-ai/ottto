@@ -899,7 +899,11 @@ pub(super) fn run_for_device(
             ) {
                 let mut stats = SourceStats::default();
                 if let Some(hint) = fetched {
-                    Gate::disable(run, source, &hint.server_time, &mut stats);
+                    // An answer for another app says nothing about this one's names.
+                    let named = Some(&hint)
+                        .filter(|hint| hint.source == snapshot_source.api_slug())
+                        .and_then(|hint| super::upload::first_named_day(hint.names_first_day));
+                    Gate::disable(run, source, &hint.server_time, named, &mut stats);
                 }
                 clock.finish_source(&mut stats);
                 eprintln!("{}", stats.session_days(source));
@@ -926,6 +930,11 @@ pub(super) fn run_for_device(
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
+        let names_first = fetched
+            .as_ref()
+            // An answer for another app says nothing about this one's names.
+            .filter(|hint| hint.source == snapshot_source.api_slug())
+            .and_then(|hint| super::upload::first_named_day(hint.names_first_day));
         let mut uploader = relay_token.map(|token| ClientUploader {
             clock,
             state_dir: &dir,
@@ -943,6 +952,7 @@ pub(super) fn run_for_device(
             policy,
             details_enabled,
             names_withheld,
+            names_first,
             start,
         });
         let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));

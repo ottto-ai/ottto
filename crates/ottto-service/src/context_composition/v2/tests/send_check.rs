@@ -31,14 +31,21 @@ struct Pass {
     paused: Cell<bool>,
     /// Uploads tried, failed ones too.
     attempts: usize,
+    /// The pass's own time: the server answers no earlier than that.
+    now: Option<OffsetDateTime>,
+    /// The first day whose names may go, as answered in this pass.
+    names_first: Option<aggregate::Day>,
 }
 
 impl Uploader for Pass {
+    fn names_account(&self) -> Option<String> {
+        Some(self.signed_in.get().into())
+    }
     fn window_hint(&mut self) -> anyhow::Result<window_upload::FetchedHint> {
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
                 "destination":self.signed_in.get(),
-                "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                "at":self.now.max(Some(OffsetDateTime::now_utc())).unwrap().unix_timestamp_nanos() as i64,
                 "labels_on_since":1, "folders":false
             }))
             .unwrap(),
@@ -116,6 +123,7 @@ fn run_pass(
     uploader: &mut Pass,
 ) -> SourceStats {
     let now = day(n);
+    uploader.now = Some(now);
     let saved = harvest::saved_state_for_pass(&env.state);
     let start = harvest::saved_start(&saved, Some(uploader.credential));
     let mut run = Run {
@@ -135,6 +143,7 @@ fn run_pass(
         large_turn: None,
         large_set_aside: None,
     };
+    let names_first = uploader.names_first;
     let target = UploadTarget {
         uploader,
         machine_id: "machine-test",
@@ -146,6 +155,7 @@ fn run_pass(
         },
         details_enabled: true,
         names_withheld: true,
+        names_first,
         start,
     };
     let snapshots = match source {
@@ -166,6 +176,8 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         pause_after: None,
         paused: Cell::new(false),
         attempts: 0,
+        now: None,
+        names_first: Some(upload::ALL_DAYS),
     }
 }
 
@@ -549,7 +561,8 @@ fn a_failed_upload_is_tried_again(source: Source) {
 }
 
 /// The counter's install record is lost while the folder's state is kept, on
-/// a Mac whose account never changed: the daily upload goes on.
+/// a Mac whose account never changed: the daily upload goes on. Without the
+/// record the first day with names cannot be kept, so it goes without names.
 fn uploads_go_on_without_the_install_record(source: Source) {
     let env = Env::new(&format!("send-check-no-install-{}", source.label()));
     let path = transcript(&env, source, "first");
@@ -565,7 +578,8 @@ fn uploads_go_on_without_the_install_record(source: Source) {
     append_records(&path, &work(source, &env.cwd(), 1, AFTER));
     let sent = pass(1);
     assert_eq!(sent.len(), 1);
-    assert_eq!(has(&sent[0].body, 1, AFTER), (true, true));
+    assert_eq!(has(&sent[0].body, 1, AFTER), (true, false));
+    assert!(!sent[0].body.to_string().contains(BEFORE));
     env.cleanup();
 }
 

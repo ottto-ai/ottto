@@ -364,11 +364,46 @@ can use it to confirm a task it already knows.
 Upload settings apply going forward. Turning a setting on applies to sessions
 that are active after it is turned on: a session that has already ended keeps
 what it uploaded before, and the daemon reads no transcript again to fill it
-in. Daily context is different. When you turn on Readable labels, the Mac can
-upload tool and file names from earlier days using totals it already saved.
-Turning a setting off takes effect on the Mac when an upload pass next reads the
-setting. Turning Readable labels off also hides names already uploaded. Turning
-session links off stops new links; links already uploaded stay stored.
+in. The next paragraph says which days the daily context can name. Turning a
+setting off takes effect on the Mac when an upload pass next reads the setting.
+Turning Readable labels off also hides names already uploaded. Turning session
+links off stops new links; links already uploaded stay stored.
+
+Daily context composition uploads name tools, MCP servers, files and folders
+only for the UTC days the server allows for this account on this Mac. Its
+settings answer gives the first such day: the day after readable labels were
+last switched on, and after this account last connected this Mac following
+another account. The server decides this from its own record of the Mac's
+connections; the Mac keeps no record of earlier accounts for it. When the
+server sets no limit and the Mac has no such day saved, names go for every day.
+Otherwise a folder's label goes only once a tool was used there on an allowed
+day, and a session's largest tool only when all its uploaded days are allowed.
+The seven-day and 30-day file lists go by name once all their days are allowed.
+Totals of other days, and all-time totals, go without names. The daemon then
+keeps a result's names only if it read the tool call in the same pass and both
+happened on the same UTC day, and only for a day the server had already begun
+when the daemon read it. Days are told by the Mac's clock. If that clock runs
+ahead, work done in the last minutes of a UTC day, before labels were switched
+on in those same minutes, can be dated on the next day and named when it is
+first read, or read again, after midnight. If a pass gets no first day while
+readable labels are on (the settings check fails, an older server, an answer
+the Mac cannot read, or a server that cannot tell), the daily context upload
+waits, totals included, for an answer that does. A result read in such a pass
+goes without names if its call was read in an earlier pass, also when the
+server sets no limit. The Mac saves the latest first day it was given for each
+account, in the state of its session counter under the account key that state
+already holds, and does not go back to an earlier one. A pass uses only a day
+it could keep there: if the account cannot be read, the folders wait for the
+next pass, and on a Mac that has lost that state the daily context upload goes
+without names, totals as before. Each folder's upload receipt holds the first
+day its last upload was built with; when the day in force is another one, or
+the receipt does not say, the folder is checked again in the next pass. It then
+uploads again, also when its names stay the same; only without a limit, then
+and now, does an unchanged folder not upload. One case stays as an earlier
+version left it: that version stored a tool's name under the day its result
+arrived, so a call made while labels were off, whose result came on a later,
+allowed day, can still go with its name: in the tool list until that day is 30
+days old, and as a session's largest tool until it is 92 days old.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks
@@ -963,9 +998,11 @@ from the server, normally at the start of the next pass, so:
 
 - A pass that is already running when you turn labels off can still send names in
   the requests it has left.
-- If the daemon cannot read the setting when a pass starts, the daily context,
-  context footprint and MCP inventory uploads use the last setting it read. If
-  that was on, they can still send names. With no saved setting, they send none.
+- If the daemon cannot read the setting when a pass starts, the context footprint
+  and MCP inventory uploads use the last setting it read. If that was on, they can
+  still send names. With no saved setting, they send none. The daily context
+  upload waits for a pass that can read it; if the last setting was off, or none
+  is saved, it goes without names.
 
 What the Ottto server does with names that arrive while labels are off depends on
 the upload:
@@ -990,7 +1027,7 @@ without names can replace the stored tool and file lists of the daily context, t
 memory folder inventory, the scheduled task lists, the title and environment name
 of a Codex cloud task, and the counts of a session day the server accepts as an
 update. The lists and cloud tasks get names back with later uploads made with
-labels on.
+labels on, the daily context only for the days it can name then.
 Session days from before you turned labels back on can stay without them. To have
 stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.

@@ -235,6 +235,9 @@ impl Pass<'_, '_> {
             Contribution::default(),
         );
         let mut out = line_sink(
+            // The gate of this step's own settings answer: a recount names a
+            // result by the same days as the ordinary pass.
+            &index.gate,
             history,
             Some((&file, &mut bytes)),
             Sink {

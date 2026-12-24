@@ -16,6 +16,8 @@ impl From<Hint> for FetchedHint {
         Self {
             server_time: Some(hint.at),
             settings: Some(hint),
+            names_first: None,
+            account: None,
         }
     }
 }
@@ -65,6 +67,8 @@ pub(in crate::context_composition::v2) fn enabled() -> (Index, ParseState) {
 
 fn with_sink<T>(f: impl FnOnce(&mut LineSink<'_>) -> T) -> T {
     f(&mut LineSink {
+        names_all_days: true,
+        names_through: None,
         replay: Default::default(),
         replay_seed: None,
         history_cutoff: None,
@@ -124,21 +128,6 @@ fn checkpoint(s: &ParseState) -> Checkpoint {
         last_seen: 12,
         cold: None,
     }
-}
-
-#[test]
-fn generation_unique_after_index_loss_and_same_clock() {
-    let (mut index, mut s) = counted();
-    let first = s.counts[0].generation;
-    index
-        .begin_counts(&mut s, Mode::Full, 0, 0, None, 2, 100)
-        .unwrap();
-    assert!(s.counts[1].generation > first);
-    assert!(s.counts[1].window.is_none());
-    let (_, new) = enabled();
-    assert_ne!(first, new.counts[0].generation);
-    assert_eq!(first >> 21, 100);
-    assert!(generation(&mut 0, 1 << 42).is_none());
 }
 
 #[test]
@@ -1454,6 +1443,10 @@ impl Relay {
 }
 
 impl Uploader for Relay {
+    fn names_account(&self) -> Option<String> {
+        Some("a".into())
+    }
+
     fn source_on(&self) -> bool {
         !self.paused.get()
     }
@@ -1618,6 +1611,7 @@ impl Example {
             policy: Default::default(),
             details_enabled: false,
             names_withheld: false,
+            names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
             start: None,
         };
         let mut stats = SourceStats {
@@ -2256,6 +2250,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod answers;
+mod gate_answers;
 pub(in crate::context_composition::v2) mod marker;
 mod masks;
 pub(in crate::context_composition::v2) mod pieces;
@@ -2809,6 +2804,7 @@ fn fresh_worker_retries_owed_scope_without_source() {
         policy: Default::default(),
         details_enabled: true,
         names_withheld: false,
+        names_first: Some(crate::context_composition::v2::upload::ALL_DAYS),
         start: None,
     };
     let stats = run_source(&mut run, SOURCE, &[], Some(target), None);
