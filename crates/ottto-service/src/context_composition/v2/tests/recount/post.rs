@@ -31,12 +31,12 @@ impl Case {
         let shard = scope::shard_id(key);
         scope.files.retain(|k, _| scope::shard_id(k) == shard);
         scope.files.insert(key.into(), cp);
-        let generation = scope.begin_masks(&path).unwrap();
+        let generation = scope.replacement_generation(&path, &mut None).unwrap();
         scope
             .save_shard(&path, shard, generation, |_, _| {})
             .unwrap();
         scope
-            .publish_masks(&path, self.source, generation, &mut 0)
+            .publish_replacements(&path, self.source, generation, &mut 0)
             .unwrap();
     }
 

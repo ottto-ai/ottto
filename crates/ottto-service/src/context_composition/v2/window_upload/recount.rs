@@ -232,13 +232,13 @@ impl Sender<'_> {
         older.append(&mut new.state.counts);
         new.state.counts = older;
         cp.parse.recounted(&mut new.state);
-        let generation = scope.begin_masks(&path)?;
+        let generation = scope.replacement_generation(&path, &mut None)?;
         scope
             .save_shard(&path, shard, generation, stats.shard_write(true))
             .map_err(|_| ())?;
         #[cfg(test)]
         super::tests::recount::stop("shard")?;
-        scope.publish_masks(&path, source, generation, &mut stats.state_bytes)?;
+        scope.publish_replacements(&path, source, generation, &mut stats.state_bytes)?;
         #[cfg(test)]
         super::tests::recount::stop("manifest")?;
         Ok(())

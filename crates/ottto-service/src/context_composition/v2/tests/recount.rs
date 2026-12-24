@@ -801,14 +801,14 @@ fn only_whole_stale_unit_of_live_watched_record_repairs() {
         let mut scope = c.env.scope(SOURCE);
         let path = scope_path(&c.env.state, SOURCE, &scope.scope_id);
         let shard = scope::shard_id(&c.key);
-        let generation = scope.begin_masks(&path).unwrap();
+        let generation = scope.replacement_generation(&path, &mut None).unwrap();
         let cp = scope.files.get_mut(&c.key).unwrap();
         window_upload::tests::recount::split_day(&mut cp.parse.counts[0], c.first);
         scope
             .save_shard(&path, shard, generation, |_, _| {})
             .unwrap();
         scope
-            .publish_masks(&path, SOURCE, generation, &mut 0)
+            .publish_replacements(&path, SOURCE, generation, &mut 0)
             .unwrap();
         let mut index = read_index(&c.env.state, SOURCE);
         index.owe(&scope.scope_id, BTreeSet::from([shard]));
@@ -957,12 +957,12 @@ fn repair_waits_unread_while_a_shown_day_would_be_held() {
             cp.parse.counts =
                 vec![serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap()];
             let path = scope_path(&c.env.state, SOURCE, &scope.scope_id);
-            let generation = scope.begin_masks(&path).unwrap();
+            let generation = scope.replacement_generation(&path, &mut None).unwrap();
             scope
                 .save_shard(&path, scope::shard_id(&c.key), generation, |_, _| {})
                 .unwrap();
             scope
-                .publish_masks(&path, SOURCE, generation, &mut 0)
+                .publish_replacements(&path, SOURCE, generation, &mut 0)
                 .unwrap();
         }
         c.behind();
@@ -1337,12 +1337,12 @@ fn a_later_denial_still_sends_the_first_repair() {
         scope.files.clear();
     }
     scope.files.insert(other.into(), cp);
-    let generation = scope.begin_masks(&path).unwrap();
+    let generation = scope.replacement_generation(&path, &mut None).unwrap();
     scope
         .save_shard(&path, shard, generation, |_, _| {})
         .unwrap();
     scope
-        .publish_masks(&path, SOURCE, generation, &mut 0)
+        .publish_replacements(&path, SOURCE, generation, &mut 0)
         .unwrap();
     c.change(|j, k| {
         let mut entry = j["files"][k].clone();
