@@ -255,12 +255,14 @@ longer than 255 characters, padded with whitespace or holding a control
 character is skipped and only counted locally. The task title
 and environment name are sent only while the same title and workspace-label
 settings that govern local session uploads allow them; every request names the
-settings it applied. It never reads `~/.codex/auth.json`, calls private
-provider endpoints, or uploads raw CLI JSON, summaries, URLs, diffs, worklogs,
-prompts, outputs, repository paths, environment ids, or cursors, and it never
-logs task ids or writes them to disk. The collector is isolated from local
-snapshot delivery: it has its own backoff, never writes upload receipts, and a
-cloud failure never delays a local upload.
+settings it applied. The Codex CLI handles sign-in. After the command
+the daemon may read `auth.json` in the CLI's Codex home to record a local
+account hash. For this listing the daemon never sends that credential to
+Ottto, calls private provider endpoints, or uploads raw CLI JSON, summaries,
+URLs, diffs, worklogs, prompts, outputs, repository paths, environment ids,
+or cursors. It never logs task ids or writes them to disk. The collector has
+its own backoff and never writes upload receipts. A cloud failure never delays
+a local upload.
 
 The collector uploads a task only when its facts or the applied settings
 changed since that task's last exact server acknowledgement (at most 200 tasks
@@ -363,7 +365,7 @@ Upload settings apply going forward. Turning a setting on applies to sessions
 that are active after it is turned on: a session that has already ended keeps
 what it uploaded before, and the daemon reads no transcript again to fill it
 in. Turning a setting off takes effect on the server for data already uploaded,
-and on every later upload.
+and on upload passes that start after the change.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks
@@ -500,12 +502,16 @@ the other session, the message or the task.
 
 For Claude Code, daily counts can include cache change types, reply counts
 and reported missed input tokens, with each reply counted once per file by
-the same reply key that usage counting uses. If the first qualifying reason
+the same reply key that usage counting uses. The first reply after a
+compaction is counted under a type of its own, `after_compaction`, in place of
+the reported one. If the first qualifying reason
 omits the token count, the reply stays in a separate count of replies
 missing that number. Reply keys stay local. Skill rows may include checked
-skill names. With readable labels off, new uploads keep only bundled
-skill names. Other skills appear as `Skill`. An upload pass that is already
-running when labels are turned off can still send other names.
+skill names, from the call or, for a skill loaded without one, from the last
+part of its folder; the folder itself is not sent. With readable labels off,
+new uploads keep only bundled skill names. Other skills appear as `Skill`. An
+upload pass that is already running when labels are turned off can still send
+other names.
 While labels are off, the server replaces custom skill names with `Skill`
 on receipt.
 
@@ -967,8 +973,8 @@ the upload:
 - **Names stored, and hidden on Ottto's pages while labels are off:** the MCP
   inventory, and the names of tools, MCP servers, skills, custom agents and files
   in the daily context and context footprint uploads. Workspace, repository and
-  Codex home names are removed from these two before storing. The server can also send the
-  tools of an MCP inventory it receives this way to the token-count APIs
+  Codex home names are removed from these two before storing. The server can also
+  send the tools of an MCP inventory it receives this way to the token-count APIs
   described above.
 
 Turning labels off does not delete names the Ottto server already has. They are
@@ -994,8 +1000,9 @@ and **switching accounts** stop collection and keep local data: scan indexes and
 durable state in `snapshots`, caches, context composition state, backfill state and
 upload receipts all stay. Turning a source back on resumes from that kept state and
 continues forward: data uploaded before the source was turned off stays on the
-server, so nothing already sent is sent again. One exception: turning Claude off
-(or a grant that no longer names it) deletes the Claude Code memory inventory
+server, so resuming alone does not resend acknowledged local session snapshots.
+One exception to keeping local data is the Claude Code memory inventory.
+Turning Claude off (or a grant that no longer names it) deletes that
 record at once. When another account starts on this Mac without its earlier
 history, the daily context composition upload sends that account only whole UTC
 days after the change. All-time totals of parts and files then cover at most the
@@ -1025,6 +1032,18 @@ inventory and app status uploads read the pause again right before each request:
 one already on its way finishes, and the rest is not sent. After Resume
 their next pass sends what is due then, as it is then. The context upload's
 report on its own run is dropped if the app is paused before it goes.
+
+**Pausing Codex** also stops daily usage comparisons, cloud task listing and
+their uploads for every Codex login on this installation. Data, permissions
+and exclusions stay in place. The comparison setting can still say enabled
+while the app shows Paused. Requests already sent and Codex commands already
+running can finish.
+
+After Resume, Ottto can fetch totals for paused days within the last 120
+complete UTC days and tasks created or changed during the pause. Codex keeps
+that information. Ottto does not collect it from this Mac during the pause.
+Earlier totals and tasks may be sent again. Rolling back to a version before
+this fix lets both collectors run while Codex is paused.
 
 **Forget installation** clears the installation identity and credentials, and
 deletes the fingerprints of MCP tool-name lists; all other collected local data
