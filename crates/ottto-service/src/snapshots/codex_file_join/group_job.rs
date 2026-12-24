@@ -229,7 +229,7 @@ pub(in crate::snapshots) enum Boot {
     /// Every member is unchanged and joined under this exact member set.
     Unchanged,
     Strict,
-    /// A header-derived refusal: terminal debt, decided at no replay cost.
+    /// A refusal from headers or saved facts: terminal debt, at no replay cost.
     Refused(JoinRefusal),
     Ready,
 }
@@ -349,6 +349,7 @@ impl GroupBoot {
 
     /// Every file of the settled fold is still here and accepted, and one has
     /// another listing stamp or the session has a file the fold never read.
+    /// The stamp alone cannot tell a touch from new usage, so both count.
     /// Anything less certain stays strict.
     fn changed_after_sent(&self, index: &ScanIndex) -> bool {
         let keys = self.group.members.iter().map(|m| local_index_key(&m.path));

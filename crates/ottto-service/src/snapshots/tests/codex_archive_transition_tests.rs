@@ -3501,8 +3501,8 @@ fn joined_count(label: &'static str) -> u64 {
 /// [regress] [money] The provider moves the files of a settled summed session
 /// to its archive folder, at once or one by one across restarts, or after a
 /// walk saw them under both names and left freshness debt under the new one.
-/// The saved records follow each file: every walk completes with no loss, reads
-/// no transcript byte and sends nothing again.
+/// The saved records follow each file: every walk completes with no loss,
+/// replays no usage and sends nothing again.
 #[test]
 fn moved_summed_session_keeps_its_records_and_the_walk_completes() {
     let _lock = DECODER_TEST_LOCK
@@ -3547,7 +3547,7 @@ fn moved_summed_session_keeps_its_records_and_the_walk_completes() {
             e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
             let (next, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
             assert!(posts.is_empty(), "{case} {step:?}: nothing is sent again");
-            assert_eq!(consumed, 0, "{case} {step:?}: no transcript byte is read");
+            assert_eq!(consumed, 0, "{case} {step:?}: no usage is replayed");
             assert_eq!(
                 (
                     scan.census_complete,
@@ -3618,9 +3618,9 @@ fn another_file_under_a_moved_name_never_takes_the_saved_records() {
 }
 
 /// A settled summed session changes after its sum was sent, by `change`. The
-/// walk completes and names each of its `losses` files as not fully counted.
-/// The earlier files stay accepted, and nothing is read or sent, now or on the
-/// next walk.
+/// walk completes and counts each of its `losses` files as not fully counted.
+/// The earlier files stay accepted, and no usage is replayed or sent, now or on
+/// the next walk.
 fn assert_change_is_disclosed(losses: usize, change: impl FnOnce(&Corpus, &[PathBuf; 2])) {
     let _lock = DECODER_TEST_LOCK
         .lock()
@@ -3635,7 +3635,7 @@ fn assert_change_is_disclosed(losses: usize, change: impl FnOnce(&Corpus, &[Path
         let before = joined_count("changed_after_sent");
         let (next, scan, posts, consumed) = accepted_page(&c.roots(), index, 100, &[]);
         assert!(posts.is_empty(), "walk {walk}: nothing is sent");
-        assert_eq!(consumed, 0, "walk {walk}: no transcript byte is read");
+        assert_eq!(consumed, 0, "walk {walk}: no usage is replayed");
         assert_eq!(
             (
                 scan.census_complete,

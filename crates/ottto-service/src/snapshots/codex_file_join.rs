@@ -1296,8 +1296,9 @@ pub(super) fn member_set_witness_of<'a>(
     }
     format!("{:x}", digest.finalize())
 }
-/// The files of `key`'s settled fold, when its saved mark binds exactly these
-/// compressed files at their saved revisions.
+/// The files of `key`'s fold, when its saved mark binds exactly these
+/// compressed files at their saved revisions. It proves membership alone; the
+/// caller checks that the fold's sum was accepted.
 pub(super) fn settled_fold(index: &ScanIndex, key: &str) -> Option<BTreeSet<String>> {
     let mark = index.files.get(key)?.codex_joined_member_set.as_ref()?;
     let fold = index
@@ -1591,7 +1592,8 @@ pub(super) enum JoinRefusal {
     CandidateCopy,
     V2UiOnlyTurn,
     V2UnboundUi,
-    /// A file of an accepted independent fold changed, or a new one joined it.
+    /// A file of an accepted independent fold has another listing stamp, or a
+    /// new one joined it. Later usage may be missing; the accepted sum stays.
     ChangedAfterSent,
     /// A `history_base.thread_id` names no member of this owner's group:
     /// typically a compressed (`.zst`, not yet scanned) predecessor, or
