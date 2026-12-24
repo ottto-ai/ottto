@@ -328,24 +328,33 @@ fn a_claude_connector_tool_takes_its_logged_name() {
 /// [behaviour] With readable labels off no connector name is uploaded: when
 /// they are off at the upload, when the update that logged the name is from
 /// before they were turned on, and when the workspace's labels are withdrawn
-/// between two reads, wherever the file was saved. After a withdrawal the
+/// between two reads, wherever the file was saved. The early update leaves
+/// its own start without any name; a later start whose lines all had the
+/// permission keeps the names of its other tools. After a withdrawal the
 /// saved starts hold the name no longer.
 #[test]
 fn a_claude_connector_name_stays_with_labels_off() {
     let lines = connector_sequence(Some("2.1.341"));
-    let unnamed = |record: &Record, labels: bool, why: &str| {
+    // No part carries the connector's name, and no part of the starts in
+    // `without` carries any name.
+    let unnamed = |record: &Record, labels: bool, without: &[&str], why: &str| {
         let (_, parts) = project(record, &record.units[&10].1, labels);
-        assert!(!parts.is_empty(), "{why}");
-        assert!(parts.iter().all(|p| p[4].is_null()), "{why}");
-        assert!(!json!(parts).to_string().contains("Slack"), "{why}");
+        let sent = json!(parts).to_string();
+        assert!(!sent.contains("Slack"), "{why}: {sent}");
+        for start in without {
+            let mut rows = parts.iter().filter(|p| p[1] == *start).peekable();
+            assert!(rows.peek().is_some(), "{why}, {start}: {sent}");
+            assert!(rows.all(|p| p[4].is_null()), "{why}, {start}: {sent}");
+        }
     };
+    let both = ["session_start", "after_compaction"];
     let read = page_record(Source::Claude, &lines, 0, |_, _, _| {});
-    unnamed(&read, false, "off at the upload");
+    unnamed(&read, false, &both, "off at the upload");
 
     let mut early = lines.clone();
     early[2] = early[2].replace("1970-01-11T23:59:02Z", "1969-12-31T23:59:02Z");
     let read = page_record(Source::Claude, &early, 0, |_, _, _| {});
-    unnamed(&read, true, "logged before labels were on");
+    unnamed(&read, true, &both[..1], "logged before labels were on");
 
     for split in 1..lines.len() {
         let read = page_record(Source::Claude, &lines, split, |index, _, resumed| {
@@ -353,7 +362,7 @@ fn a_claude_connector_name_stays_with_labels_off() {
                 index.gate.current.labels_on_since = None;
             }
         });
-        unnamed(&read, true, &format!("withdrawn after {split}"));
+        unnamed(&read, true, &both, &format!("withdrawn after {split}"));
         let saved = serde_json::to_string(&read.starts).unwrap();
         assert!(!saved.contains("Slack"), "saved after {split}");
     }
