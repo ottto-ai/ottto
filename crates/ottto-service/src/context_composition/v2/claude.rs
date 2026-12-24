@@ -14,8 +14,8 @@ use super::super::measure::{basename_stem, image_tokens, python_json_dumps, seri
 use super::aggregate::{Day, Slot};
 use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
-    claude_never_counted, claude_never_counted_type, content_text_and_images, count_parts,
-    decode_view, line_timestamp, line_timestamp_ms, reads_like_value, rendered_text,
+    claude_never_counted, claude_never_counted_type, claude_request_copy, content_text_and_images,
+    count_parts, decode_view, line_timestamp, line_timestamp_ms, reads_like_value, rendered_text,
     tokens_for_chars, BlockView, CacheCreationView, ClaudeLine, Joined, MessageView,
     OutputDetailsView, PermissionView, Raw, Rendering, UsageView, Visible,
 };
@@ -410,6 +410,25 @@ fn start_line(
         .line(at, text, &ctx, labels, (kind, attachment))
 }
 
+/// Indexes the place of a request's body, which nothing else here counts.
+/// It has no time of its own and goes by the line before it.
+fn start_body(out: &LineSink, state: &mut ParseState, line: &[u8], named: bool) {
+    const BODY: &str = "api-request-blob";
+    let at = out.place.as_ref().map(|place| place.at);
+    let ctx = out.ctx(state, None, state.has_rendered, Author::You);
+    let Some((starts, _)) = out.start_counter(&mut state.counts, false) else {
+        return;
+    };
+    starts.allow_names(named);
+    if let Some(at) = at.filter(|_| starts.reads_line(BODY))
+        && let Ok(text) = std::str::from_utf8(line)
+    {
+        starts
+            .claude()
+            .line(at, text, &ctx, None, (BODY, Raw::default()));
+    }
+}
+
 /// Divides the window start its first measured reply answers.
 fn start_reply(
     out: &mut LineSink,
@@ -448,9 +467,12 @@ fn start_reply(
 
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     // Whatever makes this line return early, no body after it is named by an
-    // older one: only `start_line` gives the permission back.
+    // older one: only `start_line` and `start_body` give it back.
     let named = take_names(out, state);
     if claude_never_counted(line) {
+        if claude_request_copy(line) {
+            start_body(out, state, line, named);
+        }
         out.stats.prefix_skipped += 1;
         return;
     }
@@ -493,6 +515,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let line_type = line_type.as_deref().unwrap_or("");
     // A copy of messages already read, with its keys in another order.
     if line_type == "api-request-blob" {
+        start_body(out, state, line, named);
         return;
     }
 

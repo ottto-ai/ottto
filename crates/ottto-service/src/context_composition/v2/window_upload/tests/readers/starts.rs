@@ -182,6 +182,36 @@ fn claude_starts_divide_the_same_after_a_save_at_any_line() {
     }
 }
 
+/// [format] Claude Code writes a body with its type first, and such a line is
+/// left before decoding. Its place is known all the same.
+#[test]
+fn claude_bodies_with_their_type_first_divide_the_same_starts() {
+    let lines = claude_sequence();
+    let kind = r#""type":"api-request-blob""#;
+    let real: Vec<_> = lines
+        .iter()
+        .map(|line| match line.strip_suffix(&format!(",{kind}}}")) {
+            Some(rest) => format!("{{{kind},{}}}", &rest[1..]),
+            None => line.clone(),
+        })
+        .collect();
+    assert_eq!(
+        real.iter()
+            .filter(|l| l.starts_with(&format!("{{{kind}")))
+            .count(),
+        2
+    );
+    let parts = |lines: &[String], split| {
+        let record = page_record(Source::Claude, lines, split, |_, _, _| {});
+        project(&record, &record.units[&10].1, true)
+    };
+    let whole = parts(&lines, 0);
+    assert!(!whole.1.is_empty());
+    for split in 0..real.len() {
+        assert_eq!(parts(&real, split), whole, "saved after {split}");
+    }
+}
+
 /// [behaviour] A reply that names no logged request leaves its own opening
 /// whole, and a tool list logged before names were allowed stays unnamed.
 #[test]
