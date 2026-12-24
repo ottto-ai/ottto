@@ -229,12 +229,14 @@ fn a_connect_interrupted_before_its_confirmation_finishes_at_the_next_start() {
     ]);
     let (_root, _guards, daemon, _) = connected_binding_fixture("connect-crash", base.clone());
     let _api = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &base);
-    assert!(complete_pending_auth_claim(
-        &daemon,
-        &test_machine(),
-        next_account_claim("2099-01-01T00:00:00Z"),
-    )
-    .is_err());
+    assert!(matches!(
+        complete_pending_auth_claim(
+            &daemon,
+            &test_machine(),
+            next_account_claim("2099-01-01T00:00:00Z"),
+        ),
+        Err(LocalApiError::AccountSwitchCandidate { .. })
+    ));
     let store = FilePendingDeviceCredentialStore::default();
     let mut pending = store.load().unwrap().unwrap();
     pending.confirmation_authorized = true;
@@ -298,6 +300,37 @@ fn any_other_answer_without_the_rotation_is_refused() {
         assert_eq!(active_credential(), (None, None), "{field}={value}");
         assert_eq!(saved_start(), (None, None), "{field}={value}");
     }
+}
+
+/// The preparation planned no rotation, so a confirmation cannot report one.
+#[test]
+#[serial]
+fn a_confirmation_with_a_rotation_nobody_prepared_is_refused() {
+    let _lock = lock_backend_test_env();
+    let mut answer: serde_json::Value = serde_json::from_str(OTHER_ACCOUNT_CONFIRMATION).unwrap();
+    answer["credential_rotation_performed"] = json!(true);
+    answer["rotated_prior_device_id"] = json!("device-other");
+    let (base, server) = scripted_json_backend(vec![
+        (200, OTHER_ACCOUNT_COMPLETION),
+        (200, Box::leak(answer.to_string().into_boxed_str())),
+    ]);
+    let (_root, _guards, _old, _) = connected_binding_fixture("connect-rotated", base.clone());
+    let _api = EnvVarGuard::set_str("OTTTO_API_BASE_URL", &base);
+    relogin_local_logout();
+    let daemon = daemon();
+    let claim = next_account_claim("2099-01-01T00:00:00Z");
+    daemon.begin_auth_with_claim(claim.clone()).unwrap();
+
+    let result = complete_pending_auth_claim(&daemon, &test_machine(), claim);
+
+    assert!(
+        matches!(&result, Err(LocalApiError::Backend(details))
+            if details.kind == BackendErrorKind::ResponseUnexpected),
+        "{result:?}"
+    );
+    server.join().unwrap();
+    assert_eq!(retained_credential(), old_credential());
+    assert_eq!(active_credential(), (None, None));
 }
 
 #[test]
