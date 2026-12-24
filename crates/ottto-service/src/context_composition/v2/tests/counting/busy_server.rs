@@ -59,8 +59,8 @@ impl Uploader for Relay {
         }
         self.flip.upload(request)
     }
-    fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
-        self.flip.post_windows(body)
+    fn post_windows(&mut self, body: &[u8], attempts: u32) -> anyhow::Result<window_upload::Reply> {
+        self.flip.post_windows(body, attempts)
     }
 }
 
