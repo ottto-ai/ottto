@@ -238,6 +238,12 @@ pub(crate) struct Shown {
 }
 
 impl Naming {
+    /// Behind `xargs` or in a loop a limit holds for one run of many.
+    fn runs(&mut self, name: &'static str, lines: Option<u64>) {
+        let lines = lines.filter(|_| !self.xargs && self.loops == 0);
+        self.stage = Some(Shown { name, lines });
+    }
+
     /// Notes one stage of a pipe. The pipe's names begin at `pipe_start`,
     /// those of a script nested in the stage at `stage_start`. The first
     /// program that prints names the pipe, and a later one can only limit it.
@@ -736,7 +742,9 @@ fn eval_pipeline(
     depth: u8,
 ) {
     let mut filters = false;
-    if let Some(naming) = &mut state.naming {
+    // An empty line or a comment changes nothing.
+    let empty = stages.iter().all(|stage| stage.words.is_empty());
+    if let Some(naming) = state.naming.as_mut().filter(|_| !empty) {
         // `(a; b) | tail`, `done | tail`: the group before the pipe prints.
         // Such a filter never names, and its limit is not read.
         let closes = |word: &Word| matches!(word.text.as_str(), "}" | "done" | "fi" | "esac");
@@ -1060,12 +1068,12 @@ fn eval_words(
             _ => super::names::fixed_command(program, None),
         };
         let one = super::names::ONE_LINE.contains(&name).then_some(1);
-        // Behind `xargs` or in a loop a limit holds for one run of many.
-        let limit = one.or_else(|| line_limit(program, args));
-        let lines = limit.filter(|_| !naming.xargs && naming.loops == 0);
+        naming.runs(name, one.or_else(|| line_limit(program, args)));
         // What the line itself types is not a program's output.
-        let typed = matches!(program, "echo" | "printf") || heredoc && program == "cat";
-        naming.stage = (!typed).then_some(Shown { name, lines });
+        let typed_cat = heredoc && program == "cat" && !naming.xargs;
+        if typed_cat || matches!(program, "echo" | "printf") {
+            naming.stage = None;
+        }
         naming.xargs |= program == "xargs";
     }
     let rest_after = |skip: usize| &words[skip.min(words.len())..];
@@ -1216,6 +1224,7 @@ fn eval_words(
                 vars: state.vars.clone(),
                 naming: state.naming.as_ref().map(|naming| Naming {
                     strip_rtk: naming.strip_rtk,
+                    loops: naming.loops + usize::from(naming.xargs),
                     ..Naming::default()
                 }),
             };
@@ -1241,7 +1250,7 @@ fn eval_words(
         if let Some(naming) = &mut state.naming {
             let sub = args.iter().find(|word| !word.text.starts_with('-'));
             let name = super::names::fixed_command("gh", sub.map(|w| w.text.as_str()));
-            naming.stage = Some(Shown { name, lines: None });
+            naming.runs(name, None);
         }
         return Stage::Class(ShellClass::Git, Vec::new());
     }
@@ -1342,11 +1351,12 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
     };
     if let Some(naming) = &mut state.naming {
         let short = super::names::ONE_LINE_GIT.contains(&subcommand);
-        // `git add` shows nothing.
-        naming.stage = (subcommand != "add").then(|| Shown {
-            name: super::names::fixed_command("git", Some(subcommand)),
-            lines: short.then_some(1),
-        });
+        let name = super::names::fixed_command("git", Some(subcommand));
+        naming.runs(name, short.then_some(1));
+        if subcommand == "add" {
+            // It shows nothing.
+            naming.stage = None;
+        }
     }
     let rest = &args[index + 1..];
     match subcommand {

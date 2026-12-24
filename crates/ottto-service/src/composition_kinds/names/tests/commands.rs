@@ -22,6 +22,7 @@ fn the_first_program_of_a_pipe_names_it() {
         ("printf x | python3 -", "python3"),
         ("cat <<EOF | python3 -\nprint(1)\nEOF", "python3"),
         ("cat <<< '{}' | jq .", "jq"),
+        ("xargs cat <<< \"$files\"", "cat"),
     ]);
 }
 
@@ -34,6 +35,7 @@ fn a_filter_behind_a_group_or_a_line_end_never_names() {
         ("if true; then ls; fi | sort", "ls"),
         ("cat f |\n  grep x", "cat"),
         ("cat f |\n  grep x\nls", "cat + ls"),
+        ("cat f |\n\n  # why\n  grep x", "cat"),
     ]);
 }
 
@@ -154,6 +156,15 @@ fn a_line_limit_is_read_from_its_own_forms_only() {
         // The limit holds for one run of many.
         ("find . | xargs head -1; ls", "head + other"),
         ("for f in a b; do head -1 $f; done; ls", "head + other"),
+        (
+            "for f in a b; do bash -c \"head -1 $f\"; done; ls",
+            "head + other",
+        ),
+        ("find . | xargs -I{} sh -c 'head -1 {}'; ls", "head + other"),
+        (
+            "for d in a b; do git -C $d rev-parse HEAD; done; ls",
+            "git rev-parse + other",
+        ),
         ("while read f; do ls; done; cat f | head -1", "ls"),
         ("rg -m1 x; ls; cargo test", "other + rg"),
     ]);
