@@ -2544,7 +2544,7 @@ fn a_paused_post_is_not_tried_again() {
         drop(listener.accept().unwrap());
         listener
     });
-    assert!(post(&client, "synthetic-relay", b"{}", &|| false).is_err());
+    assert!(post(&client, "synthetic-relay", b"{}", POST_ATTEMPTS, &|| false).is_err());
     let listener = server.join().unwrap();
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
