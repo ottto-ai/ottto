@@ -1029,9 +1029,9 @@ by the file it was copied from. If that file is gone before counting,
 the day's type totals can fall below cost. If two folders store the same
 session under the same name, replies written after the later file's
 creation can count twice, once in each file. So can a copied reply in a file
-created while a pass is already running: a new file is dated no later than
-the start of the pass, so a reply written between that start and the file's
-creation looks like its own. It is read once, so the count stays. The pass log's
+created while a pass is already running: when the file's creation falls in a
+later second than the pass's start, the start is used instead, so a reply
+written between the two looks like the file's own. The pass log's
 `replies_before_birth` counts only declined replies dated within 60 seconds
 before file creation because the reader treats older lines as copies.
 `reply_lines_older_than_file` counts those older reply lines as a pass
@@ -1042,7 +1042,10 @@ treats that reply as a copy when it is the file's first, follows no other
 counted line and is dated before the file. To know the opening line after a
 resume it reads the file's first bytes again, only when the rest holds. A
 copy that does not match counts as a request, like any recent copy without
-a marker. If the line is ever renamed, `replies_before_birth` rises.
+a marker. When the parent's reply was written on several lines, only the
+first is skipped: the others add no request, no charge and no opening, but
+their lengths and a cache change they report count in the agent's day.
+If the line is ever renamed, `replies_before_birth` rises.
 The replay age check remains a diagnostic and guards the first charge.
 A record summing several prompts cannot supply one order.
 
@@ -1087,13 +1090,6 @@ day it credits zero.
 Rules 2 use the request checks above. Two items entering on the same request can
 share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
-Skipping a forked agent's copied reply is a named exception. It can move
-tokens between keys and types, which by the line above raises the number,
-and the number was not raised, because the copy's first line is either
-counted or skipped for the whole of a window, never both. A test pins that,
-and others pin that for the shapes they cover a day's totals by type are the
-same. Single rows can differ from the earlier build in forked agents'
-windows.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
@@ -1383,9 +1379,10 @@ is an open code cell or its wait. The checkpoint keeps that tag until
 output arrives. Tagged results use the provider ID even with labels on.
 Earlier call text keeps its original classification. Command names always
 use the same closed list, regardless of readable labels. A command line has
-one name: the first program of each pipe that prints, and of several the one
-with the largest line limit and `other`, or one of the fixed pairs. A program
-that usually prints one line gives way to a listed one that prints more.
+one name, from the first program of each pipe that prints, or from the one
+`xargs` runs there. Of several names it keeps the one with the largest line
+limit the classifier saw, with `other`, or one of the fixed pairs. A program that
+usually prints one line gives way to a listed one that prints more.
 Counting continues at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
