@@ -122,13 +122,8 @@ fn a_result_without_a_request_sends_its_day_again() {
     read(&mut s);
     assert!(s.counts[0].units.is_empty());
     // Labels turned off reach what still waits in the window.
-    let gate = Gate {
-        current: Hint {
-            labels_on_since: None,
-            ..index.gate.current.clone()
-        },
-        ..index.gate.clone()
-    };
+    let mut gate = index.gate.clone();
+    gate.current.labels_on_since = None;
     assert!(s.counts[0].apply_labels(&gate));
     assert!(!json!(s.counts[0]).to_string().contains("src/a.rs"));
     // A removed path does not come back when they are turned on again.

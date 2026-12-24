@@ -421,7 +421,8 @@ fn start_reply(
             place.read(at)
         };
         starts.replied(window, reply, read, |raw| {
-            out.names.repository_path(raw, kinds::MAX_CACHED_FOLDERS)
+            let paths = kinds::MAX_CACHED_FOLDERS + kinds::READ_PATHS;
+            out.names.repository_path(raw, paths)
         });
     }
 }
@@ -853,7 +854,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         );
                         weight.hold(w, &key);
                         // A refused or failed call may have read none of its files.
-                        let ok = block.is_error.bool() != Some(true);
+                        let ok = !rejected && block.is_error.bool() != Some(true);
                         out.files_read(w, &cells, labels && origin_labels && ok);
                     }
                 }

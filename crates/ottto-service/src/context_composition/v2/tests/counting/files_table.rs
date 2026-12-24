@@ -197,6 +197,13 @@ fn reads_without_permission_for_names_count_by_type() {
         call(&[asks(&root, &calls), refused]),
         [row(None, "rs", 1, 10), row(Some("src/b.rs"), "rs", 1, 10)]
     );
+    // Turned down by the user, without the error mark.
+    let mut rejected = answers(1);
+    rejected["toolUseResult"] = json!("User rejected tool use");
+    assert_eq!(
+        call(&[asks(&root, &calls[..1]), rejected]),
+        [row(None, "rs", 1, 10)]
+    );
 
     // One of two commands in one output has no time, so no permission.
     let line = |kind: &str, payload: Value| json!({"timestamp":at(1),"ordinal":1,"type":kind,"payload":payload});

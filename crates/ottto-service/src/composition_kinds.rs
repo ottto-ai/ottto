@@ -709,7 +709,8 @@ pub(crate) fn codex_message(ctx: &LineCtx, role: &str, label: ContentLabel, text
 
 /// Most folders remembered by one cache.
 pub(crate) const MAX_CACHED_FOLDERS: usize = 4096;
-/// Paths of files read that one scan checks; instruction files have the rest.
+/// Paths of files read that one scan checks. Instruction files have their
+/// own `MAX_CACHED_FOLDERS` beside them.
 pub(crate) const READ_PATHS: usize = 3072;
 
 /// Folder-to-repository lookups shared across one workspace's files. The
