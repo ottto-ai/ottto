@@ -11,11 +11,17 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- Pausing Codex now stops daily comparisons, cloud task listing and their uploads
+  for all Codex logins on this Mac. Data, permissions and exclusions stay.
+  Requests already sent and commands already running can finish. After Resume,
+  Codex can supply tasks and daily totals from the pause (up to 120 days for
+  totals). Earlier versions can still collect both while paused.
 - Pausing an app now also stops its context, footprint, MCP inventory and status uploads that are already running, before their next request. After Resume, the next pass sends what is due then.
 - Session-day counts identify listed browser and computer-use providers even with readable labels off.
 - Codex now splits shared context growth by token count where available. Measured totals stay the same.
 - Claude Code now uses estimated token weights for ToolSearch results and images (in tool results, pasted, or in queued prompts) when dividing shared context growth. Measured input totals and costs stay the same.
 - Claude Code now divides shared context growth by an estimated token count of the visible text, made on the Mac. Measured input totals and costs stay the same.
+- Pausing an app now stops an uncompressed retry if the server rejects a compressed usage upload. The batch stays pending until you resume.
 - Claude Code now estimates automatic additions from recorded text when the rendering is complete, supported and within size limits. It sizes queued images individually and skips some cancelled hooks with no output. Costs and measured input totals, including unplaced growth, stay the same.
 - For supported inline images and models, Claude Code and Codex now estimate
   image tokens from dimensions. In our sample, Claude Code image estimates

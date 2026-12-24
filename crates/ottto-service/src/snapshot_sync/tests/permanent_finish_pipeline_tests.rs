@@ -1039,6 +1039,7 @@ enum AckScriptedPost {
     Drop,
     /// The backend refuses the relay authorization (401).
     Unauthorized,
+    RefuseEncoding(&'static str),
     /// A 422 that names no item.
     UnnamedRejection,
     /// A well-formed ACK for a fingerprint the request did not carry.
@@ -1053,6 +1054,7 @@ type CheckpointRace = (PathBuf, Arc<Mutex<Option<Vec<u8>>>>);
 struct AckBatchObserver {
     hint_fields: serde_json::Map<String, serde_json::Value>,
     requests: Vec<Vec<u8>>,
+    gzip: Vec<bool>,
     replies: Vec<serde_json::Value>,
     before_ack: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -1113,7 +1115,7 @@ impl AckScriptedServer {
                     Err(error) => panic!("synthetic scripted accept: {error}"),
                 };
                 stream.set_nonblocking(false).unwrap();
-                let request = read_complete_http_request(&mut stream);
+                let (request, gzip) = read_http_request_with_encoding(&mut stream);
                 assert!(http_request_complete(request.as_bytes()));
                 let raw = request.split_once("\r\n\r\n").unwrap().1;
                 let mut request_line = request.lines().next().unwrap().split_ascii_whitespace();
@@ -1122,6 +1124,7 @@ impl AckScriptedServer {
                 if batch {
                     let sample = observing.lock().unwrap().as_mut().and_then(|observer| {
                         observer.requests.push(raw.as_bytes().to_vec());
+                        observer.gzip.push(gzip);
                         observer.before_ack.take()
                     });
                     if let Some(sample) = sample {
@@ -1183,6 +1186,10 @@ impl AckScriptedServer {
                         }
                         AckScriptedPost::Unauthorized => {
                             status = "401 Unauthorized";
+                            serde_json::json!({})
+                        }
+                        AckScriptedPost::RefuseEncoding(code) => {
+                            status = code;
                             serde_json::json!({})
                         }
                         AckScriptedPost::UnnamedRejection => {

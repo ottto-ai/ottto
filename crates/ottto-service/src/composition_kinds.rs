@@ -464,6 +464,11 @@ pub(crate) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
     v2::claude_user_text(ctx, line)
 }
 
+/// The skill named by a user record that holds a skill's text.
+pub(crate) fn claude_loaded_skill(ctx: &LineCtx, line: &Value) -> Option<Box<str>> {
+    names::loaded_skill(v2::claude_user_text_head(line)?, ctx.cwd)
+}
+
 /// Image blocks: in a tool result (`call`) or directly in a message. An
 /// `Unsplit` call (restored from state an older build stored) keeps the
 /// kinds_version 1 kind.
