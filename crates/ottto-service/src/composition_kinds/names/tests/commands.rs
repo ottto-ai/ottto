@@ -52,7 +52,8 @@ fn what_shows_nothing_or_one_line_gives_way() {
         ("cat <<EOF\nx\nEOF", "other"),
         // Nothing else is left: the first of them, or no known name.
         ("pwd; date", "pwd"),
-        ("git add -A", "git add"),
+        ("git add -A; pwd", "pwd"),
+        ("git add -A", "other"),
         ("cargo test | wc -l", "cargo"),
         ("cargo build > log; echo $?", "other"),
         ("echo done", "other"),
@@ -150,7 +151,10 @@ fn a_line_limit_is_read_from_its_own_forms_only() {
         ("sed -n '1,5p;9p' f; cargo test; ls", "other + sed"),
         ("head -1 f; ls", "ls"),
         ("tail -f f; ls", "other + tail"),
+        // The limit holds for one run of many.
         ("find . | xargs head -1; ls", "head + other"),
+        ("for f in a b; do head -1 $f; done; ls", "head + other"),
+        ("while read f; do ls; done; cat f | head -1", "ls"),
         ("rg -m1 x; ls; cargo test", "other + rg"),
     ]);
 }

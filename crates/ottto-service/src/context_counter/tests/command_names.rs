@@ -111,7 +111,8 @@ fn a_window_started_under_rules_2_is_not_sent_by_type_after_the_update() {
         w.reply_starts(Some(at), None);
         charged(&mut w, types, Some(0));
     }
-    w.close();
+    // Only the window after the next compaction counts by type again.
+    w.compacted(None, None);
     w.reply_starts(Some(2 * DAY + 1), None);
     charged(&mut w, [0, 0, 50, 0], Some(0));
     w.close();

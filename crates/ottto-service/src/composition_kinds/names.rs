@@ -25,11 +25,11 @@ pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: 
     }
 }
 
-/// Programs, and `git` commands, that show one line or nothing.
+/// Programs, and `git` commands, that show one line.
 pub(super) const ONE_LINE: [&str; 10] = [
     "pwd", "date", "whoami", "which", "hostname", "uname", "uptime", "basename", "dirname", "wc",
 ];
-pub(super) const ONE_LINE_GIT: [&str; 3] = ["add", "rev-parse", "merge-base"];
+pub(super) const ONE_LINE_GIT: [&str; 2] = ["rev-parse", "merge-base"];
 
 /// Two programs that often print side by side and keep both names.
 const PAIRS: &str = "cat + grep|cat + ls|cat + sed|git grep + git show|git grep + sed|\

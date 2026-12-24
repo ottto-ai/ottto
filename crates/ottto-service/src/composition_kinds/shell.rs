@@ -217,6 +217,8 @@ struct Naming {
     stage: Option<Shown>,
     /// `xargs` runs it, once for each of many lines.
     xargs: bool,
+    /// Loops open here: a limit inside one holds for one round of many.
+    loops: usize,
     /// The program that names each pipe so far.
     shown: Vec<Shown>,
     /// The line ended in a pipe, so what follows only filters.
@@ -992,6 +994,15 @@ fn eval_command(command: SimpleCommand, index: usize, state: &mut EvalState, dep
             break;
         }
     }
+    if let Some(naming) = &mut state.naming {
+        for word in words.iter().take(start + 1) {
+            match word.text.as_str() {
+                "for" | "while" | "until" => naming.loops += 1,
+                "done" => naming.loops = naming.loops.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
     let words = &words[start..];
     let Some(first) = words.first() else {
         // An assignment-only command sets shell variables.
@@ -1049,9 +1060,9 @@ fn eval_words(
             _ => super::names::fixed_command(program, None),
         };
         let one = super::names::ONE_LINE.contains(&name).then_some(1);
-        // A limit behind `xargs` holds for one run of many.
+        // Behind `xargs` or in a loop a limit holds for one run of many.
         let limit = one.or_else(|| line_limit(program, args));
-        let lines = limit.filter(|_| !naming.xargs);
+        let lines = limit.filter(|_| !naming.xargs && naming.loops == 0);
         // What the line itself types is not a program's output.
         let typed = matches!(program, "echo" | "printf") || heredoc && program == "cat";
         naming.stage = (!typed).then_some(Shown { name, lines });
@@ -1331,7 +1342,8 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
     };
     if let Some(naming) = &mut state.naming {
         let short = super::names::ONE_LINE_GIT.contains(&subcommand);
-        naming.stage = Some(Shown {
+        // `git add` shows nothing.
+        naming.stage = (subcommand != "add").then(|| Shown {
             name: super::names::fixed_command("git", Some(subcommand)),
             lines: short.then_some(1),
         });
