@@ -532,14 +532,8 @@ pub(super) fn run_source_inner(
                     continue;
                 }
                 let path_text = file.path.to_string_lossy().into_owned();
-                // A never-read pin outside the confirmed folders keeps its path.
-                if same
-                    && pin.path != path_text
-                    && run
-                        .roster
-                        .as_ref()
-                        .is_none_or(|r| r.admits_pin(roots, Path::new(&pin.path)))
-                {
+                // Only the walk moves a never-read pin's path: it checks the old one.
+                if same && pin.path != path_text && pin.head.len != 0 {
                     stats.moved += 1;
                     pin.path = path_text.clone();
                 }

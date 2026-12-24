@@ -395,6 +395,33 @@ fn a_finished_file_keeps_its_folder_while_it_waits_for_its_answer() {
 }
 
 #[test]
+fn a_waiting_file_has_its_folder_read_stop_at_the_first_folder_it_names() {
+    let env = Env::uninstalled("counting-first-folder");
+    let source = Source::Claude;
+    let now = base_now();
+    let path = env.root.join("p/session.jsonl");
+    // The first folder is gone: a read for a folder that exists would go on.
+    let mut lines = claude_turn("/gone/folder", now.date(), 1);
+    lines.extend(claude_turn(&env.cwd(), now.date(), 2));
+    write_records(&path, &lines);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (folders, read) = file::head_folders(&path, deadline, true).unwrap();
+    assert_eq!(folders, ["/gone/folder"]);
+    assert!(read < file::head_cwds(&path, deadline).unwrap().1);
+    let mut uploader = Flip {
+        hints: 4,
+        accept: true,
+        ..Default::default()
+    };
+    env.run(source, now, Some(&mut uploader));
+    let held = env.run(source, now, Some(&mut uploader));
+    assert_eq!(held.windows["history_files_unanswered"], 1);
+    // The pass counts the answer read and that folder read, nothing more.
+    assert_eq!(held.bytes_head, new_parse_state(source, &path, 0).1 + read);
+    env.cleanup();
+}
+
+#[test]
 fn an_index_older_than_thirty_days_keeps_the_forward_only_rule() {
     let env = Env::uninstalled("counting-old-index");
     let source = Source::Claude;

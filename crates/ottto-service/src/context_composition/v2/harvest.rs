@@ -1739,9 +1739,14 @@ fn walk(
                 return;
             }
             pin.last_seen = today;
-            // A never-read pin keeps its path, or the next pass would admit it.
-            let stays = !admitted && pin.head.len == 0;
-            if !stays && (pin.dev, pin.ino) == identity && pin.path != path.to_string_lossy() {
+            let elsewhere = (pin.dev, pin.ino) == identity && pin.path != path.to_string_lossy();
+            // A never-read pin keeps its first-seen path while that path still names
+            // the file, and for good once it is outside the confirmed folders.
+            let stays = elsewhere
+                && pin.head.len == 0
+                && (!admitted
+                    || fs::metadata(&pin.path).is_ok_and(|old| file_identity(&old) == identity));
+            if elsewhere && !stays {
                 pin.path = path.to_string_lossy().into_owned();
                 stats.moved += 1;
             }
