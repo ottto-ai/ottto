@@ -1679,6 +1679,9 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
         UploadOutcome::Unchanged => stats.upload_unchanged += 1,
         UploadOutcome::Failed => stats.upload_failed += 1,
     }
+    if result.start_lost {
+        stats.count("uploads_start_lost", 1);
+    }
     // Only a start whose first day has come leaves a folder out this way: before
     // that day, and with an unclear start, no folder is looked at.
     stats.upload_left_no_day += u64::from(result.left_no_day);
@@ -1709,10 +1712,15 @@ fn upload_other_scopes(
             continue;
         }
         let ack_path = super::upload::ack_path(&run.state_dir, source, scope_id);
-        let ack = read_json::<super::upload::UploadAck>(&ack_path)
+        let saved = read_json::<super::upload::UploadAck>(&ack_path)
             .ok()
-            .flatten()
-            .filter(|ack| ack.destination == target.receipt_key());
+            .flatten();
+        if target.start_lost(saved.as_ref()) {
+            // Not loaded: it waits for a new sign-in.
+            stats.count("uploads_start_lost", 1);
+            continue;
+        }
+        let ack = saved.filter(|ack| ack.destination == target.receipt_key());
         let due = ack.as_ref().map_or(true, |ack| {
             ack.generation < generation
                 || ack.upload_shape_changed(target)

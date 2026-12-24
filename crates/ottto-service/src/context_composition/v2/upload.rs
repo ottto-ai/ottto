@@ -94,6 +94,20 @@ impl UploadTarget<'_> {
         }
     }
 
+    /// A start was saved for this destination, as a folder's receipt shows,
+    /// and is no longer: the saved sign-in state was lost, rebuilt or put
+    /// back from an older copy. Which days are this account's own is then not
+    /// known, so the folder waits for a new sign-in, which uploads to a
+    /// destination of its own. Nothing saved beside the receipt is trusted to
+    /// say otherwise.
+    pub(super) fn start_lost(&self, receipt: Option<&UploadAck>) -> bool {
+        let from_a_start = |ack: &UploadAck| {
+            let rest = ack.destination.strip_prefix(self.destination);
+            rest.is_some_and(|rest| rest.starts_with("|from "))
+        };
+        self.start.is_none() && receipt.is_some_and(from_a_start)
+    }
+
     /// Whether this upload replaces its file rows with withheld totals.
     fn sends_files_withheld(&self) -> bool {
         self.names_withheld && !self.policy.names()
@@ -201,6 +215,8 @@ pub(super) struct UploadResult {
     pub(super) dropped_unsafe: u64,
     /// Set when the upload was accepted.
     pub(super) receipt: Option<UploadReceipt>,
+    /// Nothing went because the folder's start was lost.
+    pub(super) start_lost: bool,
     /// Left out under a start date: the folder has no day since the start.
     pub(super) left_no_day: bool,
 }
@@ -213,6 +229,7 @@ impl UploadResult {
             dropped_non_v2: 0,
             dropped_unsafe: 0,
             receipt: None,
+            start_lost: false,
             left_no_day: false,
         }
     }
@@ -321,6 +338,13 @@ fn upload_known(
     prior: &mut Option<UploadAck>,
     disk: &mut OnDisk,
 ) -> UploadResult {
+    if target.start_lost(prior.as_ref()) {
+        // The receipt stays as it is: it is what remembers the start.
+        return UploadResult {
+            start_lost: true,
+            ..UploadResult::only(UploadOutcome::Unchanged)
+        };
+    }
     let window = target.start.map_or(window, |first| window.starting(first));
     if window.floor > window.today {
         return UploadResult::only(UploadOutcome::Unchanged);
@@ -389,6 +413,7 @@ fn upload_known(
         dropped_non_v2: dropped.non_v2,
         dropped_unsafe: dropped.unsafe_text,
         receipt: None,
+        start_lost: false,
         left_no_day: false,
     };
     let Ok(payload) = serde_json::to_value(&request) else {
