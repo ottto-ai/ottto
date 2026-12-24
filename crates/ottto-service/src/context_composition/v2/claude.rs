@@ -16,8 +16,8 @@ use super::checkpoint::{LastAssistant, ParseState};
 use super::decode::{
     claude_never_counted, claude_never_counted_type, claude_request_copy, content_text_and_images,
     count_parts, decode_view, line_timestamp, line_timestamp_ms, reads_like_value, rendered_text,
-    tokens_for_chars, BlockView, CacheCreationView, ClaudeLine, Joined, MessageView,
-    OutputDetailsView, PermissionView, Raw, Rendering, UsageView, Visible,
+    tokens_for_chars, BlockView, ClaudeLine, Joined, MessageView, PermissionView, Raw, Rendering,
+    Visible,
 };
 use super::file::{result_key, LineSink, Source};
 use super::window_start::claude::{answered, At, Reply};
@@ -78,49 +78,24 @@ fn fork_provenance(marker: Raw) -> ClaudeForkLineProvenance {
     claude_fork_line_provenance(&record)
 }
 
-/// The window's numbers from a reply's `usage` object, read field by field
-/// (`Raw::u64` takes exactly what `Value::as_u64` takes).
-pub(super) fn usage(raw: Raw) -> Option<Usage> {
-    if !raw.is_object() {
+/// The window's numbers from a reply's `usage` object, already parsed whole.
+pub(super) fn usage(value: &Value) -> Option<Usage> {
+    if !value.is_object() {
         return None;
     }
-    let text = raw.text()?;
-    // Text a typed read could take differently (see `reads_like_value`), or
-    // one it refuses (a repeated field), is read whole, as before.
-    let typed = || {
-        if !reads_like_value(text) {
-            return None;
-        }
-        let view = serde_json::from_str::<UsageView>(text).ok()?;
-        let details = view.output_tokens_details;
-        let thinking = match details.text() {
-            Some(text) if details.is_object() => serde_json::from_str::<OutputDetailsView>(text)
-                .ok()?
-                .thinking_tokens
-                .u64(),
-            _ => None,
-        };
-        let kept = view.cache_creation;
-        let (five_m, one_h) = match kept.text() {
-            Some(text) if kept.is_object() => {
-                let kept = serde_json::from_str::<CacheCreationView>(text).ok()?;
-                (
-                    kept.ephemeral_5m_input_tokens.u64(),
-                    kept.ephemeral_1h_input_tokens.u64(),
-                )
-            }
-            _ => (None, None),
-        };
-        Some(charged(
-            view.input_tokens.u64(),
-            view.cache_read_input_tokens.u64(),
-            view.cache_creation_input_tokens.u64(),
-            (five_m, one_h),
-            view.output_tokens.u64(),
-            thinking,
-        ))
-    };
-    typed().or_else(|| usage_tree(raw))
+    let number = |key: &str| value[key].as_u64();
+    let kept = |key: &str| value["cache_creation"][key].as_u64();
+    Some(charged(
+        number("input_tokens"),
+        number("cache_read_input_tokens"),
+        number("cache_creation_input_tokens"),
+        (
+            kept("ephemeral_5m_input_tokens"),
+            kept("ephemeral_1h_input_tokens"),
+        ),
+        number("output_tokens"),
+        value["output_tokens_details"]["thinking_tokens"].as_u64(),
+    ))
 }
 
 /// One reply's numbers as the counter takes them. A prompt is its input and
@@ -160,24 +135,6 @@ fn charged(
         output,
         thinking,
     }
-}
-
-/// `usage` read whole, for text a typed view could read differently.
-fn usage_tree(raw: Raw) -> Option<Usage> {
-    let value = raw.value().filter(Value::is_object)?;
-    let number = |key: &str| value[key].as_u64();
-    let kept = |key: &str| value["cache_creation"][key].as_u64();
-    Some(charged(
-        number("input_tokens"),
-        number("cache_read_input_tokens"),
-        number("cache_creation_input_tokens"),
-        (
-            kept("ephemeral_5m_input_tokens"),
-            kept("ephemeral_1h_input_tokens"),
-        ),
-        number("output_tokens"),
-        value["output_tokens_details"]["thinking_tokens"].as_u64(),
-    ))
 }
 
 /// The user turned the call down: `permissionDecision.decision` is "reject".
@@ -624,10 +581,18 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
         suspect = out.replay.line(ts_secs.filter(|_| !copied), new_request);
         let own_from = state.own_from;
-        let bill = if !synthetic
-            && let Some(r) = out.counting_record(&mut state.counts, copied)
+        let record = if synthetic {
+            None
+        } else {
+            out.counting_record(&mut state.counts, copied)
+        };
+        let usage_value = record
+            .as_ref()
+            .and_then(|_| message.as_ref()?.usage.value());
+        let measured = usage_value.as_ref().filter(|_| reply).and_then(usage);
+        let bill = if let Some(r) = record
             && let Some(m) = &message
-            && let Some(value) = m.usage.value()
+            && let Some(value) = usage_value
             && let Some(line) = crate::snapshots::claude_charged_line(
                 m.id.str().as_deref(),
                 view.request_id
@@ -665,7 +630,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if suspect {
                 w.suspect_request();
             }
-            if let Some(usage) = message.as_ref().and_then(|m| usage(m.usage)) {
+            if let Some(usage) = measured {
                 match bill {
                     Some((ChargedLine::First, charge)) => {
                         w.measured_with_charge(usage, Some(charge))

@@ -336,42 +336,6 @@ pub(super) struct ToolView<'a> {
     pub(super) defer_loading: Raw<'a>,
 }
 
-/// The fields of a Claude reply's `usage` the window reads.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub(super) struct UsageView<'a> {
-    #[serde(borrow)]
-    pub(super) input_tokens: Raw<'a>,
-    #[serde(borrow)]
-    pub(super) output_tokens: Raw<'a>,
-    #[serde(borrow)]
-    pub(super) cache_read_input_tokens: Raw<'a>,
-    #[serde(borrow)]
-    pub(super) cache_creation_input_tokens: Raw<'a>,
-    #[serde(borrow)]
-    pub(super) cache_creation: Raw<'a>,
-    #[serde(borrow)]
-    pub(super) output_tokens_details: Raw<'a>,
-}
-
-/// `usage.cache_creation`: cache writes by how long they are kept.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub(super) struct CacheCreationView<'a> {
-    #[serde(borrow)]
-    pub(super) ephemeral_5m_input_tokens: Raw<'a>,
-    #[serde(borrow)]
-    pub(super) ephemeral_1h_input_tokens: Raw<'a>,
-}
-
-/// `usage.output_tokens_details`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub(super) struct OutputDetailsView<'a> {
-    #[serde(borrow)]
-    pub(super) thinking_tokens: Raw<'a>,
-}
-
 /// A record's `permissionDecision`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]

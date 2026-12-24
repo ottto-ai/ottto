@@ -1,9 +1,8 @@
-//! The typed line reads equal the `Value` reads they replace.
+//! Claude usage counts and typed reads of raw line fields.
 
 use super::super::claude::{permission_rejected, usage};
 use super::super::decode::{reads_like_value, Raw};
 use serde_json::value::RawValue;
-use serde_json::Value;
 use std::borrow::Cow;
 
 fn raw(text: &str) -> Raw<'_> {
@@ -12,23 +11,8 @@ fn raw(text: &str) -> Raw<'_> {
     ))
 }
 
-/// The replaced reader: the whole `usage` object as a `Value`.
-fn usage_tree(text: &str) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-    let value = raw(text).value().filter(Value::is_object)?;
-    let number = |key: &str| value[key].as_u64();
-    let cached = u64::saturating_add(
-        number("cache_read_input_tokens").unwrap_or(0),
-        number("cache_creation_input_tokens").unwrap_or(0),
-    );
-    Some((
-        number("input_tokens").map(|tokens| tokens.saturating_add(cached)),
-        number("output_tokens"),
-        value["output_tokens_details"]["thinking_tokens"].as_u64(),
-    ))
-}
-
-fn usage_view(text: &str) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-    usage(raw(text)).map(|u| (u.input, u.output, u.thinking))
+fn usage_counts(text: &str) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
+    usage(&raw(text).value()?).map(|u| (u.input, u.output, u.thinking))
 }
 
 #[test]
@@ -54,9 +38,9 @@ fn cache_writes_follow_the_cost_reader_and_a_split_alone_is_no_prompt_size() {
     );
     // Only a split and zero everywhere else, as where a session resumes.
     let only = r#"{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":4055}}"#;
-    assert_eq!(usage_view(only), Some((None, Some(0), None)));
+    assert_eq!(usage_counts(only), Some((None, Some(0), None)));
     assert_eq!(
-        usage_view(r#"{"input_tokens":0}"#),
+        usage_counts(r#"{"input_tokens":0}"#),
         Some((Some(0), None, None))
     );
 }
@@ -78,55 +62,46 @@ fn strict_only_failures(field: &str) -> Vec<String> {
 }
 
 #[test]
-fn usage_view_reads_what_the_value_tree_read() {
-    let mut cases: Vec<String> = [
-        r#"{"input_tokens":3,"cache_creation_input_tokens":200,"cache_read_input_tokens":5000,"output_tokens":40,"server_tool_use":{"web_search_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_5m_input_tokens":200}}"#,
-        r#"{"input_tokens":3,"output_tokens":7,"output_tokens_details":{"thinking_tokens":5}}"#,
-        r#"{"output_tokens_details":{"thinking_tokens":5,"thinking_tokens":9}}"#,
-        r#"{"input_tokens":1,"input_tokens":4,"output_tokens":2}"#,
-        r#"{"other":1,"other":2,"input_tokens":6}"#,
-        r#"{"input_tokens":1.0,"output_tokens":-1,"cache_read_input_tokens":-0}"#,
-        r#"{"input_tokens":"3","output_tokens":null,"cache_creation_input_tokens":true}"#,
-        r#"{"input_tokens":18446744073709551615,"cache_read_input_tokens":10}"#,
-        r#"{"input_tokens":18446744073709551616}"#,
-        r#"{"input_tokens":1e3,"output_tokens":2E0}"#,
-        r#"{"input_tokens":3,"output_tokens":1e400}"#,
-        r#"{"input_tokens":3,"output_tokens_details":{"thinking_tokens":2,"x":1e999}}"#,
-        r#"{"input_tokens":0,"output_tokens_details":[{"thinking_tokens":1}]}"#,
-        r#"{"output_tokens_details":null}"#,
-        r#"{"output_tokens_details":"x"}"#,
-        r#"{"input_tokens":8}"#,
-        r#"{"input_\u0074okens":8,"output_tokens_details":{"thinking_\u0074okens":4}}"#,
-        r#"{"input_tokens":2,"service_tier":"caf\u00e9 \ud83d\ude00 \n"}"#,
-        r#"{ "input_tokens" : 2 , "output_tokens_details" : { "thinking_tokens" : 3 } }"#,
-        r#"{}"#,
-        r#"[]"#,
-        r#"null"#,
-        r#"12"#,
-        r#""usage""#,
-    ]
-    .map(String::from)
-    .to_vec();
-    cases.extend(strict_only_failures(
-        r#""input_tokens":3,"output_tokens":4"#,
-    ));
-    cases.extend(reserved_key_cases());
-    // Balanced nesting just under the scan's limit still takes the typed read.
-    let nested = format!(
-        r#"{{"input_tokens":3,"x":{}1{}}}"#,
-        "[".repeat(97),
-        "]".repeat(97)
-    );
-    assert!(reads_like_value(&nested));
-    assert_eq!(usage_view(&nested), Some((Some(3), None, None)));
-    cases.push(nested);
-    for text in &cases {
-        assert_eq!(usage_view(text), usage_tree(text), "{text}");
+fn usage_reads_prompt_output_and_thinking_counts() {
+    for (text, expected) in [
+        // A prompt is input plus cache read plus cache write; a repeated
+        // field takes its last value.
+        (
+            r#"{"input_tokens":1,"input_tokens":3,"cache_read_input_tokens":10,"cache_creation_input_tokens":7,"output_tokens":40,"output_tokens_details":{"thinking_tokens":5}}"#,
+            Some((Some(20), Some(40), Some(5))),
+        ),
+        // A stated split by lifetime wins over the flat total.
+        (
+            r#"{"input_tokens":3,"cache_creation_input_tokens":9,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":5}}"#,
+            Some((Some(10), None, None)),
+        ),
+        (
+            r#"{"input_tokens":3,"cache_creation":{"ephemeral_1h_input_tokens":5}}"#,
+            Some((Some(8), None, None)),
+        ),
+        (
+            r#"{"input_tokens":18446744073709551615,"cache_read_input_tokens":10}"#,
+            Some((Some(u64::MAX), None, None)),
+        ),
+        // Only a whole number that fits is a count.
+        (
+            r#"{"input_tokens":1.0,"output_tokens":-1,"cache_read_input_tokens":-0}"#,
+            Some((None, None, None)),
+        ),
+        (
+            r#"{"input_tokens":0,"output_tokens_details":[{"thinking_tokens":1}]}"#,
+            Some((Some(0), None, None)),
+        ),
+        (r#"{}"#, Some((None, None, None))),
+        (r#"[]"#, None),
+    ] {
+        assert_eq!(usage_counts(text), expected, "{text}");
     }
+    // Usage a whole parse refuses, or no usage at all, gives no counts.
     for text in strict_only_failures(r#""input_tokens":3"#) {
-        assert_eq!(usage_view(&text), None, "{text}");
+        assert_eq!(usage_counts(&text), None, "{text}");
     }
-    assert_eq!(usage(Raw(None)).map(|u| u.input), None);
+    assert!(Raw(None).value().is_none());
 }
 
 #[test]
@@ -182,6 +157,12 @@ fn only_text_a_value_parse_reads_the_same_takes_the_typed_read() {
         assert!(!reads_like_value(&text), "{text}");
     }
     assert!(reads_like_value(&format!("[{}]", "9".repeat(299))));
+    // Balanced nesting just under the scan's limit still takes the typed read.
+    assert!(reads_like_value(&format!(
+        r#"{{"input_tokens":3,"x":{}1{}}}"#,
+        "[".repeat(97),
+        "]".repeat(97)
+    )));
 }
 
 /// serde_json's reserved key, where a typed read and a `Value` read part ways
