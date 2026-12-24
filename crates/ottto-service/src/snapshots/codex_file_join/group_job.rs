@@ -476,13 +476,17 @@ impl GroupBoot {
         if self.independent && self.identified == 0 {
             match state_v2::runtime_path(index) {
                 Ok(Some(_)) => {
-                    for member in &self.group.members {
-                        match state_v2::load_head(index, &local_index_key(&member.path),
-                        <tail_source::codex::Codex as tail_source::TailSource>::REDUCTION_REVISION) {
-                        Ok(Some(head)) if !head.metadata_only => return Boot::Strict,
-                        Err(_) => return Boot::Strict,
-                        _ => {}
-                    }
+                    // A member that was counted alone keeps the reading of that
+                    // count, also under its compressed name. This read counts
+                    // every member from its first line, so only a store that
+                    // cannot answer holds it.
+                    let revision =
+                        <tail_source::codex::Codex as tail_source::TailSource>::REDUCTION_REVISION;
+                    if self.group.members.iter().any(|member| {
+                        state_v2::load_head(index, &local_index_key(&member.path), revision)
+                            .is_err()
+                    }) {
+                        return Boot::Strict;
                     }
                 }
                 Err(_) => return Boot::Strict,

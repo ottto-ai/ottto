@@ -238,3 +238,123 @@ fn changed_summed_session_with_a_lost_file_stays_held() {
     assert!(!scan.census_complete, "the session stays held");
     assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
 }
+
+/// The usual order of events: a session is counted while its only file is
+/// plain, the person goes back to an earlier message, the provider goes on in a
+/// second file and later compresses both. Ready for the walk that sums them.
+fn session_counted_before_a_revert(c: &Corpus) -> ([PathBuf; 2], StateV2ColdSession, ScanIndex) {
+    let archives = reverted_session(c);
+    let bodies = archives
+        .each_ref()
+        .map(|path| zstd::stream::decode_all(fs::File::open(path).unwrap()).unwrap());
+    let plain = archives.each_ref().map(|path| path.with_extension(""));
+    for path in &archives {
+        fs::remove_file(path).unwrap();
+    }
+    fs::write(&plain[0], &bodies[0]).unwrap();
+    let (session, prior) = c.publish();
+    let (_, first, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+    assert_eq!((posts.len(), first.snapshots[0].request_count), (1, 2));
+
+    fs::write(&plain[1], &bodies[1]).unwrap();
+    let (_, _, posts, _) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+    assert!(posts.is_empty(), "held while a file is plain");
+
+    for (path, body) in archives.iter().zip(&bodies) {
+        fs::write(path, codex_rollout_carry::codex_archive_bytes(body)).unwrap();
+        fs::remove_file(path.with_extension("")).unwrap();
+    }
+    let index = next_walk(&session);
+    (archives, session, index)
+}
+
+/// The saved state after a restart, due for its next walk.
+fn next_walk(session: &StateV2ColdSession) -> ScanIndex {
+    let mut index = ScanIndex::load(session.path()).unwrap();
+    e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
+    index
+}
+
+/// [regress] [money] A session counted before the person went back is sent once
+/// as the sum of both files, equal to a cold read of them. Then nothing is read
+/// or sent again, also not after the provider moves the files to its archive
+/// folder. A later change is not counted from the first file's old reading: the
+/// session is shown as not fully counted.
+#[test]
+fn session_counted_before_a_revert_is_summed_once_compressed() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (paths, session, index) = session_counted_before_a_revert(&c);
+    let (index, scan, posts, _) = accepted_page(&c.roots(), index, 100, &[]);
+    assert_eq!(
+        (
+            posts.len(),
+            scan.snapshots.first().map(|item| item.request_count),
+            scan.census_complete,
+            scan.ownership_incomplete_file_count
+        ),
+        (1, Some(5), true, 0),
+        "one summed body and a finished walk"
+    );
+    let (_, cold, _, _, _) = page(&c, ScanIndex::default(), Arc::default());
+    money_oracle::assert_equivalent(&emitted(&index, &cold), &route(&index, &scan, posts));
+
+    let moved = paths
+        .each_ref()
+        .map(|path| c.archived.join(path.file_name().unwrap()));
+    for step in ["quiet", "moved", "changed"] {
+        match step {
+            "moved" => {
+                for (from, to) in paths.iter().zip(&moved) {
+                    fs::rename(from, to).unwrap();
+                }
+            }
+            "changed" => {
+                let archive = fs::File::open(&moved[1]).unwrap();
+                let mut body = zstd::stream::decode_all(archive).unwrap();
+                body.extend(turn(4).into_bytes());
+                fs::write(&moved[1], codex_rollout_carry::codex_archive_bytes(&body)).unwrap();
+            }
+            _ => {}
+        }
+        let (_, scan, posts, consumed) =
+            accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+        assert_eq!(
+            (posts.len(), consumed, scan.census_complete),
+            (0, 0, true),
+            "{step}: nothing is read or sent again"
+        );
+        assert_eq!(
+            scan.ownership_incomplete_file_count > 0,
+            step == "changed",
+            "{step}: only a later change is shown as not fully counted"
+        );
+    }
+}
+
+/// [money] The service stops after it saved the pending sum and before it saved
+/// an answer. The next walk sends the same sum once more, and then is quiet.
+#[test]
+fn first_sum_is_sent_again_after_a_crash_before_the_answer() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (_paths, session, previous) = session_counted_before_a_revert(&c);
+    let (index, first, _, _, _) = page(&c, previous.clone(), Arc::default());
+    let (mut captured, changed) = index.stage_codex_recovery_capture(&previous, &first.snapshots);
+    assert!(changed.contains(MAIN), "the sum is pending");
+    drop(session.save_reload(&mut captured));
+    drop(index);
+
+    let (_, again, posts, _) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+    assert_eq!((posts.len(), again.snapshots.len()), (1, 1));
+    assert_eq!(
+        again.snapshots[0].snapshot_fingerprint, first.snapshots[0].snapshot_fingerprint,
+        "the same sum"
+    );
+    let (_, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+    assert_eq!((posts.len(), consumed, scan.census_complete), (0, 0, true));
+}
