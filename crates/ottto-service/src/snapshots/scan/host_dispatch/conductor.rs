@@ -42,6 +42,36 @@ impl SnapshotSource {
     }
 }
 
+const NAMESPACES: [(&str, [&str; 4]); 2] = [
+    (
+        "mcp__conductor",
+        [
+            "mcp__conductor__GetTerminalOutput",
+            "mcp__conductor__GetWorkspaceDiff",
+            "mcp__conductor__DiffComment",
+            "mcp__conductor__GetDiffComments",
+        ],
+    ),
+    (
+        "mcp__conductor_app",
+        [
+            "mcp__conductor_app__GetTerminalOutput",
+            "mcp__conductor_app__GetWorkspaceDiff",
+            "mcp__conductor_app__DiffComment",
+            "mcp__conductor_app__GetDiffComments",
+        ],
+    ),
+];
+
+fn has_claude_marker(roster: &SessionStartState) -> bool {
+    // A partial roster can prove the app, but mixed marker namespaces cannot.
+    NAMESPACES
+        .iter()
+        .filter(|(_, tools)| tools.iter().any(|name| roster.has_tool(name)))
+        .count()
+        == 1
+}
+
 fn conductor_app(
     source: SnapshotSource,
     origin: &SnapshotOrigin,
@@ -54,14 +84,7 @@ fn conductor_app(
                 .entrypoint
                 .as_deref()
                 .is_some_and(|e| !e.is_empty() && e != "cli")
-                && [
-                    "mcp__conductor__GetTerminalOutput",
-                    "mcp__conductor__GetWorkspaceDiff",
-                    "mcp__conductor__DiffComment",
-                    "mcp__conductor__GetDiffComments",
-                ]
-                .iter()
-                .any(|name| roster.has_tool(name))
+                && has_claude_marker(roster)
         }
         SnapshotSource::Codex => {
             origin.originator.as_deref() == Some("codex_sdk_ts")
@@ -71,7 +94,9 @@ fn conductor_app(
                             .components()
                             .all(|c| matches!(c, Component::Normal(_)))
                 })
-                && roster.has_opening_namespace("mcp__conductor")
+                && NAMESPACES
+                    .iter()
+                    .any(|(name, _)| roster.has_opening_namespace(name))
         }
         SnapshotSource::Pi => false,
     }
@@ -539,9 +564,18 @@ pub(in crate::snapshots) fn call(
     block: &Value,
     timestamp: Option<&str>,
 ) {
-    let opening = match block["name"].as_str().unwrap_or_default() {
-        "mcp__conductor__CreateSession" => true,
-        "mcp__conductor__SendSessionMessage" => false,
+    let Some((namespace, tool)) = block["name"]
+        .as_str()
+        .and_then(|name| name.rsplit_once("__"))
+    else {
+        return;
+    };
+    if !NAMESPACES.iter().any(|(name, _)| *name == namespace) {
+        return;
+    }
+    let opening = match tool {
+        "CreateSession" => true,
+        "SendSessionMessage" => false,
         _ => return,
     };
     active(|page| {
