@@ -1409,12 +1409,13 @@ Before the first POST, the sender removes any legacy cached pieces from the
 saved acknowledgement and reserves the highest outgoing revision in the
 scope's committed marker. Each new attempt uses a fresh hint and rebuilds
 every piece above the marker and all saved wire revisions.
-Transport retries within a POST reuse the same bytes. A POST closes at 512,000
-bytes, and each row takes up at least 100 of them: the server's own limit counts
-a cell that repeats in a whole column once per row. One piece always goes.
+Transport retries within a POST reuse the same bytes. A POST closes
+before its pieces charge more than 512,000 in all. A piece charges its bytes with
+names inline, but at least 100 a row: the server's own limit counts a cell that
+repeats in a whole column once per row. One piece always goes, however large.
 A POST the server refuses for its size (413) leaves its days owed, counted in
-`days_held_for_size`, and the POSTs behind it still go. A held day is sent again
-at every pass until it is 14 days old.
+`days_held_for_size`, and the POSTs behind it still go. Each later pass packs the
+owed days again until they are 14 days old.
 Receipts settle only when every piece has a final answer. A wholly stale
 day is final. If any piece is stale and another is accepted, the pass
 counts `stale_mixed` once and the next pass resends the whole day at a
