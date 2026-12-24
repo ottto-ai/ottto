@@ -289,19 +289,20 @@ impl OwnedSourceScan {
         });
         if traversal_discovery_done {
             if self.source == SnapshotSource::Codex {
+                let paths = &self
+                    .index
+                    .traversal
+                    .as_ref()
+                    .expect("traversal")
+                    .codex_rollout_paths;
                 let missing = self
                     .index
                     .files
                     .iter()
                     .filter(|(key, entry)| {
                         entry.codex_history_is_protected()
-                            && !self
-                                .index
-                                .traversal
-                                .as_ref()
-                                .expect("traversal")
-                                .codex_rollout_paths
-                                .contains(*key)
+                            && !paths.contains(*key)
+                            && !codex_file_join::resumed_archive(key, entry, paths)
                     })
                     .map(|(key, _)| key.clone())
                     .collect::<BTreeSet<_>>();
