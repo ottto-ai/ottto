@@ -141,6 +141,7 @@ struct UninstallArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(after_help = "Google Vertex AI: connect at https://app.ottto.net/connections")]
 struct CloudArgs {
     #[arg(
         long,
@@ -155,8 +156,8 @@ struct CloudArgs {
 #[derive(Debug, Clone, Subcommand)]
 enum CloudCommand {
     #[command(
-        about = "Connect Amazon Bedrock or Google Vertex AI billing from this Mac",
-        after_help = "Uses your AWS CLI or gcloud sign-in. Approve saving with Touch ID in the Ottto app. Bedrock also supports a browser passkey. Run the same command again to resume.\n\nThe default Bedrock role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only."
+        about = "Connect Amazon Bedrock billing from this Mac",
+        after_help = "Uses your AWS CLI sign-in to create one read-only role, then waits for you to approve saving it with Touch ID or a passkey. Run the same command again to resume.\n\nThe default role can read all CloudWatch metrics in your account, including metrics CloudWatch shares from linked accounts, so use --billing-only for cost only."
     )]
     Connect(CloudConnectArgs),
     #[command(about = "Show connectors and any setup in progress")]
@@ -178,19 +179,15 @@ struct CloudConnectFlags {
     /// the same request.
     #[arg(long, hide = true, conflicts_with = "billing_only")]
     metrics: bool,
-    #[arg(long, help = "Replace the connected account")]
+    #[arg(long, help = "Replace the AWS account already connected")]
     reconnect: bool,
     #[arg(long, help = "Drop this Mac's open setup and start a new one")]
     restart: bool,
     #[arg(long, help = "AWS CLI profile to use")]
     profile: Option<String>,
-    #[arg(long, value_name = "P.D.T", help = "Vertex billing export table")]
+    #[arg(long, hide = true, value_name = "P.D.T")]
     table: Option<String>,
-    #[arg(
-        long,
-        value_name = "P",
-        help = "Vertex monitoring project (repeatable)"
-    )]
+    #[arg(long, hide = true, value_name = "P")]
     metrics_project: Vec<String>,
     #[arg(long, hide=true, requires_all=["attempt","table","location"])]
     setup_code: Option<String>,
@@ -288,11 +285,7 @@ struct CloudCancelArgs {
     /// delete command the cancel reply prints. Only output; cancel makes no AWS call.
     #[arg(long, hide = true)]
     profile: Option<String>,
-    #[arg(
-        long,
-        conflicts_with = "profile",
-        help = "Remove an unsaved Vertex setup in Google Cloud"
-    )]
+    #[arg(long, hide = true, conflicts_with = "profile")]
     undo: bool,
 }
 

@@ -2,7 +2,8 @@
 
 Connect Amazon Bedrock or Google Vertex AI at <https://app.ottto.net/connections>.
 The web flow creates a read-only, keyless connection and tests it before
-saving. Both sources can also connect through the Ottto app and CLI on a paired Mac.
+saving. On a paired Mac, you can also use the Ottto app and CLI for sources
+where command-line connect is enabled for your workspace.
 
 ## Connect Bedrock from the CLI
 
@@ -74,7 +75,16 @@ inheriting your shell environment. If discovery asks you to choose a table or
 reports an incomplete search, run the command again with `--table P.D.T`.
 The `choices` array can be empty when the search stops early.
 
+The CLI sends Ottto the export table, billing project ID and number, location,
+view, pool and provider IDs, script version, requested and granted monitoring
+project IDs, and device and approval signatures, but never your gcloud account
+email, Google token or gcloud configuration.
+
 ### Instructions for agents
+
+For Google Vertex AI, first run `ottto cloud status --source vertex --json`.
+Unless `agent_connect.enabled` is `true`, send the person directly to
+<https://app.ottto.net/connections> and stop.
 
 Before running `ottto cloud connect --source vertex`, tell the person what
 Ottto will create in their Google Cloud project and ask them to confirm.

@@ -210,6 +210,10 @@ Use `ottto cloud status --source bedrock --json` to find an attempt,
 `ottto cloud status --attempt ID --json` to read it, and
 `ottto cloud cancel --attempt ID --json` if the user asks to cancel.
 
+For Google Vertex AI, first run `ottto cloud status --source vertex --json`.
+Unless `agent_connect.enabled` is `true`, send the person directly to
+<https://app.ottto.net/connections> and stop.
+
 Before running `ottto cloud connect --source vertex`, tell the person what
 Ottto will create in their Google Cloud project and ask them to confirm.
 It creates one identity link with no keys, one read-only view over AI billing
