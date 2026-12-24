@@ -20,10 +20,11 @@ use super::decode::{
     SessionMetaView,
 };
 use super::file::{result_key, tool_list, LineSink, Source};
+use super::window_start::codex::Input;
 use crate::composition_kinds::{
     self as kinds, Author, ContentLabel, InnerItem, Kind, LineCtx, ParsedCommand, Part, Verdict,
 };
-use crate::context_counter::{CallStatus, Key, Usage, Window};
+use crate::context_counter::{CallStatus, Charge, Key, Usage, Window};
 use crate::start_token_meter;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -184,15 +185,21 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     if !state.request1_closed {
         state.request1_closed = request1_input_closed(line, state.agent_path.as_deref());
     }
-    if codex_never_counted(line) {
+    let skipped = codex_never_counted(line);
+    if skipped {
         out.stats.prefix_skipped += 1;
-        if !state.counts.is_empty() && codex_usage_record(line) {
-            usage_record(out, state, line);
+        if state.counts.is_empty()
+            || (!codex_usage_record(line)
+                && !out
+                    .start_counter(&mut state.counts, false)
+                    .is_some_and(|(starts, _)| starts.waiting()))
+        {
+            return;
         }
-        return;
     }
     let Ok(text) = std::str::from_utf8(line) else {
-        out.stats.bad_lines += 1;
+        out.stats.bad_lines += u64::from(!skipped);
+        discard_start(out, state);
         return;
     };
     let text = text.trim();
@@ -201,28 +208,46 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     }
     if !text.starts_with('{') {
         if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-            out.stats.bad_lines += 1;
+            out.stats.bad_lines += u64::from(!skipped);
+            discard_start(out, state);
         }
         return;
     }
     let owned: Option<String>;
     let Some(view) = decode_view!(text, owned, CodexLine) else {
-        out.stats.bad_lines += 1;
+        out.stats.bad_lines += u64::from(!skipped);
+        discard_start(out, state);
         return;
     };
-    out.stats.lines += 1;
+    out.stats.lines += u64::from(!skipped);
     let ts = line_timestamp(view.timestamp, view.ts);
     if out.before_import(ts) {
+        if !is_copied(state.copied, view.ordinal) {
+            discard_start(out, state);
+        }
         return;
     }
     let ts_secs = ts.map(|ts| ts.unix_timestamp());
     let ts_ms = ts.and_then(line_timestamp_ms);
+    let line_type = view.kind.str();
+    if skipped {
+        // Reasoning still closes a pending start. Usage must follow the
+        // same acceptance path regardless of field order.
+        let copied = is_copied(state.copied, view.ordinal);
+        match line_type.as_deref() {
+            Some("response_item") => {
+                start_line(out, state, copied, "response_item", view.payload, ts)
+            }
+            Some("token_usage_record") => usage_record(out, state, copied, ts_ms, view.payload),
+            _ => {}
+        }
+        return;
+    }
     state.note_ts(ts_secs);
     if state.copied == CopiedMode::Excluded {
         state.copied_lines += 1;
         return;
     }
-    let line_type = view.kind.str();
     let compacted = line_type.as_deref() == Some("compacted");
     if compacted {
         state.open.clear();
@@ -230,6 +255,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         // The compaction's own request was measured by the record before.
         let copied = is_copied(state.copied, view.ordinal);
         out.compacted(state, copied, None, ts_ms);
+    }
+    if let Some(kind @ ("session_meta" | "response_item" | "compacted")) = line_type.as_deref() {
+        let copied = is_copied(state.copied, view.ordinal);
+        start_line(out, state, copied, kind, view.payload, ts);
     }
     let payload_owned: Option<String>;
     let payload: Option<CodexPayload> = match view.payload.text() {
@@ -248,6 +277,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             out.stats.unanswered_calls += state.close_calls();
             let copied = is_copied(state.copied, view.ordinal);
             out.compacted(state, copied, None, ts_ms);
+            if !copied {
+                discard_start(out, state);
+            }
         }
         return;
     }
@@ -267,6 +299,16 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     } else {
         state.own_lines += 1;
     }
+    if line_type.as_deref() == Some("event_msg")
+        && matches!(
+            payload_type,
+            "task_started" | "task_complete" | "turn_aborted"
+        )
+        && let Some(r) = out.counting_record(&mut state.counts, copied)
+    {
+        r.codex_charges()
+            .turn_line(payload_type, payload.turn_id.str().as_deref());
+    }
     // The window counter is on for this line, and the line is the session's own.
     let counting = out.counter(state, copied).is_some();
     let labels = out.counter_labels(state, ts);
@@ -284,14 +326,12 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
     let model = state.counts.last().and_then(|r| r.next_model.clone());
     // An event repeats what a response item already said.
     let reply_line = counting && line_type.as_deref() != Some("event_msg");
+    // A late type field can put a usage record past the line-head check.
+    if line_type.as_deref() == Some("token_usage_record") {
+        usage_record(out, state, copied, ts_ms, view.payload);
+    }
     if let Some(w) = out.counter(state, copied) {
         w.note_time(ts_ms);
-        // A late type field can put a usage record past the line-head check.
-        if line_type.as_deref() == Some("token_usage_record")
-            && let Some(usage) = usage(view.payload)
-        {
-            reply(w, ts_ms, model.as_deref()).measured(usage);
-        }
         if compacted {
             let history = payload.replacement_history.elements().unwrap_or_default();
             tool_list(w, history, labels, Source::Codex);
@@ -628,38 +668,118 @@ fn is_copied(mode: CopiedMode, ordinal: Raw) -> bool {
     }
 }
 
-/// Read the measurement even when the daily reader skips the line by prefix.
-fn usage_record(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
-    let Ok(text) = std::str::from_utf8(line) else {
+fn start_line(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    copied: bool,
+    kind: &str,
+    raw: Raw,
+    ts: Option<time::OffsetDateTime>,
+) {
+    let Some((starts, Some(window))) = out.start_counter(&mut state.counts, copied) else {
         return;
     };
-    let owned: Option<String>;
-    let Some(view) = decode_view!(text, owned, CodexLine) else {
-        return;
-    };
-    let copied = is_copied(state.copied, view.ordinal);
-    let ts = line_timestamp(view.timestamp, view.ts);
-    if out.before_import(ts) {
+    if kind == "session_meta" {
+        if !window.divides_next()
+            && state.own_lines == 0
+            && state.copied_lines == 0
+            && !state.request1_closed
+        {
+            // Only the outer header may open a session start.
+            starts.first(raw);
+        }
         return;
     }
-    let ts_ms = ts.and_then(line_timestamp_ms);
-    let model = state.counts.last().and_then(|r| r.next_model.clone());
-    if let Some(w) = out.counter(state, copied) {
-        w.note_time(ts_ms);
-        if let Some(usage) = usage(view.payload) {
-            reply(w, ts_ms, model.as_deref()).measured(usage);
+    if kind != "compacted" && !starts.waiting() {
+        return;
+    }
+    let author = if state.agent_author {
+        Author::Agent
+    } else {
+        Author::You
+    };
+    let images = image_rule(out, state, copied);
+    let ctx = out.ctx(state, state.cwd.as_deref().map(Path::new), false, author);
+    let labels = out.counter_labels(state, ts);
+    let input = Input {
+        ctx,
+        images,
+        labels,
+        agent_path: state.agent_path.as_deref(),
+    };
+    if let Some((starts, _)) = out.start_counter(&mut state.counts, copied) {
+        if kind == "compacted" {
+            starts.compacted(raw, &input);
+        } else {
+            starts.observe(raw, &input);
         }
     }
 }
 
-fn usage(payload: Raw) -> Option<Usage> {
-    let value = payload.value()?;
-    let usage = value.get("usage")?.as_object()?;
-    Some(Usage {
-        input: usage.get("input_tokens").and_then(Value::as_u64),
-        output: usage.get("output_tokens").and_then(Value::as_u64),
-        thinking: usage.get("reasoning_output_tokens").and_then(Value::as_u64),
-    })
+// A gap can hide input or the receipt that preceded a compaction.
+fn discard_start(out: &LineSink, state: &mut ParseState) {
+    if let Some((starts, _)) = out.start_counter(&mut state.counts, false) {
+        starts.discard_pending();
+    }
+}
+
+fn usage_record(
+    out: &mut LineSink,
+    state: &mut ParseState,
+    copied: bool,
+    ts_ms: Option<i64>,
+    payload: Raw,
+) {
+    let Some(r) = out.counting_record(&mut state.counts, copied) else {
+        return;
+    };
+    let value = payload.value().unwrap_or_default();
+    r.starts.receipt(&value);
+    if let Some(w) = r.window.as_deref_mut() {
+        w.note_time(ts_ms);
+    }
+    let Some(usage) = value.get("usage").and_then(Value::as_object) else {
+        return;
+    };
+    let number = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let input = number("input_tokens");
+    let output = number("output_tokens");
+    let thinking = number("reasoning_output_tokens");
+    let read = number("cached_input_tokens").unwrap_or(0);
+    let written = number("cache_write_input_tokens").unwrap_or(0);
+    let coverage = r.codex_charges();
+    let charged = coverage.bills(value, &state.session);
+    if coverage.is_empty() {
+        r.codex_charged = None;
+    }
+    if let Some(w) = r.window.as_deref_mut() {
+        // As before, the ordinary size includes the full reported cache,
+        // even if an inconsistent input field is smaller.
+        let input = input.map(|n| n.max(read.saturating_add(written)));
+        let bill = charged.then(|| {
+            // Codex includes reads and writes in the whole input count.
+            let fresh = input
+                .unwrap_or_default()
+                .saturating_sub(read)
+                .saturating_sub(written);
+            Charge {
+                types: [read, 0, written, fresh],
+                output: output.unwrap_or_default(),
+                thinking: thinking.unwrap_or_default(),
+                at: ts_ms,
+                done: true,
+            }
+        });
+        reply(w, ts_ms, r.next_model.as_deref()).measured_with_charge(
+            Usage {
+                input,
+                output,
+                thinking,
+            },
+            bill,
+        );
+        r.starts.measured(w);
+    }
 }
 
 /// Codex writes a reply's items before its measurement. The first item
@@ -1089,14 +1209,9 @@ fn message(
 
 type Group = (Kind, Part, Joined, Option<String>);
 
-/// The counted text blocks of a message, joined per kind and part in
-/// first-seen order. Codex's per-block `content_item_kinds` labels apply only
-/// when they line up with the blocks.
-fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload, counting: bool) -> Vec<Group> {
-    let Some(blocks) = payload.content.elements() else {
-        return Vec::new();
-    };
-    let label_texts: Option<Vec<Option<String>>> = payload
+/// Only aligned labels have a position in the content array.
+pub(super) fn content_labels(payload: &CodexPayload, len: usize) -> Option<Vec<Option<String>>> {
+    payload
         .internal_chat_message_metadata_passthrough
         .value()
         .and_then(|meta| {
@@ -1108,7 +1223,17 @@ fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload, counting: bool
                     .collect(),
             )
         })
-        .filter(|labels: &Vec<Option<String>>| labels.len() == blocks.len());
+        .filter(|labels: &Vec<Option<String>>| labels.len() == len)
+}
+
+/// The counted text blocks of a message, joined per kind and part in
+/// first-seen order. Codex's per-block `content_item_kinds` labels apply only
+/// when they line up with the blocks.
+fn text_groups(ctx: &LineCtx, role: &str, payload: &CodexPayload, counting: bool) -> Vec<Group> {
+    let Some(blocks) = payload.content.elements() else {
+        return Vec::new();
+    };
+    let label_texts = content_labels(payload, blocks.len());
     let mut groups: Vec<Group> = Vec::new();
     let mut remaining = MAX_WEIGHT_BYTES;
     for (index, block) in blocks.iter().enumerate() {

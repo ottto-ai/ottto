@@ -133,8 +133,31 @@ review, it runs on Linux:
 - `Rust advisory audit` and `Dependency review`.
 
 The merge queue retests each queued pull request on top of `main`.
-`Rust contracts` is the required verdict for the macOS and Ubuntu jobs on that
-merge-group SHA. Ubuntu runs the runtime suite, doctests, connector tests, and
+`Rust contracts` is the required verdict for the platform jobs on that
+merge-group SHA. The Ubuntu job always runs. The macOS job runs before the
+merge only when the change touches macOS code: the `macOS code changed` job runs
+[`scripts/ci_mac_needed.py`](../scripts/ci_mac_needed.py) on the queue entry's
+own diff, using the paths in
+[`scripts/ci_macos_paths.txt`](../scripts/ci_macos_paths.txt) and the changed
+Rust functions and items. If that job fails or gives no answer, the macOS job
+runs. When it is skipped, `Rust contracts` passes on the Ubuntu result, and
+[`mac-main.yml`](../.github/workflows/mac-main.yml) runs the same macOS job on
+`main` after the merge.
+
+`Mac tests on main` starts for every push to `main` and skips a commit the
+queue already tested on a Mac. When GitHub has no hosted Mac, it tries again up
+to three times; a test failure is not retried that way. A push that brings
+several commits tests the last one, which contains the others. Read the
+last job, `Mac tests on main`, not the run's own result: a try that got no Mac
+leaves the run red even when the next try passed. When that job is red, it says
+whether tests failed or no try got a Mac. Start such a run again with
+`gh run rerun <id>` (all jobs, not only the failed ones). To test a commit from the middle of a
+merged group, push a temporary branch that points at it, dispatch on that branch
+(`gh workflow run mac-main.yml --ref <branch>`) and delete the branch when the
+run has ended. A run always tests its own commit, and refuses one that is not on
+`main`. Pushing or keeping such a branch starts nothing.
+
+Ubuntu runs the runtime suite, doctests, connector tests, and
 both format checks. The macOS job runs Clippy for both workspaces, macOS
 surface checks, the layout receipt, and the runtime tests selected in
 [`scripts/ci_macos_runtime_tests.txt`](../scripts/ci_macos_runtime_tests.txt).
@@ -147,8 +170,9 @@ record a test-specific reason in
 when it has no Mac-specific assertion to cover. The daily cache refresh and ordinary full
 dispatch still run the full Mac suite.
 
-The queue compares both jobs' executed IDs with the unfiltered runnable Mac
-catalog. IDs include the workspace, Cargo target, and Rust test name. The
+When both platforms run, the queue compares both jobs' executed IDs with the
+unfiltered runnable Mac catalog; otherwise `Mac tests on main` makes the same
+comparison against the queue's Ubuntu run. IDs include the workspace, Cargo target, and Rust test name. The
 verifier prints the exact Linux-only IDs from the Ubuntu execution that are
 absent from the Mac catalog. Mac-only runnable IDs must appear in the native
 execution. Libtest's ignored tests keep their normal policy. Adding a new

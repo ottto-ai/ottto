@@ -749,6 +749,7 @@ mod tests {
                     } else {
                         10_000 + sequence * 7 % 190_000
                     },
+                    advisor: Vec::new(),
                 },
             );
         }

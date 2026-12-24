@@ -272,7 +272,10 @@ pub(super) fn run_source_inner(
 ) -> SourceStats {
     let started = Instant::now();
     let cpu_started = thread_cpu_micros();
-    let mut stats = SourceStats::default();
+    let mut stats = SourceStats {
+        upload_start: target.as_ref().and_then(|target| target.start),
+        ..Default::default()
+    };
     let today = day_of(run.now.date());
     let window = Window::ending(today);
     let now_secs = run.now.unix_timestamp();
@@ -857,6 +860,7 @@ pub(super) fn run_source_inner(
                 run.now,
                 window,
                 run.roster.as_ref(),
+                Some((&*run, &index.gate)),
                 Some(&mut handed),
             );
             count_upload(source, result, &mut stats);
@@ -1121,7 +1125,7 @@ fn process_scope(
             if checkpoint.mtime.0 < cold_before
                 && !read_now.contains(key.as_str())
                 && !pin.waiting
-                && checkpoint.compact(generation)
+                && checkpoint.compact_idle(generation, run.now.unix_timestamp())
             {
                 compacted += 1;
             }
@@ -1512,6 +1516,17 @@ fn read_file(
             (run.now.unix_timestamp_nanos() / 1_000_000) as u64,
         )
         .map_err(|_| ReadFailed)?;
+    // A copied reply can precede birth by milliseconds. Keep an earlier
+    // checkpoint time if a replacement file has a later birth second.
+    state.own_from = Some(
+        metadata
+            .created()
+            .ok()
+            .and_then(|birth| birth.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|age| i64::try_from(age.as_millis()).ok())
+            .filter(|ms| ms.div_euclid(1000) <= checkpoint.created)
+            .unwrap_or_else(|| checkpoint.created.saturating_mul(1000)),
+    );
     state.start_measured =
         run.start_verdicts
             .get(source.label(), &state.session, run.now.unix_timestamp())
@@ -1663,6 +1678,12 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
         UploadOutcome::Unchanged => stats.upload_unchanged += 1,
         UploadOutcome::Failed => stats.upload_failed += 1,
     }
+    if result.start_lost {
+        stats.count("uploads_start_lost", 1);
+    }
+    // Only a start whose first day has come leaves a folder out this way: before
+    // that day, and with an unclear start, no folder is looked at.
+    stats.upload_left_no_day += u64::from(result.left_no_day);
     stats.upload_dropped_non_v2 += result.dropped_non_v2;
     stats.upload_dropped_unsafe += result.dropped_unsafe;
 }
@@ -1678,6 +1699,9 @@ fn upload_other_scopes(
     window: Window,
     stats: &mut SourceStats,
 ) {
+    if target.start.is_some_and(|first| first > window.today) {
+        return;
+    }
     for (scope_id, generation) in index.scope_generations.clone() {
         let scope_id = &scope_id;
         if done.contains(scope_id)
@@ -1687,10 +1711,15 @@ fn upload_other_scopes(
             continue;
         }
         let ack_path = super::upload::ack_path(&run.state_dir, source, scope_id);
-        let ack = read_json::<super::upload::UploadAck>(&ack_path)
+        let saved = read_json::<super::upload::UploadAck>(&ack_path)
             .ok()
-            .flatten()
-            .filter(|ack| ack.destination == target.destination);
+            .flatten();
+        if target.start_lost(saved.as_ref()) {
+            // Not loaded: it waits for a new sign-in.
+            stats.count("uploads_start_lost", 1);
+            continue;
+        }
+        let ack = saved.filter(|ack| ack.destination == target.receipt_key());
         let due = ack.as_ref().map_or(true, |ack| {
             ack.generation < generation
                 || ack.upload_shape_changed(target)
@@ -1721,6 +1750,7 @@ fn upload_other_scopes(
             run.now,
             window,
             run.roster.as_ref(),
+            Some((run, &index.gate)),
             None,
         );
         count_upload(source, result, stats);

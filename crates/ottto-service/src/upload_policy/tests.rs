@@ -8,11 +8,8 @@ use crate::instruction_inventory::{
     ClaudeInstructionMode, InstructionInventory, InstructionInventoryEntry,
     InstructionInventoryFiles, PartialReason,
 };
-use crate::snapshot_client::{decode_activity_hint, SnapshotApiClient};
+use crate::snapshot_client::{config_upload_backend, decode_activity_hint};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::mpsc;
 
 const NAME: &str = "SENTINEL-NAME";
 const WORKSPACE: &str = "SENTINEL-WORKSPACE";
@@ -95,51 +92,19 @@ fn rules(policy: SnapshotUploadPolicy, names_withheld: bool) -> FootprintRules {
     }
 }
 
-/// Answers one footprint POST and hands back its exact body.
-fn capture_one_post() -> (String, mpsc::Receiver<String>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut raw = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        let body = loop {
-            let read = stream.read(&mut chunk).unwrap();
-            if read == 0 {
-                break String::new();
-            }
-            raw.extend_from_slice(&chunk[..read]);
-            let text = String::from_utf8_lossy(&raw);
-            let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                continue;
-            };
-            let length = head
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())?
-                })
-                .unwrap_or(0);
-            if body.len() >= length {
-                break body.to_string();
-            }
-        };
-        let _ = stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-        );
-        sender.send(body).unwrap();
-    });
-    (base, receiver)
+fn uploaded_body(server: std::thread::JoinHandle<String>) -> String {
+    let request = server.join().unwrap();
+    let (_, body) = request.split_once("\r\n\r\n").expect("footprint body");
+    body.to_owned()
 }
 
 fn post_claude(mut footprint: ContextFootprintIngestRequest, rules: FootprintRules) -> String {
     let support = crate::test_scratch::unique_path("ottto-footprint-filter-claude");
-    let (base, body) = capture_one_post();
+    let (client, server) = config_upload_backend("{}");
     assert!(crate::context_footprint::upload_if_changed(
-        &SnapshotApiClient::new(base),
+        &client,
         &|| Ok("relay-token".to_string()),
+        &|| true,
         &support,
         "destination",
         &mut footprint,
@@ -147,7 +112,7 @@ fn post_claude(mut footprint: ContextFootprintIngestRequest, rules: FootprintRul
     )
     .unwrap());
     let _ = fs::remove_dir_all(&support);
-    body.recv().unwrap()
+    uploaded_body(server)
 }
 
 fn codex_request() -> ContextFootprintIngestRequest {
@@ -160,9 +125,9 @@ fn codex_request() -> ContextFootprintIngestRequest {
 
 fn post_codex(mut footprint: ContextFootprintIngestRequest, rules: FootprintRules) -> String {
     let support = crate::test_scratch::unique_path("ottto-footprint-filter-codex");
-    let (base, body) = capture_one_post();
+    let (client, server) = config_upload_backend("{}");
     assert!(crate::codex_prelude_footprint::upload_if_changed(
-        &SnapshotApiClient::new(base),
+        &client,
         "relay-token",
         &support,
         "destination",
@@ -172,7 +137,7 @@ fn post_codex(mut footprint: ContextFootprintIngestRequest, rules: FootprintRule
     )
     .unwrap());
     let _ = fs::remove_dir_all(&support);
-    body.recv().unwrap()
+    uploaded_body(server)
 }
 
 fn claude_request() -> ContextFootprintIngestRequest {
@@ -471,6 +436,53 @@ fn harvest_waits_for_a_hint_and_reuses_only_its_destinations_last_setting() {
         assert_eq!(saved_harvest_setting(&path, destination), Some(false));
     }
     fs::remove_dir_all(support).unwrap();
+}
+
+/// [format] Only the live JSON boolean enables the member. This qualifies
+/// origin even when the receiver wants no attribution facts.
+#[test]
+fn inherited_entrypoint_requires_live_support() {
+    for (value, allowed) in [
+        (None, false),
+        (Some(Value::Null), false),
+        (Some(json!("true")), false),
+        (Some(json!(false)), false),
+        (Some(json!(true)), true),
+    ] {
+        let mut raw = raw_hint(false);
+        if let Some(value) = value {
+            raw["entrypoint_inherited_supported"] = value;
+        }
+        let hint = decode_activity_hint(raw).unwrap();
+        assert_eq!(hint.entrypoint_inherited_supported, allowed);
+        assert!(json!(hint).get("entrypoint_inherited_supported").is_none());
+        let source = SnapshotSource::ClaudeCode;
+        let mut item = SnapshotItem {
+            origin: Some(crate::snapshots::SnapshotOrigin {
+                entrypoint: Some("claude-desktop".into()),
+                entrypoint_inherited: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        item.snapshot_fingerprint = snapshot_fingerprint(source, &item);
+        apply_upload_policy_with_capabilities(
+            source,
+            std::slice::from_mut(&mut item),
+            SnapshotUploadPolicy::from_hint(&hint),
+            false,
+            false,
+            hint.entrypoint_inherited_supported,
+        );
+        assert_eq!(
+            json!(item)["origin"].get("entrypoint_inherited"),
+            allowed.then_some(&Value::Bool(true))
+        );
+        assert_eq!(
+            item.snapshot_fingerprint,
+            snapshot_fingerprint(source, &item)
+        );
+    }
 }
 
 #[test]

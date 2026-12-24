@@ -22,6 +22,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     hint.codex_cloud_tasks_enabled = flag("codex_cloud_tasks_enabled").unwrap_or(false);
     hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
     hint.host_dispatch_supported = flag("host_dispatch_supported") == Some(true);
+    hint.entrypoint_inherited_supported = flag("entrypoint_inherited_supported") == Some(true);
     hint.scheduled_task_inventory_contract = text("scheduled_task_inventory_contract");
     hint.agent_memory_inventory_auto_compact =
         flag("agent_memory_inventory_auto_compact").unwrap_or(false);
@@ -40,6 +41,10 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         _ => None,
     };
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
+    hint.session_days_token_types_ok = value
+        .get("session_days_token_types_ok")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     hint.window_labels_on_since = text("window_labels_on_since");
     hint.config_root_enabled = value
         .get("config_root_sources")
@@ -105,11 +110,36 @@ mod tests {
         let older = decode_activity_hint(value.clone()).unwrap();
         assert_eq!(older.session_days, Some(true));
         assert!(!older.session_days_skills_cache_ok);
+        assert_eq!(older.session_days_token_types_ok, 0);
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
             value["session_days_skills_cache_ok"] = flag.clone();
             let hint = decode_activity_hint(value.clone()).unwrap();
             assert_eq!(hint.session_days, Some(true));
             assert_eq!(hint.session_days_skills_cache_ok, flag == true);
+        }
+        value["session_days_skills_cache_ok"] = json!(false);
+        // A number: the lowest counting rules the server accepts. Anything
+        // else, a plain yes included, accepts none.
+        let answers = [
+            (json!(2), 2),
+            (json!(1), 1),
+            (json!(0), 0),
+            (json!(true), 0),
+            (json!("1"), 0),
+            (json!(-1), 0),
+            (json!(1.5), 0),
+            (Value::Null, 0),
+        ];
+        for (flag, least) in answers {
+            value["session_days_token_types_ok"] = flag;
+            let hint = decode_activity_hint(value.clone()).unwrap();
+            assert_eq!(hint.session_days, Some(true));
+            assert!(!hint.session_days_skills_cache_ok);
+            assert_eq!(hint.session_days_token_types_ok, least);
+            assert!(serde_json::to_value(hint)
+                .unwrap()
+                .get("session_days_token_types_ok")
+                .is_none());
         }
         assert_eq!(older.window_labels_on_since, None);
         for stamp in [Value::Null, json!(42)] {

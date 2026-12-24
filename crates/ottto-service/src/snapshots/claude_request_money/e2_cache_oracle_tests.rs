@@ -20,7 +20,7 @@ pub(crate) fn resolve(lines: &[Value]) -> (Slots, usize) {
     let book = acc.claude_responses.clone();
     let keys: Vec<_> = book.slot_keys().into_iter().map(str::to_owned).collect();
     acc.finalize_claude_responses();
-    let (responses, selectors) = book.into_parts();
+    let (responses, _, selectors) = book.into_parts();
     let mut conflicts = 0;
     let mut resolved = Vec::new();
     for response in responses {
@@ -75,6 +75,39 @@ pub(crate) fn prefix(lines: &[Value], proved: bool) -> Decision {
 }
 
 pub(crate) fn twins(a: &[Value], b: &[Value], child: bool) -> Vec<Decision> {
+    paired_items(a, b, child, t0(), 1, decisions)
+}
+
+/// First file birth in seconds for a pair eligible for same-session page proof.
+pub(crate) fn copy_birth() -> i64 {
+    COPY_PROOF_FROM / 1000
+}
+
+/// Use the same page decision for item parity, retaining the actual grains.
+pub(crate) fn billed_items(a: &[Value], b: Option<(&[Value], bool)>) -> Vec<SnapshotItem> {
+    let index = ScanIndex::default();
+    if let Some((second, child)) = b {
+        let first = i128::from(copy_birth()) * 1_000_000_000;
+        return paired_items(a, second, child, first, 30, |mut items, index| {
+            decide_page_copies(&mut items, index);
+            items
+        });
+    }
+    let path = root_file("billing");
+    let mut items = read_items(&path, Some(t0()), &index, a);
+    decide_page_copies(&mut items, &index);
+    cleanup(&[&path]);
+    items
+}
+
+fn paired_items<T>(
+    a: &[Value],
+    b: &[Value],
+    child: bool,
+    first_birth: i128,
+    seconds: i128,
+    decide: impl FnOnce(Vec<SnapshotItem>, &ScanIndex) -> T,
+) -> T {
     let first = root_file("cache-first");
     let second = if child {
         let path = first
@@ -89,9 +122,14 @@ pub(crate) fn twins(a: &[Value], b: &[Value], child: bool) -> Vec<Decision> {
         root_file("cache-twin")
     };
     let index = ScanIndex::default();
-    let mut items = read_items(&first, Some(t0()), &index, a);
-    items.extend(read_items(&second, Some(t0() + 1_000_000_000), &index, b));
-    let result = decisions(items, &index);
+    let mut items = read_items(&first, Some(first_birth), &index, a);
+    items.extend(read_items(
+        &second,
+        Some(first_birth + seconds * 1_000_000_000),
+        &index,
+        b,
+    ));
+    let result = decide(items, &index);
     if child {
         cleanup(&[&first]);
     } else {

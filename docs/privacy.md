@@ -378,20 +378,29 @@ This label transport reuses data already read by the incremental transcript
 scanner. It adds no filesystem polling, process inspection, permission prompt,
 or always-on watcher.
 
-On macOS, the normal running-job check below has one fallback. A detached
-Claude Code or Codex process can still belong to a stopped launchd timer. The provider must mark the run as headless and its live
-process chain must reach launchd without a controlling terminal. This rules
-out interactive sessions in a terminal server the job left running.
-For Codex a bounded `lsof` lookup lists open rollouts for
-the same user. The daemon verifies the unique writer through its writable file
-descriptors. For Claude Code it verifies the unique session registration. Both
-the transcript and its earliest observed activity must start during that process.
-The process and the stopped timer must have the same launchd label and resource
-and jetsam coalition IDs. Unknown formats yield no detached match. This identifies
-the job, including one manually triggered, without determining why it ran.
-A bounded process lookup identifies a single candidate job to check. The
-daemon rechecks the process after checking that job. Process and coalition
-IDs, raw command output and open paths stay local.
+On macOS, if the normal process-tree check finds no owner, a detached Claude
+Code or Codex process can still belong to a launchd timer whose launcher has
+stopped or is still running. The provider must mark the run as headless, and
+its live process chain must reach launchd without a controlling terminal.
+This rules out interactive sessions in a terminal server the job left running.
+For Codex a bounded `lsof` lookup lists open rollouts for the same user, and
+the daemon checks that the sole listed process has the transcript open for
+writing. Before remembering a detached Codex match to a running timer, the
+daemon makes one fresh bounded `lsof` lookup and confirms the same process is
+still the sole listed process and still has the transcript open for writing.
+For Claude Code the daemon verifies the unique session registration. Both the
+transcript and its earliest observed activity must start during that process.
+The process and the timer in the user's GUI domain must have the same launchd
+label and resource and jetsam coalition IDs. A running timer must report one PID
+matching the previously observed launcher, which the daemon confirms is still
+running with the same start time. The helper's live chain must exclude every
+running candidate launcher. For Codex, the matching running launcher also
+requires a complete open-file walk of its process tree.
+A bounded process lookup identifies one candidate job to check, and the daemon
+rechecks the process afterward. Unknown or changed evidence yields no detached
+match. This identifies the job, including one manually triggered, without
+determining why it ran. Process and coalition IDs, raw command output, and open
+paths stay local.
 
 On macOS, external-scheduler attribution may also inventory bounded user
 launchd definitions and the user's crontab. The daemon checks for added or removed
@@ -542,10 +551,22 @@ Future dates according to the Mac at read time, missing or invalid times
 and disabled labels also mask those names. A result can use a name only
 if the call and any inner tool that supplied it also qualify. A change to
 either time masks pending counts.
+
+When daily counts include tokens by type, Ottto can break down the start
+of a Codex context window into parts. These include instructions, tools,
+MCP server and skill listings, memory, hook output, a compaction summary
+and conversation kept after compaction. For each part, the upload includes
+the checked model ID, token charges by type, how many windows started with
+it, its size at the latest such start and the time of that start. With
+readable labels on, a part can include the checked name of a tool, MCP
+server or skill. With labels off, parts have no names. The text of each
+part stays on the Mac.
+
 With readable labels on or off, the daemon sends approved command names and
 replaces other command words with `other`. Measurements are counts of
 requests (including suspected repeats),
-windows, compactions, tokens, images, calls and their outcomes, first-call
+windows, compactions, tokens (including input by how it was charged, and output),
+images, calls and their outcomes, first-call
 request numbers, tool definition lengths and windows that loaded each tool.
 For Claude Code, the Mac estimates the size of visible text locally,
 without a network request, to divide a measured increase between parts. The measured total stays the same.
@@ -573,11 +594,13 @@ and skill text never leave the Mac. The context-footprint opt-outs (including
 
 When requested, a Codex footprint also identifies the registered config folder,
 reports whether its fallback list includes CLAUDE.md and gives the byte sizes
-of CLAUDE.md, CLAUDE.local.md and .claude/CLAUDE.md at the project root. This
-uses file metadata only. Missing files count as zero bytes. The group is
-omitted without a parsed configuration or complete measurements. Only with
-Readable labels on can it include the home-relative config folder and the
-verified account and workspace hashes.
+of CLAUDE.md, CLAUDE.local.md, .claude/CLAUDE.md, AGENTS.md and
+AGENTS.override.md at the project root. This uses file metadata only.
+Missing files count as zero bytes. The group requires a parsed configuration
+and all three CLAUDE file sizes. If either AGENTS file cannot be measured,
+only the two AGENTS sizes are omitted. Only with Readable labels on can it
+include the home-relative config folder and the verified account and
+workspace hashes.
 
 MCP inventory: while **Usage check from your Mac**, **MCP inventory harvesting**
 and Readable labels are on, the daemon starts each enabled stdio
@@ -859,6 +882,17 @@ setting, exclude the account signed in to Codex's default sign-in there, or
 create `~/Library/Application Support/Ottto/codex-daily-aggregates-disabled` to
 stop reads on this Mac.
 
+Claude plan limits: the daemon reads the access token of each Claude Code login
+it collects from, and sends it only to Anthropic, at `api.anthropic.com`. The
+usage request (`/api/oauth/usage`) reads that login's plan limits. The profile
+request (`/api/oauth/profile`) checks which account the token belongs to, and
+runs only when the local Claude files disagree about the account; the daemon
+keeps only one-way hashes of the account and organization ids from its answer.
+The token is never stored, logged or sent to Ottto, and an expired token is not
+sent. Turning off **Keep my Claude accounts signed in** stops the scheduled
+requests; **Refresh limits**, setup and account checks still make them. Details:
+[How Ottto sees your Claude accounts](claude-accounts.md).
+
 Claude Code runs started by the daemon: while **Keep my Claude accounts signed
 in** is on (it is on until you turn it off), when a Claude login's access token
 is within five minutes of expiring or has expired, the daemon runs
@@ -918,7 +952,28 @@ upload receipts all stay. Turning a source back on resumes from that kept state 
 continues forward: data uploaded before the source was turned off stays on the
 server, so nothing already sent is sent again. One exception: turning Claude off
 (or a grant that no longer names it) deletes the Claude Code memory inventory
-record at once.
+record at once. When another account starts on this Mac without its earlier
+history, the daily context composition upload sends that account only whole UTC
+days after the change. All-time totals of parts and files then cover at most the
+last 30 of those days, and no all-time tool list is sent; daily rows and sessions
+cover up to 92 of them. If the saved start of that account is later lost on this
+Mac, a folder this upload already looked at under it sends no daily context
+until the start can be read again or the account connects this Mac again; what
+it counted stays here. Each of these uploads first checks that this Mac's
+registration has not changed, and the account too while the session-day counter
+has a current account.
+The context footprint uploads follow the same day, read from the times the
+transcripts record: that account gets only folders Claude Code was used in, and
+Codex sessions started, on a whole UTC day after the change. A folder or session
+whose day is not known, or is later than the day the upload began on by this
+Mac's clock, is left out. Each of these uploads first checks that this Mac's
+registration has not changed, and the signed-in account too when this Mac can
+read the one it saved. The Claude Code memory inventory describes the memory
+folders as they are now, whatever day they were last used, with the repository a
+folder was last linked to when one is known. All of this rests on the start saved
+on this Mac when the account signed in: if that record is lost, the context
+footprint uploads treat the account as one that brought its history, and so does
+the daily context upload for a folder it had not yet looked at under the start.
 Pause in the Ottto app stops that source on this Mac before it saves the pause to
 your account, so a pause that cannot be saved still stops collection; Resume
 collects again only after your account saves it.

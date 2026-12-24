@@ -235,13 +235,14 @@ impl Page {
         corpus: &Corpus,
         accepted: Option<&mut crate::snapshots::claude_request_identity::AcceptedBuckets>,
     ) -> crate::snapshots::ClaudeUsageAuthorityDisposition {
-        self.enrich_with_budget(corpus, accepted, Default::default())
+        self.enrich_with_budget(corpus, accepted, Default::default(), false)
     }
     fn enrich_with_budget(
         &mut self,
         corpus: &Corpus,
         mut accepted: Option<&mut crate::snapshots::claude_request_identity::AcceptedBuckets>,
         wire_budget: crate::snapshots::claude_request_identity::WireBudget<'_>,
+        entrypoint_inherited_supported: bool,
     ) -> crate::snapshots::ClaudeUsageAuthorityDisposition {
         // The streamed-evidence arm: the same enrichment, keeping every root's
         // rows, first (taking the check so it does not recurse). It only
@@ -258,7 +259,12 @@ impl Page {
                     let mut accepted = accepted.as_deref().cloned();
                     seam.with(|on| on.set(true));
                     let reads = api_reads(|| {
-                        page.enrich_with_budget(corpus, accepted.as_mut(), wire_budget);
+                        page.enrich_with_budget(
+                            corpus,
+                            accepted.as_mut(),
+                            wire_budget,
+                            entrypoint_inherited_supported,
+                        );
                     });
                     seam.with(|on| on.set(false));
                     (page, accepted, reads)
@@ -297,10 +303,13 @@ impl Page {
             &disposition.mixed_uploads,
         );
         disposition.defer_sessions(deferred);
-        crate::snapshots::apply_upload_policy(
+        crate::upload_policy::apply_upload_policy_with_capabilities(
             SnapshotSource::ClaudeCode,
             &mut self.scan.snapshots,
             self.upload_policy,
+            false,
+            false,
+            entrypoint_inherited_supported,
         );
         let backfill = crate::backfill::load_backfill_state(&corpus.support);
         (_, self.cutoff_candidates) = apply_backfill_cutoff_with_claude_corrections(
@@ -1720,6 +1729,7 @@ fn e2_pipeline_twin_tool_merge_never_holds_a_fitting_body() {
                 max_item_bytes: own_bytes + (merged_bytes - own_bytes) / 2,
                 reservation: None,
             },
+            false,
         );
         assert!(
             page.disposition.request_owned_hold_reasons.is_empty(),
@@ -4767,6 +4777,7 @@ mod state_v2_money_tests {
     include!("state_v2_money_tests.rs");
 }
 
+mod e2_pipeline_advisor_twin_tests;
 mod evidence_chunk_tests;
 
 #[cfg(unix)]

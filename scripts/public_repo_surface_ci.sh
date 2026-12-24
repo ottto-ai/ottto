@@ -236,6 +236,16 @@ move_check() {
   fi
 }
 
+service_caps_check() {
+  local base
+  base="$(move_check_base)"
+  if [[ -z "$base" ]]; then
+    echo "public-surface-ci: no base commit; skipping scripts/check_service_caps.py"
+    return 0
+  fi
+  env PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_service_caps.py --base "$base"
+}
+
 # Whole-file module moves and their path-absolutizing prep changes: same base,
 # report always; a line starting with `File-move:` or `Absolutize:` in the pull
 # request description makes the matching mode blocking.
@@ -277,6 +287,9 @@ run_step P "test runtime test split" env PYTHONDONTWRITEBYTECODE=1 python3 scrip
 # A test that compiles only for macOS never runs on Ubuntu, so the queue's split
 # needs it in ci_macos_runtime_tests.txt. Catch a missing entry on the PR.
 run_step P "check macOS test selection" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci_rust_coverage.py check-macos-selection
+run_step P "test macOS queue decision and main workflow" \
+  env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_ci_mac_needed.py
+run_step P "test main macOS run state" bash scripts/test_mac_main_state.sh
 run_step P "test flaky test report" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_flaky_tests.py
 run_step P "test previous-release carry checks" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_previous_release_carry.py
 run_step P "test PR merge guard" bash scripts/test_pr_merge_when_mac_green.sh
@@ -285,6 +298,8 @@ run_step P "test move ledger check" env PYTHONDONTWRITEBYTECODE=1 python3 script
 run_step P "test test-ID map check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_test_id_map.py
 run_step P "test source layout check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_source_layout.py
 run_step P "test file move check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_file_moves.py
+run_step P "test service limit check" env PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_service_caps.py
+run_step P "check service limit disclosures" service_caps_check
 run_step P "check that a move-only change only moves items" move_check scripts/check_move_ledger.py
 run_step P "check that a file-move change only moves whole module files" file_move_check move File-move:
 run_step P "check that an absolutize change only makes super paths absolute" file_move_check absolutize Absolutize:

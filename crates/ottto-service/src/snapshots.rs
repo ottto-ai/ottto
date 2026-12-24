@@ -173,6 +173,8 @@ pub(crate) use compaction_events::{
 use compaction_events::{ClaudeCompactionTrigger, CodexCompactionSizes, CountedRequests};
 #[cfg(test)]
 mod codex_counting_v2_tests;
+#[cfg(test)]
+pub(crate) use codex_counting_v2_tests::codex_billed_item;
 use sources::codex::dictionary_slots as codex_dictionary_slots;
 mod codex_file_join;
 pub(crate) use codex_file_join::CODEX_JOIN_VALIDATION_FAILURES;
@@ -186,10 +188,14 @@ pub(crate) use codex_file_join::tests::{
 };
 #[cfg(test)]
 mod claude_usage_iterations_tests;
+pub(crate) use codex_usage_occurrence::item_reader::CodexCharged;
+pub(crate) use sources::claude::billed_line::claude_charged_line;
 mod codex_usage_occurrence;
 mod context_curve;
 mod session_start;
-pub(crate) use session_start::start_token_meter;
+pub(crate) use session_start::{
+    codex_full_tools, codex_metadata_tested, codex_system_digest, start_token_meter,
+};
 /// Tail state codecs: each source's head and pages in the state database.
 #[cfg(unix)]
 mod tail_source;
@@ -252,7 +258,8 @@ pub(crate) use sampled_scan::codex_cursor::{cursor_limit_for_test, with_test_lim
 pub(crate) use sampled_scan::codex_cursor::{CodexCursorPort, CodexCursorTicket};
 pub(crate) use sources::claude::response_records::ClaudeTranscriptUsageOccurrence;
 use sources::claude::response_records::{
-    ClaudeResolveFailure, ClaudeResponseBook, ClaudeResponseObservation, ClaudeSelectorTable,
+    claude_advisor_key, claude_advisor_selector, ClaudeAdvisorPart, ClaudeResolveFailure,
+    ClaudeResponseBook, ClaudeResponseObservation, ClaudeSelectorTable,
     CLAUDE_RECORDS_PER_FILE_ALARM,
 };
 #[cfg(test)]
@@ -1360,6 +1367,7 @@ fn usd_picos_string(value: u128) -> String {
 use sources::claude::line::claude_code_cache_creation_split;
 use sources::claude::line::{
     claude_code_delta_usage, claude_code_usage_dedup_key, claude_code_usage_root,
+    ClaudeAdvisorUsage,
 };
 
 fn usage_object_has_numeric_field(root: &Value, fields: &[&str]) -> bool {

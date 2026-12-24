@@ -626,6 +626,11 @@ The signing job runs only on the release host's per-run runner:
   guarantee.
 - The release source check fetches public `main` with the host's global and
   system Git config, credential helpers and prompts turned off.
+- It also needs two results on the exact release commit: the successful
+  merge-queue run (`ci-run`) and a passed macOS test run (`mac-run`). The macOS
+  result is the queue's own macOS job, or the `Mac tests on main` run after the
+  merge when the queue did not need a Mac. Read it before tagging:
+  `scripts/macos_release_source_check.sh mac-run <commit>`.
 - Host paths come from the runner's own environment, never from workflow
   variables (a step's environment is printed): `OTTTO_MACOS_APP_ROOT` (the app
   source), `OTTTO_STABLE_CANDIDATE_RC_EVIDENCE` (the redacted RC evidence file,

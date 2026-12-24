@@ -31,6 +31,36 @@ fn usage_view(text: &str) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
     usage(raw(text)).map(|u| (u.input, u.output, u.thinking))
 }
 
+#[test]
+fn cache_writes_follow_the_cost_reader_and_a_split_alone_is_no_prompt_size() {
+    let types = |text: &str| {
+        crate::snapshots::claude_charged_line(None, None, raw(text).value()?).map(|line| line.types)
+    };
+    // Cache read, write (1 hour), write (5 minutes), input. A flat total
+    // alone is the 5 minute kind; a stated split wins.
+    assert_eq!(
+        types(r#"{"input_tokens":3,"cache_read_input_tokens":10,"cache_creation_input_tokens":7}"#),
+        Some([10, 0, 7, 3])
+    );
+    assert_eq!(
+        types(
+            r#"{"input_tokens":3,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":5}}"#
+        ),
+        Some([0, 5, 2, 3])
+    );
+    assert_eq!(
+        types(r#"{"input_tokens":3,"cache_creation":{"ephemeral_1h_input_tokens":5}}"#),
+        Some([0, 5, 0, 3])
+    );
+    // Only a split and zero everywhere else, as where a session resumes.
+    let only = r#"{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":4055}}"#;
+    assert_eq!(usage_view(only), Some((None, Some(0), None)));
+    assert_eq!(
+        usage_view(r#"{"input_tokens":0}"#),
+        Some((Some(0), None, None))
+    );
+}
+
 /// Texts a `Value` parse refuses but a skipping read accepts.
 fn strict_only_failures(field: &str) -> Vec<String> {
     let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
