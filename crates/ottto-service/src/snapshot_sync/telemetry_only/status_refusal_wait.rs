@@ -6,17 +6,20 @@
 //! only: a restart sends at once, and the short ceiling lets a fix on the
 //! server reach this Mac without one.
 
-use super::{AgentStatusSnapshot, FailureClass, SnapshotSource};
+use super::{backend_agent_status_rows, AgentStatusSnapshot, FailureClass, SnapshotSource};
 use crate::snapshots::PerSource;
+use serde_json::Value;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// The wait after the first refusal: the ordinary delay after a failed pass.
 const FIRST_WAIT: Duration = Duration::from_secs(60);
 /// The longest wait. The pass that sends again is a regular one, at most six
-/// minutes after the wait ends, so the same content is sent at least every 30.
-const LONGEST_WAIT: Duration = Duration::from_secs(24 * 60);
+/// minutes after the wait ends. The rest of 30 minutes is for reading and
+/// sending.
+const LONGEST_WAIT: Duration = Duration::from_secs(20 * 60);
 
 static REFUSED: Mutex<PerSource<Option<RefusedStatus>>> =
     Mutex::new([const { None }; SnapshotSource::COUNT]);
@@ -30,49 +33,58 @@ struct RefusedStatus {
     until: Instant,
 }
 
-/// The rows as they would leave this Mac, without what moves on every read:
-/// numbers and the digits in text, so clocks, meters and counts. A row, list
-/// entry, field, word or login that comes or goes is a change.
-fn content(rows: &[AgentStatusSnapshot]) -> u64 {
-    fn visit(value: &serde_json::Value, hasher: &mut DefaultHasher) {
-        use serde_json::Value;
-        std::mem::discriminant(value).hash(hasher);
+/// The rows the server would get, and `binding`, the login they are sent with,
+/// without what moves on every read: times, meters, credit amounts, context
+/// counts and the numbers in a diagnostic's text. Anything else is a change.
+/// A new field that moves on every read ends the wait early, which only sends
+/// again with the next pass.
+pub(super) fn content(binding: impl Hash, rows: &[AgentStatusSnapshot]) -> u64 {
+    fn visit(name: &str, value: &Value, meters: bool, hasher: &mut DefaultHasher) {
         match value {
-            Value::Null | Value::Number(_) => {}
-            Value::Bool(value) => value.hash(hasher),
-            Value::String(text) => {
-                for letter in text.chars().filter(|letter| !letter.is_ascii_digit()) {
-                    letter.hash(hasher);
-                }
+            Value::Number(_) if meters => "meter".hash(hasher),
+            Value::String(text) if meters && text.parse::<f64>().is_ok() => "meter".hash(hasher),
+            Value::String(text) if OffsetDateTime::parse(text, &Rfc3339).is_ok() => {
+                "time".hash(hasher);
             }
+            Value::String(text) if name == "message" => text
+                .chars()
+                .filter(|letter| !letter.is_ascii_digit())
+                .for_each(|letter| letter.hash(hasher)),
             Value::Array(items) => {
-                items.len().hash(hasher);
-                items.iter().for_each(|item| visit(item, hasher));
+                ("list", items.len()).hash(hasher);
+                items
+                    .iter()
+                    .for_each(|item| visit(name, item, meters, hasher));
             }
             Value::Object(fields) => {
-                fields.len().hash(hasher);
+                ("fields", fields.len()).hash(hasher);
                 for (name, value) in fields {
+                    let meters = meters
+                        || matches!(
+                            name.as_str(),
+                            "quota_windows" | "credit_balances" | "context"
+                        );
                     name.hash(hasher);
-                    visit(value, hasher);
+                    visit(name, value, meters, hasher);
                 }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                value.to_string().hash(hasher);
             }
         }
     }
-    let rows = rows
-        .iter()
-        .cloned()
-        .map(AgentStatusSnapshot::redacted_for_backend)
-        .collect::<Vec<_>>();
+    let rows = serde_json::to_value(backend_agent_status_rows(rows)).unwrap_or_default();
     let mut hasher = DefaultHasher::new();
-    visit(&serde_json::to_value(rows).unwrap_or_default(), &mut hasher);
+    binding.hash(&mut hasher);
+    visit("", &rows, false, &mut hasher);
     hasher.finish()
 }
 
-/// Whether the server refused these rows and the wait still runs.
-pub(super) fn waits(source: SnapshotSource, rows: &[AgentStatusSnapshot]) -> bool {
+/// Whether the server refused this content and the wait still runs.
+pub(super) fn waits(source: SnapshotSource, content: u64) -> bool {
     let refused = REFUSED.lock().ok().and_then(|all| all[source.slot()]);
     refused.is_some_and(|refused| {
-        crate::scan_clock::now() < refused.until && refused.content == content(rows)
+        crate::scan_clock::now() < refused.until && refused.content == content
     })
 }
 
@@ -80,7 +92,7 @@ pub(super) fn waits(source: SnapshotSource, rows: &[AgentStatusSnapshot]) -> boo
 /// its length. The same refusal as the last one doubles it.
 pub(super) fn note_failure(
     source: SnapshotSource,
-    rows: &[AgentStatusSnapshot],
+    content: u64,
     class: FailureClass,
 ) -> Option<Duration> {
     if !class.refuses_content() {
@@ -96,7 +108,7 @@ pub(super) fn note_failure(
         .min(LONGEST_WAIT);
     *last = Some(RefusedStatus {
         class,
-        content: content(rows),
+        content,
         times,
         until: crate::scan_clock::now() + wait,
     });
@@ -136,9 +148,9 @@ mod tests {
         row
     }
 
-    /// [behaviour] The same refusal waits 1, 2, 4, 8, 16, then 24 minutes. New
-    /// clocks and meters are the same content; a new list entry is sent at
-    /// once. Another refusal or an accepted status starts over.
+    /// [behaviour] The same refusal waits 1, 2, 4, 8, 16, then 20 minutes, which
+    /// leaves the regular pass inside 30. Other content is sent at once. Another
+    /// refusal or an accepted status starts over.
     #[test]
     #[serial_test::serial(status_refusal_wait)]
     fn the_same_refused_content_waits_longer_up_to_the_ceiling() {
@@ -146,27 +158,80 @@ mod tests {
         let refused = FailureClass::for_test(422);
         note_accepted(source);
         let mut now = 0;
-        for minutes in [1, 2, 4, 8, 16, 24, 24, 24] {
-            let wait = with_clock(now, || note_failure(source, &[row(0, &["week"])], refused));
+        for minutes in [1, 2, 4, 8, 16, 20, 20, 20] {
+            let wait = with_clock(now, || note_failure(source, 1, refused));
             assert_eq!(wait, Some(Duration::from_secs(minutes * 60)));
             with_clock(now + minutes * 60 - 1, || {
-                assert!(waits(source, &[row(5, &["week"])]), "clocks and meters");
-                assert!(!waits(source, &[row(5, &["week", "day"])]), "a new entry");
-                assert!(!waits(source, &[row(5, &["day"])]), "another word");
+                assert!(waits(source, 1));
+                assert!(!waits(source, 2), "other content");
             });
             now += minutes * 60;
-            assert!(!with_clock(now, || waits(source, &[row(0, &["week"])])));
+            assert!(!with_clock(now, || waits(source, 1)));
         }
-        // The regular pass after the longest wait is within 30 minutes.
-        assert!(LONGEST_WAIT + Duration::from_secs(6 * 60) <= Duration::from_secs(30 * 60));
-
         let other = FailureClass::for_test(413);
-        let first = Some(FIRST_WAIT);
-        assert_eq!(note_failure(source, &[row(0, &["week"])], other), first);
+        assert_eq!(note_failure(source, 1, other), Some(FIRST_WAIT));
         note_accepted(source);
-        assert!(!waits(source, &[row(0, &["week"])]));
-        assert_eq!(note_failure(source, &[row(0, &["week"])], other), first);
+        assert!(!waits(source, 1));
+        assert_eq!(note_failure(source, 1, other), Some(FIRST_WAIT));
         note_accepted(source);
+    }
+
+    /// [behaviour] New times, meters and counts are the same content, and so is
+    /// a change in a row that never leaves this Mac. A new entry, word, model
+    /// name, setting or login, or another device binding, is not.
+    #[test]
+    fn only_what_moves_on_every_read_is_the_same_content() {
+        let first = row(0, &["week"]);
+        let same = content("binding", std::slice::from_ref(&first));
+        let mut withheld = first.clone();
+        withheld.source = ottto_protocol::SourceKind::ClaudeCode;
+        let mut account = super::super::super::tests::test_agent_account("account", "organization");
+        account.claude_quota_access_state =
+            Some(ottto_protocol::ClaudeQuotaAccessState::ReconnectRequired);
+        withheld.account = Some(account);
+        assert!(withheld.is_unproved_claude_degraded_identity());
+        for rows in [vec![row(5, &["week"])], vec![first.clone(), withheld]] {
+            assert_eq!(content("binding", &rows), same);
+        }
+
+        let changed = |change: &dyn Fn(&mut AgentStatusSnapshot)| {
+            let mut row = first.clone();
+            change(&mut row);
+            content("binding", &[row])
+        };
+        let model = |name: &str, compact: u64| {
+            changed(&|row| {
+                row.runtime_defaults = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "model": name, "auto_compact_tokens": compact,
+                    }))
+                    .expect("runtime defaults"),
+                );
+            })
+        };
+        let login = |email: &str| {
+            changed(&|row| {
+                let mut account =
+                    super::super::super::tests::test_agent_account("account", "organization");
+                account.email = Some(email.to_string());
+                row.account = Some(account);
+            })
+        };
+        let all = [
+            same,
+            content("another binding", std::slice::from_ref(&first)),
+            content("binding", &[row(0, &["week", "day"])]),
+            content("binding", &[row(0, &["day"])]),
+            model("model-1", 1),
+            model("model-2", 1),
+            model("model-2", 2),
+            login("user1@example.com"),
+            login("user2@example.com"),
+        ];
+        assert_eq!(
+            all.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            all.len()
+        );
     }
 
     /// [behaviour] Only a refusal of the content waits, and a round that only
@@ -176,11 +241,7 @@ mod tests {
     fn only_a_refusal_of_the_content_waits() {
         for status in [401, 403, 408, 409, 425, 429, 500, 503] {
             let class = FailureClass::for_test(status);
-            assert_eq!(
-                note_failure(SnapshotSource::Pi, &[], class),
-                None,
-                "{status}"
-            );
+            assert_eq!(note_failure(SnapshotSource::Pi, 1, class), None, "{status}");
         }
         let round = |failures| status_round_outcome(&Err(StatusUploadsFailed(failures).into()));
         let waiting = ("pi", StatusUploadFailure::SameContentRefused);

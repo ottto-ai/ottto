@@ -893,7 +893,9 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
             failures.push((source.api_slug(), StatusUploadFailure::UploadBackoff));
             continue;
         }
-        if status_refusal_wait::waits(source, &source_snapshots) {
+        let binding = client.relay_auth_binding(&device, &device_secret, source);
+        let content = status_refusal_wait::content((binding, &machine_id), &source_snapshots);
+        if status_refusal_wait::waits(source, content) {
             failures.push((source.api_slug(), StatusUploadFailure::SameContentRefused));
             continue;
         }
@@ -920,9 +922,7 @@ pub fn upload_agent_status_snapshots(snapshots: &[AgentStatusSnapshot]) -> Resul
             Err(error) => {
                 transport_cycle.note_error(&error);
                 let class = FailureClass::of(&error);
-                if let Some(wait) =
-                    status_refusal_wait::note_failure(source, &source_snapshots, class)
-                {
+                if let Some(wait) = status_refusal_wait::note_failure(source, content, class) {
                     eprintln!(
                         "agent status upload waits after a refusal: {}: wait_secs={}",
                         source.api_slug(),
