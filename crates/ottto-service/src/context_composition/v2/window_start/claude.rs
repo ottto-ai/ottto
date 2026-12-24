@@ -309,17 +309,9 @@ fn later<'a>(ctx: &LineCtx<'a>) -> LineCtx<'a> {
     }
 }
 
-/// The texts of a message's content: a string, or its text blocks.
-fn texts(content: &Value) -> Vec<&str> {
-    match content {
-        Value::String(text) => vec![text.as_str()],
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-            .collect(),
-        _ => Vec::new(),
-    }
+/// Whether a user record's own text can stand behind reminders.
+fn is_message(part: Part) -> bool {
+    matches!(part, Part::ByYou | Part::ByAgent | Part::BackgroundReports)
 }
 
 impl Starts {
@@ -474,7 +466,14 @@ impl Waiting {
                 Verdict::Skip(_) => return,
             }
         };
-        for text in texts(&value["message"]["content"]) {
+        for text in kinds::message_texts(&value["message"]["content"]) {
+            // The same reminder can stand in front of messages of two parts.
+            let seen = match (seen, kinds::split_reminders(text)) {
+                (Seen::Typed(part), (front, "")) if is_message(part) && !front.is_empty() => {
+                    Seen::Typed(Part::Reminders)
+                }
+                _ => seen,
+            };
             self.seen(text, seen);
         }
     }
@@ -499,7 +498,7 @@ impl Waiting {
         let rendered = line.rendered.value().unwrap_or_default();
         for message in rendered.as_array().into_iter().flatten() {
             let content = message.get("content").unwrap_or(message);
-            for text in texts(content) {
+            for text in kinds::message_texts(content) {
                 self.seen(text, seen);
             }
         }
@@ -816,6 +815,11 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         match self.waiting.texts.get(&key(text.trim())).copied() {
             Some(Seen::Unsure) => None,
             Some(Seen::Summary) => self.weigh(SUMMARY, text),
+            Some(Seen::Typed(part)) if is_message(part) => {
+                let (reminders, rest) = kinds::split_reminders(text);
+                self.weigh(SYSTEM, reminders)?;
+                self.weigh(self.part_key(part), rest)
+            }
             Some(Seen::Typed(part) | Seen::Rendered(part, None)) => {
                 self.weigh(self.part_key(part), text)
             }
