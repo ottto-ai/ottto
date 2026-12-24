@@ -891,17 +891,20 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         let labels = |name: &str| labels && logged.contains(name);
         // The client lists a row for most names, not for all, so a row goes
         // by the name it carries, never by the name at its position.
-        let added: BTreeMap<&str, &str> = strs(fields, "addedLines")
+        let added: BTreeMap<&str, (&str, bool)> = strs(fields, "addedLines")
             .into_iter()
-            .filter_map(|line| Some((line.trim_end(), carried(&logged, line)?)))
+            .filter_map(|line| Some((line.trim(), carried(&logged, line)?)))
             .collect();
         let built_in = strs(fields, "builtInTypes");
         let mut end = 0;
         let mut ends = Vec::new();
         for line in text.split_inclusive('\n') {
             end += line.len();
-            let row = line.trim_end();
+            let row = line.trim();
             let named = added.get(row).copied();
+            let sure = named.is_none_or(|(_, only)| only);
+            let named = named.map(|(name, _)| name);
+            let labels = |name: &str| sure && labels(name);
             let key = match att {
                 Att::Listed => named
                     .or_else(|| identifier(row).then_some(row))
@@ -1047,28 +1050,30 @@ fn find_block(text: &str, block: &str) -> Option<usize> {
     }
 }
 
-/// The logged name a listed row carries: the whole row, or what stands
-/// before a colon that ends the row or has a space after it. A name may hold
-/// a colon itself. A row that fits two names comes back as it is, which no
-/// name equals, so it keeps its size and goes without a name.
-fn carried<'v>(logged: &BTreeSet<&'v str>, line: &'v str) -> Option<&'v str> {
-    let row = line.strip_prefix("- ").unwrap_or(line).trim();
-    if let Some(name) = logged.get(row) {
-        return Some(*name);
+/// The logged name a listed row carries, and whether it is the only one the
+/// row fits: the whole row, or what stands before a colon that ends the row
+/// or has a space after it. A name may hold a colon itself. Of several names
+/// the shortest gives the row its group, and the row goes without a name.
+fn carried<'v>(logged: &BTreeSet<&'v str>, line: &str) -> Option<(&'v str, bool)> {
+    let row = line.trim();
+    let row = row.strip_prefix("- ").unwrap_or(row).trim_start();
+    if let Some(name) = logged.get(row).copied() {
+        return Some((name, true));
     }
     let mut names = row
         .match_indices(':')
         .filter(|(at, _)| matches!(row.as_bytes().get(at + 1), None | Some(b' ')))
-        .filter_map(|(at, _)| logged.get(&row[..at]));
+        .filter_map(|(at, _)| logged.get(&row[..at]).copied());
     let name = names.next()?;
-    Some(if names.next().is_some() { row } else { *name })
+    Some((name, names.next().is_none()))
 }
 
 /// A file sent quoted: each of its lines behind `> `, an empty one as a
 /// bare `>`. The longest run of rows that follows the file from its first
 /// line with text, as byte ends in `text`, which starts at a row. A file that
 /// was cut short keeps the lines that were sent. A part of a file needs two
-/// lines with text, so one quoted heading is not taken for the file. The
+/// lines with text, so one quoted heading is not taken for the file. Blank
+/// lines around the file are not part of it. The
 /// search is Knuth-Morris-Pratt over lines: each row is read once.
 fn quoted_run(text: &str, content: &str) -> Option<(usize, usize)> {
     let blank = |line: &&str| line.trim().is_empty();
