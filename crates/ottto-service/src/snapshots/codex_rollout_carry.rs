@@ -154,6 +154,40 @@ impl ScanIndex {
         )
     }
 
+    /// `from` is a joined compressed file that `path` would continue: a move
+    /// keeps the file's name.
+    fn joined_file_of_name(&self, from: &str, path: &Path) -> bool {
+        let old = Path::new(from);
+        codex_archive_path(old)
+            && old.file_name() == path.file_name()
+            && self
+                .files
+                .get(from)
+                .is_some_and(|entry| entry.codex_joined_member_set.is_some())
+    }
+
+    /// The same file on disk as the accepted one saved under `from`: inode,
+    /// birth, size and mtime, on the volume that holds its old folder now (a
+    /// saved device number does not survive a reboot). Like the ordinary
+    /// unchanged check, it cannot see a rewrite that restores the mtime.
+    fn same_accepted_object(
+        &self,
+        from: &str,
+        old_root: &Path,
+        head: &state_v2::TailHead,
+        metadata: &fs::Metadata,
+    ) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        physical_matches(head, metadata)
+            && self.files.get(from).is_some_and(|entry| {
+                entry.opened_birth_nanos != 0
+                    && entry.same_listing_stamp_as(metadata)
+                    && !entry.codex_recovery_is_pending()
+                    && codex_index_file_body_accepted(self, from, entry)
+            })
+            && fs::metadata(old_root).is_ok_and(|root| root.dev() == metadata.dev())
+    }
+
     /// One pass after both discovery routes, before selection and absence.
     /// Only unindexed paths naming an existing owner need a physical probe.
     pub(super) fn prepare_codex_carries(
@@ -167,6 +201,7 @@ impl ScanIndex {
             let Some(walk) = self.traversal.as_ref() else {
                 return Default::default();
             };
+            let index = &*self;
             let mut predecessors = BTreeMap::<String, Vec<(String, PathBuf)>>::new();
             for (from, entry) in &self.files {
                 if let Some(owner) = sources::codex::counting::version::proven_owner(entry) {
@@ -192,14 +227,22 @@ impl ScanIndex {
                     }
                     let root = walk.owning_scan_root(path)?;
                     let home = &codex_file_join::member_home(root);
+                    // A revert file names its rollout after the session, so
+                    // only a joined predecessor is looked up by the session.
+                    let revert = codex_file_join::filename_owner(path)
+                        .filter(|(_, revert)| *revert)
+                        .map(|(session, _)| (session, true));
                     let possible = codex_session_id_candidates_from_path(path)
                         .into_iter()
-                        .flat_map(|session| {
+                        .map(|session| (session, false))
+                        .chain(revert)
+                        .flat_map(|(session, joined_only)| {
                             let owner = codex_protected_owner(&session);
                             predecessors.get(&owner).into_iter().flatten().filter_map(
                                 move |(from, old_root)| {
                                     let old = Path::new(from);
-                                    (codex_file_join::member_home(old_root) == *home
+                                    ((!joined_only || index.joined_file_of_name(from, path))
+                                        && codex_file_join::member_home(old_root) == *home
                                         && (absent(old)
                                             || codex_file_join::shadowed_compressed_path(
                                                 old,
@@ -234,10 +277,19 @@ impl ScanIndex {
                 .iter()
                 .map(|(_, _, owner)| owner.clone())
                 .collect::<BTreeSet<_>>();
-            if self
-                .carry_codex_rollout_with_cache(&route, &candidate, possible, sampling)
-                .is_err()
-            {
+            let joined = possible
+                .iter()
+                .any(|(from, _, _)| self.joined_file_of_name(from, &candidate.path));
+            let carried =
+                self.carry_codex_rollout_with_cache(&route, &candidate, possible, sampling);
+            if joined && !matches!(carried, Ok(true)) {
+                tail_source::counters::bump(
+                    SnapshotSource::Codex,
+                    "codex_joined_session",
+                    "move_not_carried",
+                );
+            }
+            if carried.is_err() {
                 deferred.insert(local_index_key(&candidate.path));
                 // The predecessor's proven owner is the only publication scope
                 // this failed carry can constrain. Unknown headers stay wildcard.
@@ -310,32 +362,39 @@ impl ScanIndex {
                     continue;
                 }
             }
+            // A moved file of a settled fold has no reduction to rebind. Its
+            // saved entry moves on proof of the same object, never on a name.
+            let fold = head.metadata_only && self.joined_file_of_name(&from, &candidate.path);
+            if fold
+                && (codex_file_join::settled_fold(self, &from).is_none()
+                    || !self.same_accepted_object(&from, &old_root, &head, &metadata))
+            {
+                continue;
+            }
             let job = tail_source::job_for_carry(&head, &metadata, compression);
             // A settled metadata-only head can prove job custody by file
             // identity. Outstanding revisions keep the existing owner hold.
             let contents = match job {
-                Some(job)
-                    if head.metadata_only
-                        && !compression
-                        && !head.table.contains_key(&state_v2::Collection::Revisions) =>
+                job if fold
+                    || !head.metadata_only
+                        && (compression || physical_matches(&head, &metadata)) =>
                 {
-                    state_v2::CarryContents::Job(job)
-                }
-                job if !head.metadata_only
-                    && (compression || physical_matches(&head, &metadata)) =>
-                {
-                    ensure!(
-                        tail_source::certified_certificate(&head.body).is_ok(),
-                        "codex_carry_certificate"
-                    );
-                    let rebound = tail_source::carry_codex_head(
-                        index_path,
-                        &old_root,
-                        old_path,
-                        &candidate.scan_root,
-                        &candidate.path,
-                        &head.body,
-                    )?;
+                    let rebound = if fold {
+                        Vec::new()
+                    } else {
+                        ensure!(
+                            tail_source::certified_certificate(&head.body).is_ok(),
+                            "codex_carry_certificate"
+                        );
+                        tail_source::carry_codex_head(
+                            index_path,
+                            &old_root,
+                            old_path,
+                            &candidate.scan_root,
+                            &candidate.path,
+                            &head.body,
+                        )?
+                    };
                     state_v2::CarryContents::File {
                         head: rebound,
                         inventory: state_v2::InventoryFacts {
@@ -354,6 +413,13 @@ impl ScanIndex {
                         },
                         job,
                     }
+                }
+                Some(job)
+                    if head.metadata_only
+                        && !compression
+                        && !head.table.contains_key(&state_v2::Collection::Revisions) =>
+                {
+                    state_v2::CarryContents::Job(job)
                 }
                 _ if compression || physical_matches(&head, &metadata) => {
                     // A partial census can revisit the predecessor before its

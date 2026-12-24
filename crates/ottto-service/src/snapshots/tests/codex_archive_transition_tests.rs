@@ -3454,3 +3454,5 @@ fn continuation_preserves_dispatch_across_narrowing() {
         assert!(acc.t3_dispatch(&c.path(MAIN), frozen).is_some());
     });
 }
+
+include!("codex_summed_session_change_tests.rs");

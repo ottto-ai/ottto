@@ -35,7 +35,8 @@ pub(in crate::snapshots) fn new_group_parser(
     Ok(Box::new(parser))
 }
 
-fn filename_owner(path: &Path) -> Option<(String, bool)> {
+/// The session a rollout name binds to, and whether it names a revert file.
+pub(in crate::snapshots) fn filename_owner(path: &Path) -> Option<(String, bool)> {
     use crate::snapshots::scan::source_session_id::codex_identity_is_uuid_shaped as uuid;
     codex_session_id_candidates_from_path(path)
         .into_iter()
@@ -228,7 +229,7 @@ pub(in crate::snapshots) enum Boot {
     /// Every member is unchanged and joined under this exact member set.
     Unchanged,
     Strict,
-    /// A header-derived refusal: terminal debt, decided at no replay cost.
+    /// A refusal from headers or saved facts: terminal debt, at no replay cost.
     Refused(JoinRefusal),
     Ready,
 }
@@ -346,6 +347,37 @@ impl GroupBoot {
         )
     }
 
+    /// Every file of the settled fold is still here and accepted, and one has
+    /// another listing stamp or the session has a file the fold never read.
+    /// The stamp alone cannot tell a touch from new usage, so both count.
+    /// Anything less certain stays strict.
+    fn changed_after_sent(&self, index: &ScanIndex) -> bool {
+        let keys = self.group.members.iter().map(|m| local_index_key(&m.path));
+        let Some(fold) = keys.clone().find_map(|key| settled_fold(index, &key)) else {
+            return false;
+        };
+        let (mut known, mut changed) = (0, false);
+        for key in keys {
+            let stat = match fs::symlink_metadata(&key) {
+                Ok(stat) if stat.is_file() => stat,
+                _ => return false,
+            };
+            changed |= match index.files.get(&key) {
+                None => true,
+                Some(entry)
+                    if fold.contains(&key)
+                        && !entry.codex_recovery_is_pending()
+                        && codex_index_file_body_accepted(index, &key, entry) =>
+                {
+                    known += 1;
+                    !entry.same_listing_stamp_as(&stat)
+                }
+                Some(_) => return false,
+            };
+        }
+        changed && known == fold.len()
+    }
+
     pub(in crate::snapshots) fn step_with_cache(
         &mut self,
         launch_events: Option<&crate::launch_events::LaunchEventInventory>,
@@ -406,8 +438,9 @@ impl GroupBoot {
             }
         }
         // A settled independent fold has no durable admitted-key ledger.
-        // A changed member stays owed rather than rereading sealed accepted
-        // history or publishing a survivor-only replacement.
+        // A changed member is disclosed rather than rereading sealed accepted
+        // history or publishing a survivor-only replacement; an unproven
+        // change stays strict.
         if self.independent
             && !self.group.members.iter().any(|member| {
                 sources::codex::counting::version::proven_legacy(
@@ -423,7 +456,11 @@ impl GroupBoot {
                 })
             })
         {
-            return Boot::Strict;
+            return if self.changed_after_sent(index) {
+                Boot::Refused(JoinRefusal::ChangedAfterSent)
+            } else {
+                Boot::Strict
+            };
         }
         // Settled contributions have no durable occurrence proof for a later
         // tail. The first independent offer must wait for sealed members.
