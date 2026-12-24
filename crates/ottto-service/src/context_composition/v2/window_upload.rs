@@ -2244,6 +2244,9 @@ fn admit<T>(
     Some(post(target))
 }
 
+/// Whether this pass is reading the file with that key.
+type Busy<'a> = &'a dyn Fn(&str) -> bool;
+
 enum PrepareError {
     Stop,
     Save { settling: bool },
@@ -2263,7 +2266,7 @@ impl Sender<'_> {
         run: &Run,
         source: Source,
         id: &str,
-        (index, busy, fallback): (&Index, &dyn Fn(&str) -> bool, bool),
+        (index, busy, fallback): (&Index, Busy<'_>, bool),
         handed: &mut super::scope::Handed,
         stats: &mut SourceStats,
     ) -> Result<(Delivery, Replay), PrepareError> {
@@ -2533,7 +2536,7 @@ pub(super) fn send(
     run: &Run,
     source: Source,
     index: &mut Index,
-    busy: &dyn Fn(&str) -> bool,
+    busy: Busy<'_>,
     target: &mut UploadTarget,
     handed: &mut super::scope::Handed,
     stats: &mut SourceStats,
