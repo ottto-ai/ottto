@@ -359,6 +359,118 @@ fn split_payload() -> Value {
     json!({"results": days})
 }
 
+/// [regress] A pause before admission, during the provider read or after
+/// one batch stops the whole tick without clearing consent or earning proof.
+#[test]
+#[serial_test::serial]
+fn pause_stops_due_logins_until_resume() {
+    use super::all_logins::{slot_login, ScopedReader, SECOND_WORKSPACE};
+    use crate::snapshot_sync::{
+        disable_snapshot_source, reconnect_snapshot_source, resume_reconnected_sources,
+    };
+
+    struct Pausing<'a> {
+        root: &'a Path,
+        pause_at: Cell<Option<&'static str>>,
+        reader: StaticReader,
+        transport: RecordingTransport,
+    }
+
+    impl ProviderDailyUsageReader for Pausing<'_> {
+        fn fetch_window(
+            &self,
+            credential: &CodexCredential,
+            start: &str,
+            end: &str,
+        ) -> Result<Value, ProviderReadError> {
+            if self.pause_at.get() == Some("read") {
+                disable_snapshot_source(self.root, Codex).unwrap();
+            }
+            self.reader.fetch_window(credential, start, end)
+        }
+    }
+
+    impl DailyReferenceTransport for Pausing<'_> {
+        fn is_configured(&self) -> bool {
+            true
+        }
+        fn source_on(&self) -> bool {
+            let device = LocalDeviceBinding {
+                device_id: INSTALLATION_ID.into(),
+                machine_id: None,
+                sources: vec![SOURCE.into()],
+            };
+            snapshot_source_on(&device, self.root, Codex)
+        }
+        fn send_batch(&self, batch: &Value) -> Result<Value, UploadError> {
+            let ack = self.transport.send_batch(batch)?;
+            if self.pause_at.get() == Some("batch") {
+                disable_snapshot_source(self.root, Codex).unwrap();
+            }
+            Ok(ack)
+        }
+    }
+
+    for (pause, reads, sends) in [("admission", 0, 0), ("read", 1, 0), ("batch", 1, 1)] {
+        let collector = collector("pause-logins");
+        enabled(&collector);
+        let root = collector.sentinel.parent().unwrap();
+        let discovery = discovered(&collector, vec![login(), slot_login(SECOND_WORKSPACE)]);
+        let tick =
+            |reader: &dyn ProviderDailyUsageReader, transport: &dyn DailyReferenceTransport, at| {
+                collector.run_tick(&runtime(), &discovery, reader, transport, &|| at)
+            };
+        tick(
+            &ScopedReader::distinct(),
+            &RecordingTransport::default(),
+            now(),
+        );
+        let grant = collector.grants().load().unwrap().unwrap();
+        let before = collector.state.load_file();
+        let ids = &before.discovery.as_ref().unwrap().accounts;
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| before.entries[id].proof.is_some()));
+        if pause == "admission" {
+            disable_snapshot_source(root, Codex).unwrap();
+        }
+        let io = Pausing {
+            root,
+            pause_at: Cell::new(Some(pause)),
+            reader: StaticReader::new(split_payload()),
+            transport: RecordingTransport::default(),
+        };
+        let due = now() + TimeDuration::hours(7);
+        let cycle = tick(&io, &io, due);
+        assert_eq!(cycle.outcome, CycleOutcome::Noop);
+        assert!(cycle.diagnostics.is_empty());
+        assert_eq!(cycle.accounts.len(), 1);
+        assert_eq!(
+            (io.reader.calls.get(), io.transport.batches.borrow().len()),
+            (reads, sends)
+        );
+        assert_eq!(collector.grants().load().unwrap().as_ref(), Some(&grant));
+        let first = cycle.accounts[0].ordinal - 1;
+        let mut expected = before.clone();
+        if reads == 1 {
+            let admitted = expected.entries.get_mut(&ids[first]).unwrap();
+            admitted.last_fetch_epoch_seconds = unix_seconds(due);
+            admitted.proof = None;
+        }
+        assert_eq!(collector.state.load_file(), expected);
+
+        reconnect_snapshot_source(root, Codex).unwrap();
+        resume_reconnected_sources(root);
+        io.pause_at.set(None);
+        let resumed = ScopedReader::distinct();
+        assert_eq!(
+            tick(&resumed, &io, due + TimeDuration::hours(7)).outcome,
+            CycleOutcome::Uploaded
+        );
+        assert_eq!(resumed.calls.borrow().len(), 2);
+        assert_eq!(io.transport.batches.borrow().len(), sends + 2);
+    }
+}
+
 pub(super) fn set_disclosure(collector: &Collector, disclosure: &str) {
     let mut persisted: Value =
         serde_json::from_slice(&fs::read(collector.grants().path()).expect("read")).expect("json");
