@@ -2129,7 +2129,7 @@ fn test_dir(name: &str) -> PathBuf {
     crate::test_scratch::unique_path(&format!("ottto-{name}"))
 }
 
-fn test_agent_status(source: SourceKind) -> AgentStatusSnapshot {
+pub(super) fn test_agent_status(source: SourceKind) -> AgentStatusSnapshot {
     AgentStatusSnapshot {
         source,
         status: AgentStatusState::Available,
