@@ -411,3 +411,173 @@ fn the_merged_mcp_name_passes_the_server_snapshot_grammar() {
         .expect("server and tool segments");
     assert!(!server.is_empty() && !tool.is_empty());
 }
+
+const OFF: SnapshotUploadPolicy = SnapshotUploadPolicy {
+    session_attribution_enabled: true,
+    ..SnapshotUploadPolicy::MOST_PRIVATE
+};
+const ON: SnapshotUploadPolicy = SnapshotUploadPolicy {
+    session_titles_enabled: true,
+    workspace_labels_enabled: true,
+    ..OFF
+};
+
+/// `rows` in both lists of a session, after the upload filter.
+fn sent_tools(rows: &[(&str, u64)], policy: SnapshotUploadPolicy) -> Vec<(String, u64)> {
+    let rows: Vec<_> = rows.iter().map(|(name, n)| count(name, *n)).collect();
+    let mut item = seeded();
+    item.activity_summary.as_mut().unwrap().tool_counts = rows.clone();
+    item.tool_usage = Some(rows);
+    let mut items = vec![item];
+    apply_upload_policy(SnapshotSource::Codex, &mut items, policy);
+    let summary = items[0].activity_summary.as_ref().unwrap();
+    assert_eq!(items[0].tool_usage.as_ref(), Some(&summary.tool_counts));
+    let sent = wire(&items[0], policy);
+    let mut again = items.clone();
+    apply_upload_policy(SnapshotSource::Codex, &mut again, policy);
+    assert_eq!(
+        wire(&again[0], policy),
+        sent,
+        "a second pass changes nothing"
+    );
+    summary
+        .tool_counts
+        .iter()
+        .map(|row| (row.name.clone(), row.count))
+        .collect()
+}
+
+#[test]
+fn names_off_sends_only_listed_tool_names() {
+    let rows = [
+        ("exec_command", 9),
+        ("SENTINEL_custom", 4),
+        // How a Codex code cell calls an MCP tool and the listed `web.run`.
+        ("SENTINEL_server__SENTINEL_tool", 3),
+        ("web__run", 2),
+        ("mcp__SENTINEL_server__a", 2),
+        ("tools.mcp__SENTINEL_server__b", 1),
+        // Never a prefix, a suffix or another case of a listed name.
+        ("Bash.SENTINEL", 1),
+        ("bash__SENTINEL", 1),
+        ("BASH", 1),
+    ];
+    let expected = [
+        ("other", 10),
+        ("exec_command", 9),
+        (HIDDEN_MCP_NAME, 3),
+        ("web__run", 2),
+    ];
+    let expected: Vec<_> = expected.map(|(name, n)| (name.to_string(), n)).into();
+    assert_eq!(sent_tools(&rows, OFF), expected);
+    // Either label setting alone is not enough to send a name.
+    for policy in every_policy().filter(|policy| !policy.names()) {
+        assert_eq!(sent_tools(&rows, policy), expected, "{policy:?}");
+    }
+    let unchanged: Vec<_> = rows.map(|(name, n)| (name.to_string(), n)).into();
+    assert_eq!(sent_tools(&rows, ON), unchanged);
+}
+
+#[test]
+fn names_off_keeps_every_listed_tool_name() {
+    let listed: Vec<_> = crate::upload_policy::WINDOW_BUILTINS
+        .split_ascii_whitespace()
+        .map(|name| (name, 1))
+        .collect();
+    assert!(listed.len() > 100);
+    let expected: Vec<_> = listed
+        .iter()
+        .map(|(name, n)| (name.to_string(), *n))
+        .collect();
+    assert_eq!(sent_tools(&listed, OFF), expected);
+}
+
+/// From the transcript to the wire: what a Codex session's calls may say.
+#[test]
+fn a_codex_transcript_sends_no_tool_name_the_user_chose() {
+    let dir = crate::test_scratch::ScratchDir::new("codex-labels-off-tools");
+    let path = dir.join("session.jsonl");
+    let call = |second: u32, kind: &str, name: &str, input: &str| {
+        let field = if kind == "function_call" {
+            "arguments"
+        } else {
+            "input"
+        };
+        json!({"timestamp": format!("2026-08-02T06:00:{second:02}Z"), "type": "response_item",
+            "payload": {"type": kind, "name": name, "call_id": format!("call-{second}"), field: input}})
+    };
+    let lines = [
+        json!({"timestamp":"2026-08-02T06:00:00Z","type":"session_meta","payload":{"id":"labels-off-tools"}}),
+        call(1, "function_call", "SENTINEL_custom", "{}"),
+        call(2, "function_call", "exec_command", "{\"cmd\":\"ls\"}"),
+        call(
+            3,
+            "custom_tool_call",
+            "exec",
+            "await tools.SENTINEL_server__SENTINEL_tool({}); await tools.web__run({}); \
+             my_tools.SENTINEL_word(1)",
+        ),
+        json!({"timestamp":"2026-08-02T06:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2,"request_count":1},"model":"gpt-5.6"}}}),
+    ];
+    let text: Vec<_> = lines.iter().map(ToString::to_string).collect();
+    std::fs::write(&path, text.join("\n")).unwrap();
+    let mut items =
+        parse_codex_jsonl_file(&path, "2026-08-02T06:02:00Z", "fp".to_string()).unwrap();
+    let before = items[0].activity_summary.clone().unwrap();
+    assert!(
+        wire(&items[0], ON).contains("SENTINEL"),
+        "the names are read"
+    );
+
+    apply_upload_policy(SnapshotSource::Codex, &mut items, OFF);
+    assert!(!wire(&items[0], OFF).contains("SENTINEL"));
+    assert_eq!(
+        items[0].tool_usage,
+        Some(vec![
+            usage("other", 3),
+            usage("exec_command", 1),
+            usage("web__run", 1)
+        ])
+    );
+    let after = items[0].activity_summary.as_ref().unwrap();
+    assert_eq!(after.tool_calls, before.tool_calls);
+    assert_eq!(after.mcp_calls, before.mcp_calls);
+    assert_eq!(after.shell_commands, before.shell_commands);
+}
+
+#[test]
+fn names_off_sends_only_listed_tool_names_for_opening_files() {
+    let file = |tool: &str| session_start::SnapshotOpeningFile {
+        request: 2,
+        tool: tool.to_string(),
+        path_hash: Some("hash".to_string()),
+        ..Default::default()
+    };
+    let kept = [
+        "Read",
+        "exec",
+        "mcp",
+        "unknown",
+        "nested_memory",
+        "hook_additional_context",
+    ];
+    for (policy, custom) in [(OFF, "other"), (ON, "SENTINEL_custom")] {
+        let mut item = seeded();
+        let start = item.session_start.as_mut().unwrap();
+        start.policy_applied = true;
+        start.opening_request_count = Some(1);
+        start.opening_files = kept
+            .iter()
+            .chain(&["SENTINEL_custom"])
+            .map(|tool| file(tool))
+            .collect();
+        let mut items = vec![item];
+        apply_upload_policy(SnapshotSource::Codex, &mut items, policy);
+        let sent = &items[0].session_start.as_ref().unwrap().opening_files;
+        let sent: Vec<_> = sent.iter().map(|file| file.tool.as_str()).collect();
+        assert_eq!(
+            sent,
+            kept.iter().copied().chain([custom]).collect::<Vec<_>>()
+        );
+    }
+}
