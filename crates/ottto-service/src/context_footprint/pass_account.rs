@@ -4,8 +4,10 @@
 //! not per account. When another account starts on this Mac without its
 //! earlier history, the pass leaves out what was used before that account's
 //! first whole day, and it sends nothing once the signed-in account or the
-//! device is no longer the one it began with. Nothing kept on the Mac changes.
+//! device is no longer the one it began with, or the app is paused. Nothing
+//! kept on the Mac changes.
 
+use crate::snapshots::SnapshotSource;
 use ottto_core::LocalDeviceBinding;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -104,11 +106,14 @@ impl PassAccount {
     }
 
     /// Read right before each send: the device file and the account file
-    /// still say what the pass began with, and no identity change (logout,
-    /// registration, claim) is in progress. Once false, false for the rest
-    /// of the pass.
-    pub(crate) fn still_signed_in(&self) -> bool {
-        self.still_signed_in_and(|| true)
+    /// still say what the pass began with, `source` is not paused, and no
+    /// identity change (logout, registration, claim) is in progress. Once
+    /// false, false for the rest of the pass; what it did not send waits for
+    /// the next one.
+    pub(crate) fn may_send(&self, support_dir: &Path, source: SnapshotSource) -> bool {
+        self.still_signed_in_and(|| {
+            crate::snapshot_sync::snapshot_source_on(&self.device, support_dir, source)
+        })
     }
 
     /// `items` one by one, until `deadline` or until a check of this pass has
@@ -128,8 +133,8 @@ impl PassAccount {
         items.into_iter().take_while(move |_| goes_on())
     }
 
-    /// As [`Self::still_signed_in`], with the caller's own `reads` made before
-    /// the identity reservation is read.
+    /// The account and device part of [`Self::may_send`], with the caller's
+    /// own `reads` made before the identity reservation is read.
     pub(crate) fn still_signed_in_and(&self, reads: impl FnOnce() -> bool) -> bool {
         let still = !self.left.load(Ordering::Acquire)
             && super::memory_inventory_admitted_after(|| {

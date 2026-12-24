@@ -491,7 +491,7 @@ fn claude_send(
             during();
             Ok("synthetic-relay".to_string())
         },
-        &|| account.still_signed_in(),
+        &|| account.may_send(support, SnapshotSource::ClaudeCode),
         support,
         "synthetic-destination",
         request,
@@ -511,7 +511,7 @@ fn codex_send(
     during();
     request.agent_source = "codex".to_string();
     crate::codex_prelude_footprint::upload_checked(
-        &|| account.still_signed_in(),
+        &|| account.may_send(support, SnapshotSource::Codex),
         client,
         "synthetic-relay",
         support,
@@ -520,6 +520,85 @@ fn codex_send(
         RULES,
         Some(1),
     )
+}
+
+/// [regress] A pass read the pause only when it began, so it kept sending for
+/// minutes after its app was paused. Each upload now reads it right before it
+/// goes out: the rest of the pass sends and records nothing, and the pass
+/// after Resume sends the folder that was held.
+#[test]
+#[serial_test::serial]
+fn a_pause_during_a_pass_holds_its_uploads_until_resume() {
+    type Send = fn(
+        &PassAccount,
+        &SnapshotApiClient,
+        &Path,
+        &mut ContextFootprintIngestRequest,
+        &dyn Fn(),
+    ) -> Result<bool>;
+    let apps: [(SnapshotSource, SnapshotSource, Send, &str); 2] = [
+        (
+            SnapshotSource::ClaudeCode,
+            SnapshotSource::Codex,
+            claude_send,
+            STATE_DIR,
+        ),
+        (
+            SnapshotSource::Codex,
+            SnapshotSource::ClaudeCode,
+            codex_send,
+            crate::codex_prelude_footprint::STATE_DIR,
+        ),
+    ];
+    for (app, other, send, state_dir) in apps {
+        let mac = Mac::new("pause");
+        let device = mac.sign_in("a", None);
+        let folder = |name: &str| ContextFootprintIngestRequest {
+            workspace_hash: name.to_string(),
+            ..sample_request()
+        };
+        let receipt = |name: &str| mac.support.join(state_dir).join(format!("{name}.json"));
+        let nowhere = SnapshotApiClient::new("http://127.0.0.1:9".to_string());
+        let pause = |source| crate::snapshot_sync::disable_snapshot_source(&mac.support, source);
+
+        // The other app's pause does not stop this one.
+        let account = mac.pass(&device);
+        let (client, server) = config_upload_backend(ACCEPTED);
+        let sent = send(
+            &account,
+            &client,
+            &mac.support,
+            &mut folder("workspace-a"),
+            &|| pause(other).unwrap(),
+        );
+        assert!(matches!(sent, Ok(true)), "{app:?}: {sent:?}");
+        server.join().unwrap();
+
+        // Its own does, between two folders of the pass.
+        let sent = send(
+            &account,
+            &nowhere,
+            &mac.support,
+            &mut folder("workspace-b"),
+            &|| pause(app).unwrap(),
+        );
+        assert!(matches!(sent, Ok(false)), "{app:?}: {sent:?}");
+        assert!(!receipt("workspace-b").exists(), "{app:?}");
+
+        crate::snapshot_sync::reconnect_snapshot_source(&mac.support, app).unwrap();
+        crate::snapshot_sync::resume_reconnected_sources(&mac.support);
+        let (client, server) = config_upload_backend(ACCEPTED);
+        let sent = send(
+            &mac.pass(&device),
+            &client,
+            &mac.support,
+            &mut folder("workspace-b"),
+            &|| (),
+        );
+        assert!(matches!(sent, Ok(true)), "{app:?}: {sent:?}");
+        server.join().unwrap();
+        assert!(receipt("workspace-b").exists(), "{app:?}");
+    }
 }
 
 /// [regress] A pass kept sending with the credential it began with after the
@@ -619,7 +698,10 @@ fn a_pass_takes_no_further_folder_after_its_account_check_failed() {
     let account = mac.pass(&device);
     let mut taken = Vec::new();
     for folder in account.until_stopped(later, 1..=3) {
-        taken.push((folder, account.still_signed_in()));
+        taken.push((
+            folder,
+            account.may_send(&mac.support, SnapshotSource::Codex),
+        ));
     }
     assert_eq!(taken, [(1, true), (2, true), (3, true)]);
 
@@ -630,7 +712,10 @@ fn a_pass_takes_no_further_folder_after_its_account_check_failed() {
         if folder == 2 {
             mac.sign_in("b", Some(mac.noon(0)));
         }
-        taken.push((folder, account.still_signed_in()));
+        taken.push((
+            folder,
+            account.may_send(&mac.support, SnapshotSource::Codex),
+        ));
     }
     assert_eq!(taken, [(1, true), (2, false)]);
 
