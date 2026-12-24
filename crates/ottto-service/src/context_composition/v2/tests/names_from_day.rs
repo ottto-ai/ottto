@@ -82,7 +82,7 @@ impl Folder {
             now,
             deadline: Instant::now() + Duration::from_secs(120),
             resolver: &mut Labelled,
-            repair_left: 0,
+            repair_left: REPAIR_BYTES_PER_DAY,
             repair_budget: REPAIR_BYTES_PER_DAY,
             large_turn: None,
             large_set_aside: None,
@@ -218,6 +218,20 @@ fn names_go_only_from_the_first_allowed_day() {
     folder.work(32, "s7", BEFORE);
     let later = folder.pass(32).expect("new work uploads").to_string();
     assert!(!later.contains(AFTER) && !later.contains(FOLDER), "{later}");
+    folder.env.cleanup();
+}
+
+/// A day that went to zero in a second reading does not name the folder.
+#[test]
+fn a_day_without_work_left_does_not_name_the_folder() {
+    let mut folder = Folder::new("names-from-day-moved", day(2));
+    folder.work(2, "s1", AFTER);
+    let body = folder.pass(2).expect("new work uploads");
+    assert_eq!(body["workspace_label"], FOLDER);
+    fs::remove_file(folder.env.root.join("p/s1.jsonl")).unwrap();
+    folder.work(1, "s1", BEFORE);
+    let body = folder.pass(3).expect("the changed days upload");
+    assert!(body.get("workspace_label").is_none(), "{body}");
     folder.env.cleanup();
 }
 

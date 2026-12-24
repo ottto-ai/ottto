@@ -107,7 +107,6 @@ pub(super) fn names_first(
     }
     let day = hint.and_then(|hint| hint.names_first_day);
     if day.is_none() {
-        policy.session_titles_enabled = false;
         policy.workspace_labels_enabled = false;
     }
     Some(day.unwrap_or(ALL_DAYS))
@@ -824,7 +823,12 @@ pub(super) fn build_request(
     let window_start = changed_days.first().copied().unwrap_or(window.today);
     let names = target.names_from();
     // The folder's own label goes once the folder was used on a day with names.
-    let used = |first: Day| (agg.days.keys()).any(|(day, _)| (first..=window.today).contains(day));
+    // A row that went to zero stays only to clear the server's.
+    let used = |first: Day| {
+        agg.days
+            .iter()
+            .any(|((day, _), bucket)| (first..=window.today).contains(day) && !bucket.is_zero())
+    };
     let workspace_labels =
         target.policy.workspace() && (target.names_first == ALL_DAYS || used(target.names_first));
     let identity = &scope.info.identity;

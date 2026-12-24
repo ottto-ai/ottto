@@ -381,14 +381,16 @@ they also go only from the second UTC day after this account last connected it.
 The day in between goes without names, because a tool result counts on the day
 it arrives and its call may be from the day before. If neither applies, names go
 for every day. A folder's label goes once the folder was used on a day with
-names, and a session's largest tool only when all its uploaded days have names.
-The seven-day and 30-day file lists go by name once all their days do. Totals of
-earlier days, and all-time totals while there is a first day, go without names.
-If the first day moves later, a folder with new work uploads without the earlier
-names in the next pass, and a quiet folder within about a week. If an answer
-gives no first day, the totals go without names. One case remains: the result of
-a tool call that stayed open for more than a whole UTC day can go with its name
-although the call was made before names could go.
+names, and a session row names its largest tool only when every day in that row
+has names. The seven-day and 30-day file lists go by name once all their days
+do. While there is a first day, totals of earlier days go without names, and so
+do the all-time totals of tools and add-ons. A file's all-time values then
+repeat its 30-day ones. If the first day moves later, a folder with new work
+uploads without the earlier names in the next pass, and a quiet folder within
+about a week. If an answer gives no first day, the totals go without names. Two
+cases remain in which a call made before names could go can be named: its result
+came more than a whole UTC day later, or its result has no date of its own in
+the transcript and the file was read again later.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks
