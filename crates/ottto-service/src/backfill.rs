@@ -132,7 +132,8 @@ pub struct BackfillState {
     /// default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prior_history_unverified: bool,
-    /// The last claim completion returned an explicit `full` policy. Claude
+    /// The last claim completion returned an explicit `full` policy, or this
+    /// user's saved start again for a new destination. Claude
     /// history recorded only for another destination (a re-pair or account
     /// move) is paced through the history gate only then; any other or
     /// unknown policy holds it (cross-org `full` move).
@@ -548,7 +549,9 @@ pub(crate) fn record_claude_history_list_intent(state_dir: &Path) -> Result<()> 
 ///   resurrect pre-cutoff history it skipped earlier.
 ///
 /// Every claim also records whether its policy was an explicit `full`
-/// (`claim_backfill_policy_full`).
+/// (`claim_backfill_policy_full`). A `"from"` that repeats this user's saved
+/// start for another destination counts as one: nothing moved to another
+/// account. The server sends it when only the installation id is new.
 ///
 /// Idempotent: re-applying the same completion (daemon restart, retried
 /// confirm) converges on the same persisted state.
@@ -585,7 +588,13 @@ pub fn apply_claim_backfill_policy_for_destination(
     let unusable = sign_in.is_some();
     let mut kept = false;
     update_backfill_state(state_dir, |state| {
-        state.claim_backfill_policy_full = policy == Some("full");
+        // The start this user already has here, sent again for a new destination.
+        let same_start_again = usable.is_some()
+            && state.backfill_cutoff_at.as_deref() == usable
+            && state.backfill_cutoff_user_id.as_deref() == Some(user_id)
+            && state.backfill_cutoff_destination_namespace.is_some()
+            && state.backfill_cutoff_destination_namespace.as_deref() != destination_namespace;
+        state.claim_backfill_policy_full = policy == Some("full") || same_start_again;
         let mut new_cutoff = usable.map(str::to_string);
         if let Some((now, text)) = sign_in {
             let same_claim = destination_namespace.is_some()
@@ -1880,6 +1889,36 @@ mod tests {
         assert!(!load_backfill_state(&dir).claim_backfill_policy_full);
         apply_claim_backfill_policy(&dir, Some("future"), None, "user_c").expect("unknown");
         assert!(!load_backfill_state(&dir).claim_backfill_policy_full);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Only the same start for the same user on another destination counts as
+    /// `full`, and applying one claim twice gives the same answer.
+    #[test]
+    fn only_the_same_start_for_the_same_user_counts_as_full() {
+        let dir = temp_dir("claim-same-start");
+        let (start, later) = ("2026-07-06T10:00:00Z", "2026-07-07T10:00:00Z");
+        for (cutoff, user, destination, counts) in [
+            (start, "user-b", "destination-1", false),
+            (start, "user-b", "destination-1", false),
+            (start, "user-b", "destination-2", true),
+            (start, "user-b", "destination-2", true),
+            (later, "user-b", "destination-3", false),
+            (later, "user-c", "destination-4", false),
+            (start, "user-b", "destination-5", false),
+        ] {
+            apply_claim_backfill_policy_for_destination(
+                &dir,
+                Some("from"),
+                Some(cutoff),
+                user,
+                Some(destination),
+            )
+            .unwrap();
+            let state = load_backfill_state(&dir);
+            assert_eq!(state.claim_backfill_policy_full, counts, "{destination}");
+            assert_eq!(state.backfill_cutoff_at.as_deref(), Some(cutoff));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
