@@ -1,4 +1,5 @@
 //! One layout per pass, with row width selected independently for each day.
+mod billing;
 use super::*;
 use columns::tests::{decode, inline_names};
 
@@ -246,18 +247,72 @@ fn same_key_keeps_its_window_and_model_and_omits_all_zero_rows() {
 }
 
 #[test]
+fn a_day_whose_measured_requests_credited_no_tokens_goes_out_without_types() {
+    let width = |sums: &DaySums| json!(sums.column_rows())[0].as_array().unwrap().len();
+    let mut sums = rows(1, 1);
+    let key = sums.windows[0].1[0].0.clone();
+    // Two requests, both measured, and no token of any type credited.
+    sums.head[0] = 2;
+    assert!(sums.counted_by_type());
+    assert_eq!(width(&sums), 17);
+    // A row of zeros is still nothing credited.
+    sums.types = vec![(1000, vec![(key.clone(), None, [0; 5])])];
+    assert_eq!(width(&sums), 17);
+    // An unmeasured request explains the zeros, and so does a day without requests.
+    sums.head[1] = 1;
+    assert_eq!(width(&sums), 22);
+    sums.head = [0; 9];
+    assert_eq!(width(&sums), 22);
+    // One credited token keeps the types.
+    sums.head[0] = 2;
+    sums.types = vec![(1000, vec![(key, None, [0, 0, 0, 0, 1])])];
+    assert_eq!(width(&sums), 22);
+}
+
+#[test]
+fn a_day_sent_without_types_carries_no_start_table() {
+    let (_, state) = counted();
+    let receipt = Receipt {
+        by_column: true,
+        ..Default::default()
+    };
+    let start = |sums: &DaySums| {
+        let (_, mut pieces) = receipt
+            .pieces(&state.counts[0], sums, KEY, &info())
+            .unwrap();
+        pieces.next().unwrap().envelope.get("start_parts").cloned()
+    };
+    let mut sums = rows(1, 1);
+    assert_eq!(start(&sums), Some(json!([0])));
+    // Measured requests and no credited token: no types, so no start table.
+    sums.head[0] = 2;
+    assert_eq!(start(&sums), None);
+}
+
+fn charge_prompt(w: &mut Window, types: [u64; 4], output: u64) {
+    w.measured_with_charge(
+        crate::context_counter::Usage {
+            input: Some(types.iter().sum()),
+            output: Some(output),
+            thinking: None,
+        },
+        Some(crate::context_counter::Charge {
+            types,
+            output,
+            done: true,
+            ..Default::default()
+        }),
+    );
+}
+
+#[test]
 fn only_the_unsettled_typed_day_waits_across_restart() {
     for (flag, counted) in [(true, true), (false, true), (true, false)] {
         let mut e = Example::new(|r| {
             let mut earlier = rows(1, 1);
             earlier.day = 9;
             r.units.insert(9, (1, earlier));
-            let w = r.window.as_mut().unwrap();
-            w.measured(crate::context_counter::Usage {
-                types: Some([0, 0, 0, 10]),
-                output: Some(40),
-                ..Default::default()
-            });
+            charge_prompt(r.window.as_mut().unwrap(), [0, 0, 0, 10], 40);
             finish(std::slice::from_mut(r), 2, false);
             if !counted {
                 r.units.get_mut(&10).unwrap().1.type_rules = 0;
@@ -319,25 +374,45 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
 fn a_typed_day_stops_waiting_for_owed_output_after_two_days() {
     let mut e = Example::new(|r| {
         let w = r.window.as_mut().unwrap();
-        w.measured(crate::context_counter::Usage {
-            types: Some([0, 0, 0, 10]),
-            output: Some(40),
-            ..Default::default()
-        });
+        charge_prompt(w, [0, 0, 0, 10], 0);
+        w.reply_starts(Some(10 * DAY + 1), None);
+        charge_prompt(w, [10, 0, 0, 0], 40);
         finish(std::slice::from_mut(r), 2, false);
+        assert_eq!(r.window.as_ref().unwrap().unsettled_reply_day(), Some(10));
     });
     e.relay.live.as_mut().unwrap().token_types = true;
     e.run(false);
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
-    // The session never wrote again: its day goes out short of that output.
-    e.relay.live.as_mut().unwrap().at += DAY * 1_000_000;
+    // Server day 12 still holds day 10. Two days later, without a shard
+    // visit, only the first request's charge has landed.
+    e.relay.live.as_mut().unwrap().at += 2 * DAY * 1_000_000;
     e.run(false);
+    assert_eq!(e.relay.bodies.len(), 1);
     let decoded = decode(&e.relay.bodies[0]);
     let unit = &decoded["units"][0];
     assert_eq!(unit["day"], "1970-01-11");
+    assert_eq!(unit["requests"], 2);
+    assert_eq!(unit["rows"].as_array().unwrap().len(), 1);
     let row = unit["rows"][0].as_array().unwrap();
-    assert_eq!((row.len(), &row[20], &row[21]), (22, &json!(10), &json!(0)));
+    assert_eq!(row[0], "opening");
+    assert_eq!(row[6], 10);
+    assert_eq!(json!(&row[17..]), json!([0, 0, 0, 10, 0]));
+
+    // Sending did not consume the charge. Idle settlement can still credit it.
+    shards::edit_shard(&e, shard_id(KEY), |r| {
+        assert!(settle(std::slice::from_mut(r), 3));
+        assert!(r.window.as_ref().unwrap().current_reply_settled());
+    });
+    e.index.owed_windows.insert(SCOPE.into());
+    e.run(false);
+    assert_eq!(e.relay.bodies.len(), 2);
+    let updated = decode(&e.relay.bodies[1]);
+    let rows = updated["units"][0]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][17], 10);
+    assert_eq!(rows[0][20], 10);
+    assert_eq!(rows[1][21], 40);
 }
 
 fn closed_day(r: &mut Record) {

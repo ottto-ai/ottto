@@ -137,6 +137,10 @@ fn run(values: &[Value]) -> Run {
     }
 }
 
+pub(crate) fn codex_billed_item(values: &[Value]) -> Option<SnapshotItem> {
+    v2(values).item
+}
+
 fn v2(values: &[Value]) -> Run {
     let run = run(values);
     assert!(run.v2, "every new Codex parse uses V2");

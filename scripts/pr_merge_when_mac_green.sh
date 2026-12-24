@@ -66,7 +66,8 @@ Not ready (keeps waiting): a required check run missing, still queued or in
 progress, skipped or neutral; mergeability UNKNOWN. A workflow_dispatch or push
 run on the same commit is not evidence: it tests the branch head, not the merge
 with the base branch. `gh pr checks` exit 0 is not evidence either. The queue
-requires both the macOS and Ubuntu children of "Rust contracts".
+requires the Ubuntu child of "Rust contracts", and the macOS child too when the
+change touches macOS code (scripts/ci_mac_needed.py).
 
 Options:
   --repo      owner/name; default: the repository gh resolves (or GH_REPO)
@@ -457,7 +458,9 @@ not_acquired_only() {
            ([$children[].name] | sort) != ["Rust contracts (Ubuntu)", "Rust contracts (macOS)"]
            or ([$all[] | select(.name == "Rust contracts")] | length) != 1
          ) then "no"
-      elif any($children[]; .conclusion == "skipped" or .conclusion == "neutral") then "no"
+      # The macOS child is skipped for a change with no macOS code.
+      elif any($children[]; .conclusion == "neutral"
+               or (.conclusion == "skipped" and .name != "Rust contracts (macOS)")) then "no"
       else
         [$all[] | select(bad)] as $bad
         | if any($children[]; bad and unstarted) then

@@ -19,6 +19,7 @@
 
 mod folder_trust;
 mod memory_inventory;
+mod pass_account;
 use folder_trust::{ClaudeFolderTrust, TrustedFolder, WorkspaceFolder};
 pub(crate) use memory_inventory::{
     checked_home_label, end_passes as end_memory_inventory_passes,
@@ -26,6 +27,7 @@ pub(crate) use memory_inventory::{
     fence_for_uninstall as fence_memory_inventory_for_uninstall,
     forget_root as forget_memory_inventory_root, open_regular, sha256_hex_shape, volume_is_local,
 };
+pub(crate) use pass_account::{utc_day_of_unix, PassAccount, UtcDay};
 
 use crate::command_env::SpawnEnv;
 use crate::context_file_counts::{load_or_create_salt, measure_file, FileCounts};
@@ -485,6 +487,9 @@ fn harvest_source(
     // can rebind its machine id in that gap.
     let mint = || client.issue_relay_token(device, device_secret, SnapshotSource::ClaudeCode);
     let identity = destination_identity(device, machine_id, api_base_url);
+    // Read once: the folders this account takes, and who must still be signed
+    // in when each upload goes out.
+    let account = PassAccount::begin(device, support_dir);
     let marker = org_disabled_marker_path(support_dir);
     let issued_at = std::time::SystemTime::now();
     match crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
@@ -518,9 +523,10 @@ fn harvest_source(
                 rules,
                 inventory_paths(Some(&hint)),
                 projection,
+                &account,
             );
             // The auto memory inventory needs a fresh hint (its contract gate).
-            let eligible = || memory_inventory_may_run(device, support_dir);
+            let eligible = || memory_inventory_may_run(&account, device, support_dir);
             let memory = memory_inventory::harvest(
                 &memory_inventory::Pass {
                     client,
@@ -534,6 +540,7 @@ fn harvest_source(
                     policy: rules.policy,
                 },
                 projection,
+                &account,
             );
             eprintln!("memory_inventory_metrics {memory}");
             return harvested;
@@ -554,6 +561,7 @@ fn harvest_source(
         FootprintRules::for_pass(support_dir, &identity, None),
         inventory_paths(None),
         projection,
+        &account,
     )
 }
 
@@ -572,7 +580,7 @@ fn inventory_paths(hint: Option<&ActivityHintResponse>) -> Option<InventoryPaths
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "9 args; no options struct yet")]
+#[expect(clippy::too_many_arguments, reason = "10 args; no options struct yet")]
 fn harvest_recent_workspaces(
     client: &SnapshotApiClient,
     mint_relay_token: &dyn Fn() -> Result<String>,
@@ -583,15 +591,15 @@ fn harvest_recent_workspaces(
     rules: FootprintRules,
     inventory_paths: Option<InventoryPaths>,
     projection: &CwdProjection,
+    account: &PassAccount,
 ) -> Result<ContextHarvestOutcome> {
-    let now = SystemTime::now();
     let mut path_scopes = 0;
-    let cwds = projection.recent_cwds(now);
-    let mut workspaces = discover_workspaces(cwds, &mut path_scopes, repository_scope);
-    workspaces.truncate(MAX_WORKSPACES_PER_CYCLE);
+    let (workspaces, left) =
+        pass_workspaces(projection, SystemTime::now(), account, &mut path_scopes);
     if workspaces.is_empty() {
         eprintln!(
-            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 discovery_path_scopes={path_scopes} {}",
+            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 discovery_path_scopes={path_scopes} {} {}",
+            account.log_fields("footprint", 0, left),
             projection.metrics()
         );
         return Ok(ContextHarvestOutcome::default());
@@ -629,10 +637,9 @@ fn harvest_recent_workspaces(
     // Whether this cycle's one run with MCP servers was already given out.
     let mut mcp_sampled = false;
     let managed_mcp = crate::mcp_inventory::claude_has_managed_mcp_config();
-    for workspace in workspaces {
-        if Instant::now() >= deadline {
-            break;
-        }
+    // Once the account check has failed nothing more goes: no further folder
+    // is read.
+    for workspace in account.until_stopped(deadline, workspaces) {
         // Held open from before its trust was checked: the read starts in
         // exactly that directory.
         let trusted = trust.trusted_folder(&workspace.path);
@@ -670,6 +677,7 @@ fn harvest_recent_workspaces(
                 match upload_if_changed(
                     client,
                     mint_relay_token,
+                    &|| account.still_signed_in(),
                     support_dir,
                     identity,
                     &mut request,
@@ -721,7 +729,7 @@ fn harvest_recent_workspaces(
         }
     }
     eprintln!(
-        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {}",
+        "context_footprint_harvest_metrics discovered={} uploaded={} skipped={} failed={} managed_mcp_blocked={} discovery_path_scopes={} probe_folder={} trust_files_read={} trust_files_missing={} trust_files_skipped={} trusted_workspaces={} empty_folder_workspaces={} {} {}",
         uploaded + skipped + failed,
         uploaded,
         skipped,
@@ -734,12 +742,27 @@ fn harvest_recent_workspaces(
         trust.files_skipped,
         trusted_workspaces,
         empty_folder_workspaces,
+        account.log_fields("footprint", uploaded, left),
         projection.metrics()
     );
     if failed > 0 && uploaded == 0 && skipped == 0 {
         return Err(anyhow::Error::new(ContextHarvestFailed { refused }));
     }
     Ok(ContextHarvestOutcome { refused })
+}
+
+/// The folders one pass reads: the most recently used ones, and only those
+/// `account` takes. With them, how many folders in the list it does not take.
+fn pass_workspaces(
+    projection: &CwdProjection,
+    now: SystemTime,
+    account: &PassAccount,
+    path_scopes: &mut usize,
+) -> (Vec<WorkspaceCandidate>, usize) {
+    let (cwds, left) = projection.recent_cwds_and_left(now, |day| account.takes(day));
+    let mut workspaces = discover_workspaces(cwds, path_scopes, repository_scope);
+    workspaces.truncate(MAX_WORKSPACES_PER_CYCLE);
+    (workspaces, left)
 }
 
 /// Every workspace that ran failed. The pass's refusals still schedule the
@@ -1920,28 +1943,39 @@ struct Projection {
     incomplete_files: u64,
 }
 
+/// A cwd and the UTC day of the last dated line naming it.
+type ObservedCwd = (String, Option<UtcDay>);
+
 #[derive(Debug)]
 struct ProjectedFile {
     mtime: SystemTime,
     /// Distinct cwds by last occurrence, newest last.
-    cwds: Vec<String>,
+    cwds: Vec<ObservedCwd>,
 }
 
 fn projected_bytes(file: &ProjectedFile) -> usize {
-    let slots = file.cwds.capacity() * std::mem::size_of::<String>();
-    PROJECTED_FILE_BYTES + slots + file.cwds.iter().map(String::capacity).sum::<usize>()
+    let slots = file.cwds.capacity() * std::mem::size_of::<ObservedCwd>();
+    let text: usize = file.cwds.iter().map(|(cwd, _)| cwd.capacity()).sum();
+    PROJECTED_FILE_BYTES + slots + text
 }
 
-/// Moves `cwd` to the newest position, keeping at most one file's worth.
-fn remember_cwd(cwds: &mut Vec<String>, cwd: &str) {
-    if cwds.last().is_some_and(|last| last == cwd) {
-        return;
+/// Moves `cwd` to the newest position with the later of its days, keeping at
+/// most one file's worth.
+fn remember_cwd(cwds: &mut Vec<ObservedCwd>, cwd: &str, day: Option<UtcDay>) {
+    if let Some((last, seen)) = cwds.last_mut() {
+        if last == cwd {
+            *seen = (*seen).max(day);
+            return;
+        }
     }
-    cwds.retain(|seen| seen != cwd);
+    let known = cwds
+        .iter()
+        .position(|(seen, _)| seen == cwd)
+        .and_then(|at| cwds.remove(at).1);
     if cwds.len() == OBSERVED_CWDS_PER_FILE {
         cwds.remove(0);
     }
-    cwds.push(cwd.to_string());
+    cwds.push((cwd.to_string(), known.max(day)));
 }
 
 impl Projection {
@@ -1972,7 +2006,7 @@ impl CwdProjection {
         })
     }
 
-    fn merge(&self, file: &FileView, cwds: Vec<String>, dropped: u64, incomplete: bool) {
+    fn merge(&self, file: &FileView, cwds: Vec<ObservedCwd>, dropped: u64, incomplete: bool) {
         let mut projection = self.lock();
         projection.cwd_dropped += dropped;
         let old = projection.files.remove(&file.object);
@@ -1990,8 +2024,8 @@ impl CwdProjection {
                 known = old.cwds;
             }
         }
-        for cwd in &cwds {
-            remember_cwd(&mut known, cwd);
+        for (cwd, day) in &cwds {
+            remember_cwd(&mut known, cwd, *day);
         }
         if let Some(mtime) = file.mtime {
             if !known.is_empty() && mtime.elapsed().unwrap_or_default() <= RECENT_WORKSPACE_WINDOW {
@@ -2019,9 +2053,24 @@ impl CwdProjection {
         }
     }
 
-    /// Forgets files outside the window, then answers each cwd with the
-    /// newest mtime of a file naming it.
-    fn recent_cwds(&self, now: SystemTime) -> BTreeMap<String, SystemTime> {
+    /// Forgets files outside the window, then answers each cwd whose last
+    /// day the account `takes` with the newest mtime of a file naming it.
+    fn recent_cwds(
+        &self,
+        now: SystemTime,
+        takes: impl Fn(Option<UtcDay>) -> bool,
+    ) -> BTreeMap<String, SystemTime> {
+        self.recent_cwds_and_left(now, takes).0
+    }
+
+    /// [`Self::recent_cwds`], and from the same look at the list how many
+    /// cwds have no day the account `takes`. Those are counted only: none
+    /// of them is read or named.
+    fn recent_cwds_and_left(
+        &self,
+        now: SystemTime,
+        takes: impl Fn(Option<UtcDay>) -> bool,
+    ) -> (BTreeMap<String, SystemTime>, usize) {
         let mut projection = self.lock();
         projection.files.retain(|_, file| {
             now.duration_since(file.mtime).unwrap_or(Duration::ZERO) <= RECENT_WORKSPACE_WINDOW
@@ -2029,13 +2078,22 @@ impl CwdProjection {
         projection.rebuild();
         projection.bytes = projection.files.values().map(projected_bytes).sum();
         let mut out: BTreeMap<String, SystemTime> = BTreeMap::new();
+        let mut refused: Vec<&str> = Vec::new();
         for file in projection.files.values() {
-            for cwd in &file.cwds {
+            for (cwd, day) in &file.cwds {
+                if !takes(*day) {
+                    refused.push(cwd);
+                    continue;
+                }
                 let last_seen = out.entry(cwd.clone()).or_insert(file.mtime);
                 *last_seen = (*last_seen).max(file.mtime);
             }
         }
-        out
+        // A cwd another file dates on a day the account takes is not left.
+        refused.retain(|cwd| !out.contains_key(*cwd));
+        refused.sort_unstable();
+        refused.dedup();
+        (out, refused.len())
     }
 
     fn metrics(&self) -> String {
@@ -2051,7 +2109,7 @@ impl CwdProjection {
 /// projection once at `end`. Its pass state is at most one file's cwds.
 pub(crate) struct CwdObserver {
     projection: Arc<CwdProjection>,
-    cwds: Vec<String>,
+    cwds: Vec<ObservedCwd>,
     dropped: u64,
 }
 
@@ -2079,7 +2137,8 @@ impl LineObserver for CwdObserver {
         if cwd.len() > OBSERVED_CWD_MAX_BYTES {
             self.dropped += 1;
         } else {
-            remember_cwd(&mut self.cwds, cwd);
+            let day = string_at(value, &["timestamp"]).and_then(pass_account::utc_day);
+            remember_cwd(&mut self.cwds, cwd, day);
         }
     }
 
@@ -2164,9 +2223,12 @@ struct FootprintCacheEntry {
     posted_at: String,
 }
 
+/// `still_signed_in` is read after the token is made, right before the send:
+/// false sends nothing and records no upload.
 pub(crate) fn upload_if_changed(
     client: &SnapshotApiClient,
     mint_relay_token: &dyn Fn() -> Result<String>,
+    still_signed_in: &dyn Fn() -> bool,
     support_dir: &Path,
     identity: &str,
     request: &mut ContextFootprintIngestRequest,
@@ -2187,6 +2249,9 @@ pub(crate) fn upload_if_changed(
     let payload = serde_json::to_value(request)
         .map_err(|error| anyhow!("encode context footprint: {error}"))?;
     let relay_token = mint_relay_token()?;
+    if !still_signed_in() {
+        return Ok(false);
+    }
     client.upload_context_footprint(&relay_token, &payload)?;
     write_json_atomic(
         &path,
@@ -2353,18 +2418,16 @@ pub(crate) fn workspace_label(workspace: &Path) -> Option<String> {
 }
 
 /// The local switches may change during a footprint pass, and the device
-/// must still be the one the pass started with: the device file is
-/// unchanged, the Claude source is on and no identity change (logout,
-/// registration, claim) is in progress.
-pub(crate) fn memory_inventory_may_run(device: &LocalDeviceBinding, support_dir: &Path) -> bool {
-    memory_inventory_admitted_after(|| {
-        ottto_core::FileDeviceStore::default()
-            .load()
-            .ok()
-            .flatten()
-            .as_ref()
-            == Some(device)
-            && !local_harvest_disabled(support_dir)
+/// and the account must still be the ones the pass started with: the device
+/// file and the signed-in account are unchanged, the Claude source is on and
+/// no identity change (logout, registration, claim) is in progress.
+pub(crate) fn memory_inventory_may_run(
+    account: &PassAccount,
+    device: &LocalDeviceBinding,
+    support_dir: &Path,
+) -> bool {
+    account.still_signed_in_and(|| {
+        !local_harvest_disabled(support_dir)
             && crate::snapshot_sync::enabled_snapshot_sources_in(device, support_dir)
                 .into_iter()
                 .any(|source| matches!(source, SnapshotSource::ClaudeCode))

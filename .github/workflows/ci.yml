@@ -11,8 +11,9 @@ on:
     branches:
       - main
   # Daily main-ref run refreshes the macOS cargo cache (save-if needs
-  # refs/heads/main) now that main pushes skip Rust contracts: one hosted Mac
-  # run per day instead of one per merge. Quiet hour, away from queue Macs.
+  # refs/heads/main) and runs the whole Mac suite once a day. The split Mac job
+  # runs after each merge in mac-main.yml, which only restores the cache. Quiet
+  # hour, away from queue Macs.
   schedule:
     - cron: "30 2 * * *"
   workflow_dispatch:
@@ -75,12 +76,49 @@ jobs:
             exit 1
           fi
 
+  mac-needed:
+    # A queued change that touches no macOS code merges on the Linux checks and
+    # gets its Mac run on main afterwards (mac-main.yml). Only a successful
+    # needed=false skips the Mac; an error here runs it.
+    name: macOS code changed
+    if: github.event_name == 'merge_group'
+    # Without an answer the Mac runs, so a failure here must not leave a merged
+    # commit with a red run: a release needs its queue run green.
+    continue-on-error: true
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    outputs:
+      needed: ${{ steps.decide.outputs.needed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Decide from the queue entry's own diff
+        id: decide
+        env:
+          # The previous queue entry's head: that entry has its own run, and
+          # the queue merges a group only when every entry passed.
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          [ "$QUEUE_HEAD" = "$GITHUB_SHA" ]
+          git merge-base --is-ancestor "$QUEUE_BASE" "$QUEUE_HEAD"
+          python3 scripts/ci_mac_needed.py --base "$QUEUE_BASE" --head "$QUEUE_HEAD" > "$RUNNER_TEMP/decision"
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/decision"
+          # Last, so that no failed step can leave an answer behind.
+          tail -n 1 "$RUNNER_TEMP/decision" | grep -xE 'needed=(true|false)' >> "$GITHUB_OUTPUT"
+
   rust-macos:
     name: Rust contracts (macOS)
     # Queue and comparison dispatches select the native suite. Schedule and
     # ordinary full dispatch keep exercising the entire Mac suite.
-    needs: linux-first
-    if: ${{ !cancelled() && needs.linux-first.result != 'failure' && github.event_name != 'pull_request' && github.event_name != 'push' && !(github.event_name == 'workflow_dispatch' && (inputs.money_equivalence || inputs.scan_stack_margin || inputs.rust_test_filter != '')) }}
+    needs: [linux-first, mac-needed]
+    if: ${{ !cancelled() && needs.linux-first.result != 'failure' && !(needs.mac-needed.result == 'success' && needs.mac-needed.outputs.needed == 'false') && github.event_name != 'pull_request' && github.event_name != 'push' && !(github.event_name == 'workflow_dispatch' && (inputs.money_equivalence || inputs.scan_stack_margin || inputs.rust_test_filter != '')) }}
     # A full run usually takes about 45 minutes and a slow runner about 54. A 55-minute
     # limit cut off a run whose tests had all passed, so keep about 30% headroom.
     timeout-minutes: 70
@@ -312,13 +350,14 @@ jobs:
           name: rust-coverage-ubuntu-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rust-coverage/*.json
           if-no-files-found: error
-          retention-days: 3
+          # mac-main.yml compares its Mac run of this commit with this receipt.
+          retention-days: 14
 
   rust:
     # This literal is the only required Rust check. It stays skipped on PRs,
     # pushes and partial/special dispatches, and runs even on a failed child.
     name: Rust contracts
-    needs: [rust-macos, rust-ubuntu, rust-macos-full]
+    needs: [mac-needed, rust-macos, rust-ubuntu, rust-macos-full]
     if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !(inputs.money_equivalence || inputs.scan_stack_margin || inputs.rust_test_filter != ''))) }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -335,25 +374,50 @@ jobs:
           UBUNTU: ${{ needs.rust-ubuntu.result }}
           MACOS_FULL: ${{ needs.rust-macos-full.result }}
           MODE: ${{ inputs.rust_compare && 'compare' || (github.event_name == 'merge_group' && 'split' || 'full') }}
-        run: python3 scripts/ci_rust_coverage.py children "$MODE" "$MACOS" "$UBUNTU" "$MACOS_FULL"
+          MAC_NEEDED: ${{ needs.mac-needed.result == 'success' && needs.mac-needed.outputs.needed || 'unknown' }}
+        run: |
+          set -euo pipefail
+          # The Mac may be missing only from a queue run that said it is not needed.
+          if [ "$MODE" = split ] && [ "$MAC_NEEDED" = false ]; then
+            MODE=linux
+          fi
+          python3 scripts/ci_rust_coverage.py children "$MODE" "$MACOS" "$UBUNTU" "$MACOS_FULL"
+          echo "RUST_MODE=$MODE" >> "$GITHUB_ENV"
 
-      - name: Download Rust coverage
+      # One receipt per step, by name: with a pattern, download-artifact drops
+      # the artifact's own folder whenever only one artifact matches.
+      - name: Download the Ubuntu receipt
         if: github.event_name == 'merge_group' || inputs.rust_compare
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: rust-coverage-*-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/rust-receipts
+          name: rust-coverage-ubuntu-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts/ubuntu
+
+      - name: Download the Mac receipt
+        if: (github.event_name == 'merge_group' || inputs.rust_compare) && env.RUST_MODE != 'linux'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-coverage-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts/macos
+
+      - name: Download the full Mac receipt
+        if: inputs.rust_compare
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-coverage-macos-full-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts/macos-full
 
       - name: Verify Rust coverage
         if: github.event_name == 'merge_group' || inputs.rust_compare
-        env:
-          COMPARE: ${{ inputs.rust_compare }}
         run: |
           set -euo pipefail
-          directory="$RUNNER_TEMP/rust-receipts/rust-coverage"
-          args=(--sha "$GITHUB_SHA" --mac "$directory-macos-$GITHUB_RUN_ATTEMPT" --ubuntu "$directory-ubuntu-$GITHUB_RUN_ATTEMPT")
-          if [ "$COMPARE" = true ]; then
-            args+=(--full-mac "$directory-macos-full-$GITHUB_RUN_ATTEMPT")
+          receipts="$RUNNER_TEMP/receipts"
+          args=(--sha "$GITHUB_SHA" --ubuntu "$receipts/ubuntu")
+          if [ "$RUST_MODE" != linux ]; then
+            args+=(--mac "$receipts/macos")
+          fi
+          if [ "$RUST_MODE" = compare ]; then
+            args+=(--full-mac "$receipts/macos-full")
           fi
           python3 scripts/ci_rust_coverage.py verify "${args[@]}"
 
