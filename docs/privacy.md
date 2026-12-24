@@ -367,7 +367,8 @@ read a transcript again. What happens when Ottto reads an ended session again is
 under **Readable Labels** below. Daily context is different. When you turn on
 Readable labels, the Mac can upload tool and file names from earlier days using
 totals it already saved. Codex cloud tasks are different too: with Readable labels
-on again, a finished task that is listed again gets its title and environment name.
+on again, a finished task that is listed again can get its title and environment
+name.
 Turning a setting off takes effect on the Mac when an upload pass next reads the
 setting. Turning Readable labels off also hides names already uploaded. Turning
 session links off stops new links; links already uploaded stay stored.
@@ -940,8 +941,8 @@ it waits until the Claude sign-in changes.
 
 ## Readable Labels
 
-The **Readable labels** setting applies only to what is uploaded. Local data stays
-on the Mac either way, and the Mac app keeps showing it.
+The **Readable labels** setting controls what is uploaded and what Ottto's pages
+show. Local data stays on the Mac either way, and the Mac app keeps showing it.
 
 With Readable labels off, in upload passes that start after the change and can
 read the setting:
@@ -990,24 +991,26 @@ the upload:
   and context footprint uploads. This covers the names of tools, MCP servers,
   skills, custom agents and files, and workspace, repository and Codex home names.
   When the server cannot read the setting, it stores nothing of these two uploads
-  and the Mac sends them again later. MCP tool names can already have been sent for
-  a count that was running when labels were turned off; that count is not stored.
+  and the Mac tries again later. MCP tool names can already have been sent for a
+  count that was running when labels were turned off; that count is not stored.
 
 An ended session keeps what it uploaded before. If Ottto reads that session again
-later, for example because you continue it or its transcript file changes, or for
-another reason, the upload follows the setting as it is at that time. If the
-setting has been turned on since, names or links of that older session can still be
-uploaded. If it has been turned off, they are left out from then on.
+later, for example because you continue it, its transcript file changes or an Ottto
+update needs to read it once more, or for another reason, the upload follows the
+setting as it is at that time. If the setting has been turned on since, names or
+links of that older session can still be uploaded. If it has been turned off, the
+Mac leaves them out once an upload pass has read the change.
 
 Turning labels off does not delete names the Ottto server already has. That
 includes any it stored earlier from uploads that arrived while labels were off.
 They are hidden on Ottto's pages while labels are off, and names that are still
 stored can show again when you turn labels back on. The uploads differ: a later
-upload without names can replace the names of MCP servers and tools in a session,
-the stored tool and file lists of the daily context, the memory folder inventory,
-the scheduled task lists, the title and environment name of a Codex cloud task, and
-the counts of a session day the server accepts as an update. The lists and cloud
-tasks get names back with later uploads made with labels on.
+upload without names can replace the names of MCP servers, tools and custom agents
+and the paths of opening files in a session, the stored tool and file lists of the
+daily context, the memory folder inventory, the scheduled task lists, the title and
+environment name of a Codex cloud task, and the counts of a session day the server
+accepts as an update. The lists and cloud tasks can get names back with later
+uploads made with labels on.
 Session days from before you turned labels back on can stay without them. To have
 stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
