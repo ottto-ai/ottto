@@ -886,9 +886,13 @@ pub(super) fn run_source_inner(
     }
 
     if let Some(target) = target.as_mut() {
-        upload_other_scopes(
+        let looked = upload_other_scopes(
             run, source, &mut index, &uploaded, target, window, &mut stats,
         );
+        if looked && !incomplete && !stats.receipt_unread {
+            let waiting = stats.windows.get("uploads_start_lost").copied();
+            stats.uploads_start_lost = Some(waiting.unwrap_or(0) as u64);
+        }
         let upload_clock = || {
             #[cfg(test)]
             if let Some(t) = window_upload::tests::marker::UPLOAD_CLOCK.get() {
@@ -1681,6 +1685,7 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
     if result.start_lost {
         stats.count("uploads_start_lost", 1);
     }
+    stats.receipt_unread |= result.receipt_unread;
     // Only a start whose first day has come leaves a folder out this way: before
     // that day, and with an unclear start, no folder is looked at.
     stats.upload_left_no_day += u64::from(result.left_no_day);
@@ -1690,6 +1695,7 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
 
 /// Scopes not read in this run: retry an unacknowledged change, or refresh
 /// a week-old upload. A scope no pin named for `KEEP_DAYS` is left alone.
+/// Whether the scopes were looked at: not before the start's first day.
 fn upload_other_scopes(
     run: &Run,
     source: Source,
@@ -1698,9 +1704,9 @@ fn upload_other_scopes(
     target: &mut UploadTarget,
     window: Window,
     stats: &mut SourceStats,
-) {
+) -> bool {
     if target.start.is_some_and(|first| first > window.today) {
-        return;
+        return false;
     }
     for (scope_id, generation) in index.scope_generations.clone() {
         let scope_id = &scope_id;
@@ -1755,6 +1761,5 @@ fn upload_other_scopes(
         );
         count_upload(source, result, stats);
     }
-    let waiting = stats.windows.get("uploads_start_lost").copied();
-    stats.uploads_start_lost = Some(waiting.unwrap_or(0) as u64);
+    true
 }

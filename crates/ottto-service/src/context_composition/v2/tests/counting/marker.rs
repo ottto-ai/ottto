@@ -306,6 +306,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     fs::create_dir(&path).unwrap();
     let first = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(first.windows["marker_ack_failed"], 1);
+    assert_eq!(first.uploads_start_lost, None, "a receipt it cannot read");
     assert_eq!(first.files_read, 1);
     assert!(!marker(&env).exists());
     assert!(receiver.posts.is_empty());
@@ -314,6 +315,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     assert!(index.initializing_windows.contains(&id));
     let blocked = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(blocked.windows["marker_ack_failed"], 1);
+    assert_eq!(blocked.uploads_start_lost, None);
     assert_eq!(blocked.pins_rebuilt, 0);
     assert!(receiver.posts.is_empty());
 
@@ -321,6 +323,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     saved.save(&path).unwrap();
     let retry = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(retry.files_read, 0);
+    assert_eq!(retry.uploads_start_lost, Some(0));
     assert_eq!(retry.windows["markers_created"], 1);
     assert_eq!(receiver.unit(0)["requests"], 1);
     env.run(SOURCE, now, Some(&mut receiver));
@@ -347,6 +350,7 @@ fn scope_entry_error_reads_new_files_in_known_folders_and_counts_uncertain_ones(
     let later = now + time::Duration::seconds(30);
     let partial = env.run(SOURCE, later, Some(&mut receiver));
     assert_eq!(partial.scan_errors, 1);
+    assert_eq!(partial.uploads_start_lost, None, "a folder may be missing");
     assert_eq!(partial.files_read, 2);
     assert_eq!(partial.windows["files_deferred"], 1);
     assert_eq!(receiver.requests(), 3);
@@ -358,6 +362,7 @@ fn scope_entry_error_reads_new_files_in_known_folders_and_counts_uncertain_ones(
 
     let retry = env.run(SOURCE, later, Some(&mut receiver));
     assert_eq!(retry.files_read, 1);
+    assert_eq!(retry.uploads_start_lost, Some(0));
     assert_eq!(receiver.requests(), 4);
     assert_eq!(
         read_index(&env.state, SOURCE).last_scan_started,
