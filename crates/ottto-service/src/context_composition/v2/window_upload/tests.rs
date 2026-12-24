@@ -1426,6 +1426,7 @@ pub(in crate::context_composition::v2) fn change_account(dir: &Path) {
     }
 }
 
+#[derive(Default)]
 struct Relay {
     live: Option<Hint>,
     replies: VecDeque<Value>,
@@ -1440,6 +1441,16 @@ struct Relay {
     paused: Cell<bool>,
     interrupt_first: bool,
     finished: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Relay {
+    fn new(hint: Hint) -> Self {
+        Self {
+            live: Some(hint),
+            status: 200,
+            ..Default::default()
+        }
+    }
 }
 
 impl Uploader for Relay {
@@ -1561,19 +1572,7 @@ impl Example {
         write_json(&path.with_extension("committed"), &1u64).unwrap();
         index.scope_generations.insert(SCOPE.into(), 1);
         index.owed_windows.insert(SCOPE.into());
-        let relay = Relay {
-            live: Some(index.gate.current.clone()),
-            replies: Default::default(),
-            bodies: Vec::new(),
-            last_body: Vec::new(),
-            compositions: Vec::new(),
-            status: 200,
-            fail_after: None,
-            pause_after: None,
-            paused: Cell::new(false),
-            interrupt_first: false,
-            finished: None,
-        };
+        let relay = Relay::new(index.gate.current.clone());
         let record = InstallRecord {
             gate: index.gate.clone(),
             ..Default::default()

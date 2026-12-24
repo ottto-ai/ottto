@@ -708,22 +708,10 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
         dir,
         handed: Handed::default(),
         now: instant(12 * DAY * 1_000_000),
-        relay: Relay {
-            live: Some(Hint {
-                token_types: true,
-                ..hint("a", 12)
-            }),
-            replies: Default::default(),
-            bodies: Vec::new(),
-            last_body: Vec::new(),
-            compositions: Vec::new(),
-            status: 200,
-            fail_after: None,
-            pause_after: None,
-            paused: Cell::new(false),
-            interrupt_first: false,
-            finished: None,
-        },
+        relay: Relay::new(Hint {
+            token_types: true,
+            ..hint("a", 12)
+        }),
     };
     e.pass(true);
     let mut pieces: Vec<&Value> = Vec::new();
