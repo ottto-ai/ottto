@@ -749,8 +749,12 @@ fn top_level_key(line: &[u8], needle: &[u8]) -> Option<usize> {
     .then_some(index + needle.len())
 }
 
+pub(super) fn claude_request_copy(line: &[u8]) -> bool {
+    line.starts_with(CLAUDE_REQUEST_COPY)
+}
+
 pub(super) fn claude_never_counted(line: &[u8]) -> bool {
-    if line.starts_with(CLAUDE_REQUEST_COPY) {
+    if claude_request_copy(line) {
         return true;
     }
     let Some(after) = top_level_key(line, b"\"attachment\":{\"type\":\"") else {
