@@ -722,7 +722,8 @@ pub(super) fn upload_agent_status(
     else {
         return Ok(0);
     };
-    let (requests, left_out) = limits::split_into_requests(backend_agent_status_rows(snapshots));
+    let (requests, left_out) =
+        limits::split_into_requests(machine_id, backend_agent_status_rows(snapshots));
     for row in left_out {
         eprintln!("{row}");
     }

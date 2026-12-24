@@ -139,7 +139,7 @@ fn whole_identities_go_past_the_identity_limit() {
 /// [money] One account under two plans is two identities, a raw id counts when
 /// there is no hash, and readings of a plan without a login count one by one.
 #[test]
-fn identities_are_counted_no_lower_than_the_server_counts_them() {
+fn plans_logins_and_readings_without_a_login_count_as_identities() {
     let mut raw = reading(0, "max", None);
     raw.account_id = raw.account_identifier_hash.take();
     let mut plan_only = reading(0, "max", None);
@@ -184,29 +184,25 @@ fn requests_are_split_by_size_as_well_as_by_count() {
         )];
         row
     };
-    let (requests, left_out) = split_into_requests(vec![sized(100_000); 10]);
+    let whole = |request: &[AgentStatusSnapshot]| {
+        json_bytes(&AgentStatusSnapshotUploadRequest {
+            machine_id: "machine".to_string(),
+            snapshots: request.to_vec(),
+        })
+    };
+    let (requests, left_out) = split_into_requests("machine", vec![sized(100_000); 10]);
     assert_eq!(requests.iter().map(Vec::len).collect::<Vec<_>>(), [7, 3]);
     assert!(left_out.is_empty());
-    for request in requests {
-        assert!(serde_json::to_vec(&request).unwrap().len() <= STATUS_REQUEST_BYTES_MAX + 1);
-    }
+    assert!(requests
+        .iter()
+        .all(|request| whole(request) <= STATUS_REQUEST_BYTES_MAX));
 
-    let rows = vec![
-        sized(1),
-        sized(800_000),
-        sized(2),
-        sized(1_050_000),
-        sized(3),
-    ];
-    let (requests, left_out) = split_into_requests(rows);
-    assert_eq!(
-        requests,
-        [
-            vec![sized(1)],
-            vec![sized(800_000)],
-            vec![sized(2), sized(3)]
-        ]
-    );
+    // The largest row the route takes, and one byte more.
+    let room = STATUS_ROUTE_BYTES_MAX - whole(&[sized(0)]);
+    let rows = [1, room, 2, room + 1, 3].map(sized).to_vec();
+    let (requests, left_out) = split_into_requests("machine", rows);
+    assert!(requests == [vec![sized(1)], vec![sized(room)], vec![sized(2), sized(3)]]);
+    assert_eq!(whole(&requests[1]), STATUS_ROUTE_BYTES_MAX);
     assert_eq!(
         left_out[0].to_string(),
         "agent status cut to server limits: codex: row=4, field=row_bytes, kept=0, left_out=1"

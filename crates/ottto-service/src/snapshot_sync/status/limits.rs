@@ -7,7 +7,7 @@
 //! would take, a higher one stops the upload.
 
 use super::snapshot_source_of_kind;
-use super::AgentStatusSnapshot;
+use super::{AgentStatusSnapshot, AgentStatusSnapshotUploadRequest};
 use crate::snapshots::SnapshotSource;
 use ottto_protocol::{AgentAccountStatus, AgentStatusPlanObservation};
 use std::collections::BTreeSet;
@@ -16,9 +16,8 @@ use std::collections::BTreeSet;
 const STATUS_ROWS_PER_REQUEST_MAX: usize = 10;
 /// Rows share a request up to here, well inside the route's limit.
 const STATUS_REQUEST_BYTES_MAX: usize = 768 * 1024;
-/// The route takes a body of at most 1 MiB, measured after it is unpacked. The
-/// last 1 KiB is for the request's own fields around the row.
-const STATUS_ROW_BYTES_MAX: usize = 1023 * 1024;
+/// The route takes a body of at most 1 MiB, measured after it is unpacked.
+const STATUS_ROUTE_BYTES_MAX: usize = 1024 * 1024;
 /// `AgentStatusSnapshot.quota_windows`.
 const STATUS_QUOTA_WINDOWS_MAX: usize = 20;
 /// `AgentStatusSnapshot.credit_balances`.
@@ -228,18 +227,27 @@ fn cut_plan_readings(
     )
 }
 
+fn json_bytes(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value).map_or(0, |body| body.len())
+}
+
 /// The rows of each request: at most [`STATUS_ROWS_PER_REQUEST_MAX`] and
 /// [`STATUS_REQUEST_BYTES_MAX`], in order. A larger row goes alone, and one the
 /// route would refuse is left out and named: it would hold up the rows after it.
 pub(super) fn split_into_requests(
+    machine_id: &str,
     rows: Vec<AgentStatusSnapshot>,
 ) -> (Vec<Vec<AgentStatusSnapshot>>, Vec<StatusCut>) {
     let (mut requests, mut left_out) = (Vec::<Vec<AgentStatusSnapshot>>::new(), Vec::new());
+    let without_rows = AgentStatusSnapshotUploadRequest {
+        machine_id: machine_id.to_string(),
+        snapshots: Vec::new(),
+    };
+    let around_rows = json_bytes(&without_rows);
     let mut size = 0;
     for (index, row) in rows.into_iter().enumerate() {
-        // The comma between rows counts too.
-        let bytes = serde_json::to_vec(&row).map_or(0, |body| body.len() + 1);
-        if bytes > STATUS_ROW_BYTES_MAX {
+        let bytes = json_bytes(&row);
+        if around_rows + bytes > STATUS_ROUTE_BYTES_MAX {
             left_out.push(StatusCut {
                 source: snapshot_source_of_kind(&row.source),
                 row: index + 1,
@@ -252,13 +260,13 @@ pub(super) fn split_into_requests(
         match requests.last_mut() {
             Some(request)
                 if request.len() < STATUS_ROWS_PER_REQUEST_MAX
-                    && size + bytes <= STATUS_REQUEST_BYTES_MAX =>
+                    && size + 1 + bytes <= STATUS_REQUEST_BYTES_MAX =>
             {
-                size += bytes;
+                size += 1 + bytes;
                 request.push(row);
             }
             _ => {
-                size = bytes;
+                size = around_rows + bytes;
                 requests.push(vec![row]);
             }
         }
