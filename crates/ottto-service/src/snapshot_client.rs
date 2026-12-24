@@ -195,11 +195,11 @@ fn gzip_snapshot_batch(body: &[u8], enabled: bool, item_cap: usize) -> Option<Ve
 }
 
 /// A rejection that means "I could not read your encoding", as opposed to "your
-/// payload is wrong". A server without request decompression cannot parse the
-/// body at all, so it answers 400 (unreadable JSON) or 415 (unsupported media
-/// type) — never 422, which requires having parsed the body first.
+/// payload is wrong". Only 415 says so: the server answers it to a gzip body it
+/// cannot decode. A 400 or 422 refuses the request itself: the caller handles it
+/// like any rejected batch, and gzip stays on.
 fn encoding_was_refused(outcome: &Result<ureq::Response, ureq::Error>) -> bool {
-    matches!(outcome, Err(ureq::Error::Status(400 | 415, _)))
+    matches!(outcome, Err(ureq::Error::Status(415, _)))
 }
 
 /// The backend shed this request instead of failing it: 429 or 503, with the
@@ -1579,10 +1579,10 @@ impl SnapshotApiClient {
                 relay_sent(relay_token, post.send_bytes(&body))
             }
         };
-        // A server that does not decompress request bodies cannot tell us so in
-        // advance; it just fails to parse. Fall back to identity encoding once,
-        // remember it for the process, and let the batch through instead of
-        // stalling every upload behind a capability mismatch.
+        // A 415 means the compressed body did not reach the server readable,
+        // for example through a proxy that changes it. Fall back to identity
+        // encoding once, remember it for the process, and let the batch through
+        // instead of stalling every upload behind that path.
         let refused_gzip = compressed.is_some() && encoding_was_refused(&outcome);
         if refused_gzip {
             disable_snapshot_upload_gzip();
@@ -3232,10 +3232,9 @@ mod tests {
 
     #[test]
     fn only_unreadable_encodings_trigger_the_identity_fallback() {
-        // 422 means the server parsed the body and disliked its contents, so the
-        // encoding worked; falling back would hide a real validation failure.
-        // 400/415 are the answers a server without request decompression gives.
-        assert!(encoding_was_refused(&Err(ureq::Error::Status(
+        // 400 and 422 refuse the request's contents, so falling back would hide
+        // a real validation failure. Only 415 refuses the encoding.
+        assert!(!encoding_was_refused(&Err(ureq::Error::Status(
             400,
             ureq::Response::new(400, "Bad Request", "{}").expect("response")
         ))));
