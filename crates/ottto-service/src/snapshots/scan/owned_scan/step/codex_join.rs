@@ -72,6 +72,7 @@ impl OwnedSourceScan {
                     .collect::<BTreeMap<_, _>>();
                 let mut repurposed_protected_paths = BTreeSet::new();
                 let mut missing_protected_owners = BTreeSet::new();
+                let mut resumed_owners = BTreeSet::new();
                 let mut missing_unknown_owner = false;
                 for owner in self.index.decode_held_codex_owners() {
                     match owner {
@@ -102,7 +103,25 @@ impl OwnedSourceScan {
                             .as_ref()
                             .filter(|owner| valid_codex_protected_owner(owner))
                         {
-                            missing_protected_owners.insert(owner.clone());
+                            let plain = self.index.traversal.as_ref().and_then(|walk| {
+                                codex_file_join::resumed_name(key, entry, &walk.codex_rollout_paths)
+                            });
+                            let taken = plain
+                                .as_ref()
+                                .and_then(|plain| current_owners.get(plain))
+                                .is_some_and(|current| current != owner);
+                            if plain.is_some() && !taken {
+                                resumed_owners.insert(owner.clone());
+                            } else {
+                                missing_protected_owners.insert(owner.clone());
+                            }
+                            // Another session's file has the plain name. The
+                            // close may see it held for that session, so the
+                            // lost file is counted here.
+                            if taken {
+                                self.census
+                                    .record_unreadable(UnreadableCause::ProtectedAbsence, 1);
+                            }
                         } else {
                             missing_unknown_owner = true;
                         }
@@ -166,8 +185,10 @@ impl OwnedSourceScan {
                         self.index.mark_bounded_sweep_unsettled();
                         continue;
                     }
-                    let protected_history_missing = missing_unknown_owner
-                        || missing_protected_owners.contains(&codex_protected_owner(&group.owner));
+                    let owner = codex_protected_owner(&group.owner);
+                    let resumed = resumed_owners.contains(&owner);
+                    let protected_history_missing =
+                        missing_unknown_owner || missing_protected_owners.contains(&owner);
                     let previously_joined = group.members.iter().any(|member| {
                         self.index
                             .files
@@ -180,6 +201,7 @@ impl OwnedSourceScan {
                     if (group.members.len() < 2
                         && !previously_joined
                         && !protected_history_missing
+                        && !resumed
                         && inventory.membership_complete(&group.owner, affected_owners.as_ref()))
                         || !group
                             .members
@@ -229,14 +251,14 @@ impl OwnedSourceScan {
                                     })
                             })
                     });
-                    if !inventory.membership_complete(&group.owner, affected_owners.as_ref())
+                    let unproven = !inventory
+                        .membership_complete(&group.owner, affected_owners.as_ref())
                         || malformed_pending
                         || protected_history_missing
                         || group.members.iter().any(|member| {
                             repurposed_protected_paths.contains(&local_index_key(&member.path))
-                        })
-                        || group.members.len() < 2
-                    {
+                        });
+                    if unproven || resumed || group.members.len() < 2 {
                         let members = group
                             .members
                             .iter()
@@ -251,8 +273,11 @@ impl OwnedSourceScan {
                         self.census
                             .causes
                             .add(ownership::INVENTORY, group.members.len());
-                        self.census
-                            .record_unreadable(UnreadableCause::AliasParser, 1);
+                        // A resume alone is held, not a read to try again.
+                        if unproven || !resumed {
+                            self.census
+                                .record_unreadable(UnreadableCause::AliasParser, 1);
+                        }
                         self.residue_index_keys.extend(members);
                         continue;
                     }
