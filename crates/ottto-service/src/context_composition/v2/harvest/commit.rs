@@ -276,6 +276,9 @@ pub(super) fn run_source_inner(
         upload_start: target.as_ref().and_then(|target| target.start),
         ..Default::default()
     };
+    if run.start_verdicts.unreadable() {
+        stats.count("verdicts_unreadable", 1);
+    }
     let today = day_of(run.now.date());
     let window = Window::ending(today);
     let now_secs = run.now.unix_timestamp();
