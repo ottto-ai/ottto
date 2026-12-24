@@ -419,12 +419,13 @@ fn start_body(out: &LineSink, state: &mut ParseState, line: &[u8], named: bool) 
     let Some((starts, _)) = out.start_counter(&mut state.counts, false) else {
         return;
     };
-    // A line that is not text gives the permission to nothing after it.
-    let Ok(text) = std::str::from_utf8(line) else {
+    let Some(at) = at.filter(|_| starts.reads_line(BODY)) else {
+        starts.allow_names(named);
         return;
     };
-    starts.allow_names(named);
-    if let Some(at) = at.filter(|_| starts.reads_line(BODY)) {
+    // A line that is not text gives the permission to nothing after it.
+    if let Ok(text) = std::str::from_utf8(line) {
+        starts.allow_names(named);
         starts
             .claude()
             .line(at, text, &ctx, None, (BODY, Raw::default()));

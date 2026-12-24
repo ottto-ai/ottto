@@ -872,23 +872,27 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     /// Each file's content where it occurs, in order; labels and wrappers
     /// between them are `other`. With no file found the block is one part.
+    /// A file starts a line: its words in the path above it are not the file.
     /// Memory notes may come quoted line by line (`quoted_run`).
     fn instructions(&mut self, text: &str, fields: &Value) -> Option<()> {
-        let find = |from: usize, needle: &str| {
-            let at = find_block(&text[from..], needle)?;
-            Some((from + at, from + at + needle.len()))
+        let find = |mut from: usize, needle: &str, inside: bool| loop {
+            let at = from + find_block(&text[from..], needle)?;
+            if inside || at == 0 || text[..at].ends_with('\n') {
+                return Some((at, at + needle.len()));
+            }
+            from = at + needle.chars().next()?.len_utf8();
         };
         let mut ends = Vec::new();
         let mut from = 0;
         for file in fields["files"].as_array().into_iter().flatten() {
             let content = file["content"].as_str().unwrap_or("");
             let memory = file["type"] == "AutoMem";
-            let plain = find(from, content).or_else(|| {
+            let plain = find(from, content, memory).or_else(|| {
                 let trimmed = content.trim();
                 if trimmed.len() == content.len() {
                     return None;
                 }
-                find(from, trimmed)
+                find(from, trimmed, memory)
             });
             let quoted = || {
                 // Only a whole row can be a quoted line.

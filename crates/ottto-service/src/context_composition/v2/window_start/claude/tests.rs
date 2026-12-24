@@ -482,6 +482,39 @@ fn instruction_files_by_place() {
     }
 }
 
+/// [behaviour] A file whose words also stand in its own path is the text
+/// below the path, so what was read from the cache before it is not its own.
+#[test]
+fn an_instruction_file_is_not_its_own_path() {
+    let open = "<system-reminder>\nCodebase and user instructions\nContents of /work/repo/docs/CLAUDE.md:\n";
+    let close = "\n</system-reminder>";
+    let block = format!("{open}docs{close}");
+    let files = json!({"type":"instructions","files":[
+        {"path":"/work/repo/docs/CLAUDE.md","type":"Project","content":"docs"}]});
+    start_token_meter::with_test_lend(|| {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s1", "Base.", json!([])),
+            attachment(files, &block),
+            body("b1", "user", json!(block)),
+            request("r1", "s1", &["b1"]),
+        ]);
+        let expected = Expected::default()
+            .text(SYSTEM, "Base.")
+            .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
+            .text(OTHER, open)
+            .text(
+                named(YourSetup, Kind::Instructions, "docs/CLAUDE.md"),
+                "docs",
+            )
+            .text(OTHER, close)
+            .add(SYSTEM, BLOCK_TOKENS);
+        let places = file.reply("r1", expected.total(), true).unwrap();
+        assert_eq!(sizes(&places), expected.sizes());
+    });
+}
+
 /// [behaviour] Memory notes sent quoted line by line are memory notes: the
 /// whole file, or the lines that were sent of a file cut short. A single
 /// quoted line that another text holds is not taken for the file.
