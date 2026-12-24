@@ -941,7 +941,8 @@ Deleted custody selects fresh, under existing first-read/cutoff gates, with no A
 
 ### Session-day counts
 
-After 15 minutes of uptime the context reader checks hourly for a run in
+After 15 minutes of uptime, or at the first import step on a Mac with no
+saved run, the context reader checks hourly for a run in
 the current 8-hour UTC slot. Unless a first-install follow-up is pending,
 a different or missing build on the last run in that slot allows one more
 run with the day's remaining full-read budget.

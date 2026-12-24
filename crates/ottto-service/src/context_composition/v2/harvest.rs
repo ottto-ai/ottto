@@ -1,6 +1,7 @@
 //! The run: gate, discovery, budgets, reading, commit per scope and upload.
 //!
-//! After `MIN_UPTIME` the loop wakes hourly at utility QoS. It runs once per
+//! After `MIN_UPTIME`, or the first import step on a Mac with no saved run,
+//! the loop wakes hourly at utility QoS. It runs once per
 //! 8-hour UTC slot (`RUN_SLOT_SECS`) and again on a build change. It allows
 //! one follow-up after first install. Activity after the first
 //! day imports can bring that hourly pass forward to ten minutes after start.
@@ -223,6 +224,19 @@ impl RegistrationWake {
         }
     }
 
+    // A Mac with no saved run starts at its first import step, not after the
+    // uptime wait. The step's wake stays set: the pass that pins runs first.
+    pub(super) fn first(&self, dir: &Path, limit: Duration) {
+        if !matches!(dir.join("run.json").try_exists(), Ok(false)) {
+            return std::thread::sleep(limit);
+        }
+        let pending = self.pending.lock().unwrap();
+        drop(
+            self.ready
+                .wait_timeout_while(pending, limit, |p| !p.history),
+        );
+    }
+
     pub(super) fn wait(&self, dir: &Path, deadline: Instant, floor: Instant) -> Wake {
         let mut pending = self.pending.lock().unwrap();
         let wake = loop {
@@ -265,7 +279,7 @@ pub(in crate::context_composition) fn spawn_v2_sync() -> Result<()> {
         .spawn(move || {
             set_utility_qos();
             let dir = state_dir(&ottto_core::default_support_dir());
-            std::thread::sleep(MIN_UPTIME);
+            REGISTRATION.first(&dir, MIN_UPTIME);
             let mut worktrees = WorktreeCache::default();
             let mut dispatch = |reason| {
                 worktrees.history = reason == Wake::History;
