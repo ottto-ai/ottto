@@ -1042,9 +1042,10 @@ treats that reply as a copy when it is the file's first, follows no other
 counted line and is dated before the file. To know the opening line after a
 resume it reads the file's first bytes again, only when the rest holds. A
 copy that does not match counts as a request, like any recent copy without
-a marker. When the parent's reply was written on several lines, only the
-first is skipped: the others add no request, no charge and no opening, but
-their lengths and a cache change they report count in the agent's day.
+a marker. When the parent's reply was written on several lines, this check
+skips the first. Recent later lines without a marker add no request, no charge
+and no opening, but their lengths and a cache change they report can count in
+the agent's day.
 If the line is ever renamed, `replies_before_birth` rises.
 The replay age check remains a diagnostic and guards the first charge.
 A record summing several prompts cannot supply one order.
@@ -1079,7 +1080,7 @@ or model. A change of names only is not one; saved rows keep their names. A
 window open across such a change can hold a command's tokens under an old and
 a new name, order rows around a cache boundary differently, and share and
 round differently by row, until its next compaction. A raise has a price: a
-day that loses its split by type is left out of the complete days until it
+day that loses its split by type can drop out of the complete days until it
 leaves the period, for every Mac of the account. Whoever proposes a raise shows
 how many days and tokens it leaves without types on a real Mac, and it goes out
 together with any other planned raise.
@@ -1382,9 +1383,11 @@ output arrives. Tagged results use the provider ID even with labels on.
 Earlier call text keeps its original classification. Command names always
 use the same closed list, regardless of readable labels. A command line has
 one name, from the first program of each pipe that prints, or from the one
-`xargs` runs there. Of several names it keeps the one with the largest line
-limit the classifier saw, with `other`, or one of the fixed pairs. A program that
-usually prints one line gives way to a listed one that prints more.
+`xargs` runs in the same pipe, outside a group or a line that ends in a pipe.
+Of several names it keeps the listed one with the largest line limit, where no
+limit ranks as 20 lines and the first wins a tie, with `other`, or one of the
+fixed pairs. A program that usually prints one line gives way to a listed one
+that prints more.
 Counting continues at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
