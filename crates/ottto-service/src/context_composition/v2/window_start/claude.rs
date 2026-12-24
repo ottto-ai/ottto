@@ -265,6 +265,34 @@ fn key(text: &str) -> u64 {
     words.chain(rest).fold(0, step)
 }
 
+/// The type and id of a tool list or a request's body, from the plain
+/// strings Claude Code writes before the long text. `None` for any other
+/// line or order of keys: that line is decoded.
+fn front_id(line: &str) -> Option<(&str, &str)> {
+    /// A string without escapes and what follows it.
+    fn plain(text: &str) -> Option<(&str, &str)> {
+        let (value, rest) = text.strip_prefix('"')?.split_once('"')?;
+        (!value.contains('\\')).then_some((value, rest))
+    }
+    let mut rest = line.strip_prefix('{')?.strip_suffix('}')?;
+    let mut kind = None;
+    loop {
+        let (name, after) = plain(rest)?;
+        let (value, after) = plain(after.strip_prefix(':')?)?;
+        rest = after.strip_prefix(',')?;
+        match (name, kind) {
+            ("type", None) if matches!(value, "api-request-shape" | "api-request-blob") => {
+                kind = Some(value);
+            }
+            ("type", _) => return None,
+            ("shapeHash", Some("api-request-shape")) | ("hash", Some("api-request-blob")) => {
+                return Some((kind?, value));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The classifier's context for a line past the first request.
 fn later<'a>(ctx: &LineCtx<'a>) -> LineCtx<'a> {
     LineCtx {
@@ -341,13 +369,14 @@ impl Starts {
         if let Some(labels) = labels {
             self.allow_names(labels);
         }
+        if let Some((kind, id)) = front_id(text.trim()) {
+            self.keep(kind, key(id), place(), labels);
+            return None;
+        }
         let owned: Option<String>;
         let line = decode_view!(text, owned, LogLine)?;
         let kind = line.kind.str();
         let kind = kind.as_deref().unwrap_or("");
-        // Only a body goes by the line before it. Any other line without a
-        // time of its own names nothing.
-        let labels = labels.unwrap_or(kind == "api-request-blob" && self.named);
         let field = match kind {
             "api-request-shape" => line.shape_hash,
             "api-request-blob" => line.hash,
@@ -355,16 +384,14 @@ impl Starts {
             _ => Raw::default(),
         };
         let field = field.str().map(|value| key(&value));
-        if let Some(hash) = field.filter(|_| kind == "api-request-shape") {
-            self.shapes.insert(hash, (place(), labels));
+        if matches!(kind, "api-request-shape" | "api-request-blob") {
+            self.keep(kind, field?, place(), labels);
             return None;
         }
         let waiting = self.waiting.as_mut()?;
-        waiting.unnamed |= !labels && matches!(kind, "api-request" | "attachment");
+        // A line without a time of its own names nothing.
+        waiting.unnamed |= labels != Some(true) && matches!(kind, "api-request" | "attachment");
         match (kind, field) {
-            ("api-request-blob", Some(hash)) => {
-                waiting.bodies.insert(hash, (place(), labels));
-            }
             ("api-request", Some(id)) => {
                 waiting.requests.insert(id, place());
             }
@@ -384,6 +411,18 @@ impl Starts {
             _ => {}
         }
         None
+    }
+
+    /// Keeps the place of a tool list or of a request's body. Only a body
+    /// goes by the line before it; a list without a time names nothing.
+    fn keep(&mut self, kind: &str, id: u64, at: At, labels: Option<bool>) {
+        if kind == "api-request-shape" {
+            self.shapes.insert(id, (at, labels.unwrap_or(false)));
+        } else if let Some(waiting) = &mut self.waiting {
+            waiting
+                .bodies
+                .insert(id, (at, labels.unwrap_or(self.named)));
+        }
     }
 
     /// `read` gives a line again by its place, `path` an instruction file's

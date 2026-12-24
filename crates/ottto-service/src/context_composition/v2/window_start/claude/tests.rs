@@ -31,7 +31,10 @@ impl File {
     }
 
     fn feed_dated(&mut self, line: &Value, dated: bool) {
-        let text = line.to_string();
+        self.feed_text(&line.to_string(), dated);
+    }
+
+    fn feed_text(&mut self, text: &str, dated: bool) {
         let at = At {
             offset: self.bytes.len() as u64,
             len: text.len() as u64,
@@ -40,7 +43,7 @@ impl File {
         self.bytes.extend_from_slice(text.as_bytes());
         self.bytes.push(b'\n');
         let labels = dated.then_some(true);
-        let _ = (self.starts).line(at, &text, &ctx(), labels, ("", Raw::default()));
+        let _ = (self.starts).line(at, text, &ctx(), labels, ("", Raw::default()));
     }
 
     fn reply(&mut self, request: &str, measured_input: u64, labels: bool) -> Option<Places> {
@@ -987,4 +990,96 @@ fn an_odd_request_reference_changes_no_count() {
     assert_eq!(answered(line), None);
     let line = r#"{"type":"assistant","requestRef":"a"}"#;
     assert_eq!(answered(line).as_deref(), Some("a"));
+}
+
+/// [behaviour] A tool list or a request's body is indexed under the id the
+/// whole line gives, wherever the id is, and not at all without one.
+#[test]
+fn a_look_at_the_front_of_a_line_agrees_with_the_whole_line() {
+    // The line, and whether its front is enough.
+    let lines = [
+        (
+            r#"{"type":"api-request-shape","sessionId":"s","shapeHash":"a","timestamp":"t","shape":{}}"#,
+            true,
+        ),
+        (
+            r#"{"type":"api-request-blob","sessionId":"s","agentId":"g","hash":"b","message":{}}"#,
+            true,
+        ),
+        // The same words again in the text.
+        (
+            r#"{"type":"api-request-blob","hash":"b","message":{"hash":"x","content":"\"hash\":\"y\""}}"#,
+            true,
+        ),
+        (
+            r#"{"type":"api-request-blob","message":{"hash":"x","content":"\"hash\":\"y\""},"hash":"b"}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-blob","sessionId":"\",\"hash\":\"y","hash":"b","message":{}}"#,
+            false,
+        ),
+        // Another place, order or spacing.
+        (
+            r#"{"hash":"b","type":"api-request-blob","message":{}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-shape","shape":{},"shapeHash":"a"}"#,
+            false,
+        ),
+        (
+            r#"{ "type": "api-request-blob", "hash": "b", "message": {} }"#,
+            false,
+        ),
+        // An escape in the id, and an escaped type.
+        (
+            r#"{"type":"api-request-blob","hash":"\u0062","message":{}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-\u0062lob","hash":"b","message":{}}"#,
+            false,
+        ),
+        // No id, no text, or not this kind of line.
+        (
+            r#"{"type":"api-request-blob","message":{"hash":"x"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-blob","hash":7,"message":{}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-blob","shapeHash":"a","message":{}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"api-request-shape","hash":"b","shape":{}}"#,
+            false,
+        ),
+        (r#"{"type":"user","hash":"b","message":{}}"#, false),
+    ];
+    for (line, front) in lines {
+        let whole: Value = serde_json::from_str(line).unwrap();
+        let id = |kind: &str, field: &str| {
+            let id = whole[field].as_str().filter(|_| whole["type"] == kind);
+            id.map(key).into_iter().collect::<Vec<_>>()
+        };
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed_text(line, true);
+        let shapes: Vec<_> = file.starts.shapes.keys().copied().collect();
+        let bodies = &file.starts.waiting.as_ref().unwrap().bodies;
+        assert_eq!(shapes, id("api-request-shape", "shapeHash"), "{line}");
+        let bodies: Vec<_> = bodies.keys().copied().collect();
+        assert_eq!(bodies, id("api-request-blob", "hash"), "{line}");
+        assert_eq!(front_id(line).is_some(), front, "{line}");
+    }
+    // A line cut off in its text is not read from its front.
+    let cut = r#"{"type":"api-request-blob","hash":"b","message":{"#;
+    let mut file = File::default();
+    file.starts.open(false);
+    file.feed_text(cut, true);
+    assert!(file.starts.waiting.unwrap().bodies.is_empty());
 }
