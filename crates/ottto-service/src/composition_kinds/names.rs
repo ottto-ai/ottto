@@ -1,6 +1,8 @@
 //! Display names for window rows and tool definitions.
 
-use super::{is_provider, plain_text, provider, safe_text, shell, split_mcp_name};
+use super::shell::{self, Shown};
+use super::{is_provider, plain_text, provider, safe_text, split_mcp_name};
+use std::cmp::Reverse;
 use std::path::Path;
 
 /// How the text of a loaded skill begins.
@@ -13,7 +15,7 @@ fn sorted(names: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
     names
 }
 
-/// A part chain: at most three kinds, else `overflow`.
+/// Names joined sorted: at most three, else `overflow`.
 pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: &str) -> Box<str> {
     let names = sorted(names);
     match names.len() {
@@ -23,19 +25,42 @@ pub(crate) fn combined(names: impl IntoIterator<Item = &'static str>, overflow: 
     }
 }
 
-/// A command line names every program it runs, sorted and distinct, with no
-/// count or length limit. Each name is from the closed list, so the server
-/// bounds the length by that list.
-pub(crate) fn every_command(names: impl IntoIterator<Item = &'static str>) -> Box<str> {
-    let names = sorted(names);
-    if names.is_empty() {
-        return "other".into();
+/// Programs, and `git` commands, that show one line.
+pub(super) const ONE_LINE: [&str; 10] = [
+    "pwd", "date", "whoami", "which", "hostname", "uname", "uptime", "basename", "dirname", "wc",
+];
+pub(super) const ONE_LINE_GIT: [&str; 2] = ["rev-parse", "merge-base"];
+
+/// Two programs that often print side by side and keep both names.
+const PAIRS: &str = "cat + grep|cat + ls|cat + sed|git grep + git show|git grep + sed|\
+    grep + ls|grep + python3|grep + sed|ls + python3|ls + sed|rg + sed";
+
+/// How a program without a line limit ranks: the usual limit where one is set.
+const USUAL_LINES: u64 = 20;
+
+/// The one name of a command line, from what its pipes show: the program,
+/// one of the fixed pairs, or the program with the largest line limit and
+/// `other`. A part that shows one line counts only when nothing else does.
+/// Names are joined sorted, as the server expects them.
+pub(super) fn one_command(shown: &[Shown]) -> Box<str> {
+    let long = shown.iter().filter(|s| s.lines.is_none_or(|n| n > 1));
+    let names = sorted(long.clone().map(|shown| shown.name));
+    let joined = names.join(" + ");
+    match names.len() {
+        0 => shown.first().map_or("other", |shown| shown.name).into(),
+        1 => joined.into(),
+        2 if PAIRS.split('|').any(|pair| pair == joined) => joined.into(),
+        _ => {
+            // The first of those with the largest limit.
+            let known = long.filter(|shown| shown.name != "other");
+            let main = known.min_by_key(|shown| Reverse(shown.lines.unwrap_or(USUAL_LINES)));
+            combined([main.map_or("other", |shown| shown.name), "other"], "other")
+        }
     }
-    names.join(" + ").into()
 }
 
 pub(crate) fn command_name(script: &str) -> Box<str> {
-    every_command(shell::command_names(script))
+    one_command(&shell::shown_programs(script))
 }
 
 pub(crate) fn codex_command(name: &str, input: &str) -> Option<Box<str>> {
