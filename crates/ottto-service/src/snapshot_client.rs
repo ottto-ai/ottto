@@ -646,6 +646,13 @@ impl UploadFailureDiagnostics {
         }
     }
 
+    /// An answered agent status upload that failed with `status`.
+    #[cfg(test)]
+    pub(crate) fn http_for_test(status: u16) -> Self {
+        let response = ureq::Response::new(status, "test", "").unwrap();
+        Self::http("agent status upload", "agent_status", status, &response)
+    }
+
     pub(crate) fn transport(
         operation: &'static str,
         endpoint: &'static str,

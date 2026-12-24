@@ -257,8 +257,14 @@ fn a_failed_status_round_names_each_apps_cause() {
             "pi: cause=relay_token, status_family=http_4xx, http_status=403, retryable=false",
         ]
     );
+    let again = [SourceKind::ClaudeCode, SourceKind::ClaudeCode];
     assert_eq!(
-        failed(&[SourceKind::ClaudeCode, SourceKind::ClaudeCode]),
+        failed(&again),
+        ["claude_code: cause=same_content_refused"],
+        "the same rows wait"
+    );
+    assert_eq!(
+        crate::scan_clock::with_clock(61, || failed(&again)),
         ["claude_code: cause=status_upload, status_family=http_4xx, http_status=422, retryable=false, rows=2, refused_rows=not_named, field=none, check=other"]
     );
     assert_eq!(

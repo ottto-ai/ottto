@@ -58,7 +58,7 @@ fn home() -> ScratchDir {
 
 /// The entry as the Mac app receives it, without its clock.
 fn entry(home: &Path) -> Option<Value> {
-    let entry = host_app_settings(&status(home), home)?;
+    let entry = host_app_settings(&status(home), home, false, None)?;
     let mut value = serde_json::to_value(entry).expect("entry json");
     value.as_object_mut().expect("object").remove("observed_at");
     Some(value)
@@ -370,7 +370,10 @@ fn t3_settings_never_decode_secrets() {
                 },
                 "config": {"homePath": "~/claude-work", "launchArgs": "--settings SENTINEL-launch-3"}
             },
-            "codex": {"driver": "codex", "environment": {"OPENAI_API_KEY": "SENTINEL-codex-4"}}
+            "codex": {"driver": "codex", "environment": {"OPENAI_API_KEY": "SENTINEL-codex-4"}},
+            "custom_codex": {"driver": "codex", "displayName": "  Example  ", "enabled": false,
+                "config": {"homePath": "SENTINEL-ignored", "autoCompactWindow": "100000"}},
+            "nested": {"driver": "codex", "config": {"enabled": false}}
         },
         "projectSettingsOverrides": {
             "p": {"mcpServers": {"x": {"env": {"TOKEN": "SENTINEL-mcp-5"}}}}
@@ -378,7 +381,7 @@ fn t3_settings_never_decode_secrets() {
     })
     .to_string();
 
-    let parsed = resolve(parse(body.as_bytes()).expect("settings"), None);
+    let parsed = resolve(parse(body.as_bytes()).expect("settings"), None, true);
     assert_eq!(parsed.providers.len(), 2);
     for provider in &parsed.providers {
         assert!(!provider.label.contains("SENTINEL"));
@@ -389,7 +392,29 @@ fn t3_settings_never_decode_secrets() {
 
     let home = home();
     write(&home, SETTINGS, &body);
-    let wire = entry(&home).expect("entry").to_string();
+    let output = host_app_settings(&status(&home), &home, true, None).unwrap();
+    assert!(!format!("{output:?}").contains("Example"));
+    let row = json!(output);
+    assert_eq!(
+        row["codex_providers"],
+        json!([
+            {"label":"Codex","account":"default_unconfirmed","enabled":true},
+            {"label":"Example","enabled":false},
+            {"label":"Codex","enabled":false}
+        ])
+    );
+    assert!(entry(&home).unwrap().get("codex_providers").is_none());
+    let wire = row.to_string();
     assert!(!wire.contains("SENTINEL"), "{wire}");
     assert!(!wire.contains("claudeAgent_work"), "no provider id: {wire}");
+    write(
+        &home,
+        SETTINGS,
+        r#"{"providerInstances":{"codex":{"driver":"codex","config":{"homePath":"other"}}}}"#,
+    );
+    let output = host_app_settings(&status(&home), &home, true, None).unwrap();
+    assert_eq!(
+        json!(output)["codex_providers"],
+        json!([{"label":"Codex","enabled":true}])
+    );
 }

@@ -90,6 +90,7 @@ use self::status::PermanentRefusalCounts;
 use self::status::SyncCounts;
 use self::status::TerminalManifestSource;
 pub(crate) use self::telemetry_only::agent_status_source_enabled;
+#[cfg(test)]
 pub(crate) use self::telemetry_only::agent_status_source_enabled_in;
 #[cfg(test)]
 use self::telemetry_only::clear_setup_run_refresh_hold;
@@ -98,6 +99,7 @@ use self::telemetry_only::persist_machine_icon;
 #[cfg(test)]
 use self::telemetry_only::persist_machine_icon_at;
 pub(crate) use self::telemetry_only::reset_relay_authorization_backoff;
+pub(crate) use self::telemetry_only::status_round_outcome;
 pub use self::telemetry_only::upload_agent_status_snapshots;
 pub use self::telemetry_only::upload_local_health_projection_now;
 use self::telemetry_only::upload_local_health_projection_reporting;

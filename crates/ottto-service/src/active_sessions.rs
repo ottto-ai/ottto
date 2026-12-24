@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use ottto_protocol::{
@@ -52,6 +52,8 @@ const MAX_ACTIVE_SESSIONS: usize = 100;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ActiveSessionCache {
+    #[serde(default, skip_serializing_if = "HostStarts::is_empty")]
+    host_starts: HostStarts,
     #[serde(default)]
     watermarks: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +62,74 @@ struct ActiveSessionCache {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     registration_evidence:
         BTreeMap<String, crate::claude_session_registrations::RegistrationEvidence>,
+}
+
+/// Per-source maxima in Unix nanoseconds. These belong to the local file
+/// only, outside both the active list and the upload model.
+#[derive(Clone, Copy, Default, Debug, Serialize)]
+pub(crate) struct HostStarts {
+    pub(crate) t3_code: Option<i128>,
+    pub(crate) conductor: Option<i128>,
+}
+
+// A malformed display supplement must never reset existing watermarks.
+impl<'de> Deserialize<'de> for HostStarts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let start = |app: &str| value.get(app)?.as_i64().map(i128::from);
+        Ok(Self {
+            t3_code: start("t3_code"),
+            conductor: start("conductor"),
+        })
+    }
+}
+
+fn valid_session_start(source: SnapshotSource, item: &SnapshotItem, start: OffsetDateTime) -> bool {
+    match source {
+        SnapshotSource::ClaudeCode => {
+            start >= OffsetDateTime::UNIX_EPOCH
+                && item
+                    .source_last_activity_at
+                    .as_deref()
+                    .and_then(|last| OffsetDateTime::parse(last, &Rfc3339).ok())
+                    .is_some_and(|last| start <= last)
+        }
+        SnapshotSource::Codex | SnapshotSource::Pi => true,
+    }
+}
+
+impl HostStarts {
+    fn is_empty(&self) -> bool {
+        self.t3_code.is_none() && self.conductor.is_none()
+    }
+
+    fn through(mut self, now: OffsetDateTime) -> Self {
+        let valid = |start: &i128| *start <= now.unix_timestamp_nanos();
+        self.t3_code = self.t3_code.filter(valid);
+        self.conductor = self.conductor.filter(valid);
+        self
+    }
+
+    fn observe(&mut self, source: SnapshotSource, item: &SnapshotItem, now: OffsetDateTime) {
+        let Some(app) = item.local_host_app(source) else {
+            return;
+        };
+        let Some((start, true)) = item
+            .source_started_at
+            .as_deref()
+            .and_then(|at| parse_session_activity(at, now))
+        else {
+            return;
+        };
+        if !valid_session_start(source, item, start) {
+            return;
+        }
+        let latest = match app {
+            ottto_protocol::HostAppV1::T3Code => &mut self.t3_code,
+            ottto_protocol::HostAppV1::Conductor => &mut self.conductor,
+        };
+        *latest = (*latest).max(Some(start.unix_timestamp_nanos()));
+    }
 }
 
 pub fn active_session_cache_path(support_dir: &Path, source: SnapshotSource) -> PathBuf {
@@ -71,14 +141,30 @@ pub fn active_session_cache_path(support_dir: &Path, source: SnapshotSource) -> 
 /// Parsed reconciliations kept while their cache file is unchanged. The status
 /// path reads one on every local request, and a companion refresh sends many;
 /// the file changes only when a scan reconciles (always by rename).
-static RECONCILIATIONS: OnceLock<
-    Mutex<StampedFacts<PathBuf, Option<ActiveSessionReconciliation>>>,
-> = OnceLock::new();
+#[derive(Clone)]
+struct LocalStatus {
+    reconciliation: Option<Arc<ActiveSessionReconciliation>>,
+    host_starts: HostStarts,
+}
+
+static RECONCILIATIONS: OnceLock<Mutex<StampedFacts<PathBuf, LocalStatus>>> = OnceLock::new();
 
 pub fn read_active_session_reconciliation(
     support_dir: &Path,
     source: SnapshotSource,
 ) -> Option<ActiveSessionReconciliation> {
+    read_local_status(support_dir, source)
+        .reconciliation
+        .map(Arc::unwrap_or_clone)
+}
+
+pub(crate) fn host_starts(support_dir: &Path, source: SnapshotSource) -> HostStarts {
+    read_local_status(support_dir, source)
+        .host_starts
+        .through(OffsetDateTime::now_utc())
+}
+
+fn read_local_status(support_dir: &Path, source: SnapshotSource) -> LocalStatus {
     let path = active_session_cache_path(support_dir, source);
     // Held across a miss: concurrent requests wait for one parse instead of
     // each repeating it.
@@ -89,7 +175,13 @@ pub fn read_active_session_reconciliation(
     kept.reuse_or_load(
         path.clone(),
         || SourceStamp::capture_file(&path),
-        || Ok::<_, std::convert::Infallible>(read_cache(&path).reconciliation),
+        || {
+            let cache = read_cache(&path);
+            Ok::<_, std::convert::Infallible>(LocalStatus {
+                reconciliation: cache.reconciliation.map(Arc::new),
+                host_starts: cache.host_starts,
+            })
+        },
     )
     .unwrap_or_else(|never| match never {})
 }
@@ -214,7 +306,10 @@ pub(crate) fn reconcile_with_registrations(
     // Recent snapshots this scan re-read without advanced activity. A listed
     // session among them is rebuilt under the current policy and evidence.
     let mut observed = BTreeMap::<&str, &SnapshotItem>::new();
+    let observed_at = OffsetDateTime::now_utc();
+    cache.host_starts = cache.host_starts.through(observed_at);
     for snapshot in snapshots {
+        cache.host_starts.observe(source, snapshot, observed_at);
         let Some(last_activity) = snapshot.source_last_activity_at.as_deref() else {
             continue;
         };
@@ -467,19 +562,10 @@ fn active_session_from_snapshot(
         source_started_at: snapshot
             .source_started_at
             .as_deref()
-            .filter(|started| {
-                if source != SnapshotSource::ClaudeCode {
-                    return true;
-                }
-                let Ok(started) = OffsetDateTime::parse(started, &Rfc3339) else {
-                    return false;
-                };
-                started >= OffsetDateTime::UNIX_EPOCH
-                    && snapshot
-                        .source_last_activity_at
-                        .as_deref()
-                        .and_then(|last| OffsetDateTime::parse(last, &Rfc3339).ok())
-                        .is_some_and(|last| started <= last)
+            .filter(|started| match source {
+                SnapshotSource::ClaudeCode => OffsetDateTime::parse(started, &Rfc3339)
+                    .is_ok_and(|start| valid_session_start(source, snapshot, start)),
+                SnapshotSource::Codex | SnapshotSource::Pi => true,
             })
             .map(str::to_string),
         source_last_activity_at: snapshot
