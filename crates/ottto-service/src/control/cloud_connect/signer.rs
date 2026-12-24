@@ -86,6 +86,12 @@ impl From<ServerError> for Refusal {
 struct NoArgs {}
 
 #[derive(Deserialize)]
+struct HelloArgs {
+    #[serde(default)]
+    approval_kinds: Vec<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignResultArgs {
     request_id: String,
@@ -145,6 +151,7 @@ pub(super) struct Connections {
 
 #[derive(Default)]
 struct Connection {
+    vertex: bool,
     prepared: u64,
     enroll: Option<Prepared>,
     revoke: Option<Prepared>,
@@ -181,8 +188,8 @@ impl Connections {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn open(&self, connection: u64) {
-        self.lock().entry(connection).or_default();
+    pub(super) fn supports_vertex(&self) -> bool {
+        self.lock().values().any(|peer| peer.vertex)
     }
 
     fn is_open(&self, connection: u64) -> bool {
@@ -295,8 +302,11 @@ fn dispatch(
     args: Option<Value>,
 ) -> Result<Value, Refusal> {
     if command == "signer_hello" {
-        parse_args::<NoArgs>(args)?;
-        connections.open(connection);
+        let hello = parse_args::<HelloArgs>(args)?;
+        connections.lock().entry(connection).or_default().vertex = hello
+            .approval_kinds
+            .iter()
+            .any(|kind| kind == "gcp_billing_export");
         queue.record_hello();
         let facts = server.hello_facts();
         return Ok(json!({
@@ -313,7 +323,9 @@ fn dispatch(
     match command.as_str() {
         "cloud_sign_poll" => {
             parse_args::<NoArgs>(args)?;
-            Ok(json!({ "requests": queue.poll(connection) }))
+            Ok(
+                json!({ "requests": queue.poll(connection, connections.lock().get(&connection).is_some_and(|peer| peer.vertex)) }),
+            )
         }
         "cloud_sign_result" => sign_result(queue, connection, parse_args(args)?),
         "cloud_keys_claim_start" => claim_start(server, parse_args(args)?),
@@ -518,4 +530,20 @@ fn revoke(
         }
         _ => Err(Refusal::new("invalid_argument")),
     }
+}
+
+/// The previous service refused any signer_hello argument. An app can retry
+/// with an empty hello. The parser is copied so later changes cannot loosen it.
+#[test]
+fn legacy_hello_refuses_capabilities_and_accepts_fallback() {
+    let args = json!({"approval_kinds":["aws_account","gcp_billing_export"]});
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousHelloArgs {}
+    let refusal = parse_args::<PreviousHelloArgs>(Some(args)).err().unwrap();
+    assert_eq!(
+        serde_json::to_value(refusal).unwrap(),
+        json!({"code":"invalid_argument"})
+    );
+    assert!(parse_args::<PreviousHelloArgs>(Some(json!({}))).is_ok());
 }

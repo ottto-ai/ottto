@@ -2894,3 +2894,5 @@ fn qualified_skill_origins_use_local_plugin_metadata() {
 }
 
 mod account_switch;
+#[cfg(unix)]
+mod settings_unread;

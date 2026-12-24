@@ -136,6 +136,14 @@ pub fn sign_queue() -> &'static SignQueue {
     SIGN_QUEUE.get_or_init(SignQueue::default)
 }
 
+pub(super) fn approval_kinds() -> Vec<&'static str> {
+    if connections().supports_vertex() {
+        vec!["gcp_billing_export"]
+    } else {
+        Vec::new()
+    }
+}
+
 fn connections() -> &'static signer::Connections {
     CONNECTIONS.get_or_init(signer::Connections::default)
 }

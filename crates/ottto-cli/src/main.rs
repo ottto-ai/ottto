@@ -167,7 +167,7 @@ enum CloudCommand {
 }
 
 #[derive(Debug, Clone, Args)]
-struct CloudConnectArgs {
+struct CloudConnectFlags {
     #[arg(long, value_enum, help = "Cloud billing source")]
     source: CloudSourceArg,
     #[arg(
@@ -185,6 +185,14 @@ struct CloudConnectArgs {
     restart: bool,
     #[arg(long, help = "AWS CLI profile to use")]
     profile: Option<String>,
+    #[arg(long, hide = true, value_name = "P.D.T")]
+    table: Option<String>,
+    #[arg(long, hide = true, value_name = "P")]
+    metrics_project: Vec<String>,
+    #[arg(long, hide=true, requires_all=["attempt","table","location"])]
+    setup_code: Option<String>,
+    #[arg(long, hide = true, requires = "setup_code")]
+    location: Option<String>,
     #[arg(long, value_name = "SECONDS", default_value_t = 1200, value_parser = clap::value_parser!(u64).range(1..=86400), help = "Stop waiting after this many seconds")]
     timeout: u64,
     #[arg(long, help = "Show AWS CLI error text on this terminal")]
@@ -197,6 +205,68 @@ struct CloudConnectArgs {
     /// read first so a rerun stops once it saved or ended.
     #[arg(long, hide = true, value_name = "ID", requires = "request_id", value_parser = cloud_connect::valid_attempt)]
     attempt: Option<String>,
+}
+
+// clap conflicts are between flags. Here the conflict depends on the value of --source.
+#[derive(Debug, Clone)]
+struct CloudConnectArgs(CloudConnectFlags);
+
+impl std::ops::Deref for CloudConnectArgs {
+    type Target = CloudConnectFlags;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Args for CloudConnectArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        CloudConnectFlags::augment_args(cmd)
+    }
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        CloudConnectFlags::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::FromArgMatches for CloudConnectArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut args = CloudConnectFlags::from_arg_matches(matches)?;
+        let (conflict, message) = match args.source {
+            CloudSourceArg::Vertex => (
+                args.metrics || args.billing_only || args.profile.is_some(),
+                "Use --profile and --billing-only with bedrock only.",
+            ),
+            CloudSourceArg::Bedrock => (
+                args.table.is_some()
+                    || !args.metrics_project.is_empty()
+                    || args.setup_code.is_some(),
+                "Bedrock does not support one of these options.",
+            ),
+        };
+        if conflict {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                message,
+            ));
+        }
+        args.metrics_project.sort();
+        args.metrics_project.dedup();
+        if args.metrics_project.len() > 20
+            || !args
+                .metrics_project
+                .iter()
+                .all(|p| ottto_protocol::gcp_project(p))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ValueValidation,
+                "Use up to 20 Google Cloud project IDs.",
+            ));
+        }
+        Ok(Self(args))
+    }
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
 }
 
 impl CloudConnectArgs {
@@ -219,6 +289,8 @@ struct CloudCancelArgs {
     /// delete command the cancel reply prints. Only output; cancel makes no AWS call.
     #[arg(long, hide = true)]
     profile: Option<String>,
+    #[arg(long, hide = true, conflicts_with = "profile")]
+    undo: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -2398,8 +2470,8 @@ fn local_command(command: Command) -> LocalControlCommand {
                 timeout_ms: 30_000,
             },
             // Connect starts with the feature check; `cloud_connect::run` builds the rest.
-            CloudCommand::Connect(_) => LocalControlCommand::CloudStatus {
-                source: Some("bedrock".to_string()),
+            CloudCommand::Connect(args) => LocalControlCommand::CloudStatus {
+                source: Some(args.source.slug().to_string()),
             },
             CloudCommand::Cancel(args) => LocalControlCommand::CloudConnectCancel {
                 attempt_id: args.attempt,
