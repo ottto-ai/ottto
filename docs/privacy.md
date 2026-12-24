@@ -364,8 +364,11 @@ can use it to confirm a task it already knows.
 Upload settings apply going forward. Turning a setting on applies to sessions
 that are active after it is turned on: a session that has already ended keeps
 what it uploaded before, and the daemon reads no transcript again to fill it
-in. Turning a setting off takes effect on the server for data already uploaded,
-and on upload passes that start after the change.
+in. Daily context is different. When you turn on Readable labels, the Mac can
+upload tool and file names from earlier days using totals it already saved.
+Turning a setting off takes effect on the Mac when an upload pass next reads the
+setting. Turning Readable labels off also hides names already uploaded. Turning
+session links off stops new links; links already uploaded stay stored.
 
 For Codex Desktop tasks created by another task, the daemon may also inspect
 the child row's first-user-message field in memory only when Codex itself marks
@@ -952,8 +955,8 @@ read the setting:
 Workspace and repository path hashes still upload: they are the identity keys that
 group a user's sessions, and an unchanged path always gives the same hash.
 
-Turning the setting off takes effect with the next upload pass. The daemon reads
-the setting from the server when a pass starts, so:
+Turning the setting off takes effect on the Mac when an upload pass next reads it
+from the server, normally at the start of the next pass, so:
 
 - A pass that is already running when you turn labels off can still send names in
   the requests it has left.
@@ -980,10 +983,11 @@ the upload:
 Turning labels off does not delete names the Ottto server already has. They are
 hidden on Ottto's pages while labels are off, and names that are still stored can
 show again when you turn labels back on. The uploads differ: a later upload
-without names replaces the stored tool and file lists of the daily context, the
+without names can replace the stored tool and file lists of the daily context, the
 memory folder inventory, the scheduled task lists, the title and environment name
-of a Codex cloud task, and the counts of a session day that is sent again. The
-lists and cloud tasks get names back with later uploads made with labels on.
+of a Codex cloud task, and the counts of a session day the server accepts as an
+update. The lists and cloud tasks get names back with later uploads made with
+labels on.
 Session days from before you turned labels back on can stay without them. To have
 stored names deleted, delete your account in Ottto's settings, under
 **Danger zone**.
