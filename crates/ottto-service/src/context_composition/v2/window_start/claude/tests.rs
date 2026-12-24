@@ -812,24 +812,62 @@ fn a_listed_row_goes_by_the_name_it_carries() {
     });
 }
 
-/// [behaviour] A row that fits two logged names goes without one. The whole
-/// row wins, also when the name holds a colon and a space.
+/// [behaviour] A row that fits two logged names is not sure of its name. The
+/// whole row wins, also when the name holds a colon and a space.
 #[test]
-fn a_row_that_fits_two_names_has_none() {
+fn a_row_that_fits_two_names_is_not_sure() {
     let logged = BTreeSet::from(["pack", "pack: helper", "pack:helper", "mcp__red__b"]);
     for (line, name) in [
-        ("- pack: helper", Some("pack: helper")),
-        ("- pack:helper: Helps: a lot", Some("pack:helper")),
-        ("- pack:", Some("pack")),
-        ("  mcp__red__b: Cuts. ", Some("mcp__red__b")),
-        ("- pack: helper: Helps", Some("pack: helper: Helps")),
+        ("- pack: helper", Some(("pack: helper", true))),
+        ("- pack:helper: Helps: a lot", Some(("pack:helper", true))),
+        ("- pack:", Some(("pack", true))),
+        ("  - pack: Helps ", Some(("pack", true))),
+        ("  mcp__red__b: Cuts. ", Some(("mcp__red__b", true))),
+        ("- pack: helper: Helps", Some(("pack", false))),
         ("- pack:: Helps", None),
         ("- packs: Helps", None),
     ] {
-        let found = carried(&logged, line);
-        assert_eq!(found, name, "{line}");
+        assert_eq!(carried(&logged, line), name, "{line}");
     }
-    assert!(!logged.contains("pack: helper: Helps"));
+}
+
+/// [behaviour] A row that fits two names keeps its group and its size and
+/// goes without a name, also with labels on. Spaces around a row do not
+/// matter.
+#[test]
+fn an_unsure_row_has_a_group_and_no_name() {
+    let agents = "Available agent types:\n- Explore: deep: Looks\n  - Plan: Plans\n- mine: Helps\n";
+    let system = format!("Base.\n{agents}");
+    let prompt = "Please look at this. ".repeat(40);
+    start_token_meter::with_test_lend(|| {
+        let mut file = File::default();
+        file.starts.open(false);
+        file.feed(&[
+            shape("s1", &system, json!([])),
+            json!({"type":"attachment","attachment":{"type":"agent_listing_delta",
+                "addedLines":["- Explore: deep: Looks","- Plan: Plans","- mine: Helps"],
+                "addedTypes":["Explore","Explore: deep","Plan","mine"],
+                "builtInTypes":["Explore","Plan"]}}),
+            user(&prompt),
+            body("b1", "user", json!(prompt)),
+            request("r1", "s1", &["b1"]),
+        ]);
+        let lines: u64 = system.split_inclusive('\n').map(count).sum();
+        let whole = lines + count(&prompt) + MESSAGE_TOKENS + 2 * BLOCK_TOKENS;
+        let Places(Parts(parts)) = file.reply("r1", whole, true).unwrap();
+        let found: Vec<_> = parts
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| matches!(key, Key::Start(_, Kind::Agent, _)))
+            .map(show)
+            .collect();
+        let expected = [
+            Key::Start(FixedFront, Kind::Agent, None),
+            named(FixedFront, Kind::Agent, "Plan"),
+            named(YourSetup, Kind::Agent, "mine"),
+        ];
+        assert_eq!(found, expected.iter().map(show).collect::<Vec<_>>());
+    });
 }
 
 /// [behaviour] Quoted rows are the file only from its first line with text,
