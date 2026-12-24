@@ -1254,7 +1254,28 @@ fn explicit_full_move_paces_history_born_before_the_claim() {
 /// before any bootstrap completes.
 #[test]
 fn different_user_cutoff_excludes_history_without_the_gate() {
-    let fixture = HistoryFixture::new("history-upgrade-different-user");
+    start_sends_only_what_came_after(
+        "history-upgrade-different-user",
+        &[("2026-08-02T07:00:15Z", "user-b")],
+    );
+}
+
+/// Another account replaced the user's saved start in between. The start is
+/// then a new one for this Mac, so nothing of the user after it is held.
+#[test]
+fn a_start_sent_again_after_another_account_sends_what_came_after_it() {
+    start_sends_only_what_came_after(
+        "history-upgrade-start-after-another-account",
+        &[
+            ("2026-08-02T07:00:15Z", "user-b"),
+            ("2026-08-02T08:00:00Z", "user-c"),
+            ("2026-08-02T07:00:15Z", "user-b"),
+        ],
+    );
+}
+
+fn start_sends_only_what_came_after(name: &str, claims: &[(&str, &str)]) {
+    let fixture = HistoryFixture::new(name);
     let mut state = crate::backfill::BackfillState::default();
     crate::backfill::mark_backfill_complete_for_destination(
         &mut state,
@@ -1262,14 +1283,18 @@ fn different_user_cutoff_excludes_history_without_the_gate() {
         HISTORY_DESTINATION,
     );
     crate::backfill::save_backfill_state(&fixture.support, &state).expect("save user A state");
-    crate::backfill::apply_claim_backfill_policy_for_destination(
-        &fixture.support,
-        Some("from"),
-        Some("2026-08-02T07:00:15Z"),
-        "user-b",
-        Some("history-upgrade-destination-b"),
-    )
-    .expect("user B's claim records the cutoff");
+    let mut destination = String::new();
+    for (number, (start, user)) in claims.iter().enumerate() {
+        destination = format!("history-upgrade-destination-{number}");
+        crate::backfill::apply_claim_backfill_policy_for_destination(
+            &fixture.support,
+            Some("from"),
+            Some(start),
+            user,
+            Some(&destination),
+        )
+        .expect("the claim records its start");
+    }
     // The previous destination's Claude index stays behind, as in production.
     let previous = fixture.support.join("snapshots/destinations/destination-a");
     std::fs::create_dir_all(&previous).expect("create previous destination");
@@ -1279,7 +1304,7 @@ fn different_user_cutoff_excludes_history_without_the_gate() {
     let moved = fixture.cycle(
         "2026-08-02T09:00:00Z",
         HistoryCycle {
-            destination: Some("history-upgrade-destination-b"),
+            destination: Some(&destination),
             bootstrapped: false,
             ..HISTORY_CURRENT
         },
@@ -1310,55 +1335,6 @@ fn the_same_start_again_paces_the_new_destination() {
         "history-upgrade-same-start-again",
         "from",
         Some("2026-08-02T07:00:15Z"),
-    );
-}
-
-/// Another account replaced the user's saved start in between. The start is
-/// then a new one for this Mac: what the user did after it is sent, also when
-/// it was not uploaded before the other account signed in.
-#[test]
-fn a_start_sent_again_after_another_account_sends_what_came_after_it() {
-    let fixture = HistoryFixture::new("history-upgrade-start-after-another-account");
-    fixture.baseline();
-    fixture.append(HISTORY_SESSIONS[0], "req_0_2");
-    for (start, user, destination) in [
-        (
-            "2026-08-02T07:00:15Z",
-            "user-b",
-            "history-upgrade-destination-b",
-        ),
-        (
-            "2026-08-02T08:00:00Z",
-            "user-c",
-            "history-upgrade-destination-c",
-        ),
-        (
-            "2026-08-02T07:00:15Z",
-            "user-b",
-            "history-upgrade-destination-d",
-        ),
-    ] {
-        crate::backfill::apply_claim_backfill_policy_for_destination(
-            &fixture.support,
-            Some("from"),
-            Some(start),
-            user,
-            Some(destination),
-        )
-        .expect("the claim records its start");
-    }
-    let returned = fixture.cycle(
-        "2026-08-02T09:00:00Z",
-        HistoryCycle {
-            destination: Some("history-upgrade-destination-d"),
-            bootstrapped: false,
-            ..HISTORY_CURRENT
-        },
-    );
-    assert_eq!(
-        returned.uploaded,
-        BTreeSet::from([HISTORY_SESSIONS[0].to_string()]),
-        "only the session active after the user's own start"
     );
 }
 
