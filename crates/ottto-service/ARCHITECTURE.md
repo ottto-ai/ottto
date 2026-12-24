@@ -950,8 +950,9 @@ Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
 A later verification failure leaves those writes counted. For each ordinary
 shard save the estimate includes only `counts_shared_uncompressed`, the
-JSON length of its nonempty counts arrays. For each masking or consent
-rewrite it includes only the packed shard size in `session_shards`. It also
+JSON length of its nonempty counts arrays. For each sender settlement,
+masking or consent rewrite it includes only the packed shard size in
+`session_shards`. It also
 includes `receipts_uncompressed` (the JSON in the acknowledgement's windows
 map), plus install and clock file lengths. `frozen_uncompressed` stays zero
 because projected pieces live only in memory. Shared zstd frames have no
@@ -1100,20 +1101,44 @@ repository that goes unsent for its form counts in `names_refused` too.
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
 window and prompt order stay available until more than fourteen idle
-days have passed. A session resumed after up to fourteen idle days continues
-the same window, so ordinary counts also grow where counting previously
-stopped until the next compaction. If only settled keys remain, they share
-growth equally. A restart that skips bytes drops the window
+days have passed. A quiet shard keeps its windows until it is loaded, so
+fourteen days is when a window may go, not when it goes. A session resumed
+after up to fourteen idle days continues the same window, so ordinary
+counts also grow where counting previously stopped until the next
+compaction. If only settled keys remain, they share growth equally. A restart that skips bytes drops the window
 immediately. Neither settlement nor closing reads the transcript.
 
 Only a day counted under this build's rules waits for its open reply to
 settle, whichever width it would be sent in.
-A last Claude Code reply without a stop reason holds that day until the
-third UTC day unless the reply settles sooner.
-The hold expires when the server reaches the third UTC day after that day,
-48 to 72 hours after the last usage line. The next upload includes ordinary
-counts and any type totals already credited. The pending charge stays with
-the window. If it settles later, a new revision includes its totals.
+For a pending charge on day D, the sender holds the day through server
+day D+2 in UTC. From D+3 it tries to settle the counts in an already
+selected checkpoint, even on a late first visit or after a recent touch.
+This uses the same settlement as an idle read and leaves the window and
+repair data intact. Before posting, the sender verifies and publishes the
+replacement shards together with any masking changes under the account
+and label fence.
+
+If a save or verification fails after settlement starts, the sender
+prepares the scope once more from disk with settlement disabled. This
+second preparation holds only days with a still-pending charge through
+D+5. From D+6 those days can go out with the charge still pending.
+Other days follow the usual delivery rules. If preparation fails again,
+the sender skips the scope for this pass. An account or label fence
+failure stops publication and delivery for that scope.
+
+Settlement needs a matching, caught-up pin and checkpoint. A file selected
+for reading, awaiting repair or restart, quarantined or with a failed read
+normally sends its day after the two-day hold with the charge still pending.
+A later visit to the shard by the reader can still settle an idle
+quarantined file. The reader skips a pending charge with unread data,
+a failed read this pass or a pending repair or restart.
+`charge_left_waiting` counts a typed day once when the sender saves
+acceptance of all its pieces with the charge still pending. Later
+settlement can send a revised day.
+`charge_days_held` counts the days a pass held past the two-day hold
+because the save of a settled charge failed. It counts per pass, so a day
+held on three passes counts three times.
+
 The receipt keeps the layout for all pieces, including those rebuilt from
 the shard. A later attempt chooses again under a higher wire revision.
 Changing the hint alone does not reopen an answered revision. After an
