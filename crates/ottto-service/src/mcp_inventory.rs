@@ -1322,6 +1322,18 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         fixture.wait_started();
         assert!(ProbeFixture::alive(fixture.pid("direct")));
+        // Admission ignores an old lock, while stop protection still honors it.
+        fs::File::options()
+            .write(true)
+            .open(
+                fixture
+                    .fake
+                    .root
+                    .join(crate::claude_spawn_gate::REFRESH_LOCK_FILE),
+            )
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
         let server = ConfiguredServer {
             name: "synthetic".to_string(),
             disabled: false,

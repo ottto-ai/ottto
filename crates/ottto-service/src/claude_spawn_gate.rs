@@ -912,6 +912,10 @@ pub(crate) mod probe {
                 pin_claude_login(&mut command, slot);
             }
             check_deadline(deadline)?;
+            #[cfg(test)]
+            if let Some(policy) = login.and_then(test_support::probe_policy) {
+                policy.take_refresh_lock();
+            }
             let child = command.spawn()?;
             drop(command); // Close parent copies of child ends before drain/EOF.
             #[cfg(test)]
@@ -1159,18 +1163,27 @@ pub(crate) mod test_support {
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::SystemTime;
     use time::{Duration as TimeDuration, OffsetDateTime};
 
     pub(crate) struct ProbePolicy {
         pub(crate) credential: Mutex<ClaudeGateCredential>,
         pub(crate) lock_dir: PathBuf,
         reads: AtomicUsize,
+        /// The fake process takes the refresh lock as it starts.
+        refreshes: AtomicBool,
     }
 
     impl ProbePolicy {
+        /// Called between admission and start, not by the script itself: a
+        /// slow one could take the lock only after the first stop check.
+        pub(super) fn take_refresh_lock(&self) {
+            if self.refreshes.load(Ordering::SeqCst) {
+                std::fs::write(self.lock_dir.join(super::REFRESH_LOCK_FILE), []).unwrap();
+            }
+        }
+
         /// Counted before it is read: a read counted after a change saw it.
         pub(super) fn read_credential(&self) -> ClaudeGateCredential {
             self.reads.fetch_add(1, Ordering::SeqCst);
@@ -1254,6 +1267,7 @@ pub(crate) mod test_support {
                 }),
                 lock_dir: lock_dir.to_path_buf(),
                 reads: AtomicUsize::new(0),
+                refreshes: AtomicBool::new(false),
             });
             let old = PROBE_POLICIES
                 .get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -1446,16 +1460,9 @@ pub(crate) mod test_support {
             let root = &fake.root;
             std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(root.join("output"), output).unwrap();
-            if matches!(mode, "protected" | "escaped") {
-                // There before the probe starts, however slowly its script
-                // does. Old: admission ignores it, stop protection honors it.
-                std::fs::File::create(root.join(super::REFRESH_LOCK_FILE))
-                    .and_then(|lock| {
-                        lock.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))
-                    })
-                    .unwrap();
-            }
             let policy = ProbePolicyGuard::new(&ClaudeConfigDirSlot::Default, root);
+            let refreshes = matches!(mode, "protected" | "escaped");
+            policy.policy.refreshes.store(refreshes, Ordering::SeqCst);
             let quote =
                 |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
             let initialize_pause = if mode == "mcp-delayed" {
