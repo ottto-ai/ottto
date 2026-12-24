@@ -344,6 +344,12 @@ fn only_the_unsettled_typed_day_waits_across_restart() {
             }
         });
         e.relay.live.as_mut().unwrap().token_types = flag;
+        let mut gate = e.index.gate.clone();
+        gate.current.token_types = flag;
+        assert_eq!(
+            gate.holds_posted(Some(&marker::saved_record(&e)), None),
+            flag && counted
+        );
         e.run(false);
         assert_eq!(e.relay.bodies[0].get("names").is_some(), flag);
         let decoded = decode(&e.relay.bodies[0]);

@@ -84,9 +84,12 @@ pub(in crate::context_composition::v2) fn swapped(
 impl Gate {
     // The day a normal upload still holds back for an open reply's charge.
     fn held_day(&self, record: &Record) -> Option<Day> {
-        record
-            .pending_day()
-            .filter(|&day| self.day(&record.destination).saturating_sub(day) <= CHARGE_HOLD_DAYS)
+        let day = record.pending_day()?;
+        let (_, sums) = record.units.get(&day)?;
+        (self.by_column()
+            && sums.counted_by_type()
+            && self.day(&record.destination).saturating_sub(day) <= CHARGE_HOLD_DAYS)
+            .then_some(day)
     }
 
     pub(in crate::context_composition::v2) fn first(
