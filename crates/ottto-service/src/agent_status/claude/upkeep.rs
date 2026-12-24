@@ -613,10 +613,17 @@ pub(in crate::agent_status) fn collection_paused_status(
     }
 }
 
-/// This check resolved the slot's own login and stopped only at its limits,
-/// which the account reads setting withholds. A pause for any other reason
-/// may carry the hashes of an earlier check.
+/// The check made at `captured_at` resolved the slot's own login and stopped
+/// only at its limits, which the account reads setting withholds. A kept
+/// status or a pause for any other reason can carry an earlier check's hashes.
 pub(crate) fn claude_login_checked_without_limits(
+    status: &ClaudeConfigSlotCollectionStatusV1,
+    captured_at: &str,
+) -> bool {
+    status.observed_at.as_deref() == Some(captured_at) && claude_limits_withheld(status)
+}
+
+pub(in crate::agent_status) fn claude_limits_withheld(
     status: &ClaudeConfigSlotCollectionStatusV1,
 ) -> bool {
     status.state == ClaudeConfigSlotCollectionStateV1::CollectionPaused

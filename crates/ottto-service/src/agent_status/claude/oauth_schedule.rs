@@ -522,6 +522,18 @@ pub(in crate::agent_status) fn note_claude_explicit_refresh_attempt(
     );
 }
 
+/// A refresh stopped by the account reads setting right before its request was
+/// no attempt.
+pub(in crate::agent_status) fn undo_claude_explicit_refresh_attempt(
+    account_identifier_hash: &str,
+    organization_identifier_hash: &str,
+) {
+    claude_explicit_refresh_attempts().retain(|attempt| {
+        attempt.account_identifier_hash != account_identifier_hash
+            || attempt.organization_identifier_hash != organization_identifier_hash
+    });
+}
+
 /// Until when each binding's last 429 asked us to wait, kept in memory too: an
 /// explicit refresh never reads inside it, even if the persisted breaker is
 /// not usable (for example after a configuration change).

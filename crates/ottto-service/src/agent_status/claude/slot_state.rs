@@ -665,7 +665,6 @@ pub(crate) fn annotate_claude_accounts_status(
     mut status: ClaudeAccountsStatusV1,
 ) -> ClaudeAccountsStatusV1 {
     let persisted = read_persisted_claude_slot_collection_state();
-    let account_reads_off = account_reads_off();
     for descriptor in std::iter::once(&mut status.default_slot)
         .chain(status.managed_slots.iter_mut())
         .chain(status.external_slots.iter_mut())
@@ -685,9 +684,16 @@ pub(crate) fn annotate_claude_accounts_status(
             {
                 descriptor.collection.quota_snapshot = None;
             }
-            // Provider limits from before the setting was turned off; limits
-            // Claude Code itself saved never have this copy.
-            if account_reads_off && descriptor.collection.quota_snapshot.take().is_some() {
+        }
+    }
+    // Provider limits from before the setting was turned off; limits Claude
+    // Code itself saved never have this copy.
+    if account_reads_off() {
+        for descriptor in std::iter::once(&mut status.default_slot)
+            .chain(status.managed_slots.iter_mut())
+            .chain(status.external_slots.iter_mut())
+        {
+            if descriptor.collection.quota_snapshot.take().is_some() {
                 descriptor.collection.has_account_windows = false;
                 descriptor.collection.has_scoped_limits = false;
                 descriptor.collection.has_credit_balances = false;

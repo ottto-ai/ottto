@@ -486,6 +486,28 @@ fn pause_stops_due_logins_until_resume() {
     }
 }
 
+/// [regress] The first attempt of a login, held before its request, left its
+/// attempt time behind and the login waited out the cadence.
+#[test]
+fn a_first_attempt_that_was_held_leaves_no_entry() {
+    let collector = collector("held-first-attempt");
+    let before = collector.state.load_file();
+    let mut attempt = collector.state.load("identity");
+    let unread = attempt.clone();
+    attempt.identity = "identity".to_string();
+    attempt.last_fetch_epoch_seconds = unix_seconds(now());
+    collector.state.save(&attempt).unwrap();
+    collector.state.restore("identity", &unread).unwrap();
+    assert_eq!(collector.state.load_file(), before);
+
+    collector.state.save(&attempt).unwrap();
+    let earlier = attempt.clone();
+    attempt.last_fetch_epoch_seconds += 1;
+    collector.state.save(&attempt).unwrap();
+    collector.state.restore("identity", &earlier).unwrap();
+    assert!(collector.state.load("identity") == earlier);
+}
+
 pub(super) fn set_disclosure(collector: &Collector, disclosure: &str) {
     let mut persisted: Value =
         serde_json::from_slice(&fs::read(collector.grants().path()).expect("read")).expect("json");

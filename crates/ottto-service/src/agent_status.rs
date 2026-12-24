@@ -77,7 +77,7 @@ mod types;
 pub(crate) use account_reads::{
     account_read_held, account_read_held_in, account_reads_connection_changed, account_reads_off,
     account_reads_unanswered, collection_without_withheld_limits, note_account_reads_answer,
-    withholds_limits, without_withheld_limits, AccountRead,
+    without_withheld_codex_limits, without_withheld_limits, AccountRead,
 };
 #[cfg(test)]
 use claude::collect::apply_claude_statusline_context_provenance;
@@ -223,6 +223,7 @@ use claude::oauth_schedule::claude_transient_failures;
 use claude::oauth_schedule::note_claude_explicit_refresh_attempt;
 pub(crate) use claude::oauth_schedule::request_claude_explicit_refresh;
 use claude::oauth_schedule::set_claude_binding_time;
+use claude::oauth_schedule::undo_claude_explicit_refresh_attempt;
 pub(crate) use claude::oauth_schedule::with_claude_pass;
 #[cfg(test)]
 use claude::oauth_schedule::ClaudeBindingTime;
@@ -426,6 +427,7 @@ use claude::upkeep::blocked_claude_upkeep_status;
 use claude::upkeep::capacity_exceeded_status;
 #[cfg(test)]
 use claude::upkeep::claude_default_slot_collection_status;
+use claude::upkeep::claude_limits_withheld;
 pub(crate) use claude::upkeep::claude_login_checked_without_limits;
 use claude::upkeep::claude_relogin_warning;
 use claude::upkeep::collection_in_progress_status;
@@ -517,7 +519,6 @@ use codex::collect::codex_canonical_identity_spelling;
 use codex::collect::codex_cli_meta;
 use codex::collect::codex_last_known_slot_reading;
 use codex::collect::codex_probe_failed_only;
-pub(crate) use codex::collect::codex_setup_is_open;
 #[cfg(test)]
 use codex::collect::codex_source_health_snapshot;
 #[cfg(test)]

@@ -267,6 +267,15 @@ pub(crate) fn cancel(operation_id: &str) -> bool {
     true
 }
 
+/// Whether a person asked to stop the running sign-in of `operation_id`.
+pub(crate) fn stop_requested(operation_id: &str) -> bool {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|run| run.operation_id == operation_id && run.cancelled())
+}
+
 /// Whether the operation has a daemon-run sign-in that has not ended.
 pub(crate) fn is_running(operation: &CodexAccountSetupOperationV1) -> bool {
     operation

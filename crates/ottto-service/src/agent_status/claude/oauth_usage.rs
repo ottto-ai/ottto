@@ -47,6 +47,7 @@ use crate::agent_status::record_claude_oauth_usage_failure;
 use crate::agent_status::rfc3339_from_unix_seconds;
 use crate::agent_status::set_claude_binding_time;
 use crate::agent_status::try_claude_oauth_collection_attempt;
+use crate::agent_status::undo_claude_explicit_refresh_attempt;
 use crate::agent_status::write_claude_oauth_usage_cache;
 use crate::agent_status::AgentDiagnosticSeverity;
 use crate::agent_status::AgentStatusDiagnostic;
@@ -710,6 +711,12 @@ pub(in crate::agent_status) fn collect_claude_oauth_usage_unstamped(
     .is_some()
     {
         drop(token);
+        if explicit_refresh_due {
+            undo_claude_explicit_refresh_attempt(
+                account_identifier_hash,
+                organization_identifier_hash,
+            );
+        }
         let result = match exact_stale_fallback {
             Some(cache) => Ok(claude_oauth_usage_from_cache(cache, now)),
             None => Err("Ottto may not ask about this account now.".to_string()),

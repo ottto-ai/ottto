@@ -283,8 +283,9 @@ with the settings answer it already requests. While the answer is off:
   the list of reset credits; its limits are saved but not shown or sent. A Codex
   so old that it answers only the full read cannot finish a sign-in meanwhile;
 - saved limits stay on disk but no status shows or uploads them. The account and
-  workspace of each home stay known from the last validated reading and the login
-  file, so sessions keep counting where they did;
+  workspace of each home stay known from the last validated reading while the
+  login file still names them. Sessions already counted keep their account. A new
+  session can get its account from an older reading than it would with reads on;
 - a session can start without limits, for a login that an earlier read validated
   at any time. Every login and account check still applies.
 
@@ -296,8 +297,9 @@ before any account read; an answer without the field leaves reads as they were
 before the setting existed. The last answer is kept for the current connection in
 `account-reads.json`; **Forget this Mac** deletes it. If the disk refuses every
 write, an "off" lasts until the daemon restarts, and is saved again with the next
-answer that says so. An "off" reaches the daemon with its next settings request,
-normally within two minutes. A read already running finishes.
+answer that says so. An "off" reaches the daemon with its next check-in, usage
+upload or question about this setting, normally within two minutes. A read already
+running finishes.
 
 Pausing Codex stops its automatic limit reads. **Refresh limits** still reads
 while Codex is paused, unless the setting is off.

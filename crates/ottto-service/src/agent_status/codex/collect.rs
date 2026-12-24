@@ -108,7 +108,6 @@ use crate::agent_status::COMMAND_TIMEOUT;
 use crate::agent_status::MAX_AVAILABLE_MODELS;
 use crate::agent_status::{CODEX_LOGIN_REJECTED_FAILURE_PREFIX, CODEX_NO_ACCOUNT_FAILURE_PREFIX};
 use crate::snapshots::SnapshotSource;
-use ottto_protocol::{CodexAccountSetupOperationStateV1, CodexAccountSetupOperationV1};
 
 // One failure latch per read stage, never per account or slot.
 pub(in crate::agent_status) fn note_codex_scope_read(
@@ -599,6 +598,16 @@ pub(in crate::agent_status) fn codex_source_health_snapshot(
     let probe_failed_only = |candidate: &&CodexSlotCandidate| {
         codex_probe_failed_only(&candidate.status, &candidate.snapshot)
     };
+    // Limits withheld by the setting from a login that is otherwise fine.
+    let limits_withheld = |candidate: &CodexSlotCandidate| {
+        candidate.status.state == CodexAccountSlotCollectionStateV1::ProviderUnavailable
+            && candidate.binding.is_some()
+            && candidate
+                .status
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == ACCOUNT_READS_OFF_CODE)
+    };
     let custom_needs_attention = candidates.iter().any(|candidate| {
         candidate.slot.ownership == CodexAccountSlotOwnershipV1::Managed
             && !matches!(
@@ -607,12 +616,7 @@ pub(in crate::agent_status) fn codex_source_health_snapshot(
                     | CodexAccountSlotCollectionStateV1::DuplicateAccount
             )
             && !probe_failed_only(&candidate)
-            // Limits withheld by the setting: the login itself is fine.
-            && !candidate
-                .status
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == ACCOUNT_READS_OFF_CODE)
+            && !limits_withheld(candidate)
     });
     let usage_read_failed = candidates
         .iter()
@@ -624,7 +628,8 @@ pub(in crate::agent_status) fn codex_source_health_snapshot(
     if !custom_needs_attention && source_health_snapshot.status != AgentStatusState::Available {
         if let Some(healthy_anchor) = candidates.iter().find(|candidate| {
             candidate.slot.ownership == CodexAccountSlotOwnershipV1::Managed
-                && candidate.status.state == CodexAccountSlotCollectionStateV1::Fresh
+                && (candidate.status.state == CodexAccountSlotCollectionStateV1::Fresh
+                    || limits_withheld(candidate))
         }) {
             source_health_snapshot = healthy_anchor.snapshot.clone();
         }
@@ -1304,24 +1309,17 @@ fn read_codex_home_now(
         })
 }
 
-/// While account reads are held, only a sign-in that is still open may read
-/// the account it signs in.
+/// While account reads are held, only a sign-in that is still open, and that
+/// nobody is stopping, may read the account it signs in.
 fn codex_sign_in_may_read(operation_id: &str, slot_id: &str) -> bool {
     account_read_held(SnapshotSource::Codex, AccountRead::ByHand).is_none()
-        || ottto_core::FileCodexAccountSlotSettingsStore::default()
-            .setup_operation(operation_id)
-            .is_ok_and(|operation| {
-                operation.slot_id.as_deref() == Some(slot_id) && codex_setup_is_open(&operation)
-            })
-}
-
-/// The setup still waits for its sign-in or checks it.
-pub(crate) fn codex_setup_is_open(operation: &CodexAccountSetupOperationV1) -> bool {
-    matches!(
-        operation.state,
-        CodexAccountSetupOperationStateV1::WaitingForUserLogin
-            | CodexAccountSetupOperationStateV1::Validating
-    )
+        || (!crate::codex_sign_in::stop_requested(operation_id)
+            && ottto_core::FileCodexAccountSlotSettingsStore::default()
+                .setup_operation(operation_id)
+                .is_ok_and(|operation| {
+                    operation.slot_id.as_deref() == Some(slot_id)
+                        && ottto_core::codex_account_slots::setup_is_open(&operation)
+                }))
 }
 
 /// One provider read of a Codex home's quota from its local app-server.

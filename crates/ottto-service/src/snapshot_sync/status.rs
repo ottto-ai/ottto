@@ -1349,6 +1349,7 @@ pub(super) fn ask_account_reads_setting(
 /// failure waits for the next check-in.
 fn ask_account_reads_setting_if_unanswered() {
     if crate::agent_status::account_reads_unanswered() {
+        eprintln!("account reads: waiting for the first answer");
         let asked = load_snapshot_device_credentials().and_then(|(device, device_secret)| {
             let client = SnapshotApiClient::new(snapshot_api_base_url()?);
             ask_account_reads_setting(&client, &device, &device_secret)

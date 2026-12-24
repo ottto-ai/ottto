@@ -11,7 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
-- The Mac now follows the account reads setting of your Ottto account. While it is off, Ottto asks Anthropic and OpenAI nothing about your account: limits can be missing, and saved accounts are no longer kept signed in. Sessions still start, and sessions keep counting under the same account. What your coding apps save on your Mac themselves can still be uploaded.
+- The Mac now follows the account reads setting of your Ottto account. While it is off, Ottto asks Anthropic and OpenAI nothing about your account: limits can be missing, and saved accounts are no longer kept signed in. The check of a Codex sign-in you have open still runs. A login that an earlier read checked can still start sessions, and sessions already counted keep their account. What your coding apps save on your Mac themselves can still be uploaded.
 - Pausing Codex now also stops its automatic limit reads. Refresh limits still reads while Codex is paused.
 - When the settings check at the start of an upload pass fails, session-start sizes with names and the MCP inventory now wait for the next pass instead of using the last saved Readable labels setting.
 - Usage uploads now switch from compressed to uncompressed only when the server

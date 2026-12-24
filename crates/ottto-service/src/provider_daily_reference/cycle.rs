@@ -741,7 +741,7 @@ fn collect_account_once(
 
     // Held or paused while that was written: no request, so no attempt.
     if !transport.source_on() {
-        let _ = state_store.save(&before_attempt);
+        let _ = state_store.restore(&identity, &before_attempt);
         return paused();
     }
     let payload = match reader.fetch_window(&login.credential, &window_start, &window_end) {

@@ -56,7 +56,9 @@ pub(in crate::control) fn load_codex_account_settings_for_status_read(
             &(&settings, saved_quota_generation),
             Instant::now(),
         ) {
-            return Ok(cached.annotated.clone());
+            return Ok(crate::agent_status::without_withheld_codex_limits(
+                cached.annotated.clone(),
+            ));
         }
     }
     let annotated = crate::agent_status::annotate_codex_accounts_status(settings.clone());
@@ -228,20 +230,18 @@ pub(in crate::control) fn check_codex_account(
         crate::agent_status::AccountRead::ByHand,
     )
     .is_some()
-        && !crate::agent_status::codex_setup_is_open(
-            &store
-                .setup_operation(operation_id)
-                .map_err(codex_account_slot_settings_error)?,
-        )
     {
-        return store
-            .load()
-            .map_err(codex_account_slot_settings_error)
-            .map(crate::agent_status::annotate_codex_accounts_status);
+        let status = store
+            .begin_validation_if_open(schema_version, operation_id)
+            .map_err(codex_account_slot_settings_error)?;
+        if !ottto_core::codex_account_slots::setup_is_open(&status.setup_operation) {
+            return Ok(crate::agent_status::annotate_codex_accounts_status(status));
+        }
+    } else {
+        store
+            .begin_validation(schema_version, operation_id)
+            .map_err(codex_account_slot_settings_error)?;
     }
-    store
-        .begin_validation(schema_version, operation_id)
-        .map_err(codex_account_slot_settings_error)?;
     let slot_id = codex_setup_slot_id(&store, operation_id)?;
     if store
         .is_verifying_pinned_workspace(operation_id)

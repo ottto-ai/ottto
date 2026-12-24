@@ -215,13 +215,15 @@ fn a_codex_login_without_limits_needs_no_attention_while_reads_are_off() {
         candidate.status.state,
         CodexAccountSlotCollectionStateV1::ProviderUnavailable
     );
-    let codes = |candidate: CodexSlotCandidate| {
-        let health = codex_source_health_snapshot(
-            &[candidate],
+    let health = |candidate: &CodexSlotCandidate| {
+        codex_source_health_snapshot(
+            std::slice::from_ref(candidate),
             "2026-08-23T00:00:00Z",
             "2026-08-23T00:15:00Z",
-        );
-        codex_source_health_codes(&health)
+        )
+    };
+    let attention = |candidate: &CodexSlotCandidate| {
+        codex_source_health_codes(&health(candidate))
             .iter()
             .any(|code| code.starts_with("codex_registered_slot_needs_attention"))
     };
@@ -233,8 +235,86 @@ fn a_codex_login_without_limits_needs_no_attention_while_reads_are_off() {
         1,
     );
     signed_out.status.state = CodexAccountSlotCollectionStateV1::NeedsLogin;
-    assert!(!codes(candidate));
-    assert!(codes(signed_out));
+    assert!(!attention(&candidate));
+    assert!(attention(&signed_out));
+    // It stands in for a default login that is missing, like a login with
+    // limits does.
+    assert_eq!(health(&candidate).status, AgentStatusState::Available);
+
+    // Another account signed in there still needs attention.
+    candidate.slot.registered_binding = Some(("other".to_string(), "other".to_string()));
+    candidate.binding = enforce_codex_registered_binding(
+        &candidate.slot,
+        &mut candidate.snapshot,
+        &mut candidate.status,
+    );
+    assert!(attention(&candidate));
+}
+
+/// [regress] A percentage in the detected uses outlived the status it came
+/// from; Claude's "no weekly limit" and a Codex list read before the change
+/// still said something about the limits.
+#[test]
+fn off_clears_every_copy_of_a_provider_limit() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let scratch = crate::test_scratch::ScratchDir::new("account-reads-copies");
+    let (support, _guard) = support_dir(&scratch);
+    connect(&support, DEVICE);
+    answer(Some(false));
+    let daemon = daemon_with_health(codex_no_limits());
+    let mut health = daemon.status(TOKEN).expect("status").sources.remove(0);
+    health.detected_uses = vec![serde_json::from_value(serde_json::json!({
+        "gateway_provider": "openai",
+        "subscription_product": "pro",
+        "last_seen_at": "2026-08-23T00:00:00Z",
+        "quota_window_state": "ok",
+        "quota_used_percent": 44,
+        "quota_resets_at": "2026-08-24T00:00:00Z",
+    }))
+    .expect("detected use")];
+    crate::source_health::withhold_limits(&mut health);
+    let detected = &health.detected_uses[0];
+    assert_eq!(
+        (detected.quota_used_percent, &detected.quota_resets_at),
+        (None, &None)
+    );
+    assert_eq!(detected.subscription_product.as_deref(), Some("pro"));
+
+    let mut claude = codex_no_limits();
+    claude.source = SourceKind::ClaudeCode;
+    claude.capabilities = vec![unsupported_capability(
+        CLAUDE_ACCOUNT_WEEKLY_NOT_OFFERED_CAPABILITY,
+        "synthetic",
+    )];
+    let claude = crate::agent_status::without_withheld_limits(claude);
+    assert!(claude.capabilities.is_empty());
+
+    let mut list = empty_codex_accounts_status();
+    list.default_slot.collection.quota_snapshot = Some(CodexAccountSlotQuotaSnapshotV1 {
+        captured_at: "2026-08-23T00:00:00Z".to_string(),
+        quota_windows: Vec::new(),
+        credit_balances: Vec::new(),
+    });
+    assert!(without_withheld_codex_limits(list.clone())
+        .default_slot
+        .collection
+        .quota_snapshot
+        .is_none());
+    answer(Some(true));
+    assert_eq!(without_withheld_codex_limits(list.clone()), list);
+}
+
+fn codex_no_limits() -> AgentStatusSnapshot {
+    codex_candidate_for_test(
+        "default",
+        CodexAccountSlotOwnershipV1::Default,
+        "user",
+        "workspace",
+        1,
+    )
+    .snapshot
 }
 
 /// The account, workspace and home a session count is placed by.
@@ -405,6 +485,14 @@ fn claude_off_reads_nothing_hides_limits_and_keeps_the_account() {
     fixture.clear_spawns();
     let off = fixture.collect();
     assert!(!off.iter().any(has_limits));
+    let says_why = |row: &AgentStatusSnapshot| {
+        row.diagnostics
+            .iter()
+            .any(|d| d.code == "account_reads_off")
+    };
+    assert!(crate::snapshot_sync::backend_agent_status_rows(&off)
+        .iter()
+        .all(says_why));
     let slot = fixture.slot(&slot_id).collection;
     assert_eq!(
         slot.state,
@@ -428,6 +516,42 @@ fn claude_off_reads_nothing_hides_limits_and_keeps_the_account() {
         |rows: &[AgentStatusSnapshot]| rows.iter().map(snapshot_binding).collect::<Vec<_>>();
     assert_eq!(bindings(&again), bindings(&on));
     assert!(again.iter().any(has_limits));
+}
+
+/// [regress] A person's refresh that was stopped right before its request
+/// counted as answered, so it was not read when the setting came back on.
+#[test]
+fn a_claude_refresh_stopped_at_its_request_is_no_attempt() {
+    if !crate::test_isolation::run_here() {
+        return;
+    }
+    let fixture = ClaudeBindingFixture::new("account-reads-refresh");
+    connect(&fixture.root.join("support"), DEVICE);
+    answer(Some(true));
+    let calls = || CLAUDE_OAUTH_PROVIDER_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+    let before = calls();
+    crate::agent_status::request_claude_explicit_refresh();
+    static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    *CLAUDE_OAUTH_BEFORE_SEND_HOOK.lock().unwrap() = Some(|| {
+        STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!claude_explicit_refresh_attempts().is_empty());
+        answer(Some(false));
+    });
+    // An account without a stored reading, so nothing but the refresh decides.
+    let (account, organization) = ClaudeBindingFixture::hashes(("account-new", "org-new"));
+    let outcome = collect_claude_oauth_usage_with_credential(
+        &account,
+        &organization,
+        Some("fixture-access".to_string()),
+        Some(binding_test_time(60)),
+        &ClaudeOAuthUsageCaller::Default,
+        current_unix_seconds,
+    );
+    assert!(outcome.result.is_err());
+    *CLAUDE_OAUTH_BEFORE_SEND_HOOK.lock().unwrap() = None;
+    assert!(STOPPED.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(calls(), before);
+    assert!(claude_explicit_refresh_attempts().is_empty());
 }
 
 /// [regress] Off kept an earlier provider reading of the default login and
@@ -493,18 +617,24 @@ fn a_claude_login_counts_as_checked_only_when_this_check_read_it() {
     let support = fixture.root.join("support");
     connect(&support, DEVICE);
     answer(Some(false));
-    let check = || {
-        collect_registered_claude_slot_status(&slot_id, binding_test_time(0), binding_test_time(15))
+    let check = |at: &str| {
+        collect_registered_claude_slot_status(&slot_id, at.to_string(), binding_test_time(15))
     };
-    let checked = check();
-    assert!(claude_login_checked_without_limits(&checked), "{checked:?}");
+    let (first, second) = (binding_test_time(0), binding_test_time(1));
+    let checked = check(&first);
+    assert!(
+        claude_login_checked_without_limits(&checked, &first),
+        "{checked:?}"
+    );
+    // The same status handed back by a later check that read nothing.
+    assert!(!claude_login_checked_without_limits(&checked, &second));
     persist_one_claude_slot_collection_state(&slot_id, &checked).unwrap();
 
     fs::write(support.join(CLAUDE_OAUTH_USAGE_NETWORK_DISABLED_FILE), "").unwrap();
-    let stopped = check();
+    let stopped = check(&second);
     assert_eq!(
         stopped.state,
         ClaudeConfigSlotCollectionStateV1::CollectionPaused
     );
-    assert!(!claude_login_checked_without_limits(&stopped));
+    assert!(!claude_login_checked_without_limits(&stopped, &second));
 }

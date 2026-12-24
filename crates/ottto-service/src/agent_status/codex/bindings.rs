@@ -29,7 +29,9 @@ use crate::agent_status::remember_codex_last_known_reading;
 use crate::agent_status::safe_display_label;
 use crate::agent_status::session_launch_codex_identity;
 use crate::agent_status::thread;
+#[cfg(test)]
 use crate::agent_status::unsupported_account;
+use crate::agent_status::without_withheld_codex_limits;
 use crate::agent_status::AgentDiagnosticSeverity;
 use crate::agent_status::AgentLoginState;
 use crate::agent_status::AgentQuotaWindowFreshness;
@@ -167,7 +169,7 @@ pub(crate) fn annotate_codex_accounts_status(
     canonicalize_codex_candidates(&mut candidates);
     apply_codex_candidate_statuses(&mut status, &candidates);
     status.target_coverage = derive_codex_account_target_coverage(&status, &candidates);
-    status
+    without_withheld_codex_limits(status)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

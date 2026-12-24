@@ -12,11 +12,14 @@ use ottto_core::account_store::DEVICE_FILE_NAME;
 use ottto_core::FileDeviceStore;
 use ottto_protocol::{
     AgentDiagnosticSeverity, AgentQuotaWindowStatus, AgentStatusDiagnostic, AgentStatusSnapshot,
-    SourceKind,
+    CodexAccountsStatusV1, SourceKind,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{unsupported_quota_window, AgentStatusCollection};
+use super::{
+    unsupported_quota_window, AgentStatusCollection, CLAUDE_ACCOUNT_SESSION_NOT_OFFERED_CAPABILITY,
+    CLAUDE_ACCOUNT_WEEKLY_NOT_OFFERED_CAPABILITY,
+};
 use crate::snapshots::SnapshotSource;
 
 const ACCOUNT_READS_FILE: &str = "account-reads.json";
@@ -329,6 +332,23 @@ fn names_limits(diagnostic: &AgentStatusDiagnostic) -> bool {
     )
 }
 
+fn has_limits(snapshot: &AgentStatusSnapshot) -> bool {
+    !snapshot.credit_balances.is_empty()
+        || snapshot
+            .quota_windows
+            .iter()
+            .any(|window| window.status != AgentQuotaWindowStatus::Unsupported)
+}
+
+/// Two answers of Claude's limits read that carry no number.
+fn names_missing_limit(capability: &str) -> bool {
+    matches!(
+        capability,
+        CLAUDE_ACCOUNT_SESSION_NOT_OFFERED_CAPABILITY
+            | CLAUDE_ACCOUNT_WEEKLY_NOT_OFFERED_CAPABILITY
+    )
+}
+
 /// Whether a status has limits that are not known to come from the coding app
 /// itself. Codex saves none of its own; only a marked Claude status does.
 fn has_provider_limits(snapshot: &AgentStatusSnapshot) -> bool {
@@ -337,15 +357,15 @@ fn has_provider_limits(snapshot: &AgentStatusSnapshot) -> bool {
     {
         return false;
     }
-    !snapshot.credit_balances.is_empty()
-        || snapshot
-            .quota_windows
-            .iter()
-            .any(|window| window.status != AgentQuotaWindowStatus::Unsupported)
+    has_limits(snapshot)
         || snapshot.diagnostics.iter().any(names_limits)
+        || snapshot
+            .capabilities
+            .iter()
+            .any(|capability| names_missing_limit(&capability.capability))
 }
 
-pub(crate) fn withholds_limits(snapshot: &AgentStatusSnapshot) -> bool {
+fn withholds_limits(snapshot: &AgentStatusSnapshot) -> bool {
     has_provider_limits(snapshot) && account_reads_off()
 }
 
@@ -359,6 +379,7 @@ pub(crate) fn without_withheld_limits(mut snapshot: AgentStatusSnapshot) -> Agen
     snapshot.credit_balances.clear();
     snapshot.capabilities.retain(|capability| {
         !matches!(capability.capability.as_str(), "quota_windows" | "credits")
+            && !names_missing_limit(&capability.capability)
     });
     snapshot
         .diagnostics
@@ -367,8 +388,12 @@ pub(crate) fn without_withheld_limits(mut snapshot: AgentStatusSnapshot) -> Agen
     snapshot
 }
 
-/// [`without_withheld_limits`] for every status of a collection.
+/// [`without_withheld_limits`] for every status of a collection. An account's
+/// status without limits says why, also when it had none to lose.
 pub(super) fn withhold_collection_limits(collection: &mut AgentStatusCollection) {
+    if !account_reads_off() {
+        return;
+    }
     for snapshot in collection
         .snapshots
         .iter_mut()
@@ -377,7 +402,24 @@ pub(super) fn withhold_collection_limits(collection: &mut AgentStatusCollection)
         if withholds_limits(snapshot) {
             *snapshot = without_withheld_limits(snapshot.clone());
         }
+        if snapshot.source != SourceKind::Pi && snapshot.account.is_some() && !has_limits(snapshot)
+        {
+            mark_account_reads_off(snapshot);
+        }
     }
+}
+
+/// The Codex account list as it leaves the daemon: read when it is complete,
+/// because the setting can change while its homes are read.
+pub(crate) fn without_withheld_codex_limits(
+    mut status: CodexAccountsStatusV1,
+) -> CodexAccountsStatusV1 {
+    if account_reads_off() {
+        for slot in std::iter::once(&mut status.default_slot).chain(&mut status.managed_slots) {
+            slot.collection.quota_snapshot = None;
+        }
+    }
+    status
 }
 
 /// [`withhold_collection_limits`] for a kept collection.

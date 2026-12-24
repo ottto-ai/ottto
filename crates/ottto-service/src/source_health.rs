@@ -538,18 +538,20 @@ pub(crate) fn detected_uses_for_health(
 /// While account reads are off, a kept health copy loses the limits a
 /// provider gave, here and in the uses derived from them.
 pub(crate) fn withhold_limits(health: &mut SourceHealth) {
-    if !health
-        .agent_status
-        .as_ref()
-        .is_some_and(crate::agent_status::withholds_limits)
-    {
+    if health.source == SourceKind::Pi || !crate::agent_status::account_reads_off() {
         return;
     }
-    health.agent_status = health
-        .agent_status
-        .take()
-        .map(crate::agent_status::without_withheld_limits);
-    health.detected_uses = detected_uses_for_health(&health.source, health.agent_status.as_ref());
+    // The uses can outlive the status their numbers came from.
+    for detected in &mut health.detected_uses {
+        detected.quota_window_state = DetectedUseQuotaWindowState::Unknown;
+        detected.quota_used_percent = None;
+        detected.quota_resets_at = None;
+    }
+    if let Some(snapshot) = health.agent_status.take() {
+        let snapshot = crate::agent_status::without_withheld_limits(snapshot);
+        merge_current_plan_quota(&mut health.detected_uses, &snapshot);
+        health.agent_status = Some(snapshot);
+    }
 }
 
 pub(crate) fn prune_detected_uses_for_health(
