@@ -1039,7 +1039,10 @@ enum AckScriptedPost {
     Drop,
     /// The backend refuses the relay authorization (401).
     Unauthorized,
-    RefuseEncoding(&'static str),
+    /// The backend cannot read the gzip body (415).
+    RefuseEncoding,
+    /// A 400 that names no item.
+    BadRequest,
     /// A 422 that names no item.
     UnnamedRejection,
     /// A well-formed ACK for a fingerprint the request did not carry.
@@ -1188,8 +1191,12 @@ impl AckScriptedServer {
                             status = "401 Unauthorized";
                             serde_json::json!({})
                         }
-                        AckScriptedPost::RefuseEncoding(code) => {
-                            status = code;
+                        AckScriptedPost::RefuseEncoding => {
+                            status = "415 Unsupported Media Type";
+                            serde_json::json!({})
+                        }
+                        AckScriptedPost::BadRequest => {
+                            status = "400 Bad Request";
                             serde_json::json!({})
                         }
                         AckScriptedPost::UnnamedRejection => {
