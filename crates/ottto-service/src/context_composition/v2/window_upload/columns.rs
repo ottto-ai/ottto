@@ -5,7 +5,14 @@ use serde::Serialize;
 use serde_json::{json, value::to_raw_value, Value};
 use std::collections::HashMap;
 
-const TABLES: [&str; 5] = ["rows", "tools", "cache_changes", "wake_ups", "start_parts"];
+const TABLES: [&str; 6] = [
+    "rows",
+    "tools",
+    "cache_changes",
+    "wake_ups",
+    "start_parts",
+    "file_reads",
+];
 
 pub(super) fn table<R: Serialize>(rows: &[R]) -> Result<Value> {
     let mut columns = Vec::new();

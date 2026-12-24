@@ -44,6 +44,7 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         _ => None,
     };
     hint.session_days_skills_cache_ok = flag("session_days_skills_cache_ok") == Some(true);
+    hint.session_days_file_reads_ok = flag("session_days_file_reads_ok") == Some(true);
     hint.session_days_token_types_ok = value
         .get("session_days_token_types_ok")
         .and_then(Value::as_u64)
@@ -143,9 +144,11 @@ mod tests {
         assert_eq!(older.session_days_token_types_ok, 0);
         for flag in [json!(true), json!(false), json!("true"), Value::Null] {
             value["session_days_skills_cache_ok"] = flag.clone();
+            value["session_days_file_reads_ok"] = flag.clone();
             let hint = decode_activity_hint(value.clone()).unwrap();
             assert_eq!(hint.session_days, Some(true));
             assert_eq!(hint.session_days_skills_cache_ok, flag == true);
+            assert_eq!(hint.session_days_file_reads_ok, flag == true);
         }
         value["session_days_skills_cache_ok"] = json!(false);
         // A number: the lowest counting rules the server accepts. Anything

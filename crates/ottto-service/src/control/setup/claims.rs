@@ -113,7 +113,6 @@ pub(super) fn reserve_identity_mutation_for_app_work(
 fn reserve_identity_mutation_locked() -> Result<IdentityMutationReservation, LocalApiError> {
     require_identity_mutation_reservation(None)?;
     let snapshot = load_local_identity_authority_snapshot()?;
-    crate::account_nicknames::invalidate_locked();
     let id = NEXT_IDENTITY_MUTATION_RESERVATION.fetch_add(1, Ordering::Relaxed);
     if id == 0
         || IDENTITY_MUTATION_RESERVATION
@@ -123,6 +122,8 @@ fn reserve_identity_mutation_locked() -> Result<IdentityMutationReservation, Loc
         return Err(LocalApiError::IdentityMutationInProgress);
     }
     let reservation = IdentityMutationReservation { id, snapshot };
+    // After the reservation: see `account_nicknames::account_epoch`.
+    crate::account_nicknames::invalidate_locked();
     // The reservation closes new Codex cloud-task admission. Drain work
     // already admitted before replacing local identity.
     crate::cloud_sessions::CloudSessionCheckpointStore::default()

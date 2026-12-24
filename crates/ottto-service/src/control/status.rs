@@ -402,6 +402,7 @@ pub(super) fn refresh_agent_status_for(
     let captured_at = current_rfc3339();
     let expires_at = rfc3339_after_minutes(AGENT_STATUS_SNAPSHOT_TTL_MINUTES)
         .unwrap_or_else(|| captured_at.clone());
+    let account = crate::account_nicknames::account_epoch();
     let snapshots = match authorization {
         RequestAuthorization::Token(token) => {
             daemon.refresh_agent_status(token, source, captured_at, expires_at)
@@ -412,7 +413,7 @@ pub(super) fn refresh_agent_status_for(
         RequestAuthorization::Untrusted => Err(LocalApiError::LocalClientNotTrusted),
     }?;
     if !crate::agent_status_refresh::active() {
-        upload_agent_status_snapshots_in_background(snapshots.clone());
+        upload_agent_status_snapshots_in_background(snapshots.clone(), account);
     }
     Ok(snapshots)
 }
@@ -482,11 +483,16 @@ fn reconcile_claude_statusline_for_agent_status_refresh(
     Ok(())
 }
 
-pub(super) fn upload_agent_status_snapshots_in_background(snapshots: Vec<AgentStatusSnapshot>) {
+pub(super) fn upload_agent_status_snapshots_in_background(
+    snapshots: Vec<AgentStatusSnapshot>,
+    read_for: Option<u64>,
+) {
     let spawn_result = thread::Builder::new()
         .name("ottto-agent-status-upload".to_string())
         .spawn(move || {
-            if let Err(error) = crate::snapshot_sync::upload_agent_status_snapshots(&snapshots) {
+            if let Err(error) =
+                crate::snapshot_sync::upload_agent_status_snapshots(&snapshots, read_for)
+            {
                 eprintln!(
                     "manual agent status upload skipped: {}",
                     crate::snapshot_sync::safe_error(&error)

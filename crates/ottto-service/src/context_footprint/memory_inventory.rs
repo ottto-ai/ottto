@@ -162,6 +162,9 @@ pub(super) struct Pass<'a> {
     pub(super) machine_id: &'a str,
     pub(super) hint: &'a ActivityHintResponse,
     pub(super) policy: SnapshotUploadPolicy,
+    /// The account takes this Mac's whole history, the record's repositories
+    /// included.
+    pub(super) whole_history: bool,
 }
 
 /// What one pass did; counts only (logged as `memory_inventory_metrics`).
@@ -442,6 +445,11 @@ fn pass_steps(
         .map(|store| salted_store_id(&salt, &store.canonical_dir))
         .collect();
     let (evidence, git_lookups) = bind_from_cwds(cwds(), &specs, &scan);
+    // The record's repositories are those of the last accepted upload: used for
+    // the account it was accepted for, or one that takes the whole history.
+    if record.destination != destination && !pass.whole_history {
+        record.bindings.clear();
+    }
     let bindings = merge_bindings(&keys, &evidence, &record.bindings, names_on);
     let bind_ms = started.elapsed().as_millis();
 

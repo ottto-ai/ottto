@@ -112,11 +112,14 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
         for fresh in [true, false] {
             index.gate.fresh_hint = fresh;
             let sender = Sender {
+                start: None,
+                destination: "",
                 gate: &index.gate,
                 build: "test",
                 folders: None,
             };
             let mut staged = Projections {
+                first_day: None,
                 prior: BTreeMap::new(),
                 sequence: 7,
                 bad_days: BTreeSet::new(),
@@ -152,7 +155,7 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
 
 #[test]
 fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
-    let mut sums = rows(4200, 56);
+    let mut sums = rows(4200, 400);
     for (window, items) in &sums.windows {
         let types = items
             .iter()

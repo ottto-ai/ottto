@@ -17305,6 +17305,7 @@ fn binding_mismatch_message_names_plans_only() {
 /// byte for byte, read through the refresh lane's `collection`; with no such
 /// row it sends nothing. Never the source-health aggregate.
 #[test]
+#[serial]
 fn setup_scan_sends_the_default_logins_selected_row_or_nothing() {
     let at = "2026-08-23T00:00:00Z";
     let until = "2026-08-23T00:15:00Z";

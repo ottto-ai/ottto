@@ -708,7 +708,10 @@ pub(crate) fn codex_message(ctx: &LineCtx, role: &str, label: ContentLabel, text
 // -------------------------------------------------------------------------
 
 /// Most folders remembered by one cache.
-const MAX_CACHED_FOLDERS: usize = 4096;
+pub(crate) const MAX_CACHED_FOLDERS: usize = 4096;
+/// Once one scan has checked this many paths, new files read get none.
+/// Instruction files can add `MAX_CACHED_FOLDERS` more.
+pub(crate) const READ_PATHS: usize = 3072;
 
 /// Folder-to-repository lookups shared across one workspace's files. The
 /// default looks nothing up and only strips the workspace
@@ -719,7 +722,7 @@ const MAX_CACHED_FOLDERS: usize = 4096;
 /// repository keeps its repo-relative path. Once a map holds
 /// `MAX_CACHED_FOLDERS` entries, new folders and roots are not looked up
 /// (the file keeps its basename) and `skipped` counts them. The same holds
-/// for instruction file paths: past that many in one scan, a file is counted
+/// for file paths: past the caller's limit in one scan, a file is counted
 /// without a name.
 #[derive(Debug)]
 pub(crate) struct GitRootCache {
@@ -731,7 +734,7 @@ pub(crate) struct GitRootCache {
     /// Lookups not made because a map was full.
     skipped: u64,
     repository_hash: fn(&Path) -> Option<String>,
-    /// Instruction files already checked, by the path as logged: the hash of
+    /// Files already checked, by the path as logged: the hash of
     /// the repository and the path in it, when that path is plain.
     plain_paths: std::collections::HashMap<String, Option<(String, String)>>,
 }
@@ -760,7 +763,7 @@ const MAX_GIT_POINTER_BYTES: u64 = 4096;
 /// `commondir` file, when present, names the shared one. `None` when the
 /// folder is not a git folder as git itself checks it: `HEAD` in the git
 /// folder, `objects` and `refs` in the shared one.
-fn repository_hash(root: &Path) -> Option<String> {
+pub(crate) fn repository_hash(root: &Path) -> Option<String> {
     /// A pointer file's text. Only a regular file is opened, so a FIFO or a
     /// device in its place never blocks the reader.
     fn read_small(path: &Path) -> Option<String> {
@@ -877,20 +880,26 @@ impl GitRootCache {
 }
 
 impl GitRootCache {
-    /// An instruction file's path in the checkout of this repository that
+    /// A file's path in the checkout of this repository that
     /// holds it, or `None` unless the path is provably plain (`plain_path`).
-    /// Each path is checked once per scan. Nothing is kept for the next one.
-    pub(crate) fn path_in_repository(&mut self, raw: &str, hash: &str) -> Option<String> {
+    /// Each path is checked once per scan, up to `paths` of them. Nothing is
+    /// kept for the next one.
+    pub(crate) fn path_in_repository(
+        &mut self,
+        raw: &str,
+        hash: &str,
+        paths: usize,
+    ) -> Option<String> {
         if !self.lookup {
             return None;
         }
         if !self.plain_paths.contains_key(raw) {
-            if self.plain_paths.len() >= MAX_CACHED_FOLDERS {
+            if self.plain_paths.len() >= paths {
                 self.skipped += 1;
                 return None;
             }
             let plain = plain_path(raw).and_then(|(root, relative)| {
-                Some(((self.repository_hash)(root)?, relative.to_string()))
+                Some((self.root_hash(root.to_str()?)?, relative.to_string()))
             });
             self.plain_paths.insert(raw.to_string(), plain);
         }

@@ -44,6 +44,8 @@ pub(crate) struct PassAccount {
     /// was saved but cannot be read, or was saved for another user, takes no
     /// day.
     days: Option<RangeInclusive<UtcDay>>,
+    /// The last sign-in brought this Mac's whole history.
+    full: bool,
     /// Set by the first check that fails: the pass sends nothing after it,
     /// even if the files say the same again later.
     left: AtomicBool,
@@ -70,6 +72,7 @@ impl PassAccount {
             device: device.clone(),
             signed_in,
             days: first.map(|first| first..=now.date().to_julian_day()),
+            full: saved.claim_backfill_policy_full,
             left: AtomicBool::new(false),
         }
     }
@@ -81,6 +84,12 @@ impl PassAccount {
             None => true,
             Some(days) => day.is_some_and(|day| days.contains(&day)),
         }
+    }
+
+    /// Whether this Mac's whole history is this account's: a known person,
+    /// whose sign-in brought it, and no start saved.
+    pub(crate) fn takes_whole_history(&self) -> bool {
+        self.full && self.days.is_none() && self.signed_in.1.is_some()
     }
 
     /// What the pass's log line says about the saved start, for the check

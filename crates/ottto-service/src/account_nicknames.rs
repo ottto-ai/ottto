@@ -50,6 +50,14 @@ pub(crate) fn invalidate_locked() {
     let _ = fs::remove_file(default_support_dir().join(CACHE_NAME));
 }
 
+/// Moves on every account change and never goes back; `None` while a change is
+/// in progress. A change is reserved before the count moves, so the count is
+/// read first: a value read during a change is never the one after it.
+pub(crate) fn account_epoch() -> Option<u64> {
+    let epoch = EPOCH.load(Ordering::Acquire);
+    (!crate::control::identity_mutation_in_progress()).then_some(epoch)
+}
+
 fn generation_locked() -> Option<Generation> {
     if crate::control::identity_mutation_in_progress() {
         return None;
