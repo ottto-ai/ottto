@@ -1411,9 +1411,11 @@ pub(super) fn finish_sync_source(
                 client.upload_batch_with_item_cap(
                     &token,
                     request,
-                    enforce_head_cas,
-                    identity_item_cap,
-                    trimmed_items,
+                    crate::snapshots::BatchSendOptions {
+                        enforce_head_cas,
+                        item_cap: identity_item_cap,
+                        trimmed_items,
+                    },
                     || {
                         if !labels_current.get() || !page_folders.has_labels(request.items()) {
                             return None;
@@ -1421,6 +1423,7 @@ pub(super) fn finish_sync_source(
                         labels_current.set(page_folders.current(source, home));
                         labels_current.get().then_some(&page_folders)
                     },
+                    ensure_authority,
                 )
             },
         )

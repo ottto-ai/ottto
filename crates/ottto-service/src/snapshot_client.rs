@@ -1487,33 +1487,37 @@ impl SnapshotApiClient {
         self.upload_batch_with_item_cap(
             relay_token,
             request,
-            enforce_head_cas,
-            crate::snapshots::claude_request_identity::MAX_ITEM_BYTES,
-            0,
+            crate::snapshots::BatchSendOptions {
+                enforce_head_cas,
+                item_cap: crate::snapshots::claude_request_identity::MAX_ITEM_BYTES,
+                trimmed_items: 0,
+            },
             || None,
+            || Ok(()),
         )
     }
 
-    /// `item_cap` is this pass's receiver limit; it selects the gzip budget.
+    /// `ensure_authority` is the caller's check before its first send; it runs
+    /// again before a refused gzip batch is resent plain.
     pub(crate) fn upload_batch_with_item_cap<'a>(
         &self,
         relay_token: &str,
         request: &SnapshotBatchRequest<impl Borrow<SnapshotItem>>,
-        enforce_head_cas: bool,
-        item_cap: usize,
-        trimmed_items: usize,
+        options: crate::snapshots::BatchSendOptions,
         folders: impl Fn() -> Option<&'a crate::snapshot_roots::folders::Page>,
+        ensure_authority: impl FnOnce() -> Result<()>,
     ) -> Result<SnapshotBatchResponse> {
         let mut resources = crate::local_resource_diagnostics::UploadCall::start(&request.source);
-        let enforce_head_cas = enforce_head_cas || request.items().any(declares_head_cas);
+        let enforce_head_cas = options.enforce_head_cas || request.items().any(declares_head_cas);
         let encode = || {
             request
-                .upload_bytes(enforce_head_cas, folders(), item_cap)
+                .upload_bytes(enforce_head_cas, folders(), options.item_cap)
                 .map_err(|error| anyhow!("serialize snapshot batch failed: {error}"))
         };
         let (mut body, projected) = encode()?;
         resources.serialized(body.len());
-        let compressed = gzip_snapshot_batch(&body, snapshot_upload_gzip_enabled(), item_cap);
+        let compressed =
+            gzip_snapshot_batch(&body, snapshot_upload_gzip_enabled(), options.item_cap);
         // Counts only for the server's logs: why each item is sent.
         let version = crate::snapshots::collector_version();
         let reasons = crate::local_resource_diagnostics::change_reason::request_header(
@@ -1538,9 +1542,9 @@ impl SnapshotApiClient {
         };
         // Count this batch offer once, before the first POST attempt: per
         // offer; a re-offer counts again.
-        if trimmed_items != 0 {
+        if options.trimmed_items != 0 {
             crate::local_resource_diagnostics::pass_outcomes(|counts| {
-                counts.counted_positions_trimmed_items += trimmed_items as u64;
+                counts.counted_positions_trimmed_items += options.trimmed_items as u64;
             });
         }
         // Sent inline rather than through a closure: a closure returning
@@ -1568,6 +1572,7 @@ impl SnapshotApiClient {
             if projected {
                 body = encode()?.0;
             }
+            ensure_authority()?;
             let post = request_builder();
             resources.attempt(body.len(), false);
             outcome = relay_sent(relay_token, post.send_bytes(&body));
@@ -1997,6 +2002,7 @@ impl SnapshotApiClient {
         request: &Value,
         timeout: Duration,
         gzip_enabled: &AtomicBool,
+        source_on: impl FnOnce() -> bool,
     ) -> Result<Value> {
         let deadline = Instant::now() + timeout;
         let body = serde_json::to_vec(request)?;
@@ -2030,6 +2036,7 @@ impl SnapshotApiClient {
         // does not negotiate gzip. Never change local snapshot gzip state.
         if compressed.is_some() && matches!(&outcome, Err(ureq::Error::Status(415, _))) {
             gzip_enabled.store(false, Ordering::Relaxed);
+            anyhow::ensure!(source_on(), "source paused");
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or_else(|| anyhow!("cloud-session request deadline exhausted"))?;
@@ -2718,7 +2725,7 @@ mod tests {
         )
     }
 
-    fn read_complete_http_request(stream: &mut std::net::TcpStream) -> String {
+    pub(super) fn read_complete_http_request(stream: &mut std::net::TcpStream) -> String {
         String::from_utf8_lossy(&read_http_bytes(stream)).into_owned()
     }
 
@@ -3074,68 +3081,6 @@ mod tests {
         assert!(headers
             .lines()
             .any(|line| line.eq_ignore_ascii_case("Content-Encoding: gzip")));
-    }
-
-    /// [behaviour] Cloud gzip refusal affects this cloud client only. A
-    /// semantic 400 is never retried as encoding negotiation.
-    #[test]
-    fn cloud_gzip_fallback_is_separate_from_local_uploads() {
-        for status in [400, 415] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let client =
-                SnapshotApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
-            let server = std::thread::spawn(move || {
-                let mut captured = Vec::new();
-                for attempt in 0..if status == 415 { 3 } else { 1 } {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    captured.push(read_complete_http_request(&mut stream));
-                    let code = if attempt == 0 { status } else { 200 };
-                    let body = "{}";
-                    write!(stream, "HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}").unwrap();
-                }
-                captured
-            });
-            let cloud_gzip = AtomicBool::new(true);
-            let local_gzip = snapshot_upload_gzip_enabled();
-            let body = json!({"synthetic": "content-free"});
-            let result = client.upload_cloud_session_changes_with_timeout(
-                "fixture-relay",
-                &body,
-                Duration::from_secs(5),
-                &cloud_gzip,
-            );
-            if status == 415 {
-                result.unwrap();
-                client
-                    .upload_cloud_session_changes_with_timeout(
-                        "fixture-relay",
-                        &body,
-                        Duration::from_secs(5),
-                        &cloud_gzip,
-                    )
-                    .unwrap();
-            } else {
-                assert!(result
-                    .unwrap_err()
-                    .downcast_ref::<CloudSessionContractRejected>()
-                    .is_some());
-            }
-            assert_eq!(snapshot_upload_gzip_enabled(), local_gzip);
-            let captured = server.join().unwrap();
-            for (index, request) in captured.iter().enumerate() {
-                let (headers, bytes) = request.split_once("\r\n\r\n").unwrap();
-                assert_eq!(
-                    headers
-                        .lines()
-                        .any(|line| line.eq_ignore_ascii_case("Content-Encoding: gzip")),
-                    index == 0
-                );
-                if index > 0 {
-                    assert_eq!(serde_json::from_str::<Value>(bytes).unwrap(), body);
-                }
-            }
-            assert_eq!(cloud_gzip.load(Ordering::Relaxed), status != 415);
-        }
     }
 
     /// [behaviour] Every snapshot POST names the daemon version and its
