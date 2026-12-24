@@ -1215,7 +1215,7 @@ request shows (`names::connector_server`). An update from a client older
 than that sentence names nothing, because there the same words would be the
 connector's own, and an id with two names has none. The id is neither saved
 nor sent: the parts hold it only until the walk ends, where every one takes
-its name or none (`Walk::name_connectors`).
+its name or none (`Walk::name_parts`).
 
 For Claude Code, visible text shares measured growth by an estimated count
 from the ctok port (`start_token_meter/ctok`). There is one vocabulary, the

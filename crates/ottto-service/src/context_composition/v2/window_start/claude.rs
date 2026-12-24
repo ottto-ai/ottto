@@ -19,7 +19,7 @@
 //!
 //! A claude.ai connector is logged by id. Its parts hold the id until the
 //! walk ends, where each takes the name the app wrote beside that id in an
-//! instruction update this request shows, or none (`Walk::name_connectors`).
+//! instruction update this request shows, or none (`Walk::name_parts`).
 
 use super::super::decode::{decode_view, Raw, ToolView};
 use super::super::file::loaded_name;
@@ -454,7 +454,7 @@ impl Starts {
             servers: BTreeMap::new(),
         };
         walk.request(&self.shapes)?;
-        walk.name_connectors();
+        walk.name_parts();
         walk.parts.fit(reply.measured_input, true)
     }
 }
@@ -574,10 +574,9 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
     }
 
     /// Remember a successful cut before fitting, independently of its
-    /// neighbours. Resolve repository paths and tool labels from this read's
-    /// bytes before joining at either edge. A claude.ai connector's id stays
-    /// as the file wrote it, also in a remembered cut, until the walk ends
-    /// (`name_connectors`): its name is this start's alone.
+    /// neighbours. Resolve repository paths from this read's bytes before
+    /// joining at either edge. A loaded tool and a claude.ai connector's id
+    /// stay as the file wrote them until the walk ends (`name_parts`).
     fn cached(
         &mut self,
         tag: u8,
@@ -597,17 +596,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             }
         };
         for (mut key, weight) in parts.0 {
-            if let Key::Start(_, kind, name) = &mut key {
-                match kind {
-                    Kind::Instructions => *name = name.as_deref().and_then(&mut self.path),
-                    Kind::ToolFull => {
-                        *name = name.as_deref().map(|raw| match by_id(raw) {
-                            Some(_) => raw.into(),
-                            None => loaded_name(raw, true),
-                        });
-                    }
-                    _ => {}
-                }
+            if let Key::Start(_, Kind::Instructions, name) = &mut key {
+                *name = name.as_deref().and_then(&mut self.path);
             }
             self.push(key, weight);
         }
@@ -662,7 +652,7 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
 
     /// The definition as logged, named like the rows of its calls; a
     /// claude.ai connector's tool by the connector's name in this start when
-    /// it has one (`name_connectors`). A typed built-in without a name goes
+    /// it has one (`name_parts`). A typed built-in without a name goes
     /// by its type. What one more definition adds to the request around its
     /// own text is the tool's too.
     fn tool(&mut self, text: &str, view: &ToolView) -> Option<()> {
@@ -693,9 +683,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         }
     }
 
-    /// Put each claude.ai connector's name, or none, in place of its id.
-    /// Every part passes here before it leaves the walk.
-    fn name_connectors(&mut self) {
+    /// Name each loaded tool like the rows of its calls, and put each
+    /// claude.ai connector's name, or none, in place of its id. Every part
+    /// passes here before it leaves the walk.
+    fn name_parts(&mut self) {
         let named = |id: &str| self.servers.get(id).cloned().flatten();
         for (key, _) in &mut self.parts.0 {
             let Key::Start(_, kind, name) = key else {
@@ -710,11 +701,9 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                     named(raw).or_else(names::refused)
                 }
                 Kind::ToolFull => {
-                    let Some((id, tool)) = by_id(raw) else {
-                        continue;
-                    };
-                    let server = named(id).map(|server| format!("mcp__{server}__{tool}"));
-                    Some(loaded_name(server.as_deref().unwrap_or(raw), true))
+                    let by_name = split_mcp_name(raw)
+                        .and_then(|(id, tool)| Some(format!("mcp__{}__{tool}", named(id)?)));
+                    Some(loaded_name(by_name.as_deref().unwrap_or(raw), true))
                 }
                 _ => continue,
             };
@@ -1282,18 +1271,13 @@ fn follow(file: &[&str], back: &[usize], mut run: usize, line: &str) -> usize {
 const CONNECTOR_SENTENCE_SINCE: &str = "2.1.341";
 
 /// A listed server's name. A claude.ai connector's id stays as the file
-/// wrote it until the walk ends (`Walk::name_connectors`), where this
+/// wrote it until the walk ends (`Walk::name_parts`), where this
 /// start's own text names it or it gets no name. No id leaves the walk.
 fn server_name(raw: &str, labels: bool) -> Option<Box<str>> {
     if labels && crate::hex::is_uuid(raw) {
         return Some(raw.into());
     }
     owner_name(raw, labels)
-}
-
-/// The id and tool of a claude.ai connector's tool as the file names it.
-fn by_id(raw_tool: &str) -> Option<(&str, &str)> {
-    split_mcp_name(raw_tool).filter(|(id, _)| crate::hex::is_uuid(id))
 }
 
 fn strs<'v>(fields: &'v Value, field: &str) -> Vec<&'v str> {
