@@ -346,7 +346,7 @@ impl DaySums {
     /// Whether the day goes out with its tokens by type. When every request
     /// was measured and still no token of any type was credited, nothing was
     /// measured: a zero would read as a count, so the day goes out without types.
-    /// So does a day that holds only a compaction.
+    /// The same holds for a day that has only a compaction.
     pub(crate) fn sends_types(&self) -> bool {
         let nothing_credited = (self.head[REQUESTS] > 0 || self.head[COMPACTIONS] > 0)
             && self.head[UNMEASURED] == 0
@@ -975,6 +975,12 @@ impl Window {
     /// A request to the model starts. `model` of `None` keeps the previous
     /// request's model; a line with no time uses the latest time seen.
     pub(crate) fn reply_starts(&mut self, ts_ms: Option<i64>, model: Option<&str>) {
+        self.advance(ts_ms, model);
+        self.head(REQUESTS, 1);
+    }
+
+    /// The window's own step, which reads and held text are told apart by.
+    fn advance(&mut self, ts_ms: Option<i64>, model: Option<&str>) {
         self.land();
         self.wake.start();
         self.may_repeat = false;
@@ -1009,7 +1015,6 @@ impl Window {
         }
         self.requests += 1;
         self.measured = false;
-        self.head(REQUESTS, 1);
         if self.requests == 1 {
             self.head(STARTED, 1);
         }
@@ -1648,10 +1653,8 @@ impl Window {
     /// size the product reports for the compacted window, when it does.
     pub(crate) fn compacted(&mut self, input: Option<u64>, ts_ms: Option<i64>) {
         if input.is_some() {
-            self.reply_starts(ts_ms, None);
-            // The size probe is not a new request. Only the window's own
-            // number keeps the step: reads and held text are told apart by it.
-            day_sums(&mut self.out, self.day).head[REQUESTS] -= 1;
+            // The size probe is not a new request.
+            self.advance(ts_ms, None);
             self.repeated();
             self.measured(Usage {
                 input,

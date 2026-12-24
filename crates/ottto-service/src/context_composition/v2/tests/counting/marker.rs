@@ -420,14 +420,20 @@ fn neighbour(env: &Env) -> PathBuf {
     env.root.join("p").join(name)
 }
 
-fn unfinished_reply(name: &str) -> (Env, Receiver, OffsetDateTime, PathBuf) {
+/// The morning after the file's first day: lines of that day are its own.
+fn after_birth(name: &str) -> (Env, Receiver, OffsetDateTime, PathBuf) {
     let (env, receiver, _, path) = setup_scope(name, false);
-    // Put both requests after file birth and beyond the opening verdict wait.
+    // Put every request after file birth and beyond the opening verdict wait.
     let birth = checkpoint::born_secs(&fs::metadata(&path).unwrap()).unwrap();
     let now = OffsetDateTime::from_unix_timestamp(birth)
         .unwrap()
         .replace_time(time::Time::MIDNIGHT)
         + time::Duration::hours(32);
+    (env, receiver, now, path)
+}
+
+fn unfinished_reply(name: &str) -> (Env, Receiver, OffsetDateTime, PathBuf) {
+    let (env, receiver, now, path) = after_birth(name);
     let day = now.date();
     let lines = [
         json!({"type":"assistant","uuid":"a","sessionId":"s1","cwd":env.cwd(),
@@ -672,7 +678,6 @@ fn unmeasured_reply_stays_in_its_day_through_same_shard_cold_close() {
     env.cleanup();
 }
 
-/// A reply's line at `time`, with `usage` when the transcript has one.
 fn reply_line(env: &Env, id: &str, time: String, usage: Option<Value>) -> Value {
     let mut line = json!({"type":"assistant","uuid":format!("{id}-{time}"),"sessionId":"s1",
         "cwd":env.cwd(),"timestamp":time,"requestId":id,
@@ -690,7 +695,7 @@ fn sized_mark(env: &Env, time: String) -> Value {
 
 #[test]
 fn a_day_with_only_a_sized_mark_goes_out_with_no_request_and_no_types() {
-    let (env, mut receiver, now, path) = unfinished_reply("mark-only-day");
+    let (env, mut receiver, now, path) = after_birth("mark-only-day");
     let next = now + time::Duration::days(1);
     let usage = json!({"input_tokens":100,"output_tokens":0});
     let lines = [
@@ -723,7 +728,7 @@ fn a_day_with_only_a_sized_mark_goes_out_with_no_request_and_no_types() {
 /// closed. Its late mark then lands on a day that has no request.
 #[test]
 fn a_late_unmeasured_mark_never_passes_the_requests_of_its_day() {
-    let (env, mut receiver, now, path) = unfinished_reply("late-unmeasured");
+    let (env, mut receiver, now, path) = after_birth("late-unmeasured");
     let next = now + time::Duration::days(1);
     let usage = json!({"input_tokens":0,"cache_creation_input_tokens":100,"output_tokens":9});
     let before = |second| format!("{}T23:59:{second}Z", now.date());
