@@ -465,8 +465,9 @@ The workspace's **Usage check from your Mac** switch controls context reading,
 including Claude Code context and auto memory, Codex session-start footprints,
 and context composition (including its linked-worktree metadata). These
 harvesters wait for a successful server settings check when they have no saved
-decision for the current destination. If a later check fails, footprint and
-composition can use the last saved setting. Auto memory and scheduled-task
+decision for the current destination. If a later check fails, composition can
+use the last saved setting; a footprint uses it only when it sends no names, and
+otherwise waits for the next pass. Auto memory and scheduled-task
 lists require a fresh response that asks for them. Hourly linked-worktree
 mapping uses the saved setting, which composition refreshes during each scan,
 about every eight hours.
@@ -640,9 +641,9 @@ many tokens those tool definitions add to every session. Anthropic's commercial
 terms do not allow it to train models on data sent to its API. Setting
 `OTTTO_MCP_HARVEST_DISABLED=1` or creating
 `~/Library/Application Support/Ottto/mcp_inventory/disabled` turns this off on
-the Mac. The inventory waits for a successful server settings check when it has
-no saved decision for the current destination and uses its last known settings
-when a later check fails. Each time the Ottto server
+the Mac. For each app, an inventory pass starts with a server settings check. If
+that check fails, the pass starts no MCP server, sends no inventory and waits
+for the next pass. Each time the Ottto server
 accepts an inventory upload, it sends the name, description and input schema of
 each Codex tool in it to OpenAI's input-token count API, only to count how many
 tokens those tool definitions add to every session. OpenAI's

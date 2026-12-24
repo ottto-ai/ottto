@@ -143,6 +143,13 @@ impl SnapshotUploadPolicy {
         self.titles() && self.workspace()
     }
 
+    /// Whether a pass waits for the next one: its settings request failed and
+    /// the saved setting sends folder or item names, which may have been turned
+    /// off since. The names setting needs both switches, so folder names decide.
+    pub(crate) fn waits_for_answer(self, hint: Option<&ActivityHintResponse>) -> bool {
+        hint.is_none() && self.workspace()
+    }
+
     /// Prompt-prefix and skill labels on attribution facts, which the server
     /// envelope ties to attribution and its label capability.
     pub(crate) fn private_labels(self) -> bool {

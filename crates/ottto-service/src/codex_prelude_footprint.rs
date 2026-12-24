@@ -1405,12 +1405,34 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
         return Err(anyhow!("machine identity is missing"));
     };
     let api_base_url = crate::snapshot_sync::snapshot_api_base_url()?;
-    let client = SnapshotApiClient::new(api_base_url.clone());
-    let relay_token = client.issue_relay_token(&device, &device_secret, SnapshotSource::Codex)?;
-    let identity = destination_identity(&device, &machine_id, &api_base_url);
+    harvest_source(
+        &SnapshotApiClient::new(api_base_url.clone()),
+        &device,
+        &device_secret,
+        &machine_id,
+        &api_base_url,
+        home,
+        support_dir,
+        feed,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
+pub(crate) fn harvest_source(
+    client: &SnapshotApiClient,
+    device: &LocalDeviceBinding,
+    device_secret: &str,
+    machine_id: &str,
+    api_base_url: &str,
+    home: &Path,
+    support_dir: &Path,
+    feed: &CodexPreludeFeed,
+) -> Result<()> {
+    let relay_token = client.issue_relay_token(device, device_secret, SnapshotSource::Codex)?;
+    let identity = destination_identity(device, machine_id, api_base_url);
     // Read once: the session starts this account takes, and who must still
     // be signed in when each upload goes out.
-    let account = PassAccount::begin(&device, support_dir);
+    let account = PassAccount::begin(device, support_dir);
     let marker = support_dir.join(STATE_DIR).join("org_disabled");
     // This marker historically stored the disabled destination as a JSON string.
     let marker_identity = serde_json::to_string(&identity)?;
@@ -1427,6 +1449,10 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
         return Ok(());
     }
     let rules = FootprintRules::for_pass(support_dir, &identity, hint.as_ref());
+    if rules.policy.waits_for_answer(hint.as_ref()) {
+        eprintln!("codex session starts wait for the settings: request failed");
+        return Ok(());
+    }
     let labels_enabled = rules.policy.workspace();
 
     let enabled = hint.as_ref().filter(|h| h.codex_footprint_login_enabled);
@@ -1467,7 +1493,7 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
             skill_tokens: Some(&skill_tokens),
             workspace: &workspace,
             identity: resolve_repository_identity(&workspace, labels_enabled),
-            machine_id: &machine_id,
+            machine_id,
             labels_enabled,
             codex_home: &codex_home,
             home,
@@ -1479,7 +1505,7 @@ pub(crate) fn harvest_once(home: &Path, support_dir: &Path, feed: &CodexPreludeF
         };
         match upload_checked(
             &|| roster.current() && account.may_send(support_dir, SnapshotSource::Codex),
-            &client,
+            client,
             &relay_token,
             support_dir,
             &identity,

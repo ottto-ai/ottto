@@ -11,6 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- When the settings check at the start of an upload pass fails, session-start sizes with names and the MCP inventory now wait for the next pass instead of using the last saved Readable labels setting.
 - Pausing Codex now stops daily comparisons, cloud task listing and their uploads
   for all Codex logins on this Mac. Data, permissions and exclusions stay.
   Requests already sent and commands already running can finish. After Resume,
