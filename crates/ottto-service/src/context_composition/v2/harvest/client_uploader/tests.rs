@@ -28,6 +28,7 @@ fn the_uploader_reads_a_pause_of_its_own_app() {
         first: None,
         device: Some(&device),
         relay_token: "synthetic-relay".to_string(),
+        start_known: true,
     };
     let (claude, codex) = (uploader(ClaudeCode), uploader(Codex));
     assert!(claude.source_on() && codex.source_on());
@@ -57,6 +58,7 @@ fn composition_reply(body: &'static str) -> (UploadResult, bool) {
         first: None,
         device: Some(&device()),
         relay_token: "synthetic-relay".to_string(),
+        start_known: true,
     };
     let scope = Scope::new(
         "synthetic-scope",

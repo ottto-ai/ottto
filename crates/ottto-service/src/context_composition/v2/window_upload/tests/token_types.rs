@@ -693,6 +693,7 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
         _support: support,
         index: read_json(&index_path(&dir, SOURCE)).unwrap().unwrap(),
         dir,
+        start: None,
         handed: Handed::default(),
         now: instant(12 * DAY * 1_000_000),
         relay: Relay {
@@ -710,6 +711,7 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
             pause_after: None,
             paused: Cell::new(false),
             interrupt_first: false,
+            start_known: true,
             finished: None,
         },
     };

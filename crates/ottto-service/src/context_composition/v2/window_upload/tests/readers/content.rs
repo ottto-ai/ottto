@@ -164,7 +164,7 @@ fn skipping_undivided_steps_changes_no_share() {
     ];
     let run = |lines: &[Value], saves| {
         let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
-        read_since(Source::Claude, lines, true, CopiedMode::Own, 0, 1, saves)
+        read_since(Source::Claude, lines, true, CopiedMode::Own, 0, saves)
     };
     let (skipped, full) = with_test_lend(|| (run(&lines, false), run(&lines, true)));
     assert_eq!(skipped.head, full.head);

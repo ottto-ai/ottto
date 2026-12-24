@@ -327,7 +327,7 @@ fn a_claude_connector_tool_takes_its_logged_name() {
 
 /// [behaviour] With readable labels off no connector name is uploaded: when
 /// they are off at the upload, when the update that logged the name is from
-/// before they were turned on, and when the workspace's labels are withdrawn
+/// before the account's first day here, and when the workspace's labels are withdrawn
 /// between two reads, wherever the file was saved. The early update leaves
 /// its own start without any name; a later start whose lines all had the
 /// permission keeps the names of its other tools. After a withdrawal the
@@ -353,8 +353,8 @@ fn a_claude_connector_name_stays_with_labels_off() {
 
     let mut early = lines.clone();
     early[2] = early[2].replace("1970-01-11T23:59:02Z", "1969-12-31T23:59:02Z");
-    let read = page_record(Source::Claude, &early, 0, |_, _, _| {});
-    unnamed(&read, true, &both[..1], "logged before labels were on");
+    let read = page_record(Source::Claude, &early, 0, from_1970);
+    unnamed(&read, true, &both[..1], "logged before the first day");
     let (_, parts) = project(&read, &read.units[&10].1, true);
     let kept = |p: &Value| p[1] == both[1] && p[3] == "tool_full" && p[4] == "blue/run";
     assert!(parts.iter().any(kept), "{}", json!(parts));
@@ -368,6 +368,18 @@ fn a_claude_connector_name_stays_with_labels_off() {
         unnamed(&read, true, &both, &format!("withdrawn after {split}"));
         let saved = serde_json::to_string(&read.starts).unwrap();
         assert!(!saved.contains("Slack"), "saved after {split}");
+    }
+
+    // A body read while labels were off stays unnamed once they are back.
+    for split in 4..lines.len() {
+        let read = page_record(Source::Claude, &lines, split, |index, state, resumed| {
+            index.gate.current.labels_on_since = resumed.then_some(0);
+            state.counts[0].apply_labels(&index.gate);
+        });
+        let (_, parts) = project(&read, &read.units[&10].1, true);
+        let mut rows = parts.iter().filter(|p| p[1] == both[0]).peekable();
+        assert!(rows.peek().is_some(), "read while off until {split}");
+        assert!(rows.all(|p| p[4].is_null()), "read while off until {split}");
     }
 }
 
@@ -410,6 +422,13 @@ fn of_a_claude_connector_only_its_name_is_uploaded() {
     }
 }
 
+/// The account's first day here is in 1970: earlier lines go without names.
+fn from_1970(index: &mut Index, state: &mut ParseState, _: bool) {
+    let first = aggregate::day_of(OffsetDateTime::UNIX_EPOCH.date());
+    index.gate.first_day = first;
+    state.counts[0].names_from = Some(first);
+}
+
 /// [behaviour] A body goes by the last line with a time, also one the index
 /// does not read, and also when the file is saved between the two.
 #[test]
@@ -432,7 +451,7 @@ fn a_claude_body_goes_by_the_last_dated_line() {
         *input = json!(input.as_u64().unwrap() + size);
     });
     let tools = |lines: &[Vec<u8>], split| -> Vec<Option<String>> {
-        let record = page_record(Source::Claude, lines, split, |_, _, _| {});
+        let record = page_record(Source::Claude, lines, split, from_1970);
         let (_, parts) = project(&record, &record.units[&10].1, true);
         (parts.iter())
             .filter(|p| p[1] == "session_start" && p[3] == "tool_full")

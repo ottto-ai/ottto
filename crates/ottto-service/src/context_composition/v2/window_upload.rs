@@ -147,6 +147,9 @@ pub(super) struct Gate {
     fresh_hint: bool,
     #[serde(skip)]
     claude: bool,
+    // No name for a line dated before this day.
+    #[serde(skip)]
+    first_day: Day,
     // Local to this read or send. A failed clock sample is not a consent change.
     #[serde(skip)]
     clock_unreadable: bool,
@@ -771,6 +774,12 @@ impl Gate {
                 .is_some_and(|at| self.current.at >= *at)
     }
 
+    // Names wait for this pass's own "on" from the server.
+    fn names_on(&self) -> bool {
+        let on = self.current.labels_on_since.and(self.labels_confirmed_at);
+        on.is_some() && !self.clock_unreadable && self.fresh_hint && self.active()
+    }
+
     fn recent(&self) -> bool {
         let age = OffsetDateTime::now_utc()
             .unix_timestamp()
@@ -855,6 +864,15 @@ impl Gate {
             stats,
         )?;
         gate.restore_check(index);
+        gate.first_day = match target.as_deref() {
+            // Only days after counting began here are surely this account's.
+            Some(t) if t.start.is_none() && !t.uploader.start_known() => {
+                let began =
+                    OffsetDateTime::from_unix_timestamp_nanos(gate.since_nanos.into()).ok()?;
+                super::aggregate::day_of(began.date()) + 1
+            }
+            t => t.and_then(|t| t.start).unwrap_or_default(),
+        };
         if let Some(target) = target {
             target.details_enabled &= !(gate.active() && gate.recent() && gate.confirmed);
         }
@@ -1046,7 +1064,7 @@ pub(super) struct Record {
     #[serde(skip)]
     skills_cache: bool,
     #[serde(skip)]
-    clock_unreadable: bool,
+    names_from: Option<Day>,
 }
 
 pub(super) fn heap(records: &[Record]) -> usize {
@@ -1139,31 +1157,15 @@ impl Record {
             .get_or_insert_with(|| crate::snapshots::CodexCharged::new(self.from_zero))
     }
 
-    // Older senders sometimes withheld only in the receipt. Invalidate the
-    // confirmation so apply_labels masks the whole window before reuse, even
-    // when the receipt's day has already been cleared from the record.
-    pub(super) fn inherit_mask(&mut self, receipts: &BTreeMap<String, Receipt>) {
-        if self.withheld || receipts.is_empty() {
-            return;
-        }
-        let prefix = format!("{}/{}/", self.destination, self.generation);
-        if receipts
-            .range(prefix.clone()..)
-            .take_while(|(key, _)| key.starts_with(&prefix))
-            .any(|(_, receipt)| receipt.withheld)
-        {
-            self.labels_confirmed_at = None;
-        }
-    }
-
     fn apply_labels(&mut self, gate: &Gate) -> bool {
         if self.destination != gate.current.destination {
             return false;
         }
         let stamp = gate.current.labels_on_since;
+        let withheld = stamp.and(gate.labels_confirmed_at).is_none();
         if self.labels_on_since == stamp
             && self.labels_confirmed_at == gate.labels_confirmed_at
-            && (self.withheld || (stamp.is_some() && self.labels_confirmed_at.is_some()))
+            && self.withheld == withheld
         {
             return false;
         }
@@ -1175,8 +1177,8 @@ impl Record {
                 *sums = projected_sums(sums, gate.claude, true, true);
             }
             self.starts.hide_names();
-            self.withheld = true;
         }
+        self.withheld = withheld;
         self.labels_on_since = stamp;
         self.labels_confirmed_at = gate.labels_confirmed_at;
         true
@@ -1324,7 +1326,7 @@ impl Index {
                 floor: 0,
                 limit: None,
                 skills_cache: false,
-                clock_unreadable: false,
+                names_from: None,
             });
             if !from_zero {
                 return Ok(());
@@ -1341,7 +1343,7 @@ impl Index {
         let limit = gate.day(&r.destination) + 1;
         r.limit = Some(limit);
         r.skills_cache = gate.claude && gate.current.skills_cache;
-        r.clock_unreadable = gate.clock_unreadable;
+        r.names_from = gate.names_on().then_some(gate.first_day);
         if let Some(w) = &mut r.window {
             w.limit_day(limit);
         }
@@ -1350,19 +1352,13 @@ impl Index {
 }
 
 impl LineSink<'_> {
+    pub(super) fn names_from(&self, state: &ParseState) -> Option<Day> {
+        state.counts.last().filter(|r| !r.withheld)?.names_from
+    }
+
     pub(super) fn counter_labels(&self, state: &ParseState, at: Option<OffsetDateTime>) -> bool {
-        // Only this line can establish its time. File birth and the previous
-        // request's time say nothing about consent for its names.
-        state
-            .counts
-            .last()
-            .filter(|r| r.limit.is_some() && !r.withheld && !r.clock_unreadable)
-            .and_then(|r| r.labels_on_since.zip(r.labels_confirmed_at))
-            .zip(at)
-            .is_some_and(|((since, confirmed), line)| {
-                let boundary = since.max(i128::from(confirmed));
-                line.unix_timestamp_nanos() >= boundary && line <= OffsetDateTime::now_utc()
-            })
+        self.names_from(state)
+            .is_some_and(|first| at.map_or(first == 0, |at| at.date().to_julian_day() >= first))
     }
     pub(super) fn counting_record<'a>(
         &self,
@@ -2172,7 +2168,7 @@ impl Projections {
                 by_column,
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
                 shard: Some(shard),
-                withheld: gate.clock_unreadable || record.withheld || receipt.withheld,
+                withheld: gate.clock_unreadable || record.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
                 // The count outlives each new attempt; only an accepted answer clears it.
                 not_applied: receipt.not_applied,
@@ -2414,7 +2410,6 @@ impl Sender<'_> {
             for (key, cp) in &mut files {
                 dirty |= self.gate.erase_parse(&mut cp.parse);
                 for record in &mut cp.parse.counts {
-                    record.inherit_mask(&staged.prior);
                     if mask_changed && !record.withheld {
                         dirty |= record.apply_labels(&index.gate);
                     }

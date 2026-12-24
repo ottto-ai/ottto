@@ -1528,7 +1528,7 @@ impl Window {
             .tool_hashes
             .iter()
             .zip(&self.tools)
-            .position(|(id, t)| (id.0 == hash || id.0 == 0) && t.0 == name);
+            .position(|(id, t)| id.0 == hash || (id.0 == 0 && t.0 == name));
         if let Some(i) = index {
             self.tool_hashes[i] = ToolHash(hash);
             self.tools_changed |= self.tools[i].1 != size;

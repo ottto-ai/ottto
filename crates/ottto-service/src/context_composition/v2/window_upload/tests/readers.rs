@@ -19,7 +19,7 @@ fn read(
     labels: bool,
     copied: CopiedMode,
 ) -> DaySums {
-    read_since(source, lines, labels, copied, 0, 1, true)
+    read_since(source, lines, labels, copied, 0, true)
 }
 
 fn read_since(
@@ -27,17 +27,17 @@ fn read_since(
     lines: impl IntoIterator<Item = String>,
     labels: bool,
     copied: CopiedMode,
-    since: i128,
-    confirmed: i64,
+    first_day: aggregate::Day,
     checkpoint: bool,
 ) -> DaySums {
     let (mut index, mut state) = enabled();
-    index.gate.current.labels_on_since = Some(since);
-    state.counts[0].labels_on_since = Some(since);
-    index.gate.labels_confirmed_at = Some(confirmed);
-    state.counts[0].labels_confirmed_at = Some(confirmed);
+    index.gate.first_day = first_day;
+    state.counts[0].names_from = Some(first_day);
     state.copied = copied;
-    state.counts[0].withheld = !labels;
+    if !labels {
+        index.gate.current.labels_on_since = None;
+        state.counts[0].apply_labels(&index.gate);
+    }
     with_sink(|out| {
         for (n, line) in lines.into_iter().enumerate() {
             match source {
@@ -394,7 +394,6 @@ fn image_weights_conserve_each_window_and_session_across_checkpoint_and_model_ch
             true,
             CopiedMode::Own,
             0,
-            1,
             false,
         );
         // A checkpoint can credit reads sooner. Compare all rows in upload order.
@@ -511,7 +510,6 @@ fn image_weights_share_growth_with_text_and_keep_full_lengths_after_resume() {
         true,
         CopiedMode::Own,
         0,
-        1,
         false,
     );
     let sums = finish_claude(lines);
@@ -802,7 +800,6 @@ fn rendered_weights_conserve_both_windows_and_session_across_resume() {
             false,
             CopiedMode::Own,
             0,
-            1,
             checkpoint,
         )
     };
@@ -850,7 +847,6 @@ fn cancellation_only_growth_stays_measured_without_crediting_a_later_hook_read()
             true,
             CopiedMode::Own,
             0,
-            1,
             false,
         );
         assert_eq!(finish_claude(lines), whole);
@@ -1014,30 +1010,12 @@ fn codex_days(lines: impl IntoIterator<Item = String>) -> DaySums {
 }
 
 #[test]
-fn nameless_results_cannot_reveal_calls_or_inner_items_from_before_opt_in() {
-    let boundary = OffsetDateTime::parse(&at(3), &Rfc3339)
-        .unwrap()
-        .unix_timestamp_nanos();
-    check_origin_permissions(boundary, 1, &at(1), &at(2));
-    check_origin_permissions(
-        boundary - 300_000_000_000,
-        boundary.try_into().unwrap(),
-        &at(1),
-        &at(2),
-    );
-}
-
-#[test]
-fn future_dated_calls_and_inner_items_stay_masked_after_restore() {
-    let future = (OffsetDateTime::now_utc() + time::Duration::days(1))
-        .format(&Rfc3339)
-        .unwrap();
-    check_origin_permissions(0, 1, &future, &future);
-}
-
-fn check_origin_permissions(since: i128, confirmed: i64, call_at: &str, inner_at: &str) {
+fn nameless_results_cannot_reveal_calls_or_inner_items_from_before_the_first_day() {
+    let start = OffsetDateTime::parse(&at(3), &Rfc3339).unwrap();
+    let first_day = aggregate::day_of(start.date());
+    let before = "2026-11-30T10:00:01.000Z";
     let mut first = bash();
-    first["timestamp"] = json!(call_at);
+    first["timestamp"] = json!(before);
     first["message"]["content"]
         .as_array_mut()
         .unwrap()
@@ -1062,18 +1040,18 @@ fn check_origin_permissions(since: i128, confirmed: i64, call_at: &str, inner_at
         item(
             1,
             json!({"type":"function_call","name":"private_call","call_id":"hidden","arguments":"{}"}),
-        ).replace(&at(1), call_at),
+        ).replace(&at(1), before),
         item(
             1,
             json!({"type":"function_call","name":"exec_command","call_id":"shell","arguments":r#"{"cmd":"git status"}"#}),
-        ).replace(&at(1), call_at),
+        ).replace(&at(1), before),
         // Only the enclosing call qualifies.
         cell(3, "cell"),
         usage(3, 1, 100, 20, 0),
         inner(
             2,
             json!({"type":"McpToolCall","server":"private_server","tool":"private_inner"}),
-        ).replace(&at(2), inner_at),
+        ).replace(&at(2), before),
         cell_output(4, "cell", &["done"]),
         cell_output(4, "hidden", &["done"]),
         cell_output(4, "shell", &["clean"]),
@@ -1089,8 +1067,7 @@ fn check_origin_permissions(since: i128, confirmed: i64, call_at: &str, inner_at
                 lines.iter().cloned(),
                 true,
                 CopiedMode::Own,
-                since,
-                confirmed,
+                first_day,
                 checkpoint,
             );
             assert_eq!(sums.head[0], 2);

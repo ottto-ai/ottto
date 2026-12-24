@@ -21,9 +21,9 @@ fn sender_mask_survives_ack_loss_and_a_return_to_the_original_stamp() {
     e.relay.status = 200;
     e.pass(true);
     assert_eq!(e.relay.bodies.len(), 2);
-    for body in &e.relay.bodies {
+    for (body, off) in e.relay.bodies.iter().zip([true, false]) {
         assert_eq!(body["units"][0]["tools"], json!([["other", 7, 1]]));
-        assert_eq!(body["units"][0]["names_withheld"], true);
+        assert_eq!(body["units"][0]["names_withheld"], off);
     }
 }
 
@@ -58,13 +58,15 @@ fn legacy_confirmation_uses_load_time_once_and_masks_existing_names() {
     e.pass(false);
     assert_eq!(e.index.gate.labels_confirmed_at, Some(confirmed));
     let unit = &e.relay.bodies[0]["units"][0];
-    assert_eq!(unit["names_withheld"], true);
+    assert_eq!(unit["names_withheld"], false);
     assert_eq!(unit["tools"], json!([["other", 7, 1]]));
 }
 
 #[test]
-fn new_local_confirmation_of_same_server_time_permanently_masks_record() {
+fn new_local_confirmation_of_same_server_time_masks_what_was_counted() {
     let (mut index, mut state) = counted();
+    let tools = &mut state.counts[0].units.get_mut(&10).unwrap().1.tools;
+    tools.push(("private_tool".into(), 7, 1));
     let original = index.gate.clone();
     index.gate.observe(
         Hint {
@@ -76,10 +78,9 @@ fn new_local_confirmation_of_same_server_time_permanently_masks_record() {
     index.gate.observe(hint("a", 12), 3);
     assert_eq!(index.gate.current, original.current);
     assert!(state.counts[0].apply_labels(&index.gate));
-    assert!(state.counts[0].withheld);
+    assert!(!state.counts[0].withheld);
     assert_eq!(state.counts[0].labels_confirmed_at, Some(3));
-    assert!(state.counts[0].apply_labels(&original));
-    assert!(state.counts[0].withheld);
+    assert!(!json!(state.counts[0]).to_string().contains("private_tool"));
 }
 
 #[test]

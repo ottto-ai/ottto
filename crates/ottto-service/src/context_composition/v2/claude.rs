@@ -427,7 +427,7 @@ fn start_reply(
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     // Whatever makes this line return early, no body after it is named by an
     // older one: only `start_line` and `start_body` give it back.
-    let named = take_names(out, state);
+    let named = take_names(out, state) && out.names_from(state).is_some();
     if claude_never_counted(line) {
         if claude_request_copy(line) {
             start_body(out, state, line, named);
@@ -561,7 +561,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         state,
         (line_type, text, view.attachment),
         author,
-        (ts.map(|_| labels), named),
+        ((ts.is_some() || labels).then_some(labels), named),
         (compacted, copied),
     );
 

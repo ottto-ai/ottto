@@ -923,6 +923,7 @@ pub(super) fn run_for_device(
             device: Some(&device),
             client: &client,
             relay_token: token,
+            start_known: start.is_some() || backfill.claim_backfill_policy_full,
         });
         let target = uploader.as_mut().map(|uploader| UploadTarget {
             uploader: uploader as &mut dyn Uploader,
