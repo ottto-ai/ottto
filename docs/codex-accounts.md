@@ -306,8 +306,9 @@ running finishes.
 
 The health report of this Mac says whether account reads run here, as
 `local_account_reads_enabled` with the value true or false. The field is left out
-unless the newest settings answer of the same server names
-`local_account_reads.v1`, and while there is no answer to report.
+unless the newest answer about this setting, from the same server to this
+connection, names `local_account_reads.v1`, and while there is no answer to
+report.
 
 Pausing Codex stops its automatic limit reads. **Refresh limits** still reads
 while Codex is paused, unless the setting is off.

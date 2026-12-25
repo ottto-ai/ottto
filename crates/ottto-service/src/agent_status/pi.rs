@@ -119,12 +119,20 @@ pub(super) fn collect_pi_status(captured_at: String, expires_at: String) -> Agen
     snapshot
 }
 
+/// Most different plan readings of Pi's models one status carries. The backend
+/// keeps 21 plan identities of a status and refuses the whole list above that.
+/// Pi's own account can take two of them: its reading and the account itself.
+const PI_ROUTE_PLAN_OBSERVATION_MAX: usize = 19;
+
 pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapshot) {
     let Some(model) = &snapshot.model else {
         return;
     };
     let observed_at = snapshot.captured_at.clone();
-    for detail in model.available_model_details.iter().take(20) {
+    // A reading names no model, so the models of one route and login share one.
+    // It keeps its last place: the backend applies the readings in order.
+    let mut observations = Vec::new();
+    for detail in &model.available_model_details {
         if detail.subscription_product.is_none()
             && detail.account_identifier_hash.is_none()
             && detail.organization_identifier_hash.is_none()
@@ -132,7 +140,7 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
         {
             continue;
         }
-        snapshot.plan_observations.push(AgentStatusPlanObservation {
+        let observation = AgentStatusPlanObservation {
             observed_at: Some(observed_at.clone()),
             evidence_method: Some("pi_route_metadata".to_string()),
             source_session_id: None,
@@ -161,8 +169,30 @@ pub(super) fn append_pi_route_plan_observations(snapshot: &mut AgentStatusSnapsh
                 detail.billing_identity_confidence.clone()
             },
             is_current: Some(true),
-        });
+        };
+        if let Some(same) = observations.iter().position(|kept| kept == &observation) {
+            observations.remove(same);
+        }
+        observations.push(observation);
+        // Over the limit, readings without any identity go first, then those
+        // without an account, the last one each time: without an identity in
+        // it the backend can refuse the whole list of a status.
+        if observations.len() > PI_ROUTE_PLAN_OBSERVATION_MAX {
+            let identity = |kept: &AgentStatusPlanObservation| {
+                (
+                    kept.account_identifier_hash.is_some(),
+                    kept.organization_identifier_hash.is_some()
+                        || kept.credential_fingerprint_hash.is_some(),
+                )
+            };
+            let weakest = observations.iter().map(identity).min();
+            let dropped = observations
+                .iter()
+                .rposition(|kept| Some(identity(kept)) == weakest);
+            observations.remove(dropped.unwrap_or(PI_ROUTE_PLAN_OBSERVATION_MAX));
+        }
     }
+    snapshot.plan_observations.extend(observations);
 }
 
 pub(crate) fn read_pi_smoke_routes() -> Vec<PiModelRoute> {
