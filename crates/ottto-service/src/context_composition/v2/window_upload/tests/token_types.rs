@@ -968,3 +968,62 @@ fn worked_wake_example_uses_the_sent_reason_and_model_positions() {
         .to_string()
         .contains(r#""wake_ups":[1,9,8,3,20680,10380,0,12]"#));
 }
+
+const DAYS: [&str; 3] = ["1970-01-11", "1970-01-12", "1970-01-13"];
+
+/// Three days whose rows differ only by window: small as sent, large by row.
+fn repeating_days() -> Example {
+    let cells = [1; 11];
+    let mut e = Example::new(|record| {
+        record.window = None;
+        for day in 10..13 {
+            let row = |window| (window, vec![(Key::part("user"), None, cells)]);
+            let sums = DaySums {
+                day,
+                windows: (1000..3000).map(row).collect(),
+                ..Default::default()
+            };
+            record.units.insert(day, (7, sums));
+        }
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    e
+}
+
+fn sent_days(body: &Value) -> Vec<&str> {
+    let units = body["units"].as_array().unwrap().iter();
+    units.map(|unit| unit["day"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn a_request_refused_for_its_size_holds_its_days_and_the_rest_go_on() {
+    let mut e = repeating_days();
+    e.relay.statuses.push_back(413);
+    let stats = e.run(false);
+    let sent: Vec<_> = e.relay.bodies.iter().map(sent_days).collect();
+    assert_eq!(sent, [&DAYS[..2], &DAYS[2..]]);
+    assert_eq!(stats.windows["days_held_for_size"], 2);
+    assert_eq!(stats.windows["stored"], 1);
+    assert!(!stats.windows.contains_key("refused"));
+
+    // Only the held days are owed, and they go again at the next pass.
+    let stats = e.run(false);
+    assert_eq!(e.relay.bodies.len(), 3);
+    assert_eq!(sent_days(&e.relay.bodies[2]), DAYS[..2]);
+    assert_eq!(stats.windows["stored"], 2);
+    assert!(!stats.windows.contains_key("days_held_for_size"));
+}
+
+#[test]
+fn each_row_takes_a_share_of_a_request_when_its_cells_repeat() {
+    let mut e = repeating_days();
+    e.run(false);
+    let sent: Vec<_> = e.relay.bodies.iter().map(sent_days).collect();
+    assert_eq!(sent, [&DAYS[..2], &DAYS[2..]]);
+    for body in &e.relay.bodies {
+        assert!(inline_names(body.clone()).to_string().len() < POST_BYTES / 4);
+        for unit in body["units"].as_array().unwrap() {
+            assert_eq!(unit["rows"][0], 2000);
+        }
+    }
+}
