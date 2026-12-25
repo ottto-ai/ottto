@@ -74,7 +74,8 @@ fn claude_call(
 }
 
 fn codex(instructions: &str, commands: &[&str], cwd: Option<&Path>) -> SessionStartState {
-    let mut state = measured_codex_state(instructions, 3);
+    // A third request would close the window and drop the instructions.
+    let mut state = measured_codex_state(instructions, 2);
     for (index, command) in commands.iter().enumerate() {
         let id = format!("c{index}");
         state.open_call(&id, 1, "run_it");
