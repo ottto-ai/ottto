@@ -184,9 +184,17 @@ fn names(paths: impl IntoIterator<Item = PathBuf>) -> BTreeSet<String> {
 /// first as a whole-file read and each later one as added lines. Answers the
 /// folders one pass of `account` reads, and how many it left out.
 fn claude_folders(mac: &Mac, root: &Path, account: &PassAccount) -> (BTreeSet<String>, usize) {
+    let projection = Arc::new(CwdProjection::default());
+    let now = read_folders(mac, root, &projection);
+    let (workspaces, left) = pass_workspaces(&projection, now, account, &mut 0);
+    let taken = names(workspaces.into_iter().map(|workspace| workspace.path));
+    (taken, left)
+}
+
+/// Reads one transcript per folder into `projection`; answers when.
+fn read_folders(mac: &Mac, root: &Path, projection: &Arc<CwdProjection>) -> SystemTime {
     let transcripts = root.join("transcripts");
     fs::create_dir_all(&transcripts).unwrap();
-    let projection = Arc::new(CwdProjection::default());
     let now = SystemTime::now();
     for (index, (dir, times)) in folders(mac, root).into_iter().enumerate() {
         let path = transcripts.join(format!("session-{index}.jsonl"));
@@ -209,9 +217,7 @@ fn claude_folders(mac: &Mac, root: &Path, account: &PassAccount) -> (BTreeSet<St
             );
         }
     }
-    let (workspaces, left) = pass_workspaces(&projection, now, account, &mut 0);
-    let taken = names(workspaces.into_iter().map(|workspace| workspace.path));
-    (taken, left)
+    now
 }
 
 /// Codex: every use is a fresh session start. Answers the folders one pass
@@ -754,4 +760,90 @@ fn a_pass_takes_no_further_folder_after_its_account_check_failed() {
     let account = mac.pass(&mac.files_of("a"));
     let now = std::time::Instant::now();
     assert_eq!(account.until_stopped(now, 1..=3).count(), 0);
+}
+
+/// The memory list links a store to a repository by the same recent folders.
+fn memory_folders(mac: &Mac, root: &Path, account: &PassAccount) -> (BTreeSet<String>, usize) {
+    let projection = Arc::new(CwdProjection::default());
+    let now = read_folders(mac, root, &projection);
+    let taken = projection.recent_cwds(now, |day| account.takes(day));
+    (names(taken.into_keys().map(PathBuf::from)), 0)
+}
+
+/// With no start on disk that a pass can use, the settings answer decides:
+/// its start cuts like a saved one, "none" takes every folder, and without an
+/// answer nothing goes. What was answered is saved for the next pass.
+#[test]
+#[serial_test::serial]
+fn the_settings_answer_decides_where_no_start_is_saved() {
+    let lists: [(&str, Folders); 3] = [APPS[0], APPS[1], ("memory list", memory_folders)];
+    for (list, taken) in lists {
+        for on_disk in ["nothing", "unreadable", "another connection"] {
+            let mac = Mac::new("answer");
+            let device = mac.files_of("b");
+            let file = crate::backfill::backfill_state_path(&mac.support);
+            match on_disk {
+                "unreadable" => fs::write(&file, b"{").unwrap(),
+                "another connection" => {
+                    let before = mac.device_file("device-before");
+                    mac.pass_told(&before, Some(&StartAnswer::None));
+                    mac.files_of("b");
+                }
+                _ => {}
+            }
+            let folders = |account: &PassAccount| {
+                let root = test_scratch::ScratchDir::new("footprint-switch-work");
+                taken(&mac, &root, account).0
+            };
+            for answer in [None, Some(&StartAnswer::Unclear)] {
+                let account = mac.pass_told(&device, answer);
+                assert!(folders(&account).is_empty(), "{list}: {on_disk}");
+                assert!(!account.takes_whole_history());
+            }
+            let start = mac.noon(-4).format(&Rfc3339).unwrap();
+            let account = mac.pass_told(&device, Some(&StartAnswer::From(start)));
+            for account in [account, mac.pass_told(&device, None)] {
+                let folders = folders(&account);
+                assert!(folders.contains("after"), "{list}: {on_disk}");
+                assert!(!folders.contains("before"), "{list}: {on_disk}");
+                assert!(!folders.contains("switch-day"), "{list}: {on_disk}");
+            }
+
+            fs::remove_file(&file).unwrap();
+            let account = mac.pass_told(&device, Some(&StartAnswer::None));
+            for account in [account, mac.pass_told(&device, None)] {
+                assert!(folders(&account).contains("before"), "{list}: {on_disk}");
+                assert!(account.takes_whole_history());
+            }
+        }
+    }
+}
+
+/// An answer that comes back after the sign-in changed is not saved.
+#[test]
+#[serial_test::serial]
+fn an_answer_for_an_earlier_sign_in_is_not_saved() {
+    type Change = fn(&Mac);
+    let changes: [Change; 4] = [
+        |mac| mac.account_file("c", "org"),
+        |mac| {
+            mac.device_file("device-new");
+        },
+        |_| drop(ottto_core::FileAccountStore::default().reset().unwrap()),
+        // The next account's sign-in, with a start of its own.
+        |mac| {
+            mac.sign_in("c", Some(mac.noon(-1)));
+        },
+    ];
+    for (case, change) in changes.into_iter().enumerate() {
+        let mac = Mac::new("late");
+        let device = mac.files_of("b");
+        let pass = PassAccount::begin_at(&device, mac.noon(0));
+        change(&mac);
+        let before = crate::backfill::load_backfill_state(&mac.support);
+        let start = StartAnswer::From(mac.noon(-4).format(&Rfc3339).unwrap());
+        let _ = pass.start("secret", &mac.support, Some(&start));
+        let after = crate::backfill::load_backfill_state(&mac.support);
+        assert_eq!(after, before, "{case}");
+    }
 }

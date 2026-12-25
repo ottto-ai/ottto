@@ -11,6 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- When the date an account started on this Mac is not saved here, Ottto now takes it from the account's settings and uploads sessions, folders and daily context only once it has the answer.
 - A Codex sign-in that you stop now stays stopped, also when its account check finishes afterwards.
 - Pausing Codex now also stops its automatic limit reads. Refresh limits still reads while Codex is paused.
 - While Claude Code is paused, Ottto no longer renews its accounts' sign-ins in the background. An account whose sign-in expires during the pause can need a new sign-in.

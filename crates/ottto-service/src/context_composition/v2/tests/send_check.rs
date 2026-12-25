@@ -150,9 +150,21 @@ fn run_pass(
     destination: &str,
     uploader: &mut Pass,
 ) -> SourceStats {
-    let now = day(n);
     let saved = crate::backfill::load_backfill_state_for_send(&env.state);
     let answer = nothing_saved(&saved).then_some(StartAnswer::None);
+    run_pass_told(env, source, n, destination, uploader, answer.as_ref())
+}
+
+/// [`run_pass`] with the answer the pass fetched.
+fn run_pass_told(
+    env: &Env,
+    source: Source,
+    n: i64,
+    destination: &str,
+    uploader: &mut Pass,
+    answer: Option<&StartAnswer>,
+) -> SourceStats {
+    let now = day(n);
     let device = ottto_core::LocalDeviceBinding {
         device_id: destination.into(),
         machine_id: None,
@@ -163,7 +175,7 @@ fn run_pass(
         device: &device,
         destination_namespace: "synthetic",
     };
-    let saved = PassStart::read(&env.state, &owner, answer.as_ref());
+    let saved = PassStart::read(&env.state, &owner, answer);
     let start = saved.first_day();
     let mut resolver = FolderResolver::default();
     let mut run = run_at(env, now, &mut resolver, 0);
@@ -717,6 +729,38 @@ fn session_days_wait_while_the_start_is_lost() {
     fs::write(&start, saved).unwrap();
     assert!(only_second(days(1)));
     env.cleanup();
+}
+
+/// With nothing usable on disk the pass goes by the answer it fetched, and
+/// writes nothing: it runs in a process of its own.
+#[test]
+fn the_fetched_answer_decides_where_no_start_is_saved() {
+    for source in [Source::Claude, Source::Codex] {
+        for unreadable in [false, true] {
+            let handover = Handover::new("fetched", source, None);
+            let env = &handover.env;
+            append_records(&handover.path, &handover.work(2, AFTER));
+            let file = crate::backfill::backfill_state_path(&env.state);
+            fs::remove_file(&file).unwrap();
+            if unreadable {
+                fs::write(&file, b"{ not json").unwrap();
+            }
+            let on_disk = fs::read(&file).ok();
+            let told = |answer: Option<StartAnswer>| {
+                let mut pass = pass_for("b", &handover.signed_in);
+                run_pass_told(env, source, 2, "device-b", &mut pass, answer.as_ref());
+                pass.sent
+            };
+            assert!(told(None).is_empty());
+            assert!(told(Some(StartAnswer::Unclear)).is_empty());
+            let sent = told(Some(StartAnswer::From(rfc(1))));
+            assert_eq!(sent.len(), 1);
+            assert!(has(&sent[0].body, 2, AFTER).0);
+            assert!(!sent[0].body.to_string().contains(BEFORE));
+            assert_eq!(fs::read(&file).ok(), on_disk);
+            handover.env.cleanup();
+        }
+    }
 }
 
 /// The next account takes the history over: every day goes, as before.

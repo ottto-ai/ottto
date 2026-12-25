@@ -1,0 +1,258 @@
+//! Which sessions a pass sends by the account's start: two ended before it
+//! and one came after. Real preparation, scan, finish and POST; every input
+//! is synthetic.
+use super::super::*;
+use ottto_protocol::{LocalAccountBinding, LocalAccountState, LocalAccountUser};
+
+const START: &str = "2026-11-01T06:00:00Z";
+const USER: &str = "synthetic-oracle-user";
+const EARLIER: [(&str, &str); 2] = [
+    ("a1b0c2d9-1f3a-4b6c-8d7e-9f0a1b2c3d41", "2026-10-28T07:00:00Z"),
+    ("a2b0c2d9-1f3a-4b6c-8d7e-9f0a1b2c3d42", "2026-10-31T07:00:00Z"),
+];
+const OWN: (&str, &str) = ("a3b0c2d9-1f3a-4b6c-8d7e-9f0a1b2c3d43", "2026-11-01T07:00:00Z");
+
+fn rows(source: SnapshotSource, id: &str, at: &str) -> Vec<Value> {
+    if source == SnapshotSource::Codex {
+        let usage = json!({"input_tokens":100,"cached_input_tokens":0,"cache_write_input_tokens":0,
+            "output_tokens":0,"reasoning_output_tokens":0,"total_tokens":100});
+        return crate::snapshots::codex_bound_fixture_rows(&[
+            json!({"type":"session_meta","timestamp":at,"payload":{"id":id}}),
+            json!({"type":"token_usage_record","timestamp":at,"payload":{"thread_id":id,
+                "response_id":format!("response-{id}"),"usage":usage,"thread_token_usage":usage}}),
+            json!({"type":"event_msg","timestamp":at,"payload":{"type":"token_count",
+                "info":{"model":"gpt-5.2","last_token_usage":usage,"total_token_usage":usage}}}),
+        ]);
+    }
+    vec![
+        json!({"timestamp":at,"type":"attachment","sessionId":id,"attachment":{
+            "type":"credential_org","organizationUuid":IDENTITY_PIPELINE_ORG}}),
+        json!({"timestamp":at,"type":"user","sessionId":id,
+            "message":{"role":"user","content":format!("prompt of {id}")}}),
+        json!({"timestamp":at,"type":"assistant","sessionId":id,"requestId":format!("req-{id}"),
+            "message":{"id":format!("m-{id}"),"model":"claude-haiku-4-5",
+            "usage":{"input_tokens":100,"output_tokens":1}}}),
+    ]
+}
+
+/// A Mac with the three sessions and its signed-in person.
+fn mac(source: SnapshotSource, server: &OracleServer) -> OracleHome {
+    crate::snapshots::restart_claude_reemission_stop_for_test();
+    let mut home = OracleHome::new(source, server);
+    home.row = "c90";
+    let folder = if source == SnapshotSource::Codex {
+        source.default_roots(&home.fixture.home)[0].clone()
+    } else {
+        std::fs::remove_file(home.transcript()).unwrap();
+        home.transcript().parent().unwrap().to_path_buf()
+    };
+    for (id, at) in EARLIER.into_iter().chain([OWN]) {
+        let path = folder.join(format!("{id}.jsonl"));
+        write_rows_at(&path, &rows(source, id, at));
+        let ended = crate::snapshots::rfc3339_unix_seconds(at).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(ended))
+            .unwrap();
+    }
+    ottto_core::FileAccountStore::default()
+        .save(&LocalAccountBinding {
+            state: LocalAccountState::Connected,
+            user: Some(LocalAccountUser {
+                id: USER.into(),
+                email: "synthetic@example.com".into(),
+                display_name: None,
+            }),
+            organization: None,
+            connected_at: None,
+            last_refreshed_at: None,
+            message: None,
+            can_reconnect: None,
+        })
+        .unwrap();
+    home
+}
+
+/// The server's next settings: a state and a time, `Null` for a field the
+/// pass cannot use.
+fn answer(server: &OracleServer, state: Value, at: Value) {
+    let mut extra = server.hint_extra.lock().unwrap();
+    extra.insert("history_start_state".into(), state);
+    extra.insert("history_start_at".into(), at);
+}
+
+fn next(home: &mut OracleHome, server: &OracleServer, recording: &Recording) -> BTreeSet<String> {
+    crate::snapshots::restart_claude_reemission_stop_for_test();
+    home.restart();
+    home.now += 3600;
+    if ScanIndex::load(&home.index_path()).is_ok_and(|index| index.generation > 0) {
+        home.age_listing();
+    }
+    let cycle = home.cycle(server, recording);
+    assert!(cycle.finish.is_ok(), "{:?}", cycle.finish);
+    let mut ids = BTreeSet::new();
+    for batch in &cycle.batches {
+        let wire: Value = serde_json::from_slice(batch).unwrap();
+        for item in wire["snapshots"].as_array().unwrap() {
+            ids.insert(item["source_session_id"].as_str().unwrap().to_owned());
+        }
+    }
+    ids
+}
+
+/// Every session sent in the next passes, and what the server stores of them.
+fn all_sent(
+    home: &mut OracleHome,
+    server: &OracleServer,
+    recording: &Recording,
+) -> (Vec<&'static str>, BTreeMap<String, Value>) {
+    let mut sent = BTreeSet::new();
+    for _ in 0..4 {
+        sent.extend(next(home, server, recording));
+    }
+    let known = EARLIER.into_iter().chain([OWN]).map(|(id, _)| id);
+    (
+        known
+            .filter(|id| sent.iter().any(|sent| sent.contains(id)))
+            .collect(),
+        server.placement.lock().unwrap().clone(),
+    )
+}
+
+/// Whether a due pass prepares anything. It never gets as far as an upload.
+fn prepares(home: &mut OracleHome) -> bool {
+    home.cadence.due();
+    home.now += 3600;
+    let collection = home.collection();
+    let prepared = with_scan_clock(home.now, || {
+        crate::agent_status_refresh::with_test_collection(collection, || {
+            prepare_sync_source(
+                &home.client,
+                &home.device,
+                "device-secret",
+                home.source,
+                "otm_test",
+                &home.fixture.home,
+                &home.support,
+                &home.daemon,
+                &mut home.transport,
+                home.daemon.snapshot_scan_account_witness().unwrap(),
+            )
+        })
+    });
+    prepared.unwrap().is_some()
+}
+
+fn connect(home: &OracleHome, policy: &str, at: Option<&str>) {
+    let destination = snapshot_upload_destination_namespace(&home.device, "device-secret");
+    crate::backfill::apply_claim_backfill_policy_for_destination(
+        &home.support,
+        Some(policy),
+        at,
+        USER,
+        Some(&destination),
+    )
+    .unwrap();
+}
+
+/// A start from the settings sends the same sessions, with the same totals,
+/// as one saved at the sign-in, whatever is on disk in its place.
+fn a_start_from_the_settings_equals_a_saved_one(source: SnapshotSource) {
+    type OnDisk = fn(&OracleHome);
+    let on_disk: [OnDisk; 4] = [
+        |home| connect(home, "from", Some(START)),
+        |home| connect(home, "full", None),
+        |home| {
+            let _ = std::fs::remove_file(crate::backfill::backfill_state_path(&home.support));
+        },
+        |home| std::fs::write(crate::backfill::backfill_state_path(&home.support), b"{").unwrap(),
+    ];
+    let mut expected = None;
+    for (case, write) in on_disk.into_iter().enumerate() {
+        let recording = Recording::start();
+        let server = OracleServer::new(source, recording.handle());
+        let mut home = mac(source, &server);
+        write(&home);
+        if case > 0 {
+            answer(&server, json!("from"), json!(START));
+        } else {
+            answer(&server, Value::Null, Value::Null);
+        }
+        let result = all_sent(&mut home, &server, &recording);
+        assert_eq!(result.0, [OWN.0], "{source:?} {case}");
+        assert_eq!(*expected.get_or_insert(result.clone()), result, "{case}");
+        // Saved: the later passes need no answer.
+        answer(&server, Value::Null, Value::Null);
+        assert!(prepares(&mut home), "{source:?} {case}");
+    }
+}
+
+/// Without a usable answer a pass prepares nothing, also after a restart. The
+/// next answer lets it go on.
+fn a_pass_waits_for_the_answer(source: SnapshotSource) {
+    for (state, at) in [
+        (Value::Null, Value::Null),
+        (json!("unclear"), Value::Null),
+        (json!("from"), Value::Null),
+    ] {
+        let recording = Recording::start();
+        let server = OracleServer::new(source, recording.handle());
+        let mut home = mac(source, &server);
+        answer(&server, state.clone(), at);
+        assert!(!prepares(&mut home), "{source:?} {state}");
+        home.restart();
+        assert!(!prepares(&mut home), "{source:?} {state}");
+        assert!(server.batches.lock().unwrap().is_empty());
+        answer(&server, json!("from"), json!(START));
+        let (sent, _) = all_sent(&mut home, &server, &recording);
+        assert_eq!(sent, [OWN.0], "{source:?} {state}");
+    }
+}
+
+/// "No start" sends everything in the pass that got it. It is saved for this
+/// connection, and a later start takes its place.
+fn no_start_sends_everything(source: SnapshotSource) {
+    let recording = Recording::start();
+    let server = OracleServer::new(source, recording.handle());
+    let mut home = mac(source, &server);
+    answer(&server, json!("none"), Value::Null);
+    let first = next(&mut home, &server, &recording);
+    for (id, _) in EARLIER.into_iter().chain([OWN]) {
+        assert!(first.iter().any(|sent| sent.contains(id)), "{source:?}");
+    }
+    answer(&server, Value::Null, Value::Null);
+    assert!(prepares(&mut home), "{source:?}");
+    answer(&server, json!("from"), json!(START));
+    assert!(prepares(&mut home), "{source:?}");
+    let saved = crate::backfill::load_backfill_state(&home.support);
+    assert_eq!(saved.backfill_cutoff_at.as_deref(), Some(START));
+    assert_eq!(saved.backfill_cutoff_user_id.as_deref(), Some(USER));
+    // A new connection asks again; the start stays with the person.
+    let _ = std::fs::remove_file(crate::backfill::backfill_state_path(&home.support));
+    connect(&home, "full", None);
+    answer(&server, Value::Null, Value::Null);
+    assert!(!prepares(&mut home), "{source:?}");
+}
+
+macro_rules! per_source {
+    ($($name:ident: $case:ident($source:ident);)*) => {$(
+        #[test]
+        #[serial]
+        #[serial(source_cadences, source_manifests, client_report)]
+        fn $name() {
+            crate::snapshots::with_claude_reemission_stop_restored_for_test(|| {
+                $case(SnapshotSource::$source);
+            });
+        }
+    )*};
+}
+
+per_source! {
+    claude_start_from_the_settings_equals_a_saved_one:
+        a_start_from_the_settings_equals_a_saved_one(ClaudeCode);
+    codex_start_from_the_settings_equals_a_saved_one:
+        a_start_from_the_settings_equals_a_saved_one(Codex);
+    claude_waits_for_the_answer: a_pass_waits_for_the_answer(ClaudeCode);
+    codex_waits_for_the_answer: a_pass_waits_for_the_answer(Codex);
+    claude_without_a_start_sends_everything: no_start_sends_everything(ClaudeCode);
+    codex_without_a_start_sends_everything: no_start_sends_everything(Codex);
+}

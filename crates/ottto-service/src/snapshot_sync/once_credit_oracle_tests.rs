@@ -4747,6 +4747,7 @@ mod finish_outcome_tests {
 
 // Cache contracts, refusal witnesses and the replacement marker, per source.
 mod tests {
+    mod account_start_sessions;
     mod source_cache_contract_tests;
 }
 

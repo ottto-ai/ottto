@@ -1404,6 +1404,11 @@ counts, with no paths or values:
   folder.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
+- `start_wait=<reason> start_wait_hours=<n>`, a line of its own: no start is
+  saved on this Mac for the signed-in account, so sessions, folders and session
+  starts wait. The reason is `no_answer` (the settings could not be fetched or
+  do not say) or `unclear` (the server cannot read its own record). The hours
+  count from the first such pass since the app started.
 - `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,
   `footprint_start_day` (this cycle): what the start saved for the signed-in
   account did to this upload. `footprint_sent` is the uploads made, the same
@@ -1412,10 +1417,10 @@ counts, with no paths or values:
   `footprint_left_no_day` is the working folders in the list that were left
   out because no day kept for them is one this account takes (0 when no
   start is saved); several of them can belong to one repository.
-  `footprint_start_unclear` is 1 when a start was saved but cannot be read,
-  is not this account's, or has no first day that is a date, so nothing
-  goes; otherwise 0. With an unclear start `footprint_left_no_day` stays 0:
-  everything is left out, and this field says so once.
+  `footprint_start_unclear` is 1 when the account's start is not known, or
+  has no first day that is a date, so nothing goes; otherwise 0. With an
+  unclear start `footprint_left_no_day` stays 0: everything is left out, and
+  this field says so once.
   `footprint_start_day` is the first UTC day that goes; it is absent when no
   start is saved and when the start is unclear. On the day of the start
   itself it is the next day, and everything is still left out.
