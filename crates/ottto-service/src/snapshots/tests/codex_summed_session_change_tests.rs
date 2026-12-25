@@ -798,11 +798,29 @@ fn third_file(c: &Corpus) -> PathBuf {
     path
 }
 
+/// One walk whose sum is saved as pending before it is sent, as the service
+/// does, and then gets its answer.
+fn saved_and_accepted_page(
+    c: &Corpus,
+    session: &StateV2ColdSession,
+) -> (ScanIndex, SourceScanResult, Vec<Vec<u8>>) {
+    let (mut index, scan, _, _, _) = page(c, next_walk(session), Arc::default());
+    let mut committed = ScanIndex::load(session.path()).unwrap();
+    let (mut captured, changed) = index.stage_codex_recovery_capture(&committed, &scan.snapshots);
+    if !changed.is_empty() {
+        committed = session.save_reload(&mut captured);
+    }
+    index.generation = committed.generation;
+    index.retain_persistence_baseline_from(&committed);
+    let (index, posts) = index.checkpoint_with_captured_posts(&scan, &committed, "accept");
+    (index, scan, posts)
+}
+
 /// The next walk sends one sum with `requests` requests, equal to a cold read
 /// of the files, and completes. The walk after a restart reads and sends
 /// nothing.
 fn assert_summed_once_more(c: &Corpus, session: &StateV2ColdSession, requests: u64, case: &str) {
-    let (index, scan, posts, _) = accepted_page(&c.roots(), next_walk(session), 100, &[]);
+    let (index, scan, posts) = saved_and_accepted_page(c, session);
     assert_eq!(
         (
             posts.len(),
