@@ -292,6 +292,73 @@ fn first_then_compacted() {
     });
 }
 
+/// A first request with one message, whose texts the records `users` wrote.
+fn first_message(users: &[(&str, &[&str])], expected: &Expected) {
+    let mut file = File::default();
+    file.starts.open(false);
+    file.feed(&[shape("s1", "Fixed.", json!([]))]);
+    let mut blocks = Vec::new();
+    for (origin, texts) in users {
+        let own: Vec<Value> = texts.iter().map(|block| text(block)).collect();
+        file.feed(&[json!({"type":"user","turnOrigin":origin,
+            "message":{"role":"user","content":own}})]);
+        blocks.extend(own);
+    }
+    file.feed(&[
+        body("b1", "user", json!(blocks)),
+        request("r1", "s1", &["b1"]),
+    ]);
+    let places = file.reply("r1", expected.total(), true).unwrap();
+    assert_eq!(sizes(&places), expected.sizes());
+}
+
+/// [behaviour] The app's reminder in front of the first message belongs to
+/// the start. The message does not.
+#[test]
+fn a_first_message_behind_a_reminder_is_outside_the_start() {
+    let reminder = "<system-reminder>Notice.</system-reminder>";
+    let message = format!("{reminder}\nFix the bug");
+    let front = || {
+        Expected::default()
+            .text(SYSTEM, "Fixed.")
+            .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
+    };
+    start_token_meter::with_test_lend(|| {
+        let cut = front()
+            .text(SYSTEM, reminder)
+            .text(Key::Item(Part::ByYou), "\nFix the bug")
+            .add(SYSTEM, BLOCK_TOKENS);
+        first_message(&[("human", &[&message])], &cut);
+        // A sender not known here: as before, all of it is the app's.
+        let whole = front().text(SYSTEM, &message).add(SYSTEM, BLOCK_TOKENS);
+        first_message(&[("sdk", &[&message])], &whole);
+    });
+}
+
+/// [behaviour] One reminder in front of messages of two parts does not make
+/// the start unsure.
+#[test]
+fn a_reminder_shared_by_two_records_keeps_the_start_divided() {
+    let reminder = "<system-reminder>Notice.</system-reminder>";
+    start_token_meter::with_test_lend(|| {
+        let mut expected = Expected::default()
+            .text(SYSTEM, "Fixed.")
+            .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS);
+        for (part, text) in [(Part::ByYou, "Fix the bug"), (Part::ByAgent, "Report")] {
+            expected = expected
+                .text(SYSTEM, reminder)
+                .add(SYSTEM, BLOCK_TOKENS)
+                .text(Key::Item(part), text)
+                .add(SYSTEM, BLOCK_TOKENS);
+        }
+        let users: [(&str, &[&str]); 2] = [
+            ("human", &[reminder, "Fix the bug"]),
+            ("host_synthetic", &[reminder, "Report"]),
+        ];
+        first_message(&users, &expected);
+    });
+}
+
 /// [behaviour] Sections are found by their headers in any order. A run of
 /// one listed MCP server is one part; built-in agents are fixed. With
 /// labels off no part has a name.
