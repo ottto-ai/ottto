@@ -92,8 +92,10 @@ fn read(source: Source, state: &mut ParseState, calls: &[(&str, Option<i64>)]) {
                         "call_id":name,"arguments":"{}"}}),
                     json!({"type":"response_item","payload":{"type":"function_call_output",
                         "call_id":name,"output":"done"}}),
+                    // The record keeps this id: it must not read as the tool's name.
                     json!({"type":"token_usage_record","ordinal":n + 1,"payload":{
-                        "thread_id":"session","turn_id":"1","response_id":name,"usage":tokens(input),
+                        "thread_id":"session","turn_id":"1","response_id":name.to_uppercase(),
+                        "usage":tokens(input),
                         "thread_token_usage":tokens(50 * (n + 1) * (n + 2))}}),
                 ],
             };
