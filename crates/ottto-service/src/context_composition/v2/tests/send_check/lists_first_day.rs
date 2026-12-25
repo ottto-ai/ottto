@@ -32,11 +32,9 @@ fn receipt_path(handover: &Handover) -> PathBuf {
 fn assert_receives_nothing(handover: &Handover) {
     let ack = checkpoint::read_json::<upload::UploadAck>(&receipt_path(handover)).unwrap();
     let ack = ack.expect("the receipt stays");
-    assert!(ack.names_start());
-    assert_eq!(
-        (ack.generation, ack.posted_at, ack.windows.len()),
-        (0, 0, 0)
-    );
+    assert_eq!(ack.destination, format!("device-b|from {}", first()));
+    assert_eq!((ack.generation, ack.posted_at), (0, 0));
+    assert!(ack.windows.is_empty());
 }
 
 /// The folder's saved state is damaged on day `n`: it starts over the next day.

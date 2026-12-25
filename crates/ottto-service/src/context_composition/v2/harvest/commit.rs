@@ -1763,11 +1763,14 @@ fn keep_start(receipt: &Path, stats: &mut SourceStats) -> std::io::Result<bool> 
     let Some(ack) = saved.filter(super::upload::UploadAck::names_start) else {
         return Ok(false);
     };
-    let start = super::upload::UploadAck {
-        destination: ack.destination,
-        ..Default::default()
-    };
-    stats.record_ack(start.save(receipt)?);
+    // Not saved again when it already holds nothing.
+    if ack.generation != 0 || !ack.windows.is_empty() {
+        let start = super::upload::UploadAck {
+            destination: ack.destination,
+            ..Default::default()
+        };
+        stats.record_ack(start.save(receipt)?);
+    }
     Ok(true)
 }
 
