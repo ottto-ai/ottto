@@ -656,9 +656,9 @@ fn bootstrap_capacity_drains_admitted_bodies_through_partial_settlement() {
         let limited = progress.admit_upload_input_with_unsettled_limit(&mut items, &baseline, 2);
         assert_eq!(limited.is_some(), cycle < 2);
         assert_eq!(items.len(), if cycle < 2 { 2 } else { 1 });
-        let probes = items.iter().map(cache_head_probe).collect::<Vec<_>>();
+        let mut probes = items.iter().map(cache_head_probe).collect::<Vec<_>>();
         bootstrap_cache_heads_with_budget(
-            &probes,
+            &mut probes,
             &unique_poison_scope(),
             &mut progress,
             &mut InplaceRetryBudget::default(),
@@ -1464,7 +1464,7 @@ fn resumed_probe_capacity_preserves_durable_equality_for_census_retirement() {
     let generation = progress.generation;
     assert_eq!(progress.accepted_fingerprints.len(), 5002);
     let error = bootstrap_cache_heads_with_budget(
-        std::slice::from_ref(&probe),
+        &mut [probe.clone()],
         &unique_poison_scope(),
         &mut progress,
         &mut InplaceRetryBudget::default(),
@@ -1513,7 +1513,7 @@ fn resumed_probe_capacity_preserves_durable_equality_for_census_retirement() {
         .contains(&probe.snapshot_fingerprint));
     let mut attempts = 0;
     bootstrap_cache_heads_with_budget(
-        std::slice::from_ref(&probe),
+        &mut [probe.clone()],
         &unique_poison_scope(),
         &mut progress,
         &mut InplaceRetryBudget::default(),

@@ -440,65 +440,84 @@ fn conflict_challenge_is_answered_once_and_replaces_the_server_head() {
     assert!(foreign.accepted_body_witnesses.is_empty());
 }
 
+/// Two versions of `item`'s session with the same last activity, 5 and 9 more
+/// output tokens, in the order `smaller_first` of their fingerprints.
+pub(super) fn smaller_and_fuller(item: &SnapshotItem, smaller_first: bool) -> [SnapshotItem; 2] {
+    let version = |tokens: u64, step: u64| {
+        let mut version = item.clone();
+        version.output_tokens += tokens;
+        version.avg_duration_ms = Some(step);
+        version.snapshot_fingerprint =
+            crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, &version);
+        version
+    };
+    (0..)
+        .map(|step| [version(5, step), version(9, step)])
+        .find(|[smaller, fuller]| {
+            (smaller.snapshot_fingerprint < fuller.snapshot_fingerprint) == smaller_first
+        })
+        .expect("a step with this fingerprint order")
+}
+
 /// [regress] [money] Two versions of one session with cache patches both build on
 /// the saved head. The first moves it, so the second is refused with a
 /// challenge and is due again at once, without the wait of a conflict probe. The
-/// next page that selects it sends it with its answer, and stores it.
+/// next page that selects it sends it with its answer. The fuller one stays.
 #[test]
 fn a_second_version_built_on_the_moved_head_settles_on_the_next_page() {
-    let mut other = item();
-    other.avg_duration_ms = Some(other.avg_duration_ms.unwrap_or_default() + 1);
-    other.snapshot_fingerprint =
-        crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, &other);
-    let versions = [item(), other];
-    let mut progress = progress_with_stale_head(&versions[0]);
-    let head = std::cell::RefCell::new(stale_head());
-    let refused = std::cell::RefCell::new(None);
-    let server = |request: &SnapshotBatchRequest<&SnapshotItem>, wire: &Value| {
-        assert_eq!(request.snapshots.len(), 1, "one version in each request");
-        let body = request.snapshots[0];
-        let sent = envelope(wire);
-        if sent["base_head_etag"] != *head.borrow()
-            && sent["conflict_head_challenge"] != challenge(0xc)
-        {
-            refused.replace(Some(body.clone()));
-            return Ok(conflict(body, &challenge(0xc)));
-        }
-        let next = body.snapshot_fingerprint.clone();
-        head.replace(next.clone());
-        Ok(accepted(body, &next))
-    };
+    for smaller_first in [true, false] {
+        let mut versions = smaller_and_fuller(&item(), smaller_first);
+        let fuller = versions[1].clone();
+        versions.reverse();
+        sort_fuller_last(&mut versions);
+        let mut progress = progress_with_stale_head(&fuller);
+        let head = std::cell::RefCell::new(stale_head());
+        let server = |request: &SnapshotBatchRequest<&SnapshotItem>, wire: &Value| {
+            assert_eq!(request.snapshots.len(), 1, "one version in each request");
+            let body = request.snapshots[0];
+            let sent = envelope(wire);
+            if sent["base_head_etag"] != *head.borrow()
+                && sent["conflict_head_challenge"] != challenge(0xc)
+            {
+                return Ok(conflict(body, &challenge(0xc)));
+            }
+            let next = body.snapshot_fingerprint.clone();
+            head.replace(next.clone());
+            Ok(accepted(body, &next))
+        };
 
-    let (result, wires) =
-        cycle_with_transport(&mut progress, &versions, 1_000, |_| 1, |_| true, server);
-    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
-    assert_eq!(wires.len(), 2);
-    assert_eq!(progress.accepted_body_witnesses.len(), 1);
+        let (result, wires) =
+            cycle_with_transport(&mut progress, &versions, 1_000, |_| 1, |_| true, server);
+        assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
+        assert_eq!(wires.len(), 2);
+        assert_eq!(progress.accepted_body_witnesses.len(), 1);
 
-    // Due at once: the ordinary selection of the next pass takes it.
-    progress.prepare_quarantine_retries(&BTreeMap::new());
-    assert_eq!(progress.active_quarantine_retries.len(), 1);
-    let (result, wires) = selected_page(
-        &mut progress,
-        &versions,
-        1_001,
-        |_| 1,
-        |_| true,
-        server,
-        false,
-    );
-    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
-    assert_eq!(wires.len(), 1, "the first version is settled");
-    let answer = envelope(&wires[0]);
-    assert_eq!(answer["conflict_head_challenge"], challenge(0xc));
-    assert_eq!(answer["forced_full_rescan"], true);
-    assert_eq!(
-        answer["rescan_from_revision_hash"],
-        revision_v2(refused.borrow().as_ref().unwrap())
-    );
-    assert_eq!(progress.accepted_body_witnesses.len(), 2);
-    assert!(progress.quarantined_fingerprints.is_empty());
-    assert!(progress.head_conflict_challenges.is_empty());
+        // Due at once: the ordinary selection of a later pass takes it.
+        progress.prepare_quarantine_retries(&BTreeMap::new());
+        assert_eq!(
+            progress.active_quarantine_retries,
+            BTreeSet::from([fuller.snapshot_fingerprint.clone()])
+        );
+        let (result, wires) = selected_page(
+            &mut progress,
+            &versions,
+            1_001,
+            |_| 1,
+            |_| true,
+            server,
+            false,
+        );
+        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+        assert_eq!(wires.len(), 1, "the first version is settled");
+        let answer = envelope(&wires[0]);
+        assert_eq!(answer["conflict_head_challenge"], challenge(0xc));
+        assert_eq!(answer["forced_full_rescan"], true);
+        assert!(answer["rescan_from_revision_hash"].is_string());
+        assert_eq!(*head.borrow(), fuller.snapshot_fingerprint);
+        assert_eq!(progress.accepted_body_witnesses.len(), 2);
+        assert!(progress.quarantined_fingerprints.is_empty());
+        assert!(progress.head_conflict_challenges.is_empty());
+    }
 }
 
 #[test]

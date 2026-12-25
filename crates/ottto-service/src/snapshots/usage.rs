@@ -445,6 +445,11 @@ pub(super) fn usage_totals_from_item(item: &SnapshotItem) -> UsageTotals {
     }
 }
 
+/// Every token `item` carries: its one number for "more usage".
+pub(crate) fn snapshot_total_tokens(item: &SnapshotItem) -> u64 {
+    usage_totals_from_item(item).total_tokens()
+}
+
 pub(super) fn usage_totals_from_model_usage(row: &SnapshotModelUsage) -> UsageTotals {
     UsageTotals {
         input_tokens: row.input_tokens,

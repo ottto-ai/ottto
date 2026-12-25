@@ -9,7 +9,7 @@ use super::e2_upload_tests::{accept_all, family, plain_item, upload_families, Fa
 use crate::snapshot_client::{SnapshotBatchResponse, SnapshotEntityRef};
 use crate::snapshot_sync::head_conflict_answer_tests::{
     challenge, cycle_with_transport, empty_ack, envelope, item, mirrored, reference, request,
-    revision_v2, stale_head, SCOPE,
+    revision_v2, smaller_and_fuller, stale_head, SCOPE,
 };
 use crate::snapshots::cache_observations::CacheObservations;
 use serde_json::Value;
@@ -1106,77 +1106,125 @@ pub(in crate::snapshot_sync) fn probe_stages(
     wires
 }
 
-/// [regress] Two headless versions of one session: the ordinary probes part, and
-/// so do their exact CAS repeats. The second one is the head then, so the first
-/// one's repeat is refused. It stays a held probe for one conflict probe time
-/// while the second gets its patch, and settles against the saved head after it.
+/// [regress] [money] The backend holds an older body and keeps the version that
+/// arrives last. The fuller one goes last, whatever the fingerprints say, also
+/// when an earlier release held both and they come due in one pass.
 #[test]
-fn two_headless_versions_part_in_the_probe_stages_and_both_settle() {
-    let patch = item().cache_observations;
-    let mut versions = [0, 1].map(|step| revised(&body("twice", patch.clone()), step));
-    versions.sort_by(|a, b| a.snapshot_fingerprint.cmp(&b.snapshot_fingerprint));
-    let fingerprints = versions.clone().map(|item| item.snapshot_fingerprint);
-    let mut store = HeadStore::default();
-    let mut progress = fresh_progress();
-    let mut sent = Vec::new();
-    // Probes do not bind a conflict's rescan, so no challenge is owed.
-    bootstrap_cache_heads(
-        &versions.each_ref().map(cache_head_probe),
-        SCOPE,
-        &mut progress,
-        |batch, enforce_head_cas| {
-            assert_eq!(batch.len(), 1, "one version in each request");
-            sent.push((batch[0].snapshot_fingerprint.clone(), enforce_head_cas));
-            let request = request(batch.to_vec());
-            let wire = if enforce_head_cas {
-                serde_json::to_value(request.wire_with_head_cas())?
-            } else {
-                serde_json::to_value(&request)?
-            };
-            let response = store.post(&request, &wire);
-            response.validate_entity_ack_with_head_cas(&request, enforce_head_cas)?;
-            Ok(response)
-        },
-        |_| Ok(()),
-    )
-    .unwrap();
-    let [first, second] = &fingerprints;
-    assert_eq!(
-        sent,
-        [
-            (first.clone(), false),
-            (second.clone(), false),
-            (first.clone(), true),
-            (second.clone(), true),
-        ]
-    );
-    assert!(progress.head_conflict_challenges.is_empty());
-    let now = current_unix_seconds();
-    let held = &progress.quarantined_fingerprints[first];
-    assert!(held.retry_after_unix_seconds > now);
-    assert!(held.retry_after_unix_seconds <= now + 2 * crate::snapshot_sync::retry::SNAPSHOT_CONFLICT_PROBE_SECONDS);
+fn the_fuller_of_two_versions_stays() {
+    for (smaller_first, held) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut versions = smaller_and_fuller(&body("twice", None), smaller_first);
+        let [smaller, fuller] = versions.clone().map(|item| item.snapshot_fingerprint);
+        let mut store = HeadStore::default();
+        store.seed("twice");
+        let mut progress = fresh_progress();
+        if held {
+            for item in &versions {
+                let witness = snapshot_upload_body_witness(item);
+                progress.quarantine_retryable_body(&item.snapshot_fingerprint, &witness, 1);
+            }
+            progress.prepare_quarantine_retries(&BTreeMap::new());
+            assert_eq!(progress.active_quarantine_retries.len(), 2);
+        }
+        versions.reverse();
+        sort_fuller_last(&mut versions);
+        let (result, wires) = page(&mut progress, &versions, |request, wire| {
+            Ok(store.post(request, wire))
+        });
+        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+        assert_eq!(wires.len(), 2);
+        assert_eq!(store.heads["twice"].1, fuller);
+        assert!(progress.quarantined_fingerprints.is_empty());
+        for fingerprint in [smaller, fuller] {
+            assert!(progress.accepted_body_witnesses.contains_key(&fingerprint));
+        }
+    }
+}
 
-    // This page: the first stays its held probe, the second carries its patch.
-    let mut page_items = versions.clone();
-    let held = apply_bootstrapped_cache_heads(SCOPE, &mut page_items, &progress).unwrap();
-    assert_eq!(held.len(), 1);
-    let (result, wires) = page(&mut progress, &page_items[1..], |request, wire| {
-        Ok(store.post(request, wire))
-    });
-    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
-    assert_eq!(wires.len(), 1);
-    assert_eq!(store.heads["twice"].1, *second);
+/// [regress] [money] Two versions of a session without a saved head: the ordinary
+/// probes part, and so do their exact CAS repeats. The one sent last has the
+/// head then, and the repeat of the first is refused until one conflict probe
+/// time later. So the smaller one goes last here, and the fuller one stays.
+#[test]
+fn the_fuller_of_two_headless_versions_stays() {
+    for smaller_first in [true, false] {
+        let versions = smaller_and_fuller(&body("twice", item().cache_observations), smaller_first);
+        let [smaller, fuller] = versions.clone().map(|item| item.snapshot_fingerprint);
+        let mut store = HeadStore::default();
+        let mut progress = fresh_progress();
+        let mut sent = Vec::new();
+        let before = current_unix_seconds();
+        // As in production, probes do not bind a conflict's rescan.
+        bootstrap_cache_heads(
+            &versions.each_ref().map(cache_head_probe),
+            SCOPE,
+            &mut progress,
+            |batch, enforce_head_cas| {
+                assert_eq!(batch.len(), 1, "one version in each request");
+                sent.push((batch[0].snapshot_fingerprint.clone(), enforce_head_cas));
+                let request = request(batch.to_vec());
+                let wire = if enforce_head_cas {
+                    serde_json::to_value(request.wire_with_head_cas())?
+                } else {
+                    serde_json::to_value(&request)?
+                };
+                let response = store.post(&request, &wire);
+                response.validate_entity_ack_with_head_cas(&request, enforce_head_cas)?;
+                Ok(response)
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            sent,
+            [
+                (fuller.clone(), false),
+                (smaller.clone(), false),
+                (fuller.clone(), true),
+                (smaller.clone(), true),
+            ]
+        );
+        assert!(progress.head_conflict_challenges.is_empty());
+        let deadline = progress.quarantined_fingerprints[&fuller].retry_after_unix_seconds;
+        assert!((before..=current_unix_seconds())
+            .any(|refused| conflict_probe_after(&fuller, refused) == deadline));
 
-    // The first one's probe time is over: it goes on the saved head.
-    let (result, wires) = page(&mut progress, &versions[..1], |request, wire| {
-        Ok(store.post(request, wire))
-    });
-    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
-    assert_eq!(wires.len(), 1);
-    assert_eq!(store.heads["twice"].1, *first);
-    assert!(progress.quarantined_fingerprints.is_empty());
-    for fingerprint in &fingerprints {
-        assert!(progress.accepted_body_witnesses.contains_key(fingerprint));
+        // This page carries the fuller one as its held probe, so nothing of it is
+        // sent. The smaller one goes with its patch.
+        let mut carried = versions.clone();
+        let held = apply_bootstrapped_cache_heads(SCOPE, &mut carried, &progress).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, fuller);
+        assert!(progress.contains_body(&fuller, &snapshot_upload_body_witness(&carried[1])));
+        let (result, wires) = page(&mut progress, &carried[..1], |request, wire| {
+            Ok(store.post(request, wire))
+        });
+        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+        assert_eq!(wires.len(), 1);
+        assert_eq!(store.heads["twice"].1, smaller);
+
+        // After its wait the selection takes it, and it goes on the saved head.
+        progress.prepare_quarantine_retries(&BTreeMap::new());
+        assert!(progress.active_quarantine_retries.is_empty(), "not due yet");
+        progress
+            .quarantined_fingerprints
+            .get_mut(&fuller)
+            .unwrap()
+            .retry_after_unix_seconds = before;
+        progress.prepare_quarantine_retries(&BTreeMap::new());
+        assert_eq!(
+            progress.active_quarantine_retries,
+            BTreeSet::from([fuller.clone()])
+        );
+        let (result, wires) = page(&mut progress, &versions[1..], |request, wire| {
+            Ok(store.post(request, wire))
+        });
+        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+        assert_eq!(wires.len(), 1);
+        assert_eq!(store.heads["twice"].1, fuller);
+        assert!(progress.quarantined_fingerprints.is_empty());
+        for fingerprint in [smaller, fuller] {
+            assert!(progress.accepted_body_witnesses.contains_key(&fingerprint));
+        }
     }
 }
 

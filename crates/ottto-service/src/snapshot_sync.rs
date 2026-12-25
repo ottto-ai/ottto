@@ -260,6 +260,7 @@ use self::upload::prepare_snapshot_cache_for_upload;
 pub(crate) use self::upload::retained_refusal_settles_for_test;
 pub(crate) use self::upload::snapshot_batch_request;
 use self::upload::snapshot_upload_batch_class;
+use self::upload::sort_fuller_last;
 use self::upload::with_bootstrap_deferred;
 use self::upload::with_retained_refusal_conflicts;
 mod lane;

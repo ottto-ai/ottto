@@ -251,7 +251,7 @@ fn e2_partial_entity_ack_settles_only_acknowledged_members() {
     );
 }
 
-/// `item`'s session again as another version. Versions go in `ordinal` order.
+/// `item`'s session again as another version.
 fn version(item: &FamilyItem, ordinal: u64) -> FamilyItem {
     FamilyItem {
         fingerprint: format!("{ordinal:064x}"),
@@ -307,7 +307,7 @@ fn answer_versions(
 }
 
 /// Only a stored version is recorded as stored. The others are closed for their
-/// exact body, and no version is owed.
+/// exact body, a refused one also with its refusal, and no version is owed.
 fn assert_ended(items: &[FamilyItem], progress: &SnapshotUploadProgress, ends: &[End]) {
     for (item, end) in items.iter().zip(ends) {
         let fingerprint = &item.fingerprint;
@@ -319,7 +319,7 @@ fn assert_ended(items: &[FamilyItem], progress: &SnapshotUploadProgress, ends: &
         let held = progress.quarantined_fingerprints.get(fingerprint);
         assert_eq!(
             held.map(|held| held.disposition),
-            (*end == End::Unchanged).then_some(SnapshotQuarantineDisposition::UnprovenTerminal),
+            (*end != End::Stored).then_some(SnapshotQuarantineDisposition::UnprovenTerminal),
             "{end:?}"
         );
         assert_eq!(
@@ -331,9 +331,9 @@ fn assert_ended(items: &[FamilyItem], progress: &SnapshotUploadProgress, ends: &
 }
 
 /// [regress] Versions of one session that fit one request travel in requests of
-/// their own, in the same pass and in their order, and each ends by its own
-/// answer. The backend used to refuse them all together, again at each retry.
-/// A sibling session stays in the first request.
+/// their own, in the same pass and in page order, and each ends by its own
+/// answer. In one request the backend refuses them all. A sibling session stays
+/// in the first request.
 #[test]
 fn versions_of_one_session_never_share_a_request() {
     let session = plain_item(1);
@@ -343,9 +343,10 @@ fn versions_of_one_session_never_share_a_request() {
         &[End::Stored, End::Older],
         &[End::Stored, End::Unchanged, End::Older],
     ] {
-        let versions = (1..)
-            .zip(ends)
-            .map(|(ordinal, _)| version(&session, ordinal))
+        // Fingerprint order is the reverse of page order.
+        let versions = (1..=ends.len() as u64)
+            .rev()
+            .map(|ordinal| version(&session, ordinal))
             .collect::<Vec<_>>();
         let by_fingerprint = versions
             .iter()
@@ -353,10 +354,8 @@ fn versions_of_one_session_never_share_a_request() {
             .zip(ends.iter().copied())
             .collect::<BTreeMap<_, _>>();
         let sibling = plain_item(50);
-        // The page's own order does not matter.
         let mut items = versions.clone();
         items.push(sibling.clone());
-        items.reverse();
         let mut progress = test_upload_progress();
         let mut sent = Vec::new();
         let (result, _) = upload_families(&items, &mut progress, |batch| {
@@ -419,8 +418,8 @@ fn a_second_version_leaves_its_family_request() {
     assert_ended(&items, &progress, &[End::Stored; 4]);
 }
 
-/// [regress] Two versions held by an earlier release come due in one pass. They
-/// part there, and neither is held again.
+/// [regress] Two versions held by an earlier release have retry times of their
+/// own. When both have passed, they part in that pass, and neither is held again.
 #[test]
 fn held_versions_that_come_due_together_part_and_settle() {
     let session = plain_item(1);
@@ -442,14 +441,16 @@ fn held_versions_that_come_due_together_part_and_settle() {
     assert_ended(&items, &progress, &[End::Stored; 2]);
 }
 
-/// A backend that sheds the first request ends the pass before the second
-/// version goes. Both stay owed, and the next pass sends both, apart.
+/// A backend that sheds the first request ends the pass: the second version is
+/// not tried. Both stay owed, and go apart when the source is due again.
 #[test]
 fn a_shed_first_request_leaves_both_versions_owed() {
     let session = plain_item(1);
     let items = [version(&session, 1), version(&session, 2)];
     let mut progress = test_upload_progress();
-    let (result, requests) = upload_families(&items, &mut progress, |_| {
+    let mut tried = Vec::new();
+    let (result, _) = upload_families(&items, &mut progress, |batch| {
+        tried.extend(batch.iter().map(|item| item.fingerprint.clone()));
         Err(anyhow::Error::new(UploadShed {
             status: 503,
             retry_after: None,
@@ -460,8 +461,7 @@ fn a_shed_first_request_leaves_both_versions_owed() {
         result.unwrap(),
         ResumableUploadResult::Shed { retry_after: None }
     );
-    assert!(!requests.is_empty());
-    assert!(requests.iter().all(|sessions| sessions.len() == 1));
+    assert_eq!(tried, [items[0].fingerprint.clone()]);
     assert!(progress.accepted_body_witnesses.is_empty());
     assert!(progress.quarantined_fingerprints.is_empty());
 

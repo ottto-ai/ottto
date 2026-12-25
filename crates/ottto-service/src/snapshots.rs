@@ -329,6 +329,7 @@ use scan::limits::{
     UNHEALTHY_SCAN_RETRY_MAX_ATTEMPTS, UNHEALTHY_SCAN_RETRY_MAX_SECONDS,
 };
 pub(crate) use usage::provider_context_bucket;
+pub(crate) use usage::snapshot_total_tokens;
 pub use usage::CLAUDE_CONTEXT_BUCKET_LONG_THRESHOLD_TOKENS;
 #[cfg(test)]
 use usage::{

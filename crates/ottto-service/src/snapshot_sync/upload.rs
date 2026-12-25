@@ -71,7 +71,7 @@ pub(super) fn bootstrap_cache_heads(
     persist: impl FnMut(&mut SnapshotUploadProgress) -> Result<()>,
 ) -> Result<usize> {
     bootstrap_cache_heads_with_budget(
-        probes,
+        &mut probes.to_vec(),
         poison_scope,
         progress,
         &mut InplaceRetryBudget::default(),
@@ -84,7 +84,7 @@ pub(super) fn bootstrap_cache_heads(
 /// CAS repeat. Both settlements share the normal atomic ACK progress seam and
 /// the source page's in-place resend budget.
 pub(super) fn bootstrap_cache_heads_with_budget(
-    probes: &[SnapshotItem],
+    probes: &mut [SnapshotItem],
     poison_scope: &str,
     progress: &mut SnapshotUploadProgress,
     inplace_retry: &mut InplaceRetryBudget,
@@ -94,6 +94,11 @@ pub(super) fn bootstrap_cache_heads_with_budget(
     ) -> Result<crate::snapshot_client::SnapshotBatchResponse>,
     mut persist: impl FnMut(&mut SnapshotUploadProgress) -> Result<()>,
 ) -> Result<usize> {
+    // Of two versions the one sent last gets the head here. The first is refused
+    // under CAS and arrives again later, so the fuller one goes first.
+    sort_fuller_last(probes);
+    probes.reverse();
+    let probes = &*probes;
     let leased = progress.active_reason_reoffers.clone();
     // A catch-up probe must not precede any ordinary full body in this pass,
     // including one whose own probe is sent in the first bootstrap stage.
@@ -1428,28 +1433,39 @@ pub(super) fn literal_family_groups(
 }
 
 /// The backend refuses every version of a session that comes twice in one
-/// request, and the pair would come due together again. So the second versions
-/// go into a request right after it, the third into the next. Without such a
-/// pair the request is unchanged; the order within each part never changes.
+/// request, and each then waits for its own retry time. So only the version that
+/// is first on the page stays, the next one goes into a request right after it,
+/// and so on. Without such a pair the request is unchanged.
 fn one_version_per_request<'a>(
-    request: Vec<usize>,
+    mut request: Vec<usize>,
     session: impl Fn(usize) -> Option<&'a str>,
 ) -> Vec<Vec<usize>> {
-    let mut versions = BTreeMap::<&str, usize>::new();
-    let mut requests = Vec::<Vec<usize>>::new();
-    for index in request {
-        let nth = session(index).map_or(0, |session| {
-            let seen = versions.entry(session).or_default();
-            *seen += 1;
-            *seen - 1
-        });
-        // A session's earlier versions already opened every request before `nth`.
-        if nth == requests.len() {
-            requests.push(Vec::new());
+    let mut requests = Vec::new();
+    while !request.is_empty() {
+        let mut first = BTreeMap::<&str, usize>::new();
+        for &index in &request {
+            if let Some(session) = session(index) {
+                let earliest = first.entry(session).or_insert(index);
+                *earliest = index.min(*earliest);
+            }
         }
-        requests[nth].push(index);
+        let (stays, later) = request
+            .into_iter()
+            .partition(|&index| session(index).is_none_or(|session| first[session] == index));
+        requests.push(stays);
+        request = later;
     }
     requests
+}
+
+/// Page order in which the fuller of two versions of a session is sent last. With
+/// the same last activity the backend keeps the one that arrives last. The
+/// fingerprint breaks a tie.
+pub(super) fn sort_fuller_last(items: &mut [SnapshotItem]) {
+    let tokens = crate::snapshots::snapshot_total_tokens;
+    items.sort_by(|a, b| {
+        (tokens(a), &a.snapshot_fingerprint).cmp(&(tokens(b), &b.snapshot_fingerprint))
+    });
 }
 
 /// `literal_family` names the family root of a request-owned literal body

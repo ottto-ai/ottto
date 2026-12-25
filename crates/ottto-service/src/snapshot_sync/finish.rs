@@ -47,6 +47,7 @@ use super::snapshot_manifest_window;
 use super::snapshot_upload_batch_class;
 use super::snapshot_upload_body_witness;
 use super::snapshot_upload_error_class;
+use super::sort_fuller_last;
 use super::source_kind;
 #[cfg(test)]
 use super::tests;
@@ -1374,7 +1375,7 @@ pub(super) fn finish_sync_source(
         .context_resend
         .retain_candidates(&upload_progress.context_receipt_candidates);
     crate::local_resource_diagnostics::change_reason::propagate(source.api_slug(), &index);
-    let probes = scan_result
+    let mut probes = scan_result
         .snapshots
         .iter()
         .filter(|item| item.cache_observations.is_some() && item.cache_base_head_etag.is_none())
@@ -1443,7 +1444,7 @@ pub(super) fn finish_sync_source(
             }
         };
         let bootstrap_result = bootstrap_cache_heads_with_budget(
-            &probes,
+            &mut probes,
             source.api_slug(),
             &mut upload_progress,
             &mut inplace_retry,
@@ -1548,6 +1549,7 @@ pub(super) fn finish_sync_source(
     } else {
         // Only this main page upload records or drains identity-503 custody.
         upload_progress.identity_503_pass = Some(BTreeSet::new());
+        sort_fuller_last(&mut scan_result.snapshots);
         crate::start_token_meter::assert_no_meter("upload");
         upload_resumable_batches_with_literal_families(
             &scan_result.snapshots,
