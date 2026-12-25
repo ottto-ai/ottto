@@ -590,10 +590,7 @@ fn continuation_parity_on_worker(name: &str) -> ContinuationParity {
     // The documented SKIPs.
     assert!(!prepared.backfill_pending);
     assert!(prepared.claude_scan_roots.is_none());
-    assert_eq!(
-        serde_json::to_value(&prepared.backfill_state).unwrap(),
-        serde_json::to_value(load_backfill_state(&support)).unwrap()
-    );
+    let saved = serde_json::to_value(&prepared.backfill_state).unwrap();
     let cached = cached_inputs(&prepared, &inputs.codex_scan_homes);
     let continuation = ArmedSelection::of(&prepared, head_key);
     drop(prepared);
@@ -602,6 +599,11 @@ fn continuation_parity_on_worker(name: &str) -> ContinuationParity {
 
     cadence.next_due_cycle();
     let ordinary_frame = prepare();
+    assert_eq!(
+        saved,
+        serde_json::to_value(&ordinary_frame.backfill_state).unwrap(),
+        "the saved state, with the start of the pass"
+    );
     let status = ordinary_frame
         .scan_agent_status_collection
         .as_ref()

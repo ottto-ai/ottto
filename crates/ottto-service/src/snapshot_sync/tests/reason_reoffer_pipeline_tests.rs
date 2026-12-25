@@ -73,6 +73,8 @@ struct ReofferServer {
     terminal: Arc<Mutex<Vec<serde_json::Value>>>,
     stored: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     cache_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// The account has a start here, long before every fixture session.
+    has_start: Arc<std::sync::atomic::AtomicBool>,
     /// Each snapshot request's (head_cas_contract, cache_state_ack_contract).
     contracts: Arc<Mutex<Vec<(serde_json::Value, serde_json::Value)>>>,
     /// `Some(conflicts)`: head CAS as the backend checks it. A changed body of
@@ -166,6 +168,8 @@ impl ReofferServer {
         let saved_bodies = stored.clone();
         let cache_enabled = Arc::new(AtomicBool::new(false));
         let cache = cache_enabled.clone();
+        let has_start = Arc::new(AtomicBool::new(false));
+        let start = has_start.clone();
         let contracts = Arc::new(Mutex::new(Vec::new()));
         let requests = contracts.clone();
         let head_cas_conflicts = Arc::new(Mutex::new(None::<usize>));
@@ -199,6 +203,10 @@ impl ReofferServer {
                         "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2099-01-01T00:00:00Z"});
                     if *current.lock().unwrap() == Answer::MixedReceivers {
                         hint["entrypoint_inherited_supported"] = true.into();
+                    }
+                    if start.load(Ordering::Relaxed) {
+                        hint["history_start_state"] = "from".into();
+                        hint["history_start_at"] = "2020-01-01T00:00:00Z".into();
                     }
                     if cache.load(Ordering::Relaxed) {
                         hint["session_cache_observations_contract"] =
@@ -375,6 +383,7 @@ impl ReofferServer {
             terminal,
             stored,
             cache_enabled,
+            has_start,
             contracts,
             head_cas_conflicts,
         }
@@ -1816,6 +1825,11 @@ fn history_held_file_is_not_reoffered_and_its_lease_is_not_delivered() {
     let t0 = current_unix_seconds();
     let mut pipeline =
         ReofferPipeline::new("reoffer-history-held", Answer::Refuse(ORIGINAL_PAIR), t0);
+    // "No start" would release what is held.
+    pipeline
+        .server
+        .has_start
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let first = pipeline.cycle(t0);
     assert!(first.result.is_ok(), "{:?}", first.result);
     assert_eq!(pipeline.server.offered().len(), 1);
@@ -2189,6 +2203,9 @@ fn returning_history_obeys_the_move_hold() {
     let root = IDENTITY_PIPELINE_ROOT;
     let t0 = current_unix_seconds();
     let mut pipeline = ReofferPipeline::new("patha-return-history-held", Answer::Accept, t0);
+    // "No start" would release what is held.
+    let has_start = pipeline.server.has_start.clone();
+    has_start.store(true, std::sync::atomic::Ordering::Relaxed);
     let first = pipeline.cycle(t0);
     assert!(first.result.is_ok(), "{:?}", first.result);
     let root_offers = |offered: &[serde_json::Value]| {
@@ -2294,6 +2311,7 @@ fn returning_history_obeys_the_move_hold() {
     // later account could replace.
     crate::backfill::apply_claim_backfill_policy(&pipeline.support, Some("full"), None, "user")
         .expect("explicit full claim");
+    has_start.store(false, std::sync::atomic::Ordering::Relaxed);
     let claimed = pipeline.cycle(t0 + 3_000);
     assert!(claimed.result.is_ok(), "{:?}", claimed.result);
     let saved: serde_json::Value =

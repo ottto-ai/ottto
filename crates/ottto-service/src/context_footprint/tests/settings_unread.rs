@@ -135,6 +135,17 @@ impl Case {
             .save(&device)
             .unwrap();
 
+        // An earlier pass learned that this account takes every day.
+        crate::backfill::save_backfill_state(
+            &support,
+            &crate::backfill::BackfillState {
+                claim_backfill_policy_full: true,
+                no_start_device_id: Some(device.device_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
         let backend = Backend::new(app);
         let identity = destination_identity(&device, "otm_test", &backend.base);
         let claude = org_disabled_marker_path(&support);
