@@ -440,6 +440,31 @@ fn tools_whose_names_are_equal_after_the_cut_are_added_up() {
     assert_eq!(top["one"], (&json!(shared), &json!(5)));
 }
 
+/// A tool whose name is refused is one tool too, under the shared name: when it
+/// is a session's largest, the session has none, not the next largest.
+#[test]
+fn a_refused_tool_of_two_connectors_is_added_up_before_the_largest_is_chosen() {
+    let today = day_of(base_now().date());
+    let base = Aggregate::default();
+    let mut scope = scope();
+    let other = ID.replace('1', "2");
+    for (name, tokens) in [
+        (format!("{ID}/otel_x"), 6),
+        (format!("{other}/otel_x"), 6),
+        ("demo/read".to_string(), 10),
+    ] {
+        add(&mut scope.agg, &base, today, "both", &name, tokens);
+    }
+    let body = payload(&scope, true, true);
+    check_server_rules(&body).unwrap();
+    assert!(!body.to_string().contains("otel_x"));
+    assert_eq!(body["sessions_7d"][0]["source_session_id"], "both");
+    assert!(body["sessions_7d"][0]["top_tool"].is_null());
+    let tools = body["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|row| row["label"] == "demo/read"));
+    assert_eq!(tools.len(), 3);
+}
+
 /// The saved totals keep the logged name, and they are what decides whether a
 /// folder goes up: the name it is sent under sends nothing by itself.
 #[test]
