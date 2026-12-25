@@ -370,12 +370,13 @@ pub(crate) fn finish_window_switch() -> Option<File> {
     credential_change(&dir, false, true, destination, ADMISSION_LIMIT)
 }
 
-// Keep the guard through the local binding replacement. A missing destination on
-// logout is ambiguous, so cover all accounts in that case. If both writes
-// fail, logout still proceeds without a durable erase boundary. Signing back
-// into the same account can then send its pending units. If the admission
-// lock fails or exceeds ADMISSION_LIMIT, logout or switch proceeds and an
-// already admitted upload can still send afterwards.
+// Keep the guard through the local binding replacement. Pending units stay and
+// go only to their own destination. `erase` is for a forgotten installation: a
+// missing destination is then ambiguous, so cover all accounts. If both writes
+// fail, it still proceeds without a durable erase boundary, and signing back
+// into the same account can send its pending units. If the admission lock fails
+// or exceeds ADMISSION_LIMIT, logout or switch proceeds and an already
+// admitted upload can still send afterwards.
 fn credential_change(
     dir: &Path,
     erase: bool,

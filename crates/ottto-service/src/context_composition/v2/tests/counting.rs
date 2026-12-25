@@ -503,7 +503,7 @@ fn imported_prefix_cannot_cross_a_counting_epoch() {
     write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
     let mut uploader = enabled();
     env.run(source, now, Some(&mut uploader));
-    window_upload::tests::logout(&env.state);
+    window_upload::tests::forget(&env.state);
     env.run(source, now, Some(&mut uploader));
     record_opening_verdict(&env, source, &path, now, false);
     // A later account never has an ordinary pass read the file from its start.
@@ -914,7 +914,7 @@ fn harvest_erases_unread_file_in_a_touched_shard() {
     assert_eq!(cp.parse.cache_counted.len(), 1);
     assert!(!cp.parse.counts.is_empty());
 
-    window_upload::tests::logout(&env.state);
+    window_upload::tests::forget(&env.state);
     append_records(&active, &claude_turn(&env.cwd(), now.date(), 3));
     // No sender runs here. Only harvest can erase the sibling checkpoint.
     let stats = env.run(Source::Claude, now, None);

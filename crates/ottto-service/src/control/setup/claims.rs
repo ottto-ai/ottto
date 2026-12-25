@@ -2032,7 +2032,10 @@ pub(in crate::control) fn auth_reset(
         .or_state_poisoned()?;
         // An "off" is kept until the old credentials are gone, also on forget.
         crate::agent_status::account_reads_connection_changed(false).or_state_poisoned()?;
-        let _windows = crate::context_composition::window_credential_change(true);
+        // Waiting session days stay for the same account. A forgotten
+        // installation gets a new machine ID, under which the server would
+        // store a partly sent day a second time, so its days go.
+        let _windows = crate::context_composition::window_credential_change(forget_installation);
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
             retain_prior_device_credential_for_logout()?;

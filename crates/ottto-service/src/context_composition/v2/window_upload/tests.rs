@@ -1200,7 +1200,7 @@ fn switch_keeps_b_debt() {
 }
 
 #[test]
-fn logout_erases_only_its_destination_through_last_commit() {
+fn forget_erases_only_its_destination_through_last_commit() {
     let (mut index, mut s) = counted();
     let mut b = s.counts[0].clone();
     b.destination = "b".into();
@@ -1414,7 +1414,12 @@ pub(super) fn body_prepared(run: &Run) {
 }
 
 // Apply the durable logout transition without touching any real account.
-pub(in crate::context_composition::v2) fn logout(dir: &Path) {
+fn logout(dir: &Path) {
+    drop(credential_change(dir, false, false, || Ok(None), ADMISSION_LIMIT).unwrap());
+}
+
+// The same for a forgotten installation, which also drops the days that wait.
+pub(in crate::context_composition::v2) fn forget(dir: &Path) {
     let _guard =
         credential_change(dir, true, false, || Ok(Some("a".into())), ADMISSION_LIMIT).unwrap();
 }
@@ -1689,7 +1694,7 @@ fn logout_after_commit_sends_nothing_for_a() {
 }
 
 #[test]
-fn logout_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
+fn forget_counts_an_admission_timeout_and_keeps_the_erase_boundary() {
     let mut e = Example::new(|_| {});
     // A separate open file description simulates another process.
     let path = admission_path(&e.dir).unwrap();
@@ -1728,7 +1733,7 @@ fn logout_drains_both_the_replacement_and_the_displaced_lock() {
             replacement.lock_shared().unwrap();
         }
         let limit = Duration::from_millis(50);
-        // Exercise logout on the replacement and both switch fences on the old file.
+        // Exercise a forget on the replacement and both switch fences on the old file.
         for (erase, resumed_only) in [(hold_replacement, false), (false, true)] {
             let before = ADMISSION_FAILED.load(Ordering::Relaxed);
             let start = Instant::now();
@@ -1834,7 +1839,7 @@ fn paused_logout(attempt: u32) {
                     .unwrap()
                     .unwrap();
                 if saved.gate.epoch == 2 {
-                    assert_eq!(saved.gate.erased_through["a"], 1);
+                    assert!(saved.gate.erased_through.is_empty());
                     break;
                 }
                 assert!(Instant::now() < until);
@@ -2120,7 +2125,7 @@ fn detail_lists_resume_when_sending_off() {
         assert!(example.pass(true));
         assert!(!example.pass(true));
         if erase {
-            logout(&example.dir);
+            forget(&example.dir);
         } else {
             example.relay.live = Some(Hint::default());
         }
@@ -2267,6 +2272,7 @@ mod registration;
 mod shards;
 mod token_types;
 mod vectors;
+mod waiting_day;
 mod write_bytes;
 
 fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
@@ -2284,12 +2290,12 @@ fn rewrite_scope(e: &mut Example, id: &str, state: &ParseState) {
 }
 
 #[test]
-fn logout_covers_unreadable_manifest_and_reset_preserves_gate() {
+fn forget_covers_unreadable_manifest_and_reset_preserves_gate() {
     let mut e = Example::new(|_| {});
     let path = scope_path(&e.dir, SOURCE, SCOPE);
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"{").unwrap();
-    logout(&e.dir);
+    forget(&e.dir);
     std::fs::write(&path, bytes).unwrap();
     install(&e.dir, SOURCE, 1234, true).unwrap();
     let record = read_json::<InstallRecord>(&install_path(&e.dir, SOURCE.label()))
@@ -2319,7 +2325,7 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
     let mut e = Example::new(|_| {});
     let path = install_path(&e.dir, SOURCE.label());
     std::fs::write(&path, b"{").unwrap();
-    logout(&e.dir);
+    forget(&e.dir);
     e.pass(true);
     assert!(e.relay.bodies.is_empty());
     let first = e.index.gate.clone();
@@ -2333,7 +2339,7 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
     assert!(e.index.owed_windows.contains(SCOPE));
     e.now -= time::Duration::days(10);
     std::fs::write(&path, b"{").unwrap();
-    logout(&e.dir);
+    forget(&e.dir);
     e.relay.status = 200;
     e.relay.bodies.clear();
     e.pass(true);
@@ -2345,9 +2351,9 @@ fn repeated_recovery_with_clock_rollback_erases_prior_era() {
 }
 
 #[test]
-fn logout_preserves_second_destination_debt() {
+fn forget_preserves_second_destination_debt() {
     let mut e = Example::new(|r| r.destination = "b".into());
-    logout(&e.dir);
+    forget(&e.dir);
     e.pass(true);
     assert!(e.relay.bodies.is_empty());
     assert!(e.index.owed_windows.contains(SCOPE));
@@ -2850,7 +2856,7 @@ fn failed_fence_reloads_only_prior_counts_and_applies_erase() {
         .insert("call".into(), "Skill/demo".into());
     cp.parse.counts[1].units.get_mut(&10).unwrap().1.head[0] = 4;
     scope.save_shard(&path, id, 3, |_, _| {}).unwrap();
-    logout(&e.dir);
+    forget(&e.dir);
     let run = Run {
         roster: None,
         clock: &Default::default(),
