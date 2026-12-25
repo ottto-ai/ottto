@@ -4,12 +4,12 @@ mod launch_check;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use ottto_core::local_client::LocalSocketPath;
 use ottto_core::{
-    client_control_token, compiled_release_version, execute_local_uninstall, failure_summary,
-    ingest_claude_statusline_payload, install_owner_for_path, kickstart_macos_launch_agent,
-    kickstart_macos_launch_agent_by, load_or_create_control_token_unless_daemon_owns,
-    local_lifecycle_home_dir, LocalRequestError, TokenStoreError, UninstallExecutionOptions,
-    LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME,
-    OTTTO_SOCKET_ENV,
+    client_control_token, compiled_release_version, execute_local_uninstall_with_export,
+    failure_summary, ingest_claude_statusline_payload, install_owner_for_path,
+    kickstart_macos_launch_agent, kickstart_macos_launch_agent_by,
+    load_or_create_control_token_unless_daemon_owns, local_lifecycle_home_dir, support_dir_in_home,
+    LocalRequestError, TokenStoreError, UninstallExecutionOptions, LOCAL_CONTROL_REFRESH_TIMEOUT,
+    LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME, OTTTO_SOCKET_ENV,
 };
 use ottto_protocol::{
     expected_local_control_protocol_version, AgentContextQuery, AgentCostsQuery,
@@ -2103,16 +2103,27 @@ fn run_uninstall(output_mode: OutputMode, args: &UninstallArgs) -> i32 {
     }
     match local_lifecycle_home_dir() {
         Ok(home) => {
-            if let Some(destination) = args.backup_state.as_ref() {
-                if let Err(error) = backup_uninstall_state(&home, destination) {
+            let backup = match args
+                .backup_state
+                .as_ref()
+                .map(|destination| UninstallBackup::check(&home, destination))
+                .transpose()
+            {
+                Ok(backup) => backup,
+                Err(error) => {
                     return print_error(
                         internal_error(&format!("failed to back up Ottto state: {error}")),
                         output_mode,
                         Some(request_id.as_str()),
                     );
                 }
-            }
-            let report = execute_local_uninstall(&home, UninstallExecutionOptions::CLI);
+            };
+            let copy = backup.as_ref().map(|backup| || backup.copy());
+            let report = execute_local_uninstall_with_export(
+                &home,
+                UninstallExecutionOptions::CLI,
+                copy.as_ref().map(|copy| copy as _),
+            );
             let payload = serde_json::to_value(&report).expect("payload should serialize");
 
             let code = if report.failed_operations.is_empty() {
@@ -2125,7 +2136,12 @@ fn run_uninstall(output_mode: OutputMode, args: &UninstallArgs) -> i32 {
                 OutputMode::Human if report.failed_operations.is_empty() => {
                     println!("Ottto local platform uninstalled");
                 }
-                OutputMode::Human => eprintln!("Ottto local platform uninstall incomplete"),
+                OutputMode::Human => {
+                    eprintln!("Ottto local platform uninstall incomplete");
+                    for failed in &report.failed_operations {
+                        eprintln!("- {failed}");
+                    }
+                }
                 OutputMode::Json => println!("{}", pretty_json(&payload)),
                 OutputMode::Ndjson if report.failed_operations.is_empty() => {
                     println!(
@@ -2154,53 +2170,80 @@ fn run_uninstall(output_mode: OutputMode, args: &UninstallArgs) -> i32 {
     }
 }
 
-fn backup_uninstall_state(home: &Path, destination: &Path) -> std::io::Result<()> {
-    if destination.exists() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "backup destination already exists",
-        ));
-    }
-    let destination = canonical_new_directory_path(destination)?;
-    let home = std::fs::canonicalize(home)?;
-    let cleanup_roots = [
-        home.join("Library/Application Support/Ottto"),
-        home.join("Library/Logs/Ottto"),
-        home.join(".ottto"),
-        home.join("Applications/Ottto.app"),
-        home.join("Applications/Ottto Companion.app"),
-        PathBuf::from("/Applications/Ottto.app"),
-        PathBuf::from("/Applications/Ottto Companion.app"),
-    ];
-    if cleanup_roots
-        .iter()
-        .any(|root| destination.starts_with(root))
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "backup destination must be outside every Ottto uninstall cleanup path",
-        ));
-    }
-    let support = home.join("Library/Application Support/Ottto/support");
-    let snapshots = support.join("snapshots");
-    if snapshots.is_dir() {
-        let snapshots = std::fs::canonicalize(&snapshots)?;
-        if destination.starts_with(&snapshots) {
+/// The local state an uninstall copies out, checked before anything stops.
+struct UninstallBackup {
+    snapshots: PathBuf,
+    backfill: PathBuf,
+    destination: PathBuf,
+}
+
+impl UninstallBackup {
+    fn check(home: &Path, destination: &Path) -> std::io::Result<Self> {
+        if destination.exists() {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "backup destination must be outside the snapshot source",
+                std::io::ErrorKind::AlreadyExists,
+                "backup destination already exists",
             ));
         }
+        let destination = canonical_new_directory_path(destination)?;
+        let home = std::fs::canonicalize(home)?;
+        let cleanup_roots = [
+            support_dir_in_home(&home),
+            home.join("Library/Logs/Ottto"),
+            home.join(".ottto"),
+            home.join("Applications/Ottto.app"),
+            home.join("Applications/Ottto Companion.app"),
+            PathBuf::from("/Applications/Ottto.app"),
+            PathBuf::from("/Applications/Ottto Companion.app"),
+        ];
+        if cleanup_roots
+            .iter()
+            .any(|root| destination.starts_with(root))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "backup destination must be outside every Ottto uninstall cleanup path",
+            ));
+        }
+        let support = support_dir_in_home(&home);
+        let snapshots = support.join("snapshots");
+        let backfill = support.join("snapshot_backfill_state.json");
+        if !snapshots.is_dir() && !backfill.is_file() {
+            return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "there is no local state to back up; to uninstall, run again without --backup-state",
+        ));
+        }
+        if snapshots.is_dir() {
+            let snapshots = std::fs::canonicalize(&snapshots)?;
+            if destination.starts_with(&snapshots) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "backup destination must be outside the snapshot source",
+                ));
+            }
+        }
+        Ok(Self {
+            snapshots,
+            backfill,
+            destination,
+        })
     }
-    create_private_directory(&destination)?;
-    if snapshots.is_dir() {
-        copy_directory(&snapshots, &destination.join("snapshots"))?;
+
+    /// Only while no service writes to the state: its databases are several files.
+    fn copy(&self) -> std::io::Result<()> {
+        create_private_directory(&self.destination)?;
+        if self.snapshots.is_dir() {
+            copy_directory(&self.snapshots, &self.destination.join("snapshots"))?;
+        }
+        if self.backfill.is_file() {
+            copy_private_file(
+                &self.backfill,
+                &self.destination.join("snapshot_backfill_state.json"),
+            )?;
+        }
+        Ok(())
     }
-    let backfill = support.join("snapshot_backfill_state.json");
-    if backfill.is_file() {
-        copy_private_file(&backfill, &destination.join("snapshot_backfill_state.json"))?;
-    }
-    Ok(())
 }
 
 // Backups hold local session titles, prompts and workspace paths. Set the
@@ -5002,6 +5045,10 @@ mod tests {
         );
     }
 
+    fn backup_uninstall_state(home: &Path, destination: &Path) -> std::io::Result<()> {
+        UninstallBackup::check(home, destination)?.copy()
+    }
+
     #[test]
     fn uninstall_backup_exports_receipts_but_never_credentials() {
         let suffix = SystemTime::now()
@@ -5010,7 +5057,7 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("ottto-uninstall-backup-{suffix}"));
         let home = root.join("home");
-        let support = home.join("Library/Application Support/Ottto/support");
+        let support = support_dir_in_home(&home);
         let destination = root.join("backup");
         std::fs::create_dir_all(support.join("snapshots/destinations/current"))
             .expect("snapshot directory");
@@ -5053,7 +5100,7 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("ottto-uninstall-backup-modes-{suffix}"));
         let home = root.join("home");
-        let support = home.join("Library/Application Support/Ottto/support");
+        let support = support_dir_in_home(&home);
         let nested = support.join("snapshots/state_v2");
         std::fs::create_dir_all(&nested).expect("snapshot directory");
         std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755))
@@ -5101,7 +5148,7 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("ottto-uninstall-backup-path-{suffix}"));
         let home = root.join("home");
-        let snapshots = home.join("Library/Application Support/Ottto/support/snapshots");
+        let snapshots = support_dir_in_home(&home).join("snapshots");
         std::fs::create_dir_all(&snapshots).expect("snapshot directory");
 
         let cleanup_destination = home.join("Library/Application Support/Ottto/backup");
@@ -5114,6 +5161,29 @@ mod tests {
             .expect_err("snapshot descendant must be rejected");
         assert_eq!(recursive_error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!recursive_destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn uninstall_backup_with_nothing_to_copy_is_an_error() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ottto-uninstall-backup-empty-{suffix}"));
+        let home = root.join("home");
+        let destination = root.join("backup");
+        // State that is never exported does not count as something to copy.
+        let support = support_dir_in_home(&home);
+        std::fs::create_dir_all(&support).expect("support directory");
+        std::fs::write(support.join("account.json"), b"must-not-export")
+            .expect("sensitive state sentinel");
+
+        let error = backup_uninstall_state(&home, &destination)
+            .expect_err("an empty backup must stop the uninstall");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!destination.exists());
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
