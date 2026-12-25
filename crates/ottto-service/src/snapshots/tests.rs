@@ -17430,8 +17430,9 @@ fn codex_sidecar_snapshot_fails_busy_once_the_database_moves() {
 /// homes (a copy of its id in the failing home), its spawned descendants, one
 /// with no own-home row and one inside the failing home stay held, and
 /// nothing is scoped until discovery has walked the failing home's roots
-/// without loss. The row must name the opened file as it is: a compressed
-/// rollout is not held under its `.zst` name and stays held under its plain one.
+/// without loss. This check compares the row with the opened path as it is: a
+/// compressed rollout can pass it under its `.zst` name, not under its plain
+/// one. Every other ownership check still applies.
 #[test]
 fn codex_created_thread_census_failure_holds_only_files_of_the_failing_home() {
     let base = temp_dir("codex-created-thread-scoped-failure");

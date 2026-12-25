@@ -5417,7 +5417,7 @@ fn copied_created_thread_binds_from_its_header_not_file_birth() {
 /// [regress] [money] Codex names a compressed rollout by its plain file, or by
 /// the `.zst` itself once the thread was archived after compression. A created
 /// thread counts the same body, but for its local file stamp, under either name.
-/// Under any other name it stays held, however close the name is.
+/// Under a name that resolves to another path it stays held, however close.
 #[test]
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
