@@ -770,34 +770,6 @@ fn claude_skill_evidence_separates_invocations_from_references() {
     assert_eq!(summary.skills.len(), MAX_ACTIVITY_SKILLS);
 }
 
-/// A skill folder named like an id is not in the session's skill list, and the
-/// session then does not say that it named every skill it saw.
-#[test]
-fn a_skill_folder_named_like_an_id_is_left_out_of_the_skill_list() {
-    let mut accumulator = SnapshotAccumulator::new(SnapshotSource::ClaudeCode);
-    accumulator.note_activity_skills("/s/pdf/SKILL.md");
-    let summary = |accumulator: &SnapshotAccumulator| {
-        let summary = accumulator.activity_summary().expect("activity summary");
-        (summary.skills, summary.capability_collection_version)
-    };
-    let version = |v: &str| Some(format!("agent_capability_usage:{v}"));
-    assert_eq!(
-        summary(&accumulator),
-        (vec!["pdf".to_string()], version("v2"))
-    );
-    for id in [
-        "0a1b2c3d-1111-4222-8333-444455556666",
-        "0A1B2C3D111142228333444455556666",
-    ] {
-        let mut accumulator = accumulator.clone();
-        accumulator.note_activity_skills(&format!("cat /s/{id}/SKILL.md"));
-        assert_eq!(
-            summary(&accumulator),
-            (vec!["pdf".to_string()], version("v1"))
-        );
-    }
-}
-
 #[test]
 fn skill_detector_upgrade_republishes_retained_claude_history_once() {
     let home = temp_dir("claude-skill-detector-upgrade");

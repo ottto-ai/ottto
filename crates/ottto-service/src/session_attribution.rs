@@ -12,7 +12,6 @@
 
 pub(crate) mod job_template;
 
-use crate::composition_kinds::names::named_by_id;
 use crate::hex::sha256_lower as sha256_hex;
 use crate::snapshots::{SnapshotOrigin, SnapshotSource};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -823,11 +822,8 @@ fn prompt_prefix_display_label(raw: &str) -> Option<String> {
     (!label.is_empty()).then(|| label.to_string())
 }
 
-/// A skill's name, unless it holds an id: the fact then goes without a label.
 fn skill_name_display_label(raw: &str) -> Option<String> {
-    token_display_label(raw.trim().trim_start_matches('/'), 64)
-        .filter(|name| !named_by_id(name))
-        .map(str::to_owned)
+    token_display_label(raw.trim().trim_start_matches('/'), 64).map(str::to_owned)
 }
 
 fn token_display_label(label: &str, max_bytes: usize) -> Option<&str> {
@@ -2168,21 +2164,6 @@ mod tests {
             assert!(fact.display_label_source.is_none());
         }
         validate_fact_limits(&facts).expect("launch facts fit the wire contract");
-    }
-
-    /// A skill whose name holds an id has no label.
-    #[test]
-    fn a_skill_name_with_an_id_has_no_label() {
-        for name in [
-            "0a1b2c3d-1111-4222-8333-444455556666:weekly-report",
-            "/0A1B2C3D111142228333444455556666:weekly-report",
-            "0a1b2c3d-1111-4222-8333-444455556666",
-        ] {
-            assert_eq!(skill_name_display_label(name), None, "{name}");
-        }
-        for name in ["plugin:weekly-report", "landing-lander", "add-face-2024"] {
-            assert_eq!(skill_name_display_label(name).as_deref(), Some(name));
-        }
     }
 
     #[test]

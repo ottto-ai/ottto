@@ -1480,6 +1480,119 @@ fn finish_trims_counted_request_positions_only_at_the_item_cap() {
     }
 }
 
+const SKILL_ID: &str = "0a1b2c3d-1111-4222-8333-444455556666";
+
+/// A server with Readable labels on, and a home whose session uses one skill.
+/// The transcript is written again with `end` after each line.
+fn labelled_skill_home(tool: &str, input: serde_json::Value) -> (AckScriptedServer, AckFinishHome) {
+    use base64::Engine as _;
+    let server = AckScriptedServer::new();
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]);
+    let hint = serde_json::json!({
+        "session_titles_enabled": true,
+        "session_attribution_enabled": true,
+        "session_attribution_labels_enabled": true,
+        "session_attribution_hmac_key": key,
+        "session_attribution_hmac_key_version":
+            crate::session_attribution::SESSION_ATTRIBUTION_HMAC_KEY_VERSION,
+    });
+    *server.observer.lock().unwrap() = Some(AckBatchObserver {
+        hint_fields: hint.as_object().unwrap().clone(),
+        ..Default::default()
+    });
+    let home = AckFinishHome::new(&server);
+    let content = serde_json::json!([
+        {"type": "tool_use", "id": "toolu_1", "name": tool, "input": input},
+        {"type": "tool_use", "id": "toolu_2", "name": "Read",
+            "input": {"file_path": "/s/pdf/SKILL.md"}},
+    ]);
+    rewrite_transcript(&home, "\n", |line, value| {
+        if line == 2 {
+            value["message"]["role"] = "assistant".into();
+            value["message"]["content"] = content.clone();
+        }
+    });
+    (server, home)
+}
+
+fn rewrite_transcript(
+    home: &AckFinishHome,
+    end: &str,
+    edit: impl Fn(usize, &mut serde_json::Value),
+) {
+    let project = home.fixture.home.join(".claude/projects/-synthetic-repo");
+    let path = project.join(format!("{IDENTITY_PIPELINE_ROOT}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines = text.lines().enumerate().map(|(index, line)| {
+        let mut value = serde_json::from_str(line).unwrap();
+        edit(index, &mut value);
+        format!("{value}{end}")
+    });
+    let text: String = lines.collect();
+    std::fs::write(&path, text).unwrap();
+}
+
+/// One whole pass. Returns the one body it posted, after a second pass over
+/// the same session, read in full again, posted none.
+fn posted_once(server: &AckScriptedServer, home: &mut AckFinishHome) -> serde_json::Value {
+    let (preparation, index, scan) = home.prepare("first");
+    let read = format!("{:?}", scan.snapshots[0].activity_summary);
+    let facts = serde_json::to_string(&scan.snapshots[0].attribution_facts).unwrap();
+    assert!((read + &facts).contains(SKILL_ID));
+    home.finish(preparation, index, scan).unwrap();
+    assert_eq!(server.offered.lock().unwrap().len(), 1);
+    rewrite_transcript(home, " \n", |_, _| {});
+    let (preparation, index, scan) = home.prepare_raw();
+    assert_eq!(scan.snapshots.len(), 1, "the session is read again");
+    home.finish(preparation, index, scan).unwrap();
+    let offered = server.offered.lock().unwrap();
+    assert_eq!(offered.len(), 1);
+    offered[0].clone()
+}
+
+fn skill_labels(body: &serde_json::Value) -> Vec<Option<&str>> {
+    let facts = body["attribution_facts"].as_array().unwrap().iter();
+    facts
+        .filter(|fact| fact["field"] == "skill_id")
+        .map(|fact| fact.get("display_label").and_then(|label| label.as_str()))
+        .collect()
+}
+
+/// A skill whose name holds an id goes up without a label, and still counts.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn an_invoked_skill_with_an_id_in_its_name_goes_up_without_a_label() {
+    let input = serde_json::json!({"skill": format!("{SKILL_ID}:weekly-report")});
+    let (server, mut home) = labelled_skill_home("Skill", input);
+    let body = posted_once(&server, &mut home);
+    assert!(!body.to_string().contains(SKILL_ID));
+    assert_eq!(skill_labels(&body), [None, Some("pdf")]);
+    assert_eq!(
+        body["activity_summary"]["skills"],
+        serde_json::json!(["pdf"])
+    );
+}
+
+/// A skill folder named like an id is not in the session's list of skills,
+/// and the session then does not say that it names every skill it saw.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_skill_folder_named_like_an_id_is_not_in_the_list_of_skills() {
+    let input = serde_json::json!({"file_path": format!("/s/{SKILL_ID}/SKILL.md")});
+    let (server, mut home) = labelled_skill_home("Read", input);
+    let body = posted_once(&server, &mut home);
+    assert!(!body.to_string().contains(SKILL_ID));
+    assert_eq!(skill_labels(&body), [None, Some("pdf")]);
+    let summary = &body["activity_summary"];
+    assert_eq!(summary["skills"], serde_json::json!(["pdf"]));
+    assert_eq!(
+        summary["capability_collection_version"],
+        "agent_capability_usage:v1"
+    );
+}
+
 fn ack_followup_debt(entities: usize) -> Vec<String> {
     (0..entities)
         .map(|entity| format!("{entity:064x}"))
