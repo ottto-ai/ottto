@@ -56,7 +56,7 @@ fn composition_reply(body: &'static str) -> (UploadResult, bool) {
         source: super::SnapshotSource::ClaudeCode,
         client: &client,
         first: None,
-        daily_names: DailyNames::Wait,
+        daily_names: DailyNames::Off,
         device: Some(&device()),
         relay_token: "synthetic-relay".to_string(),
     };
