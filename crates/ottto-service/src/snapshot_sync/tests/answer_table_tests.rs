@@ -976,3 +976,76 @@ fn only_a_busy_answer_gives_a_held_body_the_backends_time() {
         run_pass(&PassRow { seed: due, ..row });
     }
 }
+
+/// [behaviour] A held body alone in its request gets a timeout answer, busy
+/// when it is due again, then a timeout answer: it ends in the long wait.
+#[test]
+#[serial(client_report)]
+fn timeout_busy_timeout_ends_in_the_long_wait() {
+    use crate::snapshot_sync::tests::permanent_finish_pipeline_tests::prior_index_lifetime_tests::Guard;
+    let items = test_fingerprints(1);
+    let mut progress = test_upload_progress();
+    let mut now = NOW;
+    held(&mut progress, &items[0], 1, RP, now);
+    for (answer, short) in [("504", false), ("busy", true), ("504", false)] {
+        let _clock = Guard::new(false, None, Some(now));
+        progress.active_quarantine_retries.insert(items[0].clone());
+        let mut posts = 0;
+        let _ = upload_resumable_batches(
+            &items,
+            &unique_poison_scope(),
+            &mut progress,
+            &mut 0,
+            String::as_str,
+            |_| {
+                posts += 1;
+                Err(if short {
+                    busy()
+                } else {
+                    anyhow::Error::new(batch_http(504))
+                })
+            },
+            |_| Ok(()),
+        );
+        let until = if short {
+            now + 1_800
+        } else {
+            quarantine_retry_after(&items[0])
+        };
+        let record = &progress.quarantined_fingerprints[&items[0]];
+        assert_eq!((posts, record.retry_after_unix_seconds), (1, until), "{answer}");
+        now = until;
+    }
+}
+
+/// [behaviour] A cache-head probe answered busy does not pause the source, so
+/// its held body keeps the 6 to 12 hours, as after any other shed.
+#[test]
+#[serial(client_report)]
+fn a_busy_cache_head_probe_keeps_the_long_wait() {
+    let _clock = crate::snapshot_sync::tests::permanent_finish_pipeline_tests::prior_index_lifetime_tests::Guard::new(false, None, Some(NOW));
+    let probe = cache_head_probe(&crate::snapshots::cache_adapter_tests::cache_fixture_item());
+    let fingerprint = probe.snapshot_fingerprint.clone();
+    let mut progress = test_upload_progress();
+    held(&mut progress, &fingerprint, 1, RP, NOW);
+    progress
+        .active_quarantine_retries
+        .insert(fingerprint.clone());
+    let mut posts = 0;
+    let result = bootstrap_cache_heads(
+        &[probe],
+        &unique_poison_scope(),
+        &mut progress,
+        |_, _| {
+            posts += 1;
+            Err(busy())
+        },
+        |_| Ok(()),
+    );
+    assert!(result.unwrap_err().is::<SnapshotAckRejected>());
+    let record = &progress.quarantined_fingerprints[&fingerprint];
+    assert_eq!(
+        (posts, record.retry_after_unix_seconds),
+        (1, quarantine_retry_after(&fingerprint))
+    );
+}
