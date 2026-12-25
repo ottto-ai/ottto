@@ -23,12 +23,12 @@ pub use account_store::{
     default_device_path, default_machine_path, default_pending_device_credential_path,
     default_prior_device_path, default_sources_dir, default_support_dir, hashed_hardware_id,
     is_hashed_hardware_id, is_persistent_installation_id, is_persistent_machine_id,
-    prefixed_sha256_id, source_state_file_name, DeviceCredentialContinuity, FileAccountStore,
-    FileConnectionStore, FileDeviceStore, FileMachineStore, FileOwnerSnapshotNamespaceStore,
-    FilePendingDeviceCredentialStore, FileSourceStateStore, LocalConnectionBinding,
-    LocalCredentialOwner, LocalDeviceBinding, LocalDeviceCredentialBinding, LocalDeviceEnvelope,
-    LocalMachineBinding, LocalSourceState, OwnerSnapshotKey, OwnerSnapshotNamespace,
-    PendingClaimCredentialCommit, PendingDeviceCredentialPreparation,
+    prefixed_sha256_id, source_state_file_name, support_dir_in_home, DeviceCredentialContinuity,
+    FileAccountStore, FileConnectionStore, FileDeviceStore, FileMachineStore,
+    FileOwnerSnapshotNamespaceStore, FilePendingDeviceCredentialStore, FileSourceStateStore,
+    LocalConnectionBinding, LocalCredentialOwner, LocalDeviceBinding, LocalDeviceCredentialBinding,
+    LocalDeviceEnvelope, LocalMachineBinding, LocalSourceState, OwnerSnapshotKey,
+    OwnerSnapshotNamespace, PendingClaimCredentialCommit, PendingDeviceCredentialPreparation,
     PendingDeviceCredentialRequestAuthority, SnapshotNamespaceAlias,
 };
 pub use claude_account::{

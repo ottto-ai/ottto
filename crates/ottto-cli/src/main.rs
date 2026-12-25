@@ -7,9 +7,9 @@ use ottto_core::{
     client_control_token, compiled_release_version, execute_local_uninstall, failure_summary,
     ingest_claude_statusline_payload, install_owner_for_path, kickstart_macos_launch_agent,
     kickstart_macos_launch_agent_by, load_or_create_control_token_unless_daemon_owns,
-    local_lifecycle_home_dir, LocalRequestError, TokenStoreError, UninstallExecutionOptions,
-    LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME,
-    OTTTO_SOCKET_ENV,
+    local_lifecycle_home_dir, support_dir_in_home, LocalRequestError, TokenStoreError,
+    UninstallExecutionOptions, LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT,
+    OTTTO_SERVICE_BINARY_NAME, OTTTO_SOCKET_ENV,
 };
 use ottto_protocol::{
     expected_local_control_protocol_version, AgentContextQuery, AgentCostsQuery,
@@ -5010,7 +5010,7 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("ottto-uninstall-backup-{suffix}"));
         let home = root.join("home");
-        let support = home.join("Library/Application Support/Ottto/support");
+        let support = support_dir_in_home(&home);
         let destination = root.join("backup");
         std::fs::create_dir_all(support.join("snapshots/destinations/current"))
             .expect("snapshot directory");
@@ -5053,7 +5053,7 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("ottto-uninstall-backup-modes-{suffix}"));
         let home = root.join("home");
-        let support = home.join("Library/Application Support/Ottto/support");
+        let support = support_dir_in_home(&home);
         let nested = support.join("snapshots/state_v2");
         std::fs::create_dir_all(&nested).expect("snapshot directory");
         std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755))
@@ -5101,7 +5101,7 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("ottto-uninstall-backup-path-{suffix}"));
         let home = root.join("home");
-        let snapshots = home.join("Library/Application Support/Ottto/support/snapshots");
+        let snapshots = support_dir_in_home(&home).join("snapshots");
         std::fs::create_dir_all(&snapshots).expect("snapshot directory");
 
         let cleanup_destination = home.join("Library/Application Support/Ottto/backup");
@@ -5114,6 +5114,29 @@ mod tests {
             .expect_err("snapshot descendant must be rejected");
         assert_eq!(recursive_error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!recursive_destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn uninstall_backup_with_nothing_to_copy_is_an_error() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ottto-uninstall-backup-empty-{suffix}"));
+        let home = root.join("home");
+        let destination = root.join("backup");
+        // State that is never exported does not count as something to copy.
+        let support = support_dir_in_home(&home);
+        std::fs::create_dir_all(&support).expect("support directory");
+        std::fs::write(support.join("account.json"), b"must-not-export")
+            .expect("sensitive state sentinel");
+
+        let error = backup_uninstall_state(&home, &destination)
+            .expect_err("an empty backup must stop the uninstall");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!destination.exists());
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
