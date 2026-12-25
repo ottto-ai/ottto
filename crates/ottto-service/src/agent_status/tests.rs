@@ -9871,6 +9871,20 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
     );
     // Two pairs and the copied session found no room.
     assert_eq!(take_plan_readings_left_out(), (3, 3));
+    // Sent by account alone, the last pair's session still does not name it;
+    // the copied session needs no other reading.
+    let mut by_account = only.clone();
+    by_account.plan_observations = vec![
+        desktop.pairs[21].observation.clone(),
+        desktop.duplicate_sessions[0].observation.clone(),
+    ];
+    for reading in &mut by_account.plan_observations {
+        reading.organization_identifier_hash = None;
+    }
+    let mut beside = vec![by_account];
+    append_claude_desktop_pairs_snapshot(&mut beside, &desktop, at, until);
+    assert_eq!(beside.len(), 2);
+    assert_eq!(take_plan_readings_left_out(), (2, 2));
     assert_eq!(
         only.plan_observations[0].source_session_id.as_deref(),
         Some("session-0")

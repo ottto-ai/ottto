@@ -823,11 +823,18 @@ fn claude_uploaded_pairs_and_sessions(
     (pairs, sessions)
 }
 
-/// How many Desktop sessions a limit kept out of this pass's uploads, each
-/// once: copied sessions above their limit, and whatever the pair status had
-/// no room for or, with no room for that status itself, all it would carry.
-/// A session whose reading would not have been sent anyway does not count.
-/// `uploads` are the rows before the pair status, `pair_status` the one sent.
+/// How many Desktop sessions have a reading that a limit kept out of this
+/// pass's uploads, each once. `uploads` are the rows before the pair status,
+/// `pair_status` the one sent, if any.
+///
+/// - By account: a copied session above the limit, when its account's own
+///   Desktop reading is uploaded; its reading would have gone beside it.
+/// - By pair: a copied session of a pair `uploads` do not cover, above the
+///   limit or without room in the pair status.
+/// - A pair `uploads` do not cover and the pair status does not carry.
+///
+/// A copied session that is sent by the other way does not count. A pair does,
+/// also when its session is sent: that reading does not name the pair.
 fn claude_desktop_sessions_left_out(
     desktop: &ClaudeDesktopPairs,
     uploads: &[AgentStatusSnapshot],
@@ -837,8 +844,6 @@ fn claude_desktop_sessions_left_out(
     let (sent_pairs, pair_status_sessions) =
         claude_uploaded_pairs_and_sessions(pair_status.map_or(&[], std::slice::from_ref));
     sent.extend(pair_status_sessions);
-    // A copied session's reading goes where its account's own one goes: into
-    // the default login's status, unless a registered slot owns the account.
     let accounts = uploads
         .iter()
         .flat_map(|snapshot| &snapshot.plan_observations)
