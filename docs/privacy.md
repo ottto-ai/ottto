@@ -1020,10 +1020,10 @@ while the app shows Paused. Requests already sent and Codex commands already
 running can finish.
 
 After Resume, Ottto can fetch totals for paused days within the last 120
-complete UTC days and tasks created or changed during the pause. Codex keeps
+complete UTC days. Codex keeps
 that information. Ottto does not collect it from this Mac during the pause.
-Earlier totals and tasks may be sent again. Rolling back to a version before
-this fix lets both collectors run while Codex is paused.
+Earlier totals may be sent again. Rolling back to a version before
+this fix lets collectors run while Codex is paused.
 
 **Forget installation** clears the installation identity and credentials, and
 deletes the fingerprints of MCP tool-name lists; all other collected local data
