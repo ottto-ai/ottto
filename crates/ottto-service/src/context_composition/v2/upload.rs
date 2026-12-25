@@ -30,7 +30,7 @@ use super::{
     COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_STALENESS_SECS, UPLOAD_TOP_FILES,
     UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
 };
-use crate::composition_kinds::names::{call_name, named_by_id, OTHER_CONNECTOR};
+use crate::composition_kinds::names::{without_ids, OTHER_CONNECTOR};
 use crate::composition_kinds::{Kind, Part};
 use crate::context_footprint::sha256_hex;
 use crate::snapshots::SnapshotUploadPolicy;
@@ -664,9 +664,7 @@ pub(super) struct ToolRow {
     pub(super) kind: String,
     pub(super) window: &'static str,
     pub(super) calls: u64,
-    /// `None`: not reported.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) distinct_sessions: Option<u64>,
+    pub(super) distinct_sessions: u64,
     pub(super) tokens_entered_est: u64,
 }
 
@@ -790,14 +788,16 @@ fn part_of(kind: Kind, part: Part) -> bool {
     is_v2(kind) && part.kind() == Some(kind)
 }
 
+/// The name a call's rows and its server go up under.
+fn call_name(tool: &str) -> Cow<'_, str> {
+    without_ids(tool, OTHER_CONNECTOR).map_or(Cow::Borrowed(tool), Cow::Owned)
+}
+
 /// An add-on server name as sent (whitespace normalized), or `None` when it
 /// is unsafe or longer than the server accepts. A connector logged by id is
 /// "other connector".
 pub(super) fn safe_server(raw: &str) -> Option<String> {
-    if named_by_id(raw) {
-        return Some(OTHER_CONNECTOR.into());
-    }
-    let text = safe_text(raw, usize::MAX)?;
+    let text = safe_text(&call_name(raw), usize::MAX)?;
     (text.chars().count() <= MAX_SERVER_CHARS).then_some(text)
 }
 
@@ -1152,24 +1152,22 @@ fn build_tools(
     for (tool, (calls, tokens, kind)) in period {
         let Some(kind) = kind else { continue };
         let sessions = period_sessions.get(&tool).map_or(0, |ids| ids.len() as u64);
-        let sessions = Some(sessions);
-        let row = tool_row(&tool, kind, period_label, calls, sessions, tokens, dropped);
-        period_rows.extend(row);
+        if let Some(row) = tool_row(&tool, kind, period_label, calls, sessions, tokens, dropped) {
+            period_rows.push(row);
+        }
     }
     rows.extend(top_tools(period_rows));
-    let mut all: BTreeMap<Cow<str>, (Kind, u64, Option<u64>, u64)> = BTreeMap::new();
+    let mut all: BTreeMap<Cow<str>, (Kind, u64, u64, u64)> = BTreeMap::new();
     for (tool, totals) in agg.all_tools.iter().filter(|_| include_all) {
         let Some(kind) = totals.kind else { continue };
         if totals.calls == 0 && totals.tokens == 0 {
             continue;
         }
-        // Only counts are kept this far back. One session can have used two
-        // connectors, so a joined row reports no number of sessions.
-        let entry = all
-            .entry(call_name(tool))
-            .and_modify(|joined| joined.2 = None)
-            .or_insert((kind, 0, Some(totals.sessions), 0));
+        let entry = all.entry(call_name(tool)).or_insert((kind, 0, 0, 0));
         entry.1 += totals.calls;
+        // Only counts are kept this far back, and one session can have used
+        // both connectors: at least the larger count.
+        entry.2 = entry.2.max(totals.sessions);
         entry.3 += totals.tokens;
     }
     let mut all_rows = Vec::new();
@@ -1202,7 +1200,7 @@ fn tool_row(
     kind: Kind,
     period: &'static str,
     calls: u64,
-    sessions: Option<u64>,
+    sessions: u64,
     tokens: u64,
     dropped: &mut Dropped,
 ) -> Option<ToolRow> {

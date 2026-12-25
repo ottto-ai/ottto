@@ -31,6 +31,7 @@ pub(crate) use memory_inventory::{
 pub(crate) use pass_account::{utc_day_of_unix, PassAccount, UtcDay};
 
 use crate::command_env::SpawnEnv;
+use crate::composition_kinds::names::{without_ids, OTHER_CONNECTOR};
 use crate::context_file_counts::{load_or_create_salt, measure_file, FileCounts};
 use crate::instruction_inventory::{
     build_instruction_inventory, default_login_claude_mode, InstructionInventory, InventoryPaths,
@@ -1763,9 +1764,13 @@ fn parse_mcp_tool_row(cells: &[String]) -> Option<ContextFootprintMcpToolInput> 
     if cells.len() < 3 {
         return None;
     }
+    let named = |cell: &str| {
+        let name = safe_mcp_identity(cell)?;
+        Some(without_ids(&name, OTHER_CONNECTOR).unwrap_or(name))
+    };
     Some(ContextFootprintMcpToolInput {
-        name: safe_mcp_identity(&cells[0])?,
-        server: safe_mcp_identity(&cells[1])?,
+        name: named(&cells[0])?,
+        server: named(&cells[1])?,
         tokens: parse_token_count(&cells[2])?,
     })
 }

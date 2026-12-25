@@ -2739,6 +2739,16 @@ fn every_daemon_git_process_is_built_by_git_command() {
     assert!(body.contains(&spawns[0]), "{body}");
 }
 
+/// An id is not sent as a name.
+#[test]
+fn an_mcp_tool_row_names_no_server_by_id() {
+    let id = "12345678-abcd-4234-8234-123456789abc";
+    let row = [format!("mcp__{id}__read"), id.into(), "12".into()];
+    let row = parse_mcp_tool_row(&row).unwrap();
+    assert_eq!(row.name, "mcp__other connector__read");
+    assert_eq!((row.server.as_str(), row.tokens), ("other connector", 12));
+}
+
 fn context_markdown_with_mcp_tools(count: usize) -> String {
     let mut markdown = String::from(
         "**Model:** claude\n**Tokens:** 10k / 200k (5%)\n\n### MCP Tools\n| Tool | Server | Tokens |\n|---|---|---:|\n",

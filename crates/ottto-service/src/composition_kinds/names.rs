@@ -2,7 +2,6 @@
 
 use super::shell::{self, Shown};
 use super::{is_provider, plain_text, provider, safe_text, split_mcp_name};
-use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::path::Path;
 
@@ -290,7 +289,7 @@ pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
     Some(name.into_boxed_str())
 }
 
-/// Where the rows of a connector without a product name go.
+/// Where the rows of a connector without a name go.
 pub(crate) const OTHER_CONNECTOR: &str = "other connector";
 
 /// Whether an id stands where a server's name would be: a UUID, or one long
@@ -305,14 +304,22 @@ pub(crate) fn named_by_id(server: &str) -> bool {
     name.len() >= 16 && (name.chars().all(hex) || holds_id(name))
 }
 
-/// A call's `<server>/<tool>` as its rows name it: a connector logged by id
-/// goes by `connector_name`, and so does a tool whose own name holds an id.
-pub(crate) fn call_name(tool: &str) -> Cow<'_, str> {
-    let (server, name) = tool.split_once('/').unwrap_or(("", tool));
-    if named_by_id(server) || holds_id(name) {
-        return Cow::Owned(connector_name(name, name).into());
+/// `<server>/<tool>` or `mcp__<server>__<tool>` with `word` for each part that
+/// is an id, also one behind another server's name. `None` when no part is.
+pub(crate) fn without_ids(name: &str, word: &str) -> Option<String> {
+    let mut found = false;
+    let mut sides = Vec::new();
+    for side in name.split('/') {
+        let mut parts: Vec<&str> = side.split("__").collect();
+        for part in &mut parts {
+            if named_by_id(part) {
+                *part = word;
+                found = true;
+            }
+        }
+        sides.push(parts.join("__"));
     }
-    Cow::Borrowed(tool)
+    found.then(|| sides.join("/"))
 }
 
 pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {

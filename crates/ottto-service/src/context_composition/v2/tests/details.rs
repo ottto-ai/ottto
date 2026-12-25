@@ -268,7 +268,7 @@ const ID: &str = "12345678-abcd-4234-8234-123456789abc";
 /// Two connectors logged by id, both with a tool `read`, and the other forms
 /// an id takes. Their rows add up to what the same calls have under words.
 #[test]
-fn a_connector_logged_by_id_goes_by_the_name_of_its_session_rows() {
+fn a_connector_logged_by_id_goes_by_one_shared_name() {
     let today = day_of(base_now().date());
     let part = crate::composition_kinds::Part::Addon;
     let body = |servers: [&str; 6]| {
@@ -284,6 +284,7 @@ fn a_connector_logged_by_id_goes_by_the_name_of_its_session_rows() {
             (today, "one", joined, "list", 500),
             (today, "one", bare, "list", 500),
             (today, "one", long, "list", 500),
+            (today, "one", "remote", &format!("{first}__read"), 7),
         ] {
             let name = format!("{server}/{tool}");
             add(&mut scope.agg, &base, day, session, &name, tokens);
@@ -331,7 +332,7 @@ fn a_connector_logged_by_id_goes_by_the_name_of_its_session_rows() {
         assert_eq!(sums(&by_id, list, field), sums(&by_word, list, field));
     }
     // One row for the two connectors' `read`, where the session that used both
-    // counts once. For all time a joined row has no number of sessions.
+    // counts once. For all time a joined row has the larger of the counts.
     let rows = |period: &str| -> Vec<Value> {
         let tools = by_id["tools"].as_array().unwrap().iter();
         tools
@@ -347,17 +348,14 @@ fn a_connector_logged_by_id_goes_by_the_name_of_its_session_rows() {
             })
             .collect()
     };
-    for (period, list, read) in [
-        ("7d", json!(1), json!(2)),
-        ("30d", json!(1), json!(2)),
-        ("all", Value::Null, Value::Null),
-    ] {
+    for period in ["7d", "30d", "all"] {
         assert_eq!(
             rows(period),
             [
-                json!(["other connector/list", "other connector", 4, list, 2000]),
-                json!(["other connector/read", "other connector", 3, read, 123]),
-                json!(["Slack/slack_send", "Slack", 1, 1, 40]),
+                json!(["other connector/list", "other connector", 4, 1, 2000]),
+                json!(["other connector/read", "other connector", 3, 2, 123]),
+                json!(["other connector/slack_send", "other connector", 1, 1, 40]),
+                json!(["remote/other connector__read", "remote", 1, 1, 7]),
             ],
             "{period}"
         );
@@ -367,7 +365,7 @@ fn a_connector_logged_by_id_goes_by_the_name_of_its_session_rows() {
         .filter(|row| row["part"] == "addon")
         .map(|row| row["server"].as_str())
         .collect();
-    assert_eq!(addons, [Some("other connector")].into());
+    assert_eq!(addons, [Some("other connector"), Some("remote")].into());
     let sessions = by_id["sessions_7d"].as_array().unwrap();
     let top = |id: &str| {
         let row = sessions.iter().find(|row| row["source_session_id"] == id);

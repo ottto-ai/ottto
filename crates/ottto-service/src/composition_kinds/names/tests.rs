@@ -55,16 +55,33 @@ fn labels_are_checked_before_joining() {
     // An id is one with any or no separators; a word is not.
     for id in [id.replace('-', "_"), id.replace('-', "")] {
         assert_eq!(tool_name(&format!("mcp__{id}__read")), None);
-        assert_eq!(call_name(&format!("{id}/read")), "other connector/read");
     }
-    for server in ["0123456789abcdef", "CLAUDE_AI_0123456789ABCDEF"] {
-        assert_eq!(call_name(&format!("{server}/read")), "other connector/read");
+    let compact = id.replace('-', "");
+    for id in [
+        id,
+        &id.replace('-', "_"),
+        &compact,
+        &compact[..16],
+        &format!("claude_ai_{id}"),
+        &format!("CLAUDE_AI_{compact}"),
+    ] {
+        for form in [
+            "#/read",
+            "mcp__#__read",
+            "mcp__#",
+            "#",
+            "demo/#__read",
+            "mcp__demo__#__read",
+            "mcp__demo__#",
+        ] {
+            assert_eq!(
+                without_ids(&form.replace('#', id), "x"),
+                Some(form.replace('#', "x"))
+            );
+        }
     }
-    for tool in [id.to_string(), format!("demo/mcp__{id}__read")] {
-        assert_eq!(call_name(&tool), "other connector");
-    }
-    for word in ["feedface/read", "claude_ai_Slack/read", "Read"] {
-        assert_eq!(call_name(word), word);
+    for name in ["feedface/read", "mcp__claude_ai_Slack__a___b", "Read"] {
+        assert_eq!(without_ids(name, "x"), None);
     }
     assert_eq!(&*connector_name(id, id), "other connector");
     assert_eq!(&*connector_name("slACK_send", "send"), "Slack/send");
