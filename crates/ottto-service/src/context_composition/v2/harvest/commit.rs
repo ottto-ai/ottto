@@ -527,9 +527,8 @@ pub(super) fn run_source_inner(
             }
             Some(pin) => {
                 pin.last_seen = today;
-                if pin.done {
-                    continue;
-                }
+                // The plain file is back. Check for new bytes as usual.
+                pin.done = false;
                 let same = file.identity == (pin.dev, pin.ino);
                 if !same && pin.quarantined {
                     // Another file took the quarantined one's place.
@@ -609,7 +608,7 @@ pub(super) fn run_source_inner(
         }
         if let Some(pin) = index.files.get_mut(key) {
             if !pin.done {
-                // Codex compressed the rollout: it is finished.
+                // Only the compressed copy is present.
                 pin.done = true;
                 stats.archived += 1;
             }
@@ -1468,9 +1467,6 @@ fn read_file(
     }
     if mode == Mode::Forward {
         if let Some(checkpoint) = &existing {
-            if checkpoint.status == Status::Done {
-                return Ok(None);
-            }
             let rewritten = size < checkpoint.offset || !fingerprints_match(&file, checkpoint);
             if rewritten && checkpoint.cold.is_some() {
                 stats.cold_restarted += 1;
@@ -1722,6 +1718,7 @@ fn read_file(
     if let Some(r) = state.counts.last_mut() {
         r.through = r.through.max(end.offset);
     }
+    checkpoint.status = Status::Live;
     checkpoint.offset = end.offset;
     checkpoint.head = head;
     checkpoint.tail = tail;

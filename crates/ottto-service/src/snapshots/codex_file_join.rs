@@ -4,9 +4,12 @@ use super::*;
 use crate::snapshots::discovery::traversal::fresh_probe::FreshProbeMemo;
 use crate::transcript_acquisition::FileStamp;
 
+mod continued_sum;
 mod custody;
 mod group_job;
 mod independent_fold;
+pub use continued_sum::SentCounts;
+pub(super) use continued_sum::{admit_sum, summed_owners};
 pub(super) use custody::{fan_out_body_witnesses, fan_out_offered_to_aliases};
 pub(super) use group_job::{
     disclose_members, disclose_strict, end_group, filename_owner, job_key, rearm_unsettled,

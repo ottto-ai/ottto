@@ -64,7 +64,7 @@ impl ScanIndex {
                         .as_ref()
                         .is_some_and(|applied| {
                             codex_file_join::valid_captured_join(captured)
-                                && *captured == codex_file_join::captured_join(applied)
+                                && **captured == *codex_file_join::captured_join(applied)
                         })
                 });
             if settled && capture_covered {
@@ -96,6 +96,7 @@ impl ScanIndex {
                 let entry = slot.make_mut();
                 entry.codex_captured_tier_receipt = captured_receipt;
                 entry.codex_captured_joined_member_set = pending_join.cloned();
+                entry.codex_sent_counts = old.and_then(|old| old.codex_sent_counts.clone());
                 entry.codex_captured_tier_receipt_required = pending_tiers;
                 entry.codex_captured_uncommitted =
                     old.is_some_and(|old| old.codex_captured_uncommitted);

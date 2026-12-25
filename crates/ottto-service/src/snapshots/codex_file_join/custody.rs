@@ -140,11 +140,12 @@ impl ScanIndex {
                     })
                     .is_some_and(|old| receipt.covered_by(old))
             });
-            let join_covered = marker.as_ref().map_or(true, |marker| {
+            let join_covered = marker.as_deref().map_or(true, |marker| {
                 previous_entry.is_some_and(|old| {
-                    old.codex_captured_joined_member_set.as_ref() == Some(marker)
+                    (old.codex_captured_joined_member_set.as_deref() == Some(marker)
                         || (old.codex_captured_joined_member_set.is_none()
-                            && old.codex_joined_member_set == entry.codex_joined_member_set)
+                            && old.codex_joined_member_set == entry.codex_joined_member_set))
+                        && old.codex_sent_counts == entry.codex_sent_counts
                 })
             });
             if tiers_covered && join_covered {
@@ -166,7 +167,10 @@ impl ScanIndex {
                 uncommitted
             });
             capture.codex_protected_owner = Some(codex_protected_owner(owner));
-            capture.codex_captured_joined_member_set = marker;
+            capture.codex_captured_joined_member_set = marker.map(String::into_boxed_str);
+            // Saved before the send: a crash cannot leave a sum the server has
+            // above the counts a later sum is compared with.
+            capture.codex_sent_counts = entry.codex_sent_counts.clone();
             if let Some(receipt) = receipt {
                 capture.codex_captured_tier_receipt = Some(receipt.clone());
                 capture.codex_captured_tier_receipt_required = true;
