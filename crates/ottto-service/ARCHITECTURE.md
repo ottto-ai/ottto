@@ -396,6 +396,11 @@ Ordinary quarantine retries use the saved failure count, deadline and witness.
 Eligible superseded quarantines that become current again resume their remaining
 retry budget. Preparation saves progress before leasing an indexed owning file,
 and an exact ACK in progress supersedes older index retry debt.
+After `ingest_busy` a held body that was sent again waits the backend's own
+`Retry-After` instead of the ordinary 6 to 12 hours, because the backend refused
+before it started on the body. A longer wait set by another answer stays, and the
+growing pause of the whole source stays the brake. A cache-head probe does not
+start that pause, so it keeps the ordinary wait.
 Older quarantine records open with their refusal evidence intact. An ordinary
 save omits the retired reconstruction version and acquisition budget.
 
