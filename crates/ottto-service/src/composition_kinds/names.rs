@@ -298,7 +298,11 @@ pub(crate) const OTHER_CONNECTOR: &str = "other connector";
 pub(crate) fn named_by_id(part: &str) -> bool {
     let long_hex = |word: &str| word.len() >= 16 && word.chars().all(|c| c.is_ascii_hexdigit());
     let mut words = part.split(|c: char| !c.is_ascii_alphanumeric());
-    words.any(long_hex) || holds_id(part)
+    words.any(long_hex)
+        || part
+            .replace(['-', '_'], "")
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|run| run.len() >= 32)
 }
 
 /// `<server>/<tool>` or `mcp__<server>__<tool>` with `word` for each part that

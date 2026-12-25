@@ -69,6 +69,7 @@ fn labels_are_checked_before_joining() {
         &format!("plugin_x_{}", &compact[..16]),
         &format!("{}_read", &compact[..16]),
         &format!("{id}_read"),
+        &format!("remote{compact}"),
     ] {
         for form in [
             "#/read",
