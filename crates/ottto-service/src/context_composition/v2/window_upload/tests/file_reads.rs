@@ -207,7 +207,7 @@ fn a_request_refused_for_its_size_stays_owed_and_goes_again_each_pass() {
     e.relay.status = 413;
     for sent in 1..=2 {
         let stats = e.run(false);
-        assert_eq!(stats.windows["refused"], 1);
+        assert_eq!(stats.windows["days_held_for_size"], 1);
         assert!(!stats.windows.contains_key("days_given_up"));
         assert_eq!(e.relay.bodies.len(), sent);
     }
