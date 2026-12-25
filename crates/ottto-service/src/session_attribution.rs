@@ -2166,6 +2166,21 @@ mod tests {
         validate_fact_limits(&facts).expect("launch facts fit the wire contract");
     }
 
+    /// A skill whose name holds an id has no label.
+    #[test]
+    fn a_skill_name_with_an_id_has_no_label() {
+        for name in [
+            "0a1b2c3d-1111-4222-8333-444455556666:weekly-report",
+            "/0A1B2C3D111142228333444455556666:weekly-report",
+            "0a1b2c3d-1111-4222-8333-444455556666",
+        ] {
+            assert_eq!(skill_name_display_label(name), None, "{name}");
+        }
+        for name in ["plugin:weekly-report", "landing-lander", "add-face-2024"] {
+            assert_eq!(skill_name_display_label(name).as_deref(), Some(name));
+        }
+    }
+
     #[test]
     fn grouping_facts_keep_opaque_ids_and_bounded_private_labels_separate() {
         let key = Zeroizing::new(vec![9_u8; 32]);
