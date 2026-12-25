@@ -442,8 +442,8 @@ fn conflict_challenge_is_answered_once_and_replaces_the_server_head() {
 
 /// [regress] [money] Two versions of one session with cache patches both build on
 /// the saved head. The first moves it, so the second is refused with a
-/// challenge and is due again at once: the next pass sends it alone, with its
-/// answer, and stores it.
+/// challenge and is due again at once, without the wait of a conflict probe. The
+/// next page that selects it sends it with its answer, and stores it.
 #[test]
 fn a_second_version_built_on_the_moved_head_settles_on_the_next_page() {
     let mut other = item();
@@ -453,6 +453,7 @@ fn a_second_version_built_on_the_moved_head_settles_on_the_next_page() {
     let versions = [item(), other];
     let mut progress = progress_with_stale_head(&versions[0]);
     let head = std::cell::RefCell::new(stale_head());
+    let refused = std::cell::RefCell::new(None);
     let server = |request: &SnapshotBatchRequest<&SnapshotItem>, wire: &Value| {
         assert_eq!(request.snapshots.len(), 1, "one version in each request");
         let body = request.snapshots[0];
@@ -460,6 +461,7 @@ fn a_second_version_built_on_the_moved_head_settles_on_the_next_page() {
         if sent["base_head_etag"] != *head.borrow()
             && sent["conflict_head_challenge"] != challenge(0xc)
         {
+            refused.replace(Some(body.clone()));
             return Ok(conflict(body, &challenge(0xc)));
         }
         let next = body.snapshot_fingerprint.clone();
@@ -486,10 +488,13 @@ fn a_second_version_built_on_the_moved_head_settles_on_the_next_page() {
         false,
     );
     assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
-    assert_eq!(wires.len(), 1, "the second version alone");
+    assert_eq!(wires.len(), 1, "the first version is settled");
+    let answer = envelope(&wires[0]);
+    assert_eq!(answer["conflict_head_challenge"], challenge(0xc));
+    assert_eq!(answer["forced_full_rescan"], true);
     assert_eq!(
-        envelope(&wires[0])["conflict_head_challenge"],
-        challenge(0xc)
+        answer["rescan_from_revision_hash"],
+        revision_v2(refused.borrow().as_ref().unwrap())
     );
     assert_eq!(progress.accepted_body_witnesses.len(), 2);
     assert!(progress.quarantined_fingerprints.is_empty());

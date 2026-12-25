@@ -1106,6 +1106,80 @@ pub(in crate::snapshot_sync) fn probe_stages(
     wires
 }
 
+/// [regress] Two headless versions of one session: the ordinary probes part, and
+/// so do their exact CAS repeats. The second one is the head then, so the first
+/// one's repeat is refused. It stays a held probe for one conflict probe time
+/// while the second gets its patch, and settles against the saved head after it.
+#[test]
+fn two_headless_versions_part_in_the_probe_stages_and_both_settle() {
+    let patch = item().cache_observations;
+    let mut versions = [0, 1].map(|step| revised(&body("twice", patch.clone()), step));
+    versions.sort_by(|a, b| a.snapshot_fingerprint.cmp(&b.snapshot_fingerprint));
+    let fingerprints = versions.clone().map(|item| item.snapshot_fingerprint);
+    let mut store = HeadStore::default();
+    let mut progress = fresh_progress();
+    let mut sent = Vec::new();
+    // Probes do not bind a conflict's rescan, so no challenge is owed.
+    bootstrap_cache_heads(
+        &versions.each_ref().map(cache_head_probe),
+        SCOPE,
+        &mut progress,
+        |batch, enforce_head_cas| {
+            assert_eq!(batch.len(), 1, "one version in each request");
+            sent.push((batch[0].snapshot_fingerprint.clone(), enforce_head_cas));
+            let request = request(batch.to_vec());
+            let wire = if enforce_head_cas {
+                serde_json::to_value(request.wire_with_head_cas())?
+            } else {
+                serde_json::to_value(&request)?
+            };
+            let response = store.post(&request, &wire);
+            response.validate_entity_ack_with_head_cas(&request, enforce_head_cas)?;
+            Ok(response)
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    let [first, second] = &fingerprints;
+    assert_eq!(
+        sent,
+        [
+            (first.clone(), false),
+            (second.clone(), false),
+            (first.clone(), true),
+            (second.clone(), true),
+        ]
+    );
+    assert!(progress.head_conflict_challenges.is_empty());
+    let now = current_unix_seconds();
+    let held = &progress.quarantined_fingerprints[first];
+    assert!(held.retry_after_unix_seconds > now);
+    assert!(held.retry_after_unix_seconds <= now + 2 * crate::snapshot_sync::retry::SNAPSHOT_CONFLICT_PROBE_SECONDS);
+
+    // This page: the first stays its held probe, the second carries its patch.
+    let mut page_items = versions.clone();
+    let held = apply_bootstrapped_cache_heads(SCOPE, &mut page_items, &progress).unwrap();
+    assert_eq!(held.len(), 1);
+    let (result, wires) = page(&mut progress, &page_items[1..], |request, wire| {
+        Ok(store.post(request, wire))
+    });
+    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+    assert_eq!(wires.len(), 1);
+    assert_eq!(store.heads["twice"].1, *second);
+
+    // The first one's probe time is over: it goes on the saved head.
+    let (result, wires) = page(&mut progress, &versions[..1], |request, wire| {
+        Ok(store.post(request, wire))
+    });
+    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+    assert_eq!(wires.len(), 1);
+    assert_eq!(store.heads["twice"].1, *first);
+    assert!(progress.quarantined_fingerprints.is_empty());
+    for fingerprint in &fingerprints {
+        assert!(progress.accepted_body_witnesses.contains_key(fingerprint));
+    }
+}
+
 /// The money oracle's settled view: each exact accepted body, the accepted
 /// cache states and identity buckets (placement), and the exact body (witness
 /// and bytes) each session head stores on the server. Head tokens excluded.
