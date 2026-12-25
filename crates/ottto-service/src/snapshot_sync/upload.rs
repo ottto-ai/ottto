@@ -1,6 +1,7 @@
 //! move snapshot upload calls into upload.
 
 use super::anyhow;
+use crate::snapshot_client::SnapshotBatchResponse;
 
 use super::conflict_probe_after;
 use super::current_unix_seconds;
@@ -1276,6 +1277,56 @@ pub(crate) fn snapshot_packing_json_length<T: Serialize + ?Sized>(
     let mut length = SnapshotPackingLength { bytes: 0 };
     serde_json::to_writer(&mut length, item)?;
     Ok(length.bytes)
+}
+
+/// The last step before each POST of `finish_sync_source`: a skill name that
+/// holds an id is left out of the copy that is sent. The session as read, its
+/// fingerprint and what this Mac keeps about it stay as they are, so a session
+/// the server has is not sent again for this. The answer comes back under the
+/// fingerprint of the session as read; a refused head stays bound to the sent
+/// body.
+pub(super) fn send_without_skill_ids(
+    request: &SnapshotBatchRequest<&SnapshotItem>,
+    send: impl FnOnce(&SnapshotBatchRequest<&SnapshotItem>) -> Result<SnapshotBatchResponse>,
+) -> Result<SnapshotBatchResponse> {
+    let Some(source) = SnapshotSource::from_api_slug(&request.source) else {
+        return send(request);
+    };
+    let items = request.snapshots.iter().enumerate();
+    let copies: Vec<(usize, SnapshotItem)> = items
+        .filter_map(|(index, item)| {
+            Some((
+                index,
+                crate::upload_policy::without_skill_ids(source, item)?,
+            ))
+        })
+        .collect();
+    if copies.is_empty() {
+        return send(request);
+    }
+    let sent = request_with_replacements(request, &copies);
+    let mut response = send(&sent)?;
+    response.bind_conflict_rescans(&sent);
+    for (index, copy) in &copies {
+        let as_read = &request.snapshots[*index].snapshot_fingerprint;
+        let answers = response.accepted_entities.iter_mut();
+        let answers = answers
+            .chain(&mut response.unchanged_entities)
+            .chain(&mut response.conflict_entities)
+            .map(|answer| (&answer.source_session_id, &mut answer.snapshot_fingerprint));
+        let refusals = response.rejected_entities.iter_mut();
+        let refusals =
+            refusals.map(|answer| (&answer.source_session_id, &mut answer.snapshot_fingerprint));
+        for (session, fingerprint) in answers.chain(refusals) {
+            if *session == copy.source_session_id && *fingerprint == copy.snapshot_fingerprint {
+                fingerprint.clone_from(as_read);
+            }
+        }
+        if let Some(rescan) = response.conflict_rescans.remove(&copy.snapshot_fingerprint) {
+            response.conflict_rescans.insert(as_read.clone(), rescan);
+        }
+    }
+    Ok(response)
 }
 
 /// Size preflight before each POST. A body the preflight refuses sheds, in

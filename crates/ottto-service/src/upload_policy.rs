@@ -16,10 +16,12 @@
 //! and sessions (`context_composition/v2`), footprint workspace labels and
 //! instruction inventory, MCP inventory, and `session_start` opening files.
 
+use crate::composition_kinds::names::named_by_id;
 use crate::context_footprint::{
     sha256_hex, ContextFootprintIngestRequest, ContextFootprintItemInput,
 };
 use crate::locked_state_dir::{write_json_atomic, JsonCacheKind};
+use crate::session_attribution::SessionAttributionFact;
 use crate::snapshot_client::ActivityHintResponse;
 use crate::snapshots::{
     snapshot_fingerprint, SnapshotActivityCount, SnapshotItem, SnapshotSource,
@@ -538,6 +540,37 @@ fn hide_names(item: &mut SnapshotItem) -> bool {
         }
     }
     changed
+}
+
+/// The copy of `item` to send when a skill name in it holds an id: without that
+/// name. The skill's fact keeps its keyed hash, and the summary no longer says
+/// that it names every skill it saw.
+pub(crate) fn without_skill_ids(
+    source: SnapshotSource,
+    item: &SnapshotItem,
+) -> Option<SnapshotItem> {
+    let has_id = |fact: &SessionAttributionFact| {
+        fact.field == "skill_id" && fact.display_label.as_deref().is_some_and(named_by_id)
+    };
+    let mut listed = item.activity_summary.iter().flat_map(|s| &s.skills);
+    if !item.attribution_facts.iter().any(has_id) && !listed.any(|name| named_by_id(name)) {
+        return None;
+    }
+    let mut item = item.clone();
+    let facts = item.attribution_facts.iter_mut();
+    for fact in facts.filter(|fact| has_id(fact)) {
+        fact.display_label = None;
+        fact.display_label_source = None;
+    }
+    if let Some(summary) = item.activity_summary.as_mut() {
+        let all = summary.skills.len();
+        summary.skills.retain(|name| !named_by_id(name));
+        if summary.skills.len() < all && summary.capability_collection_version.is_some() {
+            summary.capability_collection_version = Some("agent_capability_usage:v1".to_string());
+        }
+    }
+    item.snapshot_fingerprint = snapshot_fingerprint(source, &item);
+    Some(item)
 }
 
 /// The name a session upload may give a tool while names are off: a name on the

@@ -323,9 +323,7 @@ session list also keeps local titles and workspace labels when uploads omit them
 existing **session titles and minimal descriptions** setting is enabled and the
 backend advertises support, a template or skill fact may additionally include
 one display label: either a sanitized prompt prefix of at most 96 bytes or an
-allowlisted skill name of at most 64 bytes. A skill name that holds an id (a UUID
-or a long hexadecimal word) is no such label, and a skill folder named that way is
-not in the session's list of skills. New daemons default this capability
+allowlisted skill name of at most 64 bytes. New daemons default this capability
 off with older backends. Turning off the existing setting strips these labels
 and session titles before upload while preserving opaque prompt and template
 grouping identifiers.

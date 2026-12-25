@@ -1593,6 +1593,90 @@ fn a_skill_folder_named_like_an_id_is_not_in_the_list_of_skills() {
     );
 }
 
+/// What is kept about a sent session has the fingerprint of the session as
+/// read. An unchanged session is not sent again; one that goes on is sent
+/// without the id.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_session_with_an_id_in_a_skill_name_is_sent_again_only_when_it_goes_on() {
+    let input = serde_json::json!({"skill": format!("{SKILL_ID}:weekly-report")});
+    let (server, mut home) = labelled_skill_home("Skill", input);
+    let first = posted_once(&server, &mut home);
+
+    let project = home.fixture.home.join(".claude/projects/-synthetic-repo");
+    let path = project.join(format!("{IDENTITY_PIPELINE_ROOT}.jsonl"));
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let mut reply: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    reply["requestId"] = "req_3".into();
+    reply["message"]["id"] = "m3".into();
+    reply["message"]["content"] = serde_json::json!([{"type": "text", "text": "done"}]);
+    text.push_str(&format!("{reply}\n"));
+    std::fs::write(&path, text).unwrap();
+    let (preparation, index, scan) = home.prepare_raw();
+    let kept = index.accepted_snapshot_fingerprints_for_test().clone();
+    assert_eq!(kept.len(), 1);
+    assert!(!kept.contains(first["snapshot_fingerprint"].as_str().unwrap()));
+    home.finish(preparation, index, scan).unwrap();
+    let offered = server.offered.lock().unwrap();
+    assert_eq!(offered.len(), 2);
+    assert_ne!(offered[1]["request_count"], first["request_count"]);
+    assert!(!offered[1].to_string().contains(SKILL_ID));
+    assert_eq!(skill_labels(&offered[1]), [None, Some("pdf")]);
+}
+
+/// Each kind of answer about the sent copy names the session as read, and a
+/// refused head keeps the hash of the body that was sent.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn answers_about_a_copy_without_an_id_name_the_session_as_read() {
+    let input = serde_json::json!({"skill": format!("{SKILL_ID}:weekly-report")});
+    let (_server, mut home) = labelled_skill_home("Skill", input);
+    let (_preparation, _index, scan) = home.prepare("answers");
+    let item = &scan.snapshots[0];
+    let request = snapshot_batch_request(
+        SnapshotSource::ClaudeCode,
+        "otm_test",
+        vec![item],
+        SnapshotUploadPolicy::default(),
+        crate::client_report::ClientReport::empty(),
+    );
+    let mut sent_hash = String::new();
+    let mut answer = super::super::upload::send_without_skill_ids(&request, |sent| {
+        let copy = sent.snapshots[0];
+        assert!(!serde_json::to_string(copy).unwrap().contains(SKILL_ID));
+        assert_ne!(copy.snapshot_fingerprint, item.snapshot_fingerprint);
+        sent_hash = crate::snapshots::snapshot_semantic_envelope(
+            SnapshotSource::ClaudeCode,
+            copy,
+            sent.upload_policy,
+        )
+        .revision_v2_hash;
+        let named = serde_json::json!({
+            "source_session_id": copy.source_session_id,
+            "snapshot_fingerprint": copy.snapshot_fingerprint,
+            "head_challenge": "c".repeat(64),
+            "reason": "other",
+            "detail": "",
+        });
+        Ok(serde_json::from_value(serde_json::json!({
+            "accepted": 1, "disabled": false, "disabled_reason": null,
+            "accepted_entities": [named], "unchanged_entities": [named],
+            "rejected_entities": [named], "conflict_entities": [named],
+        }))?)
+    })
+    .unwrap();
+    answer.bind_conflict_rescans(&request);
+    let as_read = &item.snapshot_fingerprint;
+    assert_eq!(&answer.accepted_entities[0].snapshot_fingerprint, as_read);
+    assert_eq!(&answer.unchanged_entities[0].snapshot_fingerprint, as_read);
+    assert_eq!(&answer.rejected_entities[0].snapshot_fingerprint, as_read);
+    assert_eq!(&answer.conflict_entities[0].snapshot_fingerprint, as_read);
+    assert_eq!(answer.conflict_rescans.len(), 1);
+    assert_eq!(answer.conflict_rescans[as_read].revision_v2_hash, sent_hash);
+}
+
 fn ack_followup_debt(entities: usize) -> Vec<String> {
     (0..entities)
         .map(|entity| format!("{entity:064x}"))

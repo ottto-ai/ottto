@@ -1408,23 +1408,25 @@ pub(super) fn finish_sync_source(
                 let token = client.issue_relay_token(device, device_secret, source)?;
                 ensure_authority()?;
                 validate_joined(&request.snapshots)?;
-                client.upload_batch_with_item_cap(
-                    &token,
-                    request,
-                    crate::snapshots::BatchSendOptions {
-                        enforce_head_cas,
-                        item_cap: identity_item_cap,
-                        trimmed_items,
-                    },
-                    || {
-                        if !labels_current.get() || !page_folders.has_labels(request.items()) {
-                            return None;
-                        }
-                        labels_current.set(page_folders.current(source, home));
-                        labels_current.get().then_some(&page_folders)
-                    },
-                    ensure_authority,
-                )
+                super::upload::send_without_skill_ids(request, |request| {
+                    client.upload_batch_with_item_cap(
+                        &token,
+                        request,
+                        crate::snapshots::BatchSendOptions {
+                            enforce_head_cas,
+                            item_cap: identity_item_cap,
+                            trimmed_items,
+                        },
+                        || {
+                            if !labels_current.get() || !page_folders.has_labels(request.items()) {
+                                return None;
+                            }
+                            labels_current.set(page_folders.current(source, home));
+                            labels_current.get().then_some(&page_folders)
+                        },
+                        ensure_authority,
+                    )
+                })
             },
         )
     };
