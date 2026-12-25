@@ -20,9 +20,10 @@ diagnostics flow sends a redacted payload.
 Agents, the CLI, the macOS app, and the web app are clients. They should not
 duplicate local setup or repair logic.
 
-`ottto uninstall --confirm --backup-state <directory>` copies the local sync
-state before uninstalling. That state contains local session titles, prompts and workspace paths. Keep the
-backup private; the CLI writes its files as 0600 and its folders as 0700. The
+`ottto uninstall --confirm --backup-state <directory>` stops Ottto, copies the
+local sync state and then uninstalls. If there is nothing to copy or the copy
+fails, nothing is removed. That state contains local session titles, prompts and
+workspace paths. Keep the backup private; the CLI writes its files as 0600 and its folders as 0700. The
 local state folder is not excluded from Time Machine or iCloud backups.
 
 The loopback `/control` endpoint requires an allowlisted Origin and a loopback
@@ -590,7 +591,7 @@ by type. With readable labels on, a part can include the checked name of
 the tool, MCP server, skill or agent, and the path of an instruction file
 inside its repository. For a connector added through claude.ai, the name is
 the one the Claude app wrote beside the connector's own id in the session
-log. That id never leaves the Mac. An instruction file outside the
+log. An instruction file outside the
 repository is counted without a name. With readable labels off, parts have
 no names. The text of a part never leaves the Mac.
 

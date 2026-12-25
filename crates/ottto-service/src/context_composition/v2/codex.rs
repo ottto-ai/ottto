@@ -1355,17 +1355,6 @@ fn saved_item(
     view_type: &mut Option<Box<str>>,
 ) -> Option<SavedItem> {
     let kind = item.kind.str();
-    let words = |raw: Raw| -> String {
-        if let Some(text) = raw.str() {
-            return text.into_owned();
-        }
-        raw.elements()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|word| word.str().map(Cow::into_owned))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     let status = if counting {
         item_status(item)
     } else {
@@ -1381,7 +1370,11 @@ fn saved_item(
             fingerprint: output.as_deref().filter(|_| counting).map(Fingerprint::new),
             status,
             cwd: item.cwd.str().map(Cow::into_owned),
-            command: words(item.command),
+            command: match item.command.value() {
+                Some(Value::Array(words)) => kinds::command_words_script(&words),
+                Some(Value::String(text)) => text,
+                _ => String::new(),
+            },
             parsed: item
                 .parsed_cmd
                 .elements()

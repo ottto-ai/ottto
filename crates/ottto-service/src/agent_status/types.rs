@@ -254,13 +254,17 @@ impl From<&CodexStrongIdentity> for CodexIdentityHashes {
 
 /// Where a Codex home's quota comes from in one collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CodexQuotaRead {
+pub(super) enum CodexQuotaRead<'a> {
     /// The home's saved reading (`codex_saved_quota`); never starts a
     /// provider read. Every status read uses this.
     Saved,
     /// Read the provider now (one `codex app-server` run) and save the
-    /// outcome. Only the refresh schedule, an explicit refresh and setup
-    /// checks use this.
+    /// outcome, for the setup `operation_id` of the slot `slot_id`.
+    SignIn {
+        operation_id: &'a str,
+        slot_id: &'a str,
+    },
+    #[cfg(test)]
     Provider,
 }
 
@@ -398,6 +402,7 @@ pub(super) struct ClaudeOAuthUsageOutcome {
 
 /// One source scan can now produce several Claude account snapshots while
 /// local source health remains one row per source.
+#[derive(Clone)]
 pub(crate) struct AgentStatusCollection {
     pub snapshots: Vec<AgentStatusSnapshot>,
     pub source_health_snapshot: AgentStatusSnapshot,
@@ -436,6 +441,7 @@ impl AgentStatusCollection {
 }
 
 /// Hash-only identity observed for an exact Codex transcript home.
+#[derive(Clone)]
 pub(crate) struct CodexHomeBinding {
     pub home: PathBuf,
     pub account_identifier_hash: String,
@@ -1070,6 +1076,10 @@ pub(super) struct ClaudeDesktopScan {
 pub(super) struct ClaudeDesktopPairs {
     pub(super) pairs: Vec<ClaudeDesktopPairObservation>,
     pub(super) duplicate_sessions: Vec<ClaudeDesktopPairObservation>,
+    /// Copied sessions above the limit, by account (raw id) and by pair. Only
+    /// counted, never sent.
+    pub(super) left_out_by_account: Vec<(String, String)>,
+    pub(super) left_out_by_pair: Vec<(String, ClaudeStrongBinding)>,
 }
 
 #[derive(Debug, Clone)]

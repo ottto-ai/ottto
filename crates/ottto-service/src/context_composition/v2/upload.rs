@@ -30,12 +30,14 @@ use super::{
     COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_STALENESS_SECS, UPLOAD_TOP_FILES,
     UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
 };
+use crate::composition_kinds::names::{without_ids, OTHER_CONNECTOR};
 use crate::composition_kinds::{Kind, Part};
 use crate::context_footprint::sha256_hex;
 use crate::snapshots::SnapshotUploadPolicy;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -118,12 +120,15 @@ pub(super) struct UploadTarget<'a> {
     pub(super) start: Option<Day>,
 }
 
+/// Between a receipt's destination and the start it counts from.
+const FROM: &str = "|from ";
+
 impl UploadTarget<'_> {
     /// Whom a receipt is for: this destination, from its start on. Days left
     /// out under another start are not received.
     pub(super) fn receipt_key(&self) -> String {
         match self.start {
-            Some(first) => format!("{}|from {first}", self.destination),
+            Some(first) => format!("{}{FROM}{first}", self.destination),
             None => self.destination.to_string(),
         }
     }
@@ -136,6 +141,23 @@ impl UploadTarget<'_> {
     /// say otherwise.
     pub(super) fn start_lost(&self, receipt: Option<&UploadAck>) -> bool {
         start_lost(self.start, self.destination, receipt)
+    }
+
+    /// The receipt that remembers this pass's start, when `prior` does not
+    /// name it. Saved before anything under the start waits or goes, so that
+    /// `start_lost` knows of it from then on. Nothing is received by it. An
+    /// unclear start has no day to remember.
+    pub(super) fn start_to_remember(&self, prior: Option<&UploadAck>) -> Option<UploadAck> {
+        self.start.filter(|first| *first != Day::MAX)?;
+        let destination = self.receipt_key();
+        if prior.is_some_and(|ack| ack.destination == destination) {
+            return None;
+        }
+        Some(UploadAck {
+            windows: prior.map(|ack| ack.windows.clone()).unwrap_or_default(),
+            destination,
+            ..Default::default()
+        })
     }
 
     /// The first day whose folder labels go. `None` sends no label.
@@ -160,7 +182,7 @@ pub(super) fn start_lost(
 ) -> bool {
     let from_a_start = |ack: &UploadAck| {
         let rest = ack.destination.strip_prefix(destination);
-        rest.is_some_and(|rest| rest.starts_with("|from "))
+        rest.is_some_and(|rest| rest.starts_with(FROM))
     };
     start.is_none() && receipt.is_some_and(from_a_start)
 }
@@ -205,6 +227,11 @@ impl UploadAck {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether a start was saved for this receipt's destination.
+    pub(super) fn names_start(&self) -> bool {
+        self.destination.contains(FROM)
     }
 
     /// `load`, with the file's stamp when the file did not change during the
@@ -278,6 +305,14 @@ pub(super) struct UploadResult {
 }
 
 impl UploadResult {
+    /// The receipts could not be read, so nothing goes in this pass.
+    pub(super) fn unread() -> Self {
+        Self {
+            receipt_unread: true,
+            ..Self::only(UploadOutcome::Failed)
+        }
+    }
+
     fn only(outcome: UploadOutcome) -> Self {
         Self {
             outcome,
@@ -353,18 +388,22 @@ pub(super) fn upload_checked(
         Some((ack, stamp)) => (Some(ack), Some(stamp)),
         None => match UploadAck::load_stamped(&path) {
             Ok(read) => read,
-            Err(_) => {
-                return UploadResult {
-                    receipt_unread: true,
-                    ..UploadResult::only(UploadOutcome::Failed)
-                };
-            }
+            Err(_) => return UploadResult::unread(),
         },
     };
     let mut disk = OnDisk::Prior;
-    let result = upload_known(
+    let mut begun = AckWrite::default();
+    if let Some(ack) = target.start_to_remember(prior.as_ref()) {
+        begun = save_kept(ack.clone(), &path, &mut disk);
+        prior = Some(ack);
+    }
+    let mut result = upload_known(
         scope, source, target, now, window, roster, pass, &path, &mut prior, &mut disk,
     );
+    // Both saves count.
+    result.ack.bytes += begun.bytes;
+    result.ack.frozen_uncompressed += begun.frozen_uncompressed;
+    result.ack.receipts_uncompressed += begun.receipts_uncompressed;
     // The receipts as this upload leaves the file, for the same pass's send.
     let kept = match disk {
         OnDisk::Prior => prior.zip(stamp),
@@ -408,7 +447,7 @@ fn upload_known(
         };
     }
     let window = target.start.map_or(window, |first| window.starting(first));
-    if window.floor > window.today {
+    if window.floor > window.today || target.uploader.daily_names() == DailyNames::Wait {
         return UploadResult::only(UploadOutcome::Unchanged);
     }
     let receipt_key = target.receipt_key();
@@ -786,10 +825,16 @@ fn part_of(kind: Kind, part: Part) -> bool {
     is_v2(kind) && part.kind() == Some(kind)
 }
 
+/// The name a call's rows and its server go up under.
+fn call_name(tool: &str) -> Cow<'_, str> {
+    without_ids(tool, OTHER_CONNECTOR).map_or(Cow::Borrowed(tool), Cow::Owned)
+}
+
 /// An add-on server name as sent (whitespace normalized), or `None` when it
-/// is unsafe or longer than the server accepts.
+/// is unsafe or longer than the server accepts. A connector logged by id is
+/// "other connector".
 pub(super) fn safe_server(raw: &str) -> Option<String> {
-    let text = safe_text(raw, usize::MAX)?;
+    let text = safe_text(&call_name(raw), usize::MAX)?;
     (text.chars().count() <= MAX_SERVER_CHARS).then_some(text)
 }
 
@@ -981,14 +1026,12 @@ pub(super) fn build_request(
         session_count_30d,
         // What the server may drop: age only, never a later first day.
         retention_floor: ymd(Window::ending(window.today).floor),
-        history_reset_at: if recent_only {
-            // A folder that restarted later than that covers less.
-            Some(ymd(window
-                .period_floor
-                .max(scope.history_reset_at.unwrap_or(Day::MIN))))
-        } else {
-            scope.history_reset_at.map(ymd)
-        },
+        // The lists are limited to a first day only under a start. A folder
+        // that restarted later than that covers less.
+        history_reset_at: recent_only.then(|| {
+            let restarted = scope.history_reset_at.unwrap_or(Day::MIN);
+            ymd(window.period_floor.max(restarted))
+        }),
         upload_mode: "changed_days",
     };
     (request, dropped)
@@ -1122,46 +1165,49 @@ fn build_tools(
     dropped: &mut Dropped,
 ) -> Vec<ToolRow> {
     let agg = &scope.agg;
-    let mut period: BTreeMap<&str, (u64, u64, Option<Kind>)> = BTreeMap::new();
+    // Two connectors logged by id can have a tool of one name: one row.
+    let mut period: BTreeMap<Cow<str>, (u64, u64, Option<Kind>)> = BTreeMap::new();
     for ((day, tool), totals) in &agg.day_tools {
         if *day >= window.period_floor && *day <= window.today {
-            let entry = period.entry(tool).or_default();
+            let entry = period.entry(call_name(tool)).or_default();
             entry.0 += totals.calls;
             entry.1 += totals.tokens;
             entry.2 = totals.kind.or(entry.2);
         }
     }
-    let mut period_sessions: BTreeMap<&str, u64> = BTreeMap::new();
-    for ((tool, _), last) in &agg.tool_sessions {
+    let mut period_sessions: BTreeMap<Cow<str>, BTreeSet<u64>> = BTreeMap::new();
+    for ((tool, session), last) in &agg.tool_sessions {
         if *last >= window.period_floor {
-            *period_sessions.entry(tool).or_default() += 1;
+            let sessions = period_sessions.entry(call_name(tool)).or_default();
+            sessions.insert(*session);
         }
     }
     let mut rows: Vec<ToolRow> = Vec::new();
     let mut period_rows = Vec::new();
     for (tool, (calls, tokens, kind)) in period {
         let Some(kind) = kind else { continue };
-        let sessions = period_sessions.get(tool).copied().unwrap_or(0);
-        if let Some(row) = tool_row(tool, kind, period_label, calls, sessions, tokens, dropped) {
+        let sessions = period_sessions.get(&tool).map_or(0, |ids| ids.len() as u64);
+        if let Some(row) = tool_row(&tool, kind, period_label, calls, sessions, tokens, dropped) {
             period_rows.push(row);
         }
     }
     rows.extend(top_tools(period_rows));
-    let mut all_rows = Vec::new();
+    let mut all: BTreeMap<Cow<str>, (Kind, u64, u64, u64)> = BTreeMap::new();
     for (tool, totals) in agg.all_tools.iter().filter(|_| include_all) {
         let Some(kind) = totals.kind else { continue };
         if totals.calls == 0 && totals.tokens == 0 {
             continue;
         }
-        let row = tool_row(
-            tool,
-            kind,
-            "all",
-            totals.calls,
-            totals.sessions,
-            totals.tokens,
-            dropped,
-        );
+        let entry = all.entry(call_name(tool)).or_insert((kind, 0, 0, 0));
+        entry.1 += totals.calls;
+        // Only counts are kept this far back, and one session can have used
+        // both connectors: at least the larger count.
+        entry.2 = entry.2.max(totals.sessions);
+        entry.3 += totals.tokens;
+    }
+    let mut all_rows = Vec::new();
+    for (tool, (kind, calls, sessions, tokens)) in all {
+        let row = tool_row(&tool, kind, "all", calls, sessions, tokens, dropped);
         all_rows.extend(row);
     }
     rows.extend(top_tools(all_rows));
@@ -1536,21 +1582,21 @@ fn session_top_tool(
     if days.any(|day| window.contains(day) && day < names_from) {
         return None;
     }
-    let mut totals: BTreeMap<&str, (Kind, u64)> = BTreeMap::new();
+    let mut totals: BTreeMap<Cow<str>, (Kind, u64)> = BTreeMap::new();
     for ((day, tool), (kind, tokens)) in tools {
         if window.contains(*day) {
-            let entry = totals.entry(tool).or_insert((*kind, 0));
+            let entry = totals.entry(call_name(tool)).or_insert((*kind, 0));
             entry.0 = *kind;
             entry.1 += tokens;
         }
     }
     let (tool, (kind, tokens)) = totals
         .into_iter()
-        .max_by(|a, b| a.1 .1.cmp(&b.1 .1).then_with(|| b.0.cmp(a.0)))?;
+        .max_by(|a, b| a.1 .1.cmp(&b.1 .1).then_with(|| b.0.cmp(&a.0)))?;
     if tokens == 0 {
         return None;
     }
-    let row = tool_row(tool, kind, "all", 0, 0, tokens, dropped)?;
+    let row = tool_row(&tool, kind, "all", 0, 0, tokens, dropped)?;
     Some(SessionTool {
         label: row.label,
         server_label: row.server,

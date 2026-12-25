@@ -1,6 +1,8 @@
 use super::*;
 
 #[cfg(unix)]
+mod account_reads;
+#[cfg(unix)]
 mod claude_collection_oracle_tests;
 #[cfg(unix)]
 mod claude_default_slot_binding;
@@ -4580,7 +4582,7 @@ fn codex_probe_never_forces_a_refresh_on_any_home() {
         (&live, CodexHomeTrust::Managed),
         (&lapsed, CodexHomeTrust::ProviderDefault),
     ] {
-        call_codex_app_server_rate_limits_for_home(home, trust, &|_, _, _| false)
+        call_codex_app_server_rate_limits_for_home(home, trust, &|_, _, _| false, &|| true)
             .expect("rate limits");
     }
     let read = || {
@@ -4594,6 +4596,7 @@ fn codex_probe_never_forces_a_refresh_on_any_home() {
                     &lapsed,
                     CodexHomeTrust::Managed,
                     |_, _| true,
+                    &|| true,
                 )
                 .expect("admitted")
             },
@@ -4700,6 +4703,7 @@ fn codex_probe_passes_the_binary_s_own_bundled_model_list() {
             &home,
             CodexHomeTrust::Managed,
             &|_, _, _| false,
+            &|| true,
         );
         let log = std::fs::read_to_string(bin.join("argv.log")).expect("argv log");
         let argv: Vec<String> = serde_json::from_str(log.lines().last().unwrap()).unwrap();
@@ -4888,6 +4892,7 @@ fn codex_probe_child_ends_by_drain_then_kill() {
                     &home,
                     CodexHomeTrust::Managed,
                     &|_, _, _| false,
+                    &|| true,
                 )
             },
         );
@@ -4955,6 +4960,7 @@ fn codex_cloud_page_never_runs_beside_a_read_of_its_home() {
                 &probe_home,
                 CodexHomeTrust::Managed,
                 |_, _| true,
+                &|| true,
             )
         });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -5039,7 +5045,8 @@ fn codex_probe_confirms_no_identity_when_the_login_switches_during_the_read() {
             std::fs::write(dir.join("switch"), b"").expect("switch");
         }
         let probe =
-            collect_codex_app_server_usage_for_home(&home, CodexHomeTrust::Managed).expect("read");
+            collect_codex_app_server_usage_for_home(&home, CodexHomeTrust::Managed, &|| true)
+                .expect("read");
         assert_eq!(probe.identity.is_some(), !switch, "switched {switch}");
         assert_eq!(
             codex_credit_grants::home_binding(&home).is_some(),
@@ -5186,7 +5193,12 @@ fn run_codex_probe_failure_fake(mode: &str) -> Result<CodexAppServerObservation,
         .expect("fake codex mode");
     let _commands =
         EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", dir.as_os_str().to_os_string());
-    call_codex_app_server_rate_limits_for_home(&home, CodexHomeTrust::Managed, &|_, _, _| false)
+    call_codex_app_server_rate_limits_for_home(
+        &home,
+        CodexHomeTrust::Managed,
+        &|_, _, _| false,
+        &|| true,
+    )
 }
 
 fn assert_no_provider_text(message: &str) {
@@ -9598,15 +9610,52 @@ fn claude_desktop_copied_sessions_no_reading_can_name_take_no_place() {
     let all = named(1);
     assert_eq!(all.len(), 65);
     assert_eq!(all.last(), Some(&at("copied", 200)));
-    assert_eq!(take_plan_readings_left_out(), (0, 0));
-    // One more is left out and counted, for its account and for its workspace.
+    let until = "2026-08-12T08:15:00Z";
+    let status = || {
+        base_snapshot(
+            SourceKind::ClaudeCode,
+            AgentStatusState::Available,
+            AgentStatusCollectionMethod::CommandProbe,
+            "2026-08-12T08:00:00Z".to_string(),
+            until.to_string(),
+        )
+    };
+    // The counts of a pass whose logins upload `rows`, the first of them with
+    // the readings by account when it is the default login's.
+    let left_out = |mut rows: Vec<AgentStatusSnapshot>, default_login: bool| {
+        let at = "2026-08-12T08:00:00Z";
+        let cache = &mut ClaudeDesktopMetadataCache::default();
+        let scan = claude_desktop_scan_from_root(&root, at, cache);
+        if default_login {
+            rows[0].plan_observations = scan.observations;
+        }
+        append_claude_desktop_pairs_snapshot(&mut rows, &scan.pairs, at, until);
+        take_plan_readings_left_out()
+    };
+    assert_eq!(left_out(vec![status()], true), (0, 0));
+    // One more is left out, by account and by workspace, and counts once.
     write(code, 1, 11, "one-more", 210);
     write(code, 2, 12, "one-more", 100);
     let all = named(1);
     assert_eq!(all.len(), 65);
     assert!(!all.contains(&at("copied", 200)));
-    assert_eq!(take_plan_readings_left_out(), (2, 2));
+    assert_eq!(left_out(vec![status()], true), (1, 1));
     assert_eq!(take_plan_readings_left_out(), (0, 0));
+    // Without the default login's status, the workspace's own reading and 19 of
+    // the 65 copied sessions fill the Desktop status; with no room for that
+    // status either, all 66 are left out.
+    assert_eq!(left_out(Vec::new(), false), (46, 46));
+    let full = vec![status(); AGENT_STATUS_UPLOAD_SNAPSHOT_MAX];
+    assert_eq!(left_out(full, false), (66, 66));
+    // An account with an uploaded login of its own never sends these readings.
+    let hash = |kind: &str, n: u32| billing_identity_hash("anthropic", kind, &uuid(n));
+    let mut own_login = status();
+    own_login.account = Some(AgentAccountStatus {
+        account_identifier_hash: hash("account", 1),
+        organization_identifier_hash: hash("organization", 11),
+        ..unsupported_account("anthropic")
+    });
+    assert_eq!(left_out(vec![own_login], false), (0, 0));
 
     std::fs::remove_dir_all(root.join(code)).expect("clear sessions");
     std::fs::remove_dir_all(root.join(agent_mode)).expect("clear sessions");
@@ -9800,6 +9849,7 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
     let desktop = ClaudeDesktopPairs {
         pairs: (0..22).map(pair).collect(),
         duplicate_sessions: vec![duplicate],
+        ..ClaudeDesktopPairs::default()
     };
     let at = "2026-08-12T08:00:00Z";
     let until = "2026-08-12T08:15:00Z";
@@ -9819,6 +9869,23 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
         only.plan_observations.len(),
         CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX
     );
+    // Two pairs and the copied session found no room.
+    assert_eq!(take_plan_readings_left_out(), (3, 3));
+    // Sent by account alone, the last pair's session still does not name it;
+    // the copied session needs no other reading.
+    let mut by_account = only.clone();
+    by_account.plan_observations = vec![
+        desktop.pairs[21].observation.clone(),
+        desktop.duplicate_sessions[0].observation.clone(),
+    ];
+    for reading in &mut by_account.plan_observations {
+        reading.organization_id = None;
+        reading.organization_identifier_hash = None;
+    }
+    let mut beside = vec![by_account];
+    append_claude_desktop_pairs_snapshot(&mut beside, &desktop, at, until);
+    assert_eq!(beside.len(), 2);
+    assert_eq!(take_plan_readings_left_out(), (2, 2));
     assert_eq!(
         only.plan_observations[0].source_session_id.as_deref(),
         Some("session-0")
@@ -9883,6 +9950,7 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
     let covered_desktop = ClaudeDesktopPairs {
         pairs: desktop.pairs[2..22].to_vec(),
         duplicate_sessions: Vec::new(),
+        ..ClaudeDesktopPairs::default()
     };
     append_claude_desktop_pairs_snapshot(&mut covered, &covered_desktop, at, until);
     assert_eq!(covered.len(), 1);
@@ -16198,6 +16266,7 @@ fn unresolved_accounts_use_only_strong_desktop_evidence_and_subtract_full_accoun
             pair("strong-unresolved", "unresolved-org"),
         ],
         duplicate_sessions: Vec::new(),
+        ..ClaudeDesktopPairs::default()
     };
     pairs.pairs[1].observation.organization_label = Some("Other org".to_string());
     let unresolved = derive_unresolved_claude_accounts(
@@ -17802,6 +17871,7 @@ fn setup_scan_sends_the_default_logins_selected_row_or_nothing() {
     let pairs = ClaudeDesktopPairs {
         pairs: (0..22).map(desktop).collect(),
         duplicate_sessions: Vec::new(),
+        ..ClaudeDesktopPairs::default()
     };
     let mut carrier = Vec::new();
     append_claude_desktop_pairs_snapshot(&mut carrier, &pairs, at, until);

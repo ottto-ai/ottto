@@ -258,6 +258,9 @@ impl std::error::Error for RefusedSnapshotIndexes {}
 /// session identity cannot be evaluated.
 pub const SNAPSHOT_ORIGINAL_IDENTITY_UNAVAILABLE: &str = "snapshot_original_identity_unavailable";
 
+/// The backend's `error_code` when it is too busy to start on a request.
+const INGEST_BUSY: &str = "ingest_busy";
+
 /// A shed's backend error code, kept only when it is one of these fixed names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadShedCode {
@@ -265,12 +268,16 @@ pub enum UploadShedCode {
     /// identity, not for the request, so it keeps its own backoff whatever
     /// `Retry-After` accompanies it and is never resent in place.
     OriginalIdentityUnavailable,
+    /// `ingest_busy`: refused before the backend started on the bodies, so
+    /// the answer says nothing about them.
+    IngestBusy,
 }
 
 impl UploadShedCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OriginalIdentityUnavailable => SNAPSHOT_ORIGINAL_IDENTITY_UNAVAILABLE,
+            Self::IngestBusy => INGEST_BUSY,
         }
     }
 
@@ -396,8 +403,9 @@ fn shed_from_response(status: u16, response: ureq::Response, count: usize) -> an
     }
 }
 
-/// The recognized top-level `code` of a backend error envelope, which must be
-/// a JSON object, and the items an identity deferral names (see
+/// The recognized top-level `code` of a backend error envelope, or its
+/// `error_code` for a busy backend. The envelope must be a JSON object. Also
+/// the items an identity deferral names (see
 /// `snapshot_error_indexes`). Any other code, a malformed or truncated body,
 /// a non-object body or a non-string code is `None`, as are the items of any
 /// other shed; no body text outlives this call.
@@ -408,7 +416,11 @@ fn shed_body(excerpt: &[u8], count: usize) -> (Option<UploadShedCode>, Option<Ve
     let code = envelope
         .get("code")
         .and_then(Value::as_str)
-        .and_then(UploadShedCode::recognize);
+        .and_then(UploadShedCode::recognize)
+        .or_else(|| {
+            let busy = envelope.get("error_code").and_then(Value::as_str) == Some(INGEST_BUSY);
+            busy.then_some(UploadShedCode::IngestBusy)
+        });
     let named = if code == Some(UploadShedCode::OriginalIdentityUnavailable) {
         snapshot_error_indexes(&envelope, count)
     } else {
@@ -843,6 +855,14 @@ pub struct ActivityHintResponse {
     pub agent_memory_inventory_folders: bool,
     #[serde(skip)]
     pub codex_footprint_login_enabled: bool,
+    /// Whether this Mac may ask providers about the account; `None` when the
+    /// server does not state it (see `agent_status::account_reads`).
+    #[serde(skip)]
+    pub(crate) account_reads_enabled: Option<bool>,
+    /// Only exact `local_account_reads.v1` lets a health report say whether
+    /// account reads run here; a server without it refuses the field.
+    #[serde(skip)]
+    pub(crate) account_reads_report_accepted: bool,
     /// Only an explicit `true` adds each folder's auto-compact settings.
     #[serde(skip)]
     pub agent_memory_inventory_auto_compact: bool,
@@ -3029,7 +3049,12 @@ mod tests {
             "x".repeat(SHED_BODY_EXCERPT_BYTES as usize)
         );
         let truncated = &oversized.as_bytes()[..SHED_BODY_EXCERPT_BYTES as usize];
-        let bodies: [&[u8]; 11] = [
+        let busy = br#"{"error":"IngestBusy","error_code":"ingest_busy","retry_after":45,"request_id":"synthetic"}"#;
+        assert_eq!(shed_body(busy, 2), (Some(UploadShedCode::IngestBusy), None));
+        let bodies: [&[u8]; 14] = [
+            br#"{"code":"ingest_busy"}"#,
+            br#"{"error":"IngestBusy","detail":"ingest_busy"}"#,
+            br#"{"error_code":"rate_limited"}"#,
             br#"{"code":"cursor_allocation_timeout"}"#,
             br#"{"code":"accept_discovery_shared_lock_timeout"}"#,
             br#"{"detail":"snapshot_original_identity_unavailable"}"#,
@@ -4621,7 +4646,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_first_day, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_file_reads_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, account_reads_enabled, account_reads_report_accepted, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_first_day, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_file_reads_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

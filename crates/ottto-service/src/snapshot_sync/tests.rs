@@ -107,6 +107,8 @@ fn clear_fixture_progress(progress: &mut SnapshotUploadProgress, path: &Path) ->
     Ok(())
 }
 
+mod account_reads_tests;
+
 // Every server answer to a page or a pass and the ledger it leaves.
 mod answer_table_tests {
     include!("tests/answer_table_tests.rs");

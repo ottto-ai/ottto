@@ -263,6 +263,173 @@ fn detail_rows_are_kept_past_the_old_limits() {
     );
 }
 
+const ID: &str = "12345678-abcd-4234-8234-123456789abc";
+
+/// Two connectors logged by id, both with a tool `read`, and the other forms
+/// an id takes. Their rows add up to what the same calls have under words.
+#[test]
+fn a_connector_logged_by_id_goes_by_one_shared_name() {
+    let today = day_of(base_now().date());
+    let part = crate::composition_kinds::Part::Addon;
+    let body = |servers: [&str; 6]| {
+        let [first, second, prefixed, joined, bare, long] = servers;
+        let base = Aggregate::default();
+        let mut scope = scope();
+        for (day, session, server, tool, tokens) in [
+            (today, "both", first, "read", 100),
+            (today, "both", second, "read", 20),
+            (today - 1, "one", second, "read", 3),
+            (today, "one", first, "slack_send", 40),
+            (today, "one", prefixed, "list", 500),
+            (today, "one", joined, "list", 500),
+            (today, "one", bare, "list", 500),
+            (today, "one", long, "list", 500),
+            (today, "one", "remote", &format!("{first}__read"), 7),
+        ] {
+            let name = format!("{server}/{tool}");
+            add(&mut scope.agg, &base, day, session, &name, tokens);
+            let slot = Slot::new(Kind::OtherTools, part, &name);
+            for bucket in [
+                scope.agg.day_parts.entry((day, slot.clone())).or_default(),
+                scope.agg.all_parts.entry(slot).or_default(),
+            ] {
+                bucket.events += 1;
+                bucket.tokens += tokens;
+            }
+        }
+        let body = payload(&scope, true, true);
+        check_server_rules(&body).unwrap();
+        body
+    };
+    let bare = ID.replace('-', "");
+    let by_id = body([
+        ID,
+        &ID.replace('1', "2"),
+        &format!("claude_ai_{ID}"),
+        &ID.replace('-', "_"),
+        &bare,
+        &bare[..16],
+    ]);
+    let by_word = body(["a", "b", "c", "d", "e", "f"]);
+
+    // Every form above starts so.
+    assert!(!by_id.to_string().contains("2345678"));
+    let sums = |body: &Value, list: &str, field: &str| {
+        let mut sums = BTreeMap::new();
+        for row in body[list].as_array().unwrap() {
+            *sums
+                .entry(row["window"].as_str().unwrap().to_string())
+                .or_insert(0) += row[field].as_u64().unwrap();
+        }
+        sums
+    };
+    for (list, field) in [
+        ("tools", "calls"),
+        ("tools", "tokens_entered_est"),
+        ("parts", "events"),
+        ("parts", "tokens_entered_est"),
+    ] {
+        assert_eq!(sums(&by_id, list, field), sums(&by_word, list, field));
+    }
+    // One row for the two connectors' `read`, where the session that used both
+    // counts once. For all time a joined row has the larger of the counts.
+    let rows = |period: &str| -> Vec<Value> {
+        let tools = by_id["tools"].as_array().unwrap().iter();
+        tools
+            .filter(|row| row["window"] == period)
+            .map(|row| {
+                json!([
+                    row["label"],
+                    row["server"],
+                    row["calls"],
+                    row["distinct_sessions"],
+                    row["tokens_entered_est"]
+                ])
+            })
+            .collect()
+    };
+    for period in ["7d", "30d", "all"] {
+        assert_eq!(
+            rows(period),
+            [
+                json!(["other connector/list", "other connector", 4, 1, 2000]),
+                json!(["other connector/read", "other connector", 3, 2, 123]),
+                json!(["other connector/slack_send", "other connector", 1, 1, 40]),
+                json!(["remote/other connector__read", "remote", 1, 1, 7]),
+            ],
+            "{period}"
+        );
+    }
+    let addons = by_id["parts"].as_array().unwrap().iter();
+    let addons: BTreeSet<_> = addons
+        .filter(|row| row["part"] == "addon")
+        .map(|row| row["server"].as_str())
+        .collect();
+    assert_eq!(addons, [Some("other connector"), Some("remote")].into());
+    let sessions = by_id["sessions_7d"].as_array().unwrap();
+    let top = |id: &str| {
+        let row = sessions.iter().find(|row| row["source_session_id"] == id);
+        row.unwrap()["top_tool"].clone()
+    };
+    for (id, label, tokens) in [("both", "read", 120), ("one", "list", 2000)] {
+        assert_eq!(
+            top(id),
+            json!({"label": format!("other connector/{label}"), "server_label": "other connector",
+                "kind": "command_output", "tokens_entered_est": tokens})
+        );
+    }
+}
+
+/// A tool whose name is refused is one tool too, under the shared name: when it
+/// is a session's largest, the session has none, not the next largest.
+#[test]
+fn a_refused_tool_of_two_connectors_is_added_up_before_the_largest_is_chosen() {
+    let today = day_of(base_now().date());
+    let base = Aggregate::default();
+    let mut scope = scope();
+    let other = ID.replace('1', "2");
+    for (name, tokens) in [
+        (format!("{ID}/otel_x"), 6),
+        (format!("{other}/otel_x"), 6),
+        ("demo/read".to_string(), 10),
+    ] {
+        add(&mut scope.agg, &base, today, "both", &name, tokens);
+    }
+    let body = payload(&scope, true, true);
+    check_server_rules(&body).unwrap();
+    assert!(!body.to_string().contains("otel_x"));
+    assert_eq!(body["sessions_7d"][0]["source_session_id"], "both");
+    assert!(body["sessions_7d"][0]["top_tool"].is_null());
+    let tools = body["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|row| row["label"] == "demo/read"));
+    assert_eq!(tools.len(), 3);
+}
+
+/// The saved totals keep the logged name, and they are what decides whether a
+/// folder goes up: the name it is sent under sends nothing by itself.
+#[test]
+fn a_connectors_name_is_chosen_as_the_list_is_sent() {
+    let env = Env::new("composition-v2-connector-names");
+    let now = base_now();
+    let mut records = claude_turn(&env.cwd(), now.date(), 1);
+    records[1]["message"]["content"][0]["name"] = json!(format!("mcp__{ID}__lookup"));
+    let path = env.root.join("p/s.jsonl");
+    write_records(&path, &records);
+    let mut capture = Capture::default();
+    env.run(Source::Claude, now, Some(&mut capture));
+    let sent = capture.payloads[0].to_string();
+    assert!(sent.contains("other connector/lookup") && !sent.contains(ID));
+    let saved = env.scope(Source::Claude).agg.all_tools;
+    assert!(saved.contains_key(format!("{ID}/lookup").as_str()));
+    // Same records, other bytes: read in full again, and the totals compared.
+    let spaced: String = records.iter().map(|line| format!("{line} \n")).collect();
+    std::fs::write(&path, spaced).unwrap();
+    let later = now + time::Duration::days(1);
+    let stats = env.run(Source::Claude, later, Some(&mut capture));
+    assert_eq!((stats.upload_unchanged, capture.payloads.len()), (1, 1));
+    env.cleanup();
+}
+
 #[test]
 fn seven_day_lists_have_actual_window_totals_and_rankings() {
     use super::super::aggregate::{FileKey, FileTotals};

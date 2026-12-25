@@ -285,6 +285,17 @@ impl StateStore {
         atomic_json_write(&self.path, &file)
     }
 
+    /// Put back what [`Self::load`] gave for `identity`: no entry when there
+    /// was none.
+    pub(super) fn restore(&self, identity: &str, before: &CollectorState) -> Result<()> {
+        if before.identity == identity {
+            return self.save(before);
+        }
+        let mut file = self.load_file();
+        file.entries.remove(identity);
+        atomic_json_write(&self.path, &file)
+    }
+
     /// End-of-tick bookkeeping: the discovery summary, each selected entry's
     /// last-seen day and reason, and (after a complete discovery) pruning.
     /// Writes only when something changed.

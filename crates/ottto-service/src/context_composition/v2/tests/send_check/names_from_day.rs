@@ -69,7 +69,7 @@ impl Folder {
         records[1]["message"]["content"][0]["name"] = json!(format!("mcp__{word}__lookup"));
         // The session's largest result, so it is also the session's top tool.
         records[2]["message"]["content"][0]["content"] = json!("row ".repeat(1000));
-        let file = format!("{cwd}/{word}.md");
+        let file = self.env.file(&format!("{word}.md"));
         records.extend(claude_read_turn(&cwd, date, id + 1, &file));
         let path = self.env.root.join(format!("p/{session}.jsonl"));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -395,6 +395,8 @@ fn a_damaged_folder_starts_again_under_the_same_rule() {
     folder.work(4, "s2", AFTER);
     let body = folder.pass(4).expect("new work uploads");
     assert!(names(&body, AFTER), "{body}");
+    // Without a start, no first day is named for the lists.
+    assert_eq!(body.get("history_reset_at"), None);
     for body in &folder.server.sent.payloads[..2] {
         assert!(!names(body, BEFORE), "{body}");
     }

@@ -5663,6 +5663,8 @@ fn account_binding_payloads_include_persistent_installation_identity() {
                 .and_then(serde_json::Value::as_str),
             Some("install_test")
         );
+        // The Mac's own name is no session name: no setting takes it out.
+        assert_eq!(payload["machine_name"], machine.display_name.as_str());
     }
 }
 
@@ -17329,6 +17331,7 @@ mod claude_settings;
 mod managed_config_preview;
 mod scan_state;
 use scan_state::setup_scan_state;
+mod account_reads;
 mod admission_matrix;
 mod claude_live_check_login;
 mod connect_after_disconnect;

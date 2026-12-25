@@ -15,6 +15,7 @@ use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
 use crate::context_counter::{Key, Window};
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
@@ -68,15 +69,15 @@ pub(super) struct LineStats {
     pub(super) reply_lines_older_than_file: usize,
 }
 
-/// How the file paths a transcript names become the names kept in state:
-/// repo-relative within the scope's repository (any checkout of it), else
-/// the basename, resolved when the line is read (a worktree removed later
-/// can no longer be looked up). State never keeps an absolute path.
+/// How the file paths a transcript names become the names kept in state: the
+/// path of a real file in the scope's repository (any checkout of it), the
+/// bare name of any other real file, else no name. Checked when the line is
+/// read, so a file removed before then has none. No list keeps an absolute
+/// path.
 pub(super) enum Names<'a> {
     Resolve {
         /// One per scan, shared by every scope.
         cache: &'a mut GitRootCache,
-        workspace: &'a Path,
         repository_hash: Option<&'a str>,
     },
     /// Paths as written, for the fixture tests.
@@ -85,13 +86,23 @@ pub(super) enum Names<'a> {
 }
 
 impl Names<'_> {
+    /// `GitRootCache::full_path`.
+    fn full_path<'a>(&self, raw: &'a str) -> Option<Cow<'a, str>> {
+        match self {
+            Names::Resolve { cache, .. } => cache.full_path(raw),
+            #[cfg(test)]
+            Names::Raw => Some(raw.into()),
+        }
+    }
+
     fn name(&mut self, raw: &str) -> Option<String> {
         match self {
             Names::Resolve {
                 cache,
-                workspace,
                 repository_hash,
-            } => kinds::repo_relative(raw, workspace, *repository_hash, cache)
+            } => repository_hash
+                .and_then(|hash| cache.path_in_repository(raw, hash))
+                .or_else(|| bare_name(raw))
                 .and_then(|name| safe_file_name(&name)),
             #[cfg(test)]
             Names::Raw => Some(raw.to_string()),
@@ -100,19 +111,25 @@ impl Names<'_> {
 
     /// The path of a file inside the scope's repository, in the form the
     /// server takes; anything else has no name.
-    pub(super) fn repository_path(&mut self, raw: &str, paths: usize) -> Option<Box<str>> {
+    pub(super) fn repository_path(&mut self, raw: &str) -> Option<Box<str>> {
         let path = match self {
             Names::Resolve {
                 cache,
                 repository_hash,
-                ..
-            } => cache.path_in_repository(raw, (*repository_hash)?, paths)?,
+            } => cache.path_in_repository(raw, (*repository_hash)?)?,
             #[cfg(test)]
             Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
         };
         // A file outside the repository has no path to send: not counted.
         plain_name(&path).or_else(kinds::names::refused)
     }
+}
+
+/// The last part of a full path, when a file is there.
+fn bare_name(raw: &str) -> Option<String> {
+    let path = Path::new(raw);
+    (path.is_absolute() && path.is_file()).then_some(())?;
+    Some(path.file_name()?.to_str()?.to_string())
 }
 
 /// The path of a file as the server takes it, unchanged, or
@@ -227,7 +244,7 @@ pub(super) fn tool_list<'a>(
 /// The name a loaded definition shares with the rows of its calls.
 pub(super) fn loaded_name(raw: &str, labels: bool) -> Box<str> {
     match kinds::split_mcp_name(raw) {
-        Some((s, t)) if crate::hex::is_uuid(s) => {
+        Some((s, t)) if kinds::names::named_by_id(s) => {
             kinds::names::visible(&kinds::names::connector_name(t, t), labels)
         }
         _ => kinds::names::visible(raw, labels),
@@ -330,7 +347,7 @@ pub(super) fn result_key(
     let tool = class.tool.as_str();
     let mut key = Key::part(class.part.as_str());
     if let Some((server, name)) = tool.split_once('/')
-        && crate::hex::is_uuid(server)
+        && kinds::names::named_by_id(server)
     {
         key.0 = "connector".into();
         key.1 = Some(kinds::names::visible(
@@ -408,7 +425,8 @@ impl LineSink<'_> {
             let raw = cell.file.as_deref();
             let path = raw
                 .filter(|_| labels)
-                .and_then(|raw| self.names.repository_path(raw, kinds::READ_PATHS));
+                .and_then(|raw| self.names.full_path(raw))
+                .and_then(|raw| self.names.repository_path(&raw));
             w.file_read(path, raw.map(|raw| file_type(Some(raw))), cell.tokens);
         }
     }
@@ -543,7 +561,8 @@ impl LineSink<'_> {
         );
         if !copied {
             let name = file.and_then(|raw| {
-                let name = self.names.name(raw);
+                let full = self.names.full_path(raw);
+                let name = full.and_then(|raw| self.names.name(&raw));
                 self.stats.unnamed_files += u64::from(name.is_none());
                 name
             });
