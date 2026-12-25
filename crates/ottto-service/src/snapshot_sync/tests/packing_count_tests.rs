@@ -1156,12 +1156,13 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
     // At the item limit a list with a missing file sheds what the whole list
     // sheds, though its own bytes fit.
     let mut full = carrier(0);
-    let spare = size(&with_opening_files(&full, false)) - cap - 1;
+    let spare = size(&with_opening_files(&full, false, "Read", true)) - cap - 1;
     let name = full.session_display_name.as_mut().unwrap();
     name.truncate(name.len() - spare);
     full.snapshot_fingerprint =
         crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, &full);
-    let [whole, short] = [false, true].map(|missing| with_opening_files(&full, missing));
+    let [whole, short] =
+        [false, true].map(|missing| with_opening_files(&full, missing, "Read", true));
     assert!(size(&whole) == cap + 1 && size(&short) < cap);
     for item in [whole, short] {
         let sent = preflight(&item).unwrap();
@@ -1202,8 +1203,9 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
     assert_eq!(again.system_prompt_chars(), system);
 }
 
-/// `item` with two opening files, the second one missing or not.
-fn with_opening_files(item: &SnapshotItem, missing: bool) -> SnapshotItem {
+/// `item` after the upload policy, with two opening files of `tool`, the second
+/// one missing or not, and names on or off.
+fn with_opening_files(item: &SnapshotItem, missing: bool, tool: &str, names: bool) -> SnapshotItem {
     let mut item = item.clone();
     let start = item.session_start.as_mut().unwrap();
     start.policy_applied = false;
@@ -1212,43 +1214,65 @@ fn with_opening_files(item: &SnapshotItem, missing: bool) -> SnapshotItem {
     start.file_candidates = vec![Default::default(), Default::default()];
     for (index, file) in start.file_candidates.iter_mut().enumerate() {
         file.repo_path = Some(format!("docs/{index}.md"));
+        file.path_hash = Some(format!("hash{index}"));
+        file.row.tool = tool.into();
         file.row.missing = missing && index == 1;
     }
-    start.apply_upload_policy(true, true);
-    assert_eq!(start.opening_files.len(), 2 - usize::from(missing));
+    let policy = SnapshotUploadPolicy {
+        session_titles_enabled: names,
+        workspace_labels_enabled: names,
+        session_attribution_enabled: true,
+        ..Default::default()
+    };
+    crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+        SnapshotSource::Codex,
+        std::slice::from_mut(&mut item),
+        policy,
+        false,
+        true,
+    );
+    let files = &item.session_start.as_ref().unwrap().opening_files;
+    assert_eq!(files.len(), 2 - usize::from(missing));
+    let sent = if names { tool } else { "other" };
+    assert!(files.iter().all(|file| file.tool == sent));
     item
 }
 
 /// [money] A missing opening file makes no room: at each limit the item keeps
-/// the dispatch, instruction files and fingerprint it has with the whole list.
+/// the dispatch, instruction files and fingerprint it has with the whole list,
+/// also when the tool of the missing file is sent under another name.
 fn check_missing_files_make_no_room(open: &SnapshotItem) {
     use crate::snapshots::{claude_request_identity::item_bytes, snapshot_fingerprint};
     let source = SnapshotSource::Codex;
     let mut item = open.clone();
     item.host_dispatch = Some(Default::default());
     item.snapshot_fingerprint = snapshot_fingerprint(source, &item);
-    let [whole, short] = [false, true].map(|missing| with_opening_files(&item, missing));
-    let all = item_bytes(&whole);
-    let mut unlisted = whole.clone();
-    unlisted.session_start.as_mut().unwrap().instruction_files = None;
-    let without_files = item_bytes(&unlisted);
-    for (limit, dispatch, files) in [
-        (all, true, true),
-        (all - 1, true, false),
-        (without_files - 1, false, false),
-    ] {
-        let [whole, short] = [&whole, &short].map(|item| {
-            let mut item = item.clone();
-            crate::snapshot_sync::finish::fit_host_dispatch(source, &mut item, 0, limit);
-            let start = item.session_start.unwrap();
-            let kept = (
-                item.host_dispatch.is_some(),
-                start.instruction_files.is_some(),
-            );
-            assert_eq!(kept, (dispatch, files), "{limit}");
-            item.snapshot_fingerprint
-        });
-        assert_eq!(whole, short, "{limit}");
+    for (tool, names) in [("Read", true), ("x", false), ("a_longer_tool_name", false)] {
+        let [whole, short] =
+            [false, true].map(|missing| with_opening_files(&item, missing, tool, names));
+        let all = item_bytes(&whole);
+        assert_eq!(item_bytes(&short), all, "{tool}");
+        let mut unlisted = whole.clone();
+        unlisted.session_start.as_mut().unwrap().instruction_files = None;
+        let without_files = item_bytes(&unlisted);
+        for (limit, dispatch, files) in [
+            (all, true, true),
+            (all - 1, true, false),
+            (without_files - 1, false, false),
+        ] {
+            let [whole, short] = [&whole, &short].map(|item| {
+                let mut item = item.clone();
+                crate::snapshot_sync::finish::fit_host_dispatch(source, &mut item, 0, limit);
+                let start = item.session_start.unwrap();
+                let kept = (
+                    item.host_dispatch.is_some(),
+                    start.instruction_files.is_some(),
+                );
+                assert_eq!(kept, (dispatch, files), "{tool} {limit}");
+                item.snapshot_fingerprint
+            });
+            assert_eq!(whole, short, "{tool} {limit}");
+        }
     }
 }
 

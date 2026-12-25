@@ -42,9 +42,10 @@ fn is_there(key: &str, cwd: Option<&Path>) -> bool {
 }
 
 impl SnapshotSessionStart {
-    /// The last step of the upload policy. The bytes it saves are kept, so the
-    /// size checks after it decide as if the missing files were still listed.
-    pub(super) fn leave_out_missing_files(&mut self) {
+    /// The upload policy's last step for a start, when every row has the names
+    /// it is sent with. The bytes it saves are kept, so the size checks after it
+    /// decide as if the missing files were still listed.
+    pub(crate) fn leave_out_missing_files(&mut self) {
         let missing = std::mem::take(&mut self.files_missing);
         if missing == 0 {
             return;

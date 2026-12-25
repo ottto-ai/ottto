@@ -2817,7 +2817,6 @@ impl SnapshotSessionStart {
             self.opening_files.shrink_to_fit();
         }
         self.opening_file_overflow = Some(withheld);
-        self.leave_out_missing_files();
     }
 
     /// A fork or copied prefix keeps only the client version.

@@ -110,6 +110,7 @@ fn sent(
 ) -> SnapshotSessionStart {
     let mut start = built(state, method, cwd);
     start.apply_upload_policy(names, true);
+    start.leave_out_missing_files();
     start
 }
 
