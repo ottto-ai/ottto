@@ -1421,7 +1421,9 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
             // folder stays apart; only `rev:./path` and `rev:../path` are
             // relative to the folder git runs in. With a flag, git may show
             // something else, or the word may be the flag's.
-            let shows = |word: &Word| !word.text.starts_with('-') || word.text == "-p";
+            let shows = |word: &Word| {
+                resolve(word, state).is_some_and(|text| !text.starts_with('-') || text == "-p")
+            };
             let dir = dir.filter(|_| !elsewhere && rest.iter().all(shows));
             let paths: Vec<String> = rest
                 .iter()

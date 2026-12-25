@@ -4,7 +4,7 @@ use super::*;
 
 /// A command run in `repo`, the name in the window's list and the one in the
 /// daily list. The home folder is the one that holds `repo`.
-const COMMANDS: [(&str, Option<&str>, Option<&str>); 46] = [
+const COMMANDS: [(&str, Option<&str>, Option<&str>); 47] = [
     ("git show main:src/a.rs", Some("src/a.rs"), Some("src/a.rs")),
     // From the root, whatever folder of the checkout git runs in.
     (
@@ -79,6 +79,7 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 46] = [
     ("env -C ../other true; git show main:src/a.rs", None, None),
     // Git shows no file, or the word is a flag's.
     ("git show -S 'main:src/a.rs' HEAD", None, None),
+    ("F=-S; git show $F main:src/a.rs HEAD", None, None),
     ("git cat-file -t main:src/a.rs", None, None),
     // The command leaves open which folder applies.
     ("cd src || cd ..; git show main:src/a.rs", None, None),
