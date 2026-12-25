@@ -1189,6 +1189,12 @@ earlier build goes without the table. The daily list of files read
 (`top_files`) uses the same check, and there a file outside the repository goes
 by its file name.
 
+For `git show <version>:<path>` the path is checked below the root of the
+checkout that holds the folder git ran in, and `~/` is the home folder. The
+version never goes into a name. There is no name when that folder is not known,
+or when the command leaves open which folder applies: a `cd` after `||`, in a
+branch or a loop, or in brackets that ended before git.
+
 A piece holds at most 5,000 rows and 2 MiB. A day over either goes in
 several pieces, and one whose first tables alone are over it waits, as before. The pass line counts `days_dropped_unsent`, days dropped at 14
 days old without an answer, when their shard is next committed, and
