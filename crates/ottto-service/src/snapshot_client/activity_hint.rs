@@ -1,6 +1,19 @@
 //! Live activity capabilities and tolerant decoding of optional hint fields.
 use super::*;
 
+/// The first day whose names go, from both of the server's fields. `i32::MIN`
+/// when it sets no limit, and None for anything else.
+fn names_first_day(state: Option<&Value>, day: Option<&Value>) -> Option<i32> {
+    match (state?.as_str()?, day?) {
+        ("every_day", Value::Null) => Some(i32::MIN),
+        ("from_day", Value::String(day)) => {
+            let form = &time::format_description::well_known::Iso8601::DATE;
+            Some(time::Date::parse(day, form).ok()?.to_julian_day())
+        }
+        _ => None,
+    }
+}
+
 /// Decodes a hint and tracks whether the server sent `workspace_labels_enabled`.
 pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse> {
     let mut hint = ActivityHintResponse::deserialize(&value)
@@ -47,6 +60,10 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .and_then(Value::as_u64)
         .unwrap_or(0);
     hint.window_labels_on_since = text("window_labels_on_since");
+    hint.names_first_day = names_first_day(
+        value.get("names_first_day_state"),
+        value.get("names_first_day"),
+    );
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -163,5 +180,33 @@ mod tests {
                 .get("window_labels_on_since")
                 .is_none());
         }
+    }
+
+    /// Names go from the server's day, and never on a guess.
+    #[test]
+    fn the_first_day_with_names_is_read_from_both_fields() {
+        let day = time::Date::from_calendar_date(2025, time::Month::March, 10).unwrap();
+        for (state, sent, first) in [
+            (
+                json!("from_day"),
+                json!("2025-03-10"),
+                Some(day.to_julian_day()),
+            ),
+            (json!("every_day"), Value::Null, Some(i32::MIN)),
+            (json!("every_day"), json!("2025-03-09"), None),
+            (json!("from_day"), Value::Null, None),
+            (json!("from_day"), json!("2025-02-30"), None),
+            (json!("labels_off"), Value::Null, None),
+            (json!("unknown"), json!("2025-03-09"), None),
+        ] {
+            assert_eq!(
+                names_first_day(Some(&state), Some(&sent)),
+                first,
+                "{state} {sent}"
+            );
+        }
+        // An older server, and half an answer.
+        assert_eq!(names_first_day(None, None), None);
+        assert_eq!(names_first_day(Some(&json!("every_day")), None), None);
     }
 }

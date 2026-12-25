@@ -383,7 +383,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     reply(w, ts_ms, model.as_deref()).reply_item(key, weight);
                 }
                 let id: Box<str> = call_id.as_ref().into();
-                state.open_call(id.clone(), class, labels);
+                state.open_call(id.clone(), class, labels, ts_secs.map(|_| day));
                 state.open_calls.get_mut(&id).unwrap().command = command;
                 state.last_call = Some(id);
             }
@@ -438,6 +438,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if call_id.is_some() && state.last_call.as_deref() == call_id.as_deref() {
                 state.last_call = None;
             }
+            let called = call.as_ref().and_then(|call| call.day);
             // A result can restrict the saved permission, never restore it.
             let labels = labels && call.as_ref().is_none_or(|call| call.labels);
             let (class, items, command, view_type) = match call {
@@ -568,7 +569,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     _ => None,
                 })
                 .unwrap_or(class);
-            out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
+            out.result(
+                state, day, called, &class, cells, ts_secs, copied, &ctx, images,
+            );
         }
         "mcp_tool_call_end" => {
             let invocation = payload.invocation.value().unwrap_or_default();
@@ -592,7 +595,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     images.count,
                 );
             }
-            out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
+            // The call and its result are this one line.
+            let called = Some(day);
+            out.result(
+                state, day, called, &class, cells, ts_secs, copied, &ctx, images,
+            );
         }
         "message" => {
             if reply_line

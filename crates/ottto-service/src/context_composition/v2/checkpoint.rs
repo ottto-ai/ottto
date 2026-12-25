@@ -707,6 +707,8 @@ fn status_unknown(status: &CallStatus) -> bool {
 pub(super) struct OpenCall {
     /// Permission for session-day names on the originating line only.
     pub(super) labels: bool,
+    /// The day on the call's own line, None when it has no time.
+    pub(super) day: Option<Day>,
     pub(super) command: Option<Box<str>>,
     pub(super) skill: Option<Box<str>>,
     pub(super) view_type: Option<Box<str>>,
@@ -793,13 +795,20 @@ impl ParseState {
 
     /// Open a call. It stays open until its result arrives, its turn ends or
     /// the history is compacted.
-    pub(super) fn open_call(&mut self, id: Box<str>, class: CallClass, labels: bool) {
+    pub(super) fn open_call(
+        &mut self,
+        id: Box<str>,
+        class: CallClass,
+        labels: bool,
+        day: Option<Day>,
+    ) {
         let seq = self.call_seq;
         self.call_seq += 1;
         self.open_calls.insert(
             id,
             OpenCall {
                 labels,
+                day,
                 command: None,
                 skill: None,
                 view_type: None,
@@ -858,6 +867,8 @@ type StoredShare = (String, String, u32, Option<String>, Option<String>);
 pub(super) struct StoredCall {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     labels: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    day: Option<Day>,
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1033,6 +1044,7 @@ impl StoredParse {
                 .iter()
                 .map(|(id, call)| StoredCall {
                     labels: call.labels,
+                    day: call.day,
                     command: call.command.clone(),
                     skill: call.skill.clone(),
                     view_type: call.view_type.clone(),
@@ -1113,6 +1125,7 @@ impl StoredParse {
                 call.id.into(),
                 OpenCall {
                     labels: call.labels,
+                    day: call.day,
                     command: call.command,
                     skill: call.skill,
                     view_type: call.view_type,

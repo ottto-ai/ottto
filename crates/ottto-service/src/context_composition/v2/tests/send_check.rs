@@ -1,6 +1,7 @@
 //! Which account a changed-days upload belongs to when the signed-in account
 //! changes during a pass, and between two passes.
 use super::*;
+use crate::context_composition::v2::upload::{DailyNames, ALL_DAYS};
 use std::{cell::Cell, rc::Rc};
 
 /// Tools used before and after the change; each shows up only as a name.
@@ -33,6 +34,7 @@ struct Pass {
     paused: Cell<bool>,
     /// Uploads tried, failed ones too.
     attempts: usize,
+    names: DailyNames,
 }
 
 impl Uploader for Pass {
@@ -62,6 +64,9 @@ impl Uploader for Pass {
         self.days_sent
             .extend(units.map(|unit| unit["day"].as_str().unwrap().to_owned()));
         anyhow::bail!("not answered")
+    }
+    fn daily_names(&self) -> DailyNames {
+        self.names
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         self.attempts += 1;
@@ -169,6 +174,7 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         pause_after: None,
         paused: Cell::new(false),
         attempts: 0,
+        names: DailyNames::From(ALL_DAYS),
     }
 }
 
@@ -825,5 +831,7 @@ fn codex_starts_again_when_switched_back() {
 }
 
 mod counts;
+mod names_day;
+mod names_from_day;
 mod reader;
 mod start_lost;
