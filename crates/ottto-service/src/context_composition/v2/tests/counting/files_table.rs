@@ -90,7 +90,11 @@ fn lists(
             base: &Aggregate::default(),
             agg: &mut agg,
             contribution: &mut Contribution::default(),
-            window: Window { floor: 0, ..wide() },
+            window: Window {
+                floor: 0,
+                period_floor: 0,
+                ..wide()
+            },
             generation: 1,
         },
         names: Names::Resolve {
