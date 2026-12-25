@@ -806,11 +806,10 @@ pub(super) fn collector_status_request(
     let mut next_retry_at = None;
     if census_status_active {
         let census = status.counts.census_status;
-        // A Codex file held while the walk goes on settles when the walk ends,
-        // and is disclosed by its count then. It does not stop the walk.
-        let codex_walk_goes_on = status.source == SnapshotSource::Codex
-            && census.pending_work
-            && !census.retryable_problem;
+        let pending_without_retry = census.pending_work && !census.retryable_problem;
+        // A held Codex file settles only when discovery ends, so while work is
+        // queued it is no block cause. The receipt still carries its count.
+        let held_file_blocks = !(status.source == SnapshotSource::Codex && pending_without_retry);
         // First failed gate wins; settled ownership does not block advancing discovery.
         block_cause = if status.counts.unreadable_path_count > 0 {
             Some(CensusBlockCause::UnreadableEvents)
@@ -819,12 +818,12 @@ pub(super) fn collector_status_request(
         } else if census.state_loader_failed {
             Some(CensusBlockCause::StateLoader)
         } else if census.reconciliation_incomplete
-            && !codex_walk_goes_on
+            && held_file_blocks
             && status.counts.ownership_incomplete_file_count
                 > status.counts.terminal_ownership_incomplete_file_count
         {
             Some(CensusBlockCause::OwnershipIncomplete)
-        } else if !census.pending_work || census.retryable_problem {
+        } else if !pending_without_retry {
             Some(CensusBlockCause::Other)
         } else {
             None

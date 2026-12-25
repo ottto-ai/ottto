@@ -674,20 +674,21 @@ fn census_status_contract_reports_first_gate_and_real_retry() {
             ),
             (Some("other"), (0, 0, false, true, 0, true, true)),
             (None, (0, 0, false, false, 1, true, false)),
-            // A held file while files are left to walk: only Codex walks on.
+            // A held file with work queued: no block cause for Codex only.
             (
                 (source != SnapshotSource::Codex).then_some("ownership_incomplete"),
                 (0, 0, false, true, 1, true, false),
             ),
-            // The walk is over, or needs a retry: blocked for every source.
+            // The same with nothing queued: blocked for every source.
             (
                 Some("ownership_incomplete"),
                 (0, 0, false, true, 1, false, false),
             ),
         ] {
             let mut counts = SyncCounts::for_policy(183);
-            counts.skipped_file_count_due_to_limit = 7;
-            counts.scan_cap_hit = true;
+            let pending_files = if pending { 7 } else { 0 };
+            counts.skipped_file_count_due_to_limit = pending_files;
+            counts.scan_cap_hit = pending;
             counts.unreadable_path_count = unreadable;
             counts.disappeared_file_count = disappeared;
             counts.ownership_incomplete_file_count = ownership;
@@ -720,7 +721,7 @@ fn census_status_contract_reports_first_gate_and_real_retry() {
                 receipt.get("last_census_block_cause"),
                 cause.map(|value| serde_json::json!(value)).as_ref()
             );
-            assert_eq!(receipt["last_census_pending_file_count"], 7);
+            assert_eq!(receipt["last_census_pending_file_count"], pending_files);
             assert_eq!(receipt["consecutive_failures"], 4);
             assert_eq!(receipt["next_retry_at"], "1970-01-01T00:01:00Z");
             assert_eq!(receipt["last_success_at"], serde_json::Value::Null);
@@ -760,7 +761,7 @@ mod census_ownership_tests {
                 } else {
                     ScanIndex::default()
                 };
-                // Only Claude has these holds; Codex walks on past a held file.
+                // Only Claude has these holds; work is queued, so Codex is not blocked.
                 let blocked = deferred_hold && source != SnapshotSource::Codex;
                 let mut counts = SyncCounts::for_policy(183);
                 counts.ownership_incomplete_file_count = 1;
