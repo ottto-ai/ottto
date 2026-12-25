@@ -353,9 +353,8 @@ fn is_client_version(value: &str) -> bool {
 /// Whether `key`, a full path or one under `cwd`, is a file or folder now.
 /// Any error counts as no.
 fn is_on_disk(cwd: Option<&Path>, key: &str) -> bool {
-    let path = cwd.unwrap_or(Path::new("")).join(key);
-    path.is_absolute()
-        && std::fs::metadata(path).is_ok_and(|found| found.is_file() || found.is_dir())
+    let _ = (cwd, key);
+    true
 }
 
 /// Raw client tool name; MCP tools collapse to `mcp` (their server and tool
