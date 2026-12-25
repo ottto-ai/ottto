@@ -69,7 +69,7 @@ impl Folder {
         records[1]["message"]["content"][0]["name"] = json!(format!("mcp__{word}__lookup"));
         // The session's largest result, so it is also the session's top tool.
         records[2]["message"]["content"][0]["content"] = json!("row ".repeat(1000));
-        let file = format!("{cwd}/{word}.md");
+        let file = self.env.file(&format!("{word}.md"));
         records.extend(claude_read_turn(&cwd, date, id + 1, &file));
         let path = self.env.root.join(format!("p/{session}.jsonl"));
         fs::create_dir_all(path.parent().unwrap()).unwrap();

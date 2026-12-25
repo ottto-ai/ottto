@@ -900,6 +900,7 @@ pub(super) fn run_source_inner(
         }
     }
     stats.name_lookups_skipped = names.skipped();
+    stats.name_paths_checked = names.checked();
     tidy_index(&mut index, today, pending_openings);
     for (key, pin) in index
         .files
@@ -1629,7 +1630,6 @@ fn read_file(
         stats: &mut stats.lines,
         names: Names::Resolve {
             cache: names,
-            workspace: Path::new(&scope.info.workspace_path),
             repository_hash: scope.info.identity.repository_hash.as_deref(),
         },
     };
