@@ -700,27 +700,27 @@ pub(in crate::agent_status) fn claude_desktop_qualified_pairs(
         })
         .collect::<Vec<_>>();
     owned_duplicates.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
-    let mut duplicate_sessions = owned_duplicates
+    // The newest session of a pair already has its reading.
+    owned_duplicates.retain(|(session_id, index, _)| {
+        pairs[*index].observation.source_session_id.as_deref() != Some(session_id.as_str())
+    });
+    note_copied_sessions_left_out(
+        owned_duplicates
+            .len()
+            .saturating_sub(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX),
+    );
+    let duplicate_sessions = owned_duplicates
         .into_iter()
-        .filter_map(|(session_id, index, activity)| {
-            let pair: &ClaudeDesktopPairObservation = &pairs[index];
-            if pair.observation.source_session_id.as_deref() == Some(session_id.as_str()) {
-                return None;
-            }
-            let mut duplicate = pair.clone();
+        .take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
+        .map(|(session_id, index, activity)| {
+            let mut duplicate: ClaudeDesktopPairObservation = pairs[index].clone();
             duplicate.observation.source_session_id = Some(session_id);
             duplicate.observation.observed_at = u64::try_from(activity)
                 .ok()
                 .and_then(rfc3339_from_unix_seconds);
-            Some(duplicate)
+            duplicate
         })
-        .collect::<Vec<_>>();
-    note_copied_sessions_left_out(
-        duplicate_sessions
-            .len()
-            .saturating_sub(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX),
-    );
-    duplicate_sessions.truncate(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX);
+        .collect();
     ClaudeDesktopPairs {
         pairs,
         duplicate_sessions,

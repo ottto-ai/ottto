@@ -653,6 +653,8 @@ fn run(lane: Arc<StatusLane>, source: SourceKind, daemon: LocalDaemon) {
         let account = crate::account_nicknames::account_epoch();
         lane.pass(lane.origin.elapsed(), enabled,
             || {
+                // A collection that panicked may have left counts behind.
+                let _ = crate::agent_status::take_plan_readings_left_out();
                 let captured = OffsetDateTime::now_utc();
                 let collection = collect_agent_status_collection_reusing(&source,
                     captured.format(&Rfc3339).unwrap_or_default(),
