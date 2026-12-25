@@ -57,7 +57,12 @@ fn labels_are_checked_before_joining() {
         assert_eq!(tool_name(&format!("mcp__{id}__read")), None);
         assert_eq!(call_name(&format!("{id}/read")), "other connector/read");
     }
-    assert_eq!(call_name("0123456789abcdef/read"), "other connector/read");
+    for server in ["0123456789abcdef", "CLAUDE_AI_0123456789ABCDEF"] {
+        assert_eq!(call_name(&format!("{server}/read")), "other connector/read");
+    }
+    for tool in [id.to_string(), format!("demo/mcp__{id}__read")] {
+        assert_eq!(call_name(&tool), "other connector");
+    }
     for word in ["feedface/read", "claude_ai_Slack/read", "Read"] {
         assert_eq!(call_name(word), word);
     }

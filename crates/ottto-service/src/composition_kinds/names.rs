@@ -247,9 +247,11 @@ pub(crate) fn refused<T>() -> Option<T> {
 /// A UUID anywhere in a name, with any or no separators: an opaque connector
 /// id may also have a namespace prefix.
 fn holds_id(name: &str) -> bool {
-    name.replace(['-', '_'], "")
-        .split(|c: char| !c.is_ascii_hexdigit())
-        .any(|word| word.len() >= 32)
+    name.len() >= 32
+        && name
+            .replace(['-', '_'], "")
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|word| word.len() >= 32)
 }
 
 fn label(raw: &str) -> Option<String> {
@@ -294,20 +296,23 @@ pub(crate) const OTHER_CONNECTOR: &str = "other connector";
 /// Whether an id stands where a server's name would be: a UUID, or one long
 /// hex word. The server reads names the same way.
 pub(crate) fn named_by_id(server: &str) -> bool {
-    let name = server.strip_prefix("claude_ai_").unwrap_or(server);
+    if server.len() < 16 {
+        return false;
+    }
+    let name = server.trim().to_ascii_lowercase();
+    let name = name.strip_prefix("claude_ai_").unwrap_or(&name);
     let hex = |c: char| c.is_ascii_hexdigit();
     name.len() >= 16 && (name.chars().all(hex) || holds_id(name))
 }
 
 /// A call's `<server>/<tool>` as its rows name it: a connector logged by id
-/// goes by `connector_name`.
+/// goes by `connector_name`, and so does a tool whose own name holds an id.
 pub(crate) fn call_name(tool: &str) -> Cow<'_, str> {
-    match tool.split_once('/') {
-        Some((server, name)) if named_by_id(server) => {
-            Cow::Owned(connector_name(name, name).into())
-        }
-        _ => Cow::Borrowed(tool),
+    let (server, name) = tool.split_once('/').unwrap_or(("", tool));
+    if named_by_id(server) || holds_id(name) {
+        return Cow::Owned(connector_name(name, name).into());
     }
+    Cow::Borrowed(tool)
 }
 
 pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {

@@ -664,7 +664,9 @@ pub(super) struct ToolRow {
     pub(super) kind: String,
     pub(super) window: &'static str,
     pub(super) calls: u64,
-    pub(super) distinct_sessions: u64,
+    /// `None`: not reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) distinct_sessions: Option<u64>,
     pub(super) tokens_entered_est: u64,
 }
 
@@ -1150,22 +1152,24 @@ fn build_tools(
     for (tool, (calls, tokens, kind)) in period {
         let Some(kind) = kind else { continue };
         let sessions = period_sessions.get(&tool).map_or(0, |ids| ids.len() as u64);
-        if let Some(row) = tool_row(&tool, kind, period_label, calls, sessions, tokens, dropped) {
-            period_rows.push(row);
-        }
+        let sessions = Some(sessions);
+        let row = tool_row(&tool, kind, period_label, calls, sessions, tokens, dropped);
+        period_rows.extend(row);
     }
     rows.extend(top_tools(period_rows));
-    let mut all: BTreeMap<Cow<str>, (Kind, u64, u64, u64)> = BTreeMap::new();
+    let mut all: BTreeMap<Cow<str>, (Kind, u64, Option<u64>, u64)> = BTreeMap::new();
     for (tool, totals) in agg.all_tools.iter().filter(|_| include_all) {
         let Some(kind) = totals.kind else { continue };
         if totals.calls == 0 && totals.tokens == 0 {
             continue;
         }
-        let entry = all.entry(call_name(tool)).or_insert((kind, 0, 0, 0));
+        // Only counts are kept this far back. One session can have used two
+        // connectors, so a joined row reports no number of sessions.
+        let entry = all
+            .entry(call_name(tool))
+            .and_modify(|joined| joined.2 = None)
+            .or_insert((kind, 0, Some(totals.sessions), 0));
         entry.1 += totals.calls;
-        // Only counts are kept this far back, and one session can have used
-        // both connectors: at least the larger count.
-        entry.2 = entry.2.max(totals.sessions);
         entry.3 += totals.tokens;
     }
     let mut all_rows = Vec::new();
@@ -1198,7 +1202,7 @@ fn tool_row(
     kind: Kind,
     period: &'static str,
     calls: u64,
-    sessions: u64,
+    sessions: Option<u64>,
     tokens: u64,
     dropped: &mut Dropped,
 ) -> Option<ToolRow> {

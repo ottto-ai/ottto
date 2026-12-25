@@ -330,8 +330,8 @@ fn a_connector_logged_by_id_goes_by_the_name_of_its_session_rows() {
     ] {
         assert_eq!(sums(&by_id, list, field), sums(&by_word, list, field));
     }
-    // One row for the two connectors' `read`. The session that used both
-    // counts once, also where only each tool's own count is kept.
+    // One row for the two connectors' `read`, where the session that used both
+    // counts once. For all time a joined row has no number of sessions.
     let rows = |period: &str| -> Vec<Value> {
         let tools = by_id["tools"].as_array().unwrap().iter();
         tools
@@ -347,12 +347,16 @@ fn a_connector_logged_by_id_goes_by_the_name_of_its_session_rows() {
             })
             .collect()
     };
-    for period in ["7d", "30d", "all"] {
+    for (period, list, read) in [
+        ("7d", json!(1), json!(2)),
+        ("30d", json!(1), json!(2)),
+        ("all", Value::Null, Value::Null),
+    ] {
         assert_eq!(
             rows(period),
             [
-                json!(["other connector/list", "other connector", 4, 1, 2000]),
-                json!(["other connector/read", "other connector", 3, 2, 123]),
+                json!(["other connector/list", "other connector", 4, list, 2000]),
+                json!(["other connector/read", "other connector", 3, read, 123]),
                 json!(["Slack/slack_send", "Slack", 1, 1, 40]),
             ],
             "{period}"
@@ -386,14 +390,19 @@ fn a_connectors_name_is_chosen_as_the_list_is_sent() {
     let now = base_now();
     let mut records = claude_turn(&env.cwd(), now.date(), 1);
     records[1]["message"]["content"][0]["name"] = json!(format!("mcp__{ID}__lookup"));
-    write_records(&env.root.join("p/s.jsonl"), &records);
+    let path = env.root.join("p/s.jsonl");
+    write_records(&path, &records);
     let mut capture = Capture::default();
     env.run(Source::Claude, now, Some(&mut capture));
     let sent = capture.payloads[0].to_string();
     assert!(sent.contains("other connector/lookup") && !sent.contains(ID));
     let saved = env.scope(Source::Claude).agg.all_tools;
     assert!(saved.contains_key(format!("{ID}/lookup").as_str()));
-    let stats = env.run(Source::Claude, now, Some(&mut capture));
+    // Same records, other bytes: read in full again, and the totals compared.
+    let spaced: String = records.iter().map(|line| format!("{line} \n")).collect();
+    std::fs::write(&path, spaced).unwrap();
+    let later = now + time::Duration::days(1);
+    let stats = env.run(Source::Claude, later, Some(&mut capture));
     assert_eq!((stats.upload_unchanged, capture.payloads.len()), (1, 1));
     env.cleanup();
 }
