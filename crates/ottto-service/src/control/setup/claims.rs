@@ -912,6 +912,7 @@ fn install_staged_account_switch(
             &default_support_dir(),
             false,
         );
+        let _ = crate::agent_status::account_reads_connection_changed(false);
         write_and_verify_pending_claim_commit(pending, candidate_secret)?;
         let response = daemon.install_switched_account(
             staged.new_account.clone(),
@@ -926,6 +927,7 @@ fn install_staged_account_switch(
             &default_support_dir(),
             false,
         );
+        let _ = crate::agent_status::account_reads_connection_changed(false);
         clear_pending_device_credential(
             &FilePendingDeviceCredentialStore::default(),
             &KeychainSecretStore::new(OTTTO_PENDING_RELAY_DEVICE_SECRET_ACCOUNT),
@@ -937,6 +939,7 @@ fn install_staged_account_switch(
     // any credential is reset.
     let _ =
         crate::mcp_inventory::tool_catalog::begin_credential_change(&default_support_dir(), false);
+    let _ = crate::agent_status::account_reads_connection_changed(false);
     reset_local_account_files_locked(Some(identity_reservation))?;
     let _ = KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT).delete();
     let _ = KeychainSecretStore::new(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT).delete();
@@ -1000,6 +1003,7 @@ fn install_staged_account_switch(
     // the first stop gets no permit and cannot POST.
     let _ =
         crate::mcp_inventory::tool_catalog::end_credential_change(&default_support_dir(), false);
+    let _ = crate::agent_status::account_reads_connection_changed(false);
     if relay_credentials_persisted {
         request_snapshot_sync_after_device_registration(daemon);
     }
@@ -2026,6 +2030,8 @@ pub(in crate::control) fn auth_reset(
             forget_installation,
         )
         .or_state_poisoned()?;
+        // An "off" is kept until the old credentials are gone, also on forget.
+        crate::agent_status::account_reads_connection_changed(false).or_state_poisoned()?;
         let _windows = crate::context_composition::window_credential_change(true);
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
@@ -2064,6 +2070,8 @@ pub(in crate::control) fn auth_reset(
             forget_installation,
         )
         .or_state_poisoned()?;
+        crate::agent_status::account_reads_connection_changed(forget_installation)
+            .or_state_poisoned()?;
         daemon.reset_account_for_authorized_client()?
     };
     reset.local_only = local_only;

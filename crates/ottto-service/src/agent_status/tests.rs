@@ -1,6 +1,8 @@
 use super::*;
 
 #[cfg(unix)]
+mod account_reads;
+#[cfg(unix)]
 mod claude_collection_oracle_tests;
 #[cfg(unix)]
 mod claude_default_slot_binding;
@@ -4580,7 +4582,7 @@ fn codex_probe_never_forces_a_refresh_on_any_home() {
         (&live, CodexHomeTrust::Managed),
         (&lapsed, CodexHomeTrust::ProviderDefault),
     ] {
-        call_codex_app_server_rate_limits_for_home(home, trust, &|_, _, _| false)
+        call_codex_app_server_rate_limits_for_home(home, trust, &|_, _, _| false, &|| true)
             .expect("rate limits");
     }
     let read = || {
@@ -4594,6 +4596,7 @@ fn codex_probe_never_forces_a_refresh_on_any_home() {
                     &lapsed,
                     CodexHomeTrust::Managed,
                     |_, _| true,
+                    &|| true,
                 )
                 .expect("admitted")
             },
@@ -4700,6 +4703,7 @@ fn codex_probe_passes_the_binary_s_own_bundled_model_list() {
             &home,
             CodexHomeTrust::Managed,
             &|_, _, _| false,
+            &|| true,
         );
         let log = std::fs::read_to_string(bin.join("argv.log")).expect("argv log");
         let argv: Vec<String> = serde_json::from_str(log.lines().last().unwrap()).unwrap();
@@ -4888,6 +4892,7 @@ fn codex_probe_child_ends_by_drain_then_kill() {
                     &home,
                     CodexHomeTrust::Managed,
                     &|_, _, _| false,
+                    &|| true,
                 )
             },
         );
@@ -4955,6 +4960,7 @@ fn codex_cloud_page_never_runs_beside_a_read_of_its_home() {
                 &probe_home,
                 CodexHomeTrust::Managed,
                 |_, _| true,
+                &|| true,
             )
         });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -5039,7 +5045,8 @@ fn codex_probe_confirms_no_identity_when_the_login_switches_during_the_read() {
             std::fs::write(dir.join("switch"), b"").expect("switch");
         }
         let probe =
-            collect_codex_app_server_usage_for_home(&home, CodexHomeTrust::Managed).expect("read");
+            collect_codex_app_server_usage_for_home(&home, CodexHomeTrust::Managed, &|| true)
+                .expect("read");
         assert_eq!(probe.identity.is_some(), !switch, "switched {switch}");
         assert_eq!(
             codex_credit_grants::home_binding(&home).is_some(),
@@ -5186,7 +5193,12 @@ fn run_codex_probe_failure_fake(mode: &str) -> Result<CodexAppServerObservation,
         .expect("fake codex mode");
     let _commands =
         EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", dir.as_os_str().to_os_string());
-    call_codex_app_server_rate_limits_for_home(&home, CodexHomeTrust::Managed, &|_, _, _| false)
+    call_codex_app_server_rate_limits_for_home(
+        &home,
+        CodexHomeTrust::Managed,
+        &|_, _, _| false,
+        &|| true,
+    )
 }
 
 fn assert_no_provider_text(message: &str) {
@@ -9598,6 +9610,15 @@ fn claude_desktop_copied_sessions_no_reading_can_name_take_no_place() {
     let all = named(1);
     assert_eq!(all.len(), 65);
     assert_eq!(all.last(), Some(&at("copied", 200)));
+    assert_eq!(take_plan_readings_left_out(), (0, 0));
+    // One more is left out and counted, for its account and for its workspace.
+    write(code, 1, 11, "one-more", 210);
+    write(code, 2, 12, "one-more", 100);
+    let all = named(1);
+    assert_eq!(all.len(), 65);
+    assert!(!all.contains(&at("copied", 200)));
+    assert_eq!(take_plan_readings_left_out(), (2, 2));
+    assert_eq!(take_plan_readings_left_out(), (0, 0));
 
     std::fs::remove_dir_all(root.join(code)).expect("clear sessions");
     std::fs::remove_dir_all(root.join(agent_mode)).expect("clear sessions");
@@ -14094,6 +14115,35 @@ fn pi_keeps_the_readings_with_an_identity_above_the_limit() {
             ["key"],
             "{place}"
         );
+        // The pass logs how many it left out, and how many had an account.
+        assert_eq!(take_plan_readings_left_out(), (6, 0), "{place}");
+        // The models a second time add no other reading to the count.
+        let details = &mut snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details;
+        details.extend(details.clone());
+        pi::append_pi_route_plan_observations(&mut snapshot);
+        assert_eq!(take_plan_readings_left_out(), (6, 0), "{place}");
+        let details = &mut snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details;
+        details.truncate(25);
+        for (n, detail) in snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details
+            .iter_mut()
+            .enumerate()
+        {
+            detail.account_identifier_hash = Some(format!("account-{n}"));
+        }
+        pi::append_pi_route_plan_observations(&mut snapshot);
+        assert_eq!(take_plan_readings_left_out(), (6, 6), "{place}");
     }
 }
 

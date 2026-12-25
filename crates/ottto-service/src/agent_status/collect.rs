@@ -2,6 +2,7 @@
 //! Called through the agent-status facade by source collectors.
 //! Owns collection plumbing and the existing process capture helpers.
 
+use crate::agent_status::account_reads::withhold_collection_limits;
 use crate::agent_status::append_codex_credential_read_failed_diagnostic;
 use crate::agent_status::codex_workspace_target_evidence_from_id_token;
 use crate::agent_status::collect_claude_status_snapshots;
@@ -58,7 +59,7 @@ pub(crate) fn collect_agent_status_collection_reusing(
     expires_at: String,
     desktop_metadata: &mut ClaudeDesktopMetadataCache,
 ) -> AgentStatusCollection {
-    match source {
+    let mut collection = match source {
         SourceKind::Codex => collect_codex_status_snapshots(captured_at, expires_at),
         SourceKind::ClaudeCode => {
             collect_claude_status_snapshots(captured_at, expires_at, desktop_metadata)
@@ -66,7 +67,29 @@ pub(crate) fn collect_agent_status_collection_reusing(
         SourceKind::Pi => {
             single_agent_status_collection(collect_pi_status(captured_at, expires_at))
         }
-    }
+    };
+    // An earlier provider reading can come back as a stale row.
+    withhold_collection_limits(&mut collection);
+    collection
+}
+
+thread_local! {
+    /// Plan readings a limit left out of the status collected on this thread:
+    /// how many, and how many of those name an account.
+    static PLAN_READINGS_LEFT_OUT: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+pub(super) fn note_plan_readings_left_out(count: usize, with_account: usize) {
+    PLAN_READINGS_LEFT_OUT.with(|left_out| {
+        let (all, named) = left_out.get();
+        left_out.set((all + count, named + with_account));
+    });
+}
+
+/// The counts since the last call, for the status pass's log line.
+pub(crate) fn take_plan_readings_left_out() -> (usize, usize) {
+    PLAN_READINGS_LEFT_OUT.with(std::cell::Cell::take)
 }
 
 pub(super) fn single_agent_status_collection(

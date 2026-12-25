@@ -53,11 +53,25 @@ use crate::agent_status::CODEX_APP_SERVER_RUNS;
 #[cfg(test)]
 use crate::agent_status::CODEX_APP_SERVER_TEST_TIMEOUTS;
 use crate::agent_status::CODEX_APP_SERVER_TIMEOUT;
+use crate::agent_status::{account_read_held, AccountRead};
 use crate::agent_status::{CODEX_LOGIN_REJECTED_FAILURE_PREFIX, CODEX_NO_ACCOUNT_FAILURE_PREFIX};
+use crate::snapshots::SnapshotSource;
+
+/// The account reads setting changed before the read started, or an older
+/// Codex cannot answer without the reset credits. Never saved as a failure.
+pub(in crate::agent_status) const CODEX_READ_HELD: &str =
+    "Codex account reads are held on this Mac.";
+
+/// The reset-credit details are never part of finishing a sign-in, the one
+/// read that may run while the setting holds the others.
+fn details_held() -> bool {
+    account_read_held(SnapshotSource::Codex, AccountRead::ByHand).is_some()
+}
 
 pub(in crate::agent_status) fn collect_codex_app_server_usage_for_home(
     codex_home: &Path,
     home_trust: CodexHomeTrust,
+    may_start: &dyn Fn() -> bool,
 ) -> Result<CodexUsageProbe, String> {
     let now = current_unix_seconds();
     let needs_details =
@@ -68,27 +82,34 @@ pub(in crate::agent_status) fn collect_codex_app_server_usage_for_home(
                 })
                 .map(|identity| codex_credit_binding(&identity));
             codex_credit_grants::routine_read_needs_details(binding.as_deref(), rate_limits, now)
+                && !details_held()
         };
     let started = Instant::now();
-    let observation =
-        match call_codex_app_server_rate_limits_for_home(codex_home, home_trust, &needs_details) {
-            Ok(observation) => observation,
-            Err(message) => {
-                eprintln!(
-                    "{}",
-                    codex_probe_failure_log_line(
-                        &message,
-                        codex_home,
-                        started.elapsed(),
-                        current_unix_seconds(),
-                    )
-                );
-                // No reading at all: the detail back-off still applies to the
-                // account last validated at this home.
-                codex_credit_grants::record_session_failure(codex_home, now);
-                return Err(message);
-            }
-        };
+    let observation = match call_codex_app_server_rate_limits_for_home(
+        codex_home,
+        home_trust,
+        &needs_details,
+        may_start,
+    ) {
+        Ok(observation) => observation,
+        // Not a failed read: none was made, or it stopped short.
+        Err(message) if message == CODEX_READ_HELD => return Err(message),
+        Err(message) => {
+            eprintln!(
+                "{}",
+                codex_probe_failure_log_line(
+                    &message,
+                    codex_home,
+                    started.elapsed(),
+                    current_unix_seconds(),
+                )
+            );
+            // No reading at all: the detail back-off still applies to the
+            // account last validated at this home.
+            codex_credit_grants::record_session_failure(codex_home, now);
+            return Err(message);
+        }
+    };
     let probe = codex_usage_probe_from_app_server_observation(observation);
     if let Some(identity) = probe.identity.as_ref() {
         codex_credit_grants::remember_home_binding(codex_home, &codex_credit_binding(identity));
@@ -480,6 +501,7 @@ pub(in crate::agent_status) fn call_codex_app_server_rate_limits_for_home(
     codex_home: &Path,
     home_trust: CodexHomeTrust,
     needs_details: CodexNeedsDetails<'_>,
+    may_start: &dyn Fn() -> bool,
 ) -> Result<CodexAppServerObservation, String> {
     use crate::provider_calls::{CallKind, CallResult, Provider, ProviderCall, Trigger};
     // The credential before the session, read once: the account for the call
@@ -502,6 +524,7 @@ pub(in crate::agent_status) fn call_codex_app_server_rate_limits_for_home(
         home_trust,
         named_before.as_deref(),
         needs_details,
+        may_start,
         &mut run,
     );
     if run.spawned {
@@ -552,6 +575,7 @@ pub(in crate::agent_status) fn run_codex_app_server_rate_limits_for_home(
     home_trust: CodexHomeTrust,
     named_before: Option<&str>,
     needs_details: CodexNeedsDetails<'_>,
+    may_start: &dyn Fn() -> bool,
     run: &mut CodexAppServerRun,
 ) -> Result<CodexAppServerObservation, String> {
     #[cfg(test)]
@@ -596,6 +620,10 @@ pub(in crate::agent_status) fn run_codex_app_server_rate_limits_for_home(
     }
     // Its own process group, so the end reaches the native child too.
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // The credential and the model list above could wait on a lock.
+    if !may_start() {
+        return Err(CODEX_READ_HELD.to_string());
+    }
     let mut child = crate::cloud_sessions::CodexChild::new(
         crate::local_resource_diagnostics::cli_children::spawn(&mut command)
             .map_err(|_| "Codex app-server could not be started.".to_string())?,
@@ -788,6 +816,12 @@ pub(in crate::agent_status) fn run_codex_app_server_rate_limits_for_home(
                 send_details = true;
             }
         }
+        if send_details && details_held() {
+            break match rate_limits_result {
+                Some(_) => Ok(true),
+                None => Err(CODEX_READ_HELD.to_string()),
+            };
+        }
         if send_details {
             detail_requested = true;
             let now = Instant::now();
@@ -927,6 +961,7 @@ pub(in crate::agent_status) fn call_codex_app_server_rate_limits() -> Result<Val
         &default_codex_home(),
         CodexHomeTrust::ProviderDefault,
         &|_, _, _| false,
+        &|| true,
     )
     .map(|observation| observation.rate_limits)
 }

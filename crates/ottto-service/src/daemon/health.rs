@@ -543,6 +543,7 @@ pub(crate) fn refresh_canonical_local_health_with_started_at(
         sources,
         blockers,
         evidence,
+        local_account_reads_enabled: None,
     });
 }
 
@@ -700,6 +701,7 @@ pub(crate) fn runtime_heartbeat_for_status(
         session_id: runtime.session_id.clone(),
         health_projection_revision: projection_revision,
         capabilities: local_health_capabilities(status),
+        local_account_reads_enabled: None,
     }
 }
 

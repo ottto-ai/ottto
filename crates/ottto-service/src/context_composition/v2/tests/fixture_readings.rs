@@ -1,6 +1,15 @@
 //! The parity fixtures' one-read results, frozen as JSON values.
 use super::*;
 
+/// The records with a time of the fixtures' date: a result without one names
+/// nothing.
+pub(super) fn dated(mut records: Vec<Value>) -> Vec<Value> {
+    for record in &mut records {
+        record["timestamp"] = json!(ts(fallback_date(), 1));
+    }
+    records
+}
+
 /// The Codex fixtures the parity tests read, by file name.
 pub(super) fn codex_parity_fixtures() -> Vec<(&'static str, Vec<Value>)> {
     vec![
@@ -208,8 +217,9 @@ fn fixture_readings_match_frozen_values() {
         );
     }
     // sess_b in two pieces, cut just before its compaction record.
-    let cut = body(&sess_b()[..6]).len() as u64;
-    let compaction = body(&sess_b()[6..7]);
+    let sess_b = dated(sess_b());
+    let cut = body(&sess_b[..6]).len() as u64;
+    let compaction = body(&sess_b[6..7]);
     assert!(fs::read(refs[1]).unwrap()[cut as usize..].starts_with(compaction.as_bytes()));
     let continued = read_through_stored_json(Source::Claude, refs[1], cut);
     assert_frozen("sess_b continued", &continued, SESS_B);

@@ -55,7 +55,7 @@ use super::checkpoint::{
 use super::file::{new_parse_state_before, LineStats, Source};
 use super::health::{HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
 use super::scope::{linked_worktrees, resolved_missing, GitScopeResolver, ScopeResolver};
-use super::upload::{self, UploadTarget, Uploader};
+use super::upload::{self, DailyNames, UploadTarget, Uploader, DAILY_WAITED};
 use super::window_upload::{self, Gate};
 use super::{
     KEEP_DAYS, MIN_UPTIME, PERIOD_DAYS, REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP,
@@ -887,7 +887,7 @@ pub(super) fn run_for_device(
             .ok();
         let marker = org_disabled_marker_path(support_dir, snapshot_source);
         let fetched = match relay_token.as_deref() {
-            Some(token) => client_uploader::fetch_hint(&dir, clock, || {
+            Some(token) => client_uploader::fetch_hint(&dir, clock, snapshot_source, || {
                 crate::snapshot_sync::small_source_upload(snapshot_source, || {
                     client.get_activity_hint(token)
                 })
@@ -904,6 +904,8 @@ pub(super) fn run_for_device(
             let mut stats = SourceStats::default();
             if let Some(hint) = fetched {
                 Gate::disable(&run, source, &hint.server_time, &mut stats);
+            } else if saved_harvest_setting(&marker, &destination).is_none() {
+                stats.count(DAILY_WAITED, 1);
             }
             clock.finish_source(&mut stats);
             eprintln!("{}", stats.session_days(source));
@@ -914,12 +916,15 @@ pub(super) fn run_for_device(
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
+        let daily_names = DailyNames::answered(fetched.as_ref());
+        let no_target = relay_token.is_none();
         let mut uploader = relay_token.map(|token| ClientUploader {
             clock,
             state_dir: &dir,
             support_dir,
             source: snapshot_source,
             first: Some(fetched),
+            daily_names,
             device: Some(&device),
             client: &client,
             relay_token: token,
@@ -941,6 +946,9 @@ pub(super) fn run_for_device(
         let mut stats = run_source(&mut run, source, &roots, target, cutoff);
         (stats.server_names_ambiguous, stats.names_refused) =
             crate::composition_kinds::names::take_refused();
+        if no_target {
+            stats.count(DAILY_WAITED, 1);
+        }
         // A pass that could not upload at all still says which start it had.
         stats.upload_start = start;
         clock.finish_source(&mut stats);
@@ -1202,7 +1210,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
     crate::local_resource_diagnostics::start_tokens::report_composition_meter(&at, source.label());
     eprintln!("{}", stats.session_days(source));
     eprintln!(
-        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_lookups_skipped={} names_refused={} server_names_ambiguous={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={} {}",
+        "context_composition_v2_metrics at={at} source={} bytes_new={} bytes_repair={} bytes_head={} bytes_failed={} files_read={} files_failed={} quarantined={} new_files={} dormant_found={} install_forward_only={} verdict_deferred={} lines={} prefix_skipped={} classifier_skipped={} bad_lines={} unanswered_calls={} dropped_items={} unnamed_files={} name_paths_checked={} name_lookups_skipped={} names_refused={} server_names_ambiguous={} web_search_in_call={} replay_suspect_requests={} replay_suspect_reread={} scan_errors={} repair_waiting={} repair_waiting_bytes={} cold_compacted={} cold_restarted={} bad_state={} agent_resets={} scopes_quarantined={} files_quarantined={} checkpoint_restarts={} pins_rebuilt={} moved={} switched={} archived={} archived_unpinned={} duplicates={} unscoped={} scopes_committed={} scopes_failed={} uploaded={} upload_unchanged={} upload_failed={} upload_dropped_non_v2={} upload_dropped_unsafe={} upload_payload_bytes={} upload_rows_written={} files_checked={} full_read_waiting_files={} full_read_backlog_bytes={} bytes_read={} cut={} cpu_ms={} wall_ms={} peak_accounted_bytes={} state_bytes={} {}",
         source.label(),
         stats.bytes_new,
         stats.bytes_repair,
@@ -1222,6 +1230,7 @@ fn print_metrics(source: Source, stats: &SourceStats, now: OffsetDateTime) {
         lines.unanswered_calls,
         lines.dropped_items,
         lines.unnamed_files,
+        stats.name_paths_checked,
         stats.name_lookups_skipped,
         stats.names_refused,
         stats.server_names_ambiguous,
@@ -1580,8 +1589,11 @@ pub(super) struct SourceStats {
     /// reported written for them.
     pub(super) upload_payload_bytes: u64,
     pub(super) upload_rows_written: u64,
-    /// File-name lookups not made because the scan's folder cache was full
-    /// (those files keep their basename).
+    /// File paths looked up on disk for their repository (a path met again
+    /// is not, while the cache holds it).
+    pub(super) name_paths_checked: u64,
+    /// Lookups of a file's checkout not made because the scan was at its
+    /// limit of checkouts (such a file keeps at most its bare name, for good).
     pub(super) name_lookups_skipped: u64,
     /// Tool, server, agent and skill names and instruction file paths the
     /// name rules refused in this pass, once per use: each went unsent. Counted only. Those of a server

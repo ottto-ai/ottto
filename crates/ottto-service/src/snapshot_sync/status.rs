@@ -7,6 +7,7 @@ use super::collector_version;
 use super::current_rfc3339;
 use super::current_unix_seconds;
 use super::lane::enabled_snapshot_sources;
+use super::lane::heartbeat_source;
 use super::lane::snapshot_api_base_url;
 use super::lane::snapshot_machine_id;
 use super::load_backfill_state;
@@ -694,6 +695,7 @@ pub(crate) fn backend_agent_status_rows(
     snapshots
         .iter()
         .cloned()
+        .map(crate::agent_status::withheld_limits_filter())
         .map(AgentStatusSnapshot::redacted_for_backend)
         .filter(|snapshot| !snapshot.is_unproved_claude_degraded_identity())
         .collect()
@@ -974,17 +976,20 @@ pub(super) struct TerminalReceiptPolicy {
     pub(super) census_residue_status_admitted: bool,
 }
 
-/// `catalog`: where the MCP tool-name catalog also sees this hint (the
-/// terminal receipt's fetch), so a closed gate it shows ends consent.
+/// `catalog`: the support dir whose MCP tool-name catalog also sees this hint
+/// (the terminal receipt's fetch), so a closed gate it shows ends consent.
 pub(super) fn current_terminal_receipt_policy(
     client: &SnapshotApiClient,
     relay_token: &str,
     source: SnapshotSource,
-    catalog: Option<(&Path, &LocalDeviceBinding)>,
+    device: &LocalDeviceBinding,
+    catalog: Option<&Path>,
 ) -> Result<TerminalReceiptPolicy> {
     let issued_at = std::time::SystemTime::now();
+    let requested_at = std::time::Instant::now();
     let activity_hint = small_source_upload(source, || client.get_activity_hint(relay_token))?;
-    if let Some((support_dir, device)) = catalog {
+    client.note_account_reads(&device.device_id, requested_at, &activity_hint);
+    if let Some(support_dir) = catalog {
         crate::mcp_inventory::tool_catalog::observe_hint(
             support_dir,
             source,
@@ -1004,8 +1009,12 @@ pub(super) fn current_receipt_window_days(
     client: &SnapshotApiClient,
     relay_token: &str,
     source: SnapshotSource,
+    device: &LocalDeviceBinding,
 ) -> Result<u64> {
-    Ok(current_terminal_receipt_policy(client, relay_token, source, None)?.receipt_window_days)
+    Ok(
+        current_terminal_receipt_policy(client, relay_token, source, device, None)?
+            .receipt_window_days,
+    )
 }
 
 pub(super) fn refresh_terminal_manifest(
@@ -1053,7 +1062,7 @@ pub(super) fn report_status_with_fresh_relay_token(
     let TerminalReceiptPolicy {
         receipt_window_days,
         census_residue_status_admitted,
-    } = current_terminal_receipt_policy(client, &relay_token, source, Some((support_dir, device)))?;
+    } = current_terminal_receipt_policy(client, &relay_token, source, device, Some(support_dir))?;
     let destination_namespace = snapshot_upload_destination_namespace(device, device_secret);
     status.counts.backfill_window_days = receipt_window_days;
     if receipt_window_days == 0 {
@@ -1270,7 +1279,7 @@ pub(super) fn report_checkin_status_with_fresh_relay_token(
     scan_started_at: Option<&str>,
 ) -> Result<()> {
     let relay_token = client.issue_relay_token(device, device_secret, source)?;
-    let receipt_window_days = current_receipt_window_days(client, &relay_token, source)?;
+    let receipt_window_days = current_receipt_window_days(client, &relay_token, source, device)?;
     let destination_namespace = snapshot_upload_destination_namespace(device, device_secret);
     report_checkin_status(
         client,
@@ -1298,6 +1307,7 @@ pub fn spawn_collector_checkin_heartbeat() -> Result<()> {
     std::thread::Builder::new()
         .name("ottto-collector-checkin".to_string())
         .spawn(move || {
+            ask_account_reads_setting_if_unanswered();
             std::thread::sleep(phase_offset);
             loop {
                 if let Err(error) = collector_checkin_once() {
@@ -1312,6 +1322,49 @@ pub fn spawn_collector_checkin_heartbeat() -> Result<()> {
     Ok(())
 }
 
+/// One settings request that reports nothing, for the account reads setting.
+pub(super) fn ask_account_reads_setting(
+    client: &SnapshotApiClient,
+    device: &LocalDeviceBinding,
+    device_secret: &str,
+) -> Result<()> {
+    let source =
+        heartbeat_source(device).ok_or_else(|| anyhow!("registered device has no sources"))?;
+    let relay_token = client.issue_relay_token(device, device_secret, source)?;
+    let requested_at = std::time::Instant::now();
+    let hint = client.get_activity_hint(&relay_token)?;
+    client.note_account_reads(&device.device_id, requested_at, &hint);
+    Ok(())
+}
+
+/// A new connection, or a start without a remembered answer, asks at once; a
+/// failure waits for the next check-in.
+fn ask_account_reads_setting_if_unanswered() {
+    if crate::agent_status::account_reads_unanswered() {
+        eprintln!("account reads: waiting for the first answer");
+        let asked = load_snapshot_device_credentials().and_then(|(device, device_secret)| {
+            let client = SnapshotApiClient::new(snapshot_api_base_url()?);
+            ask_account_reads_setting(&client, &device, &device_secret)
+        });
+        if let Err(error) = asked {
+            eprintln!("account reads: no answer yet ({})", safe_error(&error));
+        }
+    }
+}
+
+/// A connection just made or changed: asks at once, whatever sync is running.
+pub(super) fn spawn_account_reads_question() {
+    if !crate::agent_status::account_reads_unanswered() {
+        return;
+    }
+    if let Err(error) = std::thread::Builder::new()
+        .name("ottto-account-reads".to_string())
+        .spawn(ask_account_reads_setting_if_unanswered)
+    {
+        eprintln!("account reads: not asked yet ({error})");
+    }
+}
+
 pub(super) fn collector_checkin_once() -> Result<()> {
     let _stage = StageWindow::begin("unknown", "offpass_collector_checkin");
     let (device, device_secret) = load_snapshot_device_credentials()?;
@@ -1319,10 +1372,12 @@ pub(super) fn collector_checkin_once() -> Result<()> {
         return Err(anyhow!("machine identity is missing"));
     };
     let enabled_sources = enabled_snapshot_sources(&device);
+    let client = SnapshotApiClient::new(snapshot_api_base_url()?);
     if enabled_sources.is_empty() {
+        // No check-in for a paused app, but a refresh by hand still reads.
+        let _ = ask_account_reads_setting(&client, &device, &device_secret);
         return Err(anyhow!("registered device has no enabled sources"));
     }
-    let client = SnapshotApiClient::new(snapshot_api_base_url()?);
     let mut failed_sources = Vec::new();
     for source in enabled_sources {
         if report_checkin_status_with_fresh_relay_token(

@@ -1455,7 +1455,9 @@ pub(crate) fn item_bytes(item: &SnapshotItem) -> usize {
     // Keep the identity admission budget stable across the revision-envelope
     // cutover. Reclaiming these 134 bytes here would retag boundary rows even
     // though this change only removes transport fields.
-    .map_or(usize::MAX, |bytes| bytes.len().saturating_add(134))
+    .map_or(usize::MAX, |bytes| {
+        bytes.len().saturating_add(134 + item.bytes_left_out())
+    })
 }
 
 // --- Canonical hash leaf (`session_identity_leaf:v3`) ------------------------

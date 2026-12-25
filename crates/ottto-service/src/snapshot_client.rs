@@ -836,10 +836,21 @@ pub struct ActivityHintResponse {
     pub(crate) session_days_token_types_ok: u64,
     #[serde(skip)]
     pub(crate) window_labels_on_since: Option<String>,
+    /// The first Julian day whose names may go in the daily context.
+    #[serde(skip)]
+    pub(crate) names_first_day: Option<i32>,
     #[serde(skip)]
     pub agent_memory_inventory_folders: bool,
     #[serde(skip)]
     pub codex_footprint_login_enabled: bool,
+    /// Whether this Mac may ask providers about the account; `None` when the
+    /// server does not state it (see `agent_status::account_reads`).
+    #[serde(skip)]
+    pub(crate) account_reads_enabled: Option<bool>,
+    /// Only exact `local_account_reads.v1` lets a health report say whether
+    /// account reads run here; a server without it refuses the field.
+    #[serde(skip)]
+    pub(crate) account_reads_report_accepted: bool,
     /// Only an explicit `true` adds each folder's auto-compact settings.
     #[serde(skip)]
     pub agent_memory_inventory_auto_compact: bool,
@@ -4618,7 +4629,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_file_reads_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
+crate::heap_layout_bound::fields!(ActivityHintResponse; claude_otel_only_sessions_contract, claude_otel_only_pairing_floor, claude_otel_only_pairing_ceiling, source, server_time, last_data_at, record_count_15m, record_count_24h, local_usage_reconciliation_enabled, backfill_window_days, session_titles_enabled, workspace_labels_enabled, workspace_labels_explicit, account_reads_enabled, account_reads_report_accepted, session_artifacts_enabled, mcp_inventory_harvest_enabled, context_footprint_harvest_enabled, context_composition_details_contract, session_days, window_labels_on_since, names_first_day, names_withheld_contract, codex_skill_list_contract, agent_memory_inventory_contract, agent_memory_inventory_auto_compact, scheduled_task_inventory_contract, session_attribution_enabled, session_attribution_labels_enabled, session_attribution_scheduler_labels, host_dispatch_supported, entrypoint_inherited_supported, session_attribution_hmac_key, session_attribution_hmac_key_version, session_cache_observations_contract, cache_full_replacement_contract, max_snapshot_item_bytes, snapshot_head_cas_enabled, census_residue_status_contract, codex_cloud_tasks_enabled, codex_cloud_tasks_contract, recommended_scan_after, mcp_tool_catalog_contract, mcp_tool_catalog_epoch, mcp_tool_catalog_consent_since; inline session_days_skills_cache_ok, session_days_file_reads_ok, session_days_token_types_ok, config_root_enabled, agent_memory_inventory_folders, codex_footprint_login_enabled);
 
 impl crate::heap_layout_bound::HeapLayoutBound for SnapshotApiClient {
     fn heap_bound(&self, c: &mut crate::heap_layout_bound::Counter) -> Option<()> {

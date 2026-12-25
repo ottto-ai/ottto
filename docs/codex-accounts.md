@@ -271,6 +271,9 @@ switch. A client sets it with `codex_account_set_quota_refresh_consent`
 (`schema_version`, `consent`) at protocol version 27; older daemons reject that
 command.
 
+Pausing Codex stops its automatic limit reads. **Refresh limits** still reads
+while Codex is paused.
+
 ## The account reads setting
 
 The Ottto account can carry a setting that says whether Ottto may ask Anthropic

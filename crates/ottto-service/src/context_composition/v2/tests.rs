@@ -82,16 +82,15 @@ struct Reading {
     contributions: BTreeMap<u32, Contribution>,
     /// Per file id: Claude records dated before this are copied history.
     copied_before: BTreeMap<u32, i64>,
-    /// File names resolved against this folder as a run does; paths as
-    /// written when `None`.
-    workspace: Option<PathBuf>,
+    /// File names looked up on disk as a run does, else paths as written.
+    look_up_names: bool,
 }
 
 impl Reading {
-    /// File names as a run in `workspace` (a folder scope) keeps them.
-    fn in_workspace(workspace: &Path) -> Self {
+    /// File names as a run in a folder without a repository keeps them.
+    fn looking_up_names() -> Self {
         Self {
-            workspace: Some(workspace.to_path_buf()),
+            look_up_names: true,
             ..Self::default()
         }
     }
@@ -135,13 +134,12 @@ impl Reading {
                 copied_before,
                 fallback_day: day_of(fallback_date()),
                 stats: &mut self.stats,
-                names: match &self.workspace {
-                    Some(workspace) => Names::Resolve {
+                names: match self.look_up_names {
+                    true => Names::Resolve {
                         cache: &mut cache,
-                        workspace,
                         repository_hash: None,
                     },
-                    None => Names::Raw,
+                    false => Names::Raw,
                 },
                 replay: match source {
                     Source::Claude => ReplayWatch::before(&File::open(path).unwrap(), offset).0,
@@ -279,7 +277,7 @@ fn claude_fixture_paths(dir: &Path) -> Vec<PathBuf> {
         .into_iter()
         .map(|(name, records)| {
             let path = dir.join(format!("{name}.jsonl"));
-            write_records(&path, &records);
+            write_records(&path, &fixture_readings::dated(records));
             path
         })
         .collect()
@@ -1402,7 +1400,7 @@ fn rewritten_files_are_read_again_within_the_budget() {
     let cwd = env.cwd();
     let path = env.root.join("p/s.jsonl");
     let mut records = claude_turn(&cwd, day, 1);
-    records.extend(claude_read_turn(&cwd, day, 2, "/w/src/a.rs"));
+    records.extend(claude_read_turn(&cwd, day, 2, &env.file("src/a.rs")));
     write_records(&path, &records);
     let mut capture = Capture::default();
     env.run(Source::Claude, now, Some(&mut capture));
@@ -1410,7 +1408,7 @@ fn rewritten_files_are_read_again_within_the_budget() {
     // Different bytes, a new inode (via rename), other files and tools.
     let replacement = env.root.join("p/s.tmp");
     let mut records = claude_turn(&cwd, day, 7);
-    records.extend(claude_read_turn(&cwd, day, 8, "/w/src/b.rs"));
+    records.extend(claude_read_turn(&cwd, day, 8, &env.file("src/b.rs")));
     write_records(&replacement, &records);
     fs::rename(&replacement, &path).unwrap();
     // Over budget: waits, counted, nothing read.
@@ -1425,7 +1423,7 @@ fn rewritten_files_are_read_again_within_the_budget() {
     // Within budget the next day: replaced, not added.
     let stats = env.run(Source::Claude, now + time::Duration::days(2), None);
     assert_eq!(stats.bytes_repair, fs::metadata(&path).unwrap().len());
-    let mut whole = Reading::in_workspace(&env.workspace);
+    let mut whole = Reading::looking_up_names();
     whole.read(Source::Claude, &path, 1, &[]);
     assert_same_totals(&env.scope(Source::Claude).agg, &whole.agg);
 
@@ -1438,7 +1436,7 @@ fn rewritten_files_are_read_again_within_the_budget() {
         Some(&mut capture),
     );
     assert_eq!(stats.bytes_repair, fs::metadata(&path).unwrap().len());
-    let mut whole = Reading::in_workspace(&env.workspace);
+    let mut whole = Reading::looking_up_names();
     whole.read(Source::Claude, &path, 1, &[]);
     assert_same_totals(&env.scope(Source::Claude).agg, &whole.agg);
     let last = capture.payloads.last().unwrap();
@@ -1884,7 +1882,7 @@ fn changed_days_upload() {
 
 #[test]
 fn scope_key_is_stable_across_worktrees() {
-    let base = scratch("composition-v2-worktrees");
+    let base = scratch("composition-v2-worktrees").canonicalize().unwrap();
     let git = |dir: &Path, args: &[&str]| {
         let status = std::process::Command::new("git")
             .arg("-C")
@@ -1964,6 +1962,8 @@ fn scope_key_is_stable_across_worktrees() {
         &claude_turn(&worktree.to_string_lossy(), now.date(), 1),
     );
     let in_worktree = |name: &str| worktree.join(name).to_string_lossy().into_owned();
+    fs::create_dir_all(worktree.join("src")).unwrap();
+    fs::write(worktree.join("src/w.rs"), "x").unwrap();
     append_records(
         &path,
         &claude_read_turn(
@@ -2007,7 +2007,7 @@ fn scope_key_is_stable_across_worktrees() {
     );
     // Names resolve when the line is read: a file read while its worktree
     // existed keeps its repo-relative name; one read after it was removed
-    // keeps its basename. State never holds the absolute path.
+    // has none. State never holds the absolute path.
     let scope = load_scope(
         &scope_path(&state, Source::Claude, &main_scope),
         Source::Claude,
@@ -2016,7 +2016,7 @@ fn scope_key_is_stable_across_worktrees() {
     .unwrap()
     .unwrap();
     let names: BTreeSet<&str> = scope.agg.all_files.keys().map(|key| &*key.path).collect();
-    assert_eq!(names, BTreeSet::from(["src/w.rs", "x.rs"]));
+    assert_eq!(names, BTreeSet::from(["src/w.rs"]));
     let stored = serde_json::to_string(&super::aggregate::StoredAggregate::from_aggregate(
         &scope.agg,
     ))
@@ -2197,7 +2197,7 @@ fn top_files_count_the_sessions_that_read_them() {
     let now = base_now();
     let day = now.date();
     let cwd = env.cwd();
-    let file = format!("{cwd}/src/shared.rs");
+    let file = env.file("src/shared.rs");
     let session = |name: &str, reads: u32| -> Vec<Value> {
         (0..reads)
             .flat_map(|n| claude_read_turn(&cwd, day, 10 + n, &file))
@@ -2222,7 +2222,7 @@ fn top_files_count_the_sessions_that_read_them() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["relative_path_or_name"] == "src/shared.rs")
+        .find(|row| row["relative_path_or_name"] == "shared.rs")
         .cloned()
         .unwrap();
     assert_eq!(row["events"], 7);
@@ -2233,8 +2233,9 @@ fn top_files_count_the_sessions_that_read_them() {
     // One session alone: 1, however often it read the file.
     let env_one = Env::new("composition-v2-file-sessions-one");
     let cwd_one = env_one.cwd();
+    let file_one = env_one.file("src/shared.rs");
     let records: Vec<Value> = (0..5)
-        .flat_map(|n| claude_read_turn(&cwd_one, day, 10 + n, &format!("{cwd_one}/src/shared.rs")))
+        .flat_map(|n| claude_read_turn(&cwd_one, day, 10 + n, &file_one))
         .collect();
     write_records(&env_one.root.join("p/only.jsonl"), &records);
     let mut capture = Capture::default();
@@ -2266,7 +2267,7 @@ fn idle_checkpoints_go_cold_and_a_cold_rewrite_restarts_at_its_end() {
     let now = base_now();
     let day = now.date();
     let cwd = env.cwd();
-    let file = format!("{cwd}/src/shared.rs");
+    let file = env.file("src/shared.rs");
     let idle = env.root.join("p/idle.jsonl");
     let mut records = claude_turn(&cwd, day, 1);
     records.extend(claude_read_turn(&cwd, day, 2, &file));
@@ -2319,7 +2320,7 @@ fn idle_checkpoints_go_cold_and_a_cold_rewrite_restarts_at_its_end() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["relative_path_or_name"] == "src/shared.rs")
+        .find(|row| row["relative_path_or_name"] == "shared.rs")
         .cloned()
         .unwrap();
     assert_eq!(
@@ -2639,7 +2640,7 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
         )
     };
     for n in 4096..5000 {
-        state.open_call(format!("c{n:05}").into(), class(), false);
+        state.open_call(format!("c{n:05}").into(), class(), false, None);
     }
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
     assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));
@@ -2654,8 +2655,8 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
 fn codex_turn_end_closes_open_calls() {
     let dir = scratch("composition-v2-codex-turn-end");
     let path = dir.join("rollout.jsonl");
-    let call = json!({"type":"response_item","payload":{"type":"function_call","name":"probe","call_id":"c9","arguments":"{}"}});
-    let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c9","output":"LATE OUTPUT"}});
+    let call = json!({"timestamp":"2026-07-19T00:00:01Z","type":"response_item","payload":{"type":"function_call","name":"probe","call_id":"c9","arguments":"{}"}});
+    let output = json!({"timestamp":"2026-07-19T00:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c9","output":"LATE OUTPUT"}});
     for end in ["task_complete", "turn_aborted"] {
         let end = json!({"type":"event_msg","payload":{"type":end,"turn_id":"t1"}});
         let mut answered = codex_sess();
@@ -2801,6 +2802,9 @@ fn every_id_in_a_v2_upload_is_in_the_shared_fixture() {
         let env = Env::new(&format!("composition-v2-wire-ids-{}", source.label()));
         let cwd = env.cwd();
         let (claude, codex) = every_family(&cwd, now.date());
+        for name in ["README.md", "docs/b.md", "src/a.rs", "src/b.rs"] {
+            env.file(name);
+        }
         match source {
             Source::Claude => write_records(&env.root.join("p/s1.jsonl"), &claude),
             Source::Codex => write_records(
@@ -3116,7 +3120,7 @@ fn check_server_rules(payload: &Value) -> Result<(), String> {
     }
     for ((window, list), count) in per_period {
         let cap = if list == "parts" { 48 } else { 20 };
-        if count > cap || !["30d", "all"].contains(&window.as_str()) {
+        if count > cap || !["7d", "30d", "all"].contains(&window.as_str()) {
             return Err(format!("{list} in {window}: {count}"));
         }
     }
@@ -3393,6 +3397,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
 #[test]
 fn incremental_scope_totals_equal_full_recompute_after_appends() {
     let env = Env::new("composition-incremental-recompute");
+    let file = |n: usize| env.file(&format!("src/f{}.rs", n % 3));
     let now = base_now();
     let cwd = env.cwd();
     let paths: Vec<_> = (0..12)
@@ -3402,7 +3407,7 @@ fn incremental_scope_totals_equal_full_recompute_after_appends() {
         write_records(
             path,
             &as_session(
-                claude_read_turn(&cwd, now.date(), 1, &format!("{cwd}/src/f{}.rs", n % 3)),
+                claude_read_turn(&cwd, now.date(), 1, &file(n)),
                 &format!("session{n}"),
             ),
         );
@@ -3412,18 +3417,13 @@ fn incremental_scope_totals_equal_full_recompute_after_appends() {
         append_records(
             path,
             &as_session(
-                claude_read_turn(
-                    &cwd,
-                    now.date(),
-                    2,
-                    &format!("{cwd}/src/f{}.rs", (n + 1) % 3),
-                ),
+                claude_read_turn(&cwd, now.date(), 2, &file(n + 1)),
                 &format!("session{n}"),
             ),
         );
     }
     env.run(Source::Claude, now + time::Duration::days(1), None);
-    let mut full = Reading::in_workspace(&env.workspace);
+    let mut full = Reading::looking_up_names();
     for path in &paths {
         full.read(Source::Claude, path, 1, &[]);
     }
@@ -3488,7 +3488,7 @@ fn unknown_checkpoint_id_restarts_only_that_checkpoint_without_reading_history()
                 &env.cwd(),
                 now.date(),
                 2,
-                &format!("{}/src/lib.rs", env.cwd()),
+                &env.file("src/lib.rs"),
             ));
             write_records(path, &records);
         }
@@ -3632,7 +3632,7 @@ fn request_one_is_unmeasured_until_the_first_model_response_including_splits() {
 fn local_open_call_paths_never_appear_in_uploads() {
     let env = Env::new("composition-open-path-privacy");
     let now = base_now();
-    let secret_path = format!("{}/private-scratch/src/example.rs", env.cwd());
+    let secret_path = env.file("private-scratch/src/example.rs");
     let records = claude_read_turn(&env.cwd(), now.date(), 1, &secret_path);
     let path = env.root.join("p/s.jsonl");
     // Persist a call whose result has not arrived yet.
@@ -3880,10 +3880,8 @@ fn bad_scope_state_quarantines_and_resumes_forward_only() {
             assert_eq!(scope.files[key].offset, fs::metadata(path).unwrap().len());
         }
         assert_eq!(total_tokens(&scope.agg), 0);
-        assert_eq!(
-            capture.payloads.last().unwrap()["history_reset_at"],
-            super::super::measure::date_ymd((now + time::Duration::days(2)).date())
-        );
+        let restarted = (now + time::Duration::days(2)).date();
+        assert_eq!(scope.history_reset_at, Some(day_of(restarted)));
         let tail = claude_turn(&cwd, (now + time::Duration::days(4)).date(), 6);
         append_records(&a, &tail);
         let stats = env.run(
@@ -4596,7 +4594,7 @@ fn imported_prefix_and_forward_appends_match_one_read_even_with_stale_pins() {
         env.run(source, now, None).bytes_new,
         body(&turn(3)).len() as u64
     );
-    let mut full = Reading::in_workspace(&env.workspace);
+    let mut full = Reading::looking_up_names();
     full.read(source, &path, 1, &[]);
     assert_same_totals(&env.scope(source).agg, &full.agg);
     env.cleanup();
