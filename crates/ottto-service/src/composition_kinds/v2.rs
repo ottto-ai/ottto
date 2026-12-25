@@ -82,9 +82,14 @@ fn is_memory_file(path: &str) -> bool {
 }
 
 fn read_share(path: Option<&str>, default: Part, weight: u32) -> CallShare {
+    // Of `<folder>//<path>` only the path tells what was read.
+    let kind_of = |path: &str| match path.split_once("//") {
+        Some((folder, path)) if folder.starts_with('/') => read_part(path, default),
+        _ => read_part(path, default),
+    };
     CallShare {
         kind: Kind::FilesRead,
-        part: path.map_or(default, |path| read_part(path, default)),
+        part: path.map_or(default, kind_of),
         weight,
         file: path.map(Into::into),
         tool: None,

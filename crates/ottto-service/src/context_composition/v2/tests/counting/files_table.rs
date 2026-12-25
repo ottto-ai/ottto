@@ -4,6 +4,7 @@ use crate::composition_kinds::repository_hash;
 use crate::context_counter::FileRow;
 
 mod daily_list;
+mod from_a_root;
 
 const TEXT: &str = "forty characters of text make ten tokens";
 
@@ -82,6 +83,8 @@ fn lists(
     let workspace = root.join("repo");
     let hash = repository_hash(&workspace).unwrap();
     let mut agg = Aggregate::default();
+    let mut cache = GitRootCache::v2();
+    cache.home = Some(root.to_path_buf());
     let mut out = LineSink {
         replay: ReplayWatch::default(),
         replay_seed: None,
@@ -98,7 +101,7 @@ fn lists(
             generation: 1,
         },
         names: Names::Resolve {
-            cache: &mut GitRootCache::v2(),
+            cache: &mut cache,
             repository_hash: Some(&hash),
         },
         stats: &mut LineStats::default(),
