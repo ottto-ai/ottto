@@ -31,6 +31,7 @@ pub(crate) use memory_inventory::{
 pub(crate) use pass_account::{utc_day_of_unix, PassAccount, UtcDay};
 
 use crate::command_env::SpawnEnv;
+use crate::composition_kinds::names::{without_ids, OTHER_CONNECTOR};
 use crate::context_file_counts::{load_or_create_salt, measure_file, FileCounts};
 use crate::instruction_inventory::{
     build_instruction_inventory, default_login_claude_mode, InstructionInventory, InventoryPaths,
@@ -898,6 +899,7 @@ fn build_request_for_workspace(
     }
     if policy.names() {
         annotate_skill_origins(&mut parsed.skills, home);
+        name_connectors(&mut parsed.mcp_tools);
     }
     let config_hash = request_content_hash(&parsed)?;
     Ok(ContextFootprintIngestRequest {
@@ -1757,6 +1759,18 @@ fn parse_named_item_row(cells: &[String], kind: &str) -> Option<ContextFootprint
         file_counts: FileCounts::default(),
         local_path: None,
     })
+}
+
+/// Puts a shared name in place of an id. Only where names are sent: the
+/// counts sent without names tell one server from another.
+fn name_connectors(tools: &mut [ContextFootprintMcpToolInput]) {
+    for tool in tools {
+        for name in [&mut tool.name, &mut tool.server] {
+            if let Some(shared) = without_ids(name, OTHER_CONNECTOR) {
+                *name = shared;
+            }
+        }
+    }
 }
 
 fn parse_mcp_tool_row(cells: &[String]) -> Option<ContextFootprintMcpToolInput> {
