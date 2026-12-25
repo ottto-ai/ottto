@@ -656,7 +656,6 @@ The stable stage names and boundaries are:
 | `offpass_mcp_inventory` | Inventory harvest across granted sources. |
 | `offpass_context_footprint` | Shared Claude/Codex context harvest. |
 | `offpass_context_composition` | Parent composition wake, including worker wait and health report. |
-| `offpass_cloud_sessions` | Cloud session collection cycle. |
 | `offpass_daily_reference` | Provider daily-reference cycle. |
 
 These rows add `counts.count` (completed work units), `counts.cpu_user_us` and
@@ -1559,10 +1558,9 @@ costs at most a brief wait, and the attempt is then missing from the history.
 `history_rows_not_written` in `ottto receipts --json` counts those missing
 attempts since the daemon started; it is omitted while none are missing.
 
-SQLite history (schema version 1) is created on the first live receipt append
-or when Cloud task collection opens its checkpoint store. Until then,
-`ottto receipts` prints “No upload receipts.” Only `ottto receipts --json` shows
-`state_path_present`, which is `false` until SQLite history exists. Any legacy
+SQLite history (schema version 1) is created on the first live receipt append.
+Until then, `ottto receipts` prints “No upload receipts.” Only
+`ottto receipts --json` shows `state_path_present`, which is `false` until SQLite history exists. Any legacy
 JSON receipt file stays on disk and contributes no attempts. An unsupported
 history schema produces `could not read snapshot upload receipts`.
 
@@ -1633,9 +1631,8 @@ evidence is diagnostic and never authorizes delivery or a retry.
 ## Provider Requests
 
 The daemon keeps a local log of every call it makes to OpenAI and Anthropic:
-quota reads, sign-in and login-refresh runs of the provider CLIs, Codex cloud
-task listing, Codex daily usage totals, and Verify smoke prompts. Use it to
-count those calls per day and see why they ran:
+quota reads, sign-in and login-refresh runs of the provider CLIs, Codex daily
+usage totals, and Verify smoke prompts. Use it to count those calls per day and see why they ran:
 
 ```bash
 ottto provider-requests

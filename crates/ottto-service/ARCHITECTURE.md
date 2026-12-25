@@ -1636,7 +1636,6 @@ placement and the three flat lists; it does not measure visibility or imports.
   `net_transition`, `relay_auth`, `grant_rebind`.
 - **Accounts and quota**: `agent_status/`, `agent_status_refresh`, `quota_credit_model`,
   `codex_process_homes`, `account_nicknames`, `provider_daily_reference/`, `provider_calls`.
-- **Codex cloud tasks** (a separate, metadata-only collector): `cloud_sessions/`.
 - **Provider sign-in upkeep**: `claude_browser_auth`, `claude_refresher`, `claude_spawn_gate`,
   `claude_upkeep`, `codex_sign_in`.
 - **Context-window collectors**: `context_composition/`, `composition_kinds/`,
@@ -1864,58 +1863,7 @@ keep the full upload context. A setting or capability flip therefore reads and s
 file whose delivery is fully proven: it owes delivery, paid on the file's next ordinary read, and
 applies to bodies from then on, never retroactively.
 
-## Codex cloud task collection
-
-`cloud_sessions` runs independently of local transcript collection and upload,
-under the same consent as local Codex sessions. There is no per-Mac grant.
-Each due slice reads the Codex activity hint once through the source-scoped
-relay, under an I/O lease. Listing runs only when the hint turns it on and
-names the `cloud_session_changes.v3` contract; anything else (listing off, an
-older server, another contract) is off and the hint is read again in 30
-minutes, or six hours when the route is missing.
-The same hint's `SnapshotUploadPolicy` decides whether titles and environment
-names are sent, and every body is stamped with it. Any 409 (listing off, a
-policy mismatch) rechecks like listing off, so a policy mismatch waits up to
-30 minutes; a 410 (contract retired) rechecks like a missing route, every six
-hours. Refusals settle nothing.
-
-The head interval lives in the collector, outside the schedule: five minutes,
-doubling after each successful head listing from which the server accepted
-nothing new, up to 24 hours. Only an `accepted` outcome resets it; a `noop`
-(another Mac already sent it, or an expired ACK) does not. A daily crawl streams
-pages and retains only its next cursor in memory, continuing five minutes later
-when its slice budget ends. It continues across midnight without a total
-page/task ceiling. Only positive task facts are uploaded; missing tasks never
-imply deletion. The supervisor wakes at least every six hours.
-
-Each task is sent as `source_session_id` = its raw Codex task `id` (the
-`task_id` alias is not read); the server keys it by (user, source, id), so
-every Mac of that user sends one head per task. A row whose id breaks the
-shared rule (1..=255 code points, no control character, no boundary
-whitespace) is skipped, never repaired, and counted; one counts-only line per
-changed count is logged, never an id. A page whose rows are all skipped this
-way still follows its cursor. An ACK settles only ids echoed byte for byte.
-The existing graph-independent upload-history SQLite connection stores only
-each task's semantic digest (over its facts and the applied policy) and head
-etag, keyed by a local digest of the task id (so every valid id fits the key
-column and no raw id is written) and scoped to destination, organization, user
-and contract.
-Accepted and noop ACKs store the head; a rejected task or a conflict without a
-head stores none, earns no credit and is not resent until it changes. Fixed
-expiry permits safe re-offering; the server returns no-op for an exact repeat
-even after ACK loss or restart. Requests are packed under 200 tasks and the
-server's 512 KiB body ceiling. The cache contains no task payloads, titles or
-raw IDs and never enters local graph load/save or receipt settlement. History
-uses `user_version` 1. Opening an initialized v1 file adds any missing Cloud
-tables. Files at v2 are normalized to v1. Version 0.1.268 already uses the
-same Cloud tables. An unsupported history schema makes Cloud collection back
-off before delivery. Cloud failures and retry deadlines do not change local
-delivery. Every hint, provider, send and cache admission validates current
-local identity. Identity changes close admission and drain admitted I/O
-before replacing account or device state. Startup removes the retired
-per-Mac grant files under `cloud_sessions/` and nothing else.
-
-### Collector approval continuity
+## Collector approval continuity
 
 Daily provider reporting approvals survive daemon updates and sign-ins to the
 same Ottto account on the same physical Mac. An enabled bound approval can rebind
