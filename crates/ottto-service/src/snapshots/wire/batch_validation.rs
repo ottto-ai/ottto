@@ -63,7 +63,8 @@ pub(crate) fn validate_snapshot_batch_request_with_item_limit(
             semantic_envelope: envelope,
         })
         .map_err(|error| format!("snapshot[{index}] wire encoding: {error}"))?
-        .len();
+        .len()
+            + item.bytes_left_out();
         if item_size_refused(item_size, item_limit) {
             return Err(format!(
                 "snapshot[{index}] wire body is {item_size} bytes; maximum is {item_limit}"
@@ -107,7 +108,7 @@ pub(crate) fn snapshot_items_refused_at(
                 semantic_envelope: snapshot_semantic_envelope(source, item, request.upload_policy),
             };
             crate::snapshot_sync::snapshot_packing_json_length(&wire)
-                .is_ok_and(|bytes| item_size_refused(bytes, item_limit))
+                .is_ok_and(|bytes| item_size_refused(bytes + item.bytes_left_out(), item_limit))
         })
         .map(|(index, _)| index)
         .collect()
