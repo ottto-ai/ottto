@@ -329,6 +329,9 @@ pub struct StagedAccountSwitch {
     pub backfill_policy: Option<String>,
     /// Server-UTC cutoff accompanying `backfill_policy: "from"`.
     pub backfill_cutoff_at: Option<String>,
+    /// The server no longer knows the binding being replaced: nothing to
+    /// disconnect or release there.
+    pub prior_left_out: bool,
 }
 
 impl std::fmt::Debug for StagedAccountSwitch {
