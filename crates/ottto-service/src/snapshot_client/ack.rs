@@ -23,10 +23,7 @@ impl SnapshotBatchResponse {
             return;
         };
         for reference in &self.conflict_entities {
-            if !valid_snapshot_head_token(reference.head_challenge.as_deref())
-                // Already bound to the copy that was sent.
-                || self.conflict_rescans.contains_key(&reference.snapshot_fingerprint)
-            {
+            if !valid_snapshot_head_token(reference.head_challenge.as_deref()) {
                 continue;
             }
             let Some(item) = request.items().find(|item| {

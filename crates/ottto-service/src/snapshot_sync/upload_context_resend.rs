@@ -170,7 +170,7 @@ impl SnapshotUploadProgress {
             })
             .collect()
     }
-    fn ledger_context_stamped(&self, entity: &str, body: &str, context: &str) -> bool {
+    pub(super) fn ledger_context_stamped(&self, entity: &str, body: &str, context: &str) -> bool {
         self.accepted_body_contexts.get(entity).map(String::as_str) == Some(context)
             && self.accepted_body_witnesses.get(entity).map(String::as_str) == Some(body)
     }

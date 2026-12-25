@@ -13,9 +13,9 @@ use super::{
     tier_settled, update_backfill_state, update_detected_uses_cache, with_source_cadence, BTreeMap,
     BTreeSet, CollectorState, CollectorStatus, Instant, LocalDaemon, LocalDeviceBinding,
     LocalHoldSettlement, OffsetDateTime, Path, PathBuf, PermanentRefusalCounts, PlatformGates,
-    Result, Rfc3339, ScanIndex, SnapshotSource, SnapshotUploadPolicy, SnapshotUploadProgress,
-    SourceScanResult, SyncCounts, TerminalManifestSource, MAX_CYCLE_INTERVAL,
-    SNAPSHOT_SYNC_INTERVAL,
+    Result, Rfc3339, ScanIndex, SnapshotItem, SnapshotSource, SnapshotUploadPolicy,
+    SnapshotUploadProgress, SourceScanResult, SyncCounts, TerminalManifestSource,
+    MAX_CYCLE_INTERVAL, SNAPSHOT_SYNC_INTERVAL,
 };
 
 /// What a finish reads and never changes from the local evidence fold on: fixed
@@ -43,6 +43,63 @@ pub(super) struct FinishEnv<'a> {
     pub(super) upload_policy: SnapshotUploadPolicy,
     pub(super) cache_full_replacement: bool,
     pub(super) identity_item_cap: usize,
+}
+
+/// Leaves skill names that hold an id out of the sessions of this pass, before
+/// they are finalized. A session the server has with the name keeps it here, so
+/// it finalizes as unchanged and is not sent again for the name.
+pub(super) fn leave_out_skill_ids(
+    source: SnapshotSource,
+    scan_result: &mut SourceScanResult,
+    index: &ScanIndex,
+    progress: &SnapshotUploadProgress,
+) {
+    #[cfg(test)]
+    if tests::permanent_finish_pipeline_tests::skill_names_as_read_for_test() {
+        return;
+    }
+    let accepted = |fingerprint: &str| {
+        index.accepted_snapshot(fingerprint) || progress.accepted_fingerprints.contains(fingerprint)
+    };
+    for item in &mut scan_result.snapshots {
+        let Some(copy) = crate::upload_policy::without_skill_ids(source, item) else {
+            continue;
+        };
+        let as_read = crate::snapshots::snapshot_fingerprint(source, item);
+        if !accepted(&as_read) || accepted(&copy.snapshot_fingerprint) {
+            *item = copy;
+        }
+    }
+}
+
+/// A session that kept such a name and is sent anyway goes up without it, and
+/// the index follows. One whose exact body is accepted in this context stays:
+/// it is not sent.
+pub(super) fn leave_out_accepted_skill_ids(
+    source: SnapshotSource,
+    scan_result: &mut SourceScanResult,
+    index: &mut ScanIndex,
+    progress: &SnapshotUploadProgress,
+    body_witness: impl Fn(&SnapshotItem) -> String,
+) {
+    #[cfg(test)]
+    if tests::permanent_finish_pipeline_tests::skill_names_as_read_for_test() {
+        return;
+    }
+    let context = progress.context_resend.active.as_deref();
+    for item in &mut scan_result.snapshots {
+        let Some(copy) = crate::upload_policy::without_skill_ids(source, item) else {
+            continue;
+        };
+        let as_read = &item.snapshot_fingerprint;
+        let settled = context.is_some_and(|context| {
+            progress.ledger_context_stamped(as_read, &body_witness(item), context)
+        });
+        if !settled {
+            index.replace_finalized_snapshot(as_read, &copy.snapshot_fingerprint);
+            *item = copy;
+        }
+    }
 }
 
 /// The backfill outcome and Claude disposition after the local evidence fold.

@@ -114,8 +114,9 @@ mod steps;
 pub(super) use steps::fit_host_dispatch;
 
 use self::steps::{
-    fold_local_evidence, report_and_arm, retire_upload_progress, settle_pass_and_markers,
-    FinishEnv, LocalEvidence, PassEnd, ProgressRetirement,
+    fold_local_evidence, leave_out_accepted_skill_ids, leave_out_skill_ids, report_and_arm,
+    retire_upload_progress, settle_pass_and_markers, FinishEnv, LocalEvidence, PassEnd,
+    ProgressRetirement,
 };
 
 /// Commit a `Completed` upload that left local holds. Every uploaded entity was
@@ -1149,18 +1150,27 @@ pub(super) fn finish_sync_source(
         upload_policy,
         &mut scan_result.snapshots,
     );
+    let body_witness = |snapshot: &SnapshotItem| {
+        effective_snapshot_upload_body_witness(
+            snapshot,
+            &upload_progress,
+            cache_observations_enabled,
+            &claude_authority_disposition,
+        )
+    };
+    leave_out_skill_ids(source, &mut scan_result, &index, &upload_progress);
     finalize_scan_after_policy_with_body_witness(
         source,
         &mut scan_result,
         &mut index,
-        |snapshot| {
-            effective_snapshot_upload_body_witness(
-                snapshot,
-                &upload_progress,
-                cache_observations_enabled,
-                &claude_authority_disposition,
-            )
-        },
+        body_witness,
+    );
+    leave_out_accepted_skill_ids(
+        source,
+        &mut scan_result,
+        &mut index,
+        &upload_progress,
+        body_witness,
     );
     let capture_adopted = match source {
         SnapshotSource::Codex => {
@@ -1408,25 +1418,23 @@ pub(super) fn finish_sync_source(
                 let token = client.issue_relay_token(device, device_secret, source)?;
                 ensure_authority()?;
                 validate_joined(&request.snapshots)?;
-                super::upload::send_without_skill_ids(request, |request| {
-                    client.upload_batch_with_item_cap(
-                        &token,
-                        request,
-                        crate::snapshots::BatchSendOptions {
-                            enforce_head_cas,
-                            item_cap: identity_item_cap,
-                            trimmed_items,
-                        },
-                        || {
-                            if !labels_current.get() || !page_folders.has_labels(request.items()) {
-                                return None;
-                            }
-                            labels_current.set(page_folders.current(source, home));
-                            labels_current.get().then_some(&page_folders)
-                        },
-                        ensure_authority,
-                    )
-                })
+                client.upload_batch_with_item_cap(
+                    &token,
+                    request,
+                    crate::snapshots::BatchSendOptions {
+                        enforce_head_cas,
+                        item_cap: identity_item_cap,
+                        trimmed_items,
+                    },
+                    || {
+                        if !labels_current.get() || !page_folders.has_labels(request.items()) {
+                            return None;
+                        }
+                        labels_current.set(page_folders.current(source, home));
+                        labels_current.get().then_some(&page_folders)
+                    },
+                    ensure_authority,
+                )
             },
         )
     };

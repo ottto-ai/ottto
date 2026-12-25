@@ -542,8 +542,7 @@ fn hide_names(item: &mut SnapshotItem) -> bool {
     changed
 }
 
-/// The copy of `item` to send when a skill name in it holds an id: without that
-/// name. The skill's fact keeps its keyed hash, and the summary no longer says
+/// `item` as it goes up when a skill name in it holds an id: without that name. The skill's fact keeps its keyed hash, and the summary no longer says
 /// that it names every skill it saw.
 pub(crate) fn without_skill_ids(
     source: SnapshotSource,

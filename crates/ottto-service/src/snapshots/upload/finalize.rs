@@ -32,6 +32,33 @@ pub(crate) fn snapshot_item_wire_size(
     .unwrap_or(usize::MAX)
 }
 
+impl ScanIndex {
+    /// A session finalized as `old` goes up as `new`: its files and its activity
+    /// clock follow.
+    pub(crate) fn replace_finalized_snapshot(&mut self, old: &str, new: &str) {
+        if let Some(at) = self.snapshot_activity_at.get(old).cloned() {
+            self.snapshot_activity_at.insert(new.to_string(), at);
+        }
+        let holders = self.file_snapshot_fingerprints.iter();
+        let holders: Vec<_> = holders
+            .filter(|(_, members)| members.contains(old))
+            .map(|(key, members)| (key.clone(), members.clone()))
+            .collect();
+        for (key, mut members) in holders {
+            members.remove(old);
+            members.insert(new.to_string());
+            if let Some(entry) = self.files.get_mut(&key) {
+                entry.last_snapshot_fingerprint = Some(snapshot_file_entity_set_hex(&members));
+            }
+            self.file_snapshot_fingerprints.insert(key, members);
+        }
+    }
+
+    pub(crate) fn accepted_snapshot(&self, fingerprint: &str) -> bool {
+        self.accepted_snapshot_fingerprints.contains(fingerprint)
+    }
+}
+
 /// Bind incremental state to the exact bytes/semantics that will go on the
 /// wire. This MUST run after every enrichment, privacy policy, and account
 /// cutoff. Parser-time fingerprints are provisional only: committing them
