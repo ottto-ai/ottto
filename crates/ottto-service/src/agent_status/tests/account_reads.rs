@@ -544,6 +544,16 @@ fn claude_off_reads_nothing_hides_limits_and_keeps_the_account() {
         |rows: &[AgentStatusSnapshot]| rows.iter().map(snapshot_binding).collect::<Vec<_>>();
     assert_eq!(bindings(&again), bindings(&on));
     assert!(again.iter().any(has_limits));
+
+    // With reads on, pausing Claude Code stops the renewal; pausing Codex not.
+    let pause = |source| {
+        crate::snapshot_sync::disable_snapshot_source(&fixture.root.join("support"), source)
+            .expect("pause");
+    };
+    pause(SnapshotSource::Codex);
+    assert!(renewal_starts());
+    pause(SnapshotSource::ClaudeCode);
+    assert!(!renewal_starts());
 }
 
 /// [regress] A person's refresh that was stopped right before its request
