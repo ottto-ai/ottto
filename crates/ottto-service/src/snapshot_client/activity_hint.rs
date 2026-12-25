@@ -197,7 +197,8 @@ mod tests {
             (json!("from_day"), Value::Null, None),
             (json!("from_day"), json!("2025-02-30"), None),
             (json!("labels_off"), Value::Null, None),
-            (json!("unknown"), json!("2025-03-09"), None),
+            (json!("unknown"), Value::Null, None),
+            (json!("a_later_state"), json!("2025-03-10"), None),
         ] {
             assert_eq!(
                 names_first_day(Some(&state), Some(&sent)),
