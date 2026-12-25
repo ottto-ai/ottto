@@ -1,6 +1,7 @@
 //! Tests for session-start facts: what a fresh session sent first and what it
 //! read in its opening window.
 
+use self::command_files::put_files;
 use super::*;
 use crate::codex_prelude_footprint;
 use crate::composition_kinds::shell::is_plain_path;
@@ -10,7 +11,6 @@ use crate::snapshots::{
     ClaudeTitleMetadata, SnapshotItem, SnapshotSource,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use command_files::put_files;
 use serde_json::json;
 
 const SALT: [u8; 32] = [0x5a; 32];
