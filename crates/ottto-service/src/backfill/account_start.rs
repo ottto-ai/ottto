@@ -86,8 +86,8 @@ impl BackfillState {
     ///
     /// A start saved for this person stays as it is. A saved "none" counts
     /// for the connection it was given to and gives way to a later start.
-    /// "None" removes no start while it is not known whose start it is or who
-    /// is signed in.
+    /// While it is not known whose start it is or who is signed in, "none"
+    /// removes no start and the later of two starts counts.
     /// `lost`: the Mac no longer has what its last connect saved.
     pub(super) fn settle_start(
         &mut self,
@@ -103,7 +103,10 @@ impl BackfillState {
             return None;
         }
         let whose_is_unknown = owner.user.is_none() || saved_for.is_none();
+        let kept = saved.filter(|_| whose_is_unknown);
         match answer {
+            Some(StartAnswer::From(at)) if kept > parse_rfc3339(at) => {}
+            Some(StartAnswer::None) if kept.is_some() => {}
             Some(StartAnswer::From(at)) => {
                 self.backfill_cutoff_at = Some(at.clone());
                 self.backfill_cutoff_user_id = owner.user.map(str::to_owned);
@@ -112,7 +115,6 @@ impl BackfillState {
                 self.claim_backfill_policy_full = false;
                 self.no_start_device_id = None;
             }
-            Some(StartAnswer::None) if saved.is_some() && whose_is_unknown => {}
             Some(StartAnswer::None) => {
                 self.backfill_cutoff_at = None;
                 self.backfill_cutoff_user_id = None;
@@ -209,8 +211,9 @@ impl PassStart {
     }
 
     /// For the daemon: saves the answer too, unless the sign-in changed or is
-    /// changing. An answer that cannot be saved now counts for this pass and
-    /// is asked for again by the next one.
+    /// changing: then it does not count, and the pass goes by what is saved
+    /// or waits. For a person this Mac does not know, or when the file cannot
+    /// be written, it counts for this pass only.
     pub(crate) fn save(
         support_dir: &Path,
         owner: &StartOwner<'_>,
@@ -222,11 +225,9 @@ impl PassStart {
         if pass.wait.is_some() || owner.user.is_none() {
             return pass;
         }
-        let Some(_sign_in) = crate::control::try_lock_setup_run_binding() else {
-            return pass;
-        };
-        if !owner.still_here() {
-            return pass;
+        let sign_in = crate::control::try_lock_setup_run_binding();
+        if sign_in.is_none() || !owner.still_here() {
+            return Self::read(support_dir, owner, None);
         }
         // The pass goes by what is there once the answer is saved: another
         // pass can have saved a start in between.

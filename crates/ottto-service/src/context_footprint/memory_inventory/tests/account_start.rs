@@ -1,12 +1,12 @@
-//! The memory part and the account's start.
+//! The memory and task inventory and the account's start.
 
 use super::*;
 
-/// While it is not known which days are this account's, the memory part
-/// neither uploads nor counts against the ceiling: the next pass that knows
-/// goes at once.
+/// While it is not known which days are this account's, nothing is uploaded
+/// and the ceiling is not used, with the task list on too: the next pass that
+/// knows goes at once.
 #[test]
-fn the_memory_part_waits_for_the_account_start() {
+fn the_inventory_waits_for_the_account_start() {
     let tree = Tree::new("start-not-known");
     populated(&tree);
     let specs = [spec("default", RootKind::Default, &tree.default_root())];
@@ -17,7 +17,12 @@ fn the_memory_part_waits_for_the_account_start() {
             ..Hooks::default()
         };
         let response = start_known.then_some(ACCEPTED);
-        let on = hint(true, true);
+        let tasks = (!start_known).then_some(super::super::scheduled_tasks::SCHEMA);
+        let on = hint_extra(
+            true,
+            true,
+            json!({ "scheduled_task_inventory_contract": tasks }),
+        );
         let (outcome, request) = pass_hooked(&tree, &on, &specs, hooks, now, response, &|| true);
         let expected = if start_known {
             "uploaded"

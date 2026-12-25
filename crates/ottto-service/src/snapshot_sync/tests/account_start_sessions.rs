@@ -253,7 +253,8 @@ fn restored(case: impl FnOnce()) {
 }
 
 /// The answer is saved only for the person and the connection that asked, and
-/// not while a sign-in is changing them. The pass itself goes by it either way.
+/// not while a sign-in is changing them. A pass that could not save it waits.
+/// For a person this Mac does not know it counts for that pass only.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
@@ -265,16 +266,17 @@ fn a_start_is_saved_only_for_the_sign_in_that_asked() {
     let home = mac(source, &server);
     let mut other = home.device.clone();
     other.device_id = "another-connection".into();
-    let saved_after = |user, device| {
+    let saved_after = |user: Option<&str>, device| {
         let owner = StartOwner {
             user,
             device,
             destination_namespace: "synthetic-namespace",
         };
         let pass = PassStart::save(&home.support, &owner, Some(&StartAnswer::From(START.into())));
-        assert_eq!(pass.wait, None);
-        assert_eq!(pass.state.backfill_cutoff_at.as_deref(), Some(START));
-        crate::backfill::load_backfill_state(&home.support).backfill_cutoff_at
+        let saved = crate::backfill::load_backfill_state(&home.support).backfill_cutoff_at;
+        assert_eq!(pass.wait.is_none(), saved.is_some() || user.is_none());
+        assert_eq!(pass.state.backfill_cutoff_at.is_some(), pass.wait.is_none());
+        saved
     };
     assert_eq!(saved_after(Some("another-person"), &home.device), None);
     assert_eq!(saved_after(None, &home.device), None);

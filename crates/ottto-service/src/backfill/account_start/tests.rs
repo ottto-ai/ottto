@@ -138,10 +138,10 @@ fn a_saved_start_never_changes() {
     }
 }
 
-/// "None" does not remove a start when the signed-in person is not known, or
-/// when the connect that saved it did not learn the person.
+/// While the signed-in person is not known, or the connect that saved the
+/// start did not learn the person, only a later start takes its place.
 #[test]
-fn none_removes_no_start_while_the_person_is_unknown() {
+fn a_start_only_moves_later_while_the_person_is_unknown() {
     let device = device("device-b");
     for (person, saved_for) in [(None, Some("b")), (None, None), (Some("b"), Some(""))] {
         let owner = StartOwner {
@@ -149,10 +149,15 @@ fn none_removes_no_start_while_the_person_is_unknown() {
             device: &device,
             destination_namespace: "namespace-b",
         };
+        for answer in [from("2026-10-20T06:00:00Z"), Some(StartAnswer::None)] {
+            let mut state = saved(Some(AT), saved_for);
+            let before = state.clone();
+            let wait = state.settle_start(&owner, answer.as_ref(), true);
+            assert_eq!((wait, state), (None, before), "{person:?} {saved_for:?}");
+        }
         let mut state = saved(Some(AT), saved_for);
-        let before = state.clone();
-        let wait = state.settle_start(&owner, Some(&StartAnswer::None), true);
-        assert_eq!((wait, state), (None, before), "{person:?} {saved_for:?}");
+        assert_eq!(state.settle_start(&owner, from(LATER).as_ref(), true), None);
+        assert_eq!(state.backfill_cutoff_at.as_deref(), Some(LATER));
     }
 }
 

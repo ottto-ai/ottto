@@ -165,8 +165,8 @@ pub(super) struct Pass<'a> {
     /// The account takes this Mac's whole history, the record's repositories
     /// included.
     pub(super) whole_history: bool,
-    /// Which days are the account's is known. The memory part waits for it:
-    /// its repositories follow the days. The task part has no days.
+    /// Which days are the account's is known. Until then neither part runs:
+    /// both count against one ceiling.
     pub(super) start_known: bool,
 }
 
@@ -277,9 +277,7 @@ fn pass_steps(
     if !memory_on && !tasks_on {
         return Outcome::status("contract_off");
     }
-    let start_waits = memory_on && !pass.start_known;
-    let memory_on = memory_on && pass.start_known;
-    if start_waits && !tasks_on {
+    if !pass.start_known {
         return Outcome::status("start_not_known");
     }
     let generation = lifecycle(pass.support_dir).0;
@@ -361,11 +359,7 @@ fn pass_steps(
         TasksOutcome::status("contract_off")
     });
     if !memory_on {
-        return Outcome::status(if start_waits {
-            "start_not_known"
-        } else {
-            "contract_off"
-        });
+        return Outcome::status("contract_off");
     }
     let Some(Ok(roster)) = roster else {
         return Outcome::status("registry_unavailable");
