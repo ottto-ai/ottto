@@ -726,6 +726,12 @@ fn given() -> Vec<(&'static str, Vec<Given>)> {
             vec![g(|s| Ok(s.string().into()))],
         ),
         (
+            "files/*/codex_sent_counts",
+            vec![g(|s| {
+                s.json::<crate::snapshots::codex_file_join::SentCounts>()
+            })],
+        ),
+        (
             "files/*/codex_protected_owner",
             vec![g(|s| Ok(s.string().into()))],
         ),

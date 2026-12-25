@@ -1399,6 +1399,31 @@ fn claim_growth_full(index: &mut ScanIndex, key: &str, now: u64) -> Result<bool>
     Ok(admitted)
 }
 
+/// One full read of a summed session's files, claimed like a growth Full under
+/// its first file, whatever becomes of the sum.
+pub(super) fn group_read_admitted(index: &mut ScanIndex, members: &[CandidateFile]) -> bool {
+    let keys = members.iter().map(|file| local_index_key(&file.path));
+    let keys = keys.collect::<BTreeSet<_>>();
+    let Some(key) = keys.first().filter(|_| growth_active(index)) else {
+        return true;
+    };
+    let now = sampled_scan::now_seconds();
+    // A moved file takes its claim along and may no longer be the first.
+    let claims = &index.v2().growth_retention;
+    let recent = |key| {
+        claims
+            .get(key)
+            .is_some_and(|state| growth_claim_recent(state, now))
+    };
+    if keys.iter().any(recent) {
+        return false;
+    }
+    claim_growth_full(index, key, now).unwrap_or_else(|_| {
+        state_v2::growth_claim_refused("publication");
+        false
+    })
+}
+
 /// Identity has already been checked by open_and_identify and ReadPlan.
 /// Rewrites/shrinks keep their own counted cause; a missing reusable checkpoint
 /// (or a census-verify read, which declines one) takes the existing Full only
