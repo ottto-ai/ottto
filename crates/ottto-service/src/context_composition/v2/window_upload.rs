@@ -2087,7 +2087,7 @@ impl SourceStats {
     }
 }
 
-fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
+pub(super) fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {
     #[cfg(test)]
     if tests::marker::FAIL_ACK.take() {
         return Err(io::Error::other("receipt save"));
