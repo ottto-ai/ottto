@@ -1537,6 +1537,7 @@ fn rewrite_transcript(
 fn posted_once(server: &AckScriptedServer, home: &mut AckFinishHome) -> serde_json::Value {
     let (preparation, index, scan) = home.prepare("first");
     home.finish(preparation, index, scan).unwrap();
+    assert_eq!(server.offered.lock().unwrap().len(), 1);
     let offered = read_again(server, home);
     assert_eq!(offered.len(), 1);
     offered[0].clone()
@@ -1618,6 +1619,7 @@ fn a_session_with_ordinary_skill_names_is_not_sent_again() {
     let (server, mut home) = labelled_skill_home("Skill", input);
     let (preparation, index, scan) = home.prepare("first");
     home.finish(preparation, index, scan).unwrap();
+    assert_eq!(server.offered.lock().unwrap().len(), 1);
     for _ in 0..2 {
         let offered = read_again(&server, &mut home);
         assert_eq!(offered.len(), 1);
@@ -1635,7 +1637,7 @@ fn a_session_with_ordinary_skill_names_is_not_sent_again() {
 }
 
 /// A session whose accepted body has the id: a full read sends it once more,
-/// without the id and with the same usage and cost, and then no more.
+/// without the id and with the same usage, and then no more.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
