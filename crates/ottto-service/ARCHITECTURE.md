@@ -214,7 +214,8 @@ file-system hint / periodic listing → select file → read new bytes from save
   input, cached input, uncached input or output is not sent and the group stays held.
   A group without saved counts, a touched file, and any other change stay held and are
   shown as not fully counted. Reading a group takes the durable six-hour growth claim,
-  first sums included. A file left of a summed session is never counted alone.
+  first sums included; a sum of the same file revisions that waits for its answer follows
+  the retry of its upload instead. A file left of a summed session is never counted alone.
   `durable_tail_alarm` counts these as `codex_joined_session` rows: `first_sum`,
   `summed_again`, `lower_sum_held`, `read_waits` and `changed_after_sent`.
   Missing accepted members remain owed when the saved state cannot prove

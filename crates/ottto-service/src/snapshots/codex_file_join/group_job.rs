@@ -678,6 +678,19 @@ impl GroupBoot {
         })
     }
 
+    /// The sum of exactly these file revisions is saved and waits for its
+    /// answer. The retry of its upload paces the next read.
+    pub(in crate::snapshots) fn awaits_answer(&self, index: &ScanIndex) -> bool {
+        let mark = captured_join(&member_set_witness(&self.group.members));
+        self.group.members.iter().all(|member| {
+            index
+                .files
+                .get(&local_index_key(&member.path))
+                .and_then(|entry| entry.codex_captured_joined_member_set.as_deref())
+                == Some(mark.as_str())
+        })
+    }
+
     fn receipts_valid(&self) -> bool {
         self.group.members.iter().all(|member| {
             self.previous_receipts

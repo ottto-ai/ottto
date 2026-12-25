@@ -716,8 +716,10 @@ impl OwnedSourceScan {
                 }
             }
             // A sum reads every file in full: at most once in six hours for
-            // one session, also after a restart or a refused sum.
+            // one session, also after a restart or a refused sum. Only a sum
+            // that waits for its answer follows the retry of its upload.
             if boot.independent()
+                && !boot.awaits_answer(&self.index)
                 && !sampled_audit::group_read_admitted(&mut self.index, &boot.group.members)
             {
                 tail_source::counters::bump(self.source, "codex_joined_session", "read_waits");

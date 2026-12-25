@@ -582,22 +582,20 @@ fn session_counted_before_a_revert_is_summed_once_compressed() {
 /// [regress] [money] The sum got no answer. The next walk sends the same bytes
 /// once more, and then is quiet:
 /// - "stopped": the service stopped after it saved the pending sum;
-/// - "shed": the server put the sum off and nothing else was saved;
+/// - "shed", "shed again": the server put the sum off, once or three times, and
+///   nothing else was saved. Each walk reads the files once and sends once;
 /// - "outage", "outage over": a 503 put the sum off and the finish step held it
-///   for a retry, which marks both files as summed. Nothing is read or sent
-///   until the retry is due.
-///
-/// The files are read once in six hours, so an earlier walk sends nothing,
-/// completes and shows the session as not fully counted.
+///   for a retry, which marks both files as summed. No walk reads or sends
+///   anything until the retry is due.
 #[test]
 fn first_sum_is_sent_again_until_it_has_an_answer() {
     let _lock = DECODER_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for case in ["stopped", "shed", "outage", "outage over"] {
+    for case in ["stopped", "shed", "shed again", "outage", "outage over"] {
         let c = Corpus::new();
         let (paths, session, previous) = session_counted_before_a_revert(&c, "accept");
-        let (mut index, first, _, _, _) = page(&c, previous, Arc::default());
+        let (mut index, first, _, read, _) = page(&c, previous, Arc::default());
         // The pending sum is saved before the upload. The walk itself already
         // saved the move to the compressed names.
         let committed = ScanIndex::load(session.path()).unwrap();
@@ -609,27 +607,35 @@ fn first_sum_is_sent_again_until_it_has_an_answer() {
         if case != "stopped" {
             index.generation = captured.generation;
             index.retain_persistence_baseline_from(&captured);
-            let (saved, posts) = index.checkpoint_with_captured_posts(&first, &captured, case);
+            let answer = case.trim_end_matches(" again");
+            let (saved, posts) = index.checkpoint_with_captured_posts(&first, &captured, answer);
             assert_eq!((posts.len(), &posts), (1, &sum), "{case}: offered once");
             assert_eq!(
                 paths.iter().all(|path| {
                     let entry = saved.files.get(&local_index_key(path)).unwrap();
                     entry.codex_joined_member_set.is_some()
                 }),
-                case != "shed",
+                answer != "shed",
                 "{case}: an outage saves the files as summed"
             );
         }
 
-        if case != "outage" {
-            let waits = joined_count("read_waits");
-            let (_, scan, posts, consumed) =
-                accepted_page(&c.roots(), next_walk(&session), 100, &[]);
-            assert_eq!((posts.len(), consumed), (0, 0), "{case}: not read again yet");
-            assert!(scan.census_complete && scan.ownership_incomplete_file_count > 0);
-            assert_eq!(joined_count("read_waits"), waits + 1, "{case}");
+        let earlier_walks = match case {
+            "shed again" => Some("shed"),
+            "outage" => Some("retry"),
+            _ => None,
+        };
+        for answer in earlier_walks.into_iter().cycle().take(2) {
+            let before = next_walk(&session);
+            let (working, again, _, consumed, _) = page(&c, before.clone(), Arc::default());
+            let (_, posts) = working.checkpoint_with_captured_posts(&again, &before, answer);
+            if case == "outage" {
+                assert_eq!((posts.len(), consumed), (0, 0), "the retry is not due");
+            } else {
+                assert!(posts == sum, "{case}: the same bytes once per walk");
+                assert_eq!(consumed, read, "{case}: one read per walk");
+            }
         }
-        let _later = (case != "outage").then(Later::read_is_due);
         let before = next_walk(&session);
         let (working, again, _, consumed, _) = page(&c, before.clone(), Arc::default());
         let (_, posts) = working.checkpoint_with_captured_posts(&again, &before, "retry");
@@ -638,6 +644,7 @@ fn first_sum_is_sent_again_until_it_has_an_answer() {
             continue;
         }
         assert!(posts == sum, "{case}: the same bytes are sent once");
+        assert_eq!(consumed, read, "{case}: one read");
         let (_, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
         assert_eq!(
             (posts.len(), consumed, scan.census_complete),
@@ -1021,9 +1028,9 @@ fn lower_sum_of_a_continued_session_is_held() {
 }
 
 /// [money] The sum of a continued session was saved as pending and got no
-/// answer: "stopped" before the upload, or "shed" by the server. The next read
-/// sends it once, also when the session went on again meanwhile, in one of its
-/// files or in a new one.
+/// answer: "stopped" before the upload, or "shed" by the server. The next walk
+/// sends it once. When the session went on again meanwhile, in one of its files
+/// or in a new one, that is a new sum: it is read once the next read is due.
 #[test]
 fn continued_sum_without_an_answer_is_sent_again() {
     let _lock = DECODER_TEST_LOCK
@@ -1081,7 +1088,15 @@ fn continued_sum_without_an_answer_is_sent_again() {
             }
             _ => {}
         }
-        let _due = Later::read_is_due();
+        let _due = (!meanwhile.is_empty()).then(|| {
+            let waits = joined_count("read_waits");
+            let (_, scan, posts, consumed) =
+                accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+            assert_eq!((posts.len(), consumed), (0, 0), "{case} {meanwhile}: too early");
+            assert!(scan.census_complete && scan.ownership_incomplete_file_count > 0);
+            assert_eq!(joined_count("read_waits"), waits + 1);
+            Later::read_is_due()
+        });
         assert_summed_once_more(&c, &session, requests, &format!("{case} {meanwhile}"));
     }
 }
