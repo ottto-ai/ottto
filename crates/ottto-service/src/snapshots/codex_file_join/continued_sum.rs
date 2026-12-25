@@ -46,16 +46,18 @@ fn entries<'a>(
 
 /// A finished sum of `members`, `None` when no file has usage: refused when
 /// it counts less than the last sum sent for the session, whose body then
-/// stays.
+/// stays. A sum of an earlier version saved no counts: any usage passes.
 pub(in crate::snapshots) fn admit_sum(
     index: &ScanIndex,
     members: &[CandidateFile],
     sum: Option<&SnapshotItem>,
 ) -> Result<()> {
     let counts = sum.map(SentCounts::of);
-    let lower = entries(index, members)
-        .filter_map(|entry| entry.codex_sent_counts.as_deref())
-        .any(|sent| !counts.is_some_and(|counts| counts.covers(sent)));
+    let lower = entries(index, members).any(|entry| match (&counts, &entry.codex_sent_counts) {
+        (Some(counts), Some(sent)) => !counts.covers(sent),
+        (None, sent) => sent.is_some() || entry.last_snapshot_fingerprint.is_some(),
+        (Some(_), None) => false,
+    });
     let label = if lower {
         "lower_sum_held"
     } else if entries(index, members).any(|entry| entry.codex_joined_member_set.is_some()) {

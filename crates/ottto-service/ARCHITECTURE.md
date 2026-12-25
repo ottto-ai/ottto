@@ -212,8 +212,9 @@ file-system hint / periodic listing → select file → read new bytes from save
   smaller than the sum read it, and one is larger or new. The counts of each sum are
   saved with its pending mark before the upload; a later sum that is lower in requests,
   input, cached input, uncached input or output is not sent and the group stays held.
-  A group without saved counts, a touched file, and any other change stay held and are
-  shown as not fully counted. Reading a group takes the durable six-hour growth claim,
+  A group summed before its counts were saved has none to compare; it goes on by the same
+  file rule and is held only when no usage is left. A touched file and any other change
+  stay held and are shown as not fully counted. Reading a group takes the durable six-hour growth claim,
   first sums included; a sum of the same file revisions that waits for its answer follows
   the retry of its upload instead. A file left of a summed session is never counted alone.
   `durable_tail_alarm` counts these as `codex_joined_session` rows: `first_sum`,
