@@ -1152,6 +1152,21 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
         })
     };
     check_finish_dispatch_limit(&open);
+    check_missing_files_make_no_room(&open);
+    // At the item limit a list with a missing file sheds what the whole list
+    // sheds, though its own bytes fit.
+    let mut full = carrier(0);
+    let spare = size(&with_opening_files(&full, false)) - cap - 1;
+    let name = full.session_display_name.as_mut().unwrap();
+    name.truncate(name.len() - spare);
+    full.snapshot_fingerprint =
+        crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, &full);
+    let [whole, short] = [false, true].map(|missing| with_opening_files(&full, missing));
+    assert!(size(&whole) == cap + 1 && size(&short) < cap);
+    for item in [whole, short] {
+        let sent = preflight(&item).unwrap();
+        assert!(sent.session_start.unwrap().instruction_files.is_none());
+    }
     // An item that fit before the list still sends every earlier field.
     let open = carrier(0);
     let mut before = open.clone();
@@ -1185,6 +1200,56 @@ fn codex_deferred_block_counts_once_for_every_item_disposition() {
     }
     let again = parse_prelude(std::io::Cursor::new(body.as_bytes())).unwrap();
     assert_eq!(again.system_prompt_chars(), system);
+}
+
+/// `item` with two opening files, the second one missing or not.
+fn with_opening_files(item: &SnapshotItem, missing: bool) -> SnapshotItem {
+    let mut item = item.clone();
+    let start = item.session_start.as_mut().unwrap();
+    start.policy_applied = false;
+    start.opening_request_count = Some(2);
+    start.files_missing = u64::from(missing);
+    start.file_candidates = vec![Default::default(), Default::default()];
+    for (index, file) in start.file_candidates.iter_mut().enumerate() {
+        file.repo_path = Some(format!("docs/{index}.md"));
+        file.row.missing = missing && index == 1;
+    }
+    start.apply_upload_policy(true, true);
+    assert_eq!(start.opening_files.len(), 2 - usize::from(missing));
+    item
+}
+
+/// [money] A missing opening file makes no room: at each limit the item keeps
+/// the dispatch, instruction files and fingerprint it has with the whole list.
+fn check_missing_files_make_no_room(open: &SnapshotItem) {
+    use crate::snapshots::{claude_request_identity::item_bytes, snapshot_fingerprint};
+    let source = SnapshotSource::Codex;
+    let mut item = open.clone();
+    item.host_dispatch = Some(Default::default());
+    item.snapshot_fingerprint = snapshot_fingerprint(source, &item);
+    let [whole, short] = [false, true].map(|missing| with_opening_files(&item, missing));
+    let all = item_bytes(&whole);
+    let mut unlisted = whole.clone();
+    unlisted.session_start.as_mut().unwrap().instruction_files = None;
+    let without_files = item_bytes(&unlisted);
+    for (limit, dispatch, files) in [
+        (all, true, true),
+        (all - 1, true, false),
+        (without_files - 1, false, false),
+    ] {
+        let [whole, short] = [&whole, &short].map(|item| {
+            let mut item = item.clone();
+            crate::snapshot_sync::finish::fit_host_dispatch(source, &mut item, 0, limit);
+            let start = item.session_start.unwrap();
+            let kept = (
+                item.host_dispatch.is_some(),
+                start.instruction_files.is_some(),
+            );
+            assert_eq!(kept, (dispatch, files), "{limit}");
+            item.snapshot_fingerprint
+        });
+        assert_eq!(whole, short, "{limit}");
+    }
 }
 
 /// [money] Finish after policy with a supported dispatch and nonzero reserve.

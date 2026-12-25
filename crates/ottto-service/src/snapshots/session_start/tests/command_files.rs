@@ -144,7 +144,7 @@ fn a_command_path_is_listed_only_while_its_file_is_there() {
             assert_eq!(present.opening_files.len(), 2, "{method} {on}");
             // Nothing but the list depends on the disk.
             present.opening_files.truncate(1);
-            assert_eq!(present, absent, "{method} {on}");
+            assert_eq!(json!(present), json!(absent), "{method} {on}");
             // Gone again at the next build of the same state.
             std::fs::remove_file(dir.join("docs/absent.md")).expect("remove");
             assert_eq!(sent(&state, method, cwd, on), absent, "{method} {on}");
