@@ -76,6 +76,7 @@ fn claude_call(
 fn codex(instructions: &str, commands: &[&str], cwd: Option<&Path>) -> SessionStartState {
     // A third request would close the window and drop the instructions.
     let mut state = measured_codex_state(instructions, 2);
+    fold_digest(&mut state.config_digest, instructions.as_bytes());
     for (index, command) in commands.iter().enumerate() {
         let id = format!("c{index}");
         state.open_call(&id, 1, "run_it");
@@ -86,20 +87,16 @@ fn codex(instructions: &str, commands: &[&str], cwd: Option<&Path>) -> SessionSt
     state
 }
 
-/// The start as built from the saved state, before the upload policy.
+/// The start as built, before the upload policy.
 fn built(
     state: &SessionStartState,
     method: &'static str,
     cwd: Option<&Path>,
 ) -> SnapshotSessionStart {
-    use crate::durable_tail_codec::{Dec, Durable, Enc};
-    let saved = Enc::count_write(1 << 20, |e| state.put(e)).expect("save");
-    let mut loaded = SessionStartState::take(&mut Dec::new(&saved)).expect("load");
-    // Saved beside the state, not in it.
-    loaded.config_digest = state.config_digest;
     let scratch = crate::test_scratch::ScratchDir::new("opening-command-attribution");
     let context = attribution_context(&scratch);
-    loaded
+    state
+        .clone()
         .finish_in(cwd, true, None, method, Some(&context), Some(&SALT), None)
         .expect("measured")
 }
@@ -148,7 +145,7 @@ fn a_command_path_is_listed_only_while_its_file_is_there() {
             // Nothing but the list depends on the disk.
             present.opening_files.truncate(1);
             assert_eq!(present, absent, "{method} {on}");
-            // Gone again at the next build of the same saved state.
+            // Gone again at the next build of the same state.
             std::fs::remove_file(dir.join("docs/absent.md")).expect("remove");
             assert_eq!(sent(&state, method, cwd, on), absent, "{method} {on}");
         }

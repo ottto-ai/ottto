@@ -8,7 +8,7 @@
 //! transcript bytes, so a reparse reproduces them. The value sent also takes
 //! the device salt, the tenant attribution key and which files are there
 //! (`command_files`). It stays outside content, fingerprint and witness
-//! identity, so none of these forces a republish.
+//! identity, so no bump forces a republish.
 //!
 //! Units: every `chars` field counts UTF-16 code units, the unit of the
 //! instruction-file counts (`context_file_counts`). The backend owns the
