@@ -138,12 +138,17 @@ impl UploadTarget<'_> {
         start_lost(self.start, self.destination, receipt)
     }
 
-    /// The first day whose names go. `None` sends no name.
-    fn names_from(&self) -> Option<Day> {
+    /// The first day whose folder labels go. `None` sends no label.
+    fn labels_from(&self) -> Option<Day> {
         match self.uploader.daily_names() {
-            DailyNames::From(first) if self.policy.names() => Some(first),
+            DailyNames::From(first) if self.policy.workspace() => Some(first),
             _ => None,
         }
+    }
+
+    /// The first day whose tool and file names go. `None` sends no such name.
+    fn names_from(&self) -> Option<Day> {
+        self.labels_from().filter(|_| self.policy.names())
     }
 }
 
@@ -171,7 +176,7 @@ pub(super) struct UploadAck {
     /// Needed: an unchanged scope returns before `state_sha`, so a flip would wait for staleness.
     #[serde(default)]
     pub(super) names_enabled: Option<bool>,
-    /// The first day sent by name; `None` was every day.
+    /// The first day sent with labels; `None` was every day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) names_first: Option<Day>,
     pub(super) generation: u64,
@@ -239,10 +244,10 @@ impl UploadAck {
 
     /// Whether the same totals would now upload differently.
     pub(super) fn upload_shape_changed(&self, target: &UploadTarget) -> bool {
-        let names = target.names_from();
+        let named = target.names_from().is_some();
         self.details_enabled != target.details_enabled
-            || self.names_enabled.is_some_and(|on| on != names.is_some())
-            || names > Some(self.names_first.unwrap_or(ALL_DAYS))
+            || self.names_enabled.is_some_and(|on| on != named)
+            || target.labels_from() > Some(self.names_first.unwrap_or(ALL_DAYS))
     }
 }
 
@@ -424,11 +429,12 @@ fn upload_known(
     if !stale && !changed && !shape_changed {
         return UploadResult::only(UploadOutcome::Unchanged);
     }
+    let (names, names_first) = (target.names_from(), target.labels_from());
     let state_sha = state_sha(
         scope,
-        target.names_from(),
+        (names, names_first),
         target.details_enabled,
-        target.names_withheld && target.names_from() != Some(ALL_DAYS),
+        target.names_withheld && names != Some(ALL_DAYS),
     );
     if let Some(ack) = ack.filter(|ack| !stale && ack.state_sha == state_sha) {
         if roster.is_some_and(|r| !r.current()) {
@@ -438,7 +444,7 @@ fn upload_known(
         // move the acknowledgment forward instead of uploading.
         let advanced = UploadAck {
             generation: scope.generation,
-            names_first: target.names_from(),
+            names_first,
             ..ack.clone()
         };
         return UploadResult {
@@ -449,8 +455,8 @@ fn upload_known(
     let mut settled = UploadAck {
         windows: BTreeMap::new(),
         details_enabled: target.details_enabled,
-        names_enabled: Some(target.names_from().is_some()),
-        names_first: target.names_from(),
+        names_enabled: Some(names.is_some()),
+        names_first,
         generation: scope.generation,
         state_sha,
         posted_at: now_secs,
@@ -523,10 +529,10 @@ fn save_kept(mut ack: UploadAck, path: &Path, disk: &mut OnDisk) -> AckWrite {
 
 /// Hash of everything an upload is built from (not the commit generations),
 /// written straight into the hash. The same value as `sha256_hex` over the
-/// stored totals, the scope info and the first day sent by name.
+/// stored totals, the scope info and the first days of names and labels.
 fn state_sha(
     scope: &Scope,
-    names_from: Option<Day>,
+    first_days: (Option<Day>, Option<Day>),
     details_enabled: bool,
     files_withheld: bool,
 ) -> String {
@@ -550,10 +556,11 @@ fn state_sha(
     hashing.0.update([0]);
     let _ = serde_json::to_writer(&mut hashing, &scope.info);
     hashing.0.update([0]);
-    let labels = match names_from {
-        None => "no-labels".into(),
-        Some(ALL_DAYS) => "labels".into(),
-        Some(from) => format!("labels {from}"),
+    let labels = match first_days {
+        (None, None | Some(ALL_DAYS)) => "no-labels".into(),
+        (None, Some(from)) => format!("folder label {from}"),
+        (Some(ALL_DAYS), _) => "labels".into(),
+        (Some(from), _) => format!("labels {from}"),
     };
     hashing.0.update(labels.as_bytes());
     hashing.0.update([0]);
@@ -852,11 +859,9 @@ pub(super) fn build_request(
             .iter()
             .any(|((day, _), bucket)| (first..=window.today).contains(day) && !bucket.is_zero())
     };
-    let workspace_labels = target.policy.workspace()
-        && match target.uploader.daily_names() {
-            DailyNames::From(first) => first == ALL_DAYS || used(first),
-            _ => false,
-        };
+    let workspace_labels = target
+        .labels_from()
+        .is_some_and(|first| first == ALL_DAYS || used(first));
     let identity = &scope.info.identity;
     let mut checked = |label: Option<&String>, safe: fn(&str) -> Option<String>| {
         let label = label.filter(|_| workspace_labels)?;

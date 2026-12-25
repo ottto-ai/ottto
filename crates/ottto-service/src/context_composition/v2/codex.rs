@@ -625,6 +625,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             });
             let item = saved_item(&view, counting, labels, tagged, &mut view_type);
             if let Some(call) = call {
+                // Its names go out with the call, so they need the same day.
+                call.day = call.day.filter(|called| ts.is_some() && *called == day);
                 call.items.extend(item);
                 if view_type.is_some() {
                     call.view_type = view_type;

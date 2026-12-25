@@ -123,6 +123,36 @@ fn a_codex_result_on_a_later_day_counts_without_its_calls_name() {
     a_later_result(Source::Codex);
 }
 
+/// Codex logs what ran inside a call on a line of its own.
+#[test]
+fn an_item_from_another_day_leaves_its_call_without_names() {
+    for inside in [Some(3), Some(2), None] {
+        let env = Env::new("names-day-item");
+        let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
+        let call = json!({"type":"response_item","payload":{"type":"custom_tool_call",
+            "name":"exec","call_id":"c1","input":"run()"}});
+        let item = json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"McpToolCall","server":BEFORE,"tool":"lookup",
+            "result":{"content":[{"type":"text","text":"several words"}]}}}});
+        let result = json!({"type":"response_item","payload":{"type":"custom_tool_call_output",
+            "call_id":"c1","output":"several words"}});
+        let meta = json!({"type":"session_meta","payload":{"id":"c1","cwd":env.cwd()}});
+        let mut lines = dated(vec![meta, call], Some(3));
+        lines.extend(dated(vec![item], inside));
+        lines.extend(dated(vec![result], Some(3)));
+        write_records(&transcript(&env, Source::Codex, "first"), &lines);
+        run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
+        let body = &pass.sent.last().unwrap().body;
+        assert!(!tokens(body, 3).is_empty());
+        assert_eq!(
+            body.to_string().contains(BEFORE),
+            inside == Some(3),
+            "{body}"
+        );
+        env.cleanup();
+    }
+}
+
 /// A call saved before its day was kept has none, which is never the result's
 /// day. A build that does not know a field of a saved call reads past it.
 #[test]

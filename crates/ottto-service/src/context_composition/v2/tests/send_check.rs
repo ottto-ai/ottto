@@ -114,6 +114,31 @@ fn transcript(env: &Env, source: Source, name: &str) -> PathBuf {
     }
 }
 
+fn run_at<'a>(
+    env: &'a Env,
+    now: OffsetDateTime,
+    resolver: &'a mut dyn ScopeResolver,
+    repair_left: u64,
+) -> Run<'a> {
+    Run {
+        clock: &env.clock,
+        roster: None,
+        start_verdicts: crate::snapshots::start_verdict_store::load(
+            &env.state,
+            "synthetic-destination",
+            now.unix_timestamp(),
+        ),
+        state_dir: env.state.clone(),
+        now,
+        deadline: Instant::now() + Duration::from_secs(120),
+        resolver,
+        repair_left,
+        repair_budget: REPAIR_BYTES_PER_DAY,
+        large_turn: None,
+        large_set_aside: None,
+    }
+}
+
 /// One pass on day `n`, with the saved start date read as a real pass reads it.
 fn run_pass(
     env: &Env,
@@ -125,23 +150,8 @@ fn run_pass(
     let now = day(n);
     let saved = harvest::saved_state_for_pass(&env.state);
     let start = harvest::saved_start(&saved, Some(uploader.credential));
-    let mut run = Run {
-        clock: &env.clock,
-        roster: None,
-        start_verdicts: crate::snapshots::start_verdict_store::load(
-            &env.state,
-            "synthetic-destination",
-            now.unix_timestamp(),
-        ),
-        state_dir: env.state.clone(),
-        now,
-        deadline: Instant::now() + Duration::from_secs(120),
-        resolver: &mut FolderResolver::default(),
-        repair_left: 0,
-        repair_budget: REPAIR_BYTES_PER_DAY,
-        large_turn: None,
-        large_set_aside: None,
-    };
+    let mut resolver = FolderResolver::default();
+    let mut run = run_at(env, now, &mut resolver, 0);
     let target = UploadTarget {
         uploader,
         machine_id: "machine-test",

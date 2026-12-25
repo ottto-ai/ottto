@@ -85,23 +85,8 @@ impl Folder {
     /// One pass on day `n`: the body it uploaded, if any.
     fn pass(&mut self, n: i64) -> Option<Value> {
         let (now, sent) = (date(n), self.server.sent.payloads.len());
-        let mut run = Run {
-            clock: &self.env.clock,
-            roster: None,
-            start_verdicts: crate::snapshots::start_verdict_store::load(
-                &self.env.state,
-                "synthetic-destination",
-                now.unix_timestamp(),
-            ),
-            state_dir: self.env.state.clone(),
-            now,
-            deadline: Instant::now() + Duration::from_secs(120),
-            resolver: &mut Labelled,
-            repair_left: REPAIR_BYTES_PER_DAY,
-            repair_budget: REPAIR_BYTES_PER_DAY,
-            large_turn: None,
-            large_set_aside: None,
-        };
+        let mut resolver = Labelled;
+        let mut run = run_at(&self.env, now, &mut resolver, REPAIR_BYTES_PER_DAY);
         let target = UploadTarget {
             uploader: &mut self.server,
             machine_id: "machine-test",
@@ -345,6 +330,24 @@ fn a_later_day_sends_a_quiet_folder_once_more() {
     folder.env.cleanup();
 }
 
+/// The same with only folder labels on.
+#[test]
+fn a_later_day_takes_back_a_folder_label_sent_alone() {
+    let mut folder = Folder::new("names-from-day-label", day(1));
+    folder.policy = crate::snapshots::SnapshotUploadPolicy {
+        workspace_labels_enabled: true,
+        ..crate::snapshots::SnapshotUploadPolicy::MOST_PRIVATE
+    };
+    folder.work(1, "s1", BEFORE);
+    let body = folder.pass(1).expect("new work uploads");
+    assert!(names(&body, FOLDER) && !names(&body, BEFORE), "{body}");
+    folder.server.names = DailyNames::From(day(2));
+    let body = folder.pass(2).expect("the later day uploads");
+    assert!(!names(&body, FOLDER), "{body}");
+    assert_eq!(folder.pass(3), None);
+    folder.env.cleanup();
+}
+
 /// An older build keeps the receipt and drops the day it does not know.
 #[test]
 fn a_receipt_without_a_day_was_sent_with_every_name() {
@@ -353,30 +356,26 @@ fn a_receipt_without_a_day_was_sent_with_every_name() {
     folder.pass(1).expect("new work uploads");
     let scope = folder.env.scope(Source::Claude);
     let path = upload::ack_path(&folder.env.state, Source::Claude, &scope.scope_id);
-    let saved = |change: &dyn Fn(&mut Value)| {
-        let mut ack = checkpoint::read_json::<Value>(&path).unwrap().unwrap();
-        change(&mut ack);
+    let read = || checkpoint::read_json::<Value>(&path).unwrap().unwrap();
+    let rewrite = |sent: bool| {
+        let mut ack = read();
+        ack.as_object_mut().unwrap().remove("names_first").unwrap();
+        if sent {
+            ack["state_sha"] = json!("older");
+        }
         checkpoint::write_json(&path, &ack).unwrap();
     };
     // The same content went already: the day is saved without an upload.
-    saved(&|ack| {
-        ack.as_object_mut().unwrap().remove("names_first").unwrap();
-    });
+    rewrite(false);
     assert_eq!(folder.pass(2), None);
-    saved(&|ack| assert_eq!(ack["names_first"], day(1)));
+    assert_eq!(read()["names_first"], day(1));
     // The older build sent it itself: once more, and then quiet.
-    saved(&|ack| {
-        ack.as_object_mut().unwrap().remove("names_first").unwrap();
-        ack["state_sha"] = json!("older");
-    });
+    rewrite(true);
     assert!(folder.pass(2).is_some());
     assert_eq!(folder.pass(2), None);
     // Without a limit the missing day is right.
     folder.server.names = DailyNames::From(ALL_DAYS);
-    saved(&|ack| {
-        ack.as_object_mut().unwrap().remove("names_first").unwrap();
-        ack["state_sha"] = json!("older");
-    });
+    rewrite(true);
     assert_eq!(folder.pass(2), None);
     folder.env.cleanup();
 }
