@@ -7,9 +7,9 @@ use ottto_core::{
     client_control_token, compiled_release_version, execute_local_uninstall, failure_summary,
     ingest_claude_statusline_payload, install_owner_for_path, kickstart_macos_launch_agent,
     kickstart_macos_launch_agent_by, load_or_create_control_token_unless_daemon_owns,
-    local_lifecycle_home_dir, support_dir_in_home, LocalRequestError, TokenStoreError,
-    UninstallExecutionOptions, LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT,
-    OTTTO_SERVICE_BINARY_NAME, OTTTO_SOCKET_ENV,
+    local_lifecycle_home_dir, LocalRequestError, TokenStoreError, UninstallExecutionOptions,
+    LOCAL_CONTROL_REFRESH_TIMEOUT, LOCAL_CONTROL_SOCKET_TIMEOUT, OTTTO_SERVICE_BINARY_NAME,
+    OTTTO_SOCKET_ENV,
 };
 use ottto_protocol::{
     expected_local_control_protocol_version, AgentContextQuery, AgentCostsQuery,
@@ -2970,6 +2970,7 @@ impl From<SourceArg> for SourceKind {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use ottto_core::support_dir_in_home;
 
     #[test]
     fn version_flags_print_shared_release_version_without_daemon() {
