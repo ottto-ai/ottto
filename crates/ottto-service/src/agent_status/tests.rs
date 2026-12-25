@@ -4843,13 +4843,12 @@ fn write_fake_codex_script(dir: &Path, script: &str) {
 }
 
 /// The fake app-server's answers to one probe session, as Python lines run for
-/// each request `line`; the quota answer waits a second while `slow` exists.
+/// each request `line`.
 const FAKE_CODEX_APP_SERVER_ANSWERS: &str = r#"    if '"id":1' in line:
         print('{"id":1,"result":{"userAgent":"fake"}}', flush=True)
     if '"id":"ottto_account"' in line:
         print('{"id":"ottto_account","result":{"account":{"type":"chatgpt","email":"synthetic-user","planType":"pro"},"requiresOpenaiAuth":true}}', flush=True)
     if "account/rateLimits/read" in line:
-        time.sleep(1 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "slow")) else 0)
         print('{"id":"ottto_rate_limits","result":{"rateLimitResetCredits":{"availableCount":2},"rateLimitsByLimitId":{},"rateLimits":{}}}', flush=True)
 "#;
 

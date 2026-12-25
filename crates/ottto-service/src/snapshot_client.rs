@@ -2448,17 +2448,36 @@ mod tests {
             sources: vec!["codex".to_string()],
         };
         for status in ["302 Found", "307 Temporary Redirect"] {
-            let secret = format!("synthetic-snapshot-device-secret-{}", &status[..3]);
-            let backend = RedirectingBackend::start(status);
-            assert!(SnapshotApiClient::new(backend.base_url.clone())
-                .issue_relay_token(&device, &secret, SnapshotSource::Codex)
-                .is_err());
-            let request = backend.finish();
-            assert!(
-                request.starts_with("POST /api/v1/telemetry/devices/device-synthetic/relay-token ")
-            );
-            assert!(request.contains(&format!("X-Ottto-Device-Secret: {secret}")));
-            assert_never_logged(&secret);
+            // The two entry points build different agents.
+            for timeout in [None, Some(Duration::from_secs(5))] {
+                let secret = format!(
+                    "synthetic-snapshot-device-secret-{}-{}",
+                    &status[..3],
+                    timeout.is_some()
+                );
+                let backend = RedirectingBackend::start(status);
+                let client = SnapshotApiClient::new(backend.base_url.clone());
+                let source = SnapshotSource::Codex;
+                let error = match timeout {
+                    None => client.issue_relay_token(&device, &secret, source),
+                    Some(timeout) => {
+                        client.issue_relay_token_with_timeout(&device, &secret, source, timeout)
+                    }
+                }
+                .unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<UploadFailureDiagnostics>()
+                        .expect("a refused status")
+                        .status_family(),
+                    "http_3xx"
+                );
+                let request = backend.finish();
+                assert!(request
+                    .starts_with("POST /api/v1/telemetry/devices/device-synthetic/relay-token "));
+                assert!(request.contains(&format!("X-Ottto-Device-Secret: {secret}")));
+                assert_never_logged(&secret);
+            }
         }
     }
 
@@ -2603,6 +2622,22 @@ mod tests {
             }
         }
         request
+    }
+
+    /// A server may keep sending these two fields; no value of them changes
+    /// or fails the hint.
+    #[test]
+    fn retired_hint_fields_are_ignored() {
+        let decode = |extra: &str| {
+            let hint = serde_json::from_str(&activity_hint_json(extra)).unwrap();
+            serde_json::to_value(decode_activity_hint(hint).unwrap()).unwrap()
+        };
+        for extra in [
+            r#", "codex_cloud_tasks_enabled":true, "codex_cloud_tasks_contract":"cloud_session_changes.v3""#,
+            r#", "codex_cloud_tasks_enabled":"yes", "codex_cloud_tasks_contract":{"v":3}"#,
+        ] {
+            assert_eq!(decode(extra), decode(""));
+        }
     }
 
     #[test]

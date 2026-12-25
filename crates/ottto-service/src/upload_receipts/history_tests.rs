@@ -874,23 +874,24 @@ fn released_v1_history_with_cloud_state_survives_upgrade_and_append() {
 }
 
 /// [regress] A version-2 file (written only by unreleased builds) opens,
-/// returns to version 1 and keeps its receipt rows; any other
+/// returns to version 1 and keeps its receipt and cloud rows; any other
 /// version is refused and left unchanged.
 #[test]
 fn version_two_history_returns_to_version_one_and_others_are_refused() {
     let dir = temp_dir();
-    let rows = {
+    let (rows, cloud) = {
         let mut store = open(&dir);
         store.append(&row(T0, SourceKind::Codex, 3), T0).unwrap();
-        store
-            .conn_for_test()
-            .execute_batch("PRAGMA user_version=2;")
-            .unwrap();
-        raw_receipts(store.conn_for_test())
+        let conn = store.conn_for_test();
+        conn.execute_batch(RELEASED_CLOUD_SCHEMA).unwrap();
+        insert_cloud_rows(conn);
+        conn.execute_batch("PRAGMA user_version=2;").unwrap();
+        (raw_receipts(conn), cloud_rows(conn))
     };
     let store = open(&dir);
     assert_eq!(user_version(store.conn_for_test()), 1);
     assert_eq!(raw_receipts(store.conn_for_test()), rows);
+    assert_eq!(cloud_rows(store.conn_for_test()), cloud);
     assert_eq!(all(&store).len(), 1);
     assert!(old_build_accepts(user_version(store.conn_for_test())));
 
