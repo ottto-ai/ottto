@@ -872,7 +872,7 @@ fn install_staged_account_switch(
     // Only disconnect after confirmation. Token refresh can take the setup
     // lock, so release the directory lock during the cloud call and fence
     // any pass which restarted in the meantime before installing credentials.
-    drop(crate::context_composition::window_credential_change(false));
+    drop(crate::context_composition::window_credential_change());
     let incoming = modern_credential
         .as_ref()
         .map(|(pending, _)| &pending.device)
@@ -2027,7 +2027,8 @@ pub(in crate::control) fn auth_reset(
         .or_state_poisoned()?;
         // An "off" is kept until the old credentials are gone, also on forget.
         crate::agent_status::account_reads_connection_changed(false).or_state_poisoned()?;
-        let _windows = crate::context_composition::window_credential_change(true);
+        // Waiting session days stay for the same account.
+        let _windows = crate::context_composition::window_credential_change();
         let retain_active = seed_owner_snapshot_history_for_logout()?;
         if local_only && retain_active {
             retain_prior_device_credential_for_logout()?;

@@ -960,6 +960,28 @@ fn collect_account_once(
                     TickStop::Grant,
                 );
             }
+            Err(UploadError::GrantRevoked) => {
+                state.last_error_category = Some("grant_revoked".to_string());
+                let _ = state_store.save(&state);
+                // Not saved (a newer approval, or a failed write): the approval
+                // on disk decides again when the next read is due.
+                diagnostics.push(if grants.revoke_for(expected, now).unwrap_or(false) {
+                    info(
+                        "codex_daily_aggregates_consent_withdrawn",
+                        "The approval was withdrawn in Ottto. This Mac saved that and reads nothing until it is approved again.",
+                    )
+                } else {
+                    warning(
+                        "codex_daily_aggregates_consent_withdrawn",
+                        "Ottto says the approval was withdrawn, but this Mac did not save that: its approval changed or could not be written.",
+                    )
+                });
+                return AccountAttempt::stop(
+                    failed(diagnostics, CycleOutcome::Disabled),
+                    "upload_refused",
+                    TickStop::Grant,
+                );
+            }
             Err(UploadError::AccountExcluded) => {
                 // Backend ownership is authoritative. Persist only this opaque
                 // label locally so the next cycle stops before another

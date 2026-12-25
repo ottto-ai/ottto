@@ -11,6 +11,7 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- Session-day counts that wait to be sent now stay on the Mac after you log out or Ottto ends the connection. Counts from the last 14 days can be sent once the same account connects this Mac again.
 - A Codex sign-in that you stop now stays stopped, also when its account check finishes afterwards.
 - Pausing Codex now also stops its automatic limit reads. Refresh limits still reads while Codex is paused.
 - While Claude Code is paused, Ottto no longer renews its accounts' sign-ins in the background. An account whose sign-in expires during the pause can need a new sign-in.

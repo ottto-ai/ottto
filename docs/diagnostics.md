@@ -1401,6 +1401,9 @@ counts, with no paths or values:
   Code starts still counts): workspaces routed to a read inside the folder
   because you trusted it in Claude Code, and workspaces routed to the empty
   folder.
+- `rows_left_out` (this cycle, also on the Codex line below): skills and custom
+  agents left out of the lists read, because an id is in their name. The kind's
+  total still includes them. A list whose upload is then skipped counts too.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,
@@ -1813,6 +1816,12 @@ The `snapshot terminal_census` status line reports the disposition of held
 bodies. The `terminal_contract_retry` and `terminal_contract_retry_exhausted`
 fields were removed from that line. Ordinary quarantine retry activity appears
 in the `quarantine_retry` and `quarantine_retry_body` diagnostics.
+
+The `collector status` line is written after a sent status report when its enabled
+flag, `code` or `cause` changed, and once after a start. `cause` follows only a report
+that carries a block cause (`code=census_blocked`) and uses the report's words:
+`unreadable_events`, `disappeared_files`, `state_loader`, `ownership_incomplete` or
+`other`, the first failed check in that order.
 
 Claude, Codex and Pi share these local scheduling observations.
 `bounded_traversal_transition` rows with `event: starting` or `event: retiring`
