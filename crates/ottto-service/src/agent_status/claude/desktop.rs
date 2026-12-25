@@ -49,8 +49,6 @@ use crate::agent_status::Path;
 use crate::agent_status::PathBuf;
 use crate::agent_status::SourceKind;
 use crate::agent_status::AGENT_STATUS_UPLOAD_SNAPSHOT_MAX;
-use crate::agent_status::CLAUDE_DESKTOP_AGENT_MODE_MAX_FILES_PER_ORG;
-use crate::agent_status::CLAUDE_DESKTOP_CODE_SESSION_MAX_FILES_PER_ORG;
 use crate::agent_status::CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX;
 use crate::agent_status::CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX;
 
@@ -59,18 +57,41 @@ pub(in crate::agent_status) fn claude_desktop_pair_builder<'a>(
     account: &str,
     organization: &str,
 ) -> &'a mut ClaudeDesktopPairBuilder {
-    let canonical_account = crate::claude_local_otel::canonical_uuid(account);
-    let canonical_organization = crate::claude_local_otel::canonical_uuid(organization);
-    let exact = canonical_account.is_some() && canonical_organization.is_some();
+    let (key, exact) = claude_desktop_pair_key(account, organization);
     pair_builders
-        .entry((
-            canonical_account.unwrap_or_else(|| account.to_string()),
-            canonical_organization.unwrap_or_else(|| organization.to_string()),
-        ))
+        .entry(key)
         .or_insert_with(|| ClaudeDesktopPairBuilder {
             exact,
             ..ClaudeDesktopPairBuilder::default()
         })
+}
+
+fn claude_desktop_pair_key(account: &str, organization: &str) -> (ClaudeDesktopPairKey, bool) {
+    let canonical_account = crate::claude_local_otel::canonical_uuid(account);
+    let canonical_organization = crate::claude_local_otel::canonical_uuid(organization);
+    let exact = canonical_account.is_some() && canonical_organization.is_some();
+    let key = (
+        canonical_account.unwrap_or_else(|| account.to_string()),
+        canonical_organization.unwrap_or_else(|| organization.to_string()),
+    );
+    (key, exact)
+}
+
+/// Whether the account's reading may name this session: its newest copy is in
+/// the workspace the reading names. A reading without a workspace may name any.
+fn claude_desktop_reading_may_name(
+    builder: &ClaudeDesktopProfileBuilder,
+    pair_builders: &BTreeMap<ClaudeDesktopPairKey, ClaudeDesktopPairBuilder>,
+    session_id: &str,
+) -> bool {
+    let Some(organization) = builder.current_organization_uuid.as_deref() else {
+        return true;
+    };
+    let (key, _) = claude_desktop_pair_key(&builder.account_uuid, organization);
+    pair_builders
+        .get(&key)
+        .and_then(|workspace| workspace.session_activity_by_id.get(session_id))
+        .is_some_and(|activity| builder.session_activity_by_id.get(session_id) == Some(activity))
 }
 
 /// Takes the observations rather than recomputing them: the statusLine
@@ -165,17 +186,45 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
         &mut pair_builders,
         (&mut previous.agent_mode, &mut metadata_cache.agent_mode),
     );
-    let pairs = claude_desktop_qualified_pairs(pair_builders);
 
-    let builders = builders
-        .into_values()
-        .filter(|builder| {
-            builder.code_session_count > 0
-                || last_known_account_uuid.as_deref() == Some(builder.account_uuid.as_str())
-        })
-        .collect::<Vec<_>>();
+    // Every account seen takes part in ownership, also one without a reading.
+    let mut builders = builders.into_values().collect::<Vec<_>>();
     let duplicate_session_owners = claude_desktop_unambiguous_duplicate_session_owners(&builders);
+    builders.retain(|builder| {
+        builder.code_session_count > 0
+            || last_known_account_uuid.as_deref() == Some(builder.account_uuid.as_str())
+    });
     let mut observations = Vec::new();
+
+    // The account's newest session can be in another workspace than the current
+    // one. The reading then names the current workspace's own newest session,
+    // never one whose newest copy is another account's.
+    for builder in &mut builders {
+        let may_name =
+            |session_id: &str| claude_desktop_reading_may_name(builder, &pair_builders, session_id);
+        if builder.latest_session_id.as_deref().map_or(true, may_name) {
+            continue;
+        }
+        let newest = builder
+            .session_activity_by_id
+            .iter()
+            .filter(|(session_id, _)| {
+                may_name(session_id)
+                    && duplicate_session_owners
+                        .get(*session_id)
+                        .map_or(true, |owner| {
+                            owner
+                                .as_ref()
+                                .is_some_and(|(account, _)| account == &builder.account_uuid)
+                        })
+            })
+            .map(|(session_id, activity)| (*activity, session_id.clone()))
+            .max();
+        builder.latest_session_id = newest.as_ref().map(|(_, session_id)| session_id.clone());
+        if let Some((activity, _)) = newest {
+            builder.latest_activity_epoch_seconds = activity;
+        }
+    }
 
     for builder in &builders {
         let mut profile = builder.clone();
@@ -209,19 +258,20 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
         .collect::<Vec<_>>();
     resolved_duplicate_sessions
         .sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
-    for (session_id, account_uuid, activity) in resolved_duplicate_sessions
-        .into_iter()
-        .take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
+    // Only sessions an extra reading can name count against the limit.
+    let nameable = resolved_duplicate_sessions.into_iter().filter_map(
+        |(session_id, account_uuid, activity)| {
+            let builder = builders.iter().find(|builder| {
+                builder.account_uuid == account_uuid
+                    && claude_desktop_reading_may_name(builder, &pair_builders, &session_id)
+            })?;
+            (builder.latest_session_id.as_deref() != Some(session_id.as_str()))
+                .then_some((session_id, builder, activity))
+        },
+    );
+    for (session_id, builder, activity) in
+        nameable.take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
     {
-        let Some(builder) = builders
-            .iter()
-            .find(|builder| builder.account_uuid == account_uuid)
-        else {
-            continue;
-        };
-        if builder.latest_session_id.as_deref() == Some(session_id.as_str()) {
-            continue;
-        }
         let mut session_builder = builder.clone();
         session_builder.latest_session_id = Some(session_id);
         session_builder.latest_activity_epoch_seconds = activity;
@@ -236,7 +286,7 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
 
     ClaudeDesktopScan {
         observations,
-        pairs,
+        pairs: claude_desktop_qualified_pairs(pair_builders),
     }
 }
 
@@ -356,7 +406,6 @@ pub(in crate::agent_status) fn collect_claude_desktop_code_sessions(
             for file in files
                 .flatten()
                 .filter(|entry| looks_like_local_json_file(entry.path().as_path()))
-                .take(CLAUDE_DESKTOP_CODE_SESSION_MAX_FILES_PER_ORG)
             {
                 let metadata = claude_desktop_session_metadata(file.path(), previous, current);
                 let metadata_activity = metadata.as_ref().and_then(|metadata| {
@@ -440,7 +489,6 @@ pub(in crate::agent_status) fn collect_claude_desktop_agent_mode_sessions(
             for file in files
                 .flatten()
                 .filter(|entry| looks_like_local_json_file(entry.path().as_path()))
-                .take(CLAUDE_DESKTOP_AGENT_MODE_MAX_FILES_PER_ORG)
             {
                 let Some(metadata) =
                     claude_desktop_session_metadata(file.path(), previous, current)
