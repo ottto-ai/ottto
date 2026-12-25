@@ -591,7 +591,7 @@ by type. With readable labels on, a part can include the checked name of
 the tool, MCP server, skill or agent, and the path of an instruction file
 inside its repository. For a connector added through claude.ai, the name is
 the one the Claude app wrote beside the connector's own id in the session
-log. That id never leaves the Mac. An instruction file outside the
+log. An instruction file outside the
 repository is counted without a name. With readable labels off, parts have
 no names. The text of a part never leaves the Mac.
 
@@ -1031,8 +1031,7 @@ already running can still send them.
 
 Turning labels off does not delete names the Ottto server already has. That
 includes any it stored earlier from uploads that arrived while labels were off.
-They are hidden on Ottto's pages while labels are off, except the names of custom
-agent types, which can still show there and in answers from the Ottto connector.
+They are hidden on Ottto's pages while labels are off.
 Names that are still stored can show again when you turn labels back on. The
 uploads differ: a later upload without names can replace the names of MCP servers,
 tools and custom agents and the paths of opening files in a session, the stored

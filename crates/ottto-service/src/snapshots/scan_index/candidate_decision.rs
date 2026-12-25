@@ -328,6 +328,7 @@ impl ScanIndex {
             codex_counting_owner: old.and_then(|entry| entry.codex_counting_owner.clone()),
             opened_changed_nanos: candidate.fingerprint_changed_nanos,
             opened_birth_nanos: candidate.fingerprint_birth_nanos,
+            codex_sent_counts: old.and_then(|entry| entry.codex_sent_counts.clone()),
             upload_context_receipt: old.and_then(|entry| entry.upload_context_receipt.clone()),
         }
     }

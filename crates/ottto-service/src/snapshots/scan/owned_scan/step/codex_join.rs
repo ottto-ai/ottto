@@ -369,6 +369,7 @@ impl OwnedSourceScan {
                 }
                 self.identified_candidates
                     .retain(|candidate| !grouped_paths.contains(&local_index_key(&candidate.path)));
+                let summed = codex_file_join::summed_owners(&self.index);
                 let held = self
                     .identified_candidates
                     .iter()
@@ -377,6 +378,8 @@ impl OwnedSourceScan {
                             .owner_for_path(&candidate.path)
                             .is_some_and(|owner| {
                                 inventory.membership_complete(owner, affected_owners.as_ref())
+                                    && (summed.is_empty()
+                                        || !summed.contains(codex_protected_owner(owner).as_str()))
                             })
                     })
                     .map(|candidate| local_index_key(&candidate.path))
@@ -589,19 +592,7 @@ impl OwnedSourceScan {
                             "changed_after_sent",
                         );
                     }
-                    if let Some(context) = self.sampling.as_ref() {
-                        context.cache.group_attempted(
-                            &context.namespace,
-                            &boot.key,
-                            sampled_scan::codex_cursor::census_token(&self.index).as_deref(),
-                        );
-                    }
-                    codex_file_join::disclose_members(
-                        &codex_file_join::refusal_disclosure(),
-                        &boot.group.members,
-                        &mut self.index,
-                        targets!(self),
-                    );
+                    self.hold_codex_group(&boot);
                     return true;
                 }
                 codex_file_join::Boot::Ready => {
@@ -724,6 +715,20 @@ impl OwnedSourceScan {
                     }
                 }
             }
+            // A sum reads every file in full: at most once in six hours for
+            // one session, also after a restart or a refused sum. Only a sum
+            // that waits for its answer follows the retry of its upload.
+            if boot.independent()
+                && !boot.awaits_answer(&self.index)
+                && !sampled_audit::group_read_admitted(&mut self.index, &boot.group.members)
+            {
+                tail_source::counters::bump(self.source, "codex_joined_session", "read_waits");
+                if let Some(context) = self.sampling.as_ref() {
+                    context.cache.cursor_unwait(&context.namespace, &boot.key);
+                }
+                self.hold_codex_group(&boot);
+                return true;
+            }
             // No group byte or member cap: a group larger than
             // the singleton budget pages through the cursor; without one
             // (unsupported layout, uncached scan) it is read in one page
@@ -811,6 +816,23 @@ impl OwnedSourceScan {
             return true;
         }
         false
+    }
+
+    /// Settle a group that is not read in this generation as terminal debt.
+    fn hold_codex_group(&mut self, boot: &codex_file_join::GroupBoot) {
+        if let Some(context) = self.sampling.as_ref() {
+            context.cache.group_attempted(
+                &context.namespace,
+                &boot.key,
+                sampled_scan::codex_cursor::census_token(&self.index).as_deref(),
+            );
+        }
+        codex_file_join::disclose_members(
+            &codex_file_join::refusal_disclosure(),
+            &boot.group.members,
+            &mut self.index,
+            targets!(self),
+        );
     }
 
     /// With no file and no boot active: drop a lease left without its job,

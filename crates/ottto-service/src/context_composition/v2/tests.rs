@@ -748,6 +748,7 @@ impl Uploader for Capture {
 }
 
 struct Env {
+    start: Option<Day>,
     clock: window_upload::PassClock,
     root: PathBuf,
     state: PathBuf,
@@ -771,6 +772,7 @@ impl Env {
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         Self {
+            start: None,
             clock: Default::default(),
             root: root.join("transcripts"),
             state,
@@ -855,7 +857,7 @@ impl Env {
             policy: crate::snapshots::SnapshotUploadPolicy::default(),
             details_enabled: false,
             names_withheld: false,
-            start: None,
+            start: self.start,
         });
         fs::create_dir_all(&self.root).unwrap();
         run_source(&mut run, source, from_ref(&self.root), target, None)

@@ -1297,6 +1297,7 @@ fn index_entry(source_file_fingerprint: &str) -> crate::snapshots::ScanIndexEntr
         scan_identity_version: None,
         codex_joined_member_set: None,
         codex_captured_joined_member_set: None,
+        codex_sent_counts: None,
         codex_protected_owner: None,
         codex_applied_tier_receipt: None,
         codex_applied_tier_receipt_required: false,

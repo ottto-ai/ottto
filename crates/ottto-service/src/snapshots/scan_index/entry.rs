@@ -1,7 +1,10 @@
 //! One scan index entry: the stored listing stamp and Codex custody of a
 //! single source file.
 
-use super::serde_lenient::{deserialize_codex_counting_owner, deserialize_codex_protected_owner};
+use super::serde_lenient::{
+    deserialize_codex_counting_owner, deserialize_codex_protected_owner,
+    deserialize_lenient_default,
+};
 use crate::snapshots::*;
 use crate::snapshots::{codex_file_join, sources::codex::eof_fragment};
 
@@ -38,9 +41,9 @@ pub struct ScanIndexEntry {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_codex_protected_owner"
+        deserialize_with = "deserialize_codex_counting_owner"
     )]
-    pub codex_captured_joined_member_set: Option<String>,
+    pub codex_captured_joined_member_set: Option<Box<str>>,
     /// Hash-only logical owner for protecting joined/priced history from a
     /// state-only replacement after physical source retirement. No attribution.
     #[serde(
@@ -94,6 +97,14 @@ pub struct ScanIndexEntry {
     /// stored ctime belongs to. Zero (unavailable) never adopts the ctime.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub(crate) opened_birth_nanos: u64,
+    /// What the last sum sent for this file's session counted, for a session
+    /// summed from several files. Older binaries drop it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_default"
+    )]
+    pub codex_sent_counts: Option<Box<codex_file_join::SentCounts>>,
     /// Local-only exact current-context acceptance. Appended for old readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) upload_context_receipt: Option<upload_context_receipt::Receipt>,
@@ -175,4 +186,4 @@ impl ScanIndexEntry {
             || self.codex_captured_uncommitted
     }
 }
-crate::heap_layout_bound::fields!(ScanIndexEntry; codex_fragment, size_bytes, modified_unix_seconds, modified_unix_nanos, source_file_fingerprint, last_snapshot_fingerprint, last_upload_body_witness, effective_upload_body_witness_revision, scan_identity_version, codex_joined_member_set, codex_captured_joined_member_set, codex_protected_owner, codex_applied_tier_receipt, codex_applied_tier_receipt_required, codex_captured_tier_receipt, codex_captured_tier_receipt_required, codex_captured_uncommitted, codex_counting_v2, codex_counting_owner, opened_changed_nanos, opened_birth_nanos, upload_context_receipt);
+crate::heap_layout_bound::fields!(ScanIndexEntry; codex_fragment, size_bytes, modified_unix_seconds, modified_unix_nanos, source_file_fingerprint, last_snapshot_fingerprint, last_upload_body_witness, effective_upload_body_witness_revision, scan_identity_version, codex_joined_member_set, codex_captured_joined_member_set, codex_protected_owner, codex_applied_tier_receipt, codex_applied_tier_receipt_required, codex_captured_tier_receipt, codex_captured_tier_receipt_required, codex_captured_uncommitted, codex_counting_v2, codex_counting_owner, opened_changed_nanos, opened_birth_nanos, codex_sent_counts, upload_context_receipt);
