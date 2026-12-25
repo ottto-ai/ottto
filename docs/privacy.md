@@ -1031,8 +1031,7 @@ already running can still send them.
 
 Turning labels off does not delete names the Ottto server already has. That
 includes any it stored earlier from uploads that arrived while labels were off.
-They are hidden on Ottto's pages while labels are off, except the names of custom
-agent types, which can still show there and in answers from the Ottto connector.
+They are hidden on Ottto's pages while labels are off.
 Names that are still stored can show again when you turn labels back on. The
 uploads differ: a later upload without names can replace the names of MCP servers,
 tools and custom agents and the paths of opening files in a session, the stored
