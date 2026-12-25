@@ -679,7 +679,7 @@ fn transport_errors_keep_the_contract_without_observation_on_scan_worker() {
                 let body = if token {
                     r#"{"token":"synthetic-token","expires_at":"2026-08-02T10:00:00Z"}"#
                 } else if invalid_hint {
-                    r#"{"source":"claude_code","server_time":"2026-08-02T10:00:00Z","last_data_at":null,"record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,"backfill_window_days":18446744073709551615,"recommended_scan_after":"2026-08-02T10:05:00Z"}"#
+                    r#"{"source":"claude_code","server_time":"2026-08-02T10:00:00Z","last_data_at":null,"record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,"backfill_window_days":18446744073709551615,"history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-08-02T10:05:00Z"}"#
                 } else {
                     r#"{"error":"synthetic"}"#
                 };

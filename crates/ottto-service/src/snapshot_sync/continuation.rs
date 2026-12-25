@@ -1363,7 +1363,6 @@ use super::cycle_body_witness_revision;
 use super::cycle_replay_generation;
 use super::cycle_sampled_scope;
 use super::cycle_upload_context;
-use super::load_backfill_state;
 use super::prepare::arm_selection;
 use super::prepare_upload_progress_for_cycle_with_reoffer;
 use super::reason_reoffer;
@@ -1401,9 +1400,11 @@ pub(super) struct ContinuationInputs {
     pub(super) upload_progress_path: PathBuf,
     pub(super) evidence: Option<crate::snapshots::CodexContinuationEvidence>,
     pub(super) runtime_context: continuation::RuntimeContext,
+    /// The start of the ordinary page this one follows.
+    pub(super) start: crate::backfill::KnownStart,
 }
 
-crate::heap_layout_bound::fields!(ContinuationInputs; codex_preludes, account_witness, activity_hint,
+crate::heap_layout_bound::fields!(ContinuationInputs; start, codex_preludes, account_witness, activity_hint,
     receipt_window_days, cache_observations_enabled,
     codex_scan_homes, attribution_context, upload_policy,
     upload_destination_namespace, receipt_client, index_path, upload_progress_path, evidence, runtime_context; shared codex_versions);
@@ -1458,6 +1459,7 @@ pub(super) fn take_continuation_inputs(
         codex_versions,
         evidence: None,
         runtime_context: continuation::runtime_context(),
+        start: preparation.backfill_state.known_start(),
         account_witness: preparation.account_witness,
         activity_hint,
         receipt_window_days: preparation.receipt_window_days,
@@ -1658,7 +1660,8 @@ pub(super) fn prepare_continuation_source(
         crate::snapshots::snapshot_quarantine_witness_for_context(source, &upload_context),
     )?;
     upload_progress.configure_ack_capacity(&index);
-    let backfill_state = load_backfill_state(support_dir);
+    let backfill_state =
+        crate::backfill::BackfillState::load_with_start(support_dir, inputs.start.clone());
     let replay_generation = cycle_replay_generation(source, &inputs.upload_destination_namespace);
     if backfill_replay_pending(
         source,

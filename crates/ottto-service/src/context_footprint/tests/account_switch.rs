@@ -2,6 +2,7 @@
 //! changed on this Mac, and what it sends when the account changes during the
 //! pass. Each case runs for Claude Code and for Codex.
 use super::*;
+use crate::backfill::{nothing_saved, StartAnswer};
 use crate::snapshot_client::config_upload_backend;
 use ottto_protocol::{
     LocalAccountBinding, LocalAccountOrganization, LocalAccountState, LocalAccountUser,
@@ -116,9 +117,17 @@ impl Mac {
         self.files_of(user)
     }
 
-    /// A pass that begins at noon of the day the case began.
+    /// A pass that begins at noon of the day the case began. The server says
+    /// "no start" where nothing is saved, and gives no answer where something
+    /// is: these cases are about what is saved.
     fn pass(&self, device: &LocalDeviceBinding) -> PassAccount {
-        PassAccount::begin_at(device, &self.support, self.noon(0))
+        let saved = crate::backfill::load_backfill_state_for_send(&self.support);
+        let answer = nothing_saved(&saved).then_some(StartAnswer::None);
+        self.pass_told(device, answer.as_ref())
+    }
+
+    fn pass_told(&self, device: &LocalDeviceBinding, answer: Option<&StartAnswer>) -> PassAccount {
+        PassAccount::begin_at(device, self.noon(0)).start("secret", &self.support, answer)
     }
 }
 
@@ -254,7 +263,7 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
         "undated",
     ];
     let cases: [(&str, Setup, &[&str]); 8] = [
-        // Nothing was ever saved: every folder goes, as before.
+        // Nothing was ever saved, and the server knows no start.
         ("no start file", |mac| mac.files_of("a"), ALL),
         (
             "start fresh",
@@ -349,7 +358,7 @@ fn a_saved_start_decides_which_recent_folders_a_pass_takes() {
 /// account takes. One that an old transcript and a new one both name goes,
 /// and is not counted as left; one that two old transcripts name counts once.
 /// [behaviour] The whole history is a known person's whose sign-in brought
-/// it. A state file that is gone says neither.
+/// it. A state file that is gone says neither, until the server does.
 #[test]
 #[serial_test::serial]
 fn the_whole_history_needs_a_sign_in_that_brought_it() {
@@ -359,7 +368,10 @@ fn the_whole_history_needs_a_sign_in_that_brought_it() {
     let device = mac.sign_in("b", Some(mac.noon(-4)));
     assert!(!mac.pass(&device).takes_whole_history());
     fs::remove_file(crate::backfill::backfill_state_path(&mac.support)).unwrap();
-    assert!(!mac.pass(&device).takes_whole_history());
+    assert!(!mac.pass_told(&device, None).takes_whole_history());
+    assert!(mac
+        .pass_told(&device, Some(&StartAnswer::None))
+        .takes_whole_history());
     // No account file: nobody is known to be signed in.
     let device = mac.sign_in("c", None);
     assert!(mac.pass(&device).takes_whole_history());

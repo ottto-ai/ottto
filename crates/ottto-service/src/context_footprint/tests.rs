@@ -1608,7 +1608,7 @@ fn repository_identity_withholds_labels_unless_a_hint_allows_them() {
             "record_count_15m": 0, "record_count_24h": 0,
             "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
             "workspace_labels_enabled": labels,
-            "recommended_scan_after": "2026-10-25T10:05:00Z",
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-10-25T10:05:00Z",
         }))
         .unwrap()
     };
@@ -2453,7 +2453,7 @@ fn instruction_paths_need_an_explicit_labels_on_hint() {
                 serde_json::from_str(&format!(
                     r#"{{"source":"claude_code","server_time":"2026-10-22T10:00:00Z","last_data_at":null,
                     "record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,
-                    "backfill_window_days":183,"recommended_scan_after":"2026-10-22T10:05:00Z"{extra}}}"#
+                    "backfill_window_days":183,"history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-10-22T10:05:00Z"{extra}}}"#
                 ))
                 .unwrap(),
             )

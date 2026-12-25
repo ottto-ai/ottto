@@ -26,7 +26,7 @@ fn continuation_hint(with_key: bool) -> crate::snapshot_client::ActivityHintResp
         "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true,
         "backfill_window_days": 30,
-        "recommended_scan_after": "2026-10-24T00:05:00Z",
+        "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-10-24T00:05:00Z",
         "session_attribution_enabled": true,
         "session_attribution_hmac_key_version":
             crate::session_attribution::SESSION_ATTRIBUTION_HMAC_KEY_VERSION,

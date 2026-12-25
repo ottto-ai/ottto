@@ -3001,7 +3001,7 @@ fn advertised_cap_absent_or_invalid_is_byte_identical_to_main() {
     assert!(main.request_identity_refusals > 0);
     let main_bytes = serde_json::to_vec(&main).unwrap();
     for value in [None, Some(json!("3145728")), Some(json!(655_359))] {
-        let mut hint = json!({"source":"claude_code", "server_time":"2026-10-31T00:00:00Z", "last_data_at":null, "record_count_15m":0, "record_count_24h":0, "local_usage_reconciliation_enabled":true, "backfill_window_days":183,"recommended_scan_after":"2026-10-31T00:01:00Z"});
+        let mut hint = json!({"source":"claude_code", "server_time":"2026-10-31T00:00:00Z", "last_data_at":null, "record_count_15m":0, "record_count_24h":0, "local_usage_reconciliation_enabled":true, "backfill_window_days":183,"history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-10-31T00:01:00Z"});
         if let Some(value) = value {
             hint["max_snapshot_item_bytes"] = value;
         }

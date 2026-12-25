@@ -650,7 +650,7 @@ fn hint_extra(names: bool, contract: bool, extra: Value) -> ActivityHintResponse
         "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
         "record_count_15m": 0, "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-        "recommended_scan_after": "2026-12-07T00:05:00Z",
+        "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-12-07T00:05:00Z",
         "session_titles_enabled": names, "workspace_labels_enabled": names,
         "agent_memory_inventory_contract": contract.then_some(SCHEMA),
     });
@@ -1054,7 +1054,7 @@ fn no_contract_in_the_hint_sends_nothing() {
             "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
             "record_count_15m": 0, "record_count_24h": 0,
             "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-            "recommended_scan_after": "2026-12-07T00:05:00Z",
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-12-07T00:05:00Z",
             "session_titles_enabled": true, "workspace_labels_enabled": true,
         });
         decode_activity_hint(value.take()).unwrap()
@@ -1064,7 +1064,7 @@ fn no_contract_in_the_hint_sends_nothing() {
             "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
             "record_count_15m": 0, "record_count_24h": 0,
             "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-            "recommended_scan_after": "2026-12-07T00:05:00Z",
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-12-07T00:05:00Z",
             "session_titles_enabled": true, "workspace_labels_enabled": true,
             "agent_memory_inventory_contract": contract,
         }))

@@ -672,7 +672,7 @@ fn request_labels_need_a_fetched_hint_that_allows_them() {
             "record_count_15m": 0, "record_count_24h": 0,
             "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
             "workspace_labels_enabled": labels,
-            "recommended_scan_after": "2026-10-25T10:05:00Z",
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-10-25T10:05:00Z",
         }))
         .unwrap()
     };
@@ -1817,7 +1817,7 @@ fn login_fields_on_the_prelude_wire() {
             "source":"codex", "server_time":"2026-01-01T00:00:00Z",
             "record_count_15m":0, "record_count_24h":0,
             "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
-            "recommended_scan_after":"2026-01-01T00:05:00Z",
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-01-01T00:05:00Z",
             "workspace_labels_enabled":labels, "codex_footprint_login_contract":version
         }))
         .unwrap();

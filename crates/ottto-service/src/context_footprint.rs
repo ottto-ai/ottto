@@ -491,7 +491,7 @@ fn harvest_source(
     let identity = destination_identity(device, machine_id, api_base_url);
     // Read once: the folders this account takes, and who must still be signed
     // in when each upload goes out.
-    let account = PassAccount::begin(device, support_dir);
+    let account = PassAccount::begin(device);
     let marker = org_disabled_marker_path(support_dir);
     let issued_at = std::time::SystemTime::now();
     match crate::snapshot_sync::small_source_upload(SnapshotSource::ClaudeCode, || {
@@ -514,6 +514,7 @@ fn harvest_source(
             ) {
                 return Ok(ContextHarvestOutcome::default());
             }
+            let account = account.start(device_secret, support_dir, hint.account_start.as_ref());
             let rules = FootprintRules::for_pass(support_dir, &identity, Some(&hint));
             let harvested = harvest_recent_workspaces(
                 client,
@@ -559,6 +560,7 @@ fn harvest_source(
         eprintln!("context footprint waits for the settings: request failed");
         return Ok(ContextHarvestOutcome::default());
     }
+    let account = account.start(device_secret, support_dir, None);
     harvest_recent_workspaces(
         client,
         &mint,

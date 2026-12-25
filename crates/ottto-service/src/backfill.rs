@@ -24,6 +24,11 @@ use crate::snapshots::{
     CODEX_SNAPSHOT_PARSER_VERSION, PI_SNAPSHOT_PARSER_VERSION,
 };
 
+mod account_start;
+#[cfg(test)]
+pub(crate) use account_start::nothing_saved;
+pub(crate) use account_start::{signed_in_user, KnownStart, PassStart, StartAnswer, StartOwner};
+
 const BACKFILL_STATE_FILENAME: &str = "snapshot_backfill_state.json";
 
 /// Explicit protected-list intent, kept outside the rebuildable scan index.
@@ -139,6 +144,10 @@ pub struct BackfillState {
     /// unknown policy holds it (cross-org `full` move).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim_backfill_policy_full: bool,
+    /// The connection the server told that its account has no start here. With
+    /// neither this nor a start, nothing is known: see `account_start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_start_device_id: Option<String>,
     /// Set only by a well-formed protected-list read, including an empty list.
     /// Never automatically cleared by a claim, index rebuild or census.
     #[serde(default, skip_serializing_if = "ClaudeHistoryListIntent::is_absent")]
@@ -588,6 +597,8 @@ pub fn apply_claim_backfill_policy_for_destination(
     let unusable = sign_in.is_some();
     let mut kept = false;
     update_backfill_state(state_dir, |state| {
+        // It was the answer to an earlier connection.
+        state.no_start_device_id = None;
         let mut new_cutoff = usable.map(str::to_string);
         if let Some((now, text)) = sign_in {
             let same_claim = destination_namespace.is_some()
@@ -2180,7 +2191,7 @@ mod tests {
     }
 }
 
-crate::heap_layout_bound::fields!(BackfillState; completed_destination_replays, first_census_ends, first_read_tiers, completed_parser_versions, completed_replay_revisions, completed_destination_namespaces, last_completed_at, last_report, backfill_cutoff_at, backfill_cutoff_user_id, backfill_cutoff_destination_namespace, prior_history_unverified, claim_backfill_policy_full, claude_history_list_intent);
+crate::heap_layout_bound::fields!(BackfillState; completed_destination_replays, first_census_ends, first_read_tiers, completed_parser_versions, completed_replay_revisions, completed_destination_namespaces, last_completed_at, last_report, backfill_cutoff_at, backfill_cutoff_user_id, backfill_cutoff_destination_namespace, prior_history_unverified, claim_backfill_policy_full, no_start_device_id, claude_history_list_intent);
 
 crate::heap_layout_bound::fields!(FirstReadTier; days, done, stopped, finished);
 

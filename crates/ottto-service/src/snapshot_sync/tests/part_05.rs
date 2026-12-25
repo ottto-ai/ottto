@@ -249,7 +249,7 @@ fn snapshot_status_server_with_hint_extras_and_batch(
             } else if request.contains("/activity-hints") {
                 let (hint, extra) = hints.next().expect("one hint per receipt");
                 format!(
-                    r#"{{"source":"codex","server_time":"2026-06-01T10:00:00Z","last_data_at":null,"record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,"backfill_window_days":{hint}{extra},"recommended_scan_after":"2026-06-01T10:05:00Z"}}"#
+                    r#"{{"source":"codex","server_time":"2026-06-01T10:00:00Z","last_data_at":null,"record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,"backfill_window_days":{hint}{extra},"history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-06-01T10:05:00Z"}}"#
                 )
             } else {
                 captured

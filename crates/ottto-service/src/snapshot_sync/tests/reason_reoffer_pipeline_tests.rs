@@ -196,7 +196,7 @@ impl ReofferServer {
                         "session_request_account_source_contract":"session_request_account_source:v1",
                         "last_data_at":null,"record_count_15m":0,"record_count_24h":0,
                         "local_usage_reconciliation_enabled":true,"backfill_window_days":183,
-                        "recommended_scan_after":"2099-01-01T00:00:00Z"});
+                        "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2099-01-01T00:00:00Z"});
                     if *current.lock().unwrap() == Answer::MixedReceivers {
                         hint["entrypoint_inherited_supported"] = true.into();
                     }

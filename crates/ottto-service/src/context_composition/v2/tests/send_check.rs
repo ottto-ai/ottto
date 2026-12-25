@@ -1,6 +1,7 @@
 //! Which account a changed-days upload belongs to when the signed-in account
 //! changes during a pass, and between two passes.
 use super::*;
+use crate::backfill::{nothing_saved, PassStart, StartAnswer, StartOwner};
 use crate::context_composition::v2::upload::{DailyNames, ALL_DAYS};
 use std::{cell::Cell, rc::Rc};
 
@@ -139,7 +140,9 @@ fn run_at<'a>(
     }
 }
 
-/// One pass on day `n`, with the saved start date read as a real pass reads it.
+/// One pass on day `n`, with the start read as a real pass reads it. The
+/// server says "no start" where nothing is saved, and gives no answer where
+/// something is: these cases are about what is saved.
 fn run_pass(
     env: &Env,
     source: Source,
@@ -148,8 +151,20 @@ fn run_pass(
     uploader: &mut Pass,
 ) -> SourceStats {
     let now = day(n);
-    let saved = harvest::saved_state_for_pass(&env.state);
-    let start = harvest::saved_start(&saved, Some(uploader.credential));
+    let saved = crate::backfill::load_backfill_state_for_send(&env.state);
+    let answer = nothing_saved(&saved).then_some(StartAnswer::None);
+    let device = ottto_core::LocalDeviceBinding {
+        device_id: destination.into(),
+        machine_id: None,
+        sources: Vec::new(),
+    };
+    let owner = StartOwner {
+        user: Some(uploader.credential),
+        device: &device,
+        destination_namespace: "synthetic",
+    };
+    let saved = PassStart::read(&env.state, &owner, answer.as_ref());
+    let start = saved.first_day();
     let mut resolver = FolderResolver::default();
     let mut run = run_at(env, now, &mut resolver, 0);
     let target = UploadTarget {
@@ -169,7 +184,7 @@ fn run_pass(
         Source::Claude => crate::snapshots::SnapshotSource::ClaudeCode,
         Source::Codex => crate::snapshots::SnapshotSource::Codex,
     };
-    let cutoff = harvest::history_cutoff(&saved, "synthetic", snapshots);
+    let cutoff = harvest::history_cutoff(&saved.state, "synthetic", snapshots);
     run_source(&mut run, source, from_ref(&env.root), Some(target), cutoff)
 }
 
@@ -711,43 +726,6 @@ fn brings_the_history(source: Source) {
     assert_eq!(has(&sent[0].body, 0, BEFORE), (true, true));
     assert_eq!(has(&sent[0].body, 1, BEFORE), (true, true));
     handover.env.cleanup();
-}
-
-#[test]
-fn a_start_date_is_the_first_whole_day_and_an_unclear_one_no_day() {
-    let state =
-        |saved: Option<&str>, owner: Option<&str>, lost: bool| crate::backfill::BackfillState {
-            backfill_cutoff_at: saved.map(str::to_owned),
-            backfill_cutoff_user_id: owner.map(str::to_owned),
-            prior_history_unverified: lost,
-            ..Default::default()
-        };
-    let first = |saved: Option<&str>, owner: Option<&str>, lost: bool| {
-        harvest::saved_start(&state(saved, owner, lost), Some("b"))
-    };
-    let saved = rfc(1);
-    assert_eq!(first(None, None, false), None);
-    assert_eq!(
-        first(Some(&saved), Some("b"), false),
-        Some(day_of(day(2).date()))
-    );
-    assert_eq!(first(Some("soon"), Some("b"), false), Some(Day::MAX));
-    // The last second of the calendar, written an hour west of UTC.
-    let late = "9999-12-31T23:59:59-01:00";
-    assert_eq!(first(Some(late), Some("b"), false), Some(Day::MAX));
-    assert_eq!(first(None, None, true), Some(Day::MAX));
-    // Saved for another account, or for none.
-    assert_eq!(first(Some(&saved), Some("a"), false), Some(Day::MAX));
-    assert_eq!(first(Some(&saved), None, false), Some(Day::MAX));
-    // What is left of a start whose time is gone.
-    assert_eq!(first(None, Some("b"), false), Some(Day::MAX));
-    let mut left = state(None, None, false);
-    left.backfill_cutoff_destination_namespace = Some("destination".into());
-    assert_eq!(harvest::saved_start(&left, Some("b")), Some(Day::MAX));
-    // The account file cannot be read in this pass.
-    let own = state(Some(&saved), Some("b"), false);
-    assert_eq!(harvest::saved_start(&own, None), Some(Day::MAX));
-    assert_eq!(harvest::saved_start(&state(None, None, false), None), None);
 }
 
 #[test]

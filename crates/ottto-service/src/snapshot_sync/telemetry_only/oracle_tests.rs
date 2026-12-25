@@ -180,7 +180,7 @@ fn hint_json() -> Value {
     json!({
         "source":"claude_code", "server_time":AT, "record_count_15m":0,
         "record_count_24h":0, "local_usage_reconciliation_enabled":true,
-        "backfill_window_days":30, "recommended_scan_after":AT,
+        "backfill_window_days":30, "history_start_state":"none","history_start_at":null,"recommended_scan_after":AT,
         "snapshot_head_cas_enabled":true,
         "claude_otel_only_sessions_contract":"claude_otel_only_sessions:v1",
         "claude_otel_only_pairing_floor":"2026-08-02T06:00:00Z",

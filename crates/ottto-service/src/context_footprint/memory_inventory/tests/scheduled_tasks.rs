@@ -46,7 +46,7 @@ fn hint_with(contract: Option<&str>, names: bool, extra: Value) -> ActivityHintR
         "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
         "record_count_15m": 0, "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-        "recommended_scan_after": "2026-12-07T00:05:00Z",
+        "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-12-07T00:05:00Z",
         "session_titles_enabled": names, "workspace_labels_enabled": names,
         "session_attribution_enabled": true,
         "session_attribution_hmac_key": URL_SAFE_NO_PAD.encode(KEY),

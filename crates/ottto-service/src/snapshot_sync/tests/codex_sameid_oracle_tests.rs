@@ -641,7 +641,7 @@ fn codex_group_finish_uploads_after_its_capture_on_a_state_store() {
             "server_time":"2026-10-27T08:00:00Z","last_data_at":null,
             "record_count_15m":0,"record_count_24h":0,
             "local_usage_reconciliation_enabled":true,"backfill_window_days":183,
-            "recommended_scan_after":"2026-10-27T08:05:00Z"}))
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-10-27T08:05:00Z"}))
         .unwrap(),
         receipt_window_days: 183,
         upload_destination_namespace: namespace.clone(),

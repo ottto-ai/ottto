@@ -71,6 +71,10 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         value.get("names_first_day_state"),
         value.get("names_first_day"),
     );
+    hint.account_start = crate::backfill::StartAnswer::decode(
+        value.get("history_start_state"),
+        value.get("history_start_at"),
+    );
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)

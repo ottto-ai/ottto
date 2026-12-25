@@ -1432,7 +1432,7 @@ pub(crate) fn harvest_source(
     let identity = destination_identity(device, machine_id, api_base_url);
     // Read once: the session starts this account takes, and who must still
     // be signed in when each upload goes out.
-    let account = PassAccount::begin(device, support_dir);
+    let account = PassAccount::begin(device);
     let marker = support_dir.join(STATE_DIR).join("org_disabled");
     // This marker historically stored the disabled destination as a JSON string.
     let marker_identity = serde_json::to_string(&identity)?;
@@ -1454,6 +1454,8 @@ pub(crate) fn harvest_source(
         return Ok(());
     }
     let labels_enabled = rules.policy.workspace();
+    let answer = hint.as_ref().and_then(|hint| hint.account_start.as_ref());
+    let account = account.start(device_secret, support_dir, answer);
 
     let enabled = hint.as_ref().filter(|h| h.codex_footprint_login_enabled);
     let roster =

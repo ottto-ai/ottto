@@ -17,7 +17,7 @@ fn settings(app: SnapshotSource, titles: bool, folders: bool) -> Value {
         "source": app.api_slug(), "server_time": "2026-12-20T00:00:00Z",
         "record_count_15m": 0, "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-        "recommended_scan_after": "2026-12-20T00:05:00Z",
+        "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-12-20T00:05:00Z",
         "session_titles_enabled": titles, "workspace_labels_enabled": folders,
     })
 }

@@ -310,8 +310,9 @@ fn a_start_lost_in_a_rebuild_sends_nothing_either(source: Source) {
     assert_eq!((sent.len(), counted.0), (0, 0));
 
     crate::backfill::clear_prior_history_unverified(&env.state).unwrap();
-    let rebuilt = crate::backfill::load_backfill_state(&env.state);
-    assert_eq!(harvest::saved_start(&rebuilt, Some("b")), None);
+    assert!(nothing_saved(&crate::backfill::load_backfill_state(
+        &env.state
+    )));
     for n in [3, 9] {
         let (sent, counted) = pass(&handover, n);
         assert!(sent.is_empty(), "day {n}: {}", sent[0].body);

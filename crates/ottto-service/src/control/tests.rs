@@ -8858,7 +8858,7 @@ fn memory_inventory_waits_out_an_identity_change() {
     let support = ottto_core::default_support_dir();
     // Each check is a pass of its own: a pass that was refused stays refused.
     let may_run = || {
-        let account = crate::context_footprint::PassAccount::begin(&device, &support);
+        let account = crate::context_footprint::PassAccount::begin(&device);
         crate::context_footprint::memory_inventory_may_run(&account, &device, &support)
     };
     assert!(may_run());

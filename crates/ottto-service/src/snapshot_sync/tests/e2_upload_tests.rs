@@ -315,7 +315,7 @@ fn sole_login_hint_token_is_ignored() {
         "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true,
         "backfill_window_days": 30,
-        "recommended_scan_after": "2026-10-24T00:05:00Z",
+        "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-10-24T00:05:00Z",
     });
     assert!(crate::snapshot_client::decode_activity_hint(raw.clone()).is_ok());
     raw["session_request_sole_login_witness_contract"] =
