@@ -420,10 +420,7 @@ fn start_reply(
             left = left.checked_sub(at.len)?;
             place.read(at)
         };
-        starts.replied(window, reply, read, |raw| {
-            let paths = kinds::MAX_CACHED_FOLDERS + kinds::READ_PATHS;
-            out.names.repository_path(raw, paths)
-        });
+        starts.replied(window, reply, read, |raw| out.names.repository_path(raw));
     }
 }
 

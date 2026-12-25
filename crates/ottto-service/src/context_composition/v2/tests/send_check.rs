@@ -578,7 +578,7 @@ fn uploads_go_on_without_the_install_record(source: Source) {
 fn claude_limited_rows_cover_the_same_days() {
     let handover = Handover::new("rows", Source::Claude, Some(1));
     let cwd = handover.env.cwd();
-    let file = format!("{cwd}/src/shared.rs");
+    let file = handover.env.file("src/shared.rs");
     // One file per session. A pass dated ahead of the real clock takes a file
     // made after it for an old one, so the later read goes into a file it knows.
     let read = |name: &str, n: i64| {
@@ -613,7 +613,7 @@ fn claude_limited_rows_cover_the_same_days() {
     let files = sent[0].body["top_files"].as_array().unwrap();
     let row = files
         .iter()
-        .find(|row| row["relative_path_or_name"] == "src/shared.rs");
+        .find(|row| row["relative_path_or_name"] == "shared.rs");
     let row = row.expect("the file is listed");
     assert_eq!(
         (

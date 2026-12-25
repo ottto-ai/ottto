@@ -99,7 +99,6 @@ fn lists(
         },
         names: Names::Resolve {
             cache: &mut GitRootCache::v2(),
-            workspace: &workspace,
             repository_hash: Some(&hash),
         },
         stats: &mut LineStats::default(),

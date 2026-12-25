@@ -1168,9 +1168,11 @@ and each with at least 300, go by path, the rest under their type, and a read
 that names no file under neither. While a day is counted, a list past 400
 entries is cut to its 200 largest, so a file that grows late can have its first
 tokens under its type. The numbers stand beside the rows and are part of no
-total. A read counts on the day of the request before it. A path is checked once
-per pass; a file gone by then has none. A day partly counted by an earlier build
-goes without the table.
+total. A read counts on the day of the request before it. A path is checked when
+a pass first meets it; a file gone by then has none. A day partly counted by an
+earlier build goes without the table. The daily list of files read
+(`top_files`) uses the same check, and there a file outside the repository goes
+by its file name.
 
 A piece holds at most 5,000 rows and 2 MiB. A day over either goes in
 several pieces, and one whose first tables alone are over it waits, as before. The pass line counts `days_dropped_unsent`, days dropped at 14
@@ -1274,8 +1276,9 @@ is skipped or cannot be read withdraws that permission until the next line
 with a time. An instruction file is named only when its path is provably
 plain: real folders from the checkout root down, no link at any step, no
 `..`, no other checkout on the way and a real file at the end. Anything else
-is counted without a name. Each path is checked once per scan and nothing is
-saved. A checkout that appears while a scan runs is seen by the next one.
+is counted without a name. A checked path is kept for the scan, up to 4,096
+of them before the cache starts again, and nothing is saved. A checkout that
+appears while a scan runs can be seen only by the next one.
 
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session

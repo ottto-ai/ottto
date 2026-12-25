@@ -50,38 +50,41 @@ fn a_claude_command_names_only_files_that_are_there() {
 fn a_codex_command_names_only_files_that_are_there() {
     let root = folders();
     let line = |kind: &str, payload: Value| json!({"timestamp":at(1),"ordinal":1,"type":kind,"payload":payload});
-    let read: Vec<_> = COMMANDS
-        .iter()
-        .map(|(command, _)| {
-            let lines = [
-                line("session_meta", json!({"id":"c","cwd":root.join("repo")})),
-                line(
-                    "token_usage_record",
-                    json!({"usage":{"input_tokens":100,"cached_input_tokens":0,
+    let read = |command: &str, parsed: Value| {
+        let lines = [
+            line("session_meta", json!({"id":"c","cwd":root.join("repo")})),
+            line(
+                "token_usage_record",
+                json!({"usage":{"input_tokens":100,"cached_input_tokens":0,
                     "cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}),
-                ),
-                line(
-                    "response_item",
-                    json!({"type":"custom_tool_call","name":"exec","call_id":"k",
+            ),
+            line(
+                "response_item",
+                json!({"type":"custom_tool_call","name":"exec","call_id":"k",
                     "input":"const r = await tools.exec_command({});","status":"completed"}),
-                ),
-                line(
-                    "event_msg",
-                    json!({"type":"item_completed","item":{"type":"CommandExecution","id":"i",
-                    "command":["/bin/zsh","-lc",command],"cwd":root.join("repo"),"parsed_cmd":[],
+            ),
+            line(
+                "event_msg",
+                json!({"type":"item_completed","item":{"type":"CommandExecution","id":"i",
+                    "command":["/bin/zsh","-lc",command],"cwd":root.join("repo"),"parsed_cmd":parsed,
                     "aggregated_output":TEXT,"exit_code":0,"status":"completed"}}),
-                ),
-                line(
-                    "response_item",
-                    json!({"type":"custom_tool_call_output","call_id":"k",
+            ),
+            line(
+                "response_item",
+                json!({"type":"custom_tool_call_output","call_id":"k",
                     "output":[{"type":"input_text","text":TEXT}]}),
-                ),
-            ];
-            daily(&root, Source::Codex, &lines).0
-        })
-        .collect();
-    let expected: Vec<_> = COMMANDS.iter().map(|(_, n)| named(n)).collect();
-    assert_eq!(read, expected);
+            ),
+        ];
+        daily(&root, Source::Codex, &lines).0
+    };
+    for (command, names) in COMMANDS {
+        assert_eq!(read(command, json!([])), named(names), "{command}");
+    }
+    // A command Codex took apart itself.
+    for (path, names) in [("src/a.rs", &["src/a.rs"][..]), ("src/gone.rs", &[])] {
+        let parsed = json!([{"type":"read","cmd":"cat","name":"a","path":path}]);
+        assert_eq!(read("cat", parsed), named(names), "{path}");
+    }
 }
 
 /// The Read tool's paths go through the same check as a command's.
@@ -109,9 +112,7 @@ fn an_upload_lists_only_files_that_are_there() {
     for (git, expected) in [(true, "src/here.md"), (false, "here.md")] {
         let mut env = Env::new("daily-list-upload");
         env.workspace = env.workspace.canonicalize().unwrap();
-        let there = env.workspace.join("src/here.md");
-        fs::create_dir_all(there.parent().unwrap()).unwrap();
-        fs::write(there, "x").unwrap();
+        env.file("src/here.md");
         if git {
             let done = std::process::Command::new("git")
                 .args(["init", "-q"])
