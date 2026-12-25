@@ -156,7 +156,7 @@ pub(super) fn cycle_with_transport(
 
 /// `cycle_with_transport` under only the retry leases already in `progress`,
 /// as the real quarantine retry selection left them.
-fn selected_page(
+pub(super) fn selected_page(
     progress: &mut SnapshotUploadProgress,
     items: &[SnapshotItem],
     now: u64,

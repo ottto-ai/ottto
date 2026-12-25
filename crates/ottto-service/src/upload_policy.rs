@@ -16,6 +16,7 @@
 //! and sessions (`context_composition/v2`), footprint workspace labels and
 //! instruction inventory, MCP inventory, and `session_start` opening files.
 
+use crate::composition_kinds::names::without_ids;
 use crate::context_footprint::{
     sha256_hex, ContextFootprintIngestRequest, ContextFootprintItemInput,
 };
@@ -33,6 +34,10 @@ use std::path::{Path, PathBuf};
 /// The one MCP entry a snapshot sends while names are hidden. Both segments must
 /// stay non-empty for the server's `mcp__<server>__<tool>` split.
 pub(crate) const HIDDEN_MCP_NAME: &str = "mcp__names-hidden__names-hidden";
+
+/// The server name a session sends for a connector logged by id. An id is
+/// never shorter, so a name does not outgrow its limit.
+const OTHER_CONNECTORS: &str = "other-connectors";
 /// Every other tool that is not on the list below, here and in session days.
 const OTHER_TOOL: &str = "other";
 /// What an opening file names instead of a tool: the collector's own words.
@@ -537,6 +542,20 @@ fn hide_names(item: &mut SnapshotItem) -> bool {
     changed
 }
 
+/// `item` with one shared server name for the connectors that its tool list
+/// knows only by an id, and their calls of one tool added up. `None` when it
+/// names no such connector.
+pub(crate) fn name_connectors(item: &SnapshotItem) -> Option<SnapshotItem> {
+    let shared = |name: &str| without_ids(name, OTHER_CONNECTORS);
+    let rows = item.tool_usage.as_ref()?;
+    rows.iter().find_map(|row| shared(&row.name))?;
+    let mut item = item.clone();
+    merge_tool_rows(item.tool_usage.as_mut()?, |name| {
+        shared(name).unwrap_or_else(|| name.to_string())
+    });
+    Some(item)
+}
+
 /// The name a session upload may give a tool while names are off: a name on the
 /// fixed list of the apps' built-in tools, else one of two shared names. An
 /// unknown kind of tool is therefore hidden until it is listed.
@@ -552,16 +571,18 @@ fn withheld_tool(name: &str) -> &'static str {
 
 /// Sums the rows that `label` gives one name, in the collector's order (highest
 /// count first, then name). False when no name changes.
-fn merge_tool_rows(
+fn merge_tool_rows<S: AsRef<str>>(
     rows: &mut Vec<SnapshotActivityCount>,
-    label: impl Fn(&str) -> &'static str,
+    label: impl Fn(&str) -> S,
 ) -> bool {
-    if rows.iter().all(|row| label(&row.name) == row.name) {
+    if rows.iter().all(|row| label(&row.name).as_ref() == row.name) {
         return false;
     }
     let mut merged = BTreeMap::<String, u64>::new();
     for row in rows.drain(..) {
-        let total = merged.entry(label(&row.name).to_string()).or_default();
+        let total = merged
+            .entry(label(&row.name).as_ref().to_string())
+            .or_default();
         *total = total.saturating_add(row.count);
     }
     rows.extend(
