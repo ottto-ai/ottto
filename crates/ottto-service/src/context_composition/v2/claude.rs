@@ -523,6 +523,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
     }
     if let Some(cwd) = view.cwd.str() {
+        state.cwd_day = ts.map(|_| day);
         if state.cwd.as_deref() != Some(cwd.as_ref()) {
             state.cwd = Some(cwd.as_ref().into());
         }
@@ -744,7 +745,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         if reply {
             state.skill_links.remove(id.as_ref());
         }
-        state.open_call(id.as_ref().into(), class, labels);
+        state.open_call(id.as_ref().into(), class, labels, ts_secs.map(|_| day));
         if reply
             && name == "Skill"
             && let Some(call) = state.open_calls.get_mut(id.as_ref())
@@ -790,18 +791,19 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 // A result whose call is not in the file: the classifier's
                 // class for a call with no name.
                 let id = block.tool_use_id.str();
-                let (call, command, origin_labels, skill) = id
+                let (call, command, origin_labels, skill, called) = id
                     .as_deref()
                     .filter(|id| {
                         window || state.open_calls.get(*id).is_none_or(|c| c.skill.is_none())
                     })
                     .and_then(|id| state.open_calls.remove(id))
-                    .map(|call| (call.class, call.command, call.labels, call.skill))
+                    .map(|call| (call.class, call.command, call.labels, call.skill, call.day))
                     .unwrap_or_else(|| {
                         (
                             kinds::claude_tool(&ctx, "", &Value::Null),
                             None,
                             false,
+                            None,
                             None,
                         )
                     });
@@ -858,7 +860,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         out.files_read(w, &cells, labels && origin_labels && ok);
                     }
                 }
-                out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
+                out.result(
+                    state, day, called, &call, cells, ts_secs, copied, &ctx, images,
+                );
             }
             "image" => {
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {
@@ -890,7 +894,31 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     user_text.push(&content);
                 }
                 let slot = Slot::plain(kind, part);
-                let tokens = tokens_for_chars(user_text.chars());
+                let mut tokens = tokens_for_chars(user_text.chars());
+                // The app's reminders in front of a message are their own item.
+                let divided = part != Part::StartNotMeasured
+                    && kinds::claude_behind_reminders(&line_value).is_some();
+                if divided {
+                    let mut reminders = Joined::counting(counting);
+                    user_text = Joined::counting(counting);
+                    for text in kinds::message_texts(&line_value["message"]["content"]) {
+                        let (front, behind) = kinds::split_reminders(text);
+                        if !front.is_empty() {
+                            reminders.push(front);
+                        }
+                        if !behind.is_empty() {
+                            user_text.push(behind);
+                        }
+                    }
+                    let lengths = [reminders.chars() as u64, user_text.chars() as u64];
+                    let shares = kinds::split_tokens(tokens, &lengths);
+                    let key = Key::part(Part::Reminders.as_str());
+                    let weight = Weight::new(reminders, 0, 0, false);
+                    entered(out, state, copied, key, shares[0], weight);
+                    let slot = Slot::plain(Kind::AutomaticAdditions, Part::Reminders);
+                    out.composition(state, day, slot, shares[0], 0, None, ts_secs, copied);
+                    tokens = shares[1];
+                }
                 let weight = Weight::new(user_text, ADDED_FRAME, 0, false);
                 let linked = if window
                     && line_value["isMeta"] == true
@@ -912,6 +940,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     None => Key::part(part.as_str()),
                 };
                 if let Some(w) = out.counter(state, copied) {
+                    let part = if divided { Part::Reminders } else { part };
                     arrival(w, part, &line_value, &line_value["message"]["content"]);
                 }
                 entered(out, state, copied, key, tokens, weight);
@@ -927,15 +956,7 @@ fn arrival(w: &mut Window, part: Part, item: &Value, content: &Value) {
     match origin["kind"].as_str() {
         Some("peer") => w.arrived(WakeReason::OtherSession),
         Some("task-notification") if origin["producer"] == "session-task" => {
-            let text = content.as_str().or_else(|| {
-                content.as_array()?.iter().find_map(|block| {
-                    if block["type"] == "text" {
-                        block["text"].as_str()
-                    } else {
-                        None
-                    }
-                })
-            });
+            let text = kinds::message_texts(content).next();
             if part == Part::BackgroundReports && text.is_some_and(command_notice) {
                 w.arrived(WakeReason::BackgroundCommand);
             }

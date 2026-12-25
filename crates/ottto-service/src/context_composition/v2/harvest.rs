@@ -55,7 +55,7 @@ use super::checkpoint::{
 use super::file::{new_parse_state_before, LineStats, Source};
 use super::health::{HealthEntry, HealthLog, HealthPoster, PostCounts, WorkerCounts};
 use super::scope::{linked_worktrees, resolved_missing, GitScopeResolver, ScopeResolver};
-use super::upload::{self, UploadTarget, Uploader};
+use super::upload::{self, DailyNames, UploadTarget, Uploader, DAILY_WAITED};
 use super::window_upload::{self, Gate};
 use super::{
     KEEP_DAYS, MIN_UPTIME, PERIOD_DAYS, REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP,
@@ -904,6 +904,8 @@ pub(super) fn run_for_device(
             let mut stats = SourceStats::default();
             if let Some(hint) = fetched {
                 Gate::disable(&run, source, &hint.server_time, &mut stats);
+            } else if saved_harvest_setting(&marker, &destination).is_none() {
+                stats.count(DAILY_WAITED, 1);
             }
             clock.finish_source(&mut stats);
             eprintln!("{}", stats.session_days(source));
@@ -914,12 +916,15 @@ pub(super) fn run_for_device(
         let details_enabled = fetched.as_ref().is_some_and(|hint| {
             super::upload::details_enabled(hint.context_composition_details_contract.as_deref())
         });
+        let daily_names = DailyNames::answered(fetched.as_ref());
+        let no_target = relay_token.is_none();
         let mut uploader = relay_token.map(|token| ClientUploader {
             clock,
             state_dir: &dir,
             support_dir,
             source: snapshot_source,
             first: Some(fetched),
+            daily_names,
             device: Some(&device),
             client: &client,
             relay_token: token,
@@ -941,6 +946,9 @@ pub(super) fn run_for_device(
         let mut stats = run_source(&mut run, source, &roots, target, cutoff);
         (stats.server_names_ambiguous, stats.names_refused) =
             crate::composition_kinds::names::take_refused();
+        if no_target {
+            stats.count(DAILY_WAITED, 1);
+        }
         // A pass that could not upload at all still says which start it had.
         stats.upload_start = start;
         clock.finish_source(&mut stats);

@@ -1,5 +1,5 @@
 //! Composition upload receipts from synthetic relay replies.
-use crate::context_composition::v2::upload::{UploadOutcome, UploadResult};
+use crate::context_composition::v2::upload::{DailyNames, UploadOutcome, UploadResult};
 
 fn device() -> ottto_core::LocalDeviceBinding {
     ottto_core::LocalDeviceBinding {
@@ -26,6 +26,7 @@ fn the_uploader_reads_a_pause_of_its_own_app() {
         source,
         client: &client,
         first: None,
+        daily_names: DailyNames::Wait,
         device: Some(&device),
         relay_token: "synthetic-relay".to_string(),
     };
@@ -55,6 +56,7 @@ fn composition_reply(body: &'static str) -> (UploadResult, bool) {
         source: super::SnapshotSource::ClaudeCode,
         client: &client,
         first: None,
+        daily_names: DailyNames::Wait,
         device: Some(&device()),
         relay_token: "synthetic-relay".to_string(),
     };

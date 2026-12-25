@@ -121,6 +121,66 @@ fn counting_moves_shares_and_conserves_the_session_day() {
     }
 }
 
+fn behind_reminder(origin: &str) -> Value {
+    json!({"type":"user","turnOrigin":origin,"message":{"content":[
+        {"type":"text","text":"<system-reminder>one</system-reminder>"},
+        {"type":"text","text":"word"}]}})
+}
+
+/// [behaviour] The app's reminder in front of a message and the message are
+/// two items. Together they get what the request measured.
+#[test]
+fn a_reminder_and_its_text_are_two_items_with_one_total() {
+    with_test_lend(|| {
+        let count = |text| crate::start_token_meter::count_claude(text).unwrap();
+        let want = [
+            unit(count("<system-reminder>one</system-reminder>")),
+            unit(count("word") + 4),
+        ];
+        let growth = want[0] + want[1];
+        let split = |origin, part| {
+            shares(
+                MODEL,
+                vec![behind_reminder(origin)],
+                growth,
+                ["reminders", part],
+            )
+        };
+        assert_eq!(split("human", "by_you"), want);
+        assert_eq!(split("host_synthetic", "by_agent"), want);
+    });
+}
+
+/// [behaviour] A window that already holds a whole message counted as
+/// reminder takes a divided one, saved and read again after any line, and
+/// every input type still adds up.
+#[test]
+fn an_open_window_keeps_its_types_over_the_change() {
+    let mut middle = reply("middle", 90);
+    middle["message"]["model"] = json!(MODEL);
+    middle["timestamp"] = json!("2026-01-01T00:00:01Z");
+    let items = vec![behind_reminder("sdk"), middle, behind_reminder("human")];
+    let mut lines = step(MODEL, items, 60);
+    lines.last_mut().unwrap()["timestamp"] = json!("2026-01-01T00:00:02Z");
+    let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+    let whole = pages(Source::Claude, &lines, 0);
+    assert!(row(&whole, "by_you").2[1] > 0);
+    assert_eq!(cell_sum(&whole, 1), 120);
+    let input = |part: Option<&str>| -> u64 {
+        let rows = whole.types.iter().flat_map(|(_, rows)| rows);
+        let own = rows.filter(|(key, ..)| part.is_none_or(|part| *key == Key::part(part)));
+        own.map(|(_, _, cells)| cells[3]).sum()
+    };
+    // Three requests, charged 60, 90 and 120.
+    assert_eq!(input(None), 270);
+    assert!(input(Some("by_you")) > 0 && input(Some("reminders")) > 0);
+    for split in 1..lines.len() {
+        let resumed = pages(Source::Claude, &lines, split);
+        assert_eq!(json!(whole.wire_rows()), json!(resumed.wire_rows()));
+        assert_eq!(json!(whole.types), json!(resumed.types));
+    }
+}
+
 /// [behaviour] One read counts only the steps it divides. A save after every
 /// line counts every text. Both give the same rows, with a step on one row, a
 /// request that reports no input and a compaction's own opening in between.
