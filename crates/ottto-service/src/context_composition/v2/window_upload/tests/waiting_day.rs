@@ -3,11 +3,12 @@ use super::*;
 use crate::control::tests::connect_again::{around_connecting, Leaves, OTHER, SAME};
 use serial_test::serial;
 
-const LEAVES: [Leaves; 4] = [
+const LEAVES: [Leaves; 5] = [
     Leaves::NotBefore,
     Leaves::Ended(r#"{"detail":"Setup run expired"}"#),
     Leaves::Ended(r#"{"detail":"Telemetry device is not active"}"#),
     Leaves::SignedOut,
+    Leaves::Forgotten,
 ];
 
 /// What one pass did: the days it sent, and whether one still waits.
@@ -106,12 +107,5 @@ fn a_day_already_discarded_stays_discarded() {
         })
     };
     let passes = around_connecting(Leaves::SignedOut, &[SAME], discarded, pass);
-    assert_eq!(passes, [GONE]);
-}
-
-#[test]
-#[serial]
-fn a_forgotten_installation_leaves_no_waiting_day() {
-    let passes = around_connecting(Leaves::Forgotten, &[SAME], save, pass);
     assert_eq!(passes, [GONE]);
 }

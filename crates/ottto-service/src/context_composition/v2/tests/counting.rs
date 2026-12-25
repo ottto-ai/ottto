@@ -496,28 +496,49 @@ fn an_index_older_than_thirty_days_keeps_the_forward_only_rule() {
 
 #[test]
 fn imported_prefix_cannot_cross_a_counting_epoch() {
-    let env = Env::uninstalled("counting-import-switch");
-    let source = Source::Claude;
-    let now = base_now();
-    let path = env.root.join("p/session.jsonl");
-    write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
-    let mut uploader = enabled();
-    env.run(source, now, Some(&mut uploader));
-    window_upload::tests::forget(&env.state);
-    env.run(source, now, Some(&mut uploader));
-    record_opening_verdict(&env, source, &path, now, false);
-    // A later account never has an ordinary pass read the file from its start.
-    assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, 0);
-    let size = fs::metadata(&path).unwrap().len();
-    assert_eq!(
-        env.history(source, now, "synthetic-destination", (0, 0))
-            .bytes_new,
-        size
-    );
-    let counts = json!(&env.scope(source).files["session.jsonl"].parse.counts);
-    assert_eq!(counts[0]["start"], size);
-    assert_eq!(counts[0]["from_zero"], false);
-    env.cleanup();
+    use window_upload::tests::{discarding_logout, logout};
+    for (leave, keeps) in [(logout as fn(&Path), true), (discarding_logout, false)] {
+        let env = Env::uninstalled("counting-import-switch");
+        let source = Source::Claude;
+        let now = base_now();
+        let path = env.root.join("p/session.jsonl");
+        write_records(&path, &claude_turn(&env.cwd(), now.date(), 1));
+        let mut uploader = enabled();
+        env.run(source, now, Some(&mut uploader));
+        // What each record counted, without the records that counted nothing.
+        let counted = || {
+            let scope = env.scope(source);
+            let file = scope.files.get("session.jsonl");
+            let counts = file.map_or(json!([]), |file| json!(&file.parse.counts));
+            let units = counts
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["units"].clone());
+            units
+                .filter(|units| *units != json!({}))
+                .collect::<Vec<_>>()
+        };
+        let before = counted();
+        leave(&env.state);
+        env.run(source, now, Some(&mut uploader));
+        record_opening_verdict(&env, source, &path, now, false);
+        // A later account never has an ordinary pass read the file from its start.
+        assert_eq!(env.run(source, now, Some(&mut uploader)).bytes_new, 0);
+        let size = fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            env.history(source, now, "synthetic-destination", (0, 0))
+                .bytes_new,
+            size
+        );
+        // The history read adds nothing to what was counted before.
+        assert_eq!(counted(), if keeps { before } else { Vec::new() });
+        let counts = json!(&env.scope(source).files["session.jsonl"].parse.counts);
+        let last = counts.as_array().unwrap().last().unwrap();
+        assert_eq!(last["start"], size);
+        assert_eq!(last["from_zero"], false);
+        env.cleanup();
+    }
 }
 
 #[test]
@@ -914,7 +935,7 @@ fn harvest_erases_unread_file_in_a_touched_shard() {
     assert_eq!(cp.parse.cache_counted.len(), 1);
     assert!(!cp.parse.counts.is_empty());
 
-    window_upload::tests::forget(&env.state);
+    window_upload::tests::discarding_logout(&env.state);
     append_records(&active, &claude_turn(&env.cwd(), now.date(), 3));
     // No sender runs here. Only harvest can erase the sibling checkpoint.
     let stats = env.run(Source::Claude, now, None);
