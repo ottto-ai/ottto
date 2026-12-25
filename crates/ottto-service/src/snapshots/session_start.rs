@@ -2117,14 +2117,17 @@ impl SessionStartState {
                     })
                     .collect::<Vec<_>>();
                 files.sort_by_key(|(_, _, file)| file.ordinal);
+                let untracked = self.files_untracked[..arrived].iter().sum::<u64>();
+                // Nothing identifies a file until the upload policy is known. Until
+                // then all count, so no size check before it depends on the disk.
+                start.opening_file_overflow = Some(untracked + files.len() as u64);
                 let mut over = files.split_off(files.len().min(MAX_OPENING_FILES));
                 let listed = |(key, _, file): &(String, usize, OpeningFileState)| {
                     command_files::is_listed(key, file, arrived, method, cwd)
                 };
                 files.retain(listed);
                 over.retain(listed);
-                start.files_over_guard =
-                    self.files_untracked[..arrived].iter().sum::<u64>() + over.len() as u64;
+                start.files_over_guard = untracked + over.len() as u64;
                 start.file_candidates = files
                     .into_iter()
                     .map(|(key, first, file)| OpeningFileCandidate {
@@ -2146,9 +2149,6 @@ impl SessionStartState {
                         },
                     })
                     .collect();
-                // Nothing identifies a file until the upload policy is known.
-                start.opening_file_overflow =
-                    Some(start.files_over_guard + start.file_candidates.len() as u64);
             }
         }
         if let Some(mut parts) = parts {

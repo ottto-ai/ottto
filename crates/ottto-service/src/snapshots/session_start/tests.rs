@@ -1764,7 +1764,8 @@ fn session_start_cost_receipt() {
         };
         // Upper bound on the wire: the breakdown is kept whenever request 1 reconciles.
         let first_turn = shadow.requests[0].map(|request| request.context_tokens);
-        let finished = shadow.finish(true, first_turn, method, None, Some(&SALT), None);
+        let cwd = parser.workspace_path.as_deref();
+        let finished = shadow.finish_in(cwd, true, first_turn, method, None, Some(&SALT), None);
         total.shadow += started.elapsed();
         total.peak_held.push(peak);
         if let Some(mut start) = finished {

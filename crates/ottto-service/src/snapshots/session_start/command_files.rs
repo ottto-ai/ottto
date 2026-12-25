@@ -5,7 +5,8 @@ use std::path::Path;
 
 /// A path from a command is listed while a file or folder is there. A file
 /// tool's path and a file the client loaded in one of the `arrived` requests
-/// are not looked for. Every Codex path comes from a command.
+/// are not looked for. Every Codex path comes from a command. `cwd` is the
+/// first folder the transcript names; it can come after the path.
 pub(super) fn is_listed(
     key: &str,
     file: &OpeningFileState,
