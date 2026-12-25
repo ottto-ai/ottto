@@ -29,7 +29,7 @@ impl Uploader for Flip {
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
                 "destination":"a", "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                "labels_on_since":stamp, "folders":false
+                "labels_on_since":stamp, "names_first_day":i32::MIN, "folders":false
             }))
             .unwrap(),
         ))

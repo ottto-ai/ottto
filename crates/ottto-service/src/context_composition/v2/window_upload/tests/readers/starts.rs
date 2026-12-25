@@ -490,7 +490,8 @@ fn a_claude_body_goes_by_the_last_dated_line() {
     let mut lines = lines;
     let request = String::from_utf8(lines[3].clone()).unwrap();
     lines[3] = request.replace("1970-01-11", "1969-12-31").into_bytes();
-    assert_eq!(tools(&lines, 0), [None, None]);
+    // Tools without a name share one row.
+    assert_eq!(tools(&lines, 0), [None]);
 }
 
 /// [format] A cut inside either start or before the compaction preserves both

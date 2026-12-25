@@ -416,15 +416,17 @@ fn a_tool_listed_without_and_then_with_its_name_is_loaded_once() {
 /// The day's totals by type are those of a window named throughout.
 #[test]
 fn a_days_totals_are_the_same_with_names_from_part_way() {
-    let day = |source, early: i64| {
+    // The same lines both times, each later than the one before it.
+    let day = |source, names_from: i64| {
         let (_, mut state) = began(FirstRead::Imported);
+        state.counts[0].names_since = Some(names_from.into());
         read(
             source,
             &mut state,
             &[
-                ("early_tool", Some(early)),
-                ("private_tool", Some(NOON)),
-                ("late_tool", Some(NOON + HOUR)),
+                ("early_tool", Some(NOON)),
+                ("private_tool", Some(NOON + HOUR)),
+                ("late_tool", Some(NOON + 2 * HOUR)),
             ],
         );
         finish(&mut state.counts, 1, true);
@@ -450,7 +452,7 @@ fn a_days_totals_are_the_same_with_names_from_part_way() {
         totals
     };
     for source in SOURCES {
-        let (named, mixed) = (day(source, NOON), day(source, NOON - 1));
+        let (named, mixed) = (day(source, NOON), day(source, NOON + HOUR));
         assert!(!named.types.is_empty(), "{source:?} charges no types");
         assert!(json!(named).to_string().contains("early_tool"));
         assert!(!json!(mixed).to_string().contains("early_tool"));

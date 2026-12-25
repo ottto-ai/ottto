@@ -43,7 +43,7 @@ impl Uploader for Pass {
             serde_json::from_value::<window_upload::Hint>(json!({
                 "destination":self.signed_in.get(),
                 "at":OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
-                "labels_on_since":1, "folders":false
+                "labels_on_since":1, "names_first_day":i32::MIN, "folders":false
             }))
             .unwrap(),
         ))
