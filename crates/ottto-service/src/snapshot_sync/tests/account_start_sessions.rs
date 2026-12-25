@@ -233,6 +233,42 @@ fn no_start_sends_everything(source: SnapshotSource) {
     assert!(!prepares(&mut home), "{source:?}");
 }
 
+/// The answer is saved only for the person and the connection that asked, and
+/// not while a sign-in is changing them. The pass itself goes by it either way.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_start_is_saved_only_for_the_sign_in_that_asked() {
+    use crate::backfill::{PassStart, StartAnswer, StartOwner};
+    let recording = Recording::start();
+    let source = SnapshotSource::ClaudeCode;
+    let server = OracleServer::new(source, recording.handle());
+    let home = mac(source, &server);
+    let mut other = home.device.clone();
+    other.device_id = "another-connection".into();
+    let saved_after = |user, device| {
+        let owner = StartOwner {
+            user,
+            device,
+            destination_namespace: "synthetic-namespace",
+        };
+        let pass = PassStart::save(&home.support, &owner, Some(&StartAnswer::From(START.into())));
+        assert_eq!(pass.wait, None);
+        assert_eq!(pass.state.backfill_cutoff_at.as_deref(), Some(START));
+        crate::backfill::load_backfill_state(&home.support).backfill_cutoff_at
+    };
+    assert_eq!(saved_after(Some("another-person"), &home.device), None);
+    assert_eq!(saved_after(None, &home.device), None);
+    assert_eq!(saved_after(Some(USER), &other), None);
+    let sign_in = crate::control::lock_setup_run_binding();
+    assert_eq!(saved_after(Some(USER), &home.device), None);
+    drop(sign_in);
+    assert_eq!(
+        saved_after(Some(USER), &home.device).as_deref(),
+        Some(START)
+    );
+}
+
 macro_rules! per_source {
     ($($name:ident: $case:ident($source:ident);)*) => {$(
         #[test]
