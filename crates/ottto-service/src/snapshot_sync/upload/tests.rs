@@ -59,12 +59,9 @@ fn page_result(
         1_800_000_000,
         |_| 0,
         |_| false,
-        |request, _| {
-            let mut request = request.clone();
-            request.source = SnapshotSource::ClaudeCode.api_slug().into();
-            send(&request, &mut sent)
-        },
+        |request, _| send(request, &mut sent),
         false,
+        Some(SnapshotSource::ClaudeCode),
     );
     (result.unwrap(), sent)
 }
@@ -230,6 +227,7 @@ fn a_lost_answer_before_the_names_change_costs_one_more_full_send() {
         ResumableUploadResult::Deferred { count: 1, .. }
     ));
     assert!(sent.len() == 1 && store.stored.is_empty());
+    let refused = sent[0]["semantic_envelope"]["revision_v2_hash"].clone();
 
     let due = progress
         .active_quarantine_retries
@@ -238,6 +236,11 @@ fn a_lost_answer_before_the_names_change_costs_one_more_full_send() {
     let (result, sent) = named(&mut progress, &mut store);
     assert_eq!(result, ResumableUploadResult::Completed);
     assert!(sent.len() == 1 && store.stored.len() == 1);
+    // The answer names the very revision the server refused.
+    let answer = &sent[0]["semantic_envelope"];
+    assert!(refused.is_string() && answer["rescan_from_revision_hash"] == refused);
+    assert_eq!(answer["forced_full_rescan"], true);
+    assert!(sent[0]["cache_observations"].is_object());
     progress.active_quarantine_retries.clear();
     assert!(named(&mut progress, &mut store).1.is_empty());
 }
