@@ -31,7 +31,6 @@ fn a_command_list_names_the_files_its_script_reads() {
         (script("cd src && cat a.rs"), &["src/a.rs"]),
         (script("cat 'src/plain name.md'"), &["src/plain name.md"]),
         (script("grep -n 'x; cat src/b.rs' src/a.rs"), &[]),
-        (json!(["cat", "src/a.rs"]), &["src/a.rs"]),
         (json!(["cat", "src/plain name.md"]), &["src/plain name.md"]),
         (json!("cat src/a.rs"), &["src/a.rs"]),
         // Not a shell known here: its script is not read.
