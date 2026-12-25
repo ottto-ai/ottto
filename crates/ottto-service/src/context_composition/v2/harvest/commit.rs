@@ -15,7 +15,9 @@ use super::super::upload::{
     upload_checked, DailyNames, UploadOutcome, UploadResult, UploadTarget, DAILY_WAITED,
 };
 use super::super::window_upload::{self, Gate};
-use super::super::{COPIED_SLACK_SECS, FORGET_MISSING_DAYS, PARSER_VERSION, STATE_SCHEMA};
+use super::super::{
+    COPIED_SLACK_SECS, FORGET_MISSING_DAYS, KEEP_DAYS, PARSER_VERSION, STATE_SCHEMA,
+};
 #[cfg(test)]
 use super::tests;
 use super::{
@@ -616,9 +618,14 @@ pub(super) fn run_source_inner(
             stats.archived_unpinned += 1;
         }
     }
-    index
-        .files
-        .retain(|_, pin| pin.last_seen >= today - FORGET_MISSING_DAYS);
+    index.files.retain(|_, pin| {
+        let days = if pin.done {
+            KEEP_DAYS
+        } else {
+            FORGET_MISSING_DAYS
+        };
+        pin.last_seen >= today - days
+    });
 
     // Scope every file that will be read.
     let mut scoped = Vec::with_capacity(work.len());
