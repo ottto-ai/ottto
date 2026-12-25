@@ -369,13 +369,21 @@ fn idle(env: &Env, source: Source, settings: &mut Settings) {
 }
 
 fn continued(env: &Env, source: Source, settings: &mut Settings, id: &str) -> PathBuf {
+    let path = env.root.join(format!("p/{id}.jsonl"));
+    append_records(
+        &path,
+        &turn(source, &env.cwd(), id, settings.server.date(), 10),
+    );
+    read_changed(env, source, settings, id)
+}
+
+fn read_changed(env: &Env, source: Source, settings: &mut Settings, id: &str) -> PathBuf {
     let now = settings.server;
     let key = format!("{id}.jsonl");
     let path = env.root.join("p").join(&key);
     let index = read_index(&env.state, source);
     let pin = &index.files[&key];
     assert!(pin.unscoped && pin.scope.is_none() && pin.start == 0);
-    append_records(&path, &turn(source, &env.cwd(), id, now.date(), 10));
     let saved = harvest::saved_state_for_pass(&env.state);
     let target = UploadTarget {
         uploader: settings,
@@ -516,5 +524,74 @@ fn a_deleted_folder_session_sends_only_days_from_the_account_start_date() {
             .any(|(d, _)| *d < day_of(cutoff.date())));
         sent_days(&settings, "resumed", &[1, 0], &[1, 0]);
         env.cleanup();
+    }
+}
+
+#[test]
+fn replaced_and_truncated_unscoped_files_count_once_then_only_the_appended_turn() {
+    for source in [Source::Claude, Source::Codex] {
+        for replace in [true, false] {
+            let (env, mut settings) = unscoped(source, &["saved"], &[3, 2, 1]);
+            let now = settings.server;
+            let path = env.root.join("p/saved.jsonl");
+            let identity = || checkpoint::file_identity(&fs::metadata(&path).unwrap());
+            let original = identity();
+            let bytes = fs::read(&path).unwrap();
+            let days: &[i64] = if replace {
+                let copy = path.with_extension("tmp");
+                fs::copy(&path, &copy).unwrap();
+                fs::rename(copy, &path).unwrap();
+                assert_ne!(identity(), original);
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                &[3, 2, 1]
+            } else {
+                let yesterday = now.date() - time::Duration::days(1);
+                let last = body(&turn(source, &env.cwd(), "saved", yesterday, 3));
+                let kept = bytes.strip_suffix(last.as_bytes()).unwrap();
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(kept.len() as u64)
+                    .unwrap();
+                assert_eq!(identity(), original);
+                &[3, 2]
+            };
+
+            read_changed(&env, source, &mut settings, "saved");
+            let sent = sent_days(&settings, "saved", days, days);
+            let check_totals = || {
+                assert_eq!(
+                    v2_rows(&shared_scope(&env, source).agg),
+                    v2_rows(&read_whole(source, &[&path]).agg)
+                );
+            };
+            check_totals();
+            idle(&env, source, &mut settings);
+
+            let extra = turn(source, &env.cwd(), "saved", now.date(), 10);
+            append_records(&path, &extra);
+            let read = env.run(source, now, Some(&mut settings));
+            assert_eq!(
+                (read.files_read, read.new_files, read.bytes_repair),
+                (1, 0, 0)
+            );
+            assert_eq!(read.session_writes.counted_bytes, body(&extra).len() as u64);
+            assert_eq!(
+                read.lines.lines + read.lines.prefix_skipped,
+                extra.len() as u64
+            );
+            check_totals();
+
+            // Open items gain residency on their own days without entering again.
+            let mut daily = days.to_vec();
+            daily.push(0);
+            let updated = sent_days(&settings, "saved", &daily, &[0]);
+            for (date, tokens) in sent {
+                assert_eq!(updated[&date], tokens);
+            }
+            idle(&env, source, &mut settings);
+            env.cleanup();
+        }
     }
 }

@@ -1931,6 +1931,7 @@ fn folder_gone(path: &Path) -> bool {
 /// The scope of a transcript from the folders its first lines name: the
 /// first one that exists (resolved once per folder), or a folder that is
 /// gone but known (a recorded worktree, or below a repository folder).
+/// If all named folders are gone and unknown, use Other folders.
 fn find_scope(
     resolver: &mut dyn ScopeResolver,
     index: &mut Index,
