@@ -100,12 +100,14 @@ fn a_waiting_day_ends_after_fourteen_days() {
 #[test]
 #[serial]
 fn a_day_already_discarded_stays_discarded() {
-    let discarded = || {
-        save_after(|gate| {
-            let account = gate.current.destination.clone();
-            gate.erased_through.insert(account, gate.epoch);
-        })
+    let of_the_account: fn(&mut Gate) = |gate| {
+        let account = gate.current.destination.clone();
+        gate.erased_through.insert(account, gate.epoch);
     };
-    let passes = around_connecting(Leaves::SignedOut, &[SAME], discarded, pass);
-    assert_eq!(passes, [GONE]);
+    let of_everyone: fn(&mut Gate) = |gate| gate.erased_all_through = gate.epoch;
+    for discard in [of_the_account, of_everyone] {
+        let discarded = || save_after(discard);
+        let passes = around_connecting(Leaves::SignedOut, &[SAME], discarded, pass);
+        assert_eq!(passes, [GONE]);
+    }
 }
