@@ -87,7 +87,8 @@ const SESSION_DAYS: i32 = 14;
 /// transcript (a resume, a restored file): it adds residency only. Copies
 /// keep their original timestamps.
 const COPIED_SLACK_SECS: i64 = 60;
-/// Pins and checkpoints of files gone this long are dropped.
+/// Pins and checkpoints of files gone this long are dropped. One whose file
+/// has a compressed copy stays `KEEP_DAYS`, like the daily rows it counted.
 const FORGET_MISSING_DAYS: i32 = 30;
 
 // Upload.

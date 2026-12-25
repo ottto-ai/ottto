@@ -1522,7 +1522,7 @@ pub(super) struct SourceStats {
     pub(super) archived: u64,
     /// Codex archives (`.jsonl.zst`) found this run with no plain copy and no
     /// pin: never read while plain, or read and then forgotten after
-    /// `FORGET_MISSING_DAYS`. Composition never decodes an archive
+    /// `KEEP_DAYS`. Composition never decodes an archive
     /// (`CompressedCompositionUnsupported`).
     pub(super) archived_unpinned: u64,
     pub(super) duplicates: u64,
