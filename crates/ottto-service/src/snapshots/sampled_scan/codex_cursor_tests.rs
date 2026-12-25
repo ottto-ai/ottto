@@ -4933,9 +4933,12 @@ impl CreatedThreadHome {
         file.write_all(&self.body[from..].concat()).unwrap();
     }
 
-    /// Codex's compressed archive of `body` in place of the plain rollout.
+    /// Codex's compressed archive of `body` in place of the plain rollout, under
+    /// the provider's full file name.
     fn archive(&self, body: &[Vec<u8>]) -> PathBuf {
-        let archive = self.path.with_extension("jsonl.zst");
+        let archive = self
+            .path
+            .with_file_name(format!("rollout-2026-10-07T10-00-00-{CREATED}.jsonl.zst"));
         let bytes = crate::snapshots::codex_rollout_carry::codex_archive_bytes(&body.concat());
         fs::write(&archive, bytes).unwrap();
         fs::remove_file(&self.path).unwrap();
@@ -5427,7 +5430,7 @@ fn archived_created_thread_counts_under_either_name_of_its_file() {
     for spawn_parent in [None, Some(SPAWN_PARENT)] {
         let home = CreatedThreadHome::with_lineage(10, false, "agent_created_thread", spawn_parent);
         let archive = home.archive(&home.body);
-        let (plain, held) = home.first_read_named(&home.path);
+        let (plain, held) = home.first_read_named(&archive.with_extension(""));
         assert_eq!((plain.len(), held), (1, 0), "{spawn_parent:?}");
         assert_eq!(plain[0]["input_tokens"], 120);
         assert_eq!(home.first_read_named(&archive), (plain, 0));
@@ -5464,7 +5467,7 @@ fn archived_subagent_body_does_not_depend_on_the_name_in_its_row() {
         json!({"subagent": {"thread_spawn": {"parent_thread_id": SPAWN_PARENT, "depth": 1}}});
     body[0] = codex_line(header);
     let archive = home.archive(&body);
-    let plain = home.first_read_named(&home.path);
+    let plain = home.first_read_named(&archive.with_extension(""));
     assert_eq!((plain.0.len(), plain.1), (1, 0));
     for name in [archive.clone(), archive.with_file_name("other.jsonl.zst")] {
         assert_eq!(home.first_read_named(&name), plain, "{name:?}");
