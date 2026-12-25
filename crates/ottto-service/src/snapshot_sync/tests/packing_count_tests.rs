@@ -85,7 +85,8 @@ fn actual_batches(
         &mut accepted,
         |item| item.fingerprint.as_str(),
         |item| item.fingerprint.clone(),
-        |_| None,
+        // One version of each session: the previous requests stay as they were.
+        |item| Some(item.fingerprint.as_str()),
         |item| u8::from(item.class),
         |_| None,
         &mut InplaceRetryBudget::default(),

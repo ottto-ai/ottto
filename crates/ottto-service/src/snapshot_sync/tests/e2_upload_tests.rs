@@ -251,6 +251,158 @@ fn e2_partial_entity_ack_settles_only_acknowledged_members() {
     );
 }
 
+/// `item`'s session again as another version, with `usage` in its body.
+fn version(item: &FamilyItem, ordinal: u64, usage: usize) -> FamilyItem {
+    FamilyItem {
+        fingerprint: format!("{ordinal:064x}"),
+        payload: "x".repeat(usage),
+        ..item.clone()
+    }
+}
+
+/// Answers as the backend does. A session that comes twice in one request is
+/// refused in all its versions. Alone, a version with more usage is stored, and
+/// one that the stored version covers is unchanged and not stored.
+#[derive(Default)]
+struct VersionServer {
+    stored: BTreeMap<String, usize>,
+    answers: Vec<&'static str>,
+}
+
+impl VersionServer {
+    fn answer(
+        &mut self,
+        batch: &[&FamilyItem],
+    ) -> Result<crate::snapshot_client::SnapshotBatchResponse> {
+        let (mut stored, mut covered, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+        for item in batch {
+            let twice = batch.iter().filter(|other| other.session == item.session);
+            let (answer, refs) = if twice.count() > 1 {
+                ("refused", &mut refused)
+            } else if self.stored.get(&item.session) >= Some(&item.payload.len()) {
+                ("covered", &mut covered)
+            } else {
+                self.stored.insert(item.session.clone(), item.payload.len());
+                ("stored", &mut stored)
+            };
+            self.answers.push(answer);
+            refs.push(item.fingerprint.clone());
+        }
+        let mut response = entity_ack_batch(&stored, &covered, &refused);
+        for entity in &mut response.unchanged_entities {
+            entity.unchanged_basis = Some("dominated_by_head".into());
+        }
+        Ok(response)
+    }
+}
+
+/// Nothing of `items` is offered again: each is stored, or held for good as
+/// covered by the stored version.
+fn assert_all_settled(items: &[FamilyItem], progress: &SnapshotUploadProgress) {
+    for item in items {
+        let held = progress.quarantined_fingerprints.get(&item.fingerprint);
+        assert!(
+            progress.accepted_fingerprints.contains(&item.fingerprint)
+                || held.is_some_and(|held| {
+                    held.disposition == SnapshotQuarantineDisposition::UnprovenTerminal
+                }),
+            "{} is settled",
+            item.fingerprint
+        );
+    }
+}
+
+/// [regress] [money] Versions of one session that fit one request travel in
+/// requests of their own, in the same pass. The backend used to refuse them all
+/// together, again at each retry. The stored usage does not depend on which
+/// version goes first, and siblings stay in the first request.
+#[test]
+fn versions_of_one_session_never_share_a_request() {
+    let session = plain_item(1);
+    for (usages, answers) in [
+        // The sibling's answer is the second one: it travels with the first version.
+        (vec![5, 9], vec!["stored", "stored", "stored"]),
+        (vec![9, 5], vec!["stored", "stored", "covered"]),
+        (
+            vec![5, 9, 7],
+            vec!["stored", "stored", "stored", "covered"],
+        ),
+    ] {
+        let mut items = (1..)
+            .zip(&usages)
+            .map(|(ordinal, usage)| version(&session, ordinal, *usage))
+            .collect::<Vec<_>>();
+        items.push(plain_item(50));
+        let mut progress = test_upload_progress();
+        let mut server = VersionServer::default();
+        let (result, requests) =
+            upload_families(&items, &mut progress, |batch| server.answer(batch));
+        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+        let mut expected = vec![vec!["plain-1".to_owned()]; usages.len()];
+        expected[0].push("plain-50".into());
+        assert_eq!(requests, expected, "{usages:?}");
+        assert_eq!(server.answers, answers, "{usages:?}");
+        assert_eq!(server.stored["plain-1"], 9, "{usages:?}");
+        assert_all_settled(&items, &progress);
+
+        // Nothing is left to send.
+        let (result, requests) =
+            upload_families(&items, &mut progress, |batch| server.answer(batch));
+        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+        assert!(requests.is_empty(), "{usages:?}");
+    }
+}
+
+/// [regress] A family is packed whole, so two versions of a member can meet
+/// inside one unit. The second leaves the family's request and follows it.
+#[test]
+fn a_second_version_leaves_its_family_request() {
+    let mut items = family("root-v", 3, 4);
+    items.push(version(&items[1], 1, 9));
+    let mut progress = test_upload_progress();
+    let mut server = VersionServer::default();
+    let (result, requests) = upload_families(&items, &mut progress, |batch| server.answer(batch));
+    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+    assert_eq!(
+        requests,
+        vec![
+            vec![
+                "root-v".to_owned(),
+                "root-v_agent-000".into(),
+                "root-v_agent-001".into(),
+            ],
+            vec!["root-v_agent-000".into()],
+        ]
+    );
+    assert!(!server.answers.contains(&"refused"));
+    assert_eq!(server.stored["root-v_agent-000"], 9);
+    assert_all_settled(&items, &progress);
+}
+
+/// [regress] Two versions held by an earlier release come due in one pass. They
+/// part there, without a new read of their files, and neither is held again.
+#[test]
+fn held_versions_that_come_due_together_part_and_settle() {
+    let session = plain_item(1);
+    let items = [version(&session, 1, 5), version(&session, 2, 9)];
+    let mut progress = test_upload_progress();
+    for item in &items {
+        progress.quarantine_retryable_body(&item.fingerprint, &item.fingerprint, 1);
+    }
+    let mut server = VersionServer::default();
+    let (_, requests) = upload_families(&items, &mut progress, |batch| server.answer(batch));
+    assert!(requests.is_empty(), "held until the retry selection");
+
+    progress.prepare_quarantine_retries(&BTreeMap::new());
+    assert_eq!(progress.active_quarantine_retries.len(), 2);
+    let (result, requests) = upload_families(&items, &mut progress, |batch| server.answer(batch));
+    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+    assert_eq!(requests, vec![vec!["plain-1".to_owned()]; 2]);
+    assert_eq!(server.answers, ["stored", "stored"]);
+    assert_eq!(server.stored["plain-1"], 9);
+    assert!(progress.quarantined_fingerprints.is_empty());
+}
+
 #[test]
 fn e2_transient_failure_resends_the_exact_literal_bytes() {
     let mut item = crate::snapshots::cache_adapter_tests::cache_fixture_item();

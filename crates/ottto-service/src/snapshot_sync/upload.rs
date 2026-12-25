@@ -1427,6 +1427,31 @@ pub(super) fn literal_family_groups(
     groups
 }
 
+/// The backend refuses every version of a session that comes twice in one
+/// request, and the pair would come due together again. So the second versions
+/// go into a request right after it, the third into the next. Without such a
+/// pair the request is unchanged; the order within each part never changes.
+fn one_version_per_request<'a>(
+    request: Vec<usize>,
+    session: impl Fn(usize) -> Option<&'a str>,
+) -> Vec<Vec<usize>> {
+    let mut versions = BTreeMap::<&str, usize>::new();
+    let mut requests = Vec::<Vec<usize>>::new();
+    for index in request {
+        let nth = session(index).map_or(0, |session| {
+            let seen = versions.entry(session).or_default();
+            *seen += 1;
+            *seen - 1
+        });
+        // A session's earlier versions already opened every request before `nth`.
+        if nth == requests.len() {
+            requests.push(Vec::new());
+        }
+        requests[nth].push(index);
+    }
+    requests
+}
+
 /// `literal_family` names the family root of a request-owned literal body
 /// (`None` for every other body); see `literal_family_groups`.
 #[expect(clippy::too_many_arguments, reason = "12 args; no options struct yet")]
@@ -1713,6 +1738,16 @@ where
     if !batch.is_empty() {
         batches.push_back((batch, false));
     }
+    // The only place requests are filled: every retry below re-queues the same
+    // items or fewer, so no later request can bring two versions together.
+    let mut batches = batches
+        .into_iter()
+        .flat_map(|(request, adaptive)| {
+            one_version_per_request(request, |index| session_id(&items[index]))
+                .into_iter()
+                .map(move |request| (request, adaptive))
+        })
+        .collect::<VecDeque<_>>();
     let mut adaptive_splits = 0usize;
     let mut adaptive_attempts = 0usize;
     let mut conflicted_entities = 0usize;

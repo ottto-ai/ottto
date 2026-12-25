@@ -440,6 +440,62 @@ fn conflict_challenge_is_answered_once_and_replaces_the_server_head() {
     assert!(foreign.accepted_body_witnesses.is_empty());
 }
 
+/// [regress] [money] Two versions of one session with cache patches both build on
+/// the saved head. The first moves it, so the second is refused with a
+/// challenge and is due again at once: the next pass sends it alone, with its
+/// answer, and stores it.
+#[test]
+fn a_second_version_built_on_the_moved_head_settles_on_the_next_page() {
+    let mut other = item();
+    other.avg_duration_ms = Some(other.avg_duration_ms.unwrap_or_default() + 1);
+    other.snapshot_fingerprint =
+        crate::snapshots::snapshot_fingerprint(SnapshotSource::Codex, &other);
+    let versions = [item(), other];
+    let mut progress = progress_with_stale_head(&versions[0]);
+    let head = std::cell::RefCell::new(stale_head());
+    let server = |request: &SnapshotBatchRequest<&SnapshotItem>, wire: &Value| {
+        assert_eq!(request.snapshots.len(), 1, "one version in each request");
+        let body = request.snapshots[0];
+        let sent = envelope(wire);
+        if sent["base_head_etag"] != *head.borrow()
+            && sent["conflict_head_challenge"] != challenge(0xc)
+        {
+            return Ok(conflict(body, &challenge(0xc)));
+        }
+        let next = body.snapshot_fingerprint.clone();
+        head.replace(next.clone());
+        Ok(accepted(body, &next))
+    };
+
+    let (result, wires) =
+        cycle_with_transport(&mut progress, &versions, 1_000, |_| 1, |_| true, server);
+    assert_eq!(result.unwrap(), ResumableUploadResult::deferred(1, 1));
+    assert_eq!(wires.len(), 2);
+    assert_eq!(progress.accepted_body_witnesses.len(), 1);
+
+    // Due at once: the ordinary selection of the next pass takes it.
+    progress.prepare_quarantine_retries(&BTreeMap::new());
+    assert_eq!(progress.active_quarantine_retries.len(), 1);
+    let (result, wires) = selected_page(
+        &mut progress,
+        &versions,
+        1_001,
+        |_| 1,
+        |_| true,
+        server,
+        false,
+    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+    assert_eq!(wires.len(), 1, "the second version alone");
+    assert_eq!(
+        envelope(&wires[0])["conflict_head_challenge"],
+        challenge(0xc)
+    );
+    assert_eq!(progress.accepted_body_witnesses.len(), 2);
+    assert!(progress.quarantined_fingerprints.is_empty());
+    assert!(progress.head_conflict_challenges.is_empty());
+}
+
 #[test]
 fn witness_only_ack_rejection_recovers_through_the_next_conflict() {
     let item = item();
