@@ -988,12 +988,7 @@ pub(super) fn current_terminal_receipt_policy(
     let issued_at = std::time::SystemTime::now();
     let requested_at = std::time::Instant::now();
     let activity_hint = small_source_upload(source, || client.get_activity_hint(relay_token))?;
-    crate::agent_status::note_account_reads_answer(
-        &device.device_id,
-        requested_at,
-        activity_hint.account_reads_enabled,
-        activity_hint.account_reads_report_accepted,
-    );
+    client.note_account_reads(&device.device_id, requested_at, &activity_hint);
     if let Some(support_dir) = catalog {
         crate::mcp_inventory::tool_catalog::observe_hint(
             support_dir,
@@ -1338,12 +1333,7 @@ pub(super) fn ask_account_reads_setting(
     let relay_token = client.issue_relay_token(device, device_secret, source)?;
     let requested_at = std::time::Instant::now();
     let hint = client.get_activity_hint(&relay_token)?;
-    crate::agent_status::note_account_reads_answer(
-        &device.device_id,
-        requested_at,
-        hint.account_reads_enabled,
-        hint.account_reads_report_accepted,
-    );
+    client.note_account_reads(&device.device_id, requested_at, &hint);
     Ok(())
 }
 

@@ -13,7 +13,7 @@ fn turn_account_reads_off(support: &Path) {
         "synthetic-device",
         std::time::Instant::now(),
         Some(false),
-        false,
+        None,
     );
     assert!(crate::agent_status::account_reads_off());
 }

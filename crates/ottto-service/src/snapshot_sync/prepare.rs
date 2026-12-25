@@ -766,12 +766,7 @@ pub(super) fn prepare_sync_source_inner(
     let hint_issued_at = std::time::SystemTime::now();
     let hint_requested_at = std::time::Instant::now();
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
-    crate::agent_status::note_account_reads_answer(
-        &device.device_id,
-        hint_requested_at,
-        activity_hint.account_reads_enabled,
-        activity_hint.account_reads_report_accepted,
-    );
+    client.note_account_reads(&device.device_id, hint_requested_at, &activity_hint);
     // Even a deferred pass can withdraw consent for in-memory sender evidence.
     daemon
         .transcript_cache

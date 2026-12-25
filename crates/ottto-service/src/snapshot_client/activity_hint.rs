@@ -66,6 +66,29 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     Ok(hint)
 }
 
+impl SnapshotApiClient {
+    /// Hands a hint of this client's server to the account reads setting.
+    pub(crate) fn note_account_reads(
+        &self,
+        device_id: &str,
+        requested_at: std::time::Instant,
+        hint: &ActivityHintResponse,
+    ) {
+        crate::agent_status::note_account_reads_answer(
+            device_id,
+            requested_at,
+            hint.account_reads_enabled,
+            hint.account_reads_report_accepted
+                .then_some(self.api_base_url.as_str()),
+        );
+    }
+
+    /// The account reads state for a health report sent now by this client.
+    pub(crate) fn account_reads_report(&self, device_id: &str) -> Option<bool> {
+        crate::agent_status::account_reads_report(&self.api_base_url, device_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -706,21 +706,21 @@ pub(super) fn upload_local_health_projection_with(
     // Source-control replies continue to fence on the current device binding.
     status.machine.machine_id = machine_id.to_owned();
     crate::refresh_canonical_local_health(&mut status);
-    let account_reads = crate::agent_status::account_reads_report(&device.device_id);
     let heartbeat = status
         .runtime_heartbeat
         .as_mut()
         .ok_or_else(|| anyhow!("runtime heartbeat projection is missing"))?;
-    heartbeat.local_account_reads_enabled = account_reads;
     let health = status
         .canonical_health
         .as_mut()
         .ok_or_else(|| anyhow!("canonical local health projection is missing"))?;
-    health.local_account_reads_enabled = account_reads;
 
+    heartbeat.local_account_reads_enabled = client.account_reads_report(&device.device_id);
     let reply = client.upload_local_health_heartbeat(&relay_token, heartbeat)?;
     apply_source_control(&default_support_dir(), &reply);
     let _ = daemon.record_source_grants(device);
+    // Asked again: the heartbeat may have waited, and the answer may be newer.
+    health.local_account_reads_enabled = client.account_reads_report(&device.device_id);
     client.upload_local_health_projection(&relay_token, health)?;
     Ok(())
 }

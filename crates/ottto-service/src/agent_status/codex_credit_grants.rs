@@ -1521,7 +1521,7 @@ for line in sys.stdin:
                 "synthetic-device",
                 std::time::Instant::now(),
                 Some(false),
-                false,
+                None,
             );
             let (observation, requests) = run("count", true);
             assert_eq!(requests, vec![routine_request()]);
