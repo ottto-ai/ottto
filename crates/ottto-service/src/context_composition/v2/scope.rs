@@ -1,7 +1,8 @@
 //! Repository scopes and their state.
 //!
 //! A scope is a repository (its shared git folder) or, outside git, one
-//! folder. Its upload key (`workspace_hash`) is the hash of the main
+//! folder. Unknown deleted folders share a fixed hash without a repository.
+//! Otherwise the upload key (`workspace_hash`) is the hash of the main
 //! checkout folder, saved the first time the scope is seen and never
 //! recomputed, so worktrees coming and going never change it. Each file is
 //! pinned to the scope it was first read in, even after its folder is gone.

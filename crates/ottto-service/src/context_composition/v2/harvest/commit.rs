@@ -1645,9 +1645,13 @@ fn read_file(
         copied_before: Some(checkpoint.created - COPIED_SLACK_SECS),
         fallback_day: window.today,
         stats: &mut stats.lines,
-        names: Names::Resolve {
-            cache: names,
-            repository_hash: scope.info.identity.repository_hash.as_deref(),
+        names: if scope.scope_id == *super::OTHER_FOLDERS {
+            Names::Withheld
+        } else {
+            Names::Resolve {
+                cache: names,
+                repository_hash: scope.info.identity.repository_hash.as_deref(),
+            }
         },
     };
     let deadline = run.deadline;

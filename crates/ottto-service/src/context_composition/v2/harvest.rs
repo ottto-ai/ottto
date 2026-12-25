@@ -1902,10 +1902,30 @@ fn larger_copy(copies: &[Found], pinned: usize, pin: &Pin) -> Option<usize> {
 
 enum Scoping {
     Found(String),
-    /// No folder in the first lines exists or is known.
+    /// The first lines establish neither a scope nor a deleted folder.
     Unscoped,
     /// The folder could not be resolved now.
     Failed,
+}
+
+static OTHER_FOLDERS: LazyLock<String> =
+    LazyLock::new(|| crate::context_footprint::sha256_hex(&["composition", "other-folders"]));
+
+/// A deleted folder has only NotFound errors up to a real parent.
+/// Check links themselves so a dangling link at any level stops the search.
+fn folder_gone(path: &Path) -> bool {
+    let path: PathBuf = path.components().collect();
+    if !path.is_absolute() {
+        return false;
+    }
+    for folder in path.ancestors() {
+        match folder.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(_) => return folder != path && folder.is_dir(),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// The scope of a transcript from the folders its first lines name: the
@@ -1934,6 +1954,10 @@ fn find_scope(
         if let Some(scope) = known_scope(index, cwd) {
             return Scoping::Found(scope);
         }
+    }
+    // Pin only the transcript. A new session can use a restored folder.
+    if !cwds.is_empty() && cwds.iter().all(|cwd| folder_gone(Path::new(cwd))) {
+        return Scoping::Found(OTHER_FOLDERS.clone());
     }
     Scoping::Unscoped
 }
