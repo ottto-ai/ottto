@@ -207,8 +207,18 @@ file-system hint / periodic listing → select file → read new bytes from save
   Captured or settled groups never re-arm. Exact acknowledgement settles only the captured member revisions through
   the existing entity incidence and member-set witness. Accepted unchanged members
   reuse their existing inventory stamps and read no transcript bytes after restart.
-  Changed or missing accepted members remain owed when the saved state cannot prove
-  a complete replacement without rereading sealed history. Member activity/tool and
+  An accepted group that goes on is summed again from every member's first line and
+  replaces its own body, once every accepted member is present and compressed, none is
+  smaller than the sum read it, and one is larger or new. The counts of each sum are
+  saved with its pending mark before the upload; a later sum that is lower in requests,
+  input, cached input, uncached input or output is not sent and the group stays held.
+  A group without saved counts, a touched file, and any other change stay held and are
+  shown as not fully counted. Reading a group takes the durable six-hour growth claim,
+  first sums included. A file left of a summed session is never counted alone.
+  `durable_tail_alarm` counts these as `codex_joined_session` rows: `first_sum`,
+  `summed_again`, `lower_sum_held`, `read_waits` and `changed_after_sent`.
+  Missing accepted members remain owed when the saved state cannot prove
+  a complete replacement. Member activity/tool and
   provider-skill facts merge before their existing projection; changed files stay distinct and artifacts
   use the existing union. Continuous plain groups
   retain their existing replay path; no admitted-key ledger is persisted.
