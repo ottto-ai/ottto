@@ -17331,6 +17331,7 @@ mod scan_state;
 use scan_state::setup_scan_state;
 mod admission_matrix;
 mod claude_live_check_login;
+mod connect_after_disconnect;
 
 /// Doctor names a second install variant: a formula next to an app-owned
 /// daemon (each keg version once), a Homebrew-owned daemon with an app bundle
@@ -17542,6 +17543,7 @@ fn damaged_disabled_window_record_allows_switch_and_logout() {
             relay_device_credential_preparation_id: None,
             backfill_policy: None,
             backfill_cutoff_at: None,
+            prior_left_out: false,
         })
         .unwrap()
         .unwrap();
