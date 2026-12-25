@@ -116,6 +116,8 @@ pub(super) struct SetupClaimCompletion {
     pub(super) response: SetupClaimCompleteResponse,
     pub(super) prior_device_credential: Option<PriorDeviceCredential>,
     pub(super) request_authority: PendingDeviceCredentialRequestAuthority,
+    /// An old credential was sent and the server connects without it.
+    pub(super) prior_left_out: bool,
 }
 
 #[derive(Debug, Deserialize)]

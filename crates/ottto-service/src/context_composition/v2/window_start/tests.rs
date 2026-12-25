@@ -123,7 +123,7 @@ fn part_names_follow_the_shared_list() {
                     .as_deref()
                     .and_then(|name| name.strip_prefix("Skill/"))
                     .map(Into::into),
-                "instructions" => crate::context_composition::v2::file::instruction_name(raw),
+                "instructions" => crate::context_composition::v2::file::plain_name(raw),
                 other => panic!("unknown kind {other}"),
             };
             assert_eq!(sent.as_deref(), case[2].as_str(), "{kind}: {raw}");

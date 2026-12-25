@@ -1,6 +1,7 @@
 //! Which account a changed-days upload belongs to when the signed-in account
 //! changes during a pass, and between two passes.
 use super::*;
+use crate::context_composition::v2::upload::{DailyNames, ALL_DAYS};
 use std::{cell::Cell, rc::Rc};
 
 /// Tools used before and after the change; each shows up only as a name.
@@ -23,6 +24,8 @@ struct Pass {
     signed_in: Rc<Cell<&'static str>>,
     sent: Vec<Sent>,
     session_days: usize,
+    /// The days of every session day body, in the order sent.
+    days_sent: Vec<String>,
     /// Uploads fail.
     refuse: bool,
     /// The app is paused once this many uploads went out, while the next one
@@ -31,6 +34,7 @@ struct Pass {
     paused: Cell<bool>,
     /// Uploads tried, failed ones too.
     attempts: usize,
+    names: DailyNames,
 }
 
 impl Uploader for Pass {
@@ -53,9 +57,16 @@ impl Uploader for Pass {
     fn source_on(&self) -> bool {
         !self.paused.get()
     }
-    fn post_windows(&mut self, _body: &[u8]) -> anyhow::Result<window_upload::Reply> {
+    fn post_windows(&mut self, body: &[u8]) -> anyhow::Result<window_upload::Reply> {
         self.session_days += 1;
+        let body: Value = serde_json::from_slice(body)?;
+        let units = body["units"].as_array().unwrap().iter();
+        self.days_sent
+            .extend(units.map(|unit| unit["day"].as_str().unwrap().to_owned()));
         anyhow::bail!("not answered")
+    }
+    fn daily_names(&self) -> DailyNames {
+        self.names
     }
     fn upload(&mut self, request: &Value) -> anyhow::Result<UploadReceipt> {
         self.attempts += 1;
@@ -103,6 +114,31 @@ fn transcript(env: &Env, source: Source, name: &str) -> PathBuf {
     }
 }
 
+fn run_at<'a>(
+    env: &'a Env,
+    now: OffsetDateTime,
+    resolver: &'a mut dyn ScopeResolver,
+    repair_left: u64,
+) -> Run<'a> {
+    Run {
+        clock: &env.clock,
+        roster: None,
+        start_verdicts: crate::snapshots::start_verdict_store::load(
+            &env.state,
+            "synthetic-destination",
+            now.unix_timestamp(),
+        ),
+        state_dir: env.state.clone(),
+        now,
+        deadline: Instant::now() + Duration::from_secs(120),
+        resolver,
+        repair_left,
+        repair_budget: REPAIR_BYTES_PER_DAY,
+        large_turn: None,
+        large_set_aside: None,
+    }
+}
+
 /// One pass on day `n`, with the saved start date read as a real pass reads it.
 fn run_pass(
     env: &Env,
@@ -114,23 +150,8 @@ fn run_pass(
     let now = day(n);
     let saved = harvest::saved_state_for_pass(&env.state);
     let start = harvest::saved_start(&saved, Some(uploader.credential));
-    let mut run = Run {
-        clock: &env.clock,
-        roster: None,
-        start_verdicts: crate::snapshots::start_verdict_store::load(
-            &env.state,
-            "synthetic-destination",
-            now.unix_timestamp(),
-        ),
-        state_dir: env.state.clone(),
-        now,
-        deadline: Instant::now() + Duration::from_secs(120),
-        resolver: &mut FolderResolver::default(),
-        repair_left: 0,
-        repair_budget: REPAIR_BYTES_PER_DAY,
-        large_turn: None,
-        large_set_aside: None,
-    };
+    let mut resolver = FolderResolver::default();
+    let mut run = run_at(env, now, &mut resolver, 0);
     let target = UploadTarget {
         uploader,
         machine_id: "machine-test",
@@ -158,10 +179,12 @@ fn pass_for(account: &'static str, signed_in: &Rc<Cell<&'static str>>) -> Pass {
         signed_in: signed_in.clone(),
         sent: Vec::new(),
         session_days: 0,
+        days_sent: Vec::new(),
         refuse: false,
         pause_after: None,
         paused: Cell::new(false),
         attempts: 0,
+        names: DailyNames::From(ALL_DAYS),
     }
 }
 
@@ -571,7 +594,7 @@ fn uploads_go_on_without_the_install_record(source: Source) {
 fn claude_limited_rows_cover_the_same_days() {
     let handover = Handover::new("rows", Source::Claude, Some(1));
     let cwd = handover.env.cwd();
-    let file = format!("{cwd}/src/shared.rs");
+    let file = handover.env.file("src/shared.rs");
     // One file per session. A pass dated ahead of the real clock takes a file
     // made after it for an old one, so the later read goes into a file it knows.
     let read = |name: &str, n: i64| {
@@ -606,7 +629,7 @@ fn claude_limited_rows_cover_the_same_days() {
     let files = sent[0].body["top_files"].as_array().unwrap();
     let row = files
         .iter()
-        .find(|row| row["relative_path_or_name"] == "src/shared.rs");
+        .find(|row| row["relative_path_or_name"] == "shared.rs");
     let row = row.expect("the file is listed");
     assert_eq!(
         (
@@ -618,6 +641,67 @@ fn claude_limited_rows_cover_the_same_days() {
     );
     assert_ne!(all_time(&sent[0].body), 0);
     handover.env.cleanup();
+}
+
+/// [behaviour] Context days before the start date are left out, also of a
+/// session first counted after it.
+#[test]
+fn session_days_before_the_start_are_left_out() {
+    for start in [Some(0), None] {
+        let env = Env::uninstalled("send-check-session-days");
+        let source = Source::Claude;
+        let signed_in = Rc::new(Cell::new("b"));
+        // Saved at noon of day 0: the first whole day is day 1.
+        save_start(&env, "b", start);
+        let path = transcript(&env, source, "session");
+        write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
+        run_pass(&env, source, 0, "device-b", &mut pass_for("b", &signed_in));
+        append_records(&path, &work(source, &env.cwd(), 1, AFTER));
+        record_opening_verdict(&env, source, &path, day(1), false);
+        let mut pass = pass_for("b", &signed_in);
+        for _ in 0..2 {
+            run_pass(&env, source, 1, "device-b", &mut pass);
+        }
+        let (first, second) = (day(0).date().to_string(), day(1).date().to_string());
+        assert!(pass.days_sent.contains(&second), "{:?}", pass.days_sent);
+        assert_eq!(
+            pass.days_sent.contains(&first),
+            start.is_none(),
+            "{:?}",
+            pass.days_sent
+        );
+        env.cleanup();
+    }
+}
+
+/// [behaviour] Session days wait with the folder's totals once a saved start
+/// is gone, and go again when it is back.
+#[test]
+fn session_days_wait_while_the_start_is_lost() {
+    let env = Env::uninstalled("send-check-session-days-lost");
+    let source = Source::Claude;
+    let signed_in = Rc::new(Cell::new("b"));
+    save_start(&env, "b", Some(0));
+    let path = transcript(&env, source, "session");
+    write_records(&path, &work(source, &env.cwd(), 0, BEFORE));
+    run_pass(&env, source, 0, "device-b", &mut pass_for("b", &signed_in));
+    append_records(&path, &work(source, &env.cwd(), 1, AFTER));
+    record_opening_verdict(&env, source, &path, day(1), false);
+    let days = |n: i64| {
+        let mut pass = pass_for("b", &signed_in);
+        run_pass(&env, source, n, "device-b", &mut pass);
+        pass.days_sent
+    };
+    let second = day(1).date().to_string();
+    let only_second = |sent: Vec<String>| !sent.is_empty() && sent.iter().all(|d| *d == second);
+    assert!(only_second(days(1)));
+    let start = crate::backfill::backfill_state_path(&env.state);
+    let saved = fs::read(&start).unwrap();
+    fs::remove_file(&start).unwrap();
+    assert!(days(1).is_empty());
+    fs::write(&start, saved).unwrap();
+    assert!(only_second(days(1)));
+    env.cleanup();
 }
 
 /// The next account takes the history over: every day goes, as before.
@@ -757,5 +841,7 @@ fn codex_starts_again_when_switched_back() {
 }
 
 mod counts;
+mod names_day;
+mod names_from_day;
 mod reader;
 mod start_lost;

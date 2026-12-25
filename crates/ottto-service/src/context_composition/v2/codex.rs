@@ -338,11 +338,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
     }
     let day: Day = ts.map_or(out.fallback_day, |ts| ts.date().to_julian_day());
-    if !compacted
-        && let Some(cwd) = payload.cwd.str()
-        && state.cwd.as_deref() != Some(cwd.as_ref())
-    {
-        state.cwd = Some(cwd.as_ref().into());
+    if !compacted && let Some(cwd) = payload.cwd.str() {
+        state.cwd_day = ts.map(|_| day);
+        if state.cwd.as_deref() != Some(cwd.as_ref()) {
+            state.cwd = Some(cwd.as_ref().into());
+        }
     }
     let cwd = state.cwd.clone();
     let author = if state.agent_author {
@@ -383,7 +383,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     reply(w, ts_ms, model.as_deref()).reply_item(key, weight);
                 }
                 let id: Box<str> = call_id.as_ref().into();
-                state.open_call(id.clone(), class, labels);
+                state.open_call(id.clone(), class, labels, ts_secs.map(|_| day));
                 state.open_calls.get_mut(&id).unwrap().command = command;
                 state.last_call = Some(id);
             }
@@ -438,6 +438,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             if call_id.is_some() && state.last_call.as_deref() == call_id.as_deref() {
                 state.last_call = None;
             }
+            let called = call.as_ref().and_then(|call| call.day);
             // A result can restrict the saved permission, never restore it.
             let labels = labels && call.as_ref().is_none_or(|call| call.labels);
             let (class, items, command, view_type) = match call {
@@ -470,6 +471,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             let producer = items
                 .iter()
                 .position(|i| matches!(i, SavedItem::Mcp { image: true, .. }));
+            // Split over the inner items (a code cell's commands, add-on
+            // calls and searches), else the call's own shares; an add-on
+            // call inside a cell counts under its own tool.
+            let cells = kinds::codex_cell(&class, &inner, tokens);
             if let Some(w) = out.counter(state, copied) {
                 let (hidden, whole, weight, within) = inspect_output(payload.output, &items, chars);
                 let lengths = kinds::codex_item_tokens(&inner, tokens);
@@ -553,11 +558,10 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 shares[0].1 = shares[0].1.saturating_add(images.tokens);
                 shares[0].2 = shares[0].2.saturating_add(images.tokens);
                 w.tool_result_weighted(None, shares, status, hidden, whole, images.count);
+                // The parts of one output are merged by file: names need them all.
+                let labels = labels && items.iter().all(SavedItem::labels);
+                out.files_read(w, &cells, labels);
             }
-            // Split over the inner items (a code cell's commands, add-on
-            // calls and searches), else the call's own shares; an add-on
-            // call inside a cell counts under its own tool.
-            let cells = kinds::codex_cell(&class, &inner, tokens);
             let class = producer
                 .or((inner.len() == 1).then_some(0))
                 .and_then(|i| match inner[i] {
@@ -565,7 +569,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     _ => None,
                 })
                 .unwrap_or(class);
-            out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
+            out.result(
+                state, day, called, &class, cells, ts_secs, copied, &ctx, images,
+            );
         }
         "mcp_tool_call_end" => {
             let invocation = payload.invocation.value().unwrap_or_default();
@@ -589,7 +595,11 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     images.count,
                 );
             }
-            out.result(state, day, &class, cells, ts_secs, copied, &ctx, images);
+            // The call and its result are this one line.
+            let called = Some(day);
+            out.result(
+                state, day, called, &class, cells, ts_secs, copied, &ctx, images,
+            );
         }
         "message" => {
             if reply_line
@@ -615,6 +625,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
             });
             let item = saved_item(&view, counting, labels, tagged, &mut view_type);
             if let Some(call) = call {
+                // Its names go out with the call, so they need the same day.
+                call.day = call.day.filter(|called| ts.is_some() && *called == day);
                 call.items.extend(item);
                 if view_type.is_some() {
                     call.view_type = view_type;

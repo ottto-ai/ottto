@@ -12,7 +12,7 @@ use super::upload::safe_file_name;
 use super::window_start::claude::At;
 use super::{claude, codex};
 use crate::composition_kinds::{
-    self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Request1,
+    self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
 use crate::context_counter::{Key, Window};
 use std::fs::File;
@@ -68,15 +68,15 @@ pub(super) struct LineStats {
     pub(super) reply_lines_older_than_file: usize,
 }
 
-/// How the file paths a transcript names become the names kept in state:
-/// repo-relative within the scope's repository (any checkout of it), else
-/// the basename, resolved when the line is read (a worktree removed later
-/// can no longer be looked up). State never keeps an absolute path.
+/// How the file paths a transcript names become the names kept in state: the
+/// path of a real file in the scope's repository (any checkout of it), the
+/// bare name of any other real file, else no name. Checked when the line is
+/// read, so a file removed before then has none. No list keeps an absolute
+/// path.
 pub(super) enum Names<'a> {
     Resolve {
         /// One per scan, shared by every scope.
         cache: &'a mut GitRootCache,
-        workspace: &'a Path,
         repository_hash: Option<&'a str>,
     },
     /// Paths as written, for the fixture tests.
@@ -89,36 +89,43 @@ impl Names<'_> {
         match self {
             Names::Resolve {
                 cache,
-                workspace,
                 repository_hash,
-            } => kinds::repo_relative(raw, workspace, *repository_hash, cache)
+            } => repository_hash
+                .and_then(|hash| cache.path_in_repository(raw, hash))
+                .or_else(|| bare_name(raw))
                 .and_then(|name| safe_file_name(&name)),
             #[cfg(test)]
             Names::Raw => Some(raw.to_string()),
         }
     }
 
-    /// The path of an instruction file inside the scope's repository, in the
-    /// form the server takes; anything else has no name.
-    pub(super) fn instruction_path(&mut self, raw: &str) -> Option<Box<str>> {
+    /// The path of a file inside the scope's repository, in the form the
+    /// server takes; anything else has no name.
+    pub(super) fn repository_path(&mut self, raw: &str) -> Option<Box<str>> {
         let path = match self {
             Names::Resolve {
                 cache,
                 repository_hash,
-                ..
             } => cache.path_in_repository(raw, (*repository_hash)?)?,
             #[cfg(test)]
             Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
         };
         // A file outside the repository has no path to send: not counted.
-        instruction_name(&path).or_else(kinds::names::refused)
+        plain_name(&path).or_else(kinds::names::refused)
     }
 }
 
-/// The path of an instruction file as the server takes it, unchanged, or
+/// The last part of a full path, when a file is there.
+fn bare_name(raw: &str) -> Option<String> {
+    let path = Path::new(raw);
+    (path.is_absolute() && path.is_file()).then_some(())?;
+    Some(path.file_name()?.to_str()?.to_string())
+}
+
+/// The path of a file as the server takes it, unchanged, or
 /// `None`. The server wants every character printable; `is_plain_path` has
 /// refused control characters and odd spaces, `unprintable` refuses the rest.
-pub(super) fn instruction_name(path: &str) -> Option<Box<str>> {
+pub(super) fn plain_name(path: &str) -> Option<Box<str>> {
     let parts = || path.split('/').all(|part| !matches!(part, "" | "." | ".."));
     (kinds::shell::is_plain_path(path)
         && !path.contains(|ch: char| ch == ':' || unprintable(ch))
@@ -398,10 +405,26 @@ impl LineSink<'_> {
         )
     }
 
+    /// The files a result read, beside the counts and apart from their
+    /// totals. A name needs readable labels on the call and on the result.
+    pub(super) fn files_read(&mut self, w: &mut Window, cells: &[CellShare], labels: bool) {
+        for cell in cells {
+            if !matches!(cell.part, Part::FileTool | Part::ShellRead) || cell.tokens == 0 {
+                continue;
+            }
+            let raw = cell.file.as_deref();
+            let path = raw
+                .filter(|_| labels)
+                .and_then(|raw| self.names.repository_path(raw));
+            w.file_read(path, raw.map(|raw| file_type(Some(raw))), cell.tokens);
+        }
+    }
+
     /// One tool call's result, split into the call's shares (`cells`, from
     /// `codex_cell`). Each share counts under its own kind, part and file;
     /// the tool totals count it under the add-on tool behind it, else the
-    /// call's own tool, once per call for each tool.
+    /// call's own tool, once per call for each tool. Names go only on the day
+    /// `called` that the call is from, by the times on both lines.
     #[expect(
         clippy::too_many_arguments,
         reason = "call and image shares of the same result"
@@ -410,6 +433,7 @@ impl LineSink<'_> {
         &mut self,
         state: &mut ParseState,
         day: Day,
+        called: Option<Day>,
         call: &CallClass,
         cells: Vec<CellShare>,
         ts: Option<i64>,
@@ -417,13 +441,16 @@ impl LineSink<'_> {
         ctx: &LineCtx<'_>,
         images: Images,
     ) {
+        let named = ts.is_some() && called == Some(day);
+        let own_tool = if named { call.tool.as_str() } else { "" };
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
         for cell in &cells {
             let tool = cell
                 .tool
                 .as_ref()
-                .map_or(call.tool.as_str(), |tool| tool.as_str());
+                .filter(|_| named)
+                .map_or(own_tool, |tool| tool.as_str());
             let slot = Slot::new(cell.kind, cell.part, tool);
             self.composition(
                 state,
@@ -431,7 +458,7 @@ impl LineSink<'_> {
                 slot,
                 cell.tokens,
                 0,
-                cell.file.as_deref(),
+                cell.file.as_deref().filter(|_| named),
                 ts,
                 copied,
             );
@@ -452,7 +479,7 @@ impl LineSink<'_> {
             && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
         {
             image_tokens = images.tokens;
-            let slot = Slot::new(kind, part, call.tool.as_str());
+            let slot = Slot::new(kind, part, own_tool);
             self.composition(state, day, slot, image_tokens, count, None, ts, copied);
         }
         if copied {
@@ -464,7 +491,7 @@ impl LineSink<'_> {
         if image_tokens > 0 {
             self.tool(
                 day,
-                call.tool.as_str(),
+                own_tool,
                 call.kind,
                 &state.session,
                 image_tokens,

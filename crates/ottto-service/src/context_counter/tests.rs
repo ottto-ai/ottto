@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::{json, Value};
 
+mod command_names;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {

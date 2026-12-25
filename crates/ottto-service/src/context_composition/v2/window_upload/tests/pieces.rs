@@ -80,7 +80,7 @@ fn pieces_match_the_value_pieces_byte_for_byte() {
     rows.extend((0..40).map(|n| {
         row(
             n,
-            format!("\"\\\u{1}✓{}", "x".repeat(20_000 + 997 * n as usize)),
+            format!("\"\\\u{1}✓{}", "x".repeat(40_000 + 997 * n as usize)),
         )
     }));
     rows.push(row(1, "y".repeat(PIECE_BYTES - 600)));
@@ -139,8 +139,9 @@ pub(in crate::context_composition::v2) fn check_history(
         }
     }
     let total: usize = expected.iter().map(|p| p.get().len()).sum();
-    assert!(total > POST_BYTES + PIECE_BYTES);
-    assert!((1..=POST_BYTES + PIECE_BYTES).contains(&PEAK.get()));
+    let largest = expected.iter().map(|p| p.get().len()).max().unwrap();
+    assert!(total > POST_BYTES + largest);
+    assert!((1..=POST_BYTES + largest).contains(&PEAK.get()));
     assert_eq!(posted.len(), expected.len());
     for (actual, piece) in posted.iter().zip(expected) {
         assert_eq!(actual.to_string(), piece.get());

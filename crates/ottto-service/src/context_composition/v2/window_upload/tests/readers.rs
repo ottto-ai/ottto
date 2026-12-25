@@ -172,7 +172,7 @@ fn saved_command_name_is_the_name_on_the_result_row() {
         ("awk '{print}' notes.txt", "awk"),
         ("jq . data.json", "jq"),
         ("curl -s https://example.com", "curl"),
-        ("echo done", "echo"),
+        ("echo done", "other"),
         ("date", "date"),
         ("ps aux", "ps"),
         ("sort notes.txt", "sort"),
@@ -1417,11 +1417,14 @@ fn codex_no_inner_items_keeps_combined_names_across_resume() {
         ];
         let masked = read(Source::Codex, lines.clone(), false, CopiedMode::Own);
         for part in ["tool_call_text", "git + search"] {
-            assert_eq!(row(&masked, part).0 .2.as_deref(), Some("git status + rg"));
+            assert_eq!(
+                row(&masked, part).0 .2.as_deref(),
+                Some("git status + other")
+            );
         }
         let r = codex_days(lines);
         let (key, _, cells) = row(&r, "git + search");
-        assert_eq!(key.2.as_deref(), Some("git status + rg"));
+        assert_eq!(key.2.as_deref(), Some("git status + other"));
         assert_eq!((cells[0], cells[1], cells[9]), (1, 110, 110));
         assert!(!json!(r.wire_rows()).to_string().contains("private_pattern"));
     }

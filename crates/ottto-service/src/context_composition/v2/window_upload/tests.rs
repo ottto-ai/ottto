@@ -1786,19 +1786,19 @@ fn pieces(s: DaySums) -> Vec<Value> {
 #[test]
 fn piece_zero_with_many_tools_stays_under_the_limit() {
     let mut s = rows(2500, 50);
-    s.tools = (0..8000)
+    s.tools = (0..28_000)
         .map(|i| (format!("tool_{i:055}").into(), 1, 1))
         .collect();
     let p = pieces(s);
     assert!(p.len() > 1);
-    assert_eq!(p[0]["tools"].as_array().unwrap().len(), 8000);
+    assert_eq!(p[0]["tools"].as_array().unwrap().len(), 28_000);
     assert!(p[1].get("tools").is_none());
     assert!(p[1].get("suspect_requests").is_none());
 }
 
 #[test]
 fn piece_bytes_include_their_header() {
-    let mut s = rows(5000, 58);
+    let mut s = rows(5000, 400);
     for (_, rows) in &mut s.windows {
         for (_, model, _) in rows {
             *model = Some("model-name-version-12345".into());
@@ -1999,7 +1999,7 @@ fn detail_lists_resume_only_on_whole_refusal_after_confirmation() {
             .push_back(json!({"accepted":true, "results":["invalid"]}));
         assert!(!example.pass(true));
         assert_eq!(example.relay.bodies.len(), 2);
-        assert_eq!(example.pass(true), matches!(status, 400 | 403 | 413));
+        assert_eq!(example.pass(true), matches!(status, 400 | 403));
     }
 }
 
@@ -2071,6 +2071,7 @@ fn model_ids_follow_the_shared_list() {
 }
 
 mod answers;
+mod file_reads;
 pub(in crate::context_composition::v2) mod marker;
 mod masks;
 mod names;

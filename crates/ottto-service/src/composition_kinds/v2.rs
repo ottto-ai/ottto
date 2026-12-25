@@ -317,18 +317,58 @@ pub(super) fn claude_attachment(ctx: &LineCtx, att: &super::ClaudeAttachment) ->
 /// Claude Code entry points that are another program driving the agent.
 const CLAUDE_SDK_ENTRYPOINTS: [&str; 3] = ["sdk-cli", "sdk-ts", "sdk-py"];
 
+/// What Claude Code's `turnOrigin` calls a message the app or another
+/// session wrote, and a notice the app sends to let the agent go on.
+const CLAUDE_WRITTEN_BY_APP: &str = "host_synthetic";
+const CLAUDE_CONTINUED_BY_APP: &str = "auto_continuation";
+
+const REMINDER: &str = "<system-reminder>";
+const REMINDER_END: &str = "</system-reminder>";
+
+/// The texts of a message's content: a string, or its text blocks.
+pub(crate) fn message_texts(content: &Value) -> impl Iterator<Item = &str> {
+    let blocks = content.as_array().into_iter().flatten();
+    let texts = blocks.filter(|block| block["type"] == "text");
+    (content.as_str().into_iter()).chain(texts.filter_map(|block| block["text"].as_str()))
+}
+
 /// The first text of a user record's message, `None` when it has none (a
 /// record of tool results only).
 pub(super) fn claude_user_text_head(line: &Value) -> Option<&str> {
-    match line.pointer("/message/content")? {
-        Value::String(text) => Some(text),
-        Value::Array(blocks) => blocks.iter().find_map(|block| {
-            (block.get("type").and_then(Value::as_str) == Some("text"))
-                .then(|| block.get("text").and_then(Value::as_str))
-                .flatten()
-        }),
-        _ => None,
+    message_texts(&line["message"]["content"]).next()
+}
+
+/// The reminders the app put in front of a text, and the text behind them.
+/// When one never closes, or nothing stands behind, all of it is reminder.
+pub(crate) fn split_reminders(text: &str) -> (&str, &str) {
+    let mut rest = text;
+    while rest.trim_start().starts_with(REMINDER) {
+        match rest.split_once(REMINDER_END) {
+            Some((_, behind)) if !behind.trim_start().is_empty() => rest = behind,
+            _ => return (text, ""),
+        }
     }
+    text.split_at(text.len() - rest.len())
+}
+
+/// The first text of a message that is not reminder, when a reminder stands
+/// in front of one of its texts. `None` when the message is one item: no
+/// such reminder, nothing else in it, or no sender known here.
+pub(crate) fn claude_behind_reminders(line: &Value) -> Option<&str> {
+    let known = matches!(
+        line["turnOrigin"].as_str(),
+        Some("human" | CLAUDE_WRITTEN_BY_APP)
+    );
+    let content = &line["message"]["content"];
+    if !known
+        || truthy(line, "isMeta")
+        || truthy(line, "isCompactSummary")
+        || !message_texts(content).any(|text| text.trim_start().starts_with(REMINDER))
+    {
+        return None;
+    }
+    let mut behind = message_texts(content).map(|text| split_reminders(text).1);
+    behind.find(|text| !text.trim_start().is_empty())
 }
 
 fn truthy(line: &Value, key: &str) -> bool {
@@ -350,7 +390,7 @@ pub(super) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
     if truthy(line, "isCompactSummary") {
         return count(Part::CompactionSummary);
     }
-    let text = text.trim_start();
+    let text = claude_behind_reminders(line).unwrap_or(text).trim_start();
     if text.starts_with("<task-notification>") {
         return count(Part::BackgroundReports);
     }
@@ -362,7 +402,8 @@ pub(super) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
             count(Part::Other)
         };
     }
-    if text.starts_with("<system-reminder>") {
+    let origin = line["turnOrigin"].as_str();
+    if text.starts_with(REMINDER) || origin == Some(CLAUDE_CONTINUED_BY_APP) {
         return count(Part::Reminders);
     }
     if text.starts_with("<local-command-stdout>") || text.starts_with("<local-command-stderr>") {
@@ -370,6 +411,7 @@ pub(super) fn claude_user_text(ctx: &LineCtx, line: &Value) -> Verdict {
     }
     let entrypoint = line.get("entrypoint").and_then(Value::as_str);
     let agent_written = truthy(line, "isSidechain")
+        || origin == Some(CLAUDE_WRITTEN_BY_APP)
         || entrypoint.is_some_and(|entrypoint| CLAUDE_SDK_ENTRYPOINTS.contains(&entrypoint));
     prompt(ctx, agent_written)
 }
@@ -403,9 +445,9 @@ pub(super) fn claude_tool(ctx: &LineCtx, name: &str, input: &Value) -> CallClass
 /// window row name (`names::command_name`), from one shell pass.
 pub(super) fn claude_bash_named(ctx: &LineCtx, input: &Value) -> (CallClass, Option<Box<str>>) {
     let script = input.get("command").and_then(Value::as_str);
-    let (segments, names) = classify_and_name(script.unwrap_or(""), ctx.cwd);
+    let (segments, shown) = classify_and_name(script.unwrap_or(""), ctx.cwd);
     let class = CallClass::from_shares(ToolKey::new("Bash"), shell_shares(&segments));
-    let name = script.map(|_| super::names::every_command(names));
+    let name = script.map(|_| super::names::one_command(&shown));
     (class, name)
 }
 

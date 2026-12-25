@@ -9399,6 +9399,230 @@ fn write_claude_desktop_pairs_fixture(root: &Path) {
     );
 }
 
+/// [behaviour] The newest file of a folder with 600 files is found wherever the
+/// folder lists it. It decides the current workspace, and which account owns a
+/// session whose older copy is in a small folder of another account.
+#[test]
+fn claude_desktop_scan_reads_every_session_file_of_a_full_folder() {
+    let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let (current, other) = (uuid(1), uuid(2));
+    let (full_org, small_org, other_org) = (uuid(11), uuid(12), uuid(13));
+    for store in ["claude-code-sessions", "local-agent-mode-sessions"] {
+        let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-full-folder");
+        let root = scratch_dir.to_path_buf();
+        std::fs::write(
+            root.join("config.json"),
+            format!(r#"{{"lastKnownAccountUuid":"{current}"}}"#),
+        )
+        .expect("write config");
+        let folder = |store: &str, account: &str, org: &str| {
+            let folder = root.join(store).join(account).join(org);
+            std::fs::create_dir_all(&folder).expect("create folder");
+            folder
+        };
+        let write = |path: &Path, id: &str, activity: i64| {
+            let body = format!(r#"{{"cliSessionId":"{id}","lastActivityAt":{activity}}}"#);
+            write_desktop_file(path, &body, 1_780_000_000);
+        };
+        let full = folder(store, &current, &full_org);
+        for n in 0..600 {
+            write(
+                &full.join(format!("local_{n}.json")),
+                &format!("old-{n}"),
+                100,
+            );
+        }
+        let last_listed = std::fs::read_dir(&full)
+            .expect("list folder")
+            .flatten()
+            .last()
+            .expect("a listed file")
+            .path();
+        write(&last_listed, "copied", 400);
+        let code = "claude-code-sessions";
+        let small = folder(code, &current, &small_org);
+        write(&small.join("local_a.json"), "small", 200);
+        let elsewhere = folder(code, &other, &other_org);
+        write(&elsewhere.join("local_b.json"), "copied", 300);
+
+        let scan = claude_desktop_scan_from_root(
+            &root,
+            "2026-08-12T08:00:00Z",
+            &mut ClaudeDesktopMetadataCache::default(),
+        );
+        let reading = |account: &str| {
+            scan.observations
+                .iter()
+                .find(|reading| reading.account_id.as_deref() == Some(account))
+                .map(|reading| {
+                    (
+                        reading.organization_id.clone(),
+                        reading.source_session_id.clone(),
+                    )
+                })
+        };
+        let (current_org, session) = reading(&current).expect("current account");
+        assert_eq!(
+            reading(&other),
+            Some((Some(other_org.clone()), None)),
+            "{store}"
+        );
+        // Only a code session names the current workspace, and the reading names
+        // a session of that workspace.
+        let named = if store == code {
+            (full_org.as_str(), "copied")
+        } else {
+            (small_org.as_str(), "small")
+        };
+        assert_eq!(
+            (current_org.as_deref(), session.as_deref()),
+            (Some(named.0), Some(named.1)),
+            "{store}"
+        );
+    }
+}
+
+/// [behaviour] The current account's readings name only sessions of the
+/// workspace they name: its newest session there, and of the sessions copied
+/// from another account only those there.
+#[test]
+fn claude_desktop_current_account_names_sessions_of_the_current_workspace() {
+    let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let (current, other) = (uuid(1), uuid(2));
+    let (current_org, second_org, other_org) = (uuid(11), uuid(12), uuid(13));
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-own-sessions");
+    let root = scratch_dir.to_path_buf();
+    std::fs::write(
+        root.join("config.json"),
+        format!(r#"{{"lastKnownAccountUuid":"{current}"}}"#),
+    )
+    .expect("write config");
+    let write = |store: &str, account: &str, org: &str, id: &str, activity: i64| {
+        let folder = root.join(store).join(account).join(org);
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let body = format!(r#"{{"cliSessionId":"{id}","lastActivityAt":{activity}}}"#);
+        write_desktop_file(
+            &folder.join(format!("local_{id}.json")),
+            &body,
+            1_780_000_000,
+        );
+    };
+    let (code, agent_mode) = ("claude-code-sessions", "local-agent-mode-sessions");
+    // The newest code session names the workspace; newer sessions are elsewhere.
+    write(code, &current, &current_org, "own", 300);
+    write(code, &current, &current_org, "own-older", 250);
+    write(agent_mode, &current, &second_org, "newest", 500);
+    // An older copy in the current workspace does not make it that session's.
+    write(code, &current, &current_org, "moved", 200);
+    write(agent_mode, &current, &second_org, "moved", 400);
+    // Copies of another account's sessions, one in each workspace.
+    write(code, &current, &current_org, "copied-here", 280);
+    write(agent_mode, &current, &second_org, "copied-there", 450);
+    write(code, &other, &other_org, "copied-here", 100);
+    write(code, &other, &other_org, "copied-there", 100);
+    // An account with agent-mode files only has no reading, but a newer or
+    // equally new copy in it still keeps the current account from naming one.
+    write(code, &current, &current_org, "taken", 350);
+    write(agent_mode, &uuid(3), &uuid(14), "taken", 400);
+    write(code, &current, &current_org, "tied", 340);
+    write(agent_mode, &uuid(3), &uuid(14), "tied", 340);
+
+    let readings = claude_desktop_plan_observations_from_root(&root, "2026-08-12T08:00:00Z")
+        .into_iter()
+        .filter(|reading| reading.account_id.as_deref() == Some(current.as_str()))
+        .map(|reading| {
+            (
+                reading.organization_id,
+                reading.source_session_id,
+                reading.observed_at,
+            )
+        })
+        .collect::<Vec<_>>();
+    let named = |id: &str, seconds: u64| {
+        (
+            Some(current_org.clone()),
+            Some(id.to_string()),
+            rfc3339_from_unix_seconds(seconds),
+        )
+    };
+    assert_eq!(readings, [named("own", 300), named("copied-here", 280)]);
+}
+
+/// [behaviour] Copied sessions whose newest copy is in an account without a
+/// reading use up none of the places for copied sessions, and a session
+/// without a time does not get the time of the one it replaces.
+#[test]
+fn claude_desktop_copied_sessions_no_reading_can_name_take_no_place() {
+    let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-places");
+    let root = scratch_dir.to_path_buf();
+    std::fs::write(
+        root.join("config.json"),
+        format!(r#"{{"lastKnownAccountUuid":"{}"}}"#, uuid(1)),
+    )
+    .expect("write config");
+    let write = |store: &str, account: u32, org: u32, id: &str, activity: i64| {
+        let folder = root.join(store).join(uuid(account)).join(uuid(org));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let body = format!(r#"{{"cliSessionId":"{id}","lastActivityAt":{activity}}}"#);
+        write_desktop_file(
+            &folder.join(format!("local_{id}.json")),
+            &body,
+            1_780_000_000,
+        );
+    };
+    let (code, agent_mode) = ("claude-code-sessions", "local-agent-mode-sessions");
+    write(code, 1, 11, "own", 500);
+    write(code, 1, 11, "copied", 200);
+    write(code, 2, 12, "copied", 100);
+    for n in 0..64 {
+        write(code, 1, 11, &format!("elsewhere-{n}"), 250);
+        write(agent_mode, 3, 13, &format!("elsewhere-{n}"), 300);
+    }
+    let named = |account: u32| {
+        claude_desktop_plan_observations_from_root(&root, "2026-08-12T08:00:00Z")
+            .into_iter()
+            .filter(|reading| reading.account_id == Some(uuid(account)))
+            .map(|reading| (reading.source_session_id, reading.observed_at))
+            .collect::<Vec<_>>()
+    };
+    let at = |id: &str, seconds: u64| (Some(id.to_string()), rfc3339_from_unix_seconds(seconds));
+    assert_eq!(named(1), [at("own", 500), at("copied", 200)]);
+
+    // Nor does the account's newest session, which already has its reading.
+    write(agent_mode, 3, 13, "own", 100);
+    for n in 0..63 {
+        write(code, 1, 11, &format!("copied-{n}"), 210);
+        write(code, 2, 12, &format!("copied-{n}"), 100);
+    }
+    let all = named(1);
+    assert_eq!(all.len(), 65);
+    assert_eq!(all.last(), Some(&at("copied", 200)));
+    assert_eq!(take_plan_readings_left_out(), (0, 0));
+    // One more is left out and counted, for its account and for its workspace.
+    write(code, 1, 11, "one-more", 210);
+    write(code, 2, 12, "one-more", 100);
+    let all = named(1);
+    assert_eq!(all.len(), 65);
+    assert!(!all.contains(&at("copied", 200)));
+    assert_eq!(take_plan_readings_left_out(), (2, 2));
+    assert_eq!(take_plan_readings_left_out(), (0, 0));
+
+    std::fs::remove_dir_all(root.join(code)).expect("clear sessions");
+    std::fs::remove_dir_all(root.join(agent_mode)).expect("clear sessions");
+    write(agent_mode, 1, 14, "there", 600);
+    let folder = root.join(code).join(uuid(1)).join(uuid(11));
+    std::fs::create_dir_all(&folder).expect("create folder");
+    let path = folder.join("local_untimed.json");
+    std::fs::write(&path, r#"{"cliSessionId":"untimed"}"#).expect("write metadata");
+    File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(std::time::UNIX_EPOCH - Duration::from_secs(60)))
+        .expect("set a time before 1970");
+    assert_eq!(named(1), [(Some("untimed".to_string()), None)]);
+}
+
 #[test]
 fn claude_desktop_pairs_are_exact_native_uuid_folders() {
     let scratch_dir = crate::test_scratch::ScratchDir::new("ottto-claude-desktop-pairs");
@@ -13802,6 +14026,115 @@ fn pi_settings_parser_prefers_enabled_default_route() {
     );
 }
 
+/// [behaviour] Every subscription among Pi's models is reported once, wherever
+/// its first model stands in the list and however many models it has. The one
+/// used by the last model comes last, as the backend applies them in order.
+#[test]
+fn pi_reports_each_subscription_once_whatever_the_model_order() {
+    let models = |provider: &'static str| (0..25).map(move |n| format!("{provider}/model-{n}"));
+    let enabled = models("google-vertex")
+        .chain(models("openai-codex"))
+        .chain(models("github-copilot"))
+        .chain(["openai-codex/last-model".to_string()])
+        .collect::<Vec<_>>();
+    let settings = serde_json::json!({ "enabledModels": enabled });
+    let mut snapshot = base_snapshot(
+        SourceKind::Pi,
+        AgentStatusState::Available,
+        AgentStatusCollectionMethod::ConfigFile,
+        "2026-08-12T08:00:00Z".to_string(),
+        "2026-08-12T08:15:00Z".to_string(),
+    );
+    snapshot.model = Some(collect_pi_model_status_from_settings(&settings, None));
+    pi::append_pi_route_plan_observations(&mut snapshot);
+    assert_eq!(
+        snapshot
+            .plan_observations
+            .iter()
+            .map(|reading| reading.subscription_product.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("github_copilot"), Some("chatgpt")]
+    );
+}
+
+/// [behaviour] Above the limit a reading with an identity stays, wherever its
+/// model stands in the list: the backend can refuse a list without one.
+#[test]
+fn pi_keeps_the_readings_with_an_identity_above_the_limit() {
+    let enabled = (0..25)
+        .map(|n| format!("github-copilot/p{n:02}.model"))
+        .collect::<Vec<_>>();
+    let settings = serde_json::json!({ "enabledModels": enabled });
+    for place in [0, 19, 24] {
+        let mut model = collect_pi_model_status_from_settings(&settings, None);
+        let details = &mut model.available_model_details;
+        details[place].account_identifier_hash = Some("account".to_string());
+        details[(place + 1) % 25].organization_identifier_hash = Some("project".to_string());
+        details[(place + 2) % 25].credential_fingerprint_hash = Some("key".to_string());
+        let mut snapshot = base_snapshot(
+            SourceKind::Pi,
+            AgentStatusState::Available,
+            AgentStatusCollectionMethod::ConfigFile,
+            "2026-08-12T08:00:00Z".to_string(),
+            "2026-08-12T08:15:00Z".to_string(),
+        );
+        snapshot.model = Some(model);
+        pi::append_pi_route_plan_observations(&mut snapshot);
+        let readings = &snapshot.plan_observations;
+        assert_eq!(readings.len(), 19, "{place}");
+        let named = |hash: fn(&AgentStatusPlanObservation) -> &Option<String>| {
+            readings
+                .iter()
+                .filter_map(|reading| hash(reading).as_deref())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(|r| &r.account_identifier_hash),
+            ["account"],
+            "{place}"
+        );
+        assert_eq!(
+            named(|r| &r.organization_identifier_hash),
+            ["project"],
+            "{place}"
+        );
+        assert_eq!(
+            named(|r| &r.credential_fingerprint_hash),
+            ["key"],
+            "{place}"
+        );
+        // The pass logs how many it left out, and how many had an account.
+        assert_eq!(take_plan_readings_left_out(), (6, 0), "{place}");
+        // The models a second time add no other reading to the count.
+        let details = &mut snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details;
+        details.extend(details.clone());
+        pi::append_pi_route_plan_observations(&mut snapshot);
+        assert_eq!(take_plan_readings_left_out(), (6, 0), "{place}");
+        let details = &mut snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details;
+        details.truncate(25);
+        for (n, detail) in snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details
+            .iter_mut()
+            .enumerate()
+        {
+            detail.account_identifier_hash = Some(format!("account-{n}"));
+        }
+        pi::append_pi_route_plan_observations(&mut snapshot);
+        assert_eq!(take_plan_readings_left_out(), (6, 6), "{place}");
+    }
+}
+
 /// [behaviour] Pi's agent directory as Pi resolves it: an empty or unset
 /// override is the default, the value is taken as written (no trim), and
 /// a leading `~` is the home directory.
@@ -17293,6 +17626,7 @@ fn binding_mismatch_message_names_plans_only() {
 /// byte for byte, read through the refresh lane's `collection`; with no such
 /// row it sends nothing. Never the source-health aggregate.
 #[test]
+#[serial]
 fn setup_scan_sends_the_default_logins_selected_row_or_nothing() {
     let at = "2026-08-23T00:00:00Z";
     let until = "2026-08-23T00:15:00Z";

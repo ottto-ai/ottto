@@ -12,7 +12,7 @@ use super::scope::{scope_file_stem, scope_path, Scope, ScopeInfo, ShardRef};
 use super::upload::{ack_path, ack_stamp, plain_session_id, AckStamp, UploadAck, UploadTarget};
 use super::window_start::{NameRules, Saved};
 use crate::composition_kinds::names::masked;
-use crate::context_counter::{DaySums, Window, TYPE_RULES};
+use crate::context_counter::{DaySums, Window, NAMED_FILES, TYPE_RULES};
 use crate::snapshot_client::{
     gzip, relay_sent, relay_token_upload_response, SnapshotApiClient, SNAPSHOT_HTTP_READ_TIMEOUT,
 };
@@ -44,9 +44,12 @@ pub(super) struct Hint {
     // Only a live response can select the upload layout. Both readers always count.
     #[serde(skip)]
     token_types: bool,
-    // Only a live response can let an instruction file be named by its path.
+    // Only a live response can let a file be named by its path.
     #[serde(skip)]
     instruction_paths: bool,
+    // Only a live response can let the files read go out.
+    #[serde(skip)]
+    file_reads: bool,
 }
 
 fn destination() -> Result<Option<String>> {
@@ -119,6 +122,7 @@ impl FetchedHint {
             // build under them sends no tokens by type.
             token_types: (1..=u64::from(TYPE_RULES)).contains(&h.session_days_token_types_ok),
             instruction_paths: h.workspace_labels_explicit == Some(true),
+            file_reads: h.session_days_file_reads_ok,
         });
         Ok(fetched)
     }
@@ -1125,7 +1129,10 @@ fn finish_window(records: &mut [Record], revision: u64, end: End) -> bool {
         // charge across midnight. Only an enabled cache table can create
         // a unit or invalidate a receipt on its own.
         if sums.extras_only() && (sums.cache.is_empty() || !r.skills_cache) {
-            if let Some((_, saved)) = r.units.get_mut(&sums.day) {
+            if let Some((sent, saved)) = r.units.get_mut(&sums.day) {
+                if sums.files.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                    *sent = revision;
+                }
                 saved.merge(&sums);
                 changed = true;
             } else if !close {
@@ -1517,6 +1524,8 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     instruction_paths: bool,
     #[serde(skip)]
+    file_reads: bool,
+    #[serde(skip)]
     claude: bool,
     #[serde(skip)]
     charge_left_waiting: bool,
@@ -1567,7 +1576,9 @@ impl Gate {
         )
     }
 
-    pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) {
+    /// Returns the days dropped because they grew too old before an answer.
+    pub(super) fn clear(&self, records: &mut [Record], ack: &UploadAck, caught_up: bool) -> usize {
+        let mut unsent = 0;
         for r in records {
             // Request days never decrease. A pending reply can still credit
             // the latest day on measurement or cold close, even at EOF.
@@ -1576,15 +1587,16 @@ impl Gate {
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
             r.units.retain(|&day, (revision, _)| {
-                // Too old for the server. The floor stays: it would move late credit.
-                if day + super::SESSION_DAYS <= today {
-                    return false;
-                }
                 let key = format!("{}/{}/{day}", r.destination, r.generation);
                 let confirmed = ack
                     .windows
                     .get(&key)
                     .is_some_and(|a| a.answered && a.revision == *revision);
+                // Too old for the server. The floor stays: it would move late credit.
+                if day + super::SESSION_DAYS <= today {
+                    unsent += usize::from(!confirmed);
+                    return false;
+                }
                 if confirmed && day < today && (caught_up || latest > Some(day)) {
                     r.floor = r.floor.max(day + 1);
                     return false;
@@ -1593,6 +1605,7 @@ impl Gate {
             });
             r.starts.retain(r.window.as_deref(), &r.units);
         }
+        unsent
     }
 }
 
@@ -1657,7 +1670,9 @@ fn masked_sums(sums: &DaySums) -> DaySums {
 }
 
 const PIECE_ROWS: usize = 5000;
-const PIECE_BYTES: usize = 640 * 1024;
+const PIECE_BYTES: usize = 2 * 1024 * 1024;
+// A file read for fewer estimated tokens in the day goes under its type.
+const NAMED_FILE_TOKENS: u64 = 300;
 const POST_BYTES: usize = 512_000;
 const POST_UNITS: usize = 2_000;
 const CHARGE_HOLD_DAYS: i32 = 2;
@@ -1693,6 +1708,7 @@ fn answers(words: &[String], expected: usize) -> Option<Vec<Answer>> {
 
 pub(super) enum Reply {
     Refused,
+    TooLarge,
     Answers(Vec<String>),
 }
 
@@ -1724,8 +1740,10 @@ pub(super) fn post(
             "unexpected session-day response"
         );
     }
-    if matches!(sent, Err(ureq::Error::Status(400 | 403 | 413, _))) {
-        return Ok(Reply::Refused);
+    match &sent {
+        Err(ureq::Error::Status(400 | 403, _)) => return Ok(Reply::Refused),
+        Err(ureq::Error::Status(413, _)) => return Ok(Reply::TooLarge),
+        _ => {}
     }
     let reply = match relay_token_upload_response(sent, "session days") {
         Err(error) if error.is::<crate::snapshot_client::UploadRefused>() => {
@@ -1785,6 +1803,8 @@ impl Receipt {
             s = divided;
             parts
         });
+        let named = !self.withheld && self.instruction_paths;
+        s.fold_files(if named { NAMED_FILES } else { 0 }, NAMED_FILE_TOKENS);
         let file = crate::hex::sha256_lower(format!("ottto-session-day-file:{key}").as_bytes());
         let date = OffsetDateTime::from_unix_timestamp(i64::from(s.day) * 86400)?.date();
         let mut base = json!({
@@ -1861,6 +1881,11 @@ impl Receipt {
             }
             piece["wake_ups"] = columns::table(&table)?;
         }
+        if self.file_reads
+            && let Some(files) = &s.files
+        {
+            piece["file_reads"] = columns::table(files)?;
+        }
         let pieces = if self.by_column {
             columns::split(piece, base, &rows)?
         } else {
@@ -1914,6 +1939,15 @@ impl Piece {
             + self.rows.iter().map(|r| r.get().len()).sum::<usize>()
             + self.rows.len().saturating_sub(1)
     }
+
+    /// What a piece of this length takes up in a request: at least 100 bytes a
+    /// row, because the server counts a cell that is equal in a whole column
+    /// once per row. A full piece still leaves room for small ones.
+    fn charge(&self, bytes: usize) -> usize {
+        // By column, the first entry is the number of rows.
+        let rows = self.rows.first().and_then(|entry| entry.get().parse().ok());
+        bytes.max(rows.unwrap_or(self.rows.len()) * 100)
+    }
 }
 
 impl Serialize for Piece {
@@ -1934,14 +1968,14 @@ impl Serialize for Piece {
     }
 }
 
-// Pack the envelope, separators and independent pieces with text still
-// inline. Indexing names can change the final size. A single large piece
+// Pack the envelope, separators and the charges of independent pieces with
+// text still inline. Indexing names can change the final size. A single large piece
 // travels alone, so taking a batch always advances a nonempty queue.
-fn batch(lengths: impl Iterator<Item = usize>, overhead: usize) -> usize {
+fn batch(charges: impl Iterator<Item = usize>, overhead: usize) -> usize {
     let mut size = overhead;
     let mut count = 0;
-    for bytes in lengths.take(POST_UNITS) {
-        size += bytes + usize::from(count != 0);
+    for charge in charges.take(POST_UNITS) {
+        size += charge + usize::from(count != 0);
         if count != 0 && size > POST_BYTES {
             break;
         }
@@ -2073,12 +2107,15 @@ struct Delivery {
     frozen_bytes: usize,
     deferred: BTreeMap<String, Deferred>,
     ack: UploadAck,
-    queue: Vec<(String, usize)>,
+    // Unit, piece and what the piece takes up in a request.
+    queue: Vec<(String, usize, usize)>,
     owed: BTreeSet<u16>,
     dirty: bool,
 }
 
 struct Projections {
+    /// The first day that may go, in days since 1970.
+    first_day: Option<i32>,
     prior: BTreeMap<String, Receipt>,
     sequence: u64,
     bad_days: BTreeSet<String>,
@@ -2138,7 +2175,9 @@ impl Projections {
             let typed = by_column && sums.counted_by_type();
             let waiting = typed && pending_day == Some(day);
             let age = today.saturating_sub(day);
+            // Days before the account's start are left out, in every count.
             let owed = record.destination == gate.current.destination
+                && self.first_day.is_none_or(|first| day >= first)
                 && day <= today
                 && receipt.owed(revision, sender.build, by_column);
             if !owed || (waiting && age <= hold_days) {
@@ -2168,6 +2207,7 @@ impl Projections {
                 skills_cache,
                 by_column,
                 instruction_paths: gate.fresh_hint && gate.current.instruction_paths,
+                file_reads: by_column && gate.current.file_reads,
                 shard: Some(shard),
                 withheld: gate.clock_unreadable || record.withheld,
                 folder: sender.folders.as_ref().and_then(|p| p.transcript_id(file)),
@@ -2180,8 +2220,9 @@ impl Projections {
                 self.held_days.insert(id, shard);
                 continue;
             };
-            let count = pieces.len();
             let lengths: Vec<_> = pieces.as_slice().iter().map(Piece::bytes).collect();
+            let charged = pieces.as_slice().iter().zip(&lengths);
+            let charges: Vec<_> = charged.map(|(p, &bytes)| p.charge(bytes)).collect();
             let bytes: usize = lengths.iter().sum();
             if self.delivery.frozen_bytes + bytes <= POST_BYTES {
                 let Ok(raw) = pieces
@@ -2219,9 +2260,10 @@ impl Projections {
                 stats.count("unmeasured_capped", capped as usize);
             }
             *receipt = next;
+            let queued = charges.into_iter().enumerate();
             self.delivery
                 .queue
-                .extend((0..count).map(|i| (id.clone(), i)));
+                .extend(queued.map(|(i, charge)| (id.clone(), i, charge)));
         }
     }
 }
@@ -2263,6 +2305,9 @@ impl Replay {
 
 struct Sender<'a> {
     gate: &'a Gate,
+    /// The upload target's start and destination.
+    start: Option<super::aggregate::Day>,
+    destination: &'a str,
     build: &'a str,
     folders: Option<crate::snapshot_roots::folders::Page>,
 }
@@ -2375,7 +2420,13 @@ impl Sender<'_> {
         if ack.windows.values().any(|a| a.legacy.is_some()) {
             stats.record_ack(save_receipts(&ack, &file).map_err(|_| ())?);
         }
+        // The folder's days wait with its totals once a saved start is lost.
+        let lost = super::upload::start_lost(self.start, self.destination, Some(&ack));
+        let start = if lost { Some(i32::MAX) } else { self.start };
+        // Session days count from 1970, the start is a Julian day.
+        let epoch = OffsetDateTime::UNIX_EPOCH.date().to_julian_day();
         let mut staged = Projections {
+            first_day: start.map(|first| first.saturating_sub(epoch)),
             prior: std::mem::take(&mut ack.windows),
             sequence: previous.checked_add(1).ok_or(())?.max(scope.generation),
             bad_days: BTreeSet::new(),
@@ -2528,7 +2579,7 @@ impl Sender<'_> {
         if !staged.bad_days.is_empty() {
             delivery
                 .queue
-                .retain(|(key, _)| !staged.bad_days.contains(key));
+                .retain(|(key, ..)| !staged.bad_days.contains(key));
         }
         if !delivery.queue.is_empty() {
             if run.roster.as_ref().is_some_and(|r| !r.current()) {
@@ -2542,7 +2593,7 @@ impl Sender<'_> {
             let sequence = delivery
                 .queue
                 .iter()
-                .fold(staged.sequence, |seq, (key, _)| {
+                .fold(staged.sequence, |seq, (key, ..)| {
                     seq.max(delivery.ack.windows[key].revision)
                 });
             stats.state_bytes +=
@@ -2640,6 +2691,8 @@ pub(super) fn send(
     };
     let sender = Sender {
         gate: &gate,
+        start: target.start,
+        destination: target.destination,
         folders,
         build: &build,
     };
@@ -2677,19 +2730,16 @@ pub(super) fn send(
         };
         let mut queue = delivery.queue.as_slice();
         let mut results = Vec::new();
+        let mut held = BTreeSet::new();
         let mut accepted_waiting = 0;
         let mut stop = false;
         'posts: while !queue.is_empty() {
-            let lengths = queue
-                .iter()
-                .map(|(key, i)| match delivery.deferred.get(key) {
-                    Some(day) => day.lengths[*i],
-                    None => delivery.ack.windows[key].frozen[*i].get().len(),
-                });
-            let (keys, rest) = queue.split_at(batch(lengths, overhead));
+            let charges = queue.iter().map(|(_, _, charge)| *charge);
+            let (keys, rest) = queue.split_at(batch(charges, overhead));
             queue = rest;
+            body["units"] = Value::Null;
             let mut units = Vec::with_capacity(keys.len());
-            for (key, i) in keys {
+            for (key, i, _) in keys {
                 let receipt = &delivery.ack.windows[key];
                 if let Some(day) = delivery.deferred.get(key) {
                     let Some(raw) = replay.piece(receipt, day, *i) else {
@@ -2707,7 +2757,7 @@ pub(super) fn send(
             // one layout. Text becomes positions only when every unit says so.
             if keys
                 .iter()
-                .all(|(key, _)| delivery.ack.windows[key].by_column)
+                .all(|(key, ..)| delivery.ack.windows[key].by_column)
             {
                 body["names"] = Value::from(columns::name_positions(&mut units));
             }
@@ -2719,7 +2769,7 @@ pub(super) fn send(
                 if !target.uploader.source_on() {
                     return None;
                 }
-                stats.count("units", keys.iter().filter(|(_, i)| *i == 0).count());
+                stats.count("units", keys.iter().filter(|(_, i, _)| *i == 0).count());
                 stats.count("pieces", keys.len());
                 stats.count("bytes", bytes.len());
                 Some(target.uploader.post_windows(&bytes))
@@ -2751,12 +2801,20 @@ pub(super) fn send(
                     saved.gate.confirmed = false;
                     stop = true;
                 }
+                // Its days stay owed; the requests behind it still go.
+                Reply::TooLarge => {
+                    results.clear();
+                    let days = keys.iter().map(|(key, ..)| key);
+                    let days = days.filter(|key| held.insert(*key)).count();
+                    stats.count("days_held_for_size", days);
+                }
                 Reply::Answers(words) => {
                     let Some(valid) = answers(&words, keys.len()) else {
                         results.clear();
                         continue;
                     };
-                    for ((k, piece), (word, answer)) in keys.iter().zip(words.iter().zip(valid)) {
+                    for ((k, piece, _), (word, answer)) in keys.iter().zip(words.iter().zip(valid))
+                    {
                         stats.count(word, 1);
                         let a = delivery.ack.windows.get_mut(k)?;
                         if *piece == 0 {
@@ -2775,6 +2833,9 @@ pub(super) fn send(
                             } else if accepted && a.charge_left_waiting {
                                 accepted_waiting += 1;
                             }
+                            if a.invalid_build.is_some() {
+                                stats.count("days_given_up", 1);
+                            }
                             delivery.dirty = true;
                             results.clear();
                         }
@@ -2789,7 +2850,7 @@ pub(super) fn send(
                 break;
             }
         }
-        for (key, piece) in &delivery.queue {
+        for (key, piece, _) in &delivery.queue {
             let receipt = &delivery.ack.windows[key];
             if *piece == 0 && !receipt.answered {
                 delivery.owed.insert(receipt.shard?);

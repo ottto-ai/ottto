@@ -113,7 +113,6 @@ pub(super) fn reserve_identity_mutation_for_app_work(
 fn reserve_identity_mutation_locked() -> Result<IdentityMutationReservation, LocalApiError> {
     require_identity_mutation_reservation(None)?;
     let snapshot = load_local_identity_authority_snapshot()?;
-    crate::account_nicknames::invalidate_locked();
     let id = NEXT_IDENTITY_MUTATION_RESERVATION.fetch_add(1, Ordering::Relaxed);
     if id == 0
         || IDENTITY_MUTATION_RESERVATION
@@ -123,6 +122,8 @@ fn reserve_identity_mutation_locked() -> Result<IdentityMutationReservation, Loc
         return Err(LocalApiError::IdentityMutationInProgress);
     }
     let reservation = IdentityMutationReservation { id, snapshot };
+    // After the reservation: see `account_nicknames::account_epoch`.
+    crate::account_nicknames::invalidate_locked();
     // The reservation closes new Codex cloud-task admission. Drain work
     // already admitted before replacing local identity.
     crate::cloud_sessions::CloudSessionCheckpointStore::default()
@@ -572,7 +573,7 @@ pub(in crate::control) fn complete_pending_auth_claim(
     // switch candidate. A modern candidate may already be present in the
     // separate pending journal/Keychain account, but active account/device
     // authority remains unchanged until `auth_switch_account`.
-    if let Some(candidate) = daemon.stage_account_switch_if_user_mismatch(StagedAccountSwitch {
+    let staged_switch = StagedAccountSwitch {
         claim_code: pending.claim_code.clone(),
         new_account: account.clone(),
         setup_run_id: completed.setup_run_id.clone(),
@@ -592,13 +593,23 @@ pub(in crate::control) fn complete_pending_auth_claim(
             .map(|pending| pending.preparation_id.clone()),
         backfill_policy: completed.backfill_policy.clone(),
         backfill_cutoff_at: completed.backfill_cutoff_at.clone(),
-    })? {
+        prior_left_out: completion.prior_left_out,
+    };
+    if let Some(candidate) = daemon.stage_account_switch_if_user_mismatch(staged_switch.clone())? {
         return Err(LocalApiError::AccountSwitchCandidate {
             current_user_email: candidate.current_user_email,
             new_user_email: candidate.new_user_email,
             new_organization_name: candidate.new_organization_name,
             claim_code: candidate.claim_code,
         });
+    }
+    if completion.prior_left_out {
+        // The Mac still holds another binding, without a user to ask about.
+        // Replace it like a confirmed switch, so the same stops apply.
+        let response =
+            install_staged_account_switch(daemon, &staged_switch, &identity_reservation)?;
+        let _ = clear_prior_device_credential();
+        return Ok(response);
     }
     let prepared_pending = match prepared_pending {
         Some(pending) => Some(authorize_pending_device_credential_confirmation(
@@ -871,10 +882,12 @@ fn install_staged_account_switch(
         .as_ref()
         .map(|(pending, _)| &pending.device)
         .or(staged.relay_device.as_ref());
-    disconnect_previous_binding_best_effort(
-        daemon,
-        incoming.map(|device| device.device_id.as_str()),
-    );
+    if !staged.prior_left_out {
+        disconnect_previous_binding_best_effort(
+            daemon,
+            incoming.map(|device| device.device_id.as_str()),
+        );
+    }
     let _binding_lock = lock_setup_run_binding();
     identity_reservation.validate_locked()?;
     let _windows = crate::context_composition::finish_window_switch();
@@ -2692,11 +2705,16 @@ pub(in crate::control) fn resume_history_browser_claim_with_stores(
         }
         Err(error) => return Err(error),
     };
-    if stored.installation_id != machine.installation_id
-        || stored.account_scope != machine.account_scope
-        || stored.api_base_url != base
-    {
+    if stored.account_scope != machine.account_scope || stored.api_base_url != base {
         return Err(LocalApiError::StatePoisoned);
+    }
+    if stored.installation_id != machine.installation_id {
+        // Saved in the Keychain by an installation that is gone. Its release
+        // records go first: they could bring the sign-in back.
+        clear_local_release(stores)?;
+        stores.browser.delete().or_state_poisoned()?;
+        eprintln!("ottto-service: removed a saved sign-in from an earlier installation");
+        return Ok(None);
     }
     if auth_claim_is_expired(&stored.claim.expires_at) {
         return Ok(None);
@@ -2831,11 +2849,46 @@ pub(in crate::control) fn complete_setup_claim(
             return Err(LocalApiError::StatePoisoned);
         }
     }
+    if prior_device_credential.is_some() && connects_without_prior(&response) {
+        return Ok(SetupClaimCompletion {
+            response,
+            prior_device_credential: None,
+            // Same operation, so the same idempotency key.
+            request_authority: device_credential_request_authority(
+                "setup_claim",
+                &claim.claim_code,
+                machine,
+                None,
+                None,
+            ),
+            prior_left_out: true,
+        });
+    }
     Ok(SetupClaimCompletion {
         response,
         prior_device_credential,
         request_authority,
+        prior_left_out: false,
     })
+}
+
+/// The server prepared a new device and says nothing about the old one, which
+/// it does when that device was disconnected or its account deleted. Accepted
+/// only with a start date; any other answer still needs the rotation proof.
+fn connects_without_prior(response: &SetupClaimCompleteResponse) -> bool {
+    response
+        .relay_device_credential_preparation
+        .as_ref()
+        .is_some_and(|prepared| {
+            !prepared.credential_rotation_planned
+                && prepared.prior_device_id.is_none()
+                && prepared.identity_continuity_capability.is_none()
+        })
+        && response.backfill_policy.as_deref() == Some("from")
+        && response
+            .backfill_cutoff_at
+            .as_deref()
+            .is_some_and(|at| crate::backfill::parse_rfc3339(at).is_some())
 }
 
 pub(in crate::control) fn setup_claim_complete_body(

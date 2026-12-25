@@ -132,11 +132,19 @@ impl ScanIndex {
             snapshot_quarantine_witness(SnapshotSource::Codex),
         )
         .unwrap();
+        if outcome == "retry" {
+            // As the prepare step does: a held body that is due may be sent.
+            progress.prepare_quarantine_and_reason_retries(
+                &previous.quarantined_snapshot_fingerprints,
+                None,
+            );
+        }
         progress.context_receipt_candidates =
             index.file_upload_context_ack_candidates(&scan.snapshots, &BTreeMap::new());
         progress.save_fixture(&progress_path).unwrap();
         // The service computes census-absent ACKs before the upload.
         let census_absent = progress.complete_census_ack_retirements(&index, scan.census_complete);
+        let sheds = matches!(outcome, "shed" | "outage" | "outage over");
         if outcome != "partial" {
             let result = upload_resumable_batches_with_body_witness(
                 &scan.snapshots,
@@ -147,7 +155,7 @@ impl ScanIndex {
                 snapshot_upload_body_witness,
                 |items| {
                     posts.push(codex_transition_batch(items.to_vec()));
-                    if outcome == "shed" {
+                    if sheds {
                         Err(anyhow::Error::new(UploadShed {
                             status: 503,
                             retry_after: None,
@@ -160,11 +168,20 @@ impl ScanIndex {
                 |state| state.save_fixture(&progress_path),
             )
             .unwrap();
-            if outcome == "shed" {
+            if sheds {
                 assert!(matches!(result, ResumableUploadResult::Shed { .. }));
             } else {
                 assert_eq!(result, ResumableUploadResult::Completed);
             }
+        }
+        if outcome.starts_with("outage") {
+            // As the finish step does: every body without an answer is held
+            // for its retry, durably, before the partial checkpoint.
+            let wait = if outcome == "outage" { 3600 } else { 0 };
+            let held =
+                progress.hold_outage_bodies(&scan.snapshots, current_unix_seconds() + wait);
+            assert_eq!(held, scan.snapshots.len());
+            progress.save_fixture(&progress_path).unwrap();
         }
         progress.fresh_context_body_acks = progress.accepted_body_witnesses.clone();
         index.generation = previous.generation;
@@ -212,7 +229,7 @@ impl ScanIndex {
             progress.finish_cycle_fixture(&progress_path).unwrap();
             return (ScanIndex::load(&index_path).unwrap(), posts);
         }
-        if outcome == "accept" {
+        if matches!(outcome, "accept" | "retry") {
             index.record_accepted_snapshot_fingerprints(&progress.accepted_fingerprints);
         }
         if outcome == "wrong-body" {

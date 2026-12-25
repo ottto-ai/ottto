@@ -69,6 +69,25 @@ pub(crate) fn collect_agent_status_collection_reusing(
     }
 }
 
+thread_local! {
+    /// Plan readings a limit left out of the status collected on this thread:
+    /// how many, and how many of those name an account.
+    static PLAN_READINGS_LEFT_OUT: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+pub(super) fn note_plan_readings_left_out(count: usize, with_account: usize) {
+    PLAN_READINGS_LEFT_OUT.with(|left_out| {
+        let (all, named) = left_out.get();
+        left_out.set((all + count, named + with_account));
+    });
+}
+
+/// The counts since the last call, for the status pass's log line.
+pub(crate) fn take_plan_readings_left_out() -> (usize, usize) {
+    PLAN_READINGS_LEFT_OUT.with(std::cell::Cell::take)
+}
+
 pub(super) fn single_agent_status_collection(
     snapshot: AgentStatusSnapshot,
 ) -> AgentStatusCollection {

@@ -112,11 +112,14 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
         for fresh in [true, false] {
             index.gate.fresh_hint = fresh;
             let sender = Sender {
+                start: None,
+                destination: "",
                 gate: &index.gate,
                 build: "test",
                 folders: None,
             };
             let mut staged = Projections {
+                first_day: None,
                 prior: BTreeMap::new(),
                 sequence: 7,
                 bad_days: BTreeSet::new(),
@@ -152,7 +155,7 @@ fn codex_sends_token_types_only_on_a_fresh_hint_that_accepts_this_builds_rules()
 
 #[test]
 fn deferred_rows_split_on_bytes_and_rebuild_with_the_saved_shape() {
-    let mut sums = rows(4200, 56);
+    let mut sums = rows(4200, 400);
     for (window, items) in &sums.windows {
         let types = items
             .iter()
@@ -655,41 +658,15 @@ fn closed_day(r: &mut Record) {
     r.units.insert(10, (7, rows(1, 1)));
 }
 
-#[test]
-fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
-    let (support, highest_before_restart) = {
-        let mut e = Example::new(|r| {
-            closed_day(r);
-            r.units.insert(10, (7, rows(11000, 56)));
-        });
-        e.relay.fail_after = Some(1);
-        let (stats, _) = e.execute(false, Some(true));
-        assert_eq!(e.relay.bodies.len(), 1);
-        let body = &e.relay.bodies[0];
-        assert_eq!(body["counting_version"], 1);
-        let pieces = body["units"].as_array().unwrap();
-        assert!(!pieces.is_empty());
-        assert_eq!(pieces[0]["day"], "1970-01-11");
-        assert_eq!(pieces[0]["generation"], 41);
-        assert!(pieces[0]["pieces"].as_u64().unwrap() > pieces.len() as u64);
-        assert_eq!(stats.windows["stored"], pieces.len());
-        assert!(stats.windows["pieces"] > pieces.len());
-        assert!(e.ack().windows.is_empty());
-        let highest = pieces
-            .iter()
-            .map(|piece| piece["revision"].as_u64().unwrap())
-            .max()
-            .unwrap();
-
-        // The worker saves the index after send, even on timeout.
-        write_json(&index_path(&e.dir, SOURCE), &e.index).unwrap();
-        let lock_path = admission_path(&e.dir).unwrap();
-        admission_cache().unwrap().remove(&lock_path);
-        (e._support, highest)
-    };
-
+/// The same state folder in a new process, with nothing kept in memory.
+fn restarted(e: Example) -> Example {
+    // The worker saves the index after send, even on timeout.
+    write_json(&index_path(&e.dir, SOURCE), &e.index).unwrap();
+    let lock_path = admission_path(&e.dir).unwrap();
+    admission_cache().unwrap().remove(&lock_path);
+    let support = e._support;
     let dir = state_dir(&support);
-    let mut e = Example {
+    Example {
         _support: support,
         index: read_json(&index_path(&dir, SOURCE)).unwrap().unwrap(),
         dir,
@@ -714,7 +691,37 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
             start_known: true,
             finished: None,
         },
+    }
+}
+
+#[test]
+fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
+    let (mut e, highest_before_restart) = {
+        let mut e = Example::new(|r| {
+            closed_day(r);
+            r.units.insert(10, (7, rows(11000, 56)));
+        });
+        e.relay.fail_after = Some(1);
+        let (stats, _) = e.execute(false, Some(true));
+        assert_eq!(e.relay.bodies.len(), 1);
+        let body = &e.relay.bodies[0];
+        assert_eq!(body["counting_version"], 1);
+        let pieces = body["units"].as_array().unwrap();
+        assert!(!pieces.is_empty());
+        assert_eq!(pieces[0]["day"], "1970-01-11");
+        assert_eq!(pieces[0]["generation"], 41);
+        assert!(pieces[0]["pieces"].as_u64().unwrap() > pieces.len() as u64);
+        assert_eq!(stats.windows["stored"], pieces.len());
+        assert!(stats.windows["pieces"] > pieces.len());
+        assert!(e.ack().windows.is_empty());
+        let highest = pieces
+            .iter()
+            .map(|piece| piece["revision"].as_u64().unwrap())
+            .max()
+            .unwrap();
+        (restarted(e), highest)
     };
+
     e.pass(true);
     let mut pieces: Vec<&Value> = Vec::new();
     for body in &e.relay.bodies {
@@ -740,6 +747,29 @@ fn half_sent_split_day_restarts_from_piece_zero_under_the_next_rule_number() {
     let posts = e.relay.bodies.len();
     e.run(false);
     assert_eq!(e.relay.bodies.len(), posts);
+}
+
+#[test]
+fn an_unanswered_day_gets_a_higher_revision_after_a_restart() {
+    // Counted under this build's rules, and under those of the build before.
+    for (rules, width) in [(TYPE_RULES, 22), (TYPE_RULES - 1, 17)] {
+        let mut e = Example::new(|r| {
+            closed_day(r);
+            r.units.get_mut(&10).unwrap().1.type_rules = rules;
+        });
+        e.relay.live.as_mut().unwrap().token_types = true;
+        e.relay.replies.push_back(json!({"accepted":false}));
+        e.run(false);
+        let before = e.relay.bodies[0]["units"][0]["revision"].as_u64().unwrap();
+
+        let mut e = restarted(e);
+        e.pass(true);
+        assert_eq!(e.relay.bodies.len(), 1);
+        let unit = &decode(&e.relay.bodies[0])["units"][0];
+        assert_eq!(unit["pieces"], 1);
+        assert!(unit["revision"].as_u64().unwrap() > before);
+        assert_eq!(unit["rows"][0].as_array().unwrap().len(), width);
+    }
 }
 
 #[test]
@@ -939,4 +969,63 @@ fn worked_wake_example_uses_the_sent_reason_and_model_positions() {
     assert!(units[0]
         .to_string()
         .contains(r#""wake_ups":[1,9,8,3,20680,10380,0,12]"#));
+}
+
+const DAYS: [&str; 3] = ["1970-01-11", "1970-01-12", "1970-01-13"];
+
+/// Three days whose rows differ only by window: small as sent, large by row.
+fn repeating_days() -> Example {
+    let cells = [1; 11];
+    let mut e = Example::new(|record| {
+        record.window = None;
+        for day in 10..13 {
+            let row = |window| (window, vec![(Key::part("user"), None, cells)]);
+            let sums = DaySums {
+                day,
+                windows: (1000..3000).map(row).collect(),
+                ..Default::default()
+            };
+            record.units.insert(day, (7, sums));
+        }
+    });
+    e.relay.live.as_mut().unwrap().token_types = true;
+    e
+}
+
+fn sent_days(body: &Value) -> Vec<&str> {
+    let units = body["units"].as_array().unwrap().iter();
+    units.map(|unit| unit["day"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn a_request_refused_for_its_size_holds_its_days_and_the_rest_go_on() {
+    let mut e = repeating_days();
+    e.relay.statuses.push_back(413);
+    let stats = e.run(false);
+    let sent: Vec<_> = e.relay.bodies.iter().map(sent_days).collect();
+    assert_eq!(sent, [&DAYS[..2], &DAYS[2..]]);
+    assert_eq!(stats.windows["days_held_for_size"], 2);
+    assert_eq!(stats.windows["stored"], 1);
+    assert!(!stats.windows.contains_key("refused"));
+
+    // Only the held days are owed, and they go again at the next pass.
+    let stats = e.run(false);
+    assert_eq!(e.relay.bodies.len(), 3);
+    assert_eq!(sent_days(&e.relay.bodies[2]), DAYS[..2]);
+    assert_eq!(stats.windows["stored"], 2);
+    assert!(!stats.windows.contains_key("days_held_for_size"));
+}
+
+#[test]
+fn each_row_takes_a_share_of_a_request_when_its_cells_repeat() {
+    let mut e = repeating_days();
+    e.run(false);
+    let sent: Vec<_> = e.relay.bodies.iter().map(sent_days).collect();
+    assert_eq!(sent, [&DAYS[..2], &DAYS[2..]]);
+    for body in &e.relay.bodies {
+        assert!(inline_names(body.clone()).to_string().len() < POST_BYTES / 4);
+        for unit in body["units"].as_array().unwrap() {
+            assert_eq!(unit["rows"][0], 2000);
+        }
+    }
 }

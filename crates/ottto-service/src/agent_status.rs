@@ -589,6 +589,7 @@ use collect::run_command_capture;
 use collect::run_keychain_tool_capture;
 #[cfg(test)]
 use collect::single_agent_status_collection;
+pub(crate) use collect::take_plan_readings_left_out;
 #[cfg(test)]
 use pi::collect_pi_model_status_from_output;
 #[cfg(test)]
@@ -703,8 +704,6 @@ use types::AGENT_STATUS_UPLOAD_SNAPSHOT_MAX;
 use types::CLAUDE_ACCESS_EXPIRY_MARGIN_SECONDS;
 use types::CLAUDE_CONFIG_SLOT_COLLECTION_STATE_LOCK_FILE;
 use types::CLAUDE_CONFIG_SLOT_COLLECTION_STATE_SCHEMA_VERSION;
-use types::CLAUDE_DESKTOP_AGENT_MODE_MAX_FILES_PER_ORG;
-use types::CLAUDE_DESKTOP_CODE_SESSION_MAX_FILES_PER_ORG;
 use types::CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX;
 use types::CLAUDE_DESKTOP_PAIR_OBSERVATION_MAX;
 #[cfg(test)]

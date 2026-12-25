@@ -989,6 +989,18 @@ takes the slot's initial clock write. Each source takes its own hint and
 gate samples. If no source takes the initial sample, the worker logs any
 pending clock bytes and errors once under `source=none`, outside product ratios.
 
+The daily totals take their names from the same settings answer
+(`upload::DailyNames`). A result names its tool and file only when the times on
+its line and on its call's line fall on the same UTC day, and an open call
+keeps its day in the checkpoint. The line that named the working folder must be
+from that day too, because a path can hang on it, so its day is kept as well.
+The answer can give a first day for names. Lists by day then start there, a
+file list goes by name once every day in it may, and the all-time lists, which
+hold no days, go without names. The receipt keeps the day, so a later one sends
+a folder once more. Without an answer the daily totals wait, counted as
+`daily_waited_no_answer` in `counts` on the `session_days` line. Session days
+go on under their own check.
+
 For Codex, incoming text shares measured growth by estimated token count
 where available. The first counted group in a user or developer message
 includes an allowance of six or four tokens respectively. A nonempty tool
@@ -1028,7 +1040,10 @@ of one minute does not apply. A reply dated before file birth is charged
 by the file it was copied from. If that file is gone before counting,
 the day's type totals can fall below cost. If two folders store the same
 session under the same name, replies written after the later file's
-creation can count twice, once in each file. The pass log's
+creation can count twice, once in each file. So can a copied reply in a file
+created while a pass is already running: when the file's creation falls in a
+later second than the pass's start, the start is used instead, so a reply
+written between the two looks like the file's own. The pass log's
 `replies_before_birth` counts only declined replies dated within 60 seconds
 before file creation because the reader treats older lines as copies.
 `reply_lines_older_than_file` counts those older reply lines as a pass
@@ -1039,7 +1054,11 @@ treats that reply as a copy when it is the file's first, follows no other
 counted line and is dated before the file. To know the opening line after a
 resume it reads the file's first bytes again, only when the rest holds. A
 copy that does not match counts as a request, like any recent copy without
-a marker. If the line is ever renamed, `replies_before_birth` rises.
+a marker. When the parent's reply was written on several lines, this check
+skips the first. Recent later lines without a marker add no request, no charge
+and no opening, but their lengths and a cache change they report can count in
+the agent's day.
+If the line is ever renamed, `replies_before_birth` rises.
 The replay age check remains a diagnostic and guards the first charge.
 A record summing several prompts cannot supply one order.
 
@@ -1067,23 +1086,28 @@ A day also keeps how its requests cut each window's start (`starts`: one
 entry per distinct cut, with the start's length, where each cache type ended
 inside it and a request count), which is what dividing a start into parts
 needs.
-The rules above carry a number (`TYPE_RULES`), raised whenever a change
-moves a token between keys or types. A day keeps the number its requests
-were counted under, and zero when they differ or a build without these
-rules counted one. A window records the number at its first request because
-a charge can arrive before the ordinary prompt size. An open window with
-missing or different rules drops its order, number and waiting charge.
-Until compaction it adds no type totals and marks every day it credits zero.
+The rules above carry a number (`TYPE_RULES`). Raise it when numbers counted
+under both rules would be wrong together: a changed request check, type, day
+or model. A change of names only is not one; saved rows keep their names. Nor is it
+one to give part of an item a key of its own, as in the release after
+0.1.310, which took the app's reminders in front of a Claude Code message
+from the message: every total stays. The next raise covers both. A
+window open across such a change can hold a command's tokens under an old and
+a new name, order rows around a cache boundary differently, and share and
+round differently by row, until its next compaction. A raise has a price: a
+day that loses its split by type can drop out of the complete days until it
+leaves the period, for every Mac of the account. Whoever proposes a raise shows
+how many days and tokens it leaves without types on a real Mac, and it goes out
+together with any other planned raise.
+A day keeps the number its requests were counted under, and zero when they
+differ or a build without these rules counted one. A window records the number
+at its first request because a charge can arrive before the ordinary prompt
+size. An open window with missing or different rules drops its order, number
+and waiting charge. Until compaction it adds no type totals and marks every
+day it credits zero.
 Rules 2 use the request checks above. Two items entering on the same request can
 share a cache boundary in either order. Claude Code's string stop reason
 marks a finished reply. A later replay cannot revise a settled charge.
-Skipping a forked agent's copied reply is a named exception. It can move
-tokens between keys and types, which by the line above raises the number,
-and the number was not raised, because the copy's first line is either
-counted or skipped for the whole of a window, never both. A test pins that,
-and others pin that for the shapes they cover a day's totals by type are the
-same. Single rows can differ from the earlier build in forked agents'
-windows.
 
 For Claude Code and Codex, the activity hint's `session_days_token_types_ok`
 is the lowest `TYPE_RULES` the server accepts. A fresh whole number from
@@ -1146,6 +1170,31 @@ more charges keeps its count. A measured day without a long pause sends `[0]`.
 Claude Code uses explicit human and peer markers and command completion
 notices. Several distinct arrivals count once under `several`. With no
 proven arrival the reason is `unknown`, including every Codex request.
+
+When the activity hint's `session_days_file_reads_ok` is true, the first piece
+of a day sent by column also carries `file_reads`: the files the transcript's
+results read, as path, file type, reads and estimated tokens. A path follows the
+rules of an instruction file's path and needs readable labels on the call and on
+the result; an output whose commands have it only in part sends no path, nor
+does a Claude Code call that failed or was refused. As in the rows, `..` is resolved in the text: a
+path that goes through a link and back up takes the name that text gives, if
+such a file is in the repository. At most 200 files, those with the most tokens
+and each with at least 300, go by path, the rest under their type, and a read
+that names no file under neither. While a day is counted, a list past 400
+entries is cut to its 200 largest, so a file that grows late can have its first
+tokens under its type. The numbers stand beside the rows and are part of no
+total. A read counts on the day of the request before it. A path is checked when
+a pass first meets it; a file gone by then has none. A day partly counted by an
+earlier build goes without the table. The daily list of files read
+(`top_files`) uses the same check, and there a file outside the repository goes
+by its file name.
+
+A piece holds at most 5,000 rows and 2 MiB. A day over either goes in
+several pieces, and one whose first tables alone are over it waits, as before. The pass line counts `days_dropped_unsent`, days dropped at 14
+days old without an answer, when their shard is next committed, and
+`days_given_up`, days this build stops sending after a refusal. They are for
+the log only: a pass that cannot save can count a day again, and a
+label change after those 14 days can count an answered one.
 
 When a shard is visited, a file idle for more than two days, with no
 pending or current read, settles its last reply, lengths and calls. Its
@@ -1242,8 +1291,9 @@ is skipped or cannot be read withdraws that permission until the next line
 with a time. An instruction file is named only when its path is provably
 plain: real folders from the checkout root down, no link at any step, no
 `..`, no other checkout on the way and a real file at the end. Anything else
-is counted without a name. Each path is checked once per scan and nothing is
-saved. A checkout that appears while a scan runs is seen by the next one.
+is counted without a name. A checked path is kept for the scan, up to 4,096
+of them before the cache starts again, and nothing is saved. A checkout that
+appears while a scan runs can be seen only by the next one.
 
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session
@@ -1372,8 +1422,14 @@ whether to read a surface tag. It must match that call unless the call
 is an open code cell or its wait. The checkpoint keeps that tag until
 output arrives. Tagged results use the provider ID even with labels on.
 Earlier call text keeps its original classification. Command names always
-use the same closed list, regardless of readable labels. Counting continues
-at the same offset and generation. The sender publishes changed checkpoint
+use the same closed list, regardless of readable labels. A command line has
+one name, from the first program of each pipe that prints, or from the one
+`xargs` runs in the same pipe, outside a group or a line that ends in a pipe.
+Of several names it keeps the listed one with the largest line limit, where no
+limit ranks as 20 lines and the first wins a tie, with `other`, or one of the
+fixed pairs. A program that usually prints one line gives way to a listed one
+that prints more.
+Counting continues at the same offset and generation. The sender publishes changed checkpoint
 shards through the existing manifest before saving the projection, preserving
 the composition totals and generation even when the source file is absent.
 A withheld receipt from an older writer invalidates the record's label
@@ -1409,7 +1465,13 @@ Before the first POST, the sender removes any legacy cached pieces from the
 saved acknowledgement and reserves the highest outgoing revision in the
 scope's committed marker. Each new attempt uses a fresh hint and rebuilds
 every piece above the marker and all saved wire revisions.
-Transport retries within a POST reuse the same bytes.
+Transport retries within a POST reuse the same bytes. A POST closes
+before its pieces charge more than 512,000 in all. A piece charges its bytes with
+names inline, but at least 100 a row: the server's own limit counts a cell that
+repeats in a whole column once per row. One piece always goes, however large.
+A POST the server refuses for its size (413) leaves its days owed, counted in
+`days_held_for_size`, and the POSTs behind it still go. Each later pass packs the
+owed days again until they are 14 days old.
 Receipts settle only when every piece has a final answer. A wholly stale
 day is final. If any piece is stale and another is accepted, the pass
 counts `stale_mixed` once and the next pass resends the whole day at a

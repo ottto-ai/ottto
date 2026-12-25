@@ -11,6 +11,9 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- Claude Desktop workspace folders with more than 500 session files are now read in full, so a newer session is no longer missed when Ottto picks the current workspace.
+- With several Claude Desktop workspaces on one account, a session of another workspace is no longer reported under the current one.
+- Plans of Pi's later models are no longer missed because Pi lists many models without a plan first.
 - When the settings check at the start of an upload pass fails, session-start sizes with names and the MCP inventory now wait for the next pass instead of using the last saved Readable labels setting.
 - Usage uploads now switch from compressed to uncompressed only when the server
   says it cannot read the compressed data. A general bad-request answer no longer
