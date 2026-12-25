@@ -103,6 +103,13 @@ impl PassAccount {
         }
     }
 
+    /// Whether it is known which days are this account's.
+    pub(crate) fn start_known(&self) -> bool {
+        self.days
+            .as_ref()
+            .is_none_or(|days| *days.start() != UtcDay::MAX)
+    }
+
     /// Whether this Mac's whole history is this account's: a known person,
     /// whose sign-in brought it, and no start saved.
     pub(crate) fn takes_whole_history(&self) -> bool {

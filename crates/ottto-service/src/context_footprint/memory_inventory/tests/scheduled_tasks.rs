@@ -437,6 +437,7 @@ fn task_pass_hooked(
         hint,
         policy: SnapshotUploadPolicy::from_hint(hint),
         whole_history: false,
+        start_known: true,
     };
     let roots = hooks.roots;
     let outcome = run(

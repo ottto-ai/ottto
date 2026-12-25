@@ -29,7 +29,8 @@ fn settle(
         device: &device,
         destination_namespace: "namespace-b",
     };
-    state.settle_start(&owner, answer.as_ref())
+    let lost = state.prior_history_unverified;
+    state.settle_start(&owner, answer.as_ref(), lost)
 }
 
 fn saved(at: Option<&str>, user: Option<&str>) -> BackfillState {
@@ -101,12 +102,23 @@ fn what_is_not_a_saved_answer_waits_for_the_server() {
         assert_eq!(started.backfill_cutoff_user_id.as_deref(), Some("b"));
         assert!(!started.claim_backfill_policy_full);
 
-        let mut whole = state;
+        let lost = state.prior_history_unverified;
+        let of_nobody = state.backfill_cutoff_at.as_deref() == Some(AT)
+            && state.backfill_cutoff_user_id.is_none();
+        let mut whole = state.clone();
         assert_eq!(
             settle(&mut whole, "device-b", Some(StartAnswer::None)),
             None
         );
-        assert!(whole.claim_backfill_policy_full);
+        if of_nobody {
+            assert_eq!(
+                whole, state,
+                "\"none\" removes no start of an unknown person"
+            );
+            continue;
+        }
+        // A file that is there keeps what the last connect said.
+        assert_eq!(whole.claim_backfill_policy_full, lost);
         assert_eq!(first_day(whole, None), None);
     }
 }
@@ -123,6 +135,24 @@ fn a_saved_start_never_changes() {
         let before = state.clone();
         assert_eq!(settle(&mut state, "device-b", answer), None);
         assert_eq!(state, before);
+    }
+}
+
+/// "None" does not remove a start when the signed-in person is not known, or
+/// when the connect that saved it did not learn the person.
+#[test]
+fn none_removes_no_start_while_the_person_is_unknown() {
+    let device = device("device-b");
+    for (person, saved_for) in [(None, Some("b")), (None, None), (Some("b"), Some(""))] {
+        let owner = StartOwner {
+            user: person,
+            device: &device,
+            destination_namespace: "namespace-b",
+        };
+        let mut state = saved(Some(AT), saved_for);
+        let before = state.clone();
+        let wait = state.settle_start(&owner, Some(&StartAnswer::None), true);
+        assert_eq!((wait, state), (None, before), "{person:?} {saved_for:?}");
     }
 }
 

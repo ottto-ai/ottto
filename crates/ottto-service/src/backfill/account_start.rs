@@ -5,8 +5,8 @@
 //! carries the start, so no pass makes a request of its own for it.
 
 use super::{
-    load_backfill_state, load_backfill_state_for_send, parse_rfc3339, update_backfill_state,
-    BackfillState,
+    backfill_state_path, load_backfill_state, load_backfill_state_for_send, parse_rfc3339,
+    update_backfill_state, BackfillState,
 };
 use ottto_core::LocalDeviceBinding;
 use serde_json::Value;
@@ -86,18 +86,23 @@ impl BackfillState {
     ///
     /// A start saved for this person stays as it is. A saved "none" counts
     /// for the connection it was given to and gives way to a later start.
+    /// "None" removes no start while it is not known whose start it is or who
+    /// is signed in.
+    /// `lost`: the Mac no longer has what its last connect saved.
     pub(super) fn settle_start(
         &mut self,
         owner: &StartOwner<'_>,
         answer: Option<&StartAnswer>,
+        lost: bool,
     ) -> Option<StartWait> {
         let saved = self.backfill_cutoff_at.as_deref().and_then(parse_rfc3339);
-        if saved.is_some()
-            && owner.user.is_some()
-            && self.backfill_cutoff_user_id.as_deref() == owner.user
-        {
+        // A connect that did not learn the person saves an empty one.
+        let saved_for = self.backfill_cutoff_user_id.as_deref();
+        let saved_for = saved_for.filter(|user| !user.is_empty());
+        if saved.is_some() && owner.user.is_some() && saved_for == owner.user {
             return None;
         }
+        let whose_is_unknown = owner.user.is_none() || saved_for.is_none();
         match answer {
             Some(StartAnswer::From(at)) => {
                 self.backfill_cutoff_at = Some(at.clone());
@@ -107,12 +112,14 @@ impl BackfillState {
                 self.claim_backfill_policy_full = false;
                 self.no_start_device_id = None;
             }
+            Some(StartAnswer::None) if saved.is_some() && whose_is_unknown => {}
             Some(StartAnswer::None) => {
                 self.backfill_cutoff_at = None;
                 self.backfill_cutoff_user_id = None;
                 self.backfill_cutoff_destination_namespace = None;
-                // As after a connect that brings the whole history.
-                self.claim_backfill_policy_full = true;
+                // What a connect that brings the whole history says is lost
+                // with the file. A file that is there keeps what it says.
+                self.claim_backfill_policy_full |= lost;
                 self.no_start_device_id = Some(owner.device.device_id.clone());
             }
             Some(StartAnswer::Unclear) | None => {
@@ -181,7 +188,9 @@ impl PassStart {
         answer: Option<&StartAnswer>,
     ) -> Self {
         let mut state = load_backfill_state_for_send(support_dir);
-        let wait = state.settle_start(owner, answer);
+        // Only a saved "none" says that the whole history is this account's:
+        // what that releases is not held again.
+        let wait = state.settle_start(owner, answer, false);
         Self { state, wait }
     }
 
@@ -219,16 +228,34 @@ impl PassStart {
         if !owner.still_here() {
             return pass;
         }
-        if let Err(error) = update_backfill_state(support_dir, |state| {
-            state.settle_start(owner, answer);
-        }) {
-            eprintln!(
-                "account start not saved: {}",
-                crate::snapshot_sync::safe_error(&error)
-            );
+        // The pass goes by what is there once the answer is saved: another
+        // pass can have saved a start in between.
+        let mut settled = None;
+        let saved = update_backfill_state(support_dir, |state| {
+            let lost = state.prior_history_unverified || file_is_gone(support_dir);
+            let wait = state.settle_start(owner, answer, lost);
+            settled = Some(Self {
+                state: state.clone(),
+                wait,
+            });
+        });
+        match (saved, settled) {
+            (Ok(()), Some(settled)) => settled,
+            (saved, _) => {
+                if let Err(error) = saved {
+                    let error = crate::snapshot_sync::safe_error(&error);
+                    eprintln!("account start not saved: {error}");
+                }
+                Self::read(support_dir, owner, answer)
+            }
         }
-        pass
     }
+}
+
+/// Whether nothing is there at all, not even a link to nothing.
+fn file_is_gone(support_dir: &Path) -> bool {
+    let found = backfill_state_path(support_dir).symlink_metadata();
+    found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 static WAITING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);

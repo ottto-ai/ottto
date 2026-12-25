@@ -591,6 +591,10 @@ fn continuation_parity_on_worker(name: &str) -> ContinuationParity {
     assert!(!prepared.backfill_pending);
     assert!(prepared.claude_scan_roots.is_none());
     let saved = serde_json::to_value(&prepared.backfill_state).unwrap();
+    // The file's own state, but for the settings' "no start".
+    let mut on_disk = serde_json::to_value(load_backfill_state(&support)).unwrap();
+    on_disk["no_start_device_id"] = report_kind_test_device().device_id.into();
+    assert_eq!(saved, on_disk);
     let cached = cached_inputs(&prepared, &inputs.codex_scan_homes);
     let continuation = ArmedSelection::of(&prepared, head_key);
     drop(prepared);

@@ -1405,8 +1405,8 @@ counts, with no paths or values:
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `start_wait=<reason> start_wait_hours=<n>`, a line of its own: no start is
-  saved on this Mac for the signed-in account, so sessions, folders and session
-  starts wait. The reason is `no_answer` (the settings could not be fetched or
+  saved on this Mac for the signed-in account, so sessions, folders, session
+  starts and the memory list wait. The reason is `no_answer` (the settings could not be fetched or
   do not say) or `unclear` (the server cannot read its own record). The hours
   count from the first such pass since the app started.
 - `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,

@@ -233,6 +233,25 @@ fn no_start_sends_everything(source: SnapshotSource) {
     assert!(!prepares(&mut home), "{source:?}");
 }
 
+/// The account file names nobody and the server knows no start: the saved
+/// start still holds back what came before it, and stays saved.
+fn a_start_stays_while_the_person_is_unknown(source: SnapshotSource) {
+    let recording = Recording::start();
+    let server = OracleServer::new(source, recording.handle());
+    let mut home = mac(source, &server);
+    connect(&home, "from", Some(START));
+    ottto_core::FileAccountStore::default().reset().unwrap();
+    answer(&server, json!("none"), Value::Null);
+    let (sent, _) = all_sent(&mut home, &server, &recording);
+    assert_eq!(sent, [OWN.0], "{source:?}");
+    let saved = crate::backfill::load_backfill_state(&home.support);
+    assert_eq!(saved.backfill_cutoff_at.as_deref(), Some(START));
+}
+
+fn restored(case: impl FnOnce()) {
+    crate::snapshots::with_claude_reemission_stop_restored_for_test(case);
+}
+
 /// The answer is saved only for the person and the connection that asked, and
 /// not while a sign-in is changing them. The pass itself goes by it either way.
 #[test]
@@ -269,26 +288,91 @@ fn a_start_is_saved_only_for_the_sign_in_that_asked() {
     );
 }
 
-macro_rules! per_source {
-    ($($name:ident: $case:ident($source:ident);)*) => {$(
-        #[test]
-        #[serial]
-        #[serial(source_cadences, source_manifests, client_report)]
-        fn $name() {
-            crate::snapshots::with_claude_reemission_stop_restored_for_test(|| {
-                $case(SnapshotSource::$source);
-            });
-        }
-    )*};
+/// Another pass saved a start after this one read "nothing saved": this one
+/// goes by the start too, whatever its own answer said.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_pass_goes_by_a_start_saved_meanwhile() {
+    use crate::backfill::{PassStart, StartAnswer, StartOwner};
+    let recording = Recording::start();
+    let server = OracleServer::new(SnapshotSource::ClaudeCode, recording.handle());
+    let home = mac(SnapshotSource::ClaudeCode, &server);
+    let owner = StartOwner {
+        user: Some(USER),
+        device: &home.device,
+        destination_namespace: "synthetic-namespace",
+    };
+    let pass = std::thread::scope(|scope| {
+        let mut late = None;
+        crate::backfill::update_backfill_state(&home.support, |state| {
+            // It reads the file at once and then waits for this save.
+            late = Some(
+                scope.spawn(|| PassStart::save(&home.support, &owner, Some(&StartAnswer::None))),
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            state.backfill_cutoff_at = Some(START.into());
+            state.backfill_cutoff_user_id = Some(USER.into());
+        })
+        .unwrap();
+        late.unwrap().join().unwrap()
+    });
+    assert_eq!(pass.wait, None);
+    assert_eq!(pass.state.backfill_cutoff_at.as_deref(), Some(START));
 }
 
-per_source! {
-    claude_start_from_the_settings_equals_a_saved_one:
-        a_start_from_the_settings_equals_a_saved_one(ClaudeCode);
-    codex_start_from_the_settings_equals_a_saved_one:
-        a_start_from_the_settings_equals_a_saved_one(Codex);
-    claude_waits_for_the_answer: a_pass_waits_for_the_answer(ClaudeCode);
-    codex_waits_for_the_answer: a_pass_waits_for_the_answer(Codex);
-    claude_without_a_start_sends_everything: no_start_sends_everything(ClaudeCode);
-    codex_without_a_start_sends_everything: no_start_sends_everything(Codex);
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn claude_start_from_the_settings_equals_a_saved_one() {
+    restored(|| a_start_from_the_settings_equals_a_saved_one(SnapshotSource::ClaudeCode));
+}
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn codex_start_from_the_settings_equals_a_saved_one() {
+    restored(|| a_start_from_the_settings_equals_a_saved_one(SnapshotSource::Codex));
+}
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn claude_waits_for_the_answer() {
+    restored(|| a_pass_waits_for_the_answer(SnapshotSource::ClaudeCode));
+}
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn codex_waits_for_the_answer() {
+    restored(|| a_pass_waits_for_the_answer(SnapshotSource::Codex));
+}
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn claude_without_a_start_sends_everything() {
+    restored(|| no_start_sends_everything(SnapshotSource::ClaudeCode));
+}
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn codex_without_a_start_sends_everything() {
+    restored(|| no_start_sends_everything(SnapshotSource::Codex));
+}
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn claude_keeps_a_start_while_the_person_is_unknown() {
+    restored(|| a_start_stays_while_the_person_is_unknown(SnapshotSource::ClaudeCode));
+}
+
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn codex_keeps_a_start_while_the_person_is_unknown() {
+    restored(|| a_start_stays_while_the_person_is_unknown(SnapshotSource::Codex));
 }
