@@ -476,6 +476,7 @@ fn serialize_snapshot_batch<S: Serializer>(
             {
                 if crate::snapshot_sync::snapshot_packing_json_length(&item)
                     .map_err(serde::ser::Error::custom)?
+                    + snapshot.bytes_left_out()
                     > cap
                 {
                     item.config_root_id = None;

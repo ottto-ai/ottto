@@ -412,6 +412,9 @@ pub(crate) fn apply_upload_policy_with_capabilities(
                 }
             }
         }
+        if let Some(start) = item.session_start.as_mut() {
+            start.leave_out_missing_files();
+        }
         if fingerprint_needs_refresh {
             item.snapshot_fingerprint = snapshot_fingerprint(source, item);
         }

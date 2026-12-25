@@ -488,7 +488,8 @@ impl SnapshotAccumulator {
             )
         });
         let session_start = match self.source {
-            SnapshotSource::ClaudeCode => std::mem::take(&mut *self.session_start).finish(
+            SnapshotSource::ClaudeCode => std::mem::take(&mut *self.session_start).finish_in(
+                self.workspace_path.as_deref(),
                 true,
                 self.first_turn_context_tokens,
                 session_start::CLAUDE_PARTS_METHOD,
@@ -496,7 +497,8 @@ impl SnapshotAccumulator {
                 crate::context_file_counts::device_salt().as_ref(),
                 counted_sizes,
             ),
-            SnapshotSource::Codex => std::mem::take(&mut *self.session_start).finish(
+            SnapshotSource::Codex => std::mem::take(&mut *self.session_start).finish_in(
+                self.workspace_path.as_deref(),
                 !self.codex_is_fork,
                 self.first_turn_context_tokens,
                 session_start::CODEX_PARTS_METHOD,
