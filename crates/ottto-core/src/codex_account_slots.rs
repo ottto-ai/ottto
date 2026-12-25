@@ -544,12 +544,32 @@ impl FileCodexAccountSlotSettingsStore {
         schema_version: u16,
         operation_id: &str,
     ) -> Result<CodexAccountsStatusV1, CodexAccountSlotSettingsError> {
+        self.begin_validation_from(schema_version, operation_id, true)
+    }
+
+    /// [`Self::begin_validation`] that leaves an ended setup as it is; the
+    /// returned state says which it was.
+    pub fn begin_validation_if_open(
+        &self,
+        schema_version: u16,
+        operation_id: &str,
+    ) -> Result<CodexAccountsStatusV1, CodexAccountSlotSettingsError> {
+        self.begin_validation_from(schema_version, operation_id, false)
+    }
+
+    fn begin_validation_from(
+        &self,
+        schema_version: u16,
+        operation_id: &str,
+        reopen: bool,
+    ) -> Result<CodexAccountsStatusV1, CodexAccountSlotSettingsError> {
         validate_schema_version(schema_version)?;
         validate_setup_operation_id(operation_id)?;
         self.mutate(|persisted| {
             require_setup_operation(persisted, operation_id)?;
             if persisted.setup_operation.state == CodexAccountSetupOperationStateV1::Complete
                 || persisted.verifying_pinned_workspace
+                || !(reopen || setup_is_open(&persisted.setup_operation))
             {
                 return Ok(());
             }
@@ -582,8 +602,9 @@ impl FileCodexAccountSlotSettingsStore {
         let mut persisted = self.read_persisted()?;
         self.validate_persisted(&persisted)?;
         require_setup_operation(&persisted, operation_id)?;
-        // A late check of a setup that another check completed changes nothing.
-        if persisted.setup_operation.state == CodexAccountSetupOperationStateV1::Complete {
+        // The late result of a setup that another check completed, or that was
+        // stopped meanwhile, changes nothing.
+        if !setup_is_open(&persisted.setup_operation) {
             return Ok(status_contract(&persisted));
         }
         // An OPEN setup named no target, so there is nothing to mismatch against:
@@ -776,9 +797,9 @@ impl FileCodexAccountSlotSettingsStore {
         validate_setup_operation_id(operation_id)?;
         self.mutate(|persisted| {
             require_setup_operation(persisted, operation_id)?;
-            // A late check of a setup that another check completed changes
-            // nothing.
-            if persisted.setup_operation.state == CodexAccountSetupOperationStateV1::Complete {
+            // The late result of a setup that another check completed, or that
+            // was stopped meanwhile, changes nothing.
+            if !setup_is_open(&persisted.setup_operation) {
                 return Ok(());
             }
             fail_setup(persisted, message);
@@ -1823,6 +1844,15 @@ fn sign_in_active(operation: &CodexAccountSetupOperationV1) -> bool {
         .sign_in
         .as_ref()
         .is_some_and(|sign_in| sign_in.phase != CodexAccountSignInPhaseV1::Done)
+}
+
+/// The setup still waits for its sign-in or checks it.
+pub fn setup_is_open(operation: &CodexAccountSetupOperationV1) -> bool {
+    matches!(
+        operation.state,
+        CodexAccountSetupOperationStateV1::WaitingForUserLogin
+            | CodexAccountSetupOperationStateV1::Validating
+    )
 }
 
 /// Stop the setup without touching provider state. Returns an unadopted open
@@ -3192,6 +3222,46 @@ mod tests {
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("managed home mode");
         assert!(read_codex_auth_file_secure(&home, CodexHomeTrust::Managed).is_ok());
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stopped_setup_stays_stopped_until_a_new_check() {
+        let (root, store) = test_store("stopped-stays-stopped");
+        let schema = CODEX_ACCOUNT_SLOT_SETTINGS_SCHEMA_VERSION;
+        let operation = format!("codex_setup_{}", "a".repeat(32));
+        store
+            .prepare_managed_account(schema, operation.clone(), "b".repeat(64), "c".repeat(64))
+            .expect("prepare");
+        let state = |status: CodexAccountsStatusV1| status.setup_operation.state;
+        assert_eq!(
+            state(store.begin_validation_if_open(schema, &operation).unwrap()),
+            CodexAccountSetupOperationStateV1::Validating
+        );
+        store.stop_waiting(schema, &operation).expect("stop");
+        assert_eq!(
+            state(store.begin_validation_if_open(schema, &operation).unwrap()),
+            CodexAccountSetupOperationStateV1::SetupStopped
+        );
+        // Nor does the result of a check that ran while it was stopped.
+        let (account, workspace) = ("b".repeat(64), "c".repeat(64));
+        assert_eq!(
+            state(
+                store
+                    .finish_validation(schema, &operation, account, workspace, "workspace", false)
+                    .unwrap()
+            ),
+            CodexAccountSetupOperationStateV1::SetupStopped
+        );
+        assert!(!store.is_verifying_pinned_workspace(&operation).unwrap());
+        assert_eq!(
+            state(store.fail_validation(schema, &operation, "late").unwrap()),
+            CodexAccountSetupOperationStateV1::SetupStopped
+        );
+        assert_eq!(
+            state(store.begin_validation(schema, &operation).unwrap()),
+            CodexAccountSetupOperationStateV1::Validating
+        );
         let _ = fs::remove_dir_all(root);
     }
 

@@ -272,6 +272,10 @@ pub struct LocalMachineHealthV1 {
     pub blockers: Vec<LocalHealthBlockerV1>,
     #[serde(default)]
     pub evidence: Vec<LocalHealthEvidenceRefV1>,
+    /// Whether account reads run on this machine. Set only in the uploaded
+    /// report, and only for a server that says it accepts the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_account_reads_enabled: Option<bool>,
 }
 
 pub type CanonicalLocalHealth = LocalMachineHealthV1;
@@ -504,6 +508,9 @@ pub struct MachineRuntimeHeartbeatV1 {
     pub health_projection_revision: u64,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// As in [`LocalMachineHealthV1`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_account_reads_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

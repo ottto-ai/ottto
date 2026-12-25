@@ -1,6 +1,7 @@
 //! Tests for session-start facts: what a fresh session sent first and what it
 //! read in its opening window.
 
+use self::command_files::put_files;
 use super::*;
 use crate::codex_prelude_footprint;
 use crate::composition_kinds::shell::is_plain_path;
@@ -661,11 +662,13 @@ fn write_codex(dir: &Path, name: &str, lines: Vec<Value>) -> std::path::PathBuf 
 #[test]
 fn codex_fixture_yields_exact_session_start() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-codex");
+    put_files(&dir, &["docs/guide.md"]);
+    let cwd = dir.to_str().expect("utf-8");
     let path = write_codex(
         &dir,
         CODEX_SESSION,
         vec![
-            json!({"type": "session_meta", "payload": {"id": CODEX_SESSION, "cwd": "/w/repo", "cli_version": "0.160.0",
+            json!({"type": "session_meta", "payload": {"id": CODEX_SESSION, "cwd": cwd, "cli_version": "0.160.0",
                 "base_instructions": {"text": "BASE instructions"}}}),
             codex_message(
                 "developer",
@@ -687,7 +690,7 @@ fn codex_fixture_yields_exact_session_start() {
             json!({"type": "response_item", "payload": {"type": "additional_tools", "tools": [{"name": "x"}]}}),
             json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-1"}}),
             codex_call("c1"),
-            json!({"type": "event_msg", "payload": {"type": "exec_command_end", "call_id": "c1", "cwd": "/w/repo", "parsed_cmd": [
+            json!({"type": "event_msg", "payload": {"type": "exec_command_end", "call_id": "c1", "cwd": cwd, "parsed_cmd": [
                 {"type": "read", "cmd": "cat docs/guide.md", "name": "guide.md", "path": "docs/guide.md"}]}}),
             json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1",
                 "output": "Warning: truncated output\nabc"}}),
@@ -696,7 +699,7 @@ fn codex_fixture_yields_exact_session_start() {
             codex_token_count((1000, 800, 50), (1000, 800, 50)),
             codex_call("c2"),
             json!({"type": "event_msg", "payload": {"type": "exec_command_end", "call_id": "c2", "parsed_cmd": [
-                {"type": "unknown", "cmd": "sed -n 1,5p /w/repo/docs/guide.md"}]}}),
+                {"type": "unknown", "cmd": format!("sed -n 1,5p {cwd}/docs/guide.md")}]}}),
             json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c2", "output": "0123456789"}}),
             codex_token_count((2100, 1800, 80), (1100, 1000, 30)),
             codex_token_count((3300, 2900, 100), (1200, 1100, 20)),
@@ -753,10 +756,11 @@ fn codex_fixture_yields_exact_session_start() {
 #[test]
 fn codex_prelude_parity_between_reader_and_decoded_lines() {
     let dir = crate::test_scratch::ScratchDir::new("session-start-codex-parity");
-    let cwd = Path::new("/w/repo");
+    put_files(&dir, &["docs/guide.md"]);
+    let cwd: &Path = &dir;
     let rows = |malformed: bool| {
         let mut rows = vec![
-            json!({"type": "session_meta", "payload": {"id": CODEX_SESSION, "cwd": "/w/repo", "cli_version": "0.160.0",
+            json!({"type": "session_meta", "payload": {"id": CODEX_SESSION, "cwd": cwd, "cli_version": "0.160.0",
                 "base_instructions": "BASE"}}),
             codex_message("developer", &[("permissions.instructions", "PERMS")]),
             // The rendered copy differs from the loaded body in world_state.
@@ -777,7 +781,7 @@ fn codex_prelude_parity_between_reader_and_decoded_lines() {
             // After the model answered: request 2's input, never request 1's.
             codex_message("developer", &[("hooks.additional_context", "LATE")]),
             codex_call("c1"),
-            json!({"type": "event_msg", "payload": {"type": "exec_command_end", "call_id": "c1", "cwd": "/w/repo", "parsed_cmd": [
+            json!({"type": "event_msg", "payload": {"type": "exec_command_end", "call_id": "c1", "cwd": cwd, "parsed_cmd": [
                 {"type": "read", "cmd": "cat docs/guide.md", "path": "docs/guide.md"}]}}),
             json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "abc"}}),
             codex_token_count((1000, 800, 50), (1000, 800, 50)),
@@ -1449,7 +1453,18 @@ fn plain_paths_and_tool_labels_follow_admission() {
 
 #[test]
 fn relative_shell_paths_without_a_proven_base_stay_private() {
-    let cwd = Path::new("/w/repo");
+    let dir = crate::test_scratch::ScratchDir::new("session-start-relative");
+    put_files(
+        &dir,
+        &[
+            "docs/guide.md",
+            "plan.md",
+            "customer-plan.md",
+            "other/customer-plan.md",
+            "notes/todo.md",
+        ],
+    );
+    let cwd: &Path = &dir;
     let bash = |id: &str, command: &str| {
         json!({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}})
@@ -1471,7 +1486,15 @@ fn relative_shell_paths_without_a_proven_base_stay_private() {
         state.note_claude_response(sequence, &UsageTotals::default(), 1, 1);
     }
     let mut start = state
-        .finish(true, None, CLAUDE_PARTS_METHOD, None, Some(&SALT), None)
+        .finish_in(
+            Some(cwd),
+            true,
+            None,
+            CLAUDE_PARTS_METHOD,
+            None,
+            Some(&SALT),
+            None,
+        )
         .expect("measured");
     start.apply_upload_policy(true, false);
     let shown = start
@@ -1482,7 +1505,7 @@ fn relative_shell_paths_without_a_proven_base_stay_private() {
     assert_eq!(shown, [Some("docs/guide.md")]);
     assert_eq!(start.opening_file_overflow, Some(2));
 
-    // No session directory: nothing relative is shown.
+    // No session directory: a relative path is looked for nowhere.
     let mut state = SessionStartState {
         instructions: Some("docs/guide.md".to_string()),
         ..SessionStartState::default()
@@ -1494,8 +1517,9 @@ fn relative_shell_paths_without_a_proven_base_stay_private() {
         .finish(true, None, CLAUDE_PARTS_METHOD, None, Some(&SALT), None)
         .expect("measured");
     start.apply_upload_policy(true, false);
+    start.leave_out_missing_files();
     assert!(start.opening_files.is_empty());
-    assert_eq!(start.opening_file_overflow, Some(1));
+    assert_eq!(start.opening_file_overflow, Some(0));
 
     // Codex: a record at another cwd, one that changes directory, or one
     // without a cwd (whatever its call's `workdir`) proves no base.
@@ -1507,7 +1531,7 @@ fn relative_shell_paths_without_a_proven_base_stay_private() {
         ),
         (
             "c2",
-            json!({"cwd": "/w/repo/", "command": ["bash", "-lc", "cd .. && cat docs/guide.md"], "parsed_cmd": [{"type": "read", "cmd": "cat docs/guide.md", "path": "docs/guide.md"}]}),
+            json!({"cwd": format!("{}/", cwd.display()), "command": ["bash", "-lc", "cd .. && cat docs/guide.md"], "parsed_cmd": [{"type": "read", "cmd": "cat docs/guide.md", "path": "docs/guide.md"}]}),
         ),
         (
             "c3",
@@ -1515,14 +1539,22 @@ fn relative_shell_paths_without_a_proven_base_stay_private() {
         ),
         (
             "c4",
-            json!({"cwd": "/w/repo", "parsed_cmd": [{"type": "read", "cmd": "cat notes/todo.md", "path": "notes/todo.md"}]}),
+            json!({"cwd": cwd, "parsed_cmd": [{"type": "read", "cmd": "cat notes/todo.md", "path": "notes/todo.md"}]}),
         ),
     ] {
         codex.open_call(id, 1, "exec_command");
         codex.codex_parsed_command(id, &record, Some(cwd));
     }
     let mut start = codex
-        .finish(true, None, CODEX_PARTS_METHOD, None, Some(&SALT), None)
+        .finish_in(
+            Some(cwd),
+            true,
+            None,
+            CODEX_PARTS_METHOD,
+            None,
+            Some(&SALT),
+            None,
+        )
         .expect("measured");
     start.apply_upload_policy(true, false);
     let shown = start
@@ -1733,7 +1765,8 @@ fn session_start_cost_receipt() {
         };
         // Upper bound on the wire: the breakdown is kept whenever request 1 reconciles.
         let first_turn = shadow.requests[0].map(|request| request.context_tokens);
-        let finished = shadow.finish(true, first_turn, method, None, Some(&SALT), None);
+        let cwd = parser.workspace_path.as_deref();
+        let finished = shadow.finish_in(cwd, true, first_turn, method, None, Some(&SALT), None);
         total.shadow += started.elapsed();
         total.peak_held.push(peak);
         if let Some(mut start) = finished {
@@ -2960,4 +2993,5 @@ impl SessionStartState {
     }
 }
 
+mod command_files;
 mod instruction_files;

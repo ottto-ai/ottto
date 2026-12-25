@@ -18,6 +18,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::account_reads::account_read_held;
+use super::claude_account_read;
+use crate::snapshots::SnapshotSource;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -94,7 +97,14 @@ pub(super) fn proven_owner(home: &str, access_token: &str, may_call: bool) -> Op
         _ => Ok(0),
     });
     let failures = match failures {
-        Ok(failures) if may_call => failures,
+        // Held by the account reads setting or a pause: no call, no failure.
+        Ok(failures)
+            if may_call
+                && account_read_held(SnapshotSource::ClaudeCode, claude_account_read(false))
+                    .is_none() =>
+        {
+            failures
+        }
         Ok(_) => return None,
         Err(remembered) => return remembered,
     };

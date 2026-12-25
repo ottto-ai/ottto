@@ -841,6 +841,7 @@ fn codex_starts_again_when_switched_back() {
 }
 
 mod counts;
+mod lists_first_day;
 mod names_day;
 mod names_from_day;
 mod reader;

@@ -707,6 +707,7 @@ fn collect_account_once(
     // this account's series proof, so no older proof can outlive a newer
     // attempt. A failed save makes no request at all.
     let (window_start, window_end) = collection_window(now);
+    let before_attempt = state.clone();
     state.last_fetch_epoch_seconds = now_seconds;
     state.schema_version = STATE_FILE_SCHEMA_VERSION;
     state.identity = identity.clone();
@@ -738,6 +739,11 @@ fn collect_account_once(
         );
     }
 
+    // Held or paused while that was written: no request, so no attempt.
+    if !transport.source_on() {
+        let _ = state_store.restore(&identity, &before_attempt);
+        return paused();
+    }
     let payload = match reader.fetch_window(&login.credential, &window_start, &window_end) {
         Ok(payload) => payload,
         Err(error) => {
@@ -971,6 +977,8 @@ fn collect_account_once(
                     "excluded",
                 );
             }
+            // Held or paused while it waited for its token: not a failure.
+            Err(_) if !transport.source_on() => return paused(),
             Err(error) => {
                 state.last_error_category = Some(error.category().to_string());
                 let _ = state_store.save(&state);
