@@ -15,6 +15,7 @@ use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
 use crate::context_counter::{Key, Window};
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
@@ -85,6 +86,15 @@ pub(super) enum Names<'a> {
 }
 
 impl Names<'_> {
+    /// `GitRootCache::full_path`.
+    fn full_path<'a>(&self, raw: &'a str) -> Option<Cow<'a, str>> {
+        match self {
+            Names::Resolve { cache, .. } => cache.full_path(raw),
+            #[cfg(test)]
+            Names::Raw => Some(raw.into()),
+        }
+    }
+
     fn name(&mut self, raw: &str) -> Option<String> {
         match self {
             Names::Resolve {
@@ -415,7 +425,8 @@ impl LineSink<'_> {
             let raw = cell.file.as_deref();
             let path = raw
                 .filter(|_| labels)
-                .and_then(|raw| self.names.repository_path(raw));
+                .and_then(|raw| self.names.full_path(raw))
+                .and_then(|raw| self.names.repository_path(&raw));
             w.file_read(path, raw.map(|raw| file_type(Some(raw))), cell.tokens);
         }
     }
@@ -550,7 +561,8 @@ impl LineSink<'_> {
         );
         if !copied {
             let name = file.and_then(|raw| {
-                let name = self.names.name(raw);
+                let full = self.names.full_path(raw);
+                let name = full.and_then(|raw| self.names.name(&raw));
                 self.stats.unnamed_files += u64::from(name.is_none());
                 name
             });

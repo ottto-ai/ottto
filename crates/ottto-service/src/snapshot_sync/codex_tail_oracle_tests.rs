@@ -56,11 +56,15 @@ fn page(
         prior,
         true,
     );
+    bind_page(&mut index, &mut scan);
+    (index, scan, modes)
+}
+
+fn bind_page(index: &mut ScanIndex, scan: &mut SourceScanResult) {
     index.bind_session_accounts(SOURCE, "e2-synthetic-machine", &mut scan.snapshots, &[]);
     apply_upload_policy(SOURCE, &mut scan.snapshots, SnapshotUploadPolicy::default());
-    finalize_scan_after_policy(SOURCE, &mut scan, &mut index);
-    scan.finish_codex_capture_boundary(&mut index);
-    (index, scan, modes)
+    finalize_scan_after_policy(SOURCE, scan, index);
+    scan.finish_codex_capture_boundary(index);
 }
 
 /// [money] A restarted owner's quiet pass over committed Codex heads on their
