@@ -1437,49 +1437,6 @@ impl AckFinishHome {
     }
 }
 
-/// [behaviour] The real finish posts one body with the chart count cleared
-/// only when its wire form would cross the item cap.
-#[test]
-#[serial]
-#[serial(source_cadences, source_manifests, client_report)]
-fn finish_trims_counted_request_positions_only_at_the_item_cap() {
-    use crate::local_resource_diagnostics::{capture, source_finish};
-
-    for at_item_cap in [false, true] {
-        let server = AckScriptedServer::new();
-        let mut home = AckFinishHome::new(&server);
-        let (preparation, index, scan) = home.prepare("counted request positions");
-        COUNTED_CAP_BODY.set(Some(at_item_cap));
-        let (result, rows) = capture(|| {
-            source_finish("claude_code", false, || {
-                home.finish(preparation, index, scan)
-            })
-        });
-        result.unwrap();
-        let offered = server.offered.lock().unwrap();
-        assert_eq!(offered.len(), 1, "exactly one body reached a POST");
-        let sent_count = offered[0].get("context_request_count");
-        if at_item_cap {
-            assert!(sent_count.is_none());
-            assert_eq!(
-                serde_json::to_vec(&offered[0]).unwrap().len(),
-                crate::snapshots::MAX_SNAPSHOT_ITEM_WIRE_BYTES
-            );
-        } else {
-            assert_eq!(sent_count, offered[0].get("request_count"));
-            assert!(sent_count.is_some());
-        }
-        let finish = rows
-            .iter()
-            .find(|row| row["stage"] == "source_finish")
-            .unwrap();
-        assert_eq!(
-            finish["counts"]["pass"]["counted_positions_trimmed_items"].as_u64(),
-            Some(u64::from(at_item_cap))
-        );
-    }
-}
-
 const SKILL_ID: &str = "0a1b2c3d-1111-4222-8333-444455556666";
 
 /// A server with Readable labels on, and a home whose session uses one skill.
@@ -1687,6 +1644,49 @@ fn a_session_accepted_with_an_id_in_a_skill_name_goes_up_once_more_without_it() 
             assert!(!offered[0][key].is_null(), "{key}");
             assert_eq!(offered[1][key], offered[0][key], "{key}");
         }
+    }
+}
+
+/// [behaviour] The real finish posts one body with the chart count cleared
+/// only when its wire form would cross the item cap.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn finish_trims_counted_request_positions_only_at_the_item_cap() {
+    use crate::local_resource_diagnostics::{capture, source_finish};
+
+    for at_item_cap in [false, true] {
+        let server = AckScriptedServer::new();
+        let mut home = AckFinishHome::new(&server);
+        let (preparation, index, scan) = home.prepare("counted request positions");
+        COUNTED_CAP_BODY.set(Some(at_item_cap));
+        let (result, rows) = capture(|| {
+            source_finish("claude_code", false, || {
+                home.finish(preparation, index, scan)
+            })
+        });
+        result.unwrap();
+        let offered = server.offered.lock().unwrap();
+        assert_eq!(offered.len(), 1, "exactly one body reached a POST");
+        let sent_count = offered[0].get("context_request_count");
+        if at_item_cap {
+            assert!(sent_count.is_none());
+            assert_eq!(
+                serde_json::to_vec(&offered[0]).unwrap().len(),
+                crate::snapshots::MAX_SNAPSHOT_ITEM_WIRE_BYTES
+            );
+        } else {
+            assert_eq!(sent_count, offered[0].get("request_count"));
+            assert!(sent_count.is_some());
+        }
+        let finish = rows
+            .iter()
+            .find(|row| row["stage"] == "source_finish")
+            .unwrap();
+        assert_eq!(
+            finish["counts"]["pass"]["counted_positions_trimmed_items"].as_u64(),
+            Some(u64::from(at_item_cap))
+        );
     }
 }
 
