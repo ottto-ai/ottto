@@ -2,8 +2,7 @@
 
 use std::process::{ChildStdin, ChildStdout};
 
-/// One Codex CLI child (`codex cloud list`, the limits probe's `codex
-/// app-server`), started by `Command::process_group(0)` as the leader of its
+/// One Codex CLI child (the limits probe's `codex app-server`), started by `Command::process_group(0)` as the leader of its
 /// own group, owned until it is stopped and reaped.
 #[cfg(unix)]
 pub(crate) struct CodexChild {

@@ -1122,8 +1122,8 @@ fn run(invocation: Invocation) -> i32 {
 }
 
 /// Commands that can run live smoke, telemetry collect, or backend verification
-/// work before replying, or that change the daemon's account and first wait for
-/// in-flight Cloud session work to stop. They run far longer than ordinary
+/// work before replying, or that change the daemon's account, which a running
+/// daemon of an earlier version can hold for over a minute. They run far longer than ordinary
 /// control commands, so they need the wider local-control timeout.
 fn is_long_running_command(command: &LocalControlCommand) -> bool {
     matches!(
@@ -3130,9 +3130,8 @@ mod tests {
                 action_type: "verify_source".to_string(),
                 api_base_url: None,
             },
-            // Account changes first wait for a lingering Cloud session page
-            // child to stop (over a minute at worst; the daemon's tests pin
-            // that wait under this timeout).
+            // Account changes: a running daemon of an earlier version can
+            // hold them for over a minute.
             LocalControlCommand::AuthComplete {
                 claim_code: "claim".to_string(),
                 nonce: "nonce".to_string(),

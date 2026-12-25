@@ -41,8 +41,8 @@ use crate::control::{
 };
 pub(in crate::control) mod credentials;
 
-// Serializes every account/device identity mutation with Codex cloud-task I/O
-// admission. The same lock covers that admission and the identity write/reset.
+// Serializes every account/device identity mutation, its reservation and the
+// identity write/reset.
 static SETUP_RUN_BINDING_LOCK: Mutex<()> = Mutex::new(());
 
 pub(in crate::control) static IDENTITY_MUTATION_RESERVATION: AtomicU64 = AtomicU64::new(0);
@@ -124,11 +124,6 @@ fn reserve_identity_mutation_locked() -> Result<IdentityMutationReservation, Loc
     let reservation = IdentityMutationReservation { id, snapshot };
     // After the reservation: see `account_nicknames::account_epoch`.
     crate::account_nicknames::invalidate_locked();
-    // The reservation closes new Codex cloud-task admission. Drain work
-    // already admitted before replacing local identity.
-    crate::cloud_sessions::CloudSessionCheckpointStore::default()
-        .wait_for_collector_io_idle(crate::cloud_sessions::COLLECTOR_IO_STOP_TIMEOUT)
-        .map_err(|_| LocalApiError::CloudSessionCleanupRequired)?;
     Ok(reservation)
 }
 
@@ -472,8 +467,8 @@ pub(in crate::control) fn complete_pending_auth_claim(
 ) -> Result<AuthCompleteResponse, LocalApiError> {
     // Claim completion can rotate/revoke backend device credentials. Reserve
     // identity mutation before that remote side effect, but release the
-    // lifecycle mutex during network I/O. The RAII guard blocks concurrent
-    // Codex cloud-task admission and clears on every return or panic.
+    // lifecycle mutex during network I/O. The RAII guard blocks a concurrent
+    // identity change and clears on every return or panic.
     let identity_reservation = reserve_identity_mutation()?;
     let completion = match complete_setup_claim(&pending, machine, Some(&identity_reservation)) {
         Ok(completed) => completed,
@@ -1955,7 +1950,7 @@ pub(in crate::control) fn auth_reset(
 ) -> Result<AuthResetResponse, LocalApiError> {
     require_authorized_local_client(daemon, authorization)?;
     // Both ordinary and explicit local-only logout replace account/device
-    // authority, so both drain admitted Codex cloud-task I/O first.
+    // authority, so both reserve the identity change first.
     let identity_reservation = {
         let _identity_lifecycle_lock = lock_setup_run_binding();
         require_setup_run_still_bound(daemon, only_if_bound)?;

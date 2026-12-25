@@ -1,5 +1,6 @@
 //! State files that earlier versions wrote and nothing reads any more.
 
+use ottto_core::default_support_dir;
 use std::fs;
 use std::path::Path;
 
@@ -13,10 +14,15 @@ const RETIRED_STATE_FILES: [&str; 5] = [
     "checkpoint.json",
 ];
 
+/// Removes retired files under the support directory, once per daemon start.
+pub fn remove_at_startup() {
+    remove_retired_consent_state(&default_support_dir());
+}
+
 /// The per-Mac grant, its replay ledger and the pre-cache checkpoint are no
-/// longer used. Remove them before the supervisor starts; touch nothing else
+/// longer used. Remove them at start; touch nothing else
 /// (the daily reference keeps its own ledger in its own directory).
-pub(crate) fn remove_retired_consent_state(support_dir: &Path) {
+fn remove_retired_consent_state(support_dir: &Path) {
     let directory = support_dir.join("cloud_sessions");
     for name in RETIRED_STATE_FILES {
         match fs::remove_file(directory.join(name)) {

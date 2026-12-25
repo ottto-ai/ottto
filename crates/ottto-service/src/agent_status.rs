@@ -473,7 +473,6 @@ pub(crate) use codex::app_server::with_codex_app_server_test_timeouts;
 use codex::app_server::CodexAppServerObservation;
 #[cfg(test)]
 use codex::app_server::CodexAppServerTestTimeouts;
-pub(crate) use codex::app_server::CODEX_CHILD_DRAIN;
 use codex::app_server::CODEX_CLI_NOT_FOUND_FOR_PROBE;
 use codex::app_server::CODEX_READ_HELD;
 pub(crate) use codex::bindings::annotate_codex_accounts_status;
@@ -505,7 +504,6 @@ use codex::bindings::session_launch_codex_candidate;
 pub(crate) use codex::bindings::CodexSetupRead;
 pub(crate) use codex::bindings::CodexSlotSetupCollectionError;
 pub(crate) use codex::bindings::DailyReferenceHome;
-pub(crate) use codex::child::CodexChild;
 use codex::collect::append_codex_credential_read_failed_diagnostic;
 #[cfg(test)]
 use codex::collect::append_configured_codex_unavailable_snapshots;
@@ -552,8 +550,6 @@ use codex::login::chatgpt_subscription_product;
 pub(crate) use codex::login::codex_access_token_claimed_account_hash;
 use codex::login::codex_app_server_account;
 use codex::login::codex_app_server_account_absent;
-pub(crate) use codex::login::codex_cli_home;
-pub(crate) use codex::login::codex_cli_home_claimed_account_hash;
 use codex::login::codex_credential_claim_lapses_at;
 use codex::login::codex_credential_claimed_account_hash;
 use codex::login::codex_credential_claimed_binding;
@@ -796,7 +792,6 @@ pub use codex_saved_quota::start_codex_quota_scheduler;
 pub(crate) use codex_saved_quota::{
     adopt_saved_codex_reading, refresh_codex_quota_now, saved_codex_quota_generation,
     stop_codex_quota_scheduler, wake_codex_quota_scheduler, with_codex_home_read_lock,
-    with_codex_home_read_lock_until,
 };
 #[cfg(test)]
 pub(crate) use codex_setup_gate::SetupGateTestClock;
