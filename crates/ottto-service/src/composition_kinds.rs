@@ -20,6 +20,7 @@ pub(crate) mod family;
 pub(crate) mod names;
 pub(crate) mod shell;
 mod v2;
+pub(crate) use v2::{claude_behind_reminders, message_texts, split_reminders};
 
 use crate::context_footprint::{plain_text, safe_text};
 pub(crate) use family::{is_provider, provider};

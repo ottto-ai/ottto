@@ -1001,6 +1001,125 @@ fn claude_user_text_authors_and_reports() {
     );
 }
 
+/// A user record with its sender as Claude Code states it, or none.
+fn sent(origin: Option<&str>, content: Value) -> Value {
+    let mut line = json!({"type": "user", "message": {"role": "user", "content": content}});
+    if let Some(origin) = origin {
+        line["turnOrigin"] = json!(origin);
+    }
+    line
+}
+
+/// [behaviour] Only complete reminders in front of a text are cut from it.
+#[test]
+fn an_open_reminder_or_nothing_behind_it_stays_a_reminder() {
+    let one = "<system-reminder>a</system-reminder>";
+    for (text, expected) in [
+        ("fix it", ("", "fix it")),
+        ("", ("", "")),
+        (" \n", ("", " \n")),
+        (one, (one, "")),
+        (&format!("{one}\n \n"), (&format!("{one}\n \n"), "")),
+        (
+            "<system-reminder>a\nfix it",
+            ("<system-reminder>a\nfix it", ""),
+        ),
+        (&format!("{one}\nfix it"), (one, "\nfix it")),
+        (
+            &format!("\n{one}\n{one}fix {one}"),
+            (&format!("\n{one}\n{one}"), &format!("fix {one}")),
+        ),
+        (
+            &format!("{one}<system-reminder>b"),
+            (&format!("{one}<system-reminder>b"), ""),
+        ),
+    ] {
+        assert_eq!(split_reminders(text), expected, "{text:?}");
+    }
+}
+
+/// [behaviour] A message behind the app's reminder is classified by its own
+/// text and sender, in one text or in several blocks.
+#[test]
+fn a_message_behind_a_reminder_keeps_its_own_part() {
+    let reminder = "<system-reminder>a</system-reminder>";
+    let notice = "<task-notification>\n<task-id>x</task-id>";
+    let output = "<local-command-stdout>ok</local-command-stdout>";
+    for (origin, text, expected) in [
+        ("human", "fix it", "your_prompts/by_you"),
+        ("host_synthetic", "fix it", "your_prompts/by_agent"),
+        (
+            "auto_continuation",
+            "go on",
+            "automatic_additions/reminders",
+        ),
+        ("human", notice, "other_tools/background_reports"),
+        ("human", output, "automatic_additions/other"),
+    ] {
+        let block = |text: &str| json!({"type": "text", "text": text});
+        for content in [
+            json!(format!("{reminder}\n{text}")),
+            json!([block(reminder), block(text)]),
+            json!([block(text), block(reminder)]),
+        ] {
+            let line = sent(Some(origin), content);
+            assert_eq!(ids(claude_user_text(&claude(), &line)), expected, "{line}");
+        }
+    }
+    let alone = sent(Some("human"), json!(reminder));
+    assert_eq!(
+        ids(claude_user_text(&claude(), &alone)),
+        "automatic_additions/reminders"
+    );
+    let mut meta = sent(Some("human"), json!(format!("{reminder}fix it")));
+    meta["isMeta"] = json!(true);
+    assert_eq!(
+        ids(claude_user_text(&claude(), &meta)),
+        "automatic_additions/other"
+    );
+}
+
+/// [behaviour] Without a reminder, only the app's own two marks move a
+/// message out of what the person typed.
+#[test]
+fn a_typed_message_stays_by_you() {
+    for (origin, expected) in [
+        ("human", "your_prompts/by_you"),
+        ("host_synthetic", "your_prompts/by_agent"),
+        ("auto_continuation", "automatic_additions/reminders"),
+    ] {
+        let line = sent(Some(origin), json!("fix it"));
+        assert_eq!(
+            ids(claude_user_text(&claude(), &line)),
+            expected,
+            "{origin}"
+        );
+    }
+}
+
+/// [behaviour] A record of an older version, or with a sender not known
+/// here, is one item with the part it always had.
+#[test]
+fn a_missing_or_unknown_sender_counts_as_before() {
+    let behind = json!("<system-reminder>a</system-reminder>\nfix it");
+    for origin in [
+        None,
+        Some("sdk"),
+        Some("scheduled"),
+        Some("peer"),
+        Some("new"),
+    ] {
+        for (content, expected) in [
+            (json!("fix it"), "your_prompts/by_you"),
+            (behind.clone(), "automatic_additions/reminders"),
+        ] {
+            let line = sent(origin, content);
+            assert_eq!(ids(claude_user_text(&claude(), &line)), expected, "{line}");
+            assert_eq!(claude_behind_reminders(&line), None, "{line}");
+        }
+    }
+}
+
 fn command<'a>(
     cwd: Option<&'a str>,
     command: &'a str,
