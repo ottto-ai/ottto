@@ -139,10 +139,6 @@ pub(super) static CLAUDE_OAUTH_COLLECTION_ATTEMPT_LOCKS: OnceLock<
 
 pub(super) static CLAUDE_SLOT_COLLECTION_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-pub(super) const CLAUDE_DESKTOP_CODE_SESSION_MAX_FILES_PER_ORG: usize = 500;
-
-pub(super) const CLAUDE_DESKTOP_AGENT_MODE_MAX_FILES_PER_ORG: usize = 200;
-
 pub(super) const CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX: usize = 64;
 
 /// Most plan observations one Desktop pair status carries: exact pairs first,
