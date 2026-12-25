@@ -246,11 +246,12 @@ pub(crate) fn refused<T>() -> Option<T> {
 /// A UUID anywhere in a name, with `-`, `_` or no separators: an opaque
 /// connector id may also have a namespace prefix.
 fn holds_id(name: &str) -> bool {
-    name.len() >= 32
-        && name
-            .replace(['-', '_'], "")
+    let dashed = name.replace('_', "-");
+    let mut spans = dashed.as_bytes().windows(36);
+    spans.any(|span| std::str::from_utf8(span).is_ok_and(crate::hex::is_uuid))
+        || name
             .split(|c: char| !c.is_ascii_hexdigit())
-            .any(|word| word.len() >= 32)
+            .any(|word| word.len() == 32)
 }
 
 fn label(raw: &str) -> Option<String> {

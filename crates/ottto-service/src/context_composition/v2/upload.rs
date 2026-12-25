@@ -1188,21 +1188,24 @@ fn top_tools(mut rows: Vec<ToolRow>) -> Vec<ToolRow> {
     rows
 }
 
-/// The label and server a call's row goes up under, or the tool itself when its
+/// The label and server a call's row goes up under, or its whole name when the
 /// label is not display-safe. Tools that get one label, by a shared name or by
 /// the cut, are one row.
-type RowName<'a> = Result<(String, Option<String>), &'a str>;
+type RowName<'a> = Result<(String, Option<String>), Cow<'a, str>>;
 
 fn row_name(tool: &str) -> RowName<'_> {
-    let label = safe_text(&call_name(tool), MAX_TOOL_LABEL_CHARS).ok_or(tool)?;
+    let name = call_name(tool);
+    let Some(label) = safe_text(&name, MAX_TOOL_LABEL_CHARS) else {
+        return Err(name);
+    };
     // An add-on tool is `<server>/<tool>`: its server must be safe and fit
     // whole in the label.
-    let Some((server, _)) = tool.split_once('/') else {
+    let Some((server, _)) = name.split_once('/') else {
         return Ok((label, None));
     };
     match safe_server(server) {
         Some(server) if label.starts_with(&format!("{server}/")) => Ok((label, Some(server))),
-        _ => Err(tool),
+        _ => Err(name),
     }
 }
 

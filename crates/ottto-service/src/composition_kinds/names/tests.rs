@@ -56,6 +56,8 @@ fn labels_are_checked_before_joining() {
     for id in [id.replace('-', "_"), id.replace('-', "")] {
         assert_eq!(tool_name(&format!("mcp__{id}__read")), None);
     }
+    let words = ["cafe"; 8].join("_");
+    assert!(tool_name(&words).is_some() && tool_name(&"a".repeat(33)).is_some());
     let compact = id.replace('-', "");
     for id in [
         id,
