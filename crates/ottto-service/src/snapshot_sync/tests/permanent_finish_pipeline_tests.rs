@@ -968,12 +968,6 @@ thread_local! {
     static ACK_POST_SAVE_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static ACK_CACHE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COUNTED_CAP_BODY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static SKILL_NAMES_AS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Lets one pass send skill names as they were read.
-pub(in crate::snapshot_sync) fn skill_names_as_read_for_test() -> bool {
-    SKILL_NAMES_AS_READ.get()
 }
 
 /// Supply chart output after the identity fold, just before finish finalizes
@@ -1542,9 +1536,6 @@ fn rewrite_transcript(
 /// the same session, read in full again, posted none.
 fn posted_once(server: &AckScriptedServer, home: &mut AckFinishHome) -> serde_json::Value {
     let (preparation, index, scan) = home.prepare("first");
-    let read = format!("{:?}", scan.snapshots[0].activity_summary);
-    let facts = serde_json::to_string(&scan.snapshots[0].attribution_facts).unwrap();
-    assert!((read + &facts).contains(SKILL_ID));
     home.finish(preparation, index, scan).unwrap();
     let offered = read_again(server, home);
     assert_eq!(offered.len(), 1);
@@ -1618,49 +1609,82 @@ fn read_again(server: &AckScriptedServer, home: &mut AckFinishHome) -> Vec<serde
     offered
 }
 
-/// A session the server accepted with the name in it is not sent again while
-/// nothing else changes. When it goes on, or when a setting makes every session
-/// due, it goes up once, without the id.
+/// Ordinary skill names go up as they are, and the session is sent once.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
-fn a_session_accepted_with_an_id_in_a_skill_name_goes_up_again_only_when_due() {
-    for goes_on in [true, false] {
-        let input = serde_json::json!({"skill": format!("{SKILL_ID}:weekly-report")});
-        let (server, mut home) = labelled_skill_home("Skill", input);
-        SKILL_NAMES_AS_READ.set(true);
-        let (preparation, index, scan) = home.prepare("first");
-        home.finish(preparation, index, scan).unwrap();
-        SKILL_NAMES_AS_READ.set(false);
-        assert!(server.offered.lock().unwrap()[0]
-            .to_string()
-            .contains(SKILL_ID));
-        for _ in 0..2 {
-            assert_eq!(read_again(&server, &mut home).len(), 1);
-        }
-
-        if goes_on {
-            let project = home.fixture.home.join(".claude/projects/-synthetic-repo");
-            let path = project.join(format!("{IDENTITY_PIPELINE_ROOT}.jsonl"));
-            let mut text = std::fs::read_to_string(&path).unwrap();
-            let mut reply: serde_json::Value =
-                serde_json::from_str(text.lines().last().unwrap()).unwrap();
-            reply["requestId"] = "req_3".into();
-            reply["message"]["id"] = "m3".into();
-            reply["message"]["content"] = serde_json::json!([{"type": "text", "text": "done"}]);
-            text.push_str(&format!("{reply}\n"));
-            std::fs::write(&path, text).unwrap();
-        } else {
-            let mut observer = server.observer.lock().unwrap();
-            let fields = &mut observer.as_mut().unwrap().hint_fields;
-            // Nothing in this session changes with it: only the context does.
-            fields.insert("session_artifacts_enabled".into(), true.into());
-        }
+fn a_session_with_ordinary_skill_names_is_not_sent_again() {
+    let input = serde_json::json!({"skill": "weekly-report"});
+    let (server, mut home) = labelled_skill_home("Skill", input);
+    let (preparation, index, scan) = home.prepare("first");
+    home.finish(preparation, index, scan).unwrap();
+    for _ in 0..2 {
         let offered = read_again(&server, &mut home);
-        assert_eq!(offered.len(), 2, "goes_on={goes_on}");
+        assert_eq!(offered.len(), 1);
+        assert_eq!(
+            skill_labels(&offered[0]),
+            [Some("weekly-report"), Some("pdf")]
+        );
+        let summary = &offered[0]["activity_summary"];
+        assert_eq!(summary["skills"], serde_json::json!(["pdf"]));
+        assert_eq!(
+            summary["capability_collection_version"],
+            "agent_capability_usage:v2"
+        );
+    }
+}
+
+/// A session whose accepted body has the id: a full read sends it once more,
+/// without the id and with the same usage and cost, and then no more.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_session_accepted_with_an_id_in_a_skill_name_goes_up_once_more_without_it() {
+    let input = serde_json::json!({"file_path": format!("/s/{SKILL_ID}/SKILL.md")});
+    let (server, mut home) = labelled_skill_home("Read", input);
+    let (preparation, index, mut scan) = home.prepare("first");
+    let item = &mut scan.snapshots[0];
+    let facts = item.attribution_facts.iter_mut();
+    let mut unnamed = facts.filter(|f| f.field == "skill_id" && f.display_label.is_none());
+    let fact = unnamed.next().unwrap();
+    fact.display_label = Some(SKILL_ID.into());
+    fact.display_label_source = Some("skill_name".into());
+    let summary = item.activity_summary.as_mut().unwrap();
+    summary.skills.insert(0, SKILL_ID.into());
+    summary.capability_collection_version = Some("agent_capability_usage:v2".into());
+    home.finish(preparation, index, scan).unwrap();
+    assert!(server.offered.lock().unwrap()[0]
+        .to_string()
+        .contains(SKILL_ID));
+
+    for _ in 0..2 {
+        let offered = read_again(&server, &mut home);
+        assert_eq!(offered.len(), 2);
         assert!(!offered[1].to_string().contains(SKILL_ID));
         assert_eq!(skill_labels(&offered[1]), [None, Some("pdf")]);
-        assert_eq!(read_again(&server, &mut home).len(), 2);
+        assert_eq!(
+            offered[1]["source_session_id"],
+            offered[0]["source_session_id"]
+        );
+        // Only the two components with skill names differ.
+        let components = |body: &serde_json::Value| {
+            let mut hashes = body["semantic_envelope"]["component_hashes"].clone();
+            let hashes = hashes.as_object_mut().unwrap();
+            assert!(hashes.remove("attribution").is_some());
+            assert!(hashes.remove("activity_summary").is_some());
+            assert!(!hashes.is_empty());
+            hashes.clone()
+        };
+        assert_eq!(components(&offered[1]), components(&offered[0]));
+        for key in [
+            "usage_buckets",
+            "request_count",
+            "input_tokens",
+            "output_tokens",
+        ] {
+            assert!(!offered[0][key].is_null(), "{key}");
+            assert_eq!(offered[1][key], offered[0][key], "{key}");
+        }
     }
 }
 
