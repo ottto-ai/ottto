@@ -538,7 +538,9 @@ pub(crate) fn detected_uses_for_health(
 /// While account reads are off, a kept health copy loses the limits a
 /// provider gave, here and in the uses derived from them.
 pub(crate) fn withhold_limits(health: &mut SourceHealth) {
-    if health.source == SourceKind::Pi || !crate::agent_status::account_reads_off() {
+    if !crate::agent_status::asks_provider_for_limits(&health.source)
+        || !crate::agent_status::account_reads_off()
+    {
         return;
     }
     // The uses can outlive the status their numbers came from.

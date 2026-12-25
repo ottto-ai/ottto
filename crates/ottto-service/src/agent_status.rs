@@ -76,8 +76,9 @@ mod selection;
 mod types;
 pub(crate) use account_reads::{
     account_read_held, account_read_held_in, account_reads_connection_changed, account_reads_off,
-    account_reads_report, account_reads_unanswered, collection_without_withheld_limits,
-    note_account_reads_answer, withheld_limits_filter, without_withheld_codex_limits, AccountRead,
+    account_reads_report, account_reads_unanswered, asks_provider_for_limits,
+    collection_without_withheld_limits, note_account_reads_answer, withheld_limits_filter,
+    without_withheld_codex_limits, AccountRead,
 };
 #[cfg(test)]
 use claude::collect::apply_claude_statusline_context_provenance;

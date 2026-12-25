@@ -384,11 +384,27 @@ fn names_missing_limit(capability: &str) -> bool {
     )
 }
 
+/// Whether Ottto asks a provider for the limits in this app's status.
+pub(crate) fn asks_provider_for_limits(source: &SourceKind) -> bool {
+    match source {
+        SourceKind::Codex | SourceKind::ClaudeCode => true,
+        SourceKind::Pi => false,
+    }
+}
+
+/// Whether this app's status can also have limits the app itself saved.
+fn has_limits_of_its_own(source: &SourceKind) -> bool {
+    match source {
+        SourceKind::ClaudeCode => true,
+        SourceKind::Codex | SourceKind::Pi => false,
+    }
+}
+
 /// Whether a status has limits that are not known to come from the coding app
 /// itself. Codex saves none of its own; only a marked Claude status does.
 fn has_provider_limits(snapshot: &AgentStatusSnapshot) -> bool {
-    if snapshot.source == SourceKind::Pi
-        || (snapshot.source == SourceKind::ClaudeCode && marked_account_reads_off(snapshot))
+    if !asks_provider_for_limits(&snapshot.source)
+        || (has_limits_of_its_own(&snapshot.source) && marked_account_reads_off(snapshot))
     {
         return false;
     }
@@ -402,7 +418,7 @@ fn has_provider_limits(snapshot: &AgentStatusSnapshot) -> bool {
 
 /// An account's status without limits says why, also when it had none to lose.
 fn lacks_reason(snapshot: &AgentStatusSnapshot) -> bool {
-    snapshot.source != SourceKind::Pi
+    asks_provider_for_limits(&snapshot.source)
         && snapshot.account.is_some()
         && !has_limits(snapshot)
         && !marked_account_reads_off(snapshot)
