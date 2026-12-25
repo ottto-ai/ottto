@@ -1769,7 +1769,7 @@ fn keep_start(receipt: &Path, stats: &mut SourceStats) -> std::io::Result<bool> 
             destination: ack.destination,
             ..Default::default()
         };
-        stats.record_ack(start.save(receipt)?);
+        stats.record_ack(window_upload::save_receipts(&start, receipt)?);
     }
     Ok(true)
 }

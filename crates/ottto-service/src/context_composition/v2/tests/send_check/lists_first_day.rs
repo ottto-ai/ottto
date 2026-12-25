@@ -37,6 +37,21 @@ fn assert_receives_nothing(handover: &Handover) {
     assert!(ack.windows.is_empty());
 }
 
+/// The app has no record of the folder any more, only its receipt.
+fn leave_only_the_receipt(handover: &Handover) {
+    let (env, source) = (&handover.env, handover.source);
+    let (id, receipt) = (env.scope(source).scope_id, receipt_path(handover));
+    for file in scope::scope_files(&scope_path(&env.state, source, &id)) {
+        if file != receipt {
+            fs::remove_file(file).unwrap();
+        }
+    }
+    let mut index = read_index(&env.state, source);
+    index.scope_generations.remove(&id);
+    index.files.clear();
+    checkpoint::write_json(&harvest::index_path(&env.state, source), &index).unwrap();
+}
+
 /// The folder's saved state is damaged on day `n`: it starts over the next day.
 /// What it sends that day.
 fn start_over(handover: &Handover, n: i64) -> Vec<Sent> {
@@ -105,25 +120,37 @@ fn an_unreadable_receipt_is_moved_aside(source: Source) {
 /// which is read as a new one.
 fn a_lost_start_still_shows_in_a_folder_read_as_new(source: Source) {
     let handover = Handover::new("lists-new", source, Some(1));
-    let env = &handover.env;
     work_on(&handover, 2);
     assert_eq!(pass(&handover, 2).0.len(), 1);
     lose_start(&handover);
-    let (id, receipt) = (env.scope(source).scope_id, receipt_path(&handover));
-    for file in scope::scope_files(&scope_path(&env.state, source, &id)) {
-        if file != receipt {
-            fs::remove_file(file).unwrap();
-        }
-    }
-    let mut index = read_index(&env.state, source);
-    index.scope_generations.remove(&id);
-    index.files.clear();
-    checkpoint::write_json(&harvest::index_path(&env.state, source), &index).unwrap();
+    leave_only_the_receipt(&handover);
     work_on(&handover, 3);
     let (sent, waited, _) = pass(&handover, 3);
     assert_eq!((sent.len(), waited), (0, 1));
     assert_receives_nothing(&handover);
-    assert!(total_tokens(&env.scope(source).agg) > 0, "it was read");
+    let read = total_tokens(&handover.env.scope(source).agg);
+    assert!(read > 0);
+    handover.env.cleanup();
+}
+
+/// While the receipt cannot be saved, the folder stops. The old receipt never
+/// counts for what is read again: the next pass sends every day of it.
+#[test]
+fn a_receipt_that_cannot_be_saved_stops_its_folder() {
+    let handover = Handover::new("lists-unsaved", Source::Codex, Some(1));
+    work_on(&handover, 2);
+    assert_eq!(pass(&handover, 2).0.len(), 1);
+    leave_only_the_receipt(&handover);
+    work_on(&handover, 3);
+    window_upload::tests::marker::FAIL_ACK.set(true);
+    let (sent, _, stats) = pass(&handover, 3);
+    assert_eq!((sent.len(), stats.scopes_failed), (0, 1));
+
+    let sent = pass(&handover, 3).0;
+    assert_eq!(sent.len(), 1);
+    let days = [0, 1, 2, 3].map(|n| has(&sent[0].body, n, AFTER).0);
+    assert_eq!(days, [false, false, true, true]);
+    assert!(pass(&handover, 3).0.is_empty());
     handover.env.cleanup();
 }
 
