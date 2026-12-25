@@ -1817,6 +1817,12 @@ bodies. The `terminal_contract_retry` and `terminal_contract_retry_exhausted`
 fields were removed from that line. Ordinary quarantine retry activity appears
 in the `quarantine_retry` and `quarantine_retry_body` diagnostics.
 
+The `collector status` line is written after a sent status report when its enabled
+flag, `code` or `cause` changed, and once after a start. `cause` follows only a report
+that carries a block cause (`code=census_blocked`) and uses the report's words:
+`unreadable_events`, `disappeared_files`, `state_loader`, `ownership_incomplete` or
+`other`, the first failed check in that order.
+
 Claude, Codex and Pi share these local scheduling observations.
 `bounded_traversal_transition` rows with `event: starting` or `event: retiring`
 include `recensus_armed` (boolean) and `context_fingerprint` (only the first
