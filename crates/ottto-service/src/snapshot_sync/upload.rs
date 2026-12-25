@@ -35,6 +35,7 @@ use super::SNAPSHOT_BATCH_LIMIT;
 use super::SNAPSHOT_BATCH_MAX_BYTES;
 use super::SNAPSHOT_INPLACE_RETRY_LIMIT;
 use super::SNAPSHOT_INPLACE_RETRY_WAIT_BUDGET;
+use crate::snapshot_client::UploadShedCode;
 
 impl std::error::Error for SnapshotBatchPreflightRejected {}
 
@@ -132,7 +133,7 @@ pub(super) fn bootstrap_cache_heads_with_budget(
                 |_| 0,
                 |_| None,
                 inplace_retry,
-                |items| upload(items, enforce_head_cas),
+                |items| upload(items, enforce_head_cas).map_err(ordinary_pacing),
                 |progress| persist(progress),
             )?;
             match outcome {
@@ -161,6 +162,15 @@ pub(super) fn bootstrap_cache_heads_with_budget(
         progress.finish_reason_reoffers(&leased, shed, poison_scope);
     }
     result
+}
+
+/// A busy probe does not pause the source, so its body keeps the ordinary
+/// wait: only the pause makes the backend's short time safe.
+fn ordinary_pacing(mut error: anyhow::Error) -> anyhow::Error {
+    if let Some(shed) = error.downcast_mut::<UploadShed>() {
+        shed.code = shed.code.filter(|code| *code != UploadShedCode::IngestBusy);
+    }
+    error
 }
 
 pub(super) fn cache_head_probe(item: &SnapshotItem) -> SnapshotItem {
@@ -933,18 +943,30 @@ where
                 || error.downcast_ref::<SnapshotAckRejected>().is_some()
         })
     {
-        let mut retry_attempted = false;
+        let busy_until = response.as_ref().err().and_then(|error| {
+            let shed = error.downcast_ref::<UploadShed>()?;
+            (shed.code == Some(UploadShedCode::IngestBusy))
+                .then(|| current_unix_seconds() + shed_backoff(shed.retry_after).as_secs())
+        });
+        let mut retries = 0;
         for index in indices {
             let fp = fingerprint(&items[*index]);
             if progress.active_quarantine_retries.contains(fp)
                 && progress.quarantined_fingerprints.contains_key(fp)
             {
-                progress.pace_retry(fp);
-                retry_attempted = true;
+                progress.pace_retry(fp, busy_until);
+                retries += 1;
             }
         }
-        if retry_attempted {
+        if retries > 0 {
             persist(progress)?;
+            if busy_until.is_some() {
+                crate::local_resource_diagnostics::traversal_point(
+                    "quarantine_retry",
+                    poison_scope,
+                    &serde_json::json!({"reason": "busy_again", "count": retries}),
+                );
+            }
         }
     }
     let response = response?;
