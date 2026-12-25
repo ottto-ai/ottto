@@ -296,8 +296,9 @@ Only an explicit "on" ends an "off" of the same connection: a failed request, a
 restart, signing out or an answer without the field does not. An "off" of an
 earlier connection holds until the new one has its own answer. A saved answer that
 cannot be read counts as "off". A new connection waits for its first answer
-before any account read; an answer without the field leaves reads as they were
-before the setting existed. The last answer is kept for the current connection in
+before reading accounts, except for the checks that finish a Codex sign-in you
+started. An answer without the field leaves reads as they were before the setting
+existed. The last answer is kept for the current connection in
 `account-reads.json`; **Forget this Mac** deletes it. If the disk refuses every
 write, an "off" lasts until the daemon restarts, and is saved again with the next
 answer that says so. An "off" reaches the daemon with its next check-in, usage
