@@ -338,7 +338,7 @@ pub(super) struct Pin {
     /// a run loads it.
     #[serde(default)]
     pub(super) waiting: bool,
-    /// A compressed archive copy replaced the file: nothing more to read.
+    /// Only the compressed copy was found.
     #[serde(default)]
     pub(super) done: bool,
     pub(super) last_seen: Day,
@@ -456,7 +456,7 @@ pub(super) const FINGERPRINT_BYTES: u64 = 4096;
 pub(super) enum Status {
     /// Read forward as it grows.
     Live,
-    /// Archived (compressed) or abandoned: never read again.
+    /// Archived until the plain file returns.
     Done,
 }
 
