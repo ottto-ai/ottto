@@ -12,6 +12,7 @@
 
 pub(crate) mod job_template;
 
+use crate::composition_kinds::names::named_by_id;
 use crate::hex::sha256_lower as sha256_hex;
 use crate::snapshots::{SnapshotOrigin, SnapshotSource};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -822,8 +823,11 @@ fn prompt_prefix_display_label(raw: &str) -> Option<String> {
     (!label.is_empty()).then(|| label.to_string())
 }
 
+/// A skill's name, unless it holds an id: the fact then goes without a label.
 fn skill_name_display_label(raw: &str) -> Option<String> {
-    token_display_label(raw.trim().trim_start_matches('/'), 64).map(str::to_owned)
+    token_display_label(raw.trim().trim_start_matches('/'), 64)
+        .filter(|name| !named_by_id(name))
+        .map(str::to_owned)
 }
 
 fn token_display_label(label: &str, max_bytes: usize) -> Option<&str> {
