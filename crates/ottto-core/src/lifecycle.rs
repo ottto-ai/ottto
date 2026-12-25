@@ -1,3 +1,4 @@
+use crate::account_store::support_dir_in_home;
 use crate::local_service::{
     user_launchctl_domain, MACOS_LAUNCH_AGENT_LABEL, MACOS_LEGACY_LAUNCH_AGENT_LABEL,
     OTTTO_LEGACY_SERVICE_BINARY_NAME, OTTTO_SERVICE_BINARY_NAME,
@@ -294,6 +295,20 @@ pub fn execute_local_uninstall(
     home: &Path,
     options: UninstallExecutionOptions,
 ) -> UninstallExecutionResult {
+    execute_local_uninstall_with_export(home, options, None)
+}
+
+/// Copies local state out before an uninstall deletes it.
+pub type StateExport<'a> = &'a dyn Fn() -> std::io::Result<()>;
+
+/// [`execute_local_uninstall`] that first runs `export`, once the daemon has
+/// stopped and this process holds its state directory, so the files are at
+/// rest. If the export does not run or fails, nothing is removed.
+pub fn execute_local_uninstall_with_export(
+    home: &Path,
+    options: UninstallExecutionOptions,
+    export: Option<StateExport<'_>>,
+) -> UninstallExecutionResult {
     let plan = plan_local_uninstall(home);
     let mut report = CleanupReport::new();
 
@@ -329,15 +344,16 @@ pub fn execute_local_uninstall(
     // daemon's own uninstall is the holder and must not take its lock; the
     // lock file it holds survives cleanup, so a daemon restarted before it
     // exits is still refused.
-    let support_dir = home
-        .join("Library")
-        .join("Application Support")
-        .join("Ottto");
+    let support_dir = support_dir_in_home(home);
     let support_claim = if options.stop_daemon_process {
         claim_support_dir(&support_dir, DAEMON_EXIT_WAIT, &mut report)
     } else {
         SupportDirClaim::HeldByThisDaemon
     };
+
+    if !export_succeeded(export, &support_claim, &mut report) {
+        return execution_result(plan, report);
+    }
 
     remove_keychain_tokens(&mut report);
 
@@ -402,6 +418,29 @@ impl SupportDirClaim {
             Self::Absent | Self::Refused => false,
         }
     }
+}
+
+/// Whether the uninstall may go on to remove anything.
+fn export_succeeded(
+    export: Option<StateExport<'_>>,
+    support_claim: &SupportDirClaim,
+    report: &mut CleanupReport,
+) -> bool {
+    let Some(export) = export else {
+        return true;
+    };
+    let exported = if support_claim.may_remove() {
+        export().map_err(|error| error.to_string())
+    } else {
+        Err("the local state could not be held still".to_string())
+    };
+    if let Err(error) = exported {
+        report.fail(format!(
+            "local state was not backed up: {error}. Nothing was removed. Open Ottto to start it again"
+        ));
+        return false;
+    }
+    true
 }
 
 /// Keep the service claim on the standard cleanup target. The worker can
@@ -556,10 +595,7 @@ fn uninstall_cleanup_targets(home: &Path) -> Vec<CleanupTarget> {
             kind: CleanupTargetKind::Directory,
         },
         CleanupTarget {
-            path: home
-                .join("Library")
-                .join("Application Support")
-                .join("Ottto"),
+            path: support_dir_in_home(home),
             kind: CleanupTargetKind::Directory,
         },
         CleanupTarget {
@@ -1056,6 +1092,37 @@ identifier:                 net.ottto.Companion
             .warnings
             .iter()
             .any(|warning| warning.contains("Cloud provider credentials")));
+    }
+
+    #[test]
+    fn an_export_runs_only_on_held_state_and_its_failure_stops_the_removal() {
+        let calls = std::cell::Cell::new(0);
+        let copies = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let fails = || Err(std::io::Error::other("disk full"));
+        let held = SupportDirClaim::HeldByThisDaemon;
+
+        let mut report = CleanupReport::new();
+        assert!(export_succeeded(
+            None,
+            &SupportDirClaim::Refused,
+            &mut report
+        ));
+        assert!(export_succeeded(Some(&copies), &held, &mut report));
+        assert_eq!(calls.get(), 1);
+        assert!(report.failed_operations.is_empty());
+
+        for claim in [SupportDirClaim::Refused, SupportDirClaim::Absent] {
+            let mut report = CleanupReport::new();
+            assert!(!export_succeeded(Some(&copies), &claim, &mut report));
+            assert_eq!(report.failed_operations.len(), 1);
+        }
+        assert_eq!(calls.get(), 1);
+
+        assert!(!export_succeeded(Some(&fails), &held, &mut report));
+        assert!(report.failed_operations[0].contains("disk full"));
     }
 
     #[test]

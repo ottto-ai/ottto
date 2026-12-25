@@ -68,8 +68,9 @@ pub use codex_account_slots::{
     MAX_CODEX_ACCOUNT_SLOTS, MAX_MANAGED_CODEX_ACCOUNT_SLOTS,
 };
 pub use lifecycle::{
-    execute_local_uninstall, launch_agent_path, launchd_target, local_lifecycle_home_dir,
-    plan_local_uninstall, LifecycleError, UninstallExecutionOptions,
+    execute_local_uninstall, execute_local_uninstall_with_export, launch_agent_path,
+    launchd_target, local_lifecycle_home_dir, plan_local_uninstall, LifecycleError,
+    UninstallExecutionOptions,
 };
 pub use local_client::{
     default_socket_path, failure_summary, request_unix_socket, request_unix_socket_until,
