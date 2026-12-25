@@ -260,19 +260,21 @@ fn a_codex_call_in_a_folder_named_on_another_day_has_no_names() {
 }
 
 /// Reading from the middle takes the folder of the session's first line, whose
-/// day is not known there.
+/// day is not known there. A file that an install over thirty days old found is
+/// read from there.
 #[test]
 fn a_codex_session_read_from_the_middle_waits_for_a_folder_line() {
     let env = Env::uninstalled("names-day-middle");
     let path = transcript(&env, Source::Codex, "first");
     let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
     let meta = |kind: &str| json!({"type":kind,"payload":{"id":"c1","cwd":env.cwd()}});
-    write_records(&path, &dated(vec![meta("session_meta")], Some(2)));
-    let stats = run_pass(&env, Source::Codex, 2, "device-a", &mut pass);
+    write_records(&path, &dated(vec![meta("session_meta")], Some(-30)));
+    let stats = run_pass(&env, Source::Codex, -30, "device-a", &mut pass);
     assert_eq!(stats.install_forward_only, 1);
-    let calls = || calls_without_folder(Source::Codex);
-    append_records(&path, &dated(calls(), Some(3)));
-    run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
+    let calls = dated(calls_without_folder(Source::Codex), Some(3));
+    append_records(&path, &calls);
+    let stats = run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
+    assert_eq!(stats.bytes_new, body(&calls).len() as u64);
     let body = &pass.sent.last().unwrap().body;
     assert!(!tokens(body, 3).is_empty());
     for word in [AFTER, "notes.md"] {
@@ -280,7 +282,7 @@ fn a_codex_session_read_from_the_middle_waits_for_a_folder_line() {
     }
     // The next turn names the folder again.
     append_records(&path, &dated(vec![meta("turn_context")], Some(3)));
-    append_records(&path, &dated(calls(), Some(3)));
+    append_records(&path, &calls);
     run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
     let body = &pass.sent.last().unwrap().body;
     for word in [AFTER, "notes.md"] {
