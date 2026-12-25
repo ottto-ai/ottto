@@ -2797,6 +2797,7 @@ mod tests {
             relay_device_credential_preparation_id: None,
             backfill_policy: None,
             backfill_cutoff_at: None,
+            prior_left_out: false,
         }
     }
 

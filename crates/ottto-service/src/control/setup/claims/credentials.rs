@@ -1237,6 +1237,19 @@ pub(in crate::control) fn validate_device_credential_confirmation(
             "credential confirmation returned inconsistent rotation proof".to_string(),
         ));
     }
+    // Prepared without a prior device: a rotation was not planned, so none is
+    // accepted here.
+    if confirmed.credential_rotation_performed
+        && pending
+            .request_authority
+            .as_ref()
+            .is_some_and(|authority| authority.prior_device_id.is_none())
+    {
+        return Err(backend_response_unexpected(
+            url,
+            "credential confirmation reported a rotation that was not prepared".to_string(),
+        ));
+    }
     if let Some(prior_device_id) = pending
         .request_authority
         .as_ref()
