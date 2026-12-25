@@ -106,15 +106,22 @@ fn all_sent(
     recording: &Recording,
 ) -> (Vec<&'static str>, BTreeMap<String, Value>) {
     let mut sent = BTreeSet::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         sent.extend(next(home, server, recording));
+    }
+    let mut stored = server.placement.lock().unwrap().clone();
+    for item in stored.values_mut() {
+        // Made from the file's path, and every Mac here has a folder of its own.
+        item.as_object_mut()
+            .unwrap()
+            .remove("source_file_fingerprint");
     }
     let known = EARLIER.into_iter().chain([OWN]).map(|(id, _)| id);
     (
         known
             .filter(|id| sent.iter().any(|sent| sent.contains(id)))
             .collect(),
-        server.placement.lock().unwrap().clone(),
+        stored,
     )
 }
 
@@ -202,25 +209,28 @@ fn a_pass_waits_for_the_answer(source: SnapshotSource) {
         home.restart();
         assert!(!prepares(&mut home), "{source:?} {state}");
         assert!(server.batches.lock().unwrap().is_empty());
+        // The next cycle checks its own events only.
+        drop(recording.take());
         answer(&server, json!("from"), json!(START));
         let (sent, _) = all_sent(&mut home, &server, &recording);
         assert_eq!(sent, [OWN.0], "{source:?} {state}");
     }
 }
 
-/// "No start" sends everything in the pass that got it. It is saved for this
-/// connection, and a later start takes its place.
+/// "No start" sends everything, the newest first as in any first import. It
+/// is saved for this connection, and a later start takes its place.
 fn no_start_sends_everything(source: SnapshotSource) {
     let recording = Recording::start();
     let server = OracleServer::new(source, recording.handle());
     let mut home = mac(source, &server);
     answer(&server, json!("none"), Value::Null);
     let first = next(&mut home, &server, &recording);
-    for (id, _) in EARLIER.into_iter().chain([OWN]) {
-        assert!(first.iter().any(|sent| sent.contains(id)), "{source:?}");
-    }
+    assert!(!first.is_empty(), "{source:?}");
+    // Saved: the later passes need no answer.
     answer(&server, Value::Null, Value::Null);
-    assert!(prepares(&mut home), "{source:?}");
+    let (_, stored) = all_sent(&mut home, &server, &recording);
+    let every = EARLIER.into_iter().chain([OWN]).map(|(id, _)| id);
+    assert!(stored.keys().map(String::as_str).eq(every), "{source:?}");
     answer(&server, json!("from"), json!(START));
     assert!(prepares(&mut home), "{source:?}");
     let saved = crate::backfill::load_backfill_state(&home.support);
