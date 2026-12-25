@@ -566,7 +566,8 @@ pub(crate) enum InnerItem<'a> {
 }
 
 /// The script of a Codex command array: the last element of
-/// `[shell, -lc, script]`, else the words as one command, quoted where needed.
+/// `[shell, -lc, script]`, else the words joined by spaces.
+#[cfg(test)] // The reader calls `v2::command_words_script` directly.
 pub(crate) fn command_words_script(words: &[Value]) -> String {
     v2::command_words_script(words)
 }

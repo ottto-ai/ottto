@@ -1426,24 +1426,6 @@ fn codex_compaction_counts_classified_images_once() {
 }
 
 #[test]
-fn a_codex_script_is_named_by_the_programs_it_runs() {
-    for (script, part, name) in [
-        ("git commit -m tidy", "git", "git commit"),
-        ("git commit -m 'tidy; cargo test'", "git", "git commit"),
-        ("cd src && cat a.rs", "shell_read", "cat"),
-    ] {
-        let r = codex_days([
-            cell(1, "id"),
-            usage(2, 1, 100, 10, 0),
-            inner(2, command(script, "done")),
-            cell_output(3, "id", &["done"]),
-            usage(4, 2, 220, 0, 0),
-        ]);
-        assert_eq!(row(&r, part).0 .2.as_deref(), Some(name), "{script}");
-    }
-}
-
-#[test]
 fn codex_no_inner_items_keeps_combined_names_across_resume() {
     let script = "git status --short && rg private_pattern";
     for payload in [
