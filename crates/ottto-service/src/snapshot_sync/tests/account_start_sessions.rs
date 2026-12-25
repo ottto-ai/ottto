@@ -161,6 +161,23 @@ fn connect(home: &OracleHome, policy: &str, at: Option<&str>) {
     .unwrap();
 }
 
+/// One more answer in a Claude Code session, ten minutes on.
+fn go_on(home: &OracleHome, id: &str) {
+    let at = "2026-11-01T07:10:00Z";
+    let path = home.transcript().with_file_name(format!("{id}.jsonl"));
+    let mut lines = rows(SnapshotSource::ClaudeCode, id, OWN.1);
+    lines.push(
+        json!({"timestamp":at,"type":"assistant","sessionId":id,"requestId":format!("req-2-{id}"),
+        "message":{"id":format!("m-2-{id}"),"model":"claude-haiku-4-5",
+        "usage":{"input_tokens":50,"output_tokens":1}}}),
+    );
+    write_rows_at(&path, &lines);
+    let changed = crate::snapshots::rfc3339_unix_seconds(at).unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(changed))
+        .unwrap();
+}
+
 /// A start from the settings sends the same sessions, with the same totals,
 /// as one saved at the sign-in, whatever is on disk in its place.
 fn a_start_from_the_settings_equals_a_saved_one(source: SnapshotSource) {
@@ -185,8 +202,17 @@ fn a_start_from_the_settings_equals_a_saved_one(source: SnapshotSource) {
             answer(&server, Value::Null, Value::Null);
         }
         let result = all_sent(&mut home, &server, &recording);
-        assert_eq!(result.0, [OWN.0], "{source:?} {case}");
-        assert_eq!(*expected.get_or_insert(result.clone()), result, "{case}");
+        if source == SnapshotSource::ClaudeCode && case == 3 {
+            // What this Mac sent before is unknown, and its index is new: the
+            // sessions already here are held until they go on.
+            assert!(result.0.is_empty() && result.1.is_empty());
+            go_on(&home, OWN.0);
+            let (sent, _) = all_sent(&mut home, &server, &recording);
+            assert_eq!(sent, [OWN.0]);
+        } else {
+            assert_eq!(result.0, [OWN.0], "{source:?} {case}");
+            assert_eq!(*expected.get_or_insert(result.clone()), result, "{case}");
+        }
         // Saved: the later passes need no answer.
         answer(&server, Value::Null, Value::Null);
         assert!(prepares(&mut home), "{source:?} {case}");
