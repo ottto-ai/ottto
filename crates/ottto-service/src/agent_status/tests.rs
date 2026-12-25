@@ -9598,6 +9598,15 @@ fn claude_desktop_copied_sessions_no_reading_can_name_take_no_place() {
     let all = named(1);
     assert_eq!(all.len(), 65);
     assert_eq!(all.last(), Some(&at("copied", 200)));
+    assert_eq!(take_plan_readings_left_out(), (0, 0));
+    // One more is left out and counted, for its account and for its workspace.
+    write(code, 1, 11, "one-more", 210);
+    write(code, 2, 12, "one-more", 100);
+    let all = named(1);
+    assert_eq!(all.len(), 65);
+    assert!(!all.contains(&at("copied", 200)));
+    assert_eq!(take_plan_readings_left_out(), (2, 2));
+    assert_eq!(take_plan_readings_left_out(), (0, 0));
 
     std::fs::remove_dir_all(root.join(code)).expect("clear sessions");
     std::fs::remove_dir_all(root.join(agent_mode)).expect("clear sessions");
@@ -14094,6 +14103,35 @@ fn pi_keeps_the_readings_with_an_identity_above_the_limit() {
             ["key"],
             "{place}"
         );
+        // The pass logs how many it left out, and how many had an account.
+        assert_eq!(take_plan_readings_left_out(), (6, 0), "{place}");
+        // The models a second time add no other reading to the count.
+        let details = &mut snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details;
+        details.extend(details.clone());
+        pi::append_pi_route_plan_observations(&mut snapshot);
+        assert_eq!(take_plan_readings_left_out(), (6, 0), "{place}");
+        let details = &mut snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details;
+        details.truncate(25);
+        for (n, detail) in snapshot
+            .model
+            .as_mut()
+            .expect("model")
+            .available_model_details
+            .iter_mut()
+            .enumerate()
+        {
+            detail.account_identifier_hash = Some(format!("account-{n}"));
+        }
+        pi::append_pi_route_plan_observations(&mut snapshot);
+        assert_eq!(take_plan_readings_left_out(), (6, 6), "{place}");
     }
 }
 

@@ -259,7 +259,7 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
     resolved_duplicate_sessions
         .sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
     // Only sessions an extra reading can name count against the limit.
-    let nameable = resolved_duplicate_sessions.into_iter().filter_map(
+    let mut nameable = resolved_duplicate_sessions.into_iter().filter_map(
         |(session_id, account_uuid, activity)| {
             let builder = builders.iter().find(|builder| {
                 builder.account_uuid == account_uuid
@@ -269,8 +269,9 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
                 .then_some((session_id, builder, activity))
         },
     );
-    for (session_id, builder, activity) in
-        nameable.take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
+    for (session_id, builder, activity) in nameable
+        .by_ref()
+        .take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
     {
         let mut session_builder = builder.clone();
         session_builder.latest_session_id = Some(session_id);
@@ -284,10 +285,16 @@ pub(in crate::agent_status) fn claude_desktop_scan_from_root(
         }
     }
 
+    note_copied_sessions_left_out(nameable.count());
     ClaudeDesktopScan {
         observations,
         pairs: claude_desktop_qualified_pairs(pair_builders),
     }
+}
+
+/// Every reading of a copied session names its account.
+fn note_copied_sessions_left_out(count: usize) {
+    crate::agent_status::collect::note_plan_readings_left_out(count, count);
 }
 
 /// Returns only duplicated Desktop session IDs. A session is attributed when
@@ -693,21 +700,26 @@ pub(in crate::agent_status) fn claude_desktop_qualified_pairs(
         })
         .collect::<Vec<_>>();
     owned_duplicates.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+    // The newest session of a pair already has its reading.
+    owned_duplicates.retain(|(session_id, index, _)| {
+        pairs[*index].observation.source_session_id.as_deref() != Some(session_id.as_str())
+    });
+    note_copied_sessions_left_out(
+        owned_duplicates
+            .len()
+            .saturating_sub(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX),
+    );
     let duplicate_sessions = owned_duplicates
         .into_iter()
-        .filter_map(|(session_id, index, activity)| {
-            let pair: &ClaudeDesktopPairObservation = &pairs[index];
-            if pair.observation.source_session_id.as_deref() == Some(session_id.as_str()) {
-                return None;
-            }
-            let mut duplicate = pair.clone();
+        .take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
+        .map(|(session_id, index, activity)| {
+            let mut duplicate: ClaudeDesktopPairObservation = pairs[index].clone();
             duplicate.observation.source_session_id = Some(session_id);
             duplicate.observation.observed_at = u64::try_from(activity)
                 .ok()
                 .and_then(rfc3339_from_unix_seconds);
-            Some(duplicate)
+            duplicate
         })
-        .take(CLAUDE_DESKTOP_DUPLICATE_SESSION_OBSERVATION_MAX)
         .collect();
     ClaudeDesktopPairs {
         pairs,
