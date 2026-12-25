@@ -505,6 +505,7 @@ use codex::bindings::session_launch_codex_candidate;
 pub(crate) use codex::bindings::CodexSetupRead;
 pub(crate) use codex::bindings::CodexSlotSetupCollectionError;
 pub(crate) use codex::bindings::DailyReferenceHome;
+pub(crate) use codex::child::CodexChild;
 use codex::collect::append_codex_credential_read_failed_diagnostic;
 #[cfg(test)]
 use codex::collect::append_configured_codex_unavailable_snapshots;

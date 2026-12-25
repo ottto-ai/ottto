@@ -58,6 +58,7 @@ pub(crate) mod provider_calls;
 pub mod provider_daily_reference;
 pub(crate) mod quota_credit_model;
 mod relay_auth;
+mod retired_state;
 mod retry_tls;
 mod scan_clock;
 pub mod session_attribution;

@@ -8922,7 +8922,7 @@ fn assert_daily_reference_status_keeps_binding(
     accounts: &FileAccountStore,
     devices: &FileDeviceStore,
     grants: &crate::provider_daily_reference::GrantStore,
-    token_uses: &crate::cloud_sessions::CloudSessionControlTokenUseStore,
+    token_uses: &crate::provider_daily_reference::token_uses::CloudSessionControlTokenUseStore,
     device_id: &str,
 ) {
     struct ResetStatusHook;
@@ -9025,7 +9025,10 @@ fn provider_daily_reference_control_composes_prepare_bind_revoke_and_confirm() {
     let devices = FileDeviceStore::new(root.join("device.json"));
     let grants = crate::provider_daily_reference::GrantStore::new(root.join("grant.json"));
     let token_path = root.join("control-token-uses.json");
-    let token_uses = crate::cloud_sessions::CloudSessionControlTokenUseStore::new(&token_path);
+    let token_uses =
+        crate::provider_daily_reference::token_uses::CloudSessionControlTokenUseStore::new(
+            &token_path,
+        );
     accounts.save(&connected_account()).unwrap();
     let device_id = "00000000-0000-4000-8000-000000000001";
     devices
@@ -9362,9 +9365,10 @@ fn provider_daily_reference_control_refuses_to_create_consent_without_authority(
     let accounts = FileAccountStore::new(root.join("account.json"));
     let devices = FileDeviceStore::new(root.join("device.json"));
     let grants = crate::provider_daily_reference::GrantStore::new(root.join("grant.json"));
-    let token_uses = crate::cloud_sessions::CloudSessionControlTokenUseStore::new(
-        root.join("control-token-uses.json"),
-    );
+    let token_uses =
+        crate::provider_daily_reference::token_uses::CloudSessionControlTokenUseStore::new(
+            root.join("control-token-uses.json"),
+        );
     accounts.save(&connected_account()).unwrap();
     let device_id = "00000000-0000-4000-8000-000000000001";
     devices

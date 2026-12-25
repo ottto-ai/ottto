@@ -1,5 +1,7 @@
 use super::*;
 use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::Path;
 
 mod relay;
 
@@ -2930,51 +2932,6 @@ fn cursor_contract_separates_official_terminal_pagination_and_ambiguity() {
     .is_ok());
 }
 
-#[test]
-fn control_token_ledger_is_atomic_bounded_and_replay_safe_across_restart() {
-    let root = temp_dir("control-token-ledger");
-    let path = root.join("control-token-uses.json");
-    let now = 1_800_000_000;
-    let token_id = "apps-control-private-jti";
-    let store = Arc::new(CloudSessionControlTokenUseStore::new(&path));
-    let barrier = Arc::new(std::sync::Barrier::new(3));
-    let attempts = (0..2)
-        .map(|_| {
-            let store = Arc::clone(&store);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                store.consume(token_id, now + 120, now)
-            })
-        })
-        .collect::<Vec<_>>();
-    barrier.wait();
-    let results = attempts
-        .into_iter()
-        .map(|attempt| attempt.join().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-
-    let restarted = CloudSessionControlTokenUseStore::new(&path);
-    assert!(restarted.consume(token_id, now + 120, now).is_err());
-    assert!(!fs::read_to_string(&path).unwrap().contains(token_id));
-    for index in 0..(MAX_CONTROL_TOKEN_USES - 1) {
-        restarted
-            .consume(&format!("token-{index}"), now + 121 + index as u64, now)
-            .unwrap();
-    }
-    let ledger: CloudSessionControlTokenUseLedger =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(ledger.entries.len(), MAX_CONTROL_TOKEN_USES);
-    assert!(restarted.consume("over-cap", now + 240, now).is_err());
-    restarted
-        .consume("post-expiry", now + 500, now + 400)
-        .unwrap();
-    let pruned: CloudSessionControlTokenUseLedger =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(pruned.entries.len(), 1);
-}
-
 // ---------------------------------------------------------------------------
 // Runtime composition and relay.
 
@@ -3120,40 +3077,5 @@ fn runtime_rejects_untrusted_destination_and_mismatched_connection() {
         load_cloud_session_runtime_binding(&accounts, &devices, &connections)
             .unwrap()
             .is_none()
-    );
-}
-
-/// [behaviour] Startup removes the retired per-Mac consent files and nothing
-/// else; a missing file is fine.
-#[test]
-fn startup_removes_only_the_retired_consent_files() {
-    let root = temp_dir("retired-consent-files");
-    let directory = root.join("cloud_sessions");
-    fs::create_dir_all(&directory).unwrap();
-    for name in RETIRED_STATE_FILES {
-        fs::write(directory.join(name), b"{}").unwrap();
-    }
-    fs::write(directory.join("unrelated.json"), b"{}").unwrap();
-    let daily_reference = root.join("codex-daily-aggregates");
-    fs::create_dir_all(&daily_reference).unwrap();
-    fs::write(daily_reference.join("control-token-uses.json"), b"{}").unwrap();
-
-    remove_retired_consent_state(&root);
-    for name in RETIRED_STATE_FILES {
-        assert!(!directory.join(name).exists(), "{name}");
-    }
-    assert!(directory.join("unrelated.json").exists());
-    assert!(daily_reference.join("control-token-uses.json").exists());
-    remove_retired_consent_state(&root);
-    remove_retired_consent_state(&root.join("absent"));
-    assert_eq!(
-        RETIRED_STATE_FILES,
-        [
-            "grant.json",
-            "grant.lock",
-            "control-token-uses.json",
-            "control-token-uses.lock",
-            "checkpoint.json"
-        ]
     );
 }

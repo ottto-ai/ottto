@@ -17,9 +17,10 @@
 //! [`schedule`]; the ACK cache lives in the upload-history SQLite file, keyed
 //! by a local digest of each task id.
 
+use crate::agent_status::CodexChild;
 use crate::hex::{encode as hex, is_uuid};
 use crate::local_resource_diagnostics::StageWindow;
-use crate::locked_state_dir::FileLock;
+use crate::retired_state::remove_retired_consent_state;
 use crate::snapshot_client::ActivityHintResponse;
 use crate::snapshot_sync::snapshot_source_on;
 use crate::snapshots::state_v2::upload_history::{CloudAck, CloudAckWrite};
@@ -31,16 +32,14 @@ use ottto_core::{
     FileDeviceStore, LocalDeviceBinding,
 };
 use ottto_protocol::LocalAccountState;
-use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -59,8 +58,6 @@ pub use wire::{
 };
 use wire::{Settled, CHANGES_SCHEMA_VERSION, CHANGES_SOURCE, MAX_LABEL_CHARS};
 
-const CONTROL_TOKEN_LEDGER_SCHEMA_VERSION: &str = "cloud_session_control_token_uses.v1";
-const MAX_CONTROL_TOKEN_USES: usize = 64;
 const PAGE_LIMIT: usize = 20;
 /// Command-safety bound for one CLI page's stdout, not an inventory ceiling;
 /// a page that reaches it fails visibly instead of dropping its suffix.
@@ -82,120 +79,7 @@ const DEFAULT_API_BASE_URL: &str = "https://api.ottto.net";
 const LEGACY_API_BASE_URL: &str = "https://ottto.net/backend";
 /// The task-list contract this build speaks; the hint must name exactly it.
 const CODEX_CLOUD_TASKS_CONTRACT: &str = CHANGES_SCHEMA_VERSION;
-/// The retired per-Mac grant (which held the old per-Mac task key), its
-/// replay ledger and the pre-cache checkpoint. Removed once at startup.
-const RETIRED_STATE_FILES: [&str; 5] = [
-    "grant.json",
-    "grant.lock",
-    "control-token-uses.json",
-    "control-token-uses.lock",
-    "checkpoint.json",
-];
-
 static COLLECTOR_SUPERVISOR_STARTED: AtomicBool = AtomicBool::new(false);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CloudSessionControlTokenUseLedger {
-    schema_version: String,
-    entries: Vec<CloudSessionControlTokenUse>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CloudSessionControlTokenUse {
-    token_digest: String,
-    expires_at_unix: u64,
-}
-
-/// Owner-only, bounded replay ledger for device-bound one-time action tokens.
-/// Only SHA-256(jti) and expiry are persisted; the signed token and raw jti are
-/// never written to disk.
-#[derive(Debug, Clone)]
-pub struct CloudSessionControlTokenUseStore {
-    path: PathBuf,
-}
-
-impl CloudSessionControlTokenUseStore {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    pub fn consume(&self, token_id: &str, expires_at_unix: u64, now_unix: u64) -> Result<()> {
-        let token_id = token_id.trim();
-        if token_id.is_empty()
-            || token_id.len() > 128
-            || expires_at_unix <= now_unix
-            || expires_at_unix > now_unix.saturating_add(300)
-        {
-            return Err(anyhow!("cloud-session control token lifetime is invalid"));
-        }
-        let _lock = self.lock()?;
-        let mut ledger = if self.path.exists() {
-            serde_json::from_slice::<CloudSessionControlTokenUseLedger>(
-                &fs::read(&self.path).context("read cloud-session control token ledger")?,
-            )
-            .context("decode cloud-session control token ledger")?
-        } else {
-            CloudSessionControlTokenUseLedger {
-                schema_version: CONTROL_TOKEN_LEDGER_SCHEMA_VERSION.to_string(),
-                entries: Vec::new(),
-            }
-        };
-        if ledger.schema_version != CONTROL_TOKEN_LEDGER_SCHEMA_VERSION {
-            return Err(anyhow!("unsupported cloud-session control token ledger"));
-        }
-        ledger
-            .entries
-            .retain(|entry| entry.expires_at_unix > now_unix);
-        let token_digest = hex(&Sha256::digest(token_id.as_bytes()));
-        if ledger
-            .entries
-            .iter()
-            .any(|entry| entry.token_digest == token_digest)
-        {
-            return Err(anyhow!("cloud-session control token was already used"));
-        }
-        // Never evict an unexpired digest to make room: that would make its
-        // still-valid action token replayable. A full five-minute window fails
-        // closed until expiry pruning creates capacity.
-        if ledger.entries.len() >= MAX_CONTROL_TOKEN_USES {
-            return Err(anyhow!(
-                "cloud-session control token replay ledger is at capacity"
-            ));
-        }
-        ledger.entries.push(CloudSessionControlTokenUse {
-            token_digest,
-            expires_at_unix,
-        });
-        ledger.entries.sort_by_key(|entry| entry.expires_at_unix);
-        atomic_json_write(&self.path, &ledger)
-    }
-
-    fn lock(&self) -> Result<FileLock> {
-        lock_state_file(&self.path, "control token ledger")
-    }
-}
-
-/// Waits for an exclusive flock on `<state_path>.lock` (0600) in an owner-only
-/// (0700) directory.
-pub(crate) fn lock_state_file(state_path: &Path, label: &str) -> Result<FileLock> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let parent = state_path
-        .parent()
-        .ok_or_else(|| anyhow!("cloud-session {label} path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    let path = state_path.with_extension("lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("open cloud-session {label} lock"))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    FileLock::exclusive(file).map_err(|_| anyhow!("lock cloud-session {label}"))
-}
 
 /// Process-local collector state shared with local control: the provider and
 /// relay I/O fence, and the support directory whose upload-history file holds
@@ -597,58 +481,6 @@ impl CloudSessionTransport for RelayCloudSessionTransport {
 
 pub struct CodexCloudCliRunner<'a> {
     pub source_on: &'a dyn Fn() -> bool,
-}
-
-/// One Codex CLI child (`codex cloud list`, the limits probe's `codex
-/// app-server`), started by `Command::process_group(0)` as the leader of its
-/// own group, owned until it is stopped and reaped.
-#[cfg(unix)]
-pub(crate) struct CodexChild {
-    child: Option<crate::local_resource_diagnostics::cli_children::MeasuredChild>,
-}
-
-#[cfg(unix)]
-impl CodexChild {
-    pub(crate) fn new(
-        child: crate::local_resource_diagnostics::cli_children::MeasuredChild,
-    ) -> Self {
-        Self { child: Some(child) }
-    }
-
-    /// The child's stdin and stdout pipes.
-    pub(crate) fn take_pipes(&mut self) -> (Option<ChildStdin>, Option<ChildStdout>) {
-        let child = self.child.as_mut().expect("owned codex child");
-        (child.stdin.take(), child.stdout.take())
-    }
-
-    pub(crate) fn exited(&self) -> std::io::Result<bool> {
-        let child = self.child.as_ref().expect("owned codex child");
-        crate::process_guard::exited(child).or_else(|error| {
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                Ok(false)
-            } else {
-                Err(error)
-            }
-        })
-    }
-
-    /// Ends the child without cutting off a login refresh it may be making:
-    /// the caller has closed its stdin (or it had none) and its output reader.
-    pub(crate) fn stop_and_reap(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        crate::process_guard::stop_group_and_reap(
-            self.child.take().expect("owned codex child"),
-            crate::agent_status::codex_child_drain(),
-        )
-    }
-}
-
-#[cfg(unix)]
-impl Drop for CodexChild {
-    fn drop(&mut self) {
-        if self.child.is_some() {
-            let _ = self.stop_and_reap();
-        }
-    }
 }
 
 /// One provider-call log line per `codex cloud list` run that started: at
@@ -1958,57 +1790,6 @@ fn push_length_framed(bytes: &mut Vec<u8>, value: &[u8]) {
     bytes.extend_from_slice(&(value.len() as u64).to_be_bytes());
     bytes.extend_from_slice(value);
 }
-fn atomic_json_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("cloud-session state path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
-    let payload = serde_json::to_vec(value)?;
-    let mut nonce = [0_u8; 16];
-    random_fill(&mut nonce).map_err(|_| anyhow!("generate cloud-session state nonce"))?;
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow!("cloud-session state filename is invalid"))?;
-    let temporary = parent.join(format!(".{filename}.{}.tmp", hex(&nonce)));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| -> Result<()> {
-        let mut file = options
-            .open(&temporary)
-            .context("create cloud-session temporary state")?;
-        file.write_all(&payload)
-            .context("write cloud-session temporary state")?;
-        file.sync_all()
-            .context("sync cloud-session temporary state")?;
-        drop(file);
-        fs::rename(&temporary, path).context("replace cloud-session state")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .context("sync cloud-session state directory")?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudSessionCollectorStartup {
@@ -2333,23 +2114,6 @@ fn reserve_collector_supervisor(started: &AtomicBool) -> bool {
     started
         .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
         .is_ok()
-}
-
-/// The per-Mac grant, its replay ledger and the pre-cache checkpoint are no
-/// longer used. Remove them before the supervisor starts; touch nothing else
-/// (the daily reference keeps its own ledger in its own directory).
-fn remove_retired_consent_state(support_dir: &Path) {
-    let directory = support_dir.join("cloud_sessions");
-    for name in RETIRED_STATE_FILES {
-        match fs::remove_file(directory.join(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!(
-                "codex_cloud_tasks retired_state_not_removed file={name} kind={:?}",
-                error.kind()
-            ),
-        }
-    }
 }
 
 pub fn spawn_cloud_session_collector() -> Result<CloudSessionCollectorStartup> {
