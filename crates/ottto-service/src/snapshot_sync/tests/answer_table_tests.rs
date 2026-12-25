@@ -726,6 +726,20 @@ fn plain_shed() -> anyhow::Error {
     })
 }
 
+/// A shed at the honoured maximum, so a busy deadline is exactly `NOW + 1_800`.
+fn shed(status: u16, code: Option<crate::snapshot_client::UploadShedCode>) -> anyhow::Error {
+    let retry_after = Some(crate::snapshot_client::MAX_HONOURED_RETRY_AFTER);
+    anyhow::Error::new(UploadShed {
+        status,
+        retry_after,
+        code,
+    })
+}
+
+fn busy() -> anyhow::Error {
+    shed(503, Some(crate::snapshot_client::UploadShedCode::IngestBusy))
+}
+
 const UPLOAD: &str = "local snapshot upload";
 
 fn batch_http(status: u16) -> UploadFailureDiagnostics {
@@ -873,5 +887,92 @@ fn every_pass_answer_stores_its_exact_ledger_rows() {
     assert_eq!(rows.len(), 13);
     for row in &rows {
         run_pass(row);
+    }
+}
+
+/// [behaviour] Two held bodies are due and sent again. Only the backend's
+/// `ingest_busy` gives them the backend's own time, and it never shortens the
+/// wait a timeout answer has just set. Every other answer keeps 6 to 12 hours.
+/// A connection that ends without an answer sets no wait.
+#[test]
+#[serial(client_report)]
+fn only_a_busy_answer_gives_a_held_body_the_backends_time() {
+    let _clock = crate::snapshot_sync::tests::permanent_finish_pipeline_tests::prior_index_lifetime_tests::Guard::new(false, None, Some(NOW));
+    let due: Seed = |p, f| {
+        for fingerprint in f {
+            held(p, fingerprint, 1, RP, NOW);
+            p.active_quarantine_retries.insert(fingerprint.clone());
+        }
+    };
+    let long: Seed = |p, f| f.iter().for_each(|fingerprint| held_6h(p, fingerprint));
+    let paused = || {
+        Pass::Done(ResumableUploadResult::Shed {
+            retry_after: Some(crate::snapshot_client::MAX_HONOURED_RETRY_AFTER),
+        })
+    };
+    let page = || vec![vec![0, 1]];
+    let rows = [
+        PassRow::new("busy", |_, _| Err(busy()), paused()).then(page(), 0, 1, |p, f| {
+            f.iter().for_each(|fp| held(p, fp, 1, RP, NOW + 1_800))
+        }),
+        PassRow::new(
+            "504, then busy on the first half",
+            |n, _| {
+                Err(if n == 0 {
+                    anyhow::Error::new(batch_http(504))
+                } else {
+                    busy()
+                })
+            },
+            paused(),
+        )
+        .then(vec![vec![0, 1], vec![0]], 0, 2, long),
+        PassRow::new(
+            "no answer in time, then busy on the first half",
+            |n, _| {
+                let family = "transport_timeout";
+                Err(if n == 0 {
+                    anyhow::Error::new(UploadFailureDiagnostics::for_test(
+                        UPLOAD,
+                        "snapshot_batch",
+                        family,
+                        true,
+                        false,
+                    ))
+                } else {
+                    busy()
+                })
+            },
+            paused(),
+        )
+        .then(vec![vec![0, 1], vec![0]], 0, 1, |p, f| {
+            held(p, &f[0], 1, RP, NOW + 1_800);
+        }),
+        PassRow::new("503 without the code", |_, _| Err(shed(503, None)), paused())
+            .then(page(), 0, 1, long),
+        PassRow::new("408", |_, _| Err(shed(408, None)), paused()).then(page(), 0, 1, long),
+        PassRow::new("429", |_, _| Err(shed(429, None)), paused()).then(page(), 0, 1, long),
+        PassRow::new(
+            "500",
+            |_, _| Err(anyhow::Error::new(batch_http(500))),
+            Pass::Failed(Ok(batch_http(500))),
+        )
+        .then(vec![vec![0, 1]; 3], 2, 3, long),
+        PassRow {
+            items: 1,
+            ..PassRow::new(
+                "refusal",
+                |_, _| Err(validation()),
+                Pass::Done(ResumableUploadResult::Deferred {
+                    count: 1,
+                    isolated: 0,
+                    identity_503: 0,
+                }),
+            )
+        }
+        .then(vec![vec![0]], 0, 2, long),
+    ];
+    for row in rows {
+        run_pass(&PassRow { seed: due, ..row });
     }
 }

@@ -933,18 +933,30 @@ where
                 || error.downcast_ref::<SnapshotAckRejected>().is_some()
         })
     {
-        let mut retry_attempted = false;
+        let busy_until = response.as_ref().err().and_then(|error| {
+            let shed = error.downcast_ref::<UploadShed>()?;
+            (shed.code == Some(crate::snapshot_client::UploadShedCode::IngestBusy))
+                .then(|| current_unix_seconds() + shed_backoff(shed.retry_after).as_secs())
+        });
+        let mut retries = 0;
         for index in indices {
             let fp = fingerprint(&items[*index]);
             if progress.active_quarantine_retries.contains(fp)
                 && progress.quarantined_fingerprints.contains_key(fp)
             {
-                progress.pace_retry(fp);
-                retry_attempted = true;
+                progress.pace_retry(fp, busy_until);
+                retries += 1;
             }
         }
-        if retry_attempted {
+        if retries > 0 {
             persist(progress)?;
+            if busy_until.is_some() {
+                crate::local_resource_diagnostics::traversal_point(
+                    "quarantine_retry",
+                    poison_scope,
+                    &serde_json::json!({"reason": "busy_again", "count": retries}),
+                );
+            }
         }
     }
     let response = response?;
