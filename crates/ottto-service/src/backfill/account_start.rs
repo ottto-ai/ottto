@@ -45,6 +45,8 @@ impl StartAnswer {
 pub(crate) enum StartWait {
     NoAnswer,
     Unclear,
+    /// The answer names a start, and a sign-in kept it from being saved.
+    SignIn,
 }
 
 impl StartWait {
@@ -52,6 +54,7 @@ impl StartWait {
         match self {
             Self::NoAnswer => "no_answer",
             Self::Unclear => "unclear",
+            Self::SignIn => "sign_in",
         }
     }
 }
@@ -219,15 +222,31 @@ impl PassStart {
         owner: &StartOwner<'_>,
         answer: Option<&StartAnswer>,
     ) -> Self {
-        let pass = Self::read(support_dir, owner, answer);
+        let pass = Self::saved_or_waiting(support_dir, owner, answer);
         note_wait(pass.wait);
+        pass
+    }
+
+    fn saved_or_waiting(
+        support_dir: &Path,
+        owner: &StartOwner<'_>,
+        answer: Option<&StartAnswer>,
+    ) -> Self {
+        let pass = Self::read(support_dir, owner, answer);
         // A person this Mac does not know cannot own a saved start.
         if pass.wait.is_some() || owner.user.is_none() {
             return pass;
         }
         let sign_in = crate::control::try_lock_setup_run_binding();
         if sign_in.is_none() || !owner.still_here() {
-            return Self::read(support_dir, owner, None);
+            let mut pass = Self::read(support_dir, owner, None);
+            // A saved "none" is out of date once the server names a start.
+            if pass.state.backfill_cutoff_at.is_none()
+                && matches!(answer, Some(StartAnswer::From(_)))
+            {
+                pass.wait = Some(StartWait::SignIn);
+            }
+            return pass;
         }
         // The pass goes by what is there once the answer is saved: another
         // pass can have saved a start in between.

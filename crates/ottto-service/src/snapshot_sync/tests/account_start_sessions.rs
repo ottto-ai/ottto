@@ -231,16 +231,16 @@ fn no_start_sends_everything(source: SnapshotSource) {
     let (_, stored) = all_sent(&mut home, &server, &recording);
     let every = EARLIER.into_iter().chain([OWN]).map(|(id, _)| id);
     assert!(stored.keys().map(String::as_str).eq(every), "{source:?}");
+    // A new connection asks again.
+    connect(&home, "full", None);
+    assert!(!prepares(&mut home), "{source:?}");
+    answer(&server, json!("none"), Value::Null);
+    assert!(prepares(&mut home), "{source:?}");
     answer(&server, json!("from"), json!(START));
     assert!(prepares(&mut home), "{source:?}");
     let saved = crate::backfill::load_backfill_state(&home.support);
     assert_eq!(saved.backfill_cutoff_at.as_deref(), Some(START));
     assert_eq!(saved.backfill_cutoff_user_id.as_deref(), Some(USER));
-    // A new connection asks again; the start stays with the person.
-    let _ = std::fs::remove_file(crate::backfill::backfill_state_path(&home.support));
-    connect(&home, "full", None);
-    answer(&server, Value::Null, Value::Null);
-    assert!(!prepares(&mut home), "{source:?}");
 }
 
 /// The account file names nobody and the server knows no start: the saved
@@ -293,6 +293,18 @@ fn a_start_is_saved_only_for_the_sign_in_that_asked() {
     assert_eq!(saved_after(Some(USER), &other), None);
     let sign_in = crate::control::lock_setup_run_binding();
     assert_eq!(saved_after(Some(USER), &home.device), None);
+    drop(sign_in);
+    // Nor does a "none" saved earlier count against a start that has to wait.
+    let owner = StartOwner {
+        user: Some(USER),
+        device: &home.device,
+        destination_namespace: "synthetic-namespace",
+    };
+    let told = |answer| PassStart::save(&home.support, &owner, Some(&answer)).wait;
+    assert_eq!(told(StartAnswer::None), None);
+    let sign_in = crate::control::lock_setup_run_binding();
+    assert_eq!(told(StartAnswer::None), None);
+    assert!(told(StartAnswer::From(START.into())).is_some());
     drop(sign_in);
     assert_eq!(
         saved_after(Some(USER), &home.device).as_deref(),
