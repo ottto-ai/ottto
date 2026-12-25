@@ -5,6 +5,7 @@ mod busy_server;
 mod files_table;
 mod forked_agents;
 mod marker;
+mod returned_files;
 
 #[derive(Default)]
 pub(super) struct Flip {
