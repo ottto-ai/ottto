@@ -487,10 +487,9 @@ confirmed settings. Before uploading these counts, Ottto checks the settings aga
 If that check fails, it sends none of them in that pass.
 When you first connect, Ottto also counts each imported session file once from its start, so session days include history from the import window (the server keeps 14 days).
 When a later pass retries an upload, the daemon rebuilds it from saved
-counts using the latest settings. Logging out, also with
-`--forget-installation`, switching accounts or disconnecting this Mac in Ottto
-keeps the account's pending counts on the Mac. Counts from the last 14 days can
-be sent if the same account connects this Mac again. An upload already approved can
+counts using the latest settings. Logging out or disconnecting this Mac keeps
+counts that were not sent yet on the Mac. They can be sent only if the same
+account connects this Mac again. An upload already approved can
 still go out after logout or an account switch if the upload lock fails or
 takes longer than 31 seconds.
 
