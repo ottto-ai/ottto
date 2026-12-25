@@ -256,47 +256,48 @@ fn a_later_first_day_hides_a_record_with_an_older_name() {
     }
 }
 
+/// The new count begins at the end of what the file holds then. The setting and
+/// the first day decide its names, not what the count before it hid.
 #[test]
-fn what_was_hidden_stays_hidden_in_the_same_transcript() {
-    let (mut index, mut state) = began(FirstRead::Imported);
-    request(&mut state, 10);
-    let mut state = save(&mut state, 1, 30);
-    // Hidden before the update.
-    state.counts[0].withheld = true;
-    released(&mut state.counts[0]);
-    resume(&mut index, &mut state, 2);
-    read(
-        Source::Claude,
-        &mut state,
-        &[("new_tool", Some(NOON + HOUR))],
-    );
-    let mut state = save(&mut state, 2, 60);
-    assert!(state.counts[0].withheld && !counts(&state).contains("new_tool"));
-    index
-        .begin_counts(&mut state, Mode::Full, 0, 0, None, 3, 103)
-        .unwrap();
-    assert_eq!(state.counts.len(), 2);
-    assert!(state.counts[1].withheld);
-}
-
-/// Older senders marked only the receipt. The whole file is read again before
-/// the record itself is hidden.
-#[test]
-fn a_mark_from_a_receipt_reaches_a_new_record_of_the_same_read() {
-    let (mut index, mut state) = began(FirstRead::Imported);
-    request(&mut state, 10);
-    let mut state = save(&mut state, 1, 30);
-    let receipt = Receipt {
-        withheld: true,
-        ..Default::default()
+fn a_file_counted_anew_goes_by_the_present_setting_and_first_day() {
+    let later = Hint {
+        destination: "b".into(),
+        ..from(day(11))
     };
-    let key = format!("a/{}/10", state.counts[0].generation);
-    state.counts[0].inherit_mask(&BTreeMap::from([(key, receipt)]));
-    index
-        .begin_counts(&mut state, Mode::Full, 0, 0, None, 2, 102)
-        .unwrap();
-    assert_eq!(state.counts.len(), 2);
-    assert!(state.counts.iter().all(|record| record.withheld));
+    let next_day = 11 * DAY * 1_000_000;
+    for (now, names) in [
+        (hint("a", 12), [true, true]),
+        (off(), [false, false]),
+        (later, [false, true]),
+    ] {
+        let (mut index, mut state) = began(FirstRead::Imported);
+        request(&mut state, 10);
+        let mut state = save(&mut state, 1, 30);
+        with_tool(&mut state.counts[0]);
+        state.counts[0].withheld = true;
+        index.gate.observe(now, NOON + HOUR);
+        index
+            .begin_counts(&mut state, Mode::Full, 0, 60, None, 2, 102)
+            .unwrap();
+        assert_eq!((state.counts.len(), state.counts[1].start), (2, 60));
+        resume(&mut index, &mut state, 3);
+        with_sink(|out| out.compacted(&mut state, false, None, None));
+        read(
+            Source::Claude,
+            &mut state,
+            &[
+                ("first_tool", Some(NOON + 2 * HOUR)),
+                ("next_tool", Some(next_day)),
+            ],
+        );
+        let state = save(&mut state, 3, 90);
+        let saved = serde_json::to_string(&state.counts[1]).unwrap();
+        assert!(!state.counts[1].units.is_empty() && !saved.contains("private_tool"));
+        assert_eq!(
+            ["first_tool", "next_tool"].map(|n| saved.contains(n)),
+            names
+        );
+    }
 }
 
 #[test]
