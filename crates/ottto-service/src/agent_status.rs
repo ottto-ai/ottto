@@ -66,6 +66,7 @@ fn write_owner_only_file_atomic_if_changed(path: &Path, bytes: &[u8]) -> std::io
     )
 }
 
+mod account_reads;
 mod claude;
 mod codex;
 mod collect;
@@ -73,6 +74,12 @@ mod pi;
 mod redaction;
 mod selection;
 mod types;
+pub(crate) use account_reads::{
+    account_read_held, account_read_held_in, account_reads_connection_changed, account_reads_off,
+    account_reads_report, account_reads_unanswered, asks_provider_for_limits,
+    collection_without_withheld_limits, note_account_reads_answer, withheld_limits_filter,
+    without_withheld_codex_limits, AccountRead,
+};
 #[cfg(test)]
 use claude::collect::apply_claude_statusline_context_provenance;
 use claude::collect::apply_claude_token_owner;
@@ -191,6 +198,7 @@ use claude::oauth_cache::fresh_quota_windows;
 pub(crate) use claude::oauth_cache::ottto_user_agent;
 use claude::oauth_cache::read_claude_oauth_usage_cache;
 use claude::oauth_cache::write_claude_oauth_usage_cache;
+use claude::oauth_schedule::claude_account_read;
 use claude::oauth_schedule::claude_background_read_withheld;
 #[cfg(test)]
 use claude::oauth_schedule::claude_explicit_refresh_attempts;
@@ -216,6 +224,7 @@ use claude::oauth_schedule::claude_transient_failures;
 use claude::oauth_schedule::note_claude_explicit_refresh_attempt;
 pub(crate) use claude::oauth_schedule::request_claude_explicit_refresh;
 use claude::oauth_schedule::set_claude_binding_time;
+use claude::oauth_schedule::undo_claude_explicit_refresh_attempt;
 pub(crate) use claude::oauth_schedule::with_claude_pass;
 #[cfg(test)]
 use claude::oauth_schedule::ClaudeBindingTime;
@@ -316,6 +325,7 @@ use claude::slot_state::bounded_claude_collection_timestamp;
 use claude::slot_state::claude_anchor_target_id;
 #[cfg(test)]
 use claude::slot_state::claude_slot_collection_state_path;
+pub(crate) use claude::slot_state::claude_slot_observed_at;
 #[cfg(test)]
 use claude::slot_state::derive_claude_account_anchor_coverage;
 use claude::slot_state::derive_unresolved_claude_accounts;
@@ -411,6 +421,7 @@ use claude::statusline::prefer_newer_exact_claude_statusline_windows;
 use claude::statusline::ClaudeStatusLineQuota;
 #[cfg(test)]
 use claude::statusline::ClaudeStatusLineUnattributable;
+use claude::upkeep::account_reads_off_status;
 use claude::upkeep::append_claude_upkeep_result_receipt;
 use claude::upkeep::apply_claude_upkeep_observation;
 use claude::upkeep::apply_credential_metadata;
@@ -418,6 +429,8 @@ use claude::upkeep::blocked_claude_upkeep_status;
 use claude::upkeep::capacity_exceeded_status;
 #[cfg(test)]
 use claude::upkeep::claude_default_slot_collection_status;
+use claude::upkeep::claude_limits_withheld;
+pub(crate) use claude::upkeep::claude_login_checked_without_limits;
 use claude::upkeep::claude_relogin_warning;
 use claude::upkeep::collection_in_progress_status;
 use claude::upkeep::collection_paused_status;
@@ -462,6 +475,7 @@ use codex::app_server::CodexAppServerObservation;
 use codex::app_server::CodexAppServerTestTimeouts;
 pub(crate) use codex::app_server::CODEX_CHILD_DRAIN;
 use codex::app_server::CODEX_CLI_NOT_FOUND_FOR_PROBE;
+use codex::app_server::CODEX_READ_HELD;
 pub(crate) use codex::bindings::annotate_codex_accounts_status;
 use codex::bindings::apply_codex_candidate_statuses;
 use codex::bindings::canonicalize_codex_candidates;

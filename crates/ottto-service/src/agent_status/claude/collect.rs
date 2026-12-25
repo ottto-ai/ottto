@@ -2,6 +2,10 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::{
+    account_read_held, account_reads_off, mark_account_reads_off, marked_account_reads_off,
+    AccountRead,
+};
 use crate::agent_status::append_claude_desktop_plan_observations;
 use crate::agent_status::append_current_plan_observation;
 use crate::agent_status::base_snapshot;
@@ -94,6 +98,7 @@ use crate::agent_status::CLAUDE_DEFAULT_HOME_SPLIT_LOGIN_CODE;
 use crate::agent_status::CLAUDE_RELOGIN_APPROACHING_CODE;
 use crate::agent_status::CLAUDE_SETTINGS_FAILURE_BOUND;
 use crate::agent_status::COMMAND_TIMEOUT;
+use crate::snapshots::SnapshotSource;
 
 /// macOS enterprise/MDM policy settings for Claude Code. Highest precedence in
 /// Claude Code's own chain and not overridable by a developer, so it is applied
@@ -535,6 +540,10 @@ pub(crate) fn claude_refresher_skip_reason(
     live: &ClaudeLiveLogin,
     now: OffsetDateTime,
 ) -> Option<&'static str> {
+    // The renewal asks Claude Code for the account's usage, always unasked.
+    if account_read_held(SnapshotSource::ClaudeCode, AccountRead::Automatic).is_some() {
+        return Some("account_reads_held");
+    }
     if !live
         .metadata
         .as_ref()
@@ -1115,6 +1124,12 @@ pub(in crate::agent_status) fn collect_claude_status(
     // serving quota. These diagnostics are the alert channel for the circuit
     // breaker: they travel to the backend with the agent-status upload.
     snapshot.diagnostics.extend(oauth_outcome.diagnostics);
+    // With no provider limits in hand, whatever follows is the status line's.
+    if !matches!(&oauth_outcome.result, Ok(usage) if !usage.windows.is_empty())
+        && account_reads_off()
+    {
+        mark_account_reads_off(&mut snapshot);
+    }
     let mut full_oauth_quota_collected = false;
     let mut account_weekly_not_offered = false;
     let mut account_session_not_offered = false;
@@ -1156,7 +1171,9 @@ pub(in crate::agent_status) fn collect_claude_status(
             apply_statusline_quota(&mut snapshot, &mut quota_capability);
         }
         Err(_message) => {
-            if !apply_statusline_quota(&mut snapshot, &mut quota_capability) {
+            if !apply_statusline_quota(&mut snapshot, &mut quota_capability)
+                && !marked_account_reads_off(&snapshot)
+            {
                 snapshot.diagnostics.push(AgentStatusDiagnostic::source(
                     "claude_oauth_usage_unavailable",
                     AgentDiagnosticSeverity::Warning,

@@ -359,8 +359,10 @@ fn split_payload() -> Value {
     json!({"results": days})
 }
 
-/// [regress] A pause before admission, during the provider read or after
-/// one batch stops the whole tick without clearing consent or earning proof.
+/// [regress] A pause before admission, while the attempt is saved, during the
+/// provider read, while a batch waits for its token or after one batch stops
+/// the whole tick without clearing consent or earning proof. An attempt held
+/// before its request is put back, also a login's first one.
 #[test]
 #[serial_test::serial]
 fn pause_stops_due_logins_until_resume() {
@@ -400,9 +402,17 @@ fn pause_stops_due_logins_until_resume() {
                 machine_id: None,
                 sources: vec![SOURCE.into()],
             };
-            snapshot_source_on(&device, self.root, Codex)
+            let on = snapshot_source_on(&device, self.root, Codex);
+            if self.pause_at.get() == Some("save") {
+                disable_snapshot_source(self.root, Codex).unwrap();
+            }
+            on
         }
         fn send_batch(&self, batch: &Value) -> Result<Value, UploadError> {
+            if self.pause_at.get() == Some("token") {
+                disable_snapshot_source(self.root, Codex).unwrap();
+                return Err(UploadError::Unavailable("source paused".into()));
+            }
             let ack = self.transport.send_batch(batch)?;
             if self.pause_at.get() == Some("batch") {
                 disable_snapshot_source(self.root, Codex).unwrap();
@@ -411,7 +421,14 @@ fn pause_stops_due_logins_until_resume() {
         }
     }
 
-    for (pause, reads, sends) in [("admission", 0, 0), ("read", 1, 0), ("batch", 1, 1)] {
+    for (pause, reads, sends, read_before) in [
+        ("admission", 0, 0, true),
+        ("save", 0, 0, true),
+        ("save", 0, 0, false),
+        ("read", 1, 0, true),
+        ("token", 1, 0, true),
+        ("batch", 1, 1, true),
+    ] {
         let collector = collector("pause-logins");
         enabled(&collector);
         let root = collector.sentinel.parent().unwrap();
@@ -430,6 +447,13 @@ fn pause_stops_due_logins_until_resume() {
         let ids = &before.discovery.as_ref().unwrap().accounts;
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().all(|id| before.entries[id].proof.is_some()));
+        let mut before = before.clone();
+        if !read_before {
+            for id in ids {
+                collector.state.restore(id, &Default::default()).unwrap();
+            }
+            before.entries.clear();
+        }
         if pause == "admission" {
             disable_snapshot_source(root, Codex).unwrap();
         }

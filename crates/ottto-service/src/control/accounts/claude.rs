@@ -1088,6 +1088,7 @@ where
         .slot_id
         .as_deref()
         .ok_or(LocalApiError::StatePoisoned)?;
+    let kept = crate::agent_status::claude_slot_observed_at(slot_id);
     let direct_slot_status = collector(slot_id, captured_at, expires_at);
     crate::agent_status::persist_one_claude_slot_collection_state(slot_id, &direct_slot_status)
         .or_state_poisoned()?;
@@ -1131,7 +1132,16 @@ where
         && direct_slot_status.last_full_quota_read_at.is_some()
         && direct_slot_status.has_account_windows
         && direct_slot_status.has_scoped_limits;
-    let result = if full_read {
+    // While account reads are off no limits can follow: the proven login
+    // completes the connection.
+    let identity_only = kept.is_ok_and(|kept| {
+        crate::agent_status::claude_login_checked_without_limits(
+            &direct_slot_status,
+            kept.as_deref(),
+        )
+    }) && observed_account_hash.is_some()
+        && observed_organization_hash.is_some();
+    let result = if full_read || identity_only {
         let (Some(account_hash), Some(organization_hash)) =
             (observed_account_hash, observed_organization_hash)
         else {
@@ -1146,7 +1156,11 @@ where
                 ClaudeAccountSetupOperationState::Reading,
                 Some(account_hash),
                 Some(organization_hash),
-                Some("Identity matched. Reading full Claude quota for this exact account."),
+                Some(if full_read {
+                    "Identity matched. Reading full Claude quota for this exact account."
+                } else {
+                    "Identity matched."
+                }),
             )
             .map_err(claude_config_slot_settings_error)?;
         store.transition_setup_operation_with_binding(
@@ -1157,7 +1171,11 @@ where
             ClaudeAccountSetupOperationState::Complete,
             Some(account_hash),
             Some(organization_hash),
-            Some("Claude account identity and full quota read are complete."),
+            Some(if full_read {
+                "Claude account identity and full quota read are complete."
+            } else {
+                "Claude account identity is complete; Ottto does not read its limits."
+            }),
         )
     } else if let (Some(account_hash), Some(organization_hash)) =
         (observed_account_hash, observed_organization_hash)

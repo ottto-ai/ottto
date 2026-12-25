@@ -2,6 +2,9 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::{
+    marked_account_reads_off, ACCOUNT_READS_OFF_CODE, ACCOUNT_READS_OFF_MESSAGE,
+};
 use crate::agent_status::apply_codex_dead_login;
 use crate::agent_status::base_snapshot;
 use crate::agent_status::chatgpt_subscription_product;
@@ -28,6 +31,7 @@ use crate::agent_status::session_launch_codex_identity;
 use crate::agent_status::thread;
 #[cfg(test)]
 use crate::agent_status::unsupported_account;
+use crate::agent_status::without_withheld_codex_limits;
 use crate::agent_status::AgentDiagnosticSeverity;
 use crate::agent_status::AgentLoginState;
 use crate::agent_status::AgentQuotaWindowFreshness;
@@ -165,7 +169,7 @@ pub(crate) fn annotate_codex_accounts_status(
     canonicalize_codex_candidates(&mut candidates);
     apply_codex_candidate_statuses(&mut status, &candidates);
     status.target_coverage = derive_codex_account_target_coverage(&status, &candidates);
-    status
+    without_withheld_codex_limits(status)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +197,7 @@ pub(crate) enum CodexSetupRead<'a> {
         explicit: bool,
     },
     /// A validation step. It moves the setup out of waiting, so it reads now.
-    Validation,
+    Validation { operation_id: &'a str },
 }
 
 pub(crate) fn collect_registered_codex_slot_for_setup(
@@ -214,7 +218,7 @@ pub(crate) fn collect_registered_codex_slot_for_setup(
             operation_id,
             explicit,
         } => codex_setup_gate::read_waiting_setup_home(&home, operation_id, explicit, || {
-            let result = read_registered_codex_home_for_setup(&home);
+            let result = read_registered_codex_home_for_setup(&home, operation_id, slot_id);
             let succeeded = result.is_ok();
             (result, succeeded)
         })
@@ -223,12 +227,16 @@ pub(crate) fn collect_registered_codex_slot_for_setup(
                 deferred.message(),
             ))
         }),
-        CodexSetupRead::Validation => read_registered_codex_home_for_setup(&home),
+        CodexSetupRead::Validation { operation_id } => {
+            read_registered_codex_home_for_setup(&home, operation_id, slot_id)
+        }
     }
 }
 
-pub(in crate::agent_status) fn read_registered_codex_home_for_setup(
+fn read_registered_codex_home_for_setup(
     home: &Path,
+    operation_id: &str,
+    slot_id: &str,
 ) -> Result<(CodexStrongIdentity, CodexAccountSlotCollectionStatusV1), CodexSlotSetupCollectionError>
 {
     let captured_at = crate::current_rfc3339_timestamp();
@@ -241,7 +249,10 @@ pub(in crate::agent_status) fn read_registered_codex_home_for_setup(
                 captured_at,
                 home,
                 CodexHomeTrust::Managed,
-                CodexQuotaRead::Provider,
+                CodexQuotaRead::SignIn {
+                    operation_id,
+                    slot_id,
+                },
             )
         });
     let identity = identity.ok_or_else(|| {
@@ -1199,6 +1210,14 @@ pub(in crate::agent_status) fn codex_collection_status_from_snapshot(
             message: "Codex did not provide a complete active user and workspace identity."
                 .to_string(),
         }],
+        CodexAccountSlotCollectionStateV1::ProviderUnavailable
+            if marked_account_reads_off(snapshot) =>
+        {
+            vec![CodexAccountSlotDiagnosticV1 {
+                code: ACCOUNT_READS_OFF_CODE.to_string(),
+                message: ACCOUNT_READS_OFF_MESSAGE.to_string(),
+            }]
+        }
         CodexAccountSlotCollectionStateV1::ProviderUnavailable => {
             vec![CodexAccountSlotDiagnosticV1 {
                 code: "codex_quota_unavailable".to_string(),

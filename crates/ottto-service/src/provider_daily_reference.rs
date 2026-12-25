@@ -83,8 +83,8 @@ pub use self::provider_read::{
 pub use self::state::{ProviderFailure, StateStore};
 pub(crate) use self::status::control_account_scope;
 pub use self::status::{
-    collector_status, control_token_use_store, status_with_live_binding, CollectorAccountStatusV1,
-    CollectorStatusV1, RuntimeState, COLLECTOR_STATUS_SCHEMA_VERSION,
+    collector_status, control_token_use_store, status_with_account_reads, status_with_live_binding,
+    CollectorAccountStatusV1, CollectorStatusV1, RuntimeState, COLLECTOR_STATUS_SCHEMA_VERSION,
 };
 pub use self::transport::{
     DailyReferenceTransport, DeferredTransport, RelayTransport, UploadError,
@@ -204,6 +204,12 @@ pub fn network_disabled() -> bool {
 // Composition and supervisor
 // ---------------------------------------------------------------------------
 
+/// Daily totals are an automatic account read, held as the limits are.
+fn account_reads_allowed(support_dir: &Path) -> bool {
+    use crate::agent_status::{account_read_held_in, AccountRead};
+    account_read_held_in(support_dir, Codex, AccountRead::Automatic).is_none()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectorStartup {
     Started,
@@ -233,7 +239,9 @@ pub fn collect_composed_once(now: OffsetDateTime) -> Cycle {
         Ok(binding) => binding,
         Err(reason) => return deferred(reason),
     };
-    if !snapshot_source_on(&binding, &default_support_dir(), Codex) {
+    if !(snapshot_source_on(&binding, &default_support_dir(), Codex)
+        && account_reads_allowed(&default_support_dir()))
+    {
         return Cycle::new(CycleOutcome::Noop);
     }
     let runtime = Runtime {
