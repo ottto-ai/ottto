@@ -991,13 +991,15 @@ pending clock bytes and errors once under `source=none`, outside product ratios.
 
 The daily totals take their names from the same settings answer
 (`upload::DailyNames`). A result names its tool and file only when the times on
-its line and on its call's line fall on the same UTC day, and an open call keeps
-its day in the checkpoint. The answer can give a first day for names. Lists by
-day then start there, a file list goes by name once every day in it may, and
-the all-time lists, which hold no days, go without names. The receipt keeps the
-day, so a later one sends a folder once more. Without an answer the daily totals
-wait, counted as `daily_waited_no_answer` in `counts` on the `session_days`
-line. Session days go on under their own check.
+its line and on its call's line fall on the same UTC day, and an open call
+keeps its day in the checkpoint. The line that named the working folder must be
+from that day too, because a path can hang on it, so its day is kept as well.
+The answer can give a first day for names. Lists by day then start there, a
+file list goes by name once every day in it may, and the all-time lists, which
+hold no days, go without names. The receipt keeps the day, so a later one sends
+a folder once more. Without an answer the daily totals wait, counted as
+`daily_waited_no_answer` in `counts` on the `session_days` line. Session days
+go on under their own check.
 
 For Codex, incoming text shares measured growth by estimated token count
 where available. The first counted group in a user or developer message

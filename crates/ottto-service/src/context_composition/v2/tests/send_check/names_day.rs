@@ -153,6 +153,173 @@ fn an_item_from_another_day_leaves_its_call_without_names() {
     }
 }
 
+/// Two calls on day 3 that name no folder. The one their file is in was named
+/// by a line of day 3, by one of day 2, or by one without a time, with the
+/// state saved in between or not.
+fn an_earlier_folder(source: Source) {
+    let file = format!("{BEFORE}/notes.md");
+    let mut same_day = None;
+    for (named, saved) in [
+        (Some(3), false),
+        (Some(3), true),
+        (Some(2), false),
+        (Some(2), true),
+        (None, false),
+    ] {
+        let env = Env::new(&format!("names-day-folder-{}", source.label()));
+        let path = transcript(&env, source, "first");
+        let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
+        let folder = |n: u32, cwd: String| match source {
+            Source::Claude => json!({"type":"user","uuid":format!("u{n}"),"sessionId":"s1",
+                "cwd":cwd,"message":{"role":"user","content":""}}),
+            Source::Codex if n == 0 => {
+                json!({"type":"session_meta","payload":{"id":"c1","cwd":cwd}})
+            }
+            Source::Codex => json!({"type":"turn_context","payload":{"cwd":cwd}}),
+        };
+        let folders = vec![
+            folder(0, env.cwd()),
+            folder(1, format!("{}/{BEFORE}", env.cwd())),
+        ];
+        write_records(&path, &dated(folders, named));
+        if saved {
+            run_pass(&env, source, named.unwrap_or(3), "device-a", &mut pass);
+        }
+        append_records(&path, &dated(calls_without_folder(source), Some(3)));
+        run_pass(&env, source, 3, "device-a", &mut pass);
+        let body = &pass.sent.last().unwrap().body;
+        let tokens = tokens(body, 3);
+        assert!(!tokens.is_empty());
+        assert_eq!(&tokens, same_day.get_or_insert(tokens.clone()));
+        for word in [AFTER, "notes.md", file.as_str()] {
+            let has = body.to_string().contains(word);
+            assert_eq!(has, named == Some(3), "{named:?} {saved} {word}: {body}");
+        }
+        env.cleanup();
+    }
+}
+
+/// An add-on call named `AFTER` and a read of `notes.md`, with their results.
+fn calls_without_folder(source: Source) -> Vec<Value> {
+    match source {
+        Source::Claude => {
+            let line = |kind: &str, id: &str, block: Value| {
+                json!({"type":kind,"uuid":format!("{kind}-{id}"),"sessionId":"s1",
+                    "message":{"id":format!("{kind}-m{id}"),"content":[block]}})
+            };
+            let call = |id: &str, name: &str, input: Value| {
+                line(
+                    "assistant",
+                    id,
+                    json!({"type":"tool_use","id":id,"name":name,"input":input}),
+                )
+            };
+            let result = |id: &str| {
+                line(
+                    "user",
+                    id,
+                    json!({"type":"tool_result","tool_use_id":id,
+                        "content":"several words of output"}),
+                )
+            };
+            vec![
+                call("t1", &format!("mcp__{AFTER}__lookup"), json!({})),
+                call("t2", "Read", json!({"file_path":"notes.md"})),
+                result("t1"),
+                result("t2"),
+            ]
+        }
+        Source::Codex => {
+            let item = |payload: Value| json!({"type":"response_item","payload":payload});
+            let call = |id: &str, name: &str, input: Value| {
+                item(json!({"type":"function_call","name":name,"call_id":id,
+                    "arguments":input.to_string()}))
+            };
+            let result = |id: &str| {
+                item(json!({"type":"function_call_output","call_id":id,
+                    "output":"several words of output"}))
+            };
+            vec![
+                call("c1", &format!("mcp__{AFTER}__lookup"), json!({})),
+                call("c2", "exec_command", json!({"cmd":"cat notes.md"})),
+                result("c1"),
+                result("c2"),
+            ]
+        }
+    }
+}
+
+#[test]
+fn a_claude_call_in_a_folder_named_on_another_day_has_no_names() {
+    an_earlier_folder(Source::Claude);
+}
+
+#[test]
+fn a_codex_call_in_a_folder_named_on_another_day_has_no_names() {
+    an_earlier_folder(Source::Codex);
+}
+
+/// Reading from the middle takes the folder of the session's first line, whose
+/// day is not known there.
+#[test]
+fn a_codex_session_read_from_the_middle_waits_for_a_folder_line() {
+    let env = Env::uninstalled("names-day-middle");
+    let path = transcript(&env, Source::Codex, "first");
+    let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
+    let meta = |kind: &str| json!({"type":kind,"payload":{"id":"c1","cwd":env.cwd()}});
+    write_records(&path, &dated(vec![meta("session_meta")], Some(2)));
+    let stats = run_pass(&env, Source::Codex, 2, "device-a", &mut pass);
+    assert_eq!(stats.install_forward_only, 1);
+    let calls = || calls_without_folder(Source::Codex);
+    append_records(&path, &dated(calls(), Some(3)));
+    run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
+    let body = &pass.sent.last().unwrap().body;
+    assert!(!tokens(body, 3).is_empty());
+    for word in [AFTER, "notes.md"] {
+        assert!(!body.to_string().contains(word), "{word}: {body}");
+    }
+    // The next turn names the folder again.
+    append_records(&path, &dated(vec![meta("turn_context")], Some(3)));
+    append_records(&path, &dated(calls(), Some(3)));
+    run_pass(&env, Source::Codex, 3, "device-a", &mut pass);
+    let body = &pass.sent.last().unwrap().body;
+    for word in [AFTER, "notes.md"] {
+        assert!(body.to_string().contains(word), "{word}: {body}");
+    }
+    env.cleanup();
+}
+
+/// A folder saved before its day was kept is from another day, and so is one
+/// kept for a reading that starts again. A build that does not know a field of
+/// the saved state reads past it.
+#[test]
+fn a_saved_folder_without_its_day_counts_as_another_day() {
+    use crate::composition_kinds::{codex_call, Author, LineCtx, Request1};
+    let ctx = LineCtx::v2(Request1::No, None, false, Author::You);
+    let state = checkpoint::ParseState {
+        cwd: Some("/work".into()),
+        cwd_day: Some(7),
+        ..Default::default()
+    };
+    let mut saved = serde_json::to_value(StoredParse::from_state(&state)).unwrap();
+    let stored = |saved: &Value| serde_json::from_value::<StoredParse>(saved.clone()).unwrap();
+    let day_of_a_call = |mut state: checkpoint::ParseState| {
+        state.open_call("c1".into(), codex_call(&ctx, None, ""), true, Some(7));
+        state.open_calls["c1"].day
+    };
+    saved["a_later_field"] = json!(1);
+    let state = stored(&saved).into_state().unwrap();
+    assert_eq!(day_of_a_call(state), Some(7));
+    assert_eq!(day_of_a_call(stored(&saved).restart_state()), None);
+    assert_eq!(
+        saved.as_object_mut().unwrap().remove("cwd_day"),
+        Some(json!(7))
+    );
+    let state = stored(&saved).into_state().unwrap();
+    assert_eq!(state.cwd.as_deref(), Some("/work"));
+    assert_eq!(day_of_a_call(state), None);
+}
+
 /// A call saved before its day was kept has none, which is never the result's
 /// day. A build that does not know a field of a saved call reads past it.
 #[test]

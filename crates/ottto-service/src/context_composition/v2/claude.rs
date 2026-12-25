@@ -523,6 +523,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
     }
     if let Some(cwd) = view.cwd.str() {
+        state.cwd_day = ts.map(|_| day);
         if state.cwd.as_deref() != Some(cwd.as_ref()) {
             state.cwd = Some(cwd.as_ref().into());
         }
