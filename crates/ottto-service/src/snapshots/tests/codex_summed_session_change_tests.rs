@@ -898,6 +898,35 @@ fn older_summed_session_that_did_not_go_on_is_not_read() {
     }
 }
 
+/// [money] A file with requests the session already has joins an earlier
+/// version's sum. The session is read once and refused: nothing is sent, the
+/// saved records stay, and the refusal is counted.
+#[test]
+fn older_session_with_a_repeated_request_is_refused_and_counted() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = Corpus::new();
+    let (paths, session, index) = settled_reverted_session(&c);
+    let index = without_sent_counts(&session, index);
+    let name = format!("rollout-2026-10-07T09-02-00-{MAIN}_{SIDE}.jsonl.zst");
+    fs::write(c.sessions.join(name), grown_archive(&paths[1])).unwrap();
+    let _later = Later::read_is_due();
+    let refused = joined_count("sum_refused");
+    let (next, scan, posts, consumed) = accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+    assert!(posts.is_empty() && consumed > 0);
+    assert!(scan.census_complete && scan.ownership_incomplete_file_count >= 3);
+    assert_eq!(joined_count("sum_refused"), refused + 1);
+    assert_eq!(
+        serde_json::to_value(&next.files).unwrap(),
+        serde_json::to_value(&index.files).unwrap()
+    );
+    assert_eq!(
+        next.accepted_snapshot_fingerprints,
+        index.accepted_snapshot_fingerprints
+    );
+}
+
 /// [money] An earlier version's sum has no counts to compare with, so the new
 /// sum of a session that went on replaces it also when it counts less. That
 /// happens once: the new sum saved its counts, so a lower one after it is held.
