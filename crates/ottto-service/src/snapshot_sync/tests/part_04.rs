@@ -674,6 +674,8 @@ fn census_status_contract_reports_first_gate_and_real_retry() {
             ),
             (Some("other"), (0, 0, false, true, 0, true, true)),
             (None, (0, 0, false, false, 1, true, false)),
+            // Another cause beside a held file still blocks while work is queued.
+            (Some("state_loader"), (0, 0, true, true, 1, true, false)),
             // A held file with work queued: no block cause for Codex only.
             (
                 (source != SnapshotSource::Codex).then_some("ownership_incomplete"),

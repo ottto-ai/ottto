@@ -807,9 +807,10 @@ pub(super) fn collector_status_request(
     if census_status_active {
         let census = status.counts.census_status;
         let pending_without_retry = census.pending_work && !census.retryable_problem;
-        // A held Codex file settles only when discovery ends, so while work is
-        // queued it is no block cause. The receipt still carries its count.
-        let held_file_blocks = !(status.source == SnapshotSource::Codex && pending_without_retry);
+        // While work is queued and nothing needs a retry, such a held file is no
+        // block cause. The receipt still carries its count.
+        let held_file_blocks =
+            !(status.source.held_files_settle_after_discovery() && pending_without_retry);
         // First failed gate wins; settled ownership does not block advancing discovery.
         block_cause = if status.counts.unreadable_path_count > 0 {
             Some(CensusBlockCause::UnreadableEvents)
