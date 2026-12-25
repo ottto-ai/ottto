@@ -894,7 +894,31 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     user_text.push(&content);
                 }
                 let slot = Slot::plain(kind, part);
-                let tokens = tokens_for_chars(user_text.chars());
+                let mut tokens = tokens_for_chars(user_text.chars());
+                // The app's reminders in front of a message are their own item.
+                let divided = part != Part::StartNotMeasured
+                    && kinds::claude_behind_reminders(&line_value).is_some();
+                if divided {
+                    let mut reminders = Joined::counting(counting);
+                    user_text = Joined::counting(counting);
+                    for text in kinds::message_texts(&line_value["message"]["content"]) {
+                        let (front, behind) = kinds::split_reminders(text);
+                        if !front.is_empty() {
+                            reminders.push(front);
+                        }
+                        if !behind.is_empty() {
+                            user_text.push(behind);
+                        }
+                    }
+                    let lengths = [reminders.chars() as u64, user_text.chars() as u64];
+                    let shares = kinds::split_tokens(tokens, &lengths);
+                    let key = Key::part(Part::Reminders.as_str());
+                    let weight = Weight::new(reminders, 0, 0, false);
+                    entered(out, state, copied, key, shares[0], weight);
+                    let slot = Slot::plain(Kind::AutomaticAdditions, Part::Reminders);
+                    out.composition(state, day, slot, shares[0], 0, None, ts_secs, copied);
+                    tokens = shares[1];
+                }
                 let weight = Weight::new(user_text, ADDED_FRAME, 0, false);
                 let linked = if window
                     && line_value["isMeta"] == true
@@ -916,6 +940,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     None => Key::part(part.as_str()),
                 };
                 if let Some(w) = out.counter(state, copied) {
+                    let part = if divided { Part::Reminders } else { part };
                     arrival(w, part, &line_value, &line_value["message"]["content"]);
                 }
                 entered(out, state, copied, key, tokens, weight);
@@ -931,15 +956,7 @@ fn arrival(w: &mut Window, part: Part, item: &Value, content: &Value) {
     match origin["kind"].as_str() {
         Some("peer") => w.arrived(WakeReason::OtherSession),
         Some("task-notification") if origin["producer"] == "session-task" => {
-            let text = content.as_str().or_else(|| {
-                content.as_array()?.iter().find_map(|block| {
-                    if block["type"] == "text" {
-                        block["text"].as_str()
-                    } else {
-                        None
-                    }
-                })
-            });
+            let text = kinds::message_texts(content).next();
             if part == Part::BackgroundReports && text.is_some_and(command_notice) {
                 w.arrived(WakeReason::BackgroundCommand);
             }

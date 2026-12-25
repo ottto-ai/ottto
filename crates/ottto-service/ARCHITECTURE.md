@@ -1088,7 +1088,10 @@ inside it and a request count), which is what dividing a start into parts
 needs.
 The rules above carry a number (`TYPE_RULES`). Raise it when numbers counted
 under both rules would be wrong together: a changed request check, type, day
-or model. A change of names only is not one; saved rows keep their names. A
+or model. A change of names only is not one; saved rows keep their names. Nor is it
+one to give part of an item a key of its own, as in the release after
+0.1.310, which took the app's reminders in front of a Claude Code message
+from the message: every total stays. The next raise covers both. A
 window open across such a change can hold a command's tokens under an old and
 a new name, order rows around a cache boundary differently, and share and
 round differently by row, until its next compaction. A raise has a price: a

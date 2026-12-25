@@ -244,3 +244,31 @@ fn new_build_reads_previous_writer_index_with_an_earlier_key() {
     );
     env.cleanup();
 }
+
+/// [behaviour] Dividing a message from the reminder in front of it moves
+/// tokens of the older estimate between kinds and keeps their sum.
+#[test]
+fn a_divided_message_keeps_the_sum_of_the_older_estimate() {
+    let dir = scratch("divided-message");
+    let day = fallback_date();
+    let tokens = |origin: &str| {
+        let mut records = claude_turn("/work/repo", day, 1);
+        records.push(
+            json!({"type":"user","uuid":"message","sessionId":"s1","cwd":"/work/repo",
+            "timestamp":ts(day, 2),"turnOrigin":origin,"message":{"content":[
+                {"type":"text","text":"<system-reminder>A notice.</system-reminder>"},
+                {"type":"text","text":"Please fix the failing test."}]}}),
+        );
+        let path = dir.join(format!("{origin}.jsonl"));
+        write_records(&path, &records);
+        let rows = whole_rows(&path);
+        let kind = |kind| rows.get(&(day_of(day), kind)).map_or(0, |row| row.1);
+        let total: u64 = rows.values().map(|row| row.1).sum();
+        (kind("your_prompts"), total)
+    };
+    let (whole, divided) = (tokens("unknown"), tokens("human"));
+    assert_eq!(whole.0, 0);
+    assert!(divided.0 > 0);
+    assert_eq!(whole.1, divided.1);
+    fs::remove_dir_all(&dir).unwrap();
+}
