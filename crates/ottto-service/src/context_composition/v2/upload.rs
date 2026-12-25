@@ -120,12 +120,15 @@ pub(super) struct UploadTarget<'a> {
     pub(super) start: Option<Day>,
 }
 
+/// Between a receipt's destination and the start it counts from.
+const FROM: &str = "|from ";
+
 impl UploadTarget<'_> {
     /// Whom a receipt is for: this destination, from its start on. Days left
     /// out under another start are not received.
     pub(super) fn receipt_key(&self) -> String {
         match self.start {
-            Some(first) => format!("{}|from {first}", self.destination),
+            Some(first) => format!("{}{FROM}{first}", self.destination),
             None => self.destination.to_string(),
         }
     }
@@ -179,7 +182,7 @@ pub(super) fn start_lost(
 ) -> bool {
     let from_a_start = |ack: &UploadAck| {
         let rest = ack.destination.strip_prefix(destination);
-        rest.is_some_and(|rest| rest.starts_with("|from "))
+        rest.is_some_and(|rest| rest.starts_with(FROM))
     };
     start.is_none() && receipt.is_some_and(from_a_start)
 }
@@ -224,6 +227,11 @@ impl UploadAck {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether a start was saved for this receipt's destination.
+    pub(super) fn names_start(&self) -> bool {
+        self.destination.contains(FROM)
     }
 
     /// `load`, with the file's stamp when the file did not change during the
@@ -1018,14 +1026,12 @@ pub(super) fn build_request(
         session_count_30d,
         // What the server may drop: age only, never a later first day.
         retention_floor: ymd(Window::ending(window.today).floor),
-        history_reset_at: if recent_only {
-            // A folder that restarted later than that covers less.
-            Some(ymd(window
-                .period_floor
-                .max(scope.history_reset_at.unwrap_or(Day::MIN))))
-        } else {
-            scope.history_reset_at.map(ymd)
-        },
+        // The lists are limited to a first day only under a start. A folder
+        // that restarted later than that covers less.
+        history_reset_at: recent_only.then(|| {
+            let restarted = scope.history_reset_at.unwrap_or(Day::MIN);
+            ymd(window.period_floor.max(restarted))
+        }),
         upload_mode: "changed_days",
     };
     (request, dropped)
