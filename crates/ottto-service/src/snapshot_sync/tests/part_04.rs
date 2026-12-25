@@ -674,6 +674,16 @@ fn census_status_contract_reports_first_gate_and_real_retry() {
             ),
             (Some("other"), (0, 0, false, true, 0, true, true)),
             (None, (0, 0, false, false, 1, true, false)),
+            // A held file while files are left to walk: only Codex walks on.
+            (
+                (source != SnapshotSource::Codex).then_some("ownership_incomplete"),
+                (0, 0, false, true, 1, true, false),
+            ),
+            // The walk is over, or needs a retry: blocked for every source.
+            (
+                Some("ownership_incomplete"),
+                (0, 0, false, true, 1, false, false),
+            ),
         ] {
             let mut counts = SyncCounts::for_policy(183);
             counts.skipped_file_count_due_to_limit = 7;
@@ -750,6 +760,8 @@ mod census_ownership_tests {
                 } else {
                     ScanIndex::default()
                 };
+                // Only Claude has these holds; Codex walks on past a held file.
+                let blocked = deferred_hold && source != SnapshotSource::Codex;
                 let mut counts = SyncCounts::for_policy(183);
                 counts.ownership_incomplete_file_count = 1;
                 counts.terminal_ownership_incomplete_file_count = 1;
@@ -766,7 +778,7 @@ mod census_ownership_tests {
                 );
                 assert_eq!(
                     receipt["last_error_code"],
-                    if deferred_hold {
+                    if blocked {
                         "census_blocked"
                     } else {
                         "census_incomplete"
@@ -774,7 +786,7 @@ mod census_ownership_tests {
                 );
                 assert_eq!(
                     receipt.get("last_census_block_cause"),
-                    deferred_hold
+                    blocked
                         .then(|| serde_json::json!("ownership_incomplete"))
                         .as_ref()
                 );
