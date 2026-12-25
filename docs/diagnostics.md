@@ -1402,6 +1402,9 @@ counts, with no paths or values:
   Code starts still counts): workspaces routed to a read inside the folder
   because you trusted it in Claude Code, and workspaces routed to the empty
   folder.
+- `rows_left_out` (this cycle, also on the Codex line below): skills and custom
+  agents left out of the lists read, because an id is in their name. The kind's
+  total still includes them.
 - `discovery_path_scopes` (this cycle): workspaces scoped by their own path
   (no repository, or a repository probe that failed).
 - `footprint_sent`, `footprint_left_no_day`, `footprint_start_unclear`,

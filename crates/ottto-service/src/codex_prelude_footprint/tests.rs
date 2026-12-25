@@ -906,10 +906,22 @@ pub(crate) fn folders_taken(
 }
 /// One fresh session start in `workspace`, in the sessions folder of `codex_home`.
 pub(crate) fn deliver_start_in(feed: &Arc<CodexPreludeFeed>, codex_home: &Path, workspace: &Path) {
+    deliver_start_with_skills(feed, codex_home, workspace, SKILLS_BODY);
+}
+/// The same start with this skill list.
+pub(crate) fn deliver_start_with_skills(
+    feed: &Arc<CodexPreludeFeed>,
+    codex_home: &Path,
+    workspace: &Path,
+    skills: &str,
+) {
     let sessions = codex_home.join("sessions");
     let started = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
     let rows = [
         meta(json!({"cwd": workspace, "timestamp": started})),
+        json!({"type": "world_state", "payload": {"full": true, "state": {
+            "host_skills": {"body": skills},
+        }}}),
         usage(3),
     ];
     let roots = [sessions.clone()];

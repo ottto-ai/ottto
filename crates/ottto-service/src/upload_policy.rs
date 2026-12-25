@@ -577,6 +577,29 @@ fn merge_tool_rows(
     true
 }
 
+/// Leaves out each skill and agent whose name holds an id, and a source that
+/// holds one; answers how many rows it left out. Only where names are sent:
+/// the counts sent without names are of the lists as read.
+pub(crate) fn leave_out_ids(
+    request: &mut ContextFootprintIngestRequest,
+    policy: SnapshotUploadPolicy,
+) -> usize {
+    use crate::composition_kinds::names::named_by_id;
+    if !policy.names() {
+        return 0;
+    }
+    let mut left_out = 0;
+    for rows in [&mut request.skills, &mut request.custom_agents] {
+        let read = rows.len();
+        rows.retain(|row| !named_by_id(&row.name));
+        left_out += read - rows.len();
+        for row in rows {
+            row.source.take_if(|source| named_by_id(source));
+        }
+    }
+    left_out
+}
+
 /// Filters a Claude or Codex footprint for upload. Category totals stay, so "MCP
 /// tools use 12k tokens" survives without naming a tool. `config_hash` hashed the
 /// names, so it is recomputed over what is sent. Builders already gate workspace
