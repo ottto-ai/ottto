@@ -991,13 +991,8 @@ fn process_scope(
     }
     let mut scope = if let Some(day) = reset {
         // Finish moving any files left by a crash after the reset marker.
-        if set_aside(
-            &run.state_dir,
-            &format!("{}-{day}", scope_file_stem(source, scope_id)),
-            &scope_files(&path),
-        )
-        .is_err()
-        {
+        let label = format!("{}-{day}", scope_file_stem(source, scope_id));
+        if set_scope_aside(run, source, scope_id, &path, &label).is_err() {
             stats.scopes_failed += 1;
             return None;
         }
@@ -1010,7 +1005,10 @@ fn process_scope(
         match load_scope(&path, source, scope_id) {
             Ok(Some(scope)) => scope,
             Ok(None) if !known => {
-                forget_upload(&run.state_dir, source, scope_id);
+                if forget_upload(&run.state_dir, source, scope_id).is_err() {
+                    stats.scopes_failed += 1;
+                    return None;
+                }
                 Scope::new(scope_id, info)
             }
             _ => {
@@ -1339,7 +1337,7 @@ fn quarantine_scope(
         &today,
     )
     .inspect(|bytes| stats.state_bytes += bytes);
-    if marked.is_err() || set_aside(&run.state_dir, &label, &scope_files(path)).is_err() {
+    if marked.is_err() || set_scope_aside(run, source, scope_id, path, &label).is_err() {
         stats.scopes_failed += 1;
     }
     for pin in index
@@ -1358,6 +1356,22 @@ fn quarantine_scope(
     index.quarantined_scopes.insert(scope_id.to_string(), today);
     clear_scope_tracking(index, scope_id);
     stats.scopes_quarantined += 1;
+}
+
+/// Move a folder's saved state aside. A start its receipt names stays.
+fn set_scope_aside(
+    run: &Run,
+    source: Source,
+    scope_id: &str,
+    path: &Path,
+    label: &str,
+) -> std::io::Result<()> {
+    let receipt = super::upload::ack_path(&run.state_dir, source, scope_id);
+    let mut files = scope_files(path);
+    if super::upload::UploadAck::keep_start(&receipt)? {
+        files.retain(|file| *file != receipt);
+    }
+    set_aside(&run.state_dir, label, &files)
 }
 
 fn scope_quarantine_marker(state_dir: &Path, source: Source, scope_id: &str) -> PathBuf {
@@ -1726,9 +1740,13 @@ fn read_file(
 }
 
 /// A new or fallen-back scope: drop the upload acknowledgment so every day
-/// it holds is sent.
-fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) {
-    let _ = fs::remove_file(super::upload::ack_path(state_dir, source, scope_id));
+/// it holds is sent. A start it names stays.
+fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) -> std::io::Result<()> {
+    let receipt = super::upload::ack_path(state_dir, source, scope_id);
+    if !super::upload::UploadAck::keep_start(&receipt)? {
+        let _ = fs::remove_file(receipt);
+    }
+    Ok(())
 }
 
 fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {

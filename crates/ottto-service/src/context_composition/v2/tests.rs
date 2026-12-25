@@ -3880,10 +3880,10 @@ fn bad_scope_state_quarantines_and_resumes_forward_only() {
             assert_eq!(scope.files[key].offset, fs::metadata(path).unwrap().len());
         }
         assert_eq!(total_tokens(&scope.agg), 0);
-        assert_eq!(
-            capture.payloads.last().unwrap()["history_reset_at"],
-            super::super::measure::date_ymd((now + time::Duration::days(2)).date())
-        );
+        let restarted = (now + time::Duration::days(2)).date();
+        assert_eq!(scope.history_reset_at, Some(day_of(restarted)));
+        // Without a start, no first day is named for the lists.
+        assert!(capture.payloads.last().unwrap()["history_reset_at"].is_null());
         let tail = claude_turn(&cwd, (now + time::Duration::days(4)).date(), 6);
         append_records(&a, &tail);
         let stats = env.run(

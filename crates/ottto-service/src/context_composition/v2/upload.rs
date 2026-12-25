@@ -226,6 +226,23 @@ impl UploadAck {
         }
     }
 
+    /// The folder of this receipt starts over. A receipt that names a start
+    /// stays, for `start_lost`, with nothing received by it: `true`. Any
+    /// other, also one that cannot be read, is the caller's to remove. An
+    /// error means it stays as it was, with days still received by it.
+    pub(super) fn keep_start(path: &Path) -> std::io::Result<bool> {
+        let saved = Self::load(path).ok().flatten();
+        let Some(Self { destination, .. }) = saved.filter(|ack| ack.destination.contains("|from "))
+        else {
+            return Ok(false);
+        };
+        let start = Self {
+            destination,
+            ..Default::default()
+        };
+        start.save(path).map(|_| true)
+    }
+
     /// `load`, with the file's stamp when the file did not change during the
     /// read (no stamp for a missing or lost file).
     pub(super) fn load_stamped(path: &Path) -> std::io::Result<(Option<Self>, Option<AckStamp>)> {
@@ -1018,14 +1035,12 @@ pub(super) fn build_request(
         session_count_30d,
         // What the server may drop: age only, never a later first day.
         retention_floor: ymd(Window::ending(window.today).floor),
-        history_reset_at: if recent_only {
-            // A folder that restarted later than that covers less.
-            Some(ymd(window
-                .period_floor
-                .max(scope.history_reset_at.unwrap_or(Day::MIN))))
-        } else {
-            scope.history_reset_at.map(ymd)
-        },
+        // The lists are limited to a first day only under a start. A folder
+        // that restarted later than that covers less.
+        history_reset_at: recent_only.then(|| {
+            let restarted = scope.history_reset_at.unwrap_or(Day::MIN);
+            ymd(window.period_floor.max(restarted))
+        }),
         upload_mode: "changed_days",
     };
     (request, dropped)
