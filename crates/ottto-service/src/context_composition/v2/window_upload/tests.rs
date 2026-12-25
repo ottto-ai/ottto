@@ -264,15 +264,13 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
     );
 }
 
+const BOUNDARY: i64 = 10 * DAY * 1_000_000 + 1_000_000_001;
+
 #[test]
 fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
     // The server boundary is one nanosecond later than local confirmation.
-    for began in [0, 10 * DAY * 1_000_000 + 1_000_000_001] {
-        deferred_read(
-            "1970-01-11T00:00:01.000000001Z",
-            10 * DAY * 1_000_000 + 1_000_000_000,
-            began,
-        );
+    for began in [0, BOUNDARY] {
+        deferred_read("1970-01-11T00:00:01.000000001Z", BOUNDARY - 1, began);
     }
 }
 
@@ -280,12 +278,8 @@ fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
 fn five_minute_fast_clock_masks_off_period_but_keeps_names_after_confirmation() {
     // The server switches on at 23:55:01. The Mac already wrote before_tool
     // at 00:00:01, one nanosecond before seeing that change at 00:00:01.000000001.
-    for began in [0, 10 * DAY * 1_000_000 + 1_000_000_001] {
-        deferred_read(
-            "1970-01-10T23:55:01.000000001Z",
-            10 * DAY * 1_000_000 + 1_000_000_001,
-            began,
-        );
+    for began in [0, BOUNDARY] {
+        deferred_read("1970-01-10T23:55:01.000000001Z", BOUNDARY, began);
     }
 }
 
@@ -316,13 +310,7 @@ fn deferred_read(server_since: &str, confirmed: i64, began: i64) {
     );
     index.gate.observe(live.clone(), 12 * DAY * 1_000_000);
     assert_eq!(index.gate.labels_confirmed_at, Some(confirmed));
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
-        .unwrap();
+    let mut state = names::open(&mut index, Born(born));
     index.gate.since_nanos = began;
     state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
@@ -979,13 +967,7 @@ fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last:
 fn names_from_after(gate: Gate, born: i64, began: i64, [before, after, last]: [&str; 3]) {
     let mut index = Index::new(0);
     index.gate = gate;
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
-        .unwrap();
+    let mut state = names::open(&mut index, Born(born));
     index.gate.since_nanos = began;
     state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
@@ -1033,23 +1015,17 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
     *gate = refresh_at(&dir, SOURCE, later, Hint { at: later, ..live });
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     assert_eq!(fs::read(dir.join(CLOCK_FILE)).unwrap(), bytes);
-    let mut state = ParseState {
-        session: "session".into(),
-        ..Default::default()
-    };
-    index
-        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(now)), 1, 100)
-        .unwrap();
+    let mut state = names::open(&mut index, Born(now));
+    assert!(index.gate.since_nanos > 0);
+    assert_eq!(
+        state.counts[0].names_since,
+        Some(index.gate.since_nanos.into())
+    );
     // When counting began is not known: from the confirmation on.
     index.gate.since_nanos = 0;
     state.counts[0].names_since = index.gate.names_since();
     with_sink(|out| {
-        let mut visible = |at: i64| {
-            out.counter_labels(
-                &mut state,
-                OffsetDateTime::from_unix_timestamp_nanos(at.into()).ok(),
-            )
-        };
+        let mut visible = |at| out.counter_labels(&mut state, Some(instant(at)));
         assert!(!visible(tomorrow - 1));
         assert!(visible(later));
     });

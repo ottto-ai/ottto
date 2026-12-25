@@ -1296,9 +1296,10 @@ impl Index {
         let gate = &self.gate;
         let records = &mut s.counts;
         // What was hidden stays hidden when the transcript gets a new record.
+        let on = gate.current.labels_on_since;
         let hidden = records.iter().any(|r| {
             r.destination == gate.current.destination
-                && (r.withheld || r.labels_on_since != gate.current.labels_on_since)
+                && (r.withheld || r.labels_confirmed_at.and(r.labels_on_since) != on)
         });
         for record in &mut *records {
             record.apply_labels(gate);
@@ -1356,7 +1357,7 @@ impl Index {
                 start,
                 session: s.session.clone(),
                 agent: s.agent_author,
-                withheld: hidden || gate.current.labels_on_since.is_none(),
+                withheld: hidden || on.is_none(),
                 names_first: i64::MAX.into(),
                 next_model: None,
                 claude_charged: None,

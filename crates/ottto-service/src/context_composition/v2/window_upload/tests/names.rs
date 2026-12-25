@@ -36,7 +36,7 @@ fn began(first: FirstRead) -> (Index, ParseState) {
     (index, state)
 }
 
-fn open(index: &mut Index, first: FirstRead) -> ParseState {
+pub(super) fn open(index: &mut Index, first: FirstRead) -> ParseState {
     let mut state = ParseState {
         session: "session".into(),
         ..Default::default()
@@ -64,9 +64,18 @@ fn resume(index: &mut Index, state: &mut ParseState, revision: u64) {
         .unwrap();
 }
 
+fn tokens(input: usize) -> serde_json::Value {
+    json!({"input_tokens":input,"cached_input_tokens":0,"cache_write_input_tokens":0,
+        "output_tokens":0,"reasoning_output_tokens":0,"total_tokens":input})
+}
+
 /// Each call has the time of its line, its result and the next request.
 fn read(source: Source, state: &mut ParseState, calls: &[(&str, Option<i64>)]) {
     with_sink(|out| {
+        let turn = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"1"}}"#;
+        if source == Source::Codex {
+            codex::handle_line(out, state, turn.as_bytes());
+        }
         for (n, (name, at)) in calls.iter().enumerate() {
             let input = 100 * (n + 1);
             let lines = match source {
@@ -83,9 +92,9 @@ fn read(source: Source, state: &mut ParseState, calls: &[(&str, Option<i64>)]) {
                         "call_id":name,"arguments":"{}"}}),
                     json!({"type":"response_item","payload":{"type":"function_call_output",
                         "call_id":name,"output":"done"}}),
-                    json!({"type":"token_usage_record","ordinal":n + 1,"payload":{"usage":{
-                        "input_tokens":input,"cached_input_tokens":0,"cache_write_input_tokens":0,
-                        "output_tokens":0,"reasoning_output_tokens":0,"total_tokens":input}}}),
+                    json!({"type":"token_usage_record","ordinal":n + 1,"payload":{
+                        "thread_id":"session","turn_id":"1","response_id":name,"usage":tokens(input),
+                        "thread_token_usage":tokens(50 * (n + 1) * (n + 2))}}),
                 ],
             };
             for mut line in lines {
@@ -268,6 +277,26 @@ fn what_was_hidden_stays_hidden_in_the_same_transcript() {
     assert!(state.counts[1].withheld);
 }
 
+/// Older senders marked only the receipt. The whole file is read again before
+/// the record itself is hidden.
+#[test]
+fn a_mark_from_a_receipt_reaches_a_new_record_of_the_same_read() {
+    let (mut index, mut state) = began(FirstRead::Imported);
+    request(&mut state, 10);
+    let mut state = save(&mut state, 1, 30);
+    let receipt = Receipt {
+        withheld: true,
+        ..Default::default()
+    };
+    let key = format!("a/{}/10", state.counts[0].generation);
+    state.counts[0].inherit_mask(&BTreeMap::from([(key, receipt)]));
+    index
+        .begin_counts(&mut state, Mode::Full, 0, 0, None, 2, 102)
+        .unwrap();
+    assert_eq!(state.counts.len(), 2);
+    assert!(state.counts.iter().all(|record| record.withheld));
+}
+
 #[test]
 fn a_new_record_starts_with_names_but_without_older_permission() {
     let (mut index, mut state) = began(FirstRead::Imported);
@@ -342,6 +371,8 @@ fn a_later_first_day_sends_no_accepted_day_again() {
     e.pass(true);
     e.pass(true);
     assert_eq!(e.relay.bodies.len(), 1);
+    // The day moved all the same: the saved session is hidden.
+    assert!(marker::saved_record(&e).withheld);
 }
 
 #[test]
@@ -420,6 +451,7 @@ fn a_days_totals_are_the_same_with_names_from_part_way() {
     };
     for source in SOURCES {
         let (named, mixed) = (day(source, NOON), day(source, NOON - 1));
+        assert!(!named.types.is_empty(), "{source:?} charges no types");
         assert!(json!(named).to_string().contains("early_tool"));
         assert!(!json!(mixed).to_string().contains("early_tool"));
         assert!(json!(mixed).to_string().contains("late_tool"));
