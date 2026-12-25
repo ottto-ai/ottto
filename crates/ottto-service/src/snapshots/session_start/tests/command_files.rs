@@ -3,6 +3,38 @@
 
 use super::*;
 
+impl SessionStartState {
+    /// `finish_in` for a session without a folder.
+    pub(in crate::snapshots) fn finish(
+        self,
+        fresh_start: bool,
+        first_turn_context_tokens: Option<u64>,
+        method: &'static str,
+        attribution: Option<&SessionAttributionContext>,
+        device_salt: Option<&[u8; 32]>,
+        counted_sizes: Option<[Option<u64>; 3]>,
+    ) -> Option<SnapshotSessionStart> {
+        self.finish_in(
+            None,
+            fresh_start,
+            first_turn_context_tokens,
+            method,
+            attribution,
+            device_salt,
+            counted_sizes,
+        )
+    }
+}
+
+/// Puts empty files, each with its folders, under `dir`.
+pub(super) fn put_files(dir: &Path, names: &[&str]) {
+    for name in names {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        std::fs::write(path, "").expect("file");
+    }
+}
+
 /// A command's calls and answers for one session, ready to finish.
 type Session = fn(instructions: &str, commands: &[&str], cwd: Option<&Path>) -> SessionStartState;
 const APPS: [(Session, &str); 2] = [(claude, CLAUDE_PARTS_METHOD), (codex, CODEX_PARTS_METHOD)];

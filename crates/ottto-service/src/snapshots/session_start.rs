@@ -6,10 +6,9 @@
 //! zero extra reads, no job, no cache. The window freezes at request 3; after
 //! that each line costs one branch. The saved facts are a pure function of the
 //! transcript bytes, so a reparse reproduces them. The value sent also takes
-//! the device salt, the tenant attribution key and, for the opening files a
-//! command named, whether a file or folder is there when the item is built
-//! (`finish_in`). It stays outside content, fingerprint and witness identity,
-//! so no bump, and no file that comes or goes, forces a republish.
+//! the device salt, the tenant attribution key and which files are there
+//! (`command_files`). It stays outside content, fingerprint and witness
+//! identity, so none of these forces a republish.
 //!
 //! Units: every `chars` field counts UTF-16 code units, the unit of the
 //! instruction-file counts (`context_file_counts`). The backend owns the
@@ -41,6 +40,7 @@ use std::path::Path;
 
 mod catalog_replay;
 pub(crate) mod codex_full_tools;
+mod command_files;
 mod instruction_files;
 mod mcp_roster;
 use instruction_files::{instruction_list, InstructionFiles};
@@ -348,14 +348,6 @@ fn is_client_version(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
-}
-
-/// Whether `key`, a full path or one under `cwd`, is a file or folder now.
-/// Any error counts as no.
-fn is_on_disk(cwd: Option<&Path>, key: &str) -> bool {
-    let path = cwd.unwrap_or(Path::new("")).join(key);
-    path.is_absolute()
-        && std::fs::metadata(path).is_ok_and(|found| found.is_file() || found.is_dir())
 }
 
 /// Raw client tool name; MCP tools collapse to `mcp` (their server and tool
@@ -2016,8 +2008,7 @@ impl SessionStartState {
     /// observed: a file, truncation or tool call staged for a request the
     /// transcript has not reached yet is not sent (nor counted as overflow).
     /// `counted_sizes` are the sizes at counted positions 10, 20 and 50.
-    /// `cwd` is the session's folder, where a command's relative paths are
-    /// looked for.
+    /// `cwd` is the session's folder, for a command's relative paths.
     #[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
     pub(in crate::snapshots) fn finish_in(
         mut self,
@@ -2127,14 +2118,8 @@ impl SessionStartState {
                     .collect::<Vec<_>>();
                 files.sort_by_key(|(_, _, file)| file.ordinal);
                 let mut over = files.split_off(files.len().min(MAX_OPENING_FILES));
-                // A path from a command is listed while a file or folder is
-                // there, on either side of the limit. A file tool's path and
-                // a file the client loaded are not looked for.
                 let listed = |(key, _, file): &(String, usize, OpeningFileState)| {
-                    let from_command = method == CODEX_PARTS_METHOD || file.tool == "Bash";
-                    !from_command
-                        || file.client_loaded[..arrived].contains(&true)
-                        || is_on_disk(cwd, key)
+                    command_files::is_listed(key, file, arrived, method, cwd)
                 };
                 files.retain(listed);
                 over.retain(listed);

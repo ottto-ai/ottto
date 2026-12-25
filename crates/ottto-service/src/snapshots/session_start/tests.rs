@@ -10,6 +10,7 @@ use crate::snapshots::{
     ClaudeTitleMetadata, SnapshotItem, SnapshotSource,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use command_files::put_files;
 use serde_json::json;
 
 const SALT: [u8; 32] = [0x5a; 32];
@@ -73,38 +74,6 @@ fn parse_claude(path: &Path, attribution: Option<&SessionAttributionContext>) ->
 }
 
 const CLAUDE_COMMON: &str = r#"{"sessionId": "ss-claude-1", "cwd": "/w/repo", "version": "2.1.300", "timestamp": "2026-10-18T10:00:00Z"}"#;
-
-impl SessionStartState {
-    /// `finish_in` for a session without a folder.
-    pub(in crate::snapshots) fn finish(
-        self,
-        fresh_start: bool,
-        first_turn_context_tokens: Option<u64>,
-        method: &'static str,
-        attribution: Option<&SessionAttributionContext>,
-        device_salt: Option<&[u8; 32]>,
-        counted_sizes: Option<[Option<u64>; 3]>,
-    ) -> Option<SnapshotSessionStart> {
-        self.finish_in(
-            None,
-            fresh_start,
-            first_turn_context_tokens,
-            method,
-            attribution,
-            device_salt,
-            counted_sizes,
-        )
-    }
-}
-
-/// Puts empty files, each with its folders, under `dir`.
-fn put_files(dir: &Path, names: &[&str]) {
-    for name in names {
-        let path = dir.join(name);
-        std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
-        std::fs::write(path, "").expect("file");
-    }
-}
 
 /// Requests 1-3 of a fresh Claude session; responses end at lines 6, 10
 /// and 12.
