@@ -11,6 +11,9 @@ see "Releases before 0.1.262" in docs/release-verification.md.
 
 ## Unreleased
 
+- A Codex sign-in that you stop now stays stopped, also when its account check finishes afterwards.
+- Pausing Codex now also stops its automatic limit reads. Refresh limits still reads while Codex is paused.
+- While Claude Code is paused, Ottto no longer renews its accounts' sign-ins in the background. An account whose sign-in expires during the pause can need a new sign-in.
 - Claude Desktop workspace folders with more than 500 session files are now read in full, so a newer session is no longer missed when Ottto picks the current workspace.
 - With several Claude Desktop workspaces on one account, a session of another workspace is no longer reported under the current one.
 - Plans of Pi's later models are no longer missed because Pi lists many models without a plan first.

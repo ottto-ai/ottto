@@ -310,7 +310,7 @@ pub(crate) trait ConsentGate {
 /// the read (nothing starts) or waits until the spawn has returned. The lock
 /// is released as soon as `spawn()` returns; nothing waits on the child under
 /// it. A failed read counts as off.
-struct SettingsConsentGate;
+pub(crate) struct SettingsConsentGate;
 
 impl ConsentGate for SettingsConsentGate {
     fn spawn_if_consented(
@@ -319,7 +319,13 @@ impl ConsentGate for SettingsConsentGate {
     ) -> Option<std::io::Result<Child>> {
         FileClaudeConfigSlotSettingsStore::default()
             .with_locked_status(|status| {
-                (status.consent == ClaudeAccountUpkeepConsentState::Granted).then(spawn)
+                (status.consent == ClaudeAccountUpkeepConsentState::Granted
+                    && crate::agent_status::account_read_held(
+                        crate::snapshots::SnapshotSource::ClaudeCode,
+                        crate::agent_status::AccountRead::Automatic,
+                    )
+                    .is_none())
+                .then(spawn)
             })
             .ok()
             .flatten()

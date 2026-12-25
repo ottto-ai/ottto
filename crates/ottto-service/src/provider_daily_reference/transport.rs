@@ -1,7 +1,9 @@
 //! Upload transport: sends one batch over the relay-device channel and
 //! classifies why an upload did not land.
 
-use super::{default_support_dir, snapshot_source_on, Codex, SOURCE, UPLOAD_TIMEOUT};
+use super::{
+    account_reads_allowed, default_support_dir, snapshot_source_on, Codex, SOURCE, UPLOAD_TIMEOUT,
+};
 use crate::hex::is_uuid;
 use anyhow::Result;
 use ottto_core::LocalDeviceBinding;
@@ -109,6 +111,7 @@ impl DailyReferenceTransport for RelayTransport {
 
     fn source_on(&self) -> bool {
         snapshot_source_on(&self.device, &self.support_dir, Codex)
+            && account_reads_allowed(&self.support_dir)
     }
 
     fn send_batch(&self, batch: &Value) -> Result<Value, UploadError> {

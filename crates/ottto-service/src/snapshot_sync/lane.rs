@@ -451,6 +451,7 @@ pub fn spawn_claude_agent_status_refresh(_opportunity: &'static str) {
 pub fn spawn_one_shot_local_snapshot_sync(daemon: LocalDaemon) -> Result<()> {
     let home = home_dir()?;
     let support_dir = default_support_dir();
+    super::status::spawn_account_reads_question();
     if !claim_one_shot_sync_slot() {
         return Ok(());
     }
