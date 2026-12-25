@@ -28,8 +28,6 @@ fn counter(lines: &[Value], chunked: bool, before: Option<i64>) -> (Trace, DaySu
     let (mut index, mut s) = enabled();
     index.gate.claude = true;
     index.gate.current.skills_cache = true;
-    // With a known first day, a line without a time stays unnamed.
-    index.gate.first_day = 1;
     index
         .begin_counts(&mut s, Mode::Forward, 0, 30, None, 1, 100)
         .unwrap();

@@ -670,9 +670,9 @@ fn restarted(e: Example) -> Example {
         _support: support,
         index: read_json(&index_path(&dir, SOURCE)).unwrap().unwrap(),
         dir,
-        start: None,
         handed: Handed::default(),
         now: instant(12 * DAY * 1_000_000),
+        start: e.start,
         relay: Relay {
             live: Some(Hint {
                 token_types: true,
@@ -688,7 +688,6 @@ fn restarted(e: Example) -> Example {
             pause_after: None,
             paused: Cell::new(false),
             interrupt_first: false,
-            start_known: true,
             finished: None,
         },
     }

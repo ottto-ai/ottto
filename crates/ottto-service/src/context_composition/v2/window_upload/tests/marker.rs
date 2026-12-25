@@ -148,9 +148,9 @@ fn clock_failure_mask_survives_loss_of_the_final_ack() {
     fs::remove_file(&path).unwrap();
     e.run(false);
     assert_eq!(e.relay.bodies.len(), 2);
-    assert_eq!(e.relay.bodies[0]["units"][0]["names_withheld"], true);
     for body in &e.relay.bodies {
         assert!(!body.to_string().contains("private_tool"));
+        assert_eq!(body["units"][0]["names_withheld"], true);
     }
 }
 
@@ -457,4 +457,32 @@ fn pending_reply_protects_only_its_own_day_across_passes() {
     }
     finish(&mut state.counts, 7, true);
     assert_eq!(state.counts[0].units[&6].1.head[1], 1);
+}
+
+#[test]
+fn idle_retry_inherits_withholding_even_after_the_older_day_was_cleared() {
+    let mut e = Example::new(|r| {
+        r.generation = 10;
+        r.units
+            .get_mut(&10)
+            .unwrap()
+            .1
+            .tools
+            .push(("private_tool".into(), 7, 1));
+    });
+    let mut prior = UploadAck::default();
+    prior.windows.insert(
+        "a/10/9".into(),
+        Receipt {
+            revision: 1,
+            withheld: true,
+            answered: true,
+            ..Default::default()
+        },
+    );
+    prior.save(&ack_path(&e.dir, SOURCE, SCOPE)).unwrap();
+    e.run(false);
+    assert!(saved_record(&e).withheld);
+    assert_eq!(e.relay.bodies[0]["units"][0]["names_withheld"], true);
+    assert!(!e.relay.bodies[0].to_string().contains("private_tool"));
 }

@@ -583,7 +583,7 @@ fn labels_flip_with_paused_pass_never_sends_name() {
         assert!(!posted.to_string().contains("masked_name"));
         let unit = &posted["units"][0];
         assert_eq!(unit["requests"], requests);
-        assert_eq!(unit["names_withheld"], false);
+        assert_eq!(unit["names_withheld"], true);
         assert!(unit["rows"]
             .as_array()
             .unwrap()

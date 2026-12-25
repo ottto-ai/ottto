@@ -25,6 +25,7 @@ fn hint(name: &str, day: i64) -> Hint {
         destination: name.to_owned(),
         at: day * DAY * 1_000_000,
         labels_on_since: Some(0),
+        names_first_day: Some(super::super::upload::ALL_DAYS),
         ..Default::default()
     }
 }
@@ -225,6 +226,7 @@ fn response(changed: &str, labels: Value) -> Hint {
         "session_titles_enabled":true, "workspace_labels_enabled":true,
         "context_composition_session_days_contract":"context_composition_session_days:v2",
         "window_counts_changed_at":changed, "window_labels_on_since":labels,
+        "names_first_day_state":"every_day", "names_first_day":null,
     }))
     .unwrap();
     FetchedHint::from_response(decoded, || Ok(Some("a".into())))
@@ -260,6 +262,116 @@ fn unseen_receiver_restart_preserves_names_and_generation() {
         e.relay.bodies[1]["units"][0]["tools"],
         json!([["visible_tool", 5, 1]])
     );
+}
+
+#[test]
+fn deferred_first_read_masks_only_lines_before_labels_or_without_time() {
+    // The server boundary is one nanosecond later than local confirmation.
+    for began in [0, 10 * DAY * 1_000_000 + 1_000_000_001] {
+        deferred_read(
+            "1970-01-11T00:00:01.000000001Z",
+            10 * DAY * 1_000_000 + 1_000_000_000,
+            began,
+        );
+    }
+}
+
+#[test]
+fn five_minute_fast_clock_masks_off_period_but_keeps_names_after_confirmation() {
+    // The server switches on at 23:55:01. The Mac already wrote before_tool
+    // at 00:00:01, one nanosecond before seeing that change at 00:00:01.000000001.
+    for began in [0, 10 * DAY * 1_000_000 + 1_000_000_001] {
+        deferred_read(
+            "1970-01-10T23:55:01.000000001Z",
+            10 * DAY * 1_000_000 + 1_000_000_001,
+            began,
+        );
+    }
+}
+
+/// `began` is when counting began, 0 when that is not known.
+fn deferred_read(server_since: &str, confirmed: i64, began: i64) {
+    let mut index = Index::new(0);
+    index.gate.era = Some(1);
+    let born = 10 * DAY * 1_000_000;
+    index.gate.observe(
+        Hint {
+            labels_on_since: None,
+            ..hint("a", 9)
+        },
+        born - 1,
+    );
+    let live = response(server_since, json!(server_since));
+    // The file was born between observations. Even the first read was
+    // deferred until after the server had re-enabled labels.
+    let server_time = OffsetDateTime::parse(server_since, &Rfc3339)
+        .unwrap()
+        .unix_timestamp_nanos();
+    index.gate.observe(
+        Hint {
+            at: server_time.try_into().unwrap(),
+            ..live.clone()
+        },
+        confirmed,
+    );
+    index.gate.observe(live.clone(), 12 * DAY * 1_000_000);
+    assert_eq!(index.gate.labels_confirmed_at, Some(confirmed));
+    let mut state = ParseState {
+        session: "session".into(),
+        ..Default::default()
+    };
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
+        .unwrap();
+    index.gate.since_nanos = began;
+    state.counts[0].names_since = index.gate.names_since();
+    with_sink(|out| {
+        // Each subsequent request must grow to credit the preceding call.
+        for (name, at, input) in [
+            ("before_tool", Some("1970-01-11T00:00:01Z"), 100),
+            ("boundary_tool", Some("1970-01-11T00:00:01.000000001Z"), 200),
+            ("undated_tool", None, 300),
+            ("after_tool", Some("1970-01-11T00:00:02Z"), 400),
+        ] {
+            let mut line = json!({"type":"assistant","message":{"id":name,
+                "usage":{"input_tokens":input}, "content":[{"type":"tool_use","id":name,"name":name,"input":{}}]}});
+            if name == "before_tool" {
+                line["message"]["content"].as_array_mut().unwrap().push(json!({
+                    "type":"tool_use","id":"shell","name":"Bash","input":{"command":"git status --short"}
+                }));
+            }
+            if let Some(at) = at {
+                line["timestamp"] = json!(at);
+            }
+            super::super::claude::handle_line(out, &mut state, line.to_string().as_bytes());
+        }
+    });
+    finish(&mut state.counts, 1, true);
+    let mut e = Example::new(|r| *r = state.counts.remove(0));
+    write_json(
+        &install_path(&e.dir, SOURCE.label()),
+        &InstallRecord {
+            gate: index.gate,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    e.relay.live = Some(live);
+    e.pass(true);
+    let unit = &e.relay.bodies[0]["units"][0];
+    assert_eq!(unit["start_offset"], 0);
+    assert_eq!(unit["requests"], 4);
+    assert_eq!(unit["names_withheld"], false);
+    let rows = unit["rows"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row[1] == "Bash" && row[2] == "git status"));
+    for name in ["other", "boundary_tool", "after_tool"] {
+        assert!(rows.iter().any(|row| row[1] == name), "{unit}");
+    }
+    for name in ["before_tool", "undated_tool"] {
+        assert!(!unit.to_string().contains(name));
+    }
 }
 
 fn instant(nanos: i64) -> OffsetDateTime {
@@ -356,6 +468,13 @@ fn interrupted_worker_keeps_high_across_slots_and_products() {
         let saved = read_json::<Value>(&legacy).unwrap().unwrap();
         assert!(saved["gate"].get("wall_clock").is_none());
         assert_eq!(gate.labels_confirmed_at, Some(fast));
+        assert_deferred_names(
+            gate,
+            corrected,
+            "1970-01-11T08:04:00Z",
+            "1970-01-11T08:05:30Z",
+            "1970-01-11T08:06:00Z",
+        );
     }
 }
 
@@ -380,6 +499,13 @@ fn first_install_uses_local_time_even_far_ahead_or_behind() {
         assert_eq!(saved_mark(&dir), now);
         assert_eq!(gate.labels_confirmed_at, Some(now));
         assert_eq!(gate.since_nanos, now);
+        assert_deferred_names(
+            gate,
+            now + 1,
+            "1970-01-11T11:59:59Z",
+            "1970-01-11T12:00:01Z",
+            "1970-01-11T12:00:02Z",
+        );
     }
 }
 
@@ -442,6 +568,14 @@ fn first_install_keeps_fast_sample_even_after_pass_without_server_time() {
         assert_eq!(saved_mark(&dir), fast);
         assert_eq!(gate.labels_confirmed_at, Some(fast));
         assert!(born > gate.since_nanos);
+        // The file and its 08:30 line predate confirmation on the fast clock.
+        assert_deferred_names(
+            gate,
+            born,
+            "1970-01-11T08:30:00Z",
+            "1970-01-11T08:30:01Z",
+            "1970-01-11T08:30:02Z",
+        );
     }
 }
 
@@ -526,7 +660,7 @@ fn missing_install_and_index_recover_when_peer_checkpoints_survive() {
 }
 
 #[test]
-fn missing_or_corrupt_mark_waits_for_server() {
+fn missing_or_corrupt_mark_waits_for_server_and_masks_off_period() {
     let now = server_nanos("1970-01-11T08:02:00Z").unwrap();
     let tomorrow = now + CLOCK_LEAD_LIMIT_NS;
     for corrupt in [false, true] {
@@ -550,6 +684,13 @@ fn missing_or_corrupt_mark_waits_for_server() {
         assert_eq!(stats.windows["clock_recovered"], 1);
         assert_eq!(saved_mark(&dir), tomorrow);
         assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
+        assert_deferred_names(
+            gate,
+            now,
+            "1970-01-11T08:04:00Z",
+            "1970-01-12T08:02:01Z",
+            "1970-01-12T08:02:02Z",
+        );
     }
 }
 
@@ -595,6 +736,13 @@ fn interrupted_clock_write_waits_for_recovery_and_preserves_a_higher_mark() {
             SYNCED_DIRS.with(|dirs| dirs.take()),
             vec![dir.to_path_buf(); syncs]
         );
+        assert_deferred_names(
+            gate,
+            now,
+            "1970-01-11T08:04:00Z",
+            "1970-01-12T08:02:01Z",
+            "1970-01-12T08:02:02Z",
+        );
     }
 }
 
@@ -635,7 +783,10 @@ fn unreadable_clock_defers_confirmation_and_masks_lines_until_readable() {
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
-            assert_eq!(out.counter_labels(&state, Some(instant(now + 2))), readable);
+            assert_eq!(
+                out.counter_labels(&mut state, Some(instant(now + 2))),
+                readable
+            );
         });
     }
 }
@@ -706,7 +857,7 @@ fn failed_clock_write_masks_both_products_even_after_a_successful_sample() {
             .unwrap();
         with_sink(|out| {
             assert!(out.counter(&mut state, false).is_some());
-            assert!(!out.counter_labels(&state, Some(instant(now + 3))));
+            assert!(!out.counter_labels(&mut state, Some(instant(now + 3))));
         });
     }
     let next = refresh_at(&dir, Source::Codex, now + 4, on);
@@ -775,10 +926,17 @@ fn stale_hint_cannot_lower_the_other_products_confirmation() {
     let gate = refresh_at(&dir, Source::Codex, now, on);
     assert_eq!(gate.labels_confirmed_at, Some(fast));
     assert_eq!(saved_mark(&dir), fast);
+    assert_deferred_names(
+        gate,
+        now,
+        "1970-01-12T08:00:00Z",
+        "1970-01-12T08:01:30Z",
+        "1970-01-12T08:02:00Z",
+    );
 }
 
 #[test]
-fn backward_correction_before_confirmation_keeps_the_fast_mark() {
+fn backward_correction_before_confirmation_masks_deferred_name() {
     let noon = server_nanos("1970-01-11T12:00:00Z").unwrap();
     let minute = 60 * 1_000_000_000;
     let dir = clock_state(noon - 1);
@@ -802,6 +960,50 @@ fn backward_correction_before_confirmation_keeps_the_fast_mark() {
     let read = noon + 6 * minute;
     let gate = refresh_at(&dir, SOURCE, read, Hint { at: read, ..on });
     assert_eq!(gate.labels_confirmed_at, Some(fast));
+    assert_deferred_names(
+        gate,
+        noon,
+        "1970-01-11T12:05:00Z",
+        "1970-01-11T12:05:30Z",
+        "1970-01-11T12:06:00Z",
+    );
+}
+
+fn assert_deferred_names(gate: Gate, born: i64, before: &str, after: &str, last: &str) {
+    let began = OffsetDateTime::parse(after, &Rfc3339).unwrap();
+    for began in [0, began.unix_timestamp_nanos() as i64] {
+        names_from_after(gate.clone(), born, began, [before, after, last]);
+    }
+}
+
+fn names_from_after(gate: Gate, born: i64, began: i64, [before, after, last]: [&str; 3]) {
+    let mut index = Index::new(0);
+    index.gate = gate;
+    let mut state = ParseState {
+        session: "session".into(),
+        ..Default::default()
+    };
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(born)), 1, 100)
+        .unwrap();
+    index.gate.since_nanos = began;
+    state.counts[0].names_since = index.gate.names_since();
+    with_sink(|out| {
+        for (name, at, input) in [
+            ("before_tool", before, 100),
+            ("after_tool", after, 200),
+            ("last_tool", last, 300),
+        ] {
+            let line = json!({"type":"assistant","timestamp":at,"message":{"id":name,
+                "usage":{"input_tokens":input}, "content":[{"type":"tool_use","id":name,"name":name,"input":{}}]}});
+            super::super::claude::handle_line(out, &mut state, line.to_string().as_bytes());
+        }
+    });
+    finish(&mut state.counts, 1, true);
+    let counts = serde_json::to_string(&state.counts).unwrap();
+    assert!(!counts.contains("before_tool"));
+    assert!(counts.contains("after_tool"));
+    assert!(counts.contains("other"));
 }
 
 #[test]
@@ -831,6 +1033,26 @@ fn corrected_clock_caps_a_year_ahead_only_at_first_confirmation() {
     *gate = refresh_at(&dir, SOURCE, later, Hint { at: later, ..live });
     assert_eq!(gate.labels_confirmed_at, Some(tomorrow));
     assert_eq!(fs::read(dir.join(CLOCK_FILE)).unwrap(), bytes);
+    let mut state = ParseState {
+        session: "session".into(),
+        ..Default::default()
+    };
+    index
+        .begin_counts(&mut state, Mode::Forward, 0, 30, Some(Born(now)), 1, 100)
+        .unwrap();
+    // When counting began is not known: from the confirmation on.
+    index.gate.since_nanos = 0;
+    state.counts[0].names_since = index.gate.names_since();
+    with_sink(|out| {
+        let mut visible = |at: i64| {
+            out.counter_labels(
+                &mut state,
+                OffsetDateTime::from_unix_timestamp_nanos(at.into()).ok(),
+            )
+        };
+        assert!(!visible(tomorrow - 1));
+        assert!(visible(later));
+    });
 }
 
 #[test]
@@ -909,7 +1131,7 @@ fn labels_off_period_then_on_masks_uncertain_names() {
             state.counts[0].labels_on_since,
             index.gate.current.labels_on_since
         );
-        assert!(!state.counts[0].withheld);
+        assert!(state.counts[0].withheld);
         let bytes = serde_json::to_string(&state.counts).unwrap();
         assert!(bytes.contains("git status"));
         assert!(!bytes.contains("pending_name") && !bytes.contains("private_tool"));
@@ -1132,7 +1354,7 @@ fn clock_back_between_passes_keeps_unsent_units() {
 fn withheld_tools_merge_after_masking() {
     let (_, mut state) = enabled();
     state.counts[0].withheld = true;
-    with_sink(|out| assert!(!out.counter_labels(&state, Some(OffsetDateTime::UNIX_EPOCH))));
+    with_sink(|out| assert!(!out.counter_labels(&mut state, Some(OffsetDateTime::UNIX_EPOCH))));
     let mut sums = DaySums::default();
     for name in ["alpha", "beta"] {
         let mut cells = [0; 11];
@@ -1245,15 +1467,10 @@ struct Relay {
     pause_after: Option<usize>,
     paused: Cell<bool>,
     interrupt_first: bool,
-    start_known: bool,
     finished: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Uploader for Relay {
-    fn start_known(&self) -> bool {
-        self.start_known
-    }
-
     fn source_on(&self) -> bool {
         !self.paused.get()
     }
@@ -1336,13 +1553,13 @@ impl Uploader for Relay {
 }
 
 struct Example {
+    /// The first day that may go.
+    start: Option<aggregate::Day>,
     _support: ScratchDir,
     dir: PathBuf,
     index: Index,
     relay: Relay,
     now: OffsetDateTime,
-    /// The first day of this account on this computer.
-    start: Option<aggregate::Day>,
     handed: Handed,
 }
 
@@ -1386,7 +1603,6 @@ impl Example {
             pause_after: None,
             paused: Cell::new(false),
             interrupt_first: false,
-            start_known: true,
             finished: None,
         };
         let record = InstallRecord {
@@ -2236,7 +2452,7 @@ fn file_born_before_first_confirmed_hint_starts_at_end() {
     assert_eq!(state.counts[0].start, 42);
     assert!(state.counts[0].window.is_none());
     // Even a timestamp ahead of confirmation cannot make the skipped bytes eligible.
-    with_sink(|out| assert!(!out.counter_labels(&state, Some(instant(born + 2)))));
+    with_sink(|out| assert!(!out.counter_labels(&mut state, Some(instant(born + 2)))));
     let mut fresh = ParseState {
         session: "new".into(),
         ..Default::default()

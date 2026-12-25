@@ -928,7 +928,6 @@ pub(super) fn run_for_device(
             device: Some(&device),
             client: &client,
             relay_token: token,
-            start_known: start_known(&backfill, start),
         });
         let target = uploader.as_mut().map(|uploader| UploadTarget {
             uploader: uploader as &mut dyn Uploader,
@@ -1483,12 +1482,6 @@ pub(crate) fn saved_start(
         // A time past the last UTC date is no date.
         .and_then(|at| at.checked_to_offset(time::UtcOffset::UTC));
     Some(known.map_or(Day::MAX, |at| day_of(at.date()) + 1))
-}
-
-/// Whether `start` is the saved answer: a day, or no such day because the
-/// history was brought along. Without either, nothing says whose it is.
-pub(super) fn start_known(state: &crate::backfill::BackfillState, start: Option<Day>) -> bool {
-    start.is_some() || state.claim_backfill_policy_full
 }
 
 pub(super) struct Run<'a> {

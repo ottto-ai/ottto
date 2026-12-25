@@ -58,11 +58,6 @@ pub(super) trait Uploader {
     fn source_on(&self) -> bool {
         true
     }
-    /// False when the saved sign-in state does not say which day is this
-    /// account's first here, or that it has none.
-    fn start_known(&self) -> bool {
-        true
-    }
     fn window_hint(&mut self) -> Result<super::window_upload::FetchedHint> {
         Ok(Default::default())
     }

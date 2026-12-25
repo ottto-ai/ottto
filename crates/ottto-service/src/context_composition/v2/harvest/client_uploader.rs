@@ -35,7 +35,6 @@ pub(super) struct ClientUploader<'a> {
     pub(super) daily_names: DailyNames,
     pub(super) client: &'a SnapshotApiClient,
     pub(super) relay_token: String,
-    pub(super) start_known: bool,
 }
 
 impl Uploader for ClientUploader<'_> {
@@ -49,9 +48,6 @@ impl Uploader for ClientUploader<'_> {
         self.device.is_some_and(|device| {
             crate::snapshot_sync::snapshot_source_on(device, self.support_dir, self.source)
         })
-    }
-    fn start_known(&self) -> bool {
-        self.start_known
     }
     fn window_hint(&mut self) -> Result<window_upload::FetchedHint> {
         let hint = match self.first.take() {

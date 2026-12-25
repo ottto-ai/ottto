@@ -88,6 +88,7 @@ fn unvisited_unanswered_invalid_and_future_receipts_stay_owed_until_sent() {
     for (day, invalid) in [(10, false), (10, true), (13, false)] {
         let (mut e, id) = two_shards(day);
         let mut prior = receipt(id);
+        prior.withheld = true;
         if invalid {
             prior.invalid_build = Some(
                 ottto_core::compiled_build_id()
@@ -117,6 +118,8 @@ fn unvisited_unanswered_invalid_and_future_receipts_stay_owed_until_sent() {
         let unit = &e.relay.bodies[1]["units"][0];
         assert_eq!(unit["generation"], 77);
         assert!(unit["revision"].as_u64().unwrap() > 48);
+        assert_eq!(unit["names_withheld"], true);
+        assert!(!unit.to_string().contains("private_tool"));
         assert!(e.ack().windows[&key].answered);
         assert!(!e.index.owed_windows.contains(SCOPE));
     }
@@ -229,7 +232,8 @@ fn unreadable_shard_keeps_receipts_while_healthy_work_settles() {
         } else {
             e.index.owed_shards.clear();
         }
-        let prior = receipt(other);
+        let mut prior = receipt(other);
+        prior.withheld = true;
         save_receipt(&e, 10, prior.clone());
         let file = scope_path(&e.dir, SOURCE, SCOPE).with_extension(format!("s{other:03}.1.zst"));
         let original = fs::read(&file).unwrap();
@@ -253,6 +257,7 @@ fn unreadable_shard_keeps_receipts_while_healthy_work_settles() {
         } else {
             assert_eq!(retry.windows["stored"], 1);
             assert_eq!(e.relay.bodies[1]["units"][0]["generation"], 77);
+            assert_eq!(e.relay.bodies[1]["units"][0]["names_withheld"], true);
         }
         assert!(!e.index.owed_windows.contains(SCOPE));
     }

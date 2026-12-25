@@ -398,6 +398,8 @@ fn start_reply(
 ) {
     let cwd = state.cwd.as_deref().map(Path::new);
     let ctx = out.ctx(state, cwd, state.has_rendered, author);
+    let since = (state.counts.last()).and_then(|r| Some(r.names_since?.max(r.names_first)));
+    let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
     let Some((starts, Some(window))) = out.start_counter(&mut state.counts, false) else {
         return;
     };
@@ -411,6 +413,7 @@ fn start_reply(
         ctx,
         images: ImageRule::claude(window.model()),
         labels,
+        names: since.unwrap_or(i128::MAX)..=now,
     };
     if let Some(place) = &mut out.place {
         // A request's lines are earlier in the file, each read at most twice:
@@ -427,7 +430,7 @@ fn start_reply(
 pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8]) {
     // Whatever makes this line return early, no body after it is named by an
     // older one: only `start_line` and `start_body` give it back.
-    let named = take_names(out, state) && out.names_from(state).is_some();
+    let named = take_names(out, state);
     if claude_never_counted(line) {
         if claude_request_copy(line) {
             start_body(out, state, line, named);
@@ -562,7 +565,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         state,
         (line_type, text, view.attachment),
         author,
-        ((ts.is_some() || labels).then_some(labels), named),
+        (ts.map(|_| labels), named),
         (compacted, copied),
     );
 
