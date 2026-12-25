@@ -138,6 +138,23 @@ impl UploadTarget<'_> {
         start_lost(self.start, self.destination, receipt)
     }
 
+    /// The receipt that remembers this pass's start, when `prior` does not
+    /// name it. Saved before anything under the start waits or goes, so that
+    /// `start_lost` knows of it from then on. Nothing is received by it. An
+    /// unclear start has no day to remember.
+    pub(super) fn start_to_remember(&self, prior: Option<&UploadAck>) -> Option<UploadAck> {
+        self.start.filter(|first| *first != Day::MAX)?;
+        let destination = self.receipt_key();
+        if prior.is_some_and(|ack| ack.destination == destination) {
+            return None;
+        }
+        Some(UploadAck {
+            windows: prior.map(|ack| ack.windows.clone()).unwrap_or_default(),
+            destination,
+            ..Default::default()
+        })
+    }
+
     /// The first day whose folder labels go. `None` sends no label.
     fn labels_from(&self) -> Option<Day> {
         match self.uploader.daily_names() {
@@ -278,6 +295,14 @@ pub(super) struct UploadResult {
 }
 
 impl UploadResult {
+    /// The receipts could not be read, so nothing goes in this pass.
+    pub(super) fn unread() -> Self {
+        Self {
+            receipt_unread: true,
+            ..Self::only(UploadOutcome::Failed)
+        }
+    }
+
     fn only(outcome: UploadOutcome) -> Self {
         Self {
             outcome,
@@ -353,18 +378,22 @@ pub(super) fn upload_checked(
         Some((ack, stamp)) => (Some(ack), Some(stamp)),
         None => match UploadAck::load_stamped(&path) {
             Ok(read) => read,
-            Err(_) => {
-                return UploadResult {
-                    receipt_unread: true,
-                    ..UploadResult::only(UploadOutcome::Failed)
-                };
-            }
+            Err(_) => return UploadResult::unread(),
         },
     };
     let mut disk = OnDisk::Prior;
-    let result = upload_known(
+    let mut begun = AckWrite::default();
+    if let Some(ack) = target.start_to_remember(prior.as_ref()) {
+        begun = save_kept(ack.clone(), &path, &mut disk);
+        prior = Some(ack);
+    }
+    let mut result = upload_known(
         scope, source, target, now, window, roster, pass, &path, &mut prior, &mut disk,
     );
+    // Both saves count.
+    result.ack.bytes += begun.bytes;
+    result.ack.frozen_uncompressed += begun.frozen_uncompressed;
+    result.ack.receipts_uncompressed += begun.receipts_uncompressed;
     // The receipts as this upload leaves the file, for the same pass's send.
     let kept = match disk {
         OnDisk::Prior => prior.zip(stamp),
@@ -408,7 +437,7 @@ fn upload_known(
         };
     }
     let window = target.start.map_or(window, |first| window.starting(first));
-    if window.floor > window.today {
+    if window.floor > window.today || target.uploader.daily_names() == DailyNames::Wait {
         return UploadResult::only(UploadOutcome::Unchanged);
     }
     let receipt_key = target.receipt_key();

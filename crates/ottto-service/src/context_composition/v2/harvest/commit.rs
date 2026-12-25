@@ -877,7 +877,7 @@ pub(super) fn run_source_inner(
         ) else {
             continue;
         };
-        if let Some(target) = target.as_mut().filter(|target| !daily_waits(target)) {
+        if let Some(target) = target.as_mut() {
             crate::start_token_meter::assert_no_meter("composition upload");
             let result = upload_checked(
                 &run.state_dir,
@@ -900,6 +900,7 @@ pub(super) fn run_source_inner(
         }
     }
     stats.name_lookups_skipped = names.skipped();
+    stats.name_paths_checked = names.checked();
     tidy_index(&mut index, today, pending_openings);
     for (key, pin) in index
         .files
@@ -1629,7 +1630,6 @@ fn read_file(
         stats: &mut stats.lines,
         names: Names::Resolve {
             cache: names,
-            workspace: Path::new(&scope.info.workspace_path),
             repository_hash: scope.info.identity.repository_hash.as_deref(),
         },
     };
@@ -1756,7 +1756,10 @@ fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
     if result.start_lost {
         stats.count("uploads_start_lost", 1);
     }
-    stats.receipt_unread |= result.receipt_unread;
+    if result.receipt_unread {
+        stats.receipt_unread = true;
+        stats.count("receipt_unread", 1);
+    }
     // Only a start whose first day has come leaves a folder out this way: before
     // that day, and with an unclear start, no folder is looked at.
     stats.upload_left_no_day += u64::from(result.left_no_day);
@@ -1776,9 +1779,11 @@ fn upload_other_scopes(
     window: Window,
     stats: &mut SourceStats,
 ) -> bool {
-    if target.start.is_some_and(|first| first > window.today)
-        || target.uploader.daily_names() == DailyNames::Wait
-    {
+    // Until the start's first day, and in a pass that waits, each folder's
+    // receipt only remembers the start.
+    let waits = target.uploader.daily_names() == DailyNames::Wait
+        || target.start.is_some_and(|first| first > window.today);
+    if target.start.map_or(waits, |first| first == Day::MAX) {
         return false;
     }
     for (scope_id, generation) in index.scope_generations.clone() {
@@ -1790,12 +1795,20 @@ fn upload_other_scopes(
             continue;
         }
         let ack_path = super::upload::ack_path(&run.state_dir, source, scope_id);
-        let saved = read_json::<super::upload::UploadAck>(&ack_path);
-        let unread = saved.is_err();
-        let saved = saved.ok().flatten();
+        let Ok(saved) = super::upload::UploadAck::load(&ack_path) else {
+            count_upload(source, UploadResult::unread(), stats);
+            continue;
+        };
         if target.start_lost(saved.as_ref()) {
             // Not loaded: it waits for a new sign-in.
             stats.count("uploads_start_lost", 1);
+            continue;
+        }
+        if waits {
+            let begun = target.start_to_remember(saved.as_ref());
+            if let Some(Ok(write)) = begun.map(|ack| ack.save(&ack_path)) {
+                stats.record_ack(write);
+            }
             continue;
         }
         let ack = saved.filter(|ack| ack.destination == target.receipt_key());
@@ -1814,8 +1827,6 @@ fn upload_other_scopes(
         let mut scope = match loaded {
             Ok(Some(scope)) => scope,
             _ => {
-                // No upload reads the receipts again, so this says it.
-                stats.receipt_unread |= unread;
                 stats.bad_state += 1;
                 quarantine_scope(run, source, scope_id, &path, index, window.today, stats);
                 continue;
@@ -1836,5 +1847,5 @@ fn upload_other_scopes(
         );
         count_upload(source, result, stats);
     }
-    true
+    !waits
 }
