@@ -589,6 +589,7 @@ use collect::run_command_capture;
 use collect::run_keychain_tool_capture;
 #[cfg(test)]
 use collect::single_agent_status_collection;
+pub(crate) use collect::take_plan_readings_left_out;
 #[cfg(test)]
 use pi::collect_pi_model_status_from_output;
 #[cfg(test)]
