@@ -32,8 +32,8 @@ pub(crate) const ACCOUNT_READS_OFF_MESSAGE: &str =
     "Account checks are off in the Ottto settings: Ottto asks the provider nothing about this account.";
 
 /// Why a read wants to start. The caller says it; it is never inferred. The
-/// reads that finish a Codex sign-in a person started are never held and do
-/// not ask (`codex::bindings::read_registered_codex_home_for_setup`).
+/// checks that finish a Codex sign-in you started are never held and do not
+/// ask (`codex::bindings::read_registered_codex_home_for_setup`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountRead {
     /// A schedule, a start, a status request or the sign-in renewal.
@@ -77,6 +77,8 @@ struct Fence {
     /// Answers requested before this cannot end an "off".
     off_since: Option<Instant>,
     unsaved_off: bool,
+    /// The connection whose last answer accepts [`account_reads_report`].
+    report_accepted_by: Option<String>,
 }
 
 /// By support dir: one entry in the daemon.
@@ -185,12 +187,34 @@ pub(crate) fn account_reads_unanswered() -> bool {
     }
 }
 
-/// The setting in a hint answered to `device_id`, requested at `requested_at`.
-/// Only an explicit "on" requested after an "off" ends that "off".
+/// What a health report of `device_id` says: whether account reads run here.
+/// `None`, and then the field is left out, until this connection's last answer
+/// said that the server accepts it, and while there is no answer to report.
+pub(crate) fn account_reads_report(device_id: &str) -> Option<bool> {
+    let dir = support_dir();
+    let fences = fences();
+    let fence = fences.get(&dir)?;
+    if fence.report_accepted_by.as_deref() != Some(device_id) {
+        return None;
+    }
+    match setting_held(&dir, fence.unsaved_off) {
+        Some(ReadHeld::Off) => Some(false),
+        Some(_) => None,
+        None => matches!(
+            remembered(&dir),
+            Ok(Some(saved)) if saved.device_id == device_id && saved.answer == Answer::On
+        )
+        .then_some(true),
+    }
+}
+
+/// The setting in a hint answered to `device_id`, requested at `requested_at`,
+/// and whether that server accepts [`account_reads_report`]. Only an explicit "on" requested after an "off" ends that "off".
 pub(crate) fn note_account_reads_answer(
     device_id: &str,
     requested_at: Instant,
     enabled: Option<bool>,
+    report_accepted: bool,
 ) {
     let dir = support_dir();
     let mut fences = fences();
@@ -207,6 +231,7 @@ pub(crate) fn note_account_reads_answer(
         Err(()) if enabled == Some(false) => {}
         _ => return,
     }
+    fence.report_accepted_by = report_accepted.then(|| device_id.to_string());
     let before = setting_held(&dir, fence.unsaved_off);
     let saved = remembered(&dir);
     let answer = match enabled {
@@ -292,6 +317,7 @@ pub(crate) fn account_reads_connection_changed(forget: bool) -> std::io::Result<
     let mut fences = fences();
     let fence = fences.entry(dir.clone()).or_default();
     fence.connection_since = Some(Instant::now());
+    fence.report_accepted_by = None;
     if !forget && setting_held(&dir, fence.unsaved_off) == Some(ReadHeld::Off) {
         return Ok(());
     }

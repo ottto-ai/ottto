@@ -992,6 +992,7 @@ pub(super) fn current_terminal_receipt_policy(
         &device.device_id,
         requested_at,
         activity_hint.account_reads_enabled,
+        activity_hint.account_reads_report_accepted,
     );
     if let Some(support_dir) = catalog {
         crate::mcp_inventory::tool_catalog::observe_hint(
@@ -1341,6 +1342,7 @@ pub(super) fn ask_account_reads_setting(
         &device.device_id,
         requested_at,
         hint.account_reads_enabled,
+        hint.account_reads_report_accepted,
     );
     Ok(())
 }

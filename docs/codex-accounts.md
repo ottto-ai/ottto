@@ -278,10 +278,11 @@ and OpenAI about your account. The daemon receives it as `account_reads_enabled`
 with the settings answer it already requests. While the answer is off:
 
 - no `codex app-server` limit read starts, by schedule or by **Refresh limits**,
-  and no daily usage totals are requested. The one exception is the check of a
-  Codex sign-in that a person started and that is still open. It never asks for
-  the list of reset credits; its limits are saved but not shown or sent. A Codex
-  so old that it answers only the full read cannot finish a sign-in meanwhile;
+  and no daily usage totals are requested. The one exception is the checks that
+  finish a Codex sign-in you started. They end with that sign-in and read only
+  the login it signs in. They never ask for the list of reset credits; their
+  limits are saved but not shown or sent. A Codex so old that it answers only
+  the full read cannot finish a sign-in meanwhile;
 - saved limits stay on disk but no status shows or uploads them. The account and
   workspace of each home stay known from the last validated reading while the
   login file still names them. Sessions already counted keep their account. A new
@@ -302,6 +303,11 @@ write, an "off" lasts until the daemon restarts, and is saved again with the nex
 answer that says so. An "off" reaches the daemon with its next check-in, usage
 upload or question about this setting, normally within two minutes. A read already
 running finishes.
+
+The health report of this Mac says whether account reads run here, as
+`local_account_reads_enabled` with the value true or false. The field is left out
+until the server's settings answer names `local_account_reads.v1`, and while there
+is no answer to report.
 
 Pausing Codex stops its automatic limit reads. **Refresh limits** still reads
 while Codex is paused, unless the setting is off.

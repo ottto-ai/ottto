@@ -22,6 +22,10 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     hint.account_reads_enabled = value
         .get("account_reads_enabled")
         .map(|enabled| enabled.as_bool().unwrap_or(false));
+    hint.account_reads_report_accepted = value
+        .get("local_account_reads_contract")
+        .and_then(Value::as_str)
+        == Some("local_account_reads.v1");
     hint.codex_cloud_tasks_enabled = flag("codex_cloud_tasks_enabled").unwrap_or(false);
     hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
     hint.host_dispatch_supported = flag("host_dispatch_supported") == Some(true);

@@ -942,13 +942,11 @@ sent. Turning off **Keep my Claude accounts signed in** stops the scheduled
 requests; **Refresh limits**, setup and account checks still make them. Details:
 [How Ottto sees your Claude accounts](claude-accounts.md).
 
-Account reads setting: when the setting for account reads of your Ottto account
-is off, the daemon asks Anthropic and OpenAI nothing about your account: no plan
-limits, no owner check, no daily usage totals, and no `claude` run that keeps a
-login signed in. Limits can be missing, and saved accounts are no longer kept
-signed in. A Codex sign-in you started still makes its check while it is open.
-What your coding apps save on your Mac themselves can still be uploaded. The Mac
-keeps the last answer in `account-reads.json`. Details:
+Account reads setting: when account reads are off in your Ottto account, the
+daemon asks Anthropic and OpenAI nothing about your account, except for the
+checks that finish a Codex sign-in you started. Limits can be missing, and saved
+accounts are no longer kept signed in. What your coding apps save on your Mac
+themselves can still be uploaded. Details:
 [The account reads setting](codex-accounts.md#the-account-reads-setting).
 
 Claude Code runs started by the daemon: while **Keep my Claude accounts signed
@@ -1097,9 +1095,9 @@ one already on its way finishes, and the rest is not sent. After Resume
 their next pass sends what is due then, as it is then. The context upload's
 report on its own run is dropped if the app is paused before it goes.
 
-**Pausing Codex** also stops daily usage comparisons, cloud task listing and
-their uploads for every Codex login on this installation. Data, permissions
-and exclusions stay in place. The comparison setting can still say enabled
+**Pausing Codex** also stops automatic limit reads, daily usage comparisons,
+cloud task listing and their uploads for every Codex login on this
+installation. Data, permissions and exclusions stay in place. The comparison setting can still say enabled
 while the app shows Paused. Requests already sent and Codex commands already
 running can finish.
 

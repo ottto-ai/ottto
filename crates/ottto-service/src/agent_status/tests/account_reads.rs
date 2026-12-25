@@ -28,7 +28,7 @@ fn disconnect(support: &Path) {
 }
 
 fn answer(enabled: Option<bool>) {
-    note_account_reads_answer(DEVICE, Instant::now(), enabled);
+    note_account_reads_answer(DEVICE, Instant::now(), enabled, false);
 }
 
 fn held(read: AccountRead) -> Option<ReadHeld> {
@@ -64,7 +64,7 @@ fn account_reads_follow_the_last_answer_of_the_connection() {
     assert_eq!(held(Automatic), Some(ReadHeld::Waiting));
     assert_eq!(held(ByHand), Some(ReadHeld::Waiting));
     assert!(account_reads_unanswered() && !account_reads_off());
-    note_account_reads_answer("another-device", Instant::now(), Some(true));
+    note_account_reads_answer("another-device", Instant::now(), Some(true), false);
     assert_eq!(held(ByHand), Some(ReadHeld::Waiting));
 
     // A server that never states the field, and none did before.
@@ -85,7 +85,7 @@ fn account_reads_follow_the_last_answer_of_the_connection() {
         assert_eq!(held(ByHand), Some(ReadHeld::Off), "{step}");
     }
     answer(Some(false));
-    note_account_reads_answer(DEVICE, before_off, Some(true));
+    note_account_reads_answer(DEVICE, before_off, Some(true), false);
     assert_eq!(held(ByHand), Some(ReadHeld::Off), "an older answer");
 
     account_reads_connection_changed(false).expect("sign out");
@@ -110,7 +110,7 @@ fn account_reads_follow_the_last_answer_of_the_connection() {
     connect(&support, "next-device");
     assert_eq!(held(ByHand), Some(ReadHeld::Off));
     assert!(account_reads_unanswered());
-    note_account_reads_answer("next-device", Instant::now(), None);
+    note_account_reads_answer("next-device", Instant::now(), None, false);
     assert_eq!(held(ByHand), None);
 
     // Forgetting this Mac drops an "off" too.

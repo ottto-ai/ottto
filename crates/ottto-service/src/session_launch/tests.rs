@@ -888,6 +888,7 @@ fn turn_account_reads_off(support: &Path) {
         device_id,
         std::time::Instant::now(),
         Some(false),
+        false,
     );
     assert!(crate::agent_status::account_reads_off());
 }

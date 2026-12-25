@@ -770,6 +770,7 @@ pub(super) fn prepare_sync_source_inner(
         &device.device_id,
         hint_requested_at,
         activity_hint.account_reads_enabled,
+        activity_hint.account_reads_report_accepted,
     );
     // Even a deferred pass can withdraw consent for in-memory sender evidence.
     daemon

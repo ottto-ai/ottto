@@ -13,6 +13,7 @@ fn turn_account_reads_off(support: &Path) {
         "synthetic-device",
         std::time::Instant::now(),
         Some(false),
+        false,
     );
     assert!(crate::agent_status::account_reads_off());
 }
@@ -46,4 +47,74 @@ fn only_an_open_codex_sign_in_reads_while_account_reads_are_off() {
         CodexAccountSetupOperationStateV1::SetupStopped
     );
     assert_eq!(counted_lines(&runs), 1);
+}
+
+/// [behaviour] Off: the checks that finish a Codex sign-in all run: the check
+/// of a waiting setup, its validation and the fresh read of its workspace.
+/// Once it has finished nothing reads for it, by any later start, and another
+/// open sign-in reads only its own login.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_finished_codex_sign_in_reads_nothing_more_while_account_reads_are_off() {
+    use crate::agent_status::{collect_registered_codex_slot_for_setup, CodexSetupRead};
+    let fixture = SignInFixture::new("codex-sign-in-reads-off", Duration::from_secs(60));
+    turn_account_reads_off(&fixture.root);
+    let reads = |slot_id: &str, operation_id: &str| {
+        let waiting = CodexSetupRead::WaitingForLogin {
+            operation_id,
+            explicit: true,
+        };
+        collect_registered_codex_slot_for_setup(slot_id, waiting).is_ok()
+            || collect_registered_codex_slot_for_setup(
+                slot_id,
+                CodexSetupRead::Validation { operation_id },
+            )
+            .is_ok()
+    };
+    let later_starts = |slot_id: &str, operation_id: &str| {
+        let before = fixture.app_server_runs();
+        assert!(!reads(slot_id, operation_id));
+        let _ = check_codex_account(1, operation_id, true);
+        assert_eq!(crate::agent_status::refresh_codex_quota_now().read, 0);
+        let tomorrow = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_secs()
+            + 24 * 60 * 60;
+        assert_eq!(crate::agent_status::codex_scheduled_round_now(tomorrow), 0);
+        assert_eq!(fixture.app_server_runs(), before);
+    };
+
+    // Ottto runs `codex login`: the validation and the workspace check read.
+    let (first_slot, first_home, ..) = fixture.connected_account(SIGN_IN_OPERATION);
+    assert_eq!(fixture.app_server_runs(), 2);
+    later_starts(&first_slot, SIGN_IN_OPERATION);
+
+    // A sign-in whose login the waiting check finds: that read validates it,
+    // and the workspace check reads once more.
+    let second = "codex_setup_6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b";
+    let second_home = open_waiting_codex_setup(second);
+    let expires_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time")
+        .as_secs() as i64
+        + 24 * 60 * 60;
+    write_synthetic_codex_auth(
+        &second_home,
+        &synthetic_codex_auth_with_claims("second-user", "second-workspace", expires_at),
+    );
+    // While it is open, the first login stays unread, also under its name.
+    assert!(!reads(&first_slot, SIGN_IN_OPERATION));
+    assert!(!reads(&first_slot, second));
+    assert_eq!(fixture.app_server_runs(), 2);
+    let checked = check_codex_account(1, second, false).expect("waiting check");
+    assert_eq!(
+        checked.setup_operation.state,
+        CodexAccountSetupOperationStateV1::Complete
+    );
+    assert_eq!(fixture.app_server_runs(), 4);
+    let second_slot = checked.setup_operation.slot_id.expect("slot");
+    later_starts(&second_slot, second);
+    assert_eq!(fixture.app_server_runs_for(&first_home), 2);
 }
