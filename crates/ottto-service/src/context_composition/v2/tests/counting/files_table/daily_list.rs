@@ -1,6 +1,16 @@
 //! The daily list names a file by the same look at the disk.
 use super::*;
 
+impl Env {
+    /// The full path of a file that is there.
+    pub(in crate::context_composition::v2::tests) fn file(&self, name: &str) -> String {
+        let path = self.workspace.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "x").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+}
+
 /// The files the daily list names, and the tokens of every file read.
 fn daily(root: &Path, source: Source, lines: &[Value]) -> (BTreeSet<String>, u64) {
     let (_, _, agg) = lists(root, source, "s.jsonl", lines);
@@ -103,6 +113,25 @@ fn a_read_file_has_its_path_its_own_name_or_none() {
         let found = daily(&root, Source::Claude, &lines);
         assert_eq!(found, (named(names), 10), "{file}");
     }
+}
+
+/// A folder's instruction file, loaded later, goes by name only from a line
+/// with a time.
+#[test]
+fn an_attached_file_is_named_only_from_a_line_with_a_time() {
+    let root = folders();
+    let read = |timed: bool| {
+        let mut line = json!({"type":"attachment","timestamp":at(3),"cwd":root.join("repo"),
+            "attachment":{"type":"nested_memory","filename":root.join("repo/src/a.rs"),"content":TEXT}});
+        if !timed {
+            line.as_object_mut().unwrap().remove("timestamp");
+        }
+        let (names, tokens) = daily(&root, Source::Claude, &[asks(&root, &[]), answers(0), line]);
+        assert!(tokens > 0);
+        names
+    };
+    assert_eq!(read(true), named(&["src/a.rs"]));
+    assert_eq!(read(false), named(&[]));
 }
 
 /// Two sessions in a folder, then what its upload lists: with git the path in

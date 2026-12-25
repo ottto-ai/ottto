@@ -1101,8 +1101,9 @@ fn attachment(
                 arrival(w, part, &att, &att["prompt"]);
             }
             // Only files read are listed (the top-file parts); a mentioned
-            // or changed file is context, not a read.
-            let file = filename.filter(|_| kind == Kind::FilesRead);
+            // or changed file is context, not a read. A line without a time
+            // names none.
+            let file = filename.filter(|_| kind == Kind::FilesRead && ts.is_some());
             let slot = Slot::plain(kind, part);
             let key = Key::part(part.as_str());
             entered(out, state, copied, key, tokens, weight);

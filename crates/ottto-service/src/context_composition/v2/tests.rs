@@ -786,14 +786,6 @@ impl Env {
         }
     }
 
-    /// The full path of a file that is there.
-    fn file(&self, name: &str) -> String {
-        let path = self.workspace.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "x").unwrap();
-        path.to_string_lossy().into_owned()
-    }
-
     fn cwd(&self) -> String {
         self.workspace.to_string_lossy().into_owned()
     }
@@ -3405,6 +3397,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
 #[test]
 fn incremental_scope_totals_equal_full_recompute_after_appends() {
     let env = Env::new("composition-incremental-recompute");
+    let file = |n: usize| env.file(&format!("src/f{}.rs", n % 3));
     let now = base_now();
     let cwd = env.cwd();
     let paths: Vec<_> = (0..12)
@@ -3414,12 +3407,7 @@ fn incremental_scope_totals_equal_full_recompute_after_appends() {
         write_records(
             path,
             &as_session(
-                claude_read_turn(
-                    &cwd,
-                    now.date(),
-                    1,
-                    &env.file(&format!("src/f{}.rs", n % 3)),
-                ),
+                claude_read_turn(&cwd, now.date(), 1, &file(n)),
                 &format!("session{n}"),
             ),
         );
@@ -3429,12 +3417,7 @@ fn incremental_scope_totals_equal_full_recompute_after_appends() {
         append_records(
             path,
             &as_session(
-                claude_read_turn(
-                    &cwd,
-                    now.date(),
-                    2,
-                    &env.file(&format!("src/f{}.rs", (n + 1) % 3)),
-                ),
+                claude_read_turn(&cwd, now.date(), 2, &file(n + 1)),
                 &format!("session{n}"),
             ),
         );
