@@ -1,15 +1,18 @@
 //! Commands Codex logs as a list: the shell, a flag and the script.
 use super::*;
 
+/// Long enough that every file a command reads gets tokens.
+const TEXT: &str = "forty characters of text make ten tokens";
+
 /// The lines of one cell in `/work/repo` that ran `list`, before its output.
 fn ran(list: Value) -> [String; 3] {
-    let item = with(command("", "done"), "command", list);
+    let item = with(command("", TEXT), "command", list);
     let item = with(item, "cwd", json!("/work/repo"));
     [cell(1, "id"), usage(2, 1, 100, 10, 0), inner(2, item)]
 }
 
 fn output() -> [String; 2] {
-    [cell_output(3, "id", &["done"]), usage(4, 2, 220, 0, 0)]
+    [cell_output(3, "id", &[TEXT]), usage(4, 2, 220, 0, 0)]
 }
 
 fn day(list: Value) -> DaySums {
