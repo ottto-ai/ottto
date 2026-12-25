@@ -899,6 +899,7 @@ fn build_request_for_workspace(
     }
     if policy.names() {
         annotate_skill_origins(&mut parsed.skills, home);
+        name_connectors(&mut parsed.mcp_tools);
     }
     let config_hash = request_content_hash(&parsed)?;
     Ok(ContextFootprintIngestRequest {
@@ -1760,17 +1761,25 @@ fn parse_named_item_row(cells: &[String], kind: &str) -> Option<ContextFootprint
     })
 }
 
+/// Puts a shared name in place of an id. Only where names are sent: the
+/// counts sent without names tell one server from another.
+fn name_connectors(tools: &mut [ContextFootprintMcpToolInput]) {
+    for tool in tools {
+        for name in [&mut tool.name, &mut tool.server] {
+            if let Some(shared) = without_ids(name, OTHER_CONNECTOR) {
+                *name = shared;
+            }
+        }
+    }
+}
+
 fn parse_mcp_tool_row(cells: &[String]) -> Option<ContextFootprintMcpToolInput> {
     if cells.len() < 3 {
         return None;
     }
-    let named = |cell: &str| {
-        let name = safe_mcp_identity(cell)?;
-        Some(without_ids(&name, OTHER_CONNECTOR).unwrap_or(name))
-    };
     Some(ContextFootprintMcpToolInput {
-        name: named(&cells[0])?,
-        server: named(&cells[1])?,
+        name: safe_mcp_identity(&cells[0])?,
+        server: safe_mcp_identity(&cells[1])?,
         tokens: parse_token_count(&cells[2])?,
     })
 }

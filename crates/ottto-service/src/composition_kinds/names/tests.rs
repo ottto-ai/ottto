@@ -64,6 +64,9 @@ fn labels_are_checked_before_joining() {
         &compact[..16],
         &format!("claude_ai_{id}"),
         &format!("CLAUDE_AI_{compact}"),
+        &format!("plugin_x_{}", &compact[..16]),
+        &format!("{}_read", &compact[..16]),
+        &format!("{id}_read"),
     ] {
         for form in [
             "#/read",
@@ -80,7 +83,11 @@ fn labels_are_checked_before_joining() {
             );
         }
     }
-    for name in ["feedface/read", "mcp__claude_ai_Slack__a___b", "Read"] {
+    for name in [
+        "feedface/read",
+        "mcp__claude_ai_Slack__a___b_search",
+        "Read",
+    ] {
         assert_eq!(without_ids(name, "x"), None);
     }
     assert_eq!(&*connector_name(id, id), "other connector");

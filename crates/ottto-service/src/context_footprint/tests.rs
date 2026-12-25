@@ -2739,14 +2739,21 @@ fn every_daemon_git_process_is_built_by_git_command() {
     assert!(body.contains(&spawns[0]), "{body}");
 }
 
-/// An id is not sent as a name.
+/// With names on, no id is sent as a name. The rows as read keep two servers
+/// apart, which the counts sent with names off need.
 #[test]
-fn an_mcp_tool_row_names_no_server_by_id() {
-    let id = "12345678-abcd-4234-8234-123456789abc";
-    let row = [format!("mcp__{id}__read"), id.into(), "12".into()];
-    let row = parse_mcp_tool_row(&row).unwrap();
-    assert_eq!(row.name, "mcp__other connector__read");
-    assert_eq!((row.server.as_str(), row.tokens), ("other connector", 12));
+fn a_footprint_names_no_server_by_id() {
+    let row = |first: char| {
+        let id = format!("{first}2345678-abcd-4234-8234-123456789abc");
+        parse_mcp_tool_row(&[format!("mcp__{id}__read"), id, "12".into()]).unwrap()
+    };
+    let mut rows = [row('1'), row('2')];
+    assert_ne!(rows[0].server, rows[1].server);
+    name_connectors(&mut rows);
+    for row in rows {
+        assert_eq!(row.name, "mcp__other connector__read");
+        assert_eq!((row.server.as_str(), row.tokens), ("other connector", 12));
+    }
 }
 
 fn context_markdown_with_mcp_tools(count: usize) -> String {

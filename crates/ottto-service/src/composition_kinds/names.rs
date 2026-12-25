@@ -292,21 +292,20 @@ pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
 /// Where the rows of a connector without a name go.
 pub(crate) const OTHER_CONNECTOR: &str = "other connector";
 
-/// Whether an id stands where a server's name would be: a UUID, or one long
-/// hex word. The server reads names the same way.
-pub(crate) fn named_by_id(server: &str) -> bool {
-    if server.len() < 16 {
-        return false;
-    }
-    let name = server.trim().to_ascii_lowercase();
-    let name = name.strip_prefix("claude_ai_").unwrap_or(&name);
-    let hex = |c: char| c.is_ascii_hexdigit();
-    name.len() >= 16 && (name.chars().all(hex) || holds_id(name))
+/// Whether an id stands in this part of a name: a UUID, or one long hex word,
+/// with other words around it or not (`claude_ai_<id>`, `<id>_<tool>`).
+pub(crate) fn named_by_id(part: &str) -> bool {
+    let long_hex = |word: &str| word.len() >= 16 && word.chars().all(|c| c.is_ascii_hexdigit());
+    let mut words = part.split(|c: char| !c.is_ascii_alphanumeric());
+    words.any(long_hex) || holds_id(part)
 }
 
 /// `<server>/<tool>` or `mcp__<server>__<tool>` with `word` for each part that
-/// is an id, also one behind another server's name. `None` when no part is.
+/// has an id, also one behind another server's name. `None` when no part has.
 pub(crate) fn without_ids(name: &str, word: &str) -> Option<String> {
+    if name.len() < 16 {
+        return None;
+    }
     let mut found = false;
     let mut sides = Vec::new();
     for side in name.split('/') {
