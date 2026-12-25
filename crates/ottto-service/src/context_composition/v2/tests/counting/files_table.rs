@@ -3,6 +3,8 @@ use super::*;
 use crate::composition_kinds::repository_hash;
 use crate::context_counter::FileRow;
 
+mod daily_list;
+
 const TEXT: &str = "forty characters of text make ten tokens";
 
 /// A checkout `repo`, a folder `outside` beside it and a link from one to the
@@ -58,6 +60,17 @@ fn read(path: &str) -> (&'static str, Value) {
 
 /// The session's name and the files its lines read, by path and type.
 fn files(root: &Path, source: Source, path: &str, lines: &[Value]) -> (String, Vec<FileRow>) {
+    let (session, rows, _) = lists(root, source, path, lines);
+    (session, rows)
+}
+
+/// `files`, and the totals the daily list is made from.
+fn lists(
+    root: &Path,
+    source: Source,
+    path: &str,
+    lines: &[Value],
+) -> (String, Vec<FileRow>, Aggregate) {
     let path = root.join(path);
     write_records(&path, lines);
     let (mut index, _) = window_upload::tests::enabled();
@@ -68,13 +81,14 @@ fn files(root: &Path, source: Source, path: &str, lines: &[Value]) -> (String, V
         .unwrap();
     let workspace = root.join("repo");
     let hash = repository_hash(&workspace).unwrap();
+    let mut agg = Aggregate::default();
     let mut out = LineSink {
         replay: ReplayWatch::default(),
         replay_seed: None,
         place: None,
         sink: Sink {
             base: &Aggregate::default(),
-            agg: &mut Aggregate::default(),
+            agg: &mut agg,
             contribution: &mut Contribution::default(),
             window: wide(),
             generation: 1,
@@ -105,7 +119,7 @@ fn files(root: &Path, source: Source, path: &str, lines: &[Value]) -> (String, V
         rows.extend(serde_json::from_value::<Vec<FileRow>>(unit[1]["files"].clone()).unwrap());
     }
     rows.sort();
-    (state.session.to_string(), rows)
+    (state.session.to_string(), rows, agg)
 }
 
 fn claude(root: &Path, calls: &[(&str, Value)]) -> Vec<FileRow> {
