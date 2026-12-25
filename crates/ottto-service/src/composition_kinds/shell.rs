@@ -182,9 +182,10 @@ pub(crate) struct ShellSegment {
     pub(crate) class: ShellClass,
     /// The files a read shows: joined to the folder the pipeline runs in when
     /// relative and that folder is known, else as written. A path git reads
-    /// from the checkout root is the folder git runs in, `FROM_ROOT` and the
-    /// path. Empty when the read names no file the text can show (standard
-    /// input, unknown variables, globs). Only reads carry paths.
+    /// from the checkout root is the folder git runs in (nothing when it is
+    /// not known), `FROM_ROOT` and the path. Empty when the read names no file
+    /// the text can show (standard input, unknown variables, globs). Only
+    /// reads carry paths.
     pub(crate) paths: Vec<String>,
 }
 
@@ -323,8 +324,10 @@ struct EvalState {
     /// The folder relative paths join to; `None` when unknown.
     base: Option<String>,
     /// The folder git runs in, also below `~`; `None` when unknown or left
-    /// open, by a `cd` in one branch or in brackets that ended.
+    /// open, by a `cd` in a branch or loop or in brackets that ended.
     git_dir: Option<String>,
+    /// Branches and loops not closed yet.
+    blocks: usize,
     vars: Vec<(String, String)>,
 }
 
@@ -335,6 +338,7 @@ impl EvalState {
             naming,
             git_dir: base.clone(),
             base,
+            blocks: 0,
             vars: Vec::new(),
         }
     }
@@ -737,12 +741,11 @@ fn eval_script(script: &str, state: &mut EvalState, out: &mut Vec<ShellSegment>,
             Tok::Pipe => pipeline.push(SimpleCommand::default()),
             Tok::Separator | Tok::Or | Tok::Open | Tok::Close => {
                 let stages = std::mem::replace(&mut pipeline, vec![SimpleCommand::default()]);
-                let first = stages[0].words.first().map(|word| word.text.as_str());
-                let branch = after_or || matches!(first, Some("then" | "else" | "elif" | "do"));
-                after_or = token == Tok::Or || after_or && first.is_none();
+                let branch = after_or;
+                after_or = token == Tok::Or || after_or && stages[0].words.is_empty();
                 let before = state.git_dir.clone();
                 eval_pipeline(stages, state, out, depth);
-                let mut open = branch && state.git_dir != before;
+                let mut open = (branch || state.blocks > 0) && state.git_dir != before;
                 match token {
                     Tok::Open => groups.push(state.git_dir.clone()),
                     Tok::Close => open |= groups.pop().is_some_and(|dir| dir != state.git_dir),
@@ -1036,6 +1039,13 @@ fn eval_command(command: SimpleCommand, index: usize, state: &mut EvalState, dep
             break;
         }
     }
+    for word in words.iter().take(start + 1) {
+        match word.text.as_str() {
+            "if" | "for" | "while" | "until" | "case" => state.blocks += 1,
+            "fi" | "done" | "esac" => state.blocks = state.blocks.saturating_sub(1),
+            _ => {}
+        }
+    }
     if let Some(naming) = &mut state.naming {
         for word in words.iter().take(start + 1) {
             match word.text.as_str() {
@@ -1158,9 +1168,7 @@ fn eval_words(
                     skip += 1;
                 } else if program == "env" && (text == "-C" || text == "--chdir") {
                     let dir = words.get(skip + 1).and_then(|word| resolve(word, state));
-                    state.git_dir = dir
-                        .as_deref()
-                        .and_then(|dir| join(state.git_dir.as_deref(), dir));
+                    state.git_dir = None;
                     state.base = dir.and_then(|dir| join(state.base.as_deref(), &dir));
                     skip += 2;
                 } else if text.starts_with('-') {
@@ -1264,6 +1272,7 @@ fn eval_words(
             let mut nested = EvalState {
                 base: state.base.clone(),
                 git_dir: state.git_dir.clone(),
+                blocks: state.blocks,
                 vars: state.vars.clone(),
                 naming: state.naming.as_ref().map(|naming| Naming {
                     strip_rtk: naming.strip_rtk,
@@ -1372,6 +1381,7 @@ fn class_of_program(program: &str, args: &[Word]) -> ShellClass {
 /// `git [-C dir] [global flags] <subcommand> ...`.
 fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
     let mut dir = state.git_dir.clone();
+    let mut elsewhere = false;
     let mut index = 0;
     while let Some(word) = args.get(index) {
         let text = word.text.as_str();
@@ -1383,7 +1393,7 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
             index += 2;
         } else if text.starts_with("--git-dir") || text.starts_with("--work-tree") {
             // Another checkout than the folder's.
-            dir = None;
+            elsewhere = true;
             index += if text.contains('=') { 1 } else { 2 };
         } else if matches!(text, "-c" | "--namespace") {
             index += 2;
@@ -1409,7 +1419,10 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
             // `git show rev:path` prints the file at `rev`. git reads `path`
             // from the checkout root, which this parser does not know, so the
             // folder stays apart; only `rev:./path` and `rev:../path` are
-            // relative to the folder git runs in.
+            // relative to the folder git runs in. With a flag, git may show
+            // something else, or the word may be the flag's.
+            let shows = |word: &Word| !word.text.starts_with('-') || word.text == "-p";
+            let dir = dir.filter(|_| !elsewhere && rest.iter().all(shows));
             let paths: Vec<String> = rest
                 .iter()
                 .filter(|word| !word.text.starts_with('-'))
@@ -1418,15 +1431,15 @@ fn eval_git(args: &[Word], state: &mut EvalState) -> Stage {
                 .filter_map(|text| {
                     let (_, path) = text.split_once(':')?;
                     if path.is_empty() || path.starts_with('/') {
-                        None
-                    } else if path.starts_with("./") || path.starts_with("../") {
-                        join(dir.as_deref(), path)
-                    } else {
-                        let path = join(None, path)?;
-                        Some(match &dir {
-                            Some(dir) => format!("{dir}{FROM_ROOT}{path}"),
-                            None => path,
-                        })
+                        return None;
+                    }
+                    let from_dir = path.starts_with("./") || path.starts_with("../");
+                    match &dir {
+                        Some(dir) if from_dir => join(Some(dir), path),
+                        _ => {
+                            let dir = dir.as_deref().unwrap_or_default();
+                            Some(format!("{dir}{FROM_ROOT}{}", join(None, path)?))
+                        }
                     }
                 })
                 .take(MAX_SHELL_PATH_TOKENS)

@@ -4,7 +4,7 @@ use super::*;
 
 /// A command run in `repo`, the name in the window's list and the one in the
 /// daily list. The home folder is the one that holds `repo`.
-const COMMANDS: [(&str, Option<&str>, Option<&str>); 36] = [
+const COMMANDS: [(&str, Option<&str>, Option<&str>); 46] = [
     ("git show main:src/a.rs", Some("src/a.rs"), Some("src/a.rs")),
     // From the root, whatever folder of the checkout git runs in.
     (
@@ -70,12 +70,42 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 36] = [
     ("git -C \"$DIR\" show main:src/a.rs", None, None),
     ("git --git-dir=../other/.git show main:src/a.rs", None, None),
     ("git --git-dir ../other/.git show main:src/a.rs", None, None),
+    (
+        "git --git-dir=../other/.git -C ~/repo show main:src/a.rs",
+        None,
+        None,
+    ),
+    ("git -C \"$DIR\" show main:~/repo/src/a.rs", None, None),
+    ("env -C ../other true; git show main:src/a.rs", None, None),
+    // Git shows no file, or the word is a flag's.
+    ("git show -S 'main:src/a.rs' HEAD", None, None),
+    ("git cat-file -t main:src/a.rs", None, None),
     // The command leaves open which folder applies.
     ("cd src || cd ..; git show main:src/a.rs", None, None),
     ("cd src ||\n cd ..; git show main:src/a.rs", None, None),
     ("(cd src && ls); git show main:src/a.rs", None, None),
     ("if x; then cd src; fi; git show main:src/a.rs", None, None),
+    (
+        "if x; then\n cd src\nfi\ngit show main:src/a.rs",
+        None,
+        None,
+    ),
+    (
+        "for d in x; do\n ls\n cd src\ndone; git show main:src/a.rs",
+        None,
+        None,
+    ),
     // It does not here.
+    (
+        "if x; then ls; fi; cd src; git show main:src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "git cat-file -p main:src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
     (
         "(cd src && ls); cd ~/repo; git show main:src/a.rs",
         Some("src/a.rs"),
@@ -105,6 +135,8 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 36] = [
     ("cat ~/outside/inner/src/a.rs", None, Some("a.rs")),
     ("cat ~/repo/src/gone.rs", None, None),
     ("cat '~other/repo/src/a.rs'", None, None),
+    // Only git follows a `cd` below the home folder.
+    ("cd ~/repo/src; cat a.rs", None, None),
 ];
 
 #[test]
