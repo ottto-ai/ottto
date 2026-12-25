@@ -4,7 +4,7 @@ use super::*;
 
 /// A command run in `repo`, the name in the window's list and the one in the
 /// daily list. The home folder is the one that holds `repo`.
-const COMMANDS: [(&str, Option<&str>, Option<&str>); 29] = [
+const COMMANDS: [(&str, Option<&str>, Option<&str>); 36] = [
     ("git show main:src/a.rs", Some("src/a.rs"), Some("src/a.rs")),
     // From the root, whatever folder of the checkout git runs in.
     (
@@ -23,6 +23,39 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 29] = [
         Some("src/a.rs"),
     ),
     ("cd src && git show main:a.rs", None, None),
+    (
+        "cd ~/repo && git show main:src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "cd ~/repo; cd src; git show main:src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "git -C ~/repo/src show main:src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    ("cd ~ && git show main:src/a.rs", None, None),
+    // From the folder git runs in.
+    (
+        "cd src && git show main:./a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "cd src && git show main:../src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    (
+        "cd ~/repo/src && git show main:./a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
+    ("cd src || cd ..; git show main:./src/a.rs", None, None),
     // Only in the other version.
     ("git show main:src/gone.rs", None, None),
     // The words before the colon look like a path.
@@ -37,14 +70,17 @@ const COMMANDS: [(&str, Option<&str>, Option<&str>); 29] = [
     ("git -C \"$DIR\" show main:src/a.rs", None, None),
     ("git --git-dir=../other/.git show main:src/a.rs", None, None),
     ("git --git-dir ../other/.git show main:src/a.rs", None, None),
-    ("git show main:./src/a.rs", None, None),
-    ("cd src && git show main:../src/a.rs", None, None),
     // The command leaves open which folder applies.
     ("cd src || cd ..; git show main:src/a.rs", None, None),
     ("cd src ||\n cd ..; git show main:src/a.rs", None, None),
     ("(cd src && ls); git show main:src/a.rs", None, None),
     ("if x; then cd src; fi; git show main:src/a.rs", None, None),
     // It does not here.
+    (
+        "(cd src && ls); cd ~/repo; git show main:src/a.rs",
+        Some("src/a.rs"),
+        Some("src/a.rs"),
+    ),
     (
         "cd src || exit 1; git show main:src/a.rs",
         Some("src/a.rs"),

@@ -824,18 +824,22 @@ impl GitRootCache {
     }
 
     /// The full path to check for a file a call named: `~/` is the home
-    /// folder, and `<folder>//<path>` (`ShellSegment::paths`) is below the
-    /// root of the checkout that holds the folder, `None` without one.
+    /// folder, and a path after `FROM_ROOT` is below the root of the checkout
+    /// that holds the folder, `None` without one.
     pub(crate) fn full_path<'a>(&self, raw: &'a str) -> Option<Cow<'a, str>> {
-        if let Some(path) = raw.strip_prefix("~/") {
-            let full = self.home.as_ref()?.join(path);
-            return Some(shell::normalize_lexically(full.to_str()?).into());
-        }
-        let Some((folder, path)) = raw.split_once("//") else {
-            return Some(raw.into());
+        let below_home = |raw: &'a str| match raw.strip_prefix('~') {
+            Some(path) if path.is_empty() || path.starts_with('/') => {
+                let full = format!("{}{path}", self.home.as_ref()?.to_str()?);
+                Some(Cow::from(shell::normalize_lexically(&full)))
+            }
+            _ => Some(raw.into()),
         };
+        let Some((folder, path)) = raw.split_once(shell::FROM_ROOT) else {
+            return below_home(raw);
+        };
+        let folder = below_home(folder)?;
         // Git looks for the root from the real folder, not from a link to it.
-        let folder = folder.starts_with('/').then_some(Path::new(folder))?;
+        let folder = folder.starts_with('/').then_some(Path::new(&*folder))?;
         let folder = folder.canonicalize().ok()?;
         let is_root = |folder: &&Path| folder.join(".git").symlink_metadata().is_ok();
         let full = folder.ancestors().find(is_root)?.join(path);

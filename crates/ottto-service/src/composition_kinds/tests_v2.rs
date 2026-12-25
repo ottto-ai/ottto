@@ -112,19 +112,18 @@ fn shell_commands_split_into_output_segments() {
         ),
         ("git -C /other status", vec![(Git, vec![])]),
         // `rev:path` is relative to the checkout root, so the folder stays
-        // apart; `rev:./path` is relative to the folder git runs in and
-        // stays as written.
+        // apart; `rev:./path` is relative to the folder git runs in.
         (
             "git -C /other show HEAD:src/a.rs",
-            vec![(Read, paths(&["/other//src/a.rs"]))],
+            vec![(Read, paths(&["/other/\0/src/a.rs"]))],
         ),
         (
             "cd sub && git show abc123:docs/x.md",
-            vec![(Read, paths(&["/w/repo/sub//docs/x.md"]))],
+            vec![(Read, paths(&["/w/repo/sub/\0/docs/x.md"]))],
         ),
         (
             "cd sub && git show HEAD:./x.md HEAD:../y.md",
-            vec![(Read, paths(&["x.md", "../y.md"]))],
+            vec![(Read, paths(&["/w/repo/sub/x.md", "/w/repo/y.md"]))],
         ),
         ("git show HEAD", vec![(Git, vec![])]),
         ("git grep -n foo", vec![(Search, vec![])]),
