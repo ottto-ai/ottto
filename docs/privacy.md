@@ -942,13 +942,6 @@ sent. Turning off **Keep my Claude accounts signed in** stops the scheduled
 requests; **Refresh limits**, setup and account checks still make them. Details:
 [How Ottto sees your Claude accounts](claude-accounts.md).
 
-Account reads setting: when account reads are off in your Ottto account, the
-daemon asks Anthropic and OpenAI nothing about your account, except for the
-checks that finish a Codex sign-in you started. Limits can be missing, and saved
-accounts are no longer kept signed in. What your coding apps save on your Mac
-themselves can still be uploaded. Details:
-[The account reads setting](codex-accounts.md#the-account-reads-setting).
-
 Claude Code runs started by the daemon: while **Keep my Claude accounts signed
 in** is on (it is on until you turn it off), when a Claude login's access token
 is within five minutes of expiring or has expired, the daemon runs
@@ -1095,9 +1088,9 @@ one already on its way finishes, and the rest is not sent. After Resume
 their next pass sends what is due then, as it is then. The context upload's
 report on its own run is dropped if the app is paused before it goes.
 
-**Pausing Codex** also stops automatic limit reads, daily usage comparisons,
-cloud task listing and their uploads for every Codex login on this
-installation. Data, permissions and exclusions stay in place. The comparison setting can still say enabled
+**Pausing Codex** also stops daily usage comparisons, cloud task listing and
+their uploads for every Codex login on this installation. Data, permissions
+and exclusions stay in place. The comparison setting can still say enabled
 while the app shows Paused. Requests already sent and Codex commands already
 running can finish.
 
