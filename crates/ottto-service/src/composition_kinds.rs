@@ -11,8 +11,7 @@
 //! their parts (`v2`). The kinds_version 1 kinds and `Part::Unsplit` remain
 //! because stored state written by older builds still names them;
 //! `codex_cell` gives an `Unsplit` call's whole output to its class.
-//! `GitRootCache` looks up repository folders only when built with
-//! `GitRootCache::v2`.
+//! `GitRootCache` alone looks at the disk: which repository a file is in.
 //!
 //! `shell` holds the lexical shell-command parser shared with the
 //! session-start facts, so there is one parser for both.
@@ -21,6 +20,7 @@ pub(crate) mod family;
 pub(crate) mod names;
 pub(crate) mod shell;
 mod v2;
+pub(crate) use v2::{claude_behind_reminders, message_texts, split_reminders};
 
 use crate::context_footprint::{plain_text, safe_text};
 pub(crate) use family::{is_provider, provider};
@@ -707,49 +707,27 @@ pub(crate) fn codex_message(ctx: &LineCtx, role: &str, label: ContentLabel, text
 // File names.
 // -------------------------------------------------------------------------
 
-/// Most folders remembered by one cache.
+/// Most checkouts, and most file paths, remembered by one cache. At the limit
+/// a new checkout is not looked up and `skipped` counts it; the paths are
+/// forgotten and checked again when they come back, so no path goes unchecked.
 pub(crate) const MAX_CACHED_FOLDERS: usize = 4096;
-/// Once one scan has checked this many paths, new files read get none.
-/// Instruction files can add `MAX_CACHED_FOLDERS` more.
-pub(crate) const READ_PATHS: usize = 3072;
 
-/// Folder-to-repository lookups shared across one workspace's files. The
-/// default looks nothing up and only strips the workspace
-/// prefix; `GitRootCache::v2` also finds each folder's checkout root (the
-/// nearest folder holding `.git`, one `stat` per folder walked) and that
-/// checkout's repository hash (once per root, from the files under `.git`,
-/// without running git), so a file in another checkout of the same
-/// repository keeps its repo-relative path. Once a map holds
-/// `MAX_CACHED_FOLDERS` entries, new folders and roots are not looked up
-/// (the file keeps its basename) and `skipped` counts them. The same holds
-/// for file paths: past the caller's limit in one scan, a file is counted
-/// without a name.
+/// Which repository a file is in, shared by every scope of one scan: each
+/// checkout's repository hash is read once (from the files under `.git`,
+/// without running git), so a file in any checkout of the scope's repository
+/// has its path there.
 #[derive(Debug)]
 pub(crate) struct GitRootCache {
-    lookup: bool,
-    /// Folder -> its checkout root, or `None` outside any checkout.
-    roots: std::collections::HashMap<String, Option<String>>,
     /// Checkout root -> repository hash.
     hashes: std::collections::HashMap<String, Option<String>>,
-    /// Lookups not made because a map was full.
+    /// Checkouts not looked up because `hashes` was full.
     skipped: u64,
+    /// Paths checked in this scan.
+    checked: u64,
     repository_hash: fn(&Path) -> Option<String>,
     /// Files already checked, by the path as logged: the hash of
     /// the repository and the path in it, when that path is plain.
     plain_paths: std::collections::HashMap<String, Option<(String, String)>>,
-}
-
-impl Default for GitRootCache {
-    fn default() -> Self {
-        Self {
-            lookup: false,
-            roots: Default::default(),
-            hashes: Default::default(),
-            skipped: 0,
-            repository_hash,
-            plain_paths: Default::default(),
-        }
-    }
 }
 
 /// Largest `.git` or `commondir` file read.
@@ -808,46 +786,24 @@ pub(crate) fn repository_hash(root: &Path) -> Option<String> {
 }
 
 impl GitRootCache {
-    /// A cache that looks up checkout roots (kinds_version 2).
     pub(crate) fn v2() -> Self {
         Self {
-            lookup: true,
-            ..Self::default()
+            hashes: Default::default(),
+            skipped: 0,
+            checked: 0,
+            repository_hash,
+            plain_paths: Default::default(),
         }
     }
 
-    /// Lookups not made because the cache was full (a health counter's
-    /// input).
+    pub(crate) fn checked(&self) -> u64 {
+        self.checked
+    }
+
+    /// Checkouts not looked up because the cache was full (a health
+    /// counter's input).
     pub(crate) fn skipped(&self) -> u64 {
         self.skipped
-    }
-
-    /// The checkout root holding `folder` (absolute, normalized).
-    fn root_of(&mut self, folder: &str) -> Option<String> {
-        let mut walked = Vec::new();
-        let mut found = None;
-        let mut current = Some(Path::new(folder));
-        while let Some(dir) = current {
-            let key = dir.to_string_lossy();
-            if let Some(cached) = self.roots.get(key.as_ref()) {
-                found = cached.clone();
-                break;
-            }
-            if self.roots.len() + walked.len() >= MAX_CACHED_FOLDERS {
-                self.skipped += 1;
-                return None;
-            }
-            walked.push(key.into_owned());
-            if dir.join(".git").symlink_metadata().is_ok() {
-                found = Some(dir.to_string_lossy().into_owned());
-                break;
-            }
-            current = dir.parent();
-        }
-        for dir in walked {
-            self.roots.insert(dir, found.clone());
-        }
-        found
     }
 
     fn root_hash(&mut self, root: &str) -> Option<String> {
@@ -863,44 +819,17 @@ impl GitRootCache {
         hash
     }
 
-    /// `raw` relative to its checkout root, when that checkout is the
-    /// workspace's repository.
-    fn in_repository(&mut self, raw: &str, ws_repo_hash: &str) -> Option<String> {
-        let folder = Path::new(raw).parent()?.to_str()?;
-        let root = self.root_of(folder)?;
-        if self.root_hash(&root).as_deref() != Some(ws_repo_hash) {
-            return None;
-        }
-        Path::new(raw)
-            .strip_prefix(&root)
-            .ok()
-            .map(|rel| rel.to_string_lossy().into_owned())
-            .filter(|rel| !rel.is_empty())
-    }
-}
-
-impl GitRootCache {
     /// A file's path in the checkout of this repository that
     /// holds it, or `None` unless the path is provably plain (`plain_path`).
-    /// Each path is checked once per scan, up to `paths` of them. Nothing is
-    /// kept for the next one.
-    pub(crate) fn path_in_repository(
-        &mut self,
-        raw: &str,
-        hash: &str,
-        paths: usize,
-    ) -> Option<String> {
-        if !self.lookup {
-            return None;
-        }
+    pub(crate) fn path_in_repository(&mut self, raw: &str, hash: &str) -> Option<String> {
         if !self.plain_paths.contains_key(raw) {
-            if self.plain_paths.len() >= paths {
-                self.skipped += 1;
-                return None;
+            if self.plain_paths.len() >= MAX_CACHED_FOLDERS {
+                self.plain_paths.clear();
             }
             let plain = plain_path(raw).and_then(|(root, relative)| {
                 Some((self.root_hash(root.to_str()?)?, relative.to_string()))
             });
+            self.checked += 1;
             self.plain_paths.insert(raw.to_string(), plain);
         }
         let (repository, relative) = self.plain_paths.get(raw)?.as_ref()?;
@@ -933,61 +862,6 @@ fn plain_path(raw: &str) -> Option<(&Path, &str)> {
         }
     }
     None
-}
-
-/// Make a transcript-referenced path safe for the aggregate payload: strip the
-/// workspace prefix to a repo-relative path (with a `GitRootCache::v2`, also
-/// the root of another checkout of the workspace's repository), else reduce to
-/// a bare basename. Returns `None` when even the basename would leak a
-/// path/secret.
-pub(crate) fn repo_relative(
-    raw: &str,
-    workspace: &Path,
-    ws_repo_hash: Option<&str>,
-    cache: &mut GitRootCache,
-) -> Option<String> {
-    let normalized;
-    let raw = if cache.lookup && raw.starts_with('/') {
-        normalized = shell::normalize_lexically(raw);
-        normalized.as_str()
-    } else {
-        raw
-    };
-    let candidate = Path::new(raw)
-        .strip_prefix(workspace)
-        .ok()
-        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-        .filter(|rel| !rel.is_empty())
-        .or_else(|| {
-            let hash = ws_repo_hash.filter(|_| cache.lookup && raw.starts_with('/'))?;
-            cache.in_repository(raw, hash)
-        })
-        .or_else(|| {
-            Path::new(raw)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-        })?;
-    if candidate.starts_with('/')
-        || candidate.starts_with('~')
-        || candidate.starts_with('\\')
-        || candidate.contains("..")
-        || candidate.contains(":/")
-        || candidate.contains(":\\")
-    {
-        return None;
-    }
-    // Reuse the footprint secret/path guard; require the value to survive it.
-    let safe = safe_text(&candidate, 512)?;
-    if safe != candidate {
-        // safe_text collapses internal whitespace; a name that changed under
-        // normalization is suspicious, keep the normalized form only if it is
-        // still a plain relative token.
-        if safe.starts_with('/') || safe.contains("..") {
-            return None;
-        }
-    }
-    Some(safe.chars().take(512).collect())
 }
 
 // -------------------------------------------------------------------------

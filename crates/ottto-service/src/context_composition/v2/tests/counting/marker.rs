@@ -317,6 +317,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     let first = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(first.windows["marker_ack_failed"], 1);
     assert_eq!(first.uploads_start_lost, None, "a receipt it cannot read");
+    assert_eq!(first.windows["receipt_unread"], 1);
     assert_eq!(first.files_read, 1);
     assert!(!marker(&env).exists());
     assert!(receiver.posts.is_empty());
@@ -326,6 +327,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     let blocked = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(blocked.windows["marker_ack_failed"], 1);
     assert_eq!(blocked.uploads_start_lost, None);
+    assert_eq!(blocked.windows["receipt_unread"], 1);
     assert_eq!(blocked.pins_rebuilt, 0);
     assert!(receiver.posts.is_empty());
 
@@ -334,6 +336,7 @@ fn unreadable_first_marker_ack_is_checked_again_before_sending() {
     let retry = env.run(SOURCE, now, Some(&mut receiver));
     assert_eq!(retry.files_read, 0);
     assert_eq!(retry.uploads_start_lost, Some(0));
+    assert!(!retry.windows.contains_key("receipt_unread"));
     assert_eq!(retry.windows["markers_created"], 1);
     assert_eq!(receiver.unit(0)["requests"], 1);
     env.run(SOURCE, now, Some(&mut receiver));

@@ -1001,6 +1001,125 @@ fn claude_user_text_authors_and_reports() {
     );
 }
 
+/// A user record with its sender as Claude Code states it, or none.
+fn sent(origin: Option<&str>, content: Value) -> Value {
+    let mut line = json!({"type": "user", "message": {"role": "user", "content": content}});
+    if let Some(origin) = origin {
+        line["turnOrigin"] = json!(origin);
+    }
+    line
+}
+
+/// [behaviour] Only complete reminders in front of a text are cut from it.
+#[test]
+fn an_open_reminder_or_nothing_behind_it_stays_a_reminder() {
+    let one = "<system-reminder>a</system-reminder>";
+    for (text, expected) in [
+        ("fix it", ("", "fix it")),
+        ("", ("", "")),
+        (" \n", ("", " \n")),
+        (one, (one, "")),
+        (&format!("{one}\n \n"), (&format!("{one}\n \n"), "")),
+        (
+            "<system-reminder>a\nfix it",
+            ("<system-reminder>a\nfix it", ""),
+        ),
+        (&format!("{one}\nfix it"), (one, "\nfix it")),
+        (
+            &format!("\n{one}\n{one}fix {one}"),
+            (&format!("\n{one}\n{one}"), &format!("fix {one}")),
+        ),
+        (
+            &format!("{one}<system-reminder>b"),
+            (&format!("{one}<system-reminder>b"), ""),
+        ),
+    ] {
+        assert_eq!(split_reminders(text), expected, "{text:?}");
+    }
+}
+
+/// [behaviour] A message behind the app's reminder is classified by its own
+/// text and sender, in one text or in several blocks.
+#[test]
+fn a_message_behind_a_reminder_keeps_its_own_part() {
+    let reminder = "<system-reminder>a</system-reminder>";
+    let notice = "<task-notification>\n<task-id>x</task-id>";
+    let output = "<local-command-stdout>ok</local-command-stdout>";
+    for (origin, text, expected) in [
+        ("human", "fix it", "your_prompts/by_you"),
+        ("host_synthetic", "fix it", "your_prompts/by_agent"),
+        (
+            "auto_continuation",
+            "go on",
+            "automatic_additions/reminders",
+        ),
+        ("human", notice, "other_tools/background_reports"),
+        ("human", output, "automatic_additions/other"),
+    ] {
+        let block = |text: &str| json!({"type": "text", "text": text});
+        for content in [
+            json!(format!("{reminder}\n{text}")),
+            json!([block(reminder), block(text)]),
+            json!([block(text), block(reminder)]),
+        ] {
+            let line = sent(Some(origin), content);
+            assert_eq!(ids(claude_user_text(&claude(), &line)), expected, "{line}");
+        }
+    }
+    let alone = sent(Some("human"), json!(reminder));
+    assert_eq!(
+        ids(claude_user_text(&claude(), &alone)),
+        "automatic_additions/reminders"
+    );
+    let mut meta = sent(Some("human"), json!(format!("{reminder}fix it")));
+    meta["isMeta"] = json!(true);
+    assert_eq!(
+        ids(claude_user_text(&claude(), &meta)),
+        "automatic_additions/other"
+    );
+}
+
+/// [behaviour] Without a reminder, only the app's own two marks move a
+/// message out of what the person typed.
+#[test]
+fn a_typed_message_stays_by_you() {
+    for (origin, expected) in [
+        ("human", "your_prompts/by_you"),
+        ("host_synthetic", "your_prompts/by_agent"),
+        ("auto_continuation", "automatic_additions/reminders"),
+    ] {
+        let line = sent(Some(origin), json!("fix it"));
+        assert_eq!(
+            ids(claude_user_text(&claude(), &line)),
+            expected,
+            "{origin}"
+        );
+    }
+}
+
+/// [behaviour] A record of an older version, or with a sender not known
+/// here, is one item with the part it always had.
+#[test]
+fn a_missing_or_unknown_sender_counts_as_before() {
+    let behind = json!("<system-reminder>a</system-reminder>\nfix it");
+    for origin in [
+        None,
+        Some("sdk"),
+        Some("scheduled"),
+        Some("peer"),
+        Some("new"),
+    ] {
+        for (content, expected) in [
+            (json!("fix it"), "your_prompts/by_you"),
+            (behind.clone(), "automatic_additions/reminders"),
+        ] {
+            let line = sent(origin, content);
+            assert_eq!(ids(claude_user_text(&claude(), &line)), expected, "{line}");
+            assert_eq!(claude_behind_reminders(&line), None, "{line}");
+        }
+    }
+}
+
 fn command<'a>(
     cwd: Option<&'a str>,
     command: &'a str,
@@ -1669,64 +1788,6 @@ fn split_tokens_is_exact_and_proportional() {
     }
 }
 
-#[test]
-fn checkout_relative_names_need_the_v2_cache_and_the_same_repository() {
-    let scratch = crate::test_scratch::ScratchDir::new("composition-git-roots");
-    let root = scratch.to_string_lossy().into_owned();
-    for checkout in ["main", "worktree", "elsewhere"] {
-        std::fs::create_dir_all(scratch.join(checkout).join(".git")).unwrap();
-    }
-    std::fs::create_dir_all(scratch.join("plain/src")).unwrap();
-    fn fake_hash(root: &Path) -> Option<String> {
-        match root.file_name()?.to_str()? {
-            "main" | "worktree" => Some("repo-a".to_string()),
-            _ => Some("repo-b".to_string()),
-        }
-    }
-    let workspace = scratch.join("main");
-    let mut v2 = GitRootCache {
-        repository_hash: fake_hash,
-        ..GitRootCache::v2()
-    };
-    let mut v1 = GitRootCache::default();
-    let cases = [
-        // (path, v2 name, v1 name)
-        (format!("{root}/main/src/a.rs"), "src/a.rs", "src/a.rs"),
-        // Another checkout of the same repository keeps its folder.
-        (format!("{root}/worktree/docs/b.md"), "docs/b.md", "b.md"),
-        (
-            format!("{root}/worktree/docs/../lib/c.rs"),
-            "lib/c.rs",
-            "c.rs",
-        ),
-        // Another repository, or no repository: the name only.
-        (format!("{root}/elsewhere/src/d.rs"), "d.rs", "d.rs"),
-        (format!("{root}/plain/src/e.rs"), "e.rs", "e.rs"),
-        ("relative/f.md".to_string(), "f.md", "f.md"),
-    ];
-    for (raw, v2_name, v1_name) in &cases {
-        assert_eq!(
-            repo_relative(raw, &workspace, Some("repo-a"), &mut v2).as_deref(),
-            Some(*v2_name),
-            "{raw}"
-        );
-        assert_eq!(
-            repo_relative(raw, &workspace, Some("repo-a"), &mut v1).as_deref(),
-            Some(*v1_name),
-            "{raw}"
-        );
-    }
-    // No workspace repository: nothing to match.
-    assert_eq!(
-        repo_relative(&cases[1].0, &workspace, None, &mut v2).as_deref(),
-        Some("b.md")
-    );
-    // Folders and roots are looked up once each.
-    assert!(v2.roots.contains_key(&format!("{root}/worktree/docs")));
-    assert_eq!(v2.hashes.len(), 2);
-    assert!(v1.roots.is_empty() && v1.hashes.is_empty());
-}
-
 fn git(dir: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
@@ -1842,16 +1903,13 @@ fn a_full_cache_stops_looking_up_and_counts() {
     };
     for index in 0..MAX_CACHED_FOLDERS {
         cache.hashes.insert(format!("/r/{index}"), None);
-        cache.roots.insert(format!("/f/{index}"), None);
     }
     assert_eq!(cache.root_hash("/r/new"), None);
-    assert_eq!(cache.root_of("/f/new/sub"), None);
     // Cached entries still answer.
-    assert_eq!(cache.root_of("/f/1"), None);
-    assert_eq!(cache.skipped(), 2);
+    assert_eq!(cache.root_hash("/r/1"), None);
+    assert_eq!(cache.skipped(), 1);
     assert_eq!(CALLS.load(Ordering::Relaxed), 0);
     assert_eq!(cache.hashes.len(), MAX_CACHED_FOLDERS);
-    assert_eq!(cache.roots.len(), MAX_CACHED_FOLDERS);
 }
 
 /// [behaviour] An instruction file is named only when its path is plain, and
@@ -1895,7 +1953,7 @@ fn an_instruction_file_is_named_only_by_a_plain_path() {
     assert_ne!(hash("other"), repository);
     let name = |cache: &mut GitRootCache, path: &str| {
         let raw = root.join(path).to_string_lossy().into_owned();
-        cache.path_in_repository(&raw, &repository, MAX_CACHED_FOLDERS)
+        cache.path_in_repository(&raw, &repository)
     };
     let mut cache = GitRootCache::v2();
     for path in ["AGENTS.md", "docs/a.md"] {
@@ -1919,25 +1977,21 @@ fn an_instruction_file_is_named_only_by_a_plain_path() {
     ] {
         assert_eq!(name(&mut cache, path), None, "{path}");
     }
-    assert_eq!(
-        cache.path_in_repository("AGENTS.md", &repository, MAX_CACHED_FOLDERS),
-        None
-    );
+    assert_eq!(cache.path_in_repository("AGENTS.md", &repository), None);
     let file = root.join("repo/AGENTS.md").to_string_lossy().into_owned();
-    assert_eq!(
-        cache.path_in_repository(&file, &hash("other"), MAX_CACHED_FOLDERS),
-        None
-    );
-    assert!(cache.roots.is_empty());
+    assert_eq!(cache.path_in_repository(&file, &hash("other")), None);
     assert_eq!(cache.skipped(), 0);
 
-    // Past the most paths one scan remembers, a file has no name and is counted.
+    // Past the most paths one scan remembers, a file is still looked up.
     let mut full = GitRootCache::v2();
     for index in 0..MAX_CACHED_FOLDERS {
         assert_eq!(name(&mut full, &format!("gone/{index}.md")), None);
     }
-    assert_eq!(name(&mut full, "repo/AGENTS.md"), None);
-    assert_eq!(full.skipped(), 1);
+    let found = name(&mut full, "repo/AGENTS.md");
+    assert_eq!(found.as_deref(), Some("AGENTS.md"));
+    assert_eq!(full.plain_paths.len(), 1);
+    assert_eq!(full.checked(), MAX_CACHED_FOLDERS as u64 + 1);
+    assert_eq!(full.skipped(), 0);
 
     // A checkout that appears is seen by the next scan.
     std::fs::create_dir(root.join("repo/docs/.git")).unwrap();

@@ -146,6 +146,17 @@ pub fn collector_status(grants: &GrantStore, network_disabled: bool) -> Collecto
     }
 }
 
+/// An approved collector reads nothing while the server's account reads
+/// setting is off, and says so.
+pub fn status_with_account_reads(mut status: CollectorStatusV1) -> CollectorStatusV1 {
+    if status.runtime_state == RuntimeState::Enabled && crate::agent_status::account_reads_off() {
+        status.runtime_state = RuntimeState::PolicyDisabled;
+        status.provider_read_permitted = false;
+        status.reason_code = "account_reads_off".to_string();
+    }
+    status
+}
+
 /// Downgrade an otherwise-ready status when the live binding is not the one
 /// consent covers, and report each discovered account.
 ///

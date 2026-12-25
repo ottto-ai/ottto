@@ -1,6 +1,19 @@
 //! Live activity capabilities and tolerant decoding of optional hint fields.
 use super::*;
 
+/// The first day whose names go, from both of the server's fields. `i32::MIN`
+/// when it sets no limit, and None for anything else.
+fn names_first_day(state: Option<&Value>, day: Option<&Value>) -> Option<i32> {
+    match (state?.as_str()?, day?) {
+        ("every_day", Value::Null) => Some(i32::MIN),
+        ("from_day", Value::String(day)) => {
+            let form = &time::format_description::well_known::Iso8601::DATE;
+            Some(time::Date::parse(day, form).ok()?.to_julian_day())
+        }
+        _ => None,
+    }
+}
+
 /// Decodes a hint and tracks whether the server sent `workspace_labels_enabled`.
 pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse> {
     let mut hint = ActivityHintResponse::deserialize(&value)
@@ -19,6 +32,13 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         hint.claude_otel_only_sessions_contract = None;
     }
     hint.workspace_labels_explicit = flag("workspace_labels_enabled");
+    hint.account_reads_enabled = value
+        .get("account_reads_enabled")
+        .map(|enabled| enabled.as_bool().unwrap_or(false));
+    hint.account_reads_report_accepted = value
+        .get("local_account_reads_contract")
+        .and_then(Value::as_str)
+        == Some("local_account_reads.v1");
     hint.codex_cloud_tasks_enabled = flag("codex_cloud_tasks_enabled").unwrap_or(false);
     hint.codex_cloud_tasks_contract = text("codex_cloud_tasks_contract");
     hint.host_dispatch_supported = flag("host_dispatch_supported") == Some(true);
@@ -47,6 +67,10 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
         .and_then(Value::as_u64)
         .unwrap_or(0);
     hint.window_labels_on_since = text("window_labels_on_since");
+    hint.names_first_day = names_first_day(
+        value.get("names_first_day_state"),
+        value.get("names_first_day"),
+    );
     hint.config_root_enabled = value
         .get("config_root_sources")
         .and_then(Value::as_array)
@@ -59,9 +83,59 @@ pub(crate) fn decode_activity_hint(value: Value) -> Result<ActivityHintResponse>
     Ok(hint)
 }
 
+impl SnapshotApiClient {
+    /// Hands a hint of this client's server to the account reads setting.
+    pub(crate) fn note_account_reads(
+        &self,
+        device_id: &str,
+        requested_at: std::time::Instant,
+        hint: &ActivityHintResponse,
+    ) {
+        crate::agent_status::note_account_reads_answer(
+            device_id,
+            requested_at,
+            hint.account_reads_enabled,
+            hint.account_reads_report_accepted
+                .then_some(self.api_base_url.as_str()),
+        );
+    }
+
+    /// The account reads state for a health report sent now by this client.
+    pub(crate) fn account_reads_report(&self, device_id: &str) -> Option<bool> {
+        crate::agent_status::account_reads_report(&self.api_base_url, device_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [behaviour] Only an absent field means "not stated"; a value that is no
+    /// boolean never lets account reads run.
+    #[test]
+    fn account_reads_field_is_on_off_or_absent() {
+        let mut value = json!({
+            "source":"codex", "server_time":"2026-01-01T00:00:00Z",
+            "record_count_15m":0, "record_count_24h":0,
+            "local_usage_reconciliation_enabled":true, "backfill_window_days":183,
+            "recommended_scan_after":"2026-01-01T00:05:00Z"
+        });
+        let decoded = |value: &Value| {
+            decode_activity_hint(value.clone())
+                .unwrap()
+                .account_reads_enabled
+        };
+        assert_eq!(decoded(&value), None);
+        for (sent, expected) in [
+            (json!(true), true),
+            (json!(false), false),
+            (json!("true"), false),
+            (Value::Null, false),
+        ] {
+            value["account_reads_enabled"] = sent;
+            assert_eq!(decoded(&value), Some(expected));
+        }
+    }
 
     /// [behaviour] A malformed element disables the whole field. A live
     /// opt-in cannot turn into consent on the next pass through cached JSON.
@@ -163,5 +237,34 @@ mod tests {
                 .get("window_labels_on_since")
                 .is_none());
         }
+    }
+
+    /// Names go from the server's day, and never on a guess.
+    #[test]
+    fn the_first_day_with_names_is_read_from_both_fields() {
+        let day = time::Date::from_calendar_date(2025, time::Month::March, 10).unwrap();
+        for (state, sent, first) in [
+            (
+                json!("from_day"),
+                json!("2025-03-10"),
+                Some(day.to_julian_day()),
+            ),
+            (json!("every_day"), Value::Null, Some(i32::MIN)),
+            (json!("every_day"), json!("2025-03-09"), None),
+            (json!("from_day"), Value::Null, None),
+            (json!("from_day"), json!("2025-02-30"), None),
+            (json!("labels_off"), Value::Null, None),
+            (json!("unknown"), Value::Null, None),
+            (json!("a_later_state"), json!("2025-03-10"), None),
+        ] {
+            assert_eq!(
+                names_first_day(Some(&state), Some(&sent)),
+                first,
+                "{state} {sent}"
+            );
+        }
+        // An older server, and half an answer.
+        assert_eq!(names_first_day(None, None), None);
+        assert_eq!(names_first_day(Some(&json!("every_day")), None), None);
     }
 }

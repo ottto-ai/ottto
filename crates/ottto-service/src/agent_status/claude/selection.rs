@@ -2,6 +2,7 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::account_reads_off;
 use crate::agent_status::annotate_claude_accounts_status;
 use crate::agent_status::append_claude_desktop_pairs_snapshot;
 use crate::agent_status::append_registered_claude_plan_observations;
@@ -15,6 +16,7 @@ use crate::agent_status::capacity_exceeded_status;
 use crate::agent_status::claude_config_slot_for_descriptor;
 use crate::agent_status::claude_cross_binding_meter_collisions;
 use crate::agent_status::claude_default_home_profile_read;
+use crate::agent_status::claude_limits_withheld;
 use crate::agent_status::claude_oauth_end_slot_run;
 use crate::agent_status::claude_oauth_usage_caller_auth_hold;
 use crate::agent_status::claude_oauth_usage_config_fingerprint;
@@ -510,17 +512,25 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
         .iter()
         .filter(|(slot_id, _)| slot_id.as_str() != "default")
         .map(|(_, status)| status);
-    let has_healthy_custom_account = custom_slot_states
-        .clone()
-        .any(|status| status.state == ClaudeConfigSlotCollectionStateV1::Fresh);
+    // Limits withheld by the setting from a login that is otherwise fine.
+    let account_reads_off = account_reads_off();
+    let limits_withheld = |status: &ClaudeConfigSlotCollectionStatusV1| {
+        account_reads_off && claude_limits_withheld(status)
+    };
+    let has_healthy_custom_account = custom_slot_states.clone().any(|status| {
+        status.state == ClaudeConfigSlotCollectionStateV1::Fresh
+            || (limits_withheld(status)
+                && claude_slot_connection_usable(status, OffsetDateTime::now_utc()))
+    });
     let signed_in = claude_ottto_accounts_signed_in(
         custom_slot_states
             .clone()
             .filter(|status| claude_slot_connection_usable(status, OffsetDateTime::now_utc()))
             .count(),
     );
-    let has_actionable_custom_slot =
-        custom_slot_states.any(|status| claude_custom_slot_needs_attention(&status.state));
+    let has_actionable_custom_slot = custom_slot_states.any(|status| {
+        claude_custom_slot_needs_attention(&status.state) && !limits_withheld(status)
+    });
     let default_has_full_meter_evidence = default_snapshot
         .quota_windows
         .iter()
@@ -529,7 +539,7 @@ pub(in crate::agent_status) fn collect_claude_status_snapshots(
     let default_full_meter_needs_attention = claude_default_full_meter_needs_attention(
         default_has_full_meter_evidence,
         &default_state.state,
-    );
+    ) && !limits_withheld(&default_state);
     if has_actionable_custom_slot || default_full_meter_needs_attention {
         let current_login_available = source_health_snapshot.status == AgentStatusState::Available;
         if current_login_available {

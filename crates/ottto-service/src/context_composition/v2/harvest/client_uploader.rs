@@ -1,6 +1,6 @@
 //! Adapt the snapshot API client to the composition and session-day uploader.
 use super::super::{
-    upload::{UploadReceipt, Uploader},
+    upload::{DailyNames, UploadReceipt, Uploader},
     window_upload,
 };
 use crate::snapshot_client::{ActivityHintResponse, SnapshotApiClient};
@@ -11,16 +11,18 @@ use std::path::Path;
 use time::OffsetDateTime;
 
 // Keep the directory lock out of the network call. Even a failed fetch
-// brackets a period in which the Mac clock may have moved.
+// brackets a period in which the Mac clock may have moved. An answer for
+// another app is no answer.
 pub(super) fn fetch_hint(
     dir: &Path,
     clock: &window_upload::PassClock,
+    source: SnapshotSource,
     fetch: impl FnOnce() -> Result<ActivityHintResponse>,
 ) -> Option<ActivityHintResponse> {
     clock.sample_clock(dir, OffsetDateTime::now_utc());
     let hint = fetch().ok();
     clock.sample_clock(dir, OffsetDateTime::now_utc());
-    hint
+    hint.filter(|hint| hint.source == source.api_slug())
 }
 
 pub(super) struct ClientUploader<'a> {
@@ -30,6 +32,7 @@ pub(super) struct ClientUploader<'a> {
     pub(super) source: SnapshotSource,
     pub(super) device: Option<&'a ottto_core::LocalDeviceBinding>,
     pub(super) first: Option<Option<ActivityHintResponse>>,
+    pub(super) daily_names: DailyNames,
     pub(super) client: &'a SnapshotApiClient,
     pub(super) relay_token: String,
 }
@@ -49,14 +52,17 @@ impl Uploader for ClientUploader<'_> {
     fn window_hint(&mut self) -> Result<window_upload::FetchedHint> {
         let hint = match self.first.take() {
             Some(first) => first,
-            None => fetch_hint(self.state_dir, self.clock, || {
+            None => fetch_hint(self.state_dir, self.clock, self.source, || {
                 self.client.get_activity_hint(&self.relay_token)
             }),
         };
-        let Some(h) = hint.filter(|h| h.source == self.source.api_slug()) else {
+        let Some(h) = hint else {
             return Ok(Default::default());
         };
         window_upload::FetchedHint::live(h)
+    }
+    fn daily_names(&self) -> DailyNames {
+        self.daily_names
     }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
         let body = serde_json::to_vec(request)?;

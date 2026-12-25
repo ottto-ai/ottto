@@ -25,8 +25,9 @@ const CODEX_ACCOUNTS_STATUS_READ_REUSE: Duration = Duration::from_secs(30);
 
 struct CachedCodexAccountsStatus {
     settings: ottto_protocol::CodexAccountsStatusV1,
-    /// [`crate::agent_status::saved_codex_quota_generation`] when annotated.
-    saved_quota_generation: u64,
+    /// [`crate::agent_status::saved_codex_quota_generation`] when annotated,
+    /// and whether the account reads setting was off.
+    saved_quota_generation: (u64, bool),
     annotated: ottto_protocol::CodexAccountsStatusV1,
     annotated_at: Instant,
 }
@@ -44,7 +45,10 @@ pub(in crate::control) fn load_codex_account_settings_for_status_read(
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let saved_quota_generation = crate::agent_status::saved_codex_quota_generation();
+    let saved_quota_generation = (
+        crate::agent_status::saved_codex_quota_generation(),
+        crate::agent_status::account_reads_off(),
+    );
     if let Some(cached) = cache.as_ref() {
         if status_read_reusable(
             &(&cached.settings, cached.saved_quota_generation),
@@ -52,7 +56,9 @@ pub(in crate::control) fn load_codex_account_settings_for_status_read(
             &(&settings, saved_quota_generation),
             Instant::now(),
         ) {
-            return Ok(cached.annotated.clone());
+            return Ok(crate::agent_status::without_withheld_codex_limits(
+                cached.annotated.clone(),
+            ));
         }
     }
     let annotated = crate::agent_status::annotate_codex_accounts_status(settings.clone());
@@ -217,9 +223,27 @@ pub(in crate::control) fn check_codex_account(
     } else {
         None
     };
-    store
-        .begin_validation(schema_version, operation_id)
-        .map_err(codex_account_slot_settings_error)?;
+    // A setup stopped while its login was probed stays stopped. While account
+    // reads are held, a late check of one that ended doesn't open it again
+    // either: that would read the account outside a sign-in.
+    if pending_collection.is_some()
+        || crate::agent_status::account_read_held(
+            crate::snapshots::SnapshotSource::Codex,
+            crate::agent_status::AccountRead::ByHand,
+        )
+        .is_some()
+    {
+        let status = store
+            .begin_validation_if_open(schema_version, operation_id)
+            .map_err(codex_account_slot_settings_error)?;
+        if !ottto_core::codex_account_slots::setup_is_open(&status.setup_operation) {
+            return Ok(crate::agent_status::annotate_codex_accounts_status(status));
+        }
+    } else {
+        store
+            .begin_validation(schema_version, operation_id)
+            .map_err(codex_account_slot_settings_error)?;
+    }
     let slot_id = codex_setup_slot_id(&store, operation_id)?;
     if store
         .is_verifying_pinned_workspace(operation_id)
@@ -232,7 +256,7 @@ pub(in crate::control) fn check_codex_account(
         Some(result) => result,
         None => crate::agent_status::collect_registered_codex_slot_for_setup(
             &slot_id,
-            crate::agent_status::CodexSetupRead::Validation,
+            crate::agent_status::CodexSetupRead::Validation { operation_id },
         ),
     };
     finish_codex_setup_validation(&store, schema_version, operation_id, &slot_id, collection)
@@ -313,7 +337,7 @@ pub(crate) fn verify_pinned_codex_setup(
     let read_from = ottto_core::codex_auth_file_mark(&sign_in_home);
     match crate::agent_status::collect_registered_codex_slot_for_setup(
         slot_id,
-        crate::agent_status::CodexSetupRead::Validation,
+        crate::agent_status::CodexSetupRead::Validation { operation_id },
     ) {
         Ok((pinned, _))
             if pinned.account_identifier_hash == account_hash

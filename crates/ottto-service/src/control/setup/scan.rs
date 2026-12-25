@@ -503,9 +503,15 @@ fn publish_scan_result(
                     active.setup_run_id
                 ),
             );
+            // Read again for each attempt: the setting may have changed since.
+            let mut scan = scan.clone();
+            let withheld = crate::agent_status::withheld_limits_filter();
+            for source in &mut scan.sources {
+                source.agent_status = source.agent_status.take().map(&withheld);
+            }
             backend_post_json_with_timeout(
                 &url,
-                scan,
+                &scan,
                 &[("X-Ottto-Setup-Run-Token", token)],
                 SETUP_SCAN_RESULT_HTTP_TIMEOUT,
             )
