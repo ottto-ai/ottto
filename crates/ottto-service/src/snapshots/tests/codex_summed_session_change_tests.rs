@@ -689,7 +689,7 @@ fn summed_session_reports_a_lost_usage_line_in_every_file() {
             fs::write(c.sessions.join(name), bytes).unwrap();
         }
         let (session, prior) = c.publish();
-        let (_, scan, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
+        let (_, mut scan, posts, _) = accepted_page(&c.roots(), prior, 100, &[]);
         assert_eq!(
             (
                 posts.len(),
@@ -700,16 +700,20 @@ fn summed_session_reports_a_lost_usage_line_in_every_file() {
             (1, Some(5), lossy.len() as u64, true),
             "a lost line in {lossy:?}, a middle file {empty_middle}"
         );
-        let mut sent: Value = serde_json::from_slice(&posts[0]).unwrap();
-        let file = sent["snapshots"][0]["source_file_fingerprint"].take();
-        assert!(file.is_string());
+        let bodies = crate::snapshot_sync::codex_transition_cold_batches;
+        assert!(posts == bodies(&scan.snapshots), "the compared body is the sent one");
+        // The revision hash covers the file's fingerprint too, so the body is
+        // built again without it, not cut afterwards.
+        assert!(scan.snapshots[0].source_file_fingerprint.take().is_some());
+        let body = bodies(&scan.snapshots);
         let clean = without_lost_lines
             .entry(empty_middle)
-            .or_insert_with(|| sent.to_string());
-        assert_eq!(
-            &sent.to_string(),
-            clean,
-            "the body with a lost line in {lossy:?}, a middle file {empty_middle}"
+            .or_insert_with(|| body.clone());
+        assert!(
+            &body == clean,
+            "the body with a lost line in {lossy:?}, a middle file {empty_middle}: {} and {}",
+            String::from_utf8_lossy(&body[0]),
+            String::from_utf8_lossy(&clean[0])
         );
         let mut index = ScanIndex::load(session.path()).unwrap();
         e2_pipeline_scan_fixture::age_listing_for_test(&mut index);
