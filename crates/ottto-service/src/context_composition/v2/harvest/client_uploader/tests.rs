@@ -111,11 +111,12 @@ fn composition_newer_capture_reply_still_acks() {
     assert!(acked);
 }
 
-#[test]
-fn failed_clock_locks_do_not_discard_a_hint() {
-    let dir = crate::test_scratch::private_dir("hint-clock");
-    let missing = dir.join("missing");
-    let hint = super::fetch_hint(&missing, &Default::default(), || {
+/// The settings answer of Claude Code, as a pass of `source` takes it.
+fn answered(
+    dir: &std::path::Path,
+    source: super::SnapshotSource,
+) -> Option<crate::snapshot_client::ActivityHintResponse> {
+    super::fetch_hint(dir, &Default::default(), source, || {
         crate::snapshot_client::decode_activity_hint(serde_json::json!({
             "source":"claude_code", "server_time":"1970-01-13T00:00:00Z",
             "record_count_15m":0, "record_count_24h":0,
@@ -123,7 +124,25 @@ fn failed_clock_locks_do_not_discard_a_hint() {
             "recommended_scan_after":"1970-01-13T00:05:00Z"
         }))
     })
-    .unwrap();
+}
+
+/// The settings of one app say nothing about another: its totals wait.
+#[test]
+fn an_answer_for_another_app_is_no_answer() {
+    use super::SnapshotSource::{ClaudeCode, Codex};
+    let dir = crate::test_scratch::private_dir("hint-source");
+    assert!(answered(&dir, ClaudeCode).is_some());
+    let other = answered(&dir, Codex);
+    assert!(other.is_none());
+    assert_eq!(DailyNames::answered(other.as_ref()), DailyNames::Wait);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_clock_locks_do_not_discard_a_hint() {
+    let dir = crate::test_scratch::private_dir("hint-clock");
+    let missing = dir.join("missing");
+    let hint = answered(&missing, super::SnapshotSource::ClaudeCode).unwrap();
     assert_eq!(hint.source, "claude_code");
     std::fs::remove_dir_all(dir).unwrap();
 }
