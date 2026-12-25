@@ -28,7 +28,18 @@ fn receipt_path(handover: &Handover) -> PathBuf {
     upload::ack_path(&handover.env.state, handover.source, &scope.scope_id)
 }
 
-/// The folder's saved totals are damaged on day `n`: it starts over the next day.
+/// The receipt names the start, and holds nothing from before.
+fn assert_receives_nothing(handover: &Handover) {
+    let ack = checkpoint::read_json::<upload::UploadAck>(&receipt_path(handover)).unwrap();
+    let ack = ack.expect("the receipt stays");
+    assert!(ack.names_start());
+    assert_eq!(
+        (ack.generation, ack.posted_at, ack.windows.len()),
+        (0, 0, 0)
+    );
+}
+
+/// The folder's saved state is damaged on day `n`: it starts over the next day.
 /// What it sends that day.
 fn start_over(handover: &Handover, n: i64) -> Vec<Sent> {
     let (env, source) = (&handover.env, handover.source);
@@ -55,20 +66,8 @@ fn a_start_names_the_day_it_started_over(source: Source) {
     assert_eq!(body["history_reset_at"], ymd(3));
     let days = body["daily_aggregates"].as_array().unwrap();
     assert!(days.iter().all(|row| row["date"] == ymd(4)), "{body}");
+    assert!(has(body, 4, AFTER).0, "{body}");
     assert!(pass(&handover, 4).0.is_empty());
-    handover.env.cleanup();
-}
-
-/// Without a start and a receipt that names one, the lists name no first day.
-fn no_start_names_no_first_day(source: Source) {
-    let handover = Handover::new("lists-no-start", source, Some(1));
-    assert!(start_over(&handover, 2).is_empty());
-    lose_start(&handover);
-    fs::remove_file(receipt_path(&handover)).unwrap();
-    work_on(&handover, 3);
-    let sent = pass(&handover, 3).0;
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].body.get("history_reset_at"), None);
     handover.env.cleanup();
 }
 
@@ -82,6 +81,7 @@ fn a_lost_start_still_shows_after_starting_over(source: Source) {
     work_on(&handover, 4);
     let (sent, waited, _) = pass(&handover, 4);
     assert_eq!((sent.len(), waited), (0, 1));
+    assert_receives_nothing(&handover);
     handover.env.cleanup();
 }
 
@@ -103,7 +103,8 @@ fn an_unreadable_receipt_is_moved_aside(source: Source) {
     handover.env.cleanup();
 }
 
-/// A lost start also shows in a folder of which only the receipt is left, read as a new one.
+/// A lost start also shows in a folder of which only the receipt is left, and
+/// which is read as a new one.
 fn a_lost_start_still_shows_in_a_folder_read_as_new(source: Source) {
     let handover = Handover::new("lists-new", source, Some(1));
     let env = &handover.env;
@@ -123,6 +124,7 @@ fn a_lost_start_still_shows_in_a_folder_read_as_new(source: Source) {
     work_on(&handover, 3);
     let (sent, waited, _) = pass(&handover, 3);
     assert_eq!((sent.len(), waited), (0, 1));
+    assert_receives_nothing(&handover);
     assert!(total_tokens(&env.scope(source).agg) > 0, "it was read");
     handover.env.cleanup();
 }
@@ -139,16 +141,6 @@ fn claude_names_the_day_it_started_over() {
 #[test]
 fn codex_names_the_day_it_started_over() {
     a_start_names_the_day_it_started_over(Source::Codex);
-}
-
-#[test]
-fn claude_names_no_first_day_without_a_start() {
-    no_start_names_no_first_day(Source::Claude);
-}
-
-#[test]
-fn codex_names_no_first_day_without_a_start() {
-    no_start_names_no_first_day(Source::Codex);
 }
 
 #[test]

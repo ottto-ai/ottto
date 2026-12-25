@@ -120,12 +120,15 @@ pub(super) struct UploadTarget<'a> {
     pub(super) start: Option<Day>,
 }
 
+/// Between a receipt's destination and the start it counts from.
+const FROM: &str = "|from ";
+
 impl UploadTarget<'_> {
     /// Whom a receipt is for: this destination, from its start on. Days left
     /// out under another start are not received.
     pub(super) fn receipt_key(&self) -> String {
         match self.start {
-            Some(first) => format!("{}|from {first}", self.destination),
+            Some(first) => format!("{}{FROM}{first}", self.destination),
             None => self.destination.to_string(),
         }
     }
@@ -179,7 +182,7 @@ pub(super) fn start_lost(
 ) -> bool {
     let from_a_start = |ack: &UploadAck| {
         let rest = ack.destination.strip_prefix(destination);
-        rest.is_some_and(|rest| rest.starts_with("|from "))
+        rest.is_some_and(|rest| rest.starts_with(FROM))
     };
     start.is_none() && receipt.is_some_and(from_a_start)
 }
@@ -226,21 +229,9 @@ impl UploadAck {
         }
     }
 
-    /// The folder of this receipt starts over. A receipt that names a start
-    /// stays, for `start_lost`, with nothing received by it: `true`. Any
-    /// other, also one that cannot be read, is the caller's to remove. An
-    /// error means it stays as it was, with days still received by it.
-    pub(super) fn keep_start(path: &Path) -> std::io::Result<bool> {
-        let saved = Self::load(path).ok().flatten();
-        let Some(Self { destination, .. }) = saved.filter(|ack| ack.destination.contains("|from "))
-        else {
-            return Ok(false);
-        };
-        let start = Self {
-            destination,
-            ..Default::default()
-        };
-        start.save(path).map(|_| true)
+    /// Whether a start was saved for this receipt's destination.
+    pub(super) fn names_start(&self) -> bool {
+        self.destination.contains(FROM)
     }
 
     /// `load`, with the file's stamp when the file did not change during the

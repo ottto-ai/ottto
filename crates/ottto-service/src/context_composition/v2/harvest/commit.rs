@@ -992,7 +992,7 @@ fn process_scope(
     let mut scope = if let Some(day) = reset {
         // Finish moving any files left by a crash after the reset marker.
         let label = format!("{}-{day}", scope_file_stem(source, scope_id));
-        if set_scope_aside(run, source, scope_id, &path, &label).is_err() {
+        if set_scope_aside(run, source, scope_id, &path, &label, stats).is_err() {
             stats.scopes_failed += 1;
             return None;
         }
@@ -1005,7 +1005,7 @@ fn process_scope(
         match load_scope(&path, source, scope_id) {
             Ok(Some(scope)) => scope,
             Ok(None) if !known => {
-                if forget_upload(&run.state_dir, source, scope_id).is_err() {
+                if forget_upload(run, source, scope_id, stats).is_err() {
                     stats.scopes_failed += 1;
                     return None;
                 }
@@ -1337,7 +1337,7 @@ fn quarantine_scope(
         &today,
     )
     .inspect(|bytes| stats.state_bytes += bytes);
-    if marked.is_err() || set_scope_aside(run, source, scope_id, path, &label).is_err() {
+    if marked.is_err() || set_scope_aside(run, source, scope_id, path, &label, stats).is_err() {
         stats.scopes_failed += 1;
     }
     for pin in index
@@ -1365,12 +1365,12 @@ fn set_scope_aside(
     scope_id: &str,
     path: &Path,
     label: &str,
+    stats: &mut SourceStats,
 ) -> std::io::Result<()> {
     let receipt = super::upload::ack_path(&run.state_dir, source, scope_id);
+    let kept = keep_start(&receipt, stats)?;
     let mut files = scope_files(path);
-    if super::upload::UploadAck::keep_start(&receipt)? {
-        files.retain(|file| *file != receipt);
-    }
+    files.retain(|file| !kept || *file != receipt);
     set_aside(&run.state_dir, label, &files)
 }
 
@@ -1741,12 +1741,34 @@ fn read_file(
 
 /// A new or fallen-back scope: drop the upload acknowledgment so every day
 /// it holds is sent. A start it names stays.
-fn forget_upload(state_dir: &Path, source: Source, scope_id: &str) -> std::io::Result<()> {
-    let receipt = super::upload::ack_path(state_dir, source, scope_id);
-    if !super::upload::UploadAck::keep_start(&receipt)? {
+fn forget_upload(
+    run: &Run,
+    source: Source,
+    scope_id: &str,
+    stats: &mut SourceStats,
+) -> std::io::Result<()> {
+    let receipt = super::upload::ack_path(&run.state_dir, source, scope_id);
+    if !keep_start(&receipt, stats)? {
         let _ = fs::remove_file(receipt);
     }
     Ok(())
+}
+
+/// The folder of this receipt starts over. A receipt that names a start stays,
+/// so that a lost start still shows, with nothing received by it: `true`. Any
+/// other, also one that cannot be read, is the caller's to remove. After an
+/// error it still counts the old days as received, so the folder must wait.
+fn keep_start(receipt: &Path, stats: &mut SourceStats) -> std::io::Result<bool> {
+    let saved = super::upload::UploadAck::load(receipt).ok().flatten();
+    let Some(ack) = saved.filter(super::upload::UploadAck::names_start) else {
+        return Ok(false);
+    };
+    let start = super::upload::UploadAck {
+        destination: ack.destination,
+        ..Default::default()
+    };
+    stats.record_ack(start.save(receipt)?);
+    Ok(true)
 }
 
 fn count_upload(source: Source, result: UploadResult, stats: &mut SourceStats) {
