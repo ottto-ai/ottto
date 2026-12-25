@@ -591,7 +591,7 @@ by type. With readable labels on, a part can include the checked name of
 the tool, MCP server, skill or agent, and the path of an instruction file
 inside its repository. For a connector added through claude.ai, the name is
 the one the Claude app wrote beside the connector's own id in the session
-log. That id never leaves the Mac. An instruction file outside the
+log. An instruction file outside the
 repository is counted without a name. With readable labels off, parts have
 no names. The text of a part never leaves the Mac.
 
