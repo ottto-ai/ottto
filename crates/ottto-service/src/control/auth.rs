@@ -537,7 +537,9 @@ pub(super) fn provider_daily_reference_control_with_stores(
         // every collection cycle refuses is the bug this closes.
         status: crate::provider_daily_reference::status_with_live_binding(
             grants,
-            crate::provider_daily_reference::collector_status(grants, network_disabled),
+            crate::provider_daily_reference::status_with_account_reads(
+                crate::provider_daily_reference::collector_status(grants, network_disabled),
+            ),
             installation_id.as_deref(),
         ),
 

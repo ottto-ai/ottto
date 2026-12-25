@@ -4,10 +4,11 @@ use super::*;
 
 /// An add-on call and a file read, both named with `BEFORE`: the lines of the
 /// calls, and those of their results.
-fn calls(source: Source, cwd: &str) -> (Vec<Value>, Vec<Value>) {
-    let (tool, file) = (
+fn calls(source: Source, env: &Env) -> (Vec<Value>, Vec<Value>) {
+    let (cwd, tool, file) = (
+        env.cwd(),
         format!("mcp__{BEFORE}__lookup"),
-        format!("{cwd}/{BEFORE}.md"),
+        env.file(&format!("{BEFORE}.md")),
     );
     match source {
         Source::Claude => {
@@ -91,7 +92,7 @@ fn a_later_result(source: Source) {
             let path = transcript(&env, source, "first");
             let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
             pass.names = DailyNames::From(names);
-            let (call, result) = calls(source, &env.cwd());
+            let (call, result) = calls(source, &env);
             write_records(&path, &dated(call, called));
             run_pass(&env, source, called.unwrap_or(3), "device-a", &mut pass);
             append_records(&path, &dated(result, answered));
@@ -155,9 +156,9 @@ fn an_item_from_another_day_leaves_its_call_without_names() {
 
 /// Two calls on day 3 that name no folder. The one their file is in was named
 /// by a line of day 3, by one of day 2, or by one without a time, with the
-/// state saved in between or not.
+/// state saved in between or not. The file is only in that folder, so its name
+/// shows that the call was read there.
 fn an_earlier_folder(source: Source) {
-    let file = format!("{BEFORE}/notes.md");
     let mut same_day = None;
     for (named, saved) in [
         (Some(3), false),
@@ -169,6 +170,7 @@ fn an_earlier_folder(source: Source) {
         let env = Env::new(&format!("names-day-folder-{}", source.label()));
         let path = transcript(&env, source, "first");
         let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
+        env.file(&format!("{BEFORE}/notes.md"));
         let folder = |n: u32, cwd: String| match source {
             Source::Claude => json!({"type":"user","uuid":format!("u{n}"),"sessionId":"s1",
                 "cwd":cwd,"message":{"role":"user","content":""}}),
@@ -191,10 +193,11 @@ fn an_earlier_folder(source: Source) {
         let tokens = tokens(body, 3);
         assert!(!tokens.is_empty());
         assert_eq!(&tokens, same_day.get_or_insert(tokens.clone()));
-        for word in [AFTER, "notes.md", file.as_str()] {
+        for word in [AFTER, "notes.md"] {
             let has = body.to_string().contains(word);
             assert_eq!(has, named == Some(3), "{named:?} {saved} {word}: {body}");
         }
+        assert!(!body.to_string().contains(BEFORE), "{body}");
         env.cleanup();
     }
 }
@@ -265,6 +268,7 @@ fn a_codex_call_in_a_folder_named_on_another_day_has_no_names() {
 #[test]
 fn a_codex_session_read_from_the_middle_waits_for_a_folder_line() {
     let env = Env::uninstalled("names-day-middle");
+    env.file("notes.md");
     let path = transcript(&env, Source::Codex, "first");
     let mut pass = pass_for("a", &Rc::new(Cell::new("a")));
     let meta = |kind: &str| json!({"type":kind,"payload":{"id":"c1","cwd":env.cwd()}});

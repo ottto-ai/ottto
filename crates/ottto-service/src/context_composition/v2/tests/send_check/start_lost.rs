@@ -102,6 +102,195 @@ fn a_lost_start_sends_nothing_from_a_folder_it_covered(source: Source) {
     handover.env.cleanup();
 }
 
+/// The first pass under the start uploads nothing, because it has no settings
+/// answer or its upload fails, and then the start is gone, with its file or in
+/// a rebuild of it. The folder's receipt remembers it by then, with nothing
+/// received: the folder waits for a new sign-in.
+fn a_start_lost_before_its_first_upload_sends_nothing(source: Source) {
+    // The pass is on the start's own day, one before its first whole day, or
+    // on that first day, with new work in the folder or without.
+    for (n, new_work, answered) in [
+        (1, false, true),
+        (2, false, false),
+        (2, true, false),
+        (2, true, true),
+    ] {
+        let handover = Handover::new("start-lost-early", source, Some(1));
+        let env = &handover.env;
+        if n == 2 && !new_work {
+            // Read by the account before, so that nothing is left to read.
+            handover.signed_in.set("a");
+            save_start(env, "a", None);
+            handover.pass(1, "a", "device-a");
+            handover.sign_in("b", Some(1));
+        }
+        if new_work {
+            append_records(&handover.path, &handover.work(2, AFTER));
+        }
+        let mut first = pass_for("b", &handover.signed_in);
+        first.refuse = true;
+        if !answered {
+            first.names = DailyNames::Wait;
+        }
+        run_pass(env, source, n, "device-b", &mut first);
+        assert_eq!(first.attempts, usize::from(answered && n == 2));
+        let ack = receipt(env, source);
+        assert!(ack.destination.starts_with("device-b|from "));
+        assert_eq!((ack.generation, ack.posted_at), (0, 0));
+
+        let saved = crate::backfill::backfill_state_path(&env.state);
+        if answered {
+            fs::remove_file(saved).unwrap();
+        } else {
+            fs::write(saved, b"{ not json").unwrap();
+            crate::backfill::clear_prior_history_unverified(&env.state).unwrap();
+        }
+        for n in [2, 9] {
+            let mut pass = pass_for("b", &handover.signed_in);
+            let stats = run_pass(env, source, n, "device-b", &mut pass);
+            assert_eq!(pass.attempts, 0, "day {n}");
+            // The pass line says that the folder waits, and why.
+            let line = stats.session_days(source);
+            assert!(line.contains(r#""uploads_start_lost": 1"#), "{line}");
+        }
+
+        handover.sign_in("b", Some(12));
+        append_records(&handover.path, &handover.work(13, AFTER));
+        let (sent, counted) = pass_from(&handover, 13, "device-c");
+        assert_eq!(counted.0, 0);
+        assert!(sent.iter().any(|sent| has(&sent.body, 13, AFTER).0));
+        for sent in &sent {
+            assert!(!sent.body.to_string().contains(BEFORE));
+        }
+        handover.env.cleanup();
+    }
+}
+
+/// A pass that waited took nothing away: the next one with an answer sends
+/// the days from the start on, once.
+fn a_start_that_waited_sends_its_days_next(source: Source) {
+    let handover = Handover::new("start-waited", source, Some(1));
+    append_records(&handover.path, &handover.work(2, AFTER));
+    let mut waiting = pass_for("b", &handover.signed_in);
+    waiting.names = DailyNames::Wait;
+    run_pass(&handover.env, source, 2, "device-b", &mut waiting);
+    assert_eq!(waiting.attempts, 0);
+    let (sent, counted) = pass(&handover, 2);
+    assert_eq!((sent.len(), counted.0), (1, 0));
+    assert_eq!(has(&sent[0].body, 2, AFTER), (true, true));
+    assert_eq!(has(&sent[0].body, 1, BEFORE), (false, false));
+    assert!(pass(&handover, 2).0.is_empty(), "sent once");
+    handover.env.cleanup();
+}
+
+/// The daily upload of the folder alone, on day 2 under a start on that day.
+fn upload_on_day_2(handover: &Handover, names: DailyNames) -> Pass {
+    let source = handover.source;
+    let mut pass = pass_for("b", &handover.signed_in);
+    pass.names = names;
+    let today = day_of(day(2).date());
+    let mut target = UploadTarget {
+        uploader: &mut pass,
+        machine_id: "machine-test",
+        destination: "device-b",
+        policy: Default::default(),
+        details_enabled: false,
+        names_withheld: false,
+        start: Some(today),
+    };
+    let scope = handover.env.scope(source);
+    let window = aggregate::Window::ending(today);
+    upload::upload_scope(
+        &handover.env.state,
+        source,
+        &scope,
+        &mut target,
+        day(2),
+        window,
+    );
+    pass
+}
+
+/// A pass that waits needs no folder's totals: a folder whose totals cannot be
+/// read just then keeps them, and sends its days later. Its receipt is written
+/// in the first such pass alone.
+#[test]
+fn a_pass_that_waits_leaves_the_totals_alone() {
+    let handover = Handover::new("start-totals", Source::Claude, Some(1));
+    let (env, source) = (&handover.env, handover.source);
+    handover.signed_in.set("a");
+    save_start(env, "a", None);
+    handover.pass(1, "a", "device-a");
+    handover.sign_in("b", Some(1));
+    let folder = env.scope(source);
+    let totals = scope_path(&env.state, source, &folder.scope_id)
+        .with_extension(format!("totals.{}.zst", folder.generation));
+    let file = upload::ack_path(&env.state, source, &folder.scope_id);
+    let aside = env.state.with_file_name("totals-aside");
+    fs::rename(&totals, &aside).unwrap();
+    let wait = || {
+        let mut waiting = pass_for("b", &handover.signed_in);
+        waiting.names = DailyNames::Wait;
+        let stats = run_pass(env, source, 2, "device-b", &mut waiting);
+        assert_eq!((stats.bad_state, stats.scopes_quarantined), (0, 0));
+        upload::ack_stamp(&file).unwrap()
+    };
+    let written = wait();
+    assert!(wait() == written, "written once");
+    fs::rename(&aside, &totals).unwrap();
+    assert!(receipt(env, source)
+        .destination
+        .starts_with("device-b|from "));
+    append_records(&handover.path, &handover.work(2, AFTER));
+    let (sent, _) = pass(&handover, 2);
+    assert_eq!(sent.len(), 1);
+    assert!(has(&sent[0].body, 2, AFTER).0);
+    handover.env.cleanup();
+}
+
+/// Remembering a start takes nothing from the folder's session-day receipts.
+#[test]
+fn a_start_is_remembered_beside_the_session_day_receipts() {
+    let handover = Handover::new("start-receipts", Source::Claude, Some(1));
+    let (env, source) = (&handover.env, handover.source);
+    let file = upload::ack_path(&env.state, source, &env.scope(source).scope_id);
+    let mut before = receipt(env, source);
+    before.windows.insert("a/1/10".into(), Default::default());
+    before.save(&file).unwrap();
+    assert_eq!(upload_on_day_2(&handover, DailyNames::Wait).attempts, 0);
+    let after = receipt(env, source);
+    assert!(after.destination.starts_with("device-b|from "));
+    assert_eq!(after.generation, 0);
+    assert!(after.windows.contains_key("a/1/10"));
+    handover.env.cleanup();
+}
+
+/// A receipt that cannot be written does not stop days known to be from the
+/// start on.
+#[test]
+fn a_start_that_cannot_be_remembered_still_sends_its_days() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let handover = Handover::new("start-unwritten", Source::Claude, Some(1));
+    let (env, source) = (&handover.env, handover.source);
+    append_records(&handover.path, &handover.work(2, AFTER));
+    // Read by the account before, so that the folder holds a day to send.
+    handover.signed_in.set("a");
+    save_start(env, "a", None);
+    handover.pass(2, "a", "device-a");
+    let file = upload::ack_path(&env.state, source, &env.scope(source).scope_id);
+    let before = fs::read(&file).unwrap();
+    let dir = file.parent().unwrap();
+    let writable = |mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    writable(0o500);
+    let sent = upload_on_day_2(&handover, DailyNames::From(ALL_DAYS)).sent;
+    writable(0o700);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert_eq!(sent.len(), 1);
+    assert!(has(&sent[0].body, 2, AFTER).0);
+    assert!(!has(&sent[0].body, 1, BEFORE).0);
+    handover.env.cleanup();
+}
+
 /// The saved sign-in state is damaged, then rebuilt without its start (as
 /// after the next completed scan): the folder waits through both.
 fn a_start_lost_in_a_rebuild_sends_nothing_either(source: Source) {
@@ -249,6 +438,26 @@ fn claude_sends_nothing_from_a_folder_whose_start_was_lost() {
 #[test]
 fn codex_sends_nothing_from_a_folder_whose_start_was_lost() {
     a_lost_start_sends_nothing_from_a_folder_it_covered(Source::Codex);
+}
+
+#[test]
+fn claude_sends_nothing_when_the_start_is_lost_before_an_upload() {
+    a_start_lost_before_its_first_upload_sends_nothing(Source::Claude);
+}
+
+#[test]
+fn codex_sends_nothing_when_the_start_is_lost_before_an_upload() {
+    a_start_lost_before_its_first_upload_sends_nothing(Source::Codex);
+}
+
+#[test]
+fn claude_sends_its_days_after_a_pass_that_waited() {
+    a_start_that_waited_sends_its_days_next(Source::Claude);
+}
+
+#[test]
+fn codex_sends_its_days_after_a_pass_that_waited() {
+    a_start_that_waited_sends_its_days_next(Source::Codex);
 }
 
 #[test]

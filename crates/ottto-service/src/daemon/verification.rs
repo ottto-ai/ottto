@@ -339,7 +339,11 @@ impl LocalDaemon {
                 claude_shell_telemetry::apply(health, shell_finding.clone());
             }
         }
-        Ok(snapshots)
+        // The setting may have changed while a later source was read.
+        Ok(snapshots
+            .into_iter()
+            .map(crate::agent_status::withheld_limits_filter())
+            .collect())
     }
 
     pub(crate) fn record_agent_status_health(

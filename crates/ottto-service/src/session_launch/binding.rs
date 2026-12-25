@@ -21,6 +21,8 @@ pub(super) struct Binding {
     pub user: LaunchUser,
 }
 
+/// While account reads are off, missing limits do not stop a session: the
+/// login and account checks below all still count.
 pub(super) fn resolve(
     provider: Provider,
     slot_id: &str,
@@ -31,6 +33,7 @@ pub(super) fn resolve(
     if !is_sha256_lower(account) || (!organization.is_empty() && !is_sha256_lower(organization)) {
         return Err(block(Reason::AccountMismatch));
     }
+    let account_reads_off = crate::agent_status::account_reads_off();
     let (root, claude_slot) = match provider {
         Provider::ClaudeCode => {
             let store = FileClaudeConfigSlotSettingsStore::default();
@@ -62,6 +65,7 @@ pub(super) fn resolve(
                 | ClaudeState::RefreshDue
                 | ClaudeState::UpkeepNotConsented
                 | ClaudeState::ReloginApproaching => {}
+                ClaudeState::CollectionPaused if account_reads_off => {}
                 _ => return Err(block(Reason::SlotNotVerified)),
             }
             if descriptor.collection.account_identifier_hash.as_deref() != Some(account)
@@ -164,6 +168,7 @@ pub(super) fn resolve(
                     return Err(block(Reason::AccountMismatch))
                 }
                 CodexState::Fresh => {}
+                CodexState::ProviderUnavailable if account_reads_off => {}
                 _ => return Err(block(Reason::SlotNotVerified)),
             }
             let (root, trust) = if slot_id == "default" {

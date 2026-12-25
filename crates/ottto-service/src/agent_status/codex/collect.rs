@@ -2,6 +2,10 @@
 //! Called through the agent-status facade by provider collection paths.
 //! Keeps the existing provider-specific decisions and state boundaries.
 
+use crate::agent_status::account_reads::{
+    account_read_held, account_reads_off, mark_account_reads_off, AccountRead,
+    ACCOUNT_READS_OFF_CODE,
+};
 use crate::agent_status::append_codex_workspace_observations_at;
 use crate::agent_status::append_current_plan_observation;
 use crate::agent_status::apply_codex_candidate_statuses;
@@ -103,6 +107,7 @@ use crate::agent_status::CODEX_CLI_NOT_FOUND_FOR_PROBE;
 use crate::agent_status::COMMAND_TIMEOUT;
 use crate::agent_status::MAX_AVAILABLE_MODELS;
 use crate::agent_status::{CODEX_LOGIN_REJECTED_FAILURE_PREFIX, CODEX_NO_ACCOUNT_FAILURE_PREFIX};
+use crate::snapshots::SnapshotSource;
 
 // One failure latch per read stage, never per account or slot.
 pub(in crate::agent_status) fn note_codex_scope_read(
@@ -593,6 +598,16 @@ pub(in crate::agent_status) fn codex_source_health_snapshot(
     let probe_failed_only = |candidate: &&CodexSlotCandidate| {
         codex_probe_failed_only(&candidate.status, &candidate.snapshot)
     };
+    // Limits withheld by the setting from a login that is otherwise fine.
+    let limits_withheld = |candidate: &CodexSlotCandidate| {
+        candidate.status.state == CodexAccountSlotCollectionStateV1::ProviderUnavailable
+            && candidate.binding.is_some()
+            && candidate
+                .status
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == ACCOUNT_READS_OFF_CODE)
+    };
     let custom_needs_attention = candidates.iter().any(|candidate| {
         candidate.slot.ownership == CodexAccountSlotOwnershipV1::Managed
             && !matches!(
@@ -601,6 +616,7 @@ pub(in crate::agent_status) fn codex_source_health_snapshot(
                     | CodexAccountSlotCollectionStateV1::DuplicateAccount
             )
             && !probe_failed_only(&candidate)
+            && !limits_withheld(candidate)
     });
     let usage_read_failed = candidates
         .iter()
@@ -612,7 +628,8 @@ pub(in crate::agent_status) fn codex_source_health_snapshot(
     if !custom_needs_attention && source_health_snapshot.status != AgentStatusState::Available {
         if let Some(healthy_anchor) = candidates.iter().find(|candidate| {
             candidate.slot.ownership == CodexAccountSlotOwnershipV1::Managed
-                && candidate.status.state == CodexAccountSlotCollectionStateV1::Fresh
+                && (candidate.status.state == CodexAccountSlotCollectionStateV1::Fresh
+                    || limits_withheld(candidate))
         }) {
             source_health_snapshot = healthy_anchor.snapshot.clone();
         }
@@ -1022,6 +1039,7 @@ pub(in crate::agent_status) fn collect_codex_status_for_home(
     );
     let mut strong_identity = None;
     let mut probe_failed = false;
+    let account_reads_off = quota_read == CodexQuotaRead::Saved && account_reads_off();
     match collect_codex_usage_for_home(codex_home, home_trust, quota_read) {
         Ok(usage) => {
             if usage.credential_read_failed {
@@ -1118,11 +1136,13 @@ pub(in crate::agent_status) fn collect_codex_status_for_home(
             // No usable saved reading yet (first start, or the local login
             // changed): the schedule reads it shortly. Not a failed read.
             snapshot.quota_windows = vec![unsupported_quota_window("usage")];
-            snapshot.diagnostics.push(AgentStatusDiagnostic::source(
-                "codex_quota_not_read_yet",
-                AgentDiagnosticSeverity::Info,
-                failure.message,
-            ));
+            if !account_reads_off {
+                snapshot.diagnostics.push(AgentStatusDiagnostic::source(
+                    "codex_quota_not_read_yet",
+                    AgentDiagnosticSeverity::Info,
+                    failure.message,
+                ));
+            }
         }
         Err(failure)
             if failure.message == codex_saved_quota::CODEX_QUOTA_BACKGROUND_REFRESH_OFF =>
@@ -1168,6 +1188,9 @@ pub(in crate::agent_status) fn collect_codex_status_for_home(
                 ),
             );
         }
+    }
+    if account_reads_off {
+        mark_account_reads_off(&mut snapshot);
     }
     snapshot.context = Some(unsupported_context(
         "codex_cli_v1",
@@ -1262,15 +1285,41 @@ pub(in crate::agent_status) fn collect_codex_usage_for_home(
         CodexQuotaRead::Saved => {
             codex_saved_quota::serve_saved(codex_home, home_trust, current_unix_seconds())
         }
-        CodexQuotaRead::Provider => {
-            codex_saved_quota::read_provider_and_save(codex_home, home_trust, |_, _| true)
-                .unwrap_or_else(|| Err(codex_saved_quota::CODEX_QUOTA_NOT_READ_YET.to_string()))
-                .map_err(|message| codex_saved_quota::CodexQuotaFailure {
-                    message,
-                    at_epoch_seconds: current_unix_seconds(),
-                })
-        }
+        CodexQuotaRead::SignIn {
+            operation_id,
+            slot_id,
+        } => read_codex_home_now(codex_home, home_trust, &|| {
+            codex_sign_in_may_read(operation_id, slot_id)
+        }),
+        #[cfg(test)]
+        CodexQuotaRead::Provider => read_codex_home_now(codex_home, home_trust, &|| true),
     }
+}
+
+fn read_codex_home_now(
+    codex_home: &Path,
+    home_trust: CodexHomeTrust,
+    may_start: &dyn Fn() -> bool,
+) -> Result<CodexUsageProbe, codex_saved_quota::CodexQuotaFailure> {
+    codex_saved_quota::read_provider_and_save(codex_home, home_trust, |_, _| may_start(), may_start)
+        .unwrap_or_else(|| Err(codex_saved_quota::CODEX_QUOTA_NOT_READ_YET.to_string()))
+        .map_err(|message| codex_saved_quota::CodexQuotaFailure {
+            message,
+            at_epoch_seconds: current_unix_seconds(),
+        })
+}
+
+/// While account reads are held, only a sign-in that is still open, and that
+/// nobody is stopping, may read the account it signs in.
+fn codex_sign_in_may_read(operation_id: &str, slot_id: &str) -> bool {
+    account_read_held(SnapshotSource::Codex, AccountRead::ByHand).is_none()
+        || (!crate::codex_sign_in::stop_requested(operation_id)
+            && ottto_core::FileCodexAccountSlotSettingsStore::default()
+                .setup_operation(operation_id)
+                .is_ok_and(|operation| {
+                    operation.slot_id.as_deref() == Some(slot_id)
+                        && ottto_core::codex_account_slots::setup_is_open(&operation)
+                }))
 }
 
 /// One provider read of a Codex home's quota from its local app-server.
@@ -1279,8 +1328,9 @@ pub(in crate::agent_status) fn collect_codex_usage_for_home(
 pub(in crate::agent_status) fn read_codex_usage_from_provider(
     codex_home: &Path,
     home_trust: CodexHomeTrust,
+    may_start: &dyn Fn() -> bool,
 ) -> Result<CodexUsageProbe, String> {
-    collect_codex_app_server_usage_for_home(codex_home, home_trust)
+    collect_codex_app_server_usage_for_home(codex_home, home_trust, may_start)
 }
 
 pub(in crate::agent_status) fn stamp_codex_meter_identity(snapshot: &mut AgentStatusSnapshot) {

@@ -198,6 +198,7 @@ pub(crate) fn status_from_state_with_relay_finding(
     }
     status.sources = state.sources.clone();
     for health in &mut status.sources {
+        crate::source_health::withhold_limits(health);
         let source = snapshot_sync::snapshot_source_of_kind(&health.source);
         health.active_session_reconciliation =
             active_sessions::read_active_session_reconciliation(&default_support_dir(), source);

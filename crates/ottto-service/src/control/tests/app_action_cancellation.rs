@@ -133,6 +133,13 @@ fn xpc_mach_install_cancellation_preserves_the_device_staging_boundary() {
         let _home = EnvVarGuard::set_path("HOME", scratch.as_ref());
         let _support = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", scratch.as_ref());
         let _secrets = EnvVarGuard::set_path(OTTTO_SECRET_FALLBACK_DIR_ENV, scratch.as_ref());
+        // The device has its account reads answer, so registration asks for
+        // none outside the fixture's steps. Only an "off" outlives it.
+        fs::write(
+            scratch.join("account-reads.json"),
+            r#"{"schema_version":1,"device_id":"fixture","answer":"off"}"#,
+        )
+        .unwrap();
         let cancel_at = install_steps
             .iter()
             .position(|(step, _)| *step == boundary)

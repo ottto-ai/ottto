@@ -253,7 +253,7 @@ pub(super) struct SetupRunActionApiResponse {
     pub(super) source: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(super) struct SetupScanPayload {
     pub(super) machine: BTreeMap<String, serde_json::Value>,
     pub(super) companion: BTreeMap<String, serde_json::Value>,
@@ -263,7 +263,7 @@ pub(super) struct SetupScanPayload {
     pub(super) missing_fields: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(super) struct SetupScanSource {
     pub(super) source: &'static str,
     /// When this scan observed the source. The backend reads it before the

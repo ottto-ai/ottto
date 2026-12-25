@@ -115,6 +115,9 @@ pub(super) fn stale_reading(
     binding: &str,
     now: u64,
 ) -> Option<(Vec<AgentQuotaWindow>, Vec<AgentCreditBalance>)> {
+    if super::account_reads::account_reads_off() {
+        return None;
+    }
     readings().stale_reading(binding, now)
 }
 
