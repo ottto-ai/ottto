@@ -1517,6 +1517,7 @@ fn relative_shell_paths_without_a_proven_base_stay_private() {
         .finish(true, None, CLAUDE_PARTS_METHOD, None, Some(&SALT), None)
         .expect("measured");
     start.apply_upload_policy(true, false);
+    start.leave_out_missing_files();
     assert!(start.opening_files.is_empty());
     assert_eq!(start.opening_file_overflow, Some(0));
 
