@@ -52,6 +52,15 @@ fn labels_are_checked_before_joining() {
     let id = "12345678-abcd-1234-5678-123456789abc";
     assert_eq!(tool_name(&format!("mcp__prefix_{id}__read")), None);
     assert_eq!(&*connector_name(id, "read"), "other connector/read");
+    // An id is one with any or no separators; a word is not.
+    for id in [id.replace('-', "_"), id.replace('-', "")] {
+        assert_eq!(tool_name(&format!("mcp__{id}__read")), None);
+        assert_eq!(call_name(&format!("{id}/read")), "other connector/read");
+    }
+    assert_eq!(call_name("0123456789abcdef/read"), "other connector/read");
+    for word in ["feedface/read", "claude_ai_Slack/read", "Read"] {
+        assert_eq!(call_name(word), word);
+    }
     assert_eq!(&*connector_name(id, id), "other connector");
     assert_eq!(&*connector_name("slACK_send", "send"), "Slack/send");
     assert_eq!(

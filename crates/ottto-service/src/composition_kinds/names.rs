@@ -2,6 +2,7 @@
 
 use super::shell::{self, Shown};
 use super::{is_provider, plain_text, provider, safe_text, split_mcp_name};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::path::Path;
 
@@ -243,19 +244,19 @@ pub(crate) fn refused<T>() -> Option<T> {
     None
 }
 
+/// A UUID anywhere in a name, with any or no separators: an opaque connector
+/// id may also have a namespace prefix.
+fn holds_id(name: &str) -> bool {
+    name.replace(['-', '_'], "")
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .any(|word| word.len() >= 32)
+}
+
 fn label(raw: &str) -> Option<String> {
     if raw.contains(['/', '\\']) || raw.chars().count() > MAX_LABEL_CHARS {
         return refused();
     }
-    // An opaque connector id may also have a namespace prefix.
-    if raw
-        .as_bytes()
-        .windows(36)
-        .any(|bytes| std::str::from_utf8(bytes).is_ok_and(crate::hex::is_uuid))
-        || raw
-            .split(|c: char| !c.is_ascii_hexdigit())
-            .any(|s| s.len() == 32)
-    {
+    if holds_id(raw) {
         return refused();
     }
     // The receiver refuses a control or direction character in a name, and
@@ -287,6 +288,28 @@ pub(crate) fn tool_name(raw_tool: &str) -> Option<Box<str>> {
     Some(name.into_boxed_str())
 }
 
+/// Where the rows of a connector without a product name go.
+pub(crate) const OTHER_CONNECTOR: &str = "other connector";
+
+/// Whether an id stands where a server's name would be: a UUID, or one long
+/// hex word. The server reads names the same way.
+pub(crate) fn named_by_id(server: &str) -> bool {
+    let name = server.strip_prefix("claude_ai_").unwrap_or(server);
+    let hex = |c: char| c.is_ascii_hexdigit();
+    name.len() >= 16 && (name.chars().all(hex) || holds_id(name))
+}
+
+/// A call's `<server>/<tool>` as its rows name it: a connector logged by id
+/// goes by `connector_name`.
+pub(crate) fn call_name(tool: &str) -> Cow<'_, str> {
+    match tool.split_once('/') {
+        Some((server, name)) if named_by_id(server) => {
+            Cow::Owned(connector_name(name, name).into())
+        }
+        _ => Cow::Borrowed(tool),
+    }
+}
+
 pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {
     const PRODUCTS: &str = "Slack|Gmail|Google Calendar|Google Drive|Notion|Linear|GitHub|Jira|\
         Confluence|Asana|Figma|Sentry|Stripe|HubSpot|Intercom|Zapier|Atlassian|Box|Canva|\
@@ -299,7 +322,7 @@ pub(crate) fn connector_name(product_hint: &str, tool: &str) -> Box<str> {
             hint.strip_prefix(&name)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '.']))
         })
-        .unwrap_or("other connector");
+        .unwrap_or(OTHER_CONNECTOR);
     label(tool)
         .map(|name| format!("{product}/{name}"))
         .filter(|name| name.chars().count() <= MAX_LABEL_CHARS)

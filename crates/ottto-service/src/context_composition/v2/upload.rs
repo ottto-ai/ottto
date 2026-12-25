@@ -30,12 +30,14 @@ use super::{
     COLLECTOR_VERSION, MAX_TOOL_LABEL_CHARS, UPLOAD_STALENESS_SECS, UPLOAD_TOP_FILES,
     UPLOAD_TOP_SERVERS, UPLOAD_TOP_SESSIONS, UPLOAD_TOP_TOOLS,
 };
+use crate::composition_kinds::names::{call_name, named_by_id, OTHER_CONNECTOR};
 use crate::composition_kinds::{Kind, Part};
 use crate::context_footprint::sha256_hex;
 use crate::snapshots::SnapshotUploadPolicy;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -787,8 +789,12 @@ fn part_of(kind: Kind, part: Part) -> bool {
 }
 
 /// An add-on server name as sent (whitespace normalized), or `None` when it
-/// is unsafe or longer than the server accepts.
+/// is unsafe or longer than the server accepts. A connector logged by id is
+/// "other connector".
 pub(super) fn safe_server(raw: &str) -> Option<String> {
+    if named_by_id(raw) {
+        return Some(OTHER_CONNECTOR.into());
+    }
     let text = safe_text(raw, usize::MAX)?;
     (text.chars().count() <= MAX_SERVER_CHARS).then_some(text)
 }
@@ -1122,46 +1128,49 @@ fn build_tools(
     dropped: &mut Dropped,
 ) -> Vec<ToolRow> {
     let agg = &scope.agg;
-    let mut period: BTreeMap<&str, (u64, u64, Option<Kind>)> = BTreeMap::new();
+    // Two connectors logged by id can have a tool of one name: one row.
+    let mut period: BTreeMap<Cow<str>, (u64, u64, Option<Kind>)> = BTreeMap::new();
     for ((day, tool), totals) in &agg.day_tools {
         if *day >= window.period_floor && *day <= window.today {
-            let entry = period.entry(tool).or_default();
+            let entry = period.entry(call_name(tool)).or_default();
             entry.0 += totals.calls;
             entry.1 += totals.tokens;
             entry.2 = totals.kind.or(entry.2);
         }
     }
-    let mut period_sessions: BTreeMap<&str, u64> = BTreeMap::new();
-    for ((tool, _), last) in &agg.tool_sessions {
+    let mut period_sessions: BTreeMap<Cow<str>, BTreeSet<u64>> = BTreeMap::new();
+    for ((tool, session), last) in &agg.tool_sessions {
         if *last >= window.period_floor {
-            *period_sessions.entry(tool).or_default() += 1;
+            let sessions = period_sessions.entry(call_name(tool)).or_default();
+            sessions.insert(*session);
         }
     }
     let mut rows: Vec<ToolRow> = Vec::new();
     let mut period_rows = Vec::new();
     for (tool, (calls, tokens, kind)) in period {
         let Some(kind) = kind else { continue };
-        let sessions = period_sessions.get(tool).copied().unwrap_or(0);
-        if let Some(row) = tool_row(tool, kind, period_label, calls, sessions, tokens, dropped) {
+        let sessions = period_sessions.get(&tool).map_or(0, |ids| ids.len() as u64);
+        if let Some(row) = tool_row(&tool, kind, period_label, calls, sessions, tokens, dropped) {
             period_rows.push(row);
         }
     }
     rows.extend(top_tools(period_rows));
-    let mut all_rows = Vec::new();
+    let mut all: BTreeMap<Cow<str>, (Kind, u64, u64, u64)> = BTreeMap::new();
     for (tool, totals) in agg.all_tools.iter().filter(|_| include_all) {
         let Some(kind) = totals.kind else { continue };
         if totals.calls == 0 && totals.tokens == 0 {
             continue;
         }
-        let row = tool_row(
-            tool,
-            kind,
-            "all",
-            totals.calls,
-            totals.sessions,
-            totals.tokens,
-            dropped,
-        );
+        let entry = all.entry(call_name(tool)).or_insert((kind, 0, 0, 0));
+        entry.1 += totals.calls;
+        // Only counts are kept this far back, and one session can have used
+        // both connectors: at least the larger count.
+        entry.2 = entry.2.max(totals.sessions);
+        entry.3 += totals.tokens;
+    }
+    let mut all_rows = Vec::new();
+    for (tool, (kind, calls, sessions, tokens)) in all {
+        let row = tool_row(&tool, kind, "all", calls, sessions, tokens, dropped);
         all_rows.extend(row);
     }
     rows.extend(top_tools(all_rows));
@@ -1536,21 +1545,21 @@ fn session_top_tool(
     if days.any(|day| window.contains(day) && day < names_from) {
         return None;
     }
-    let mut totals: BTreeMap<&str, (Kind, u64)> = BTreeMap::new();
+    let mut totals: BTreeMap<Cow<str>, (Kind, u64)> = BTreeMap::new();
     for ((day, tool), (kind, tokens)) in tools {
         if window.contains(*day) {
-            let entry = totals.entry(tool).or_insert((*kind, 0));
+            let entry = totals.entry(call_name(tool)).or_insert((*kind, 0));
             entry.0 = *kind;
             entry.1 += tokens;
         }
     }
     let (tool, (kind, tokens)) = totals
         .into_iter()
-        .max_by(|a, b| a.1 .1.cmp(&b.1 .1).then_with(|| b.0.cmp(a.0)))?;
+        .max_by(|a, b| a.1 .1.cmp(&b.1 .1).then_with(|| b.0.cmp(&a.0)))?;
     if tokens == 0 {
         return None;
     }
-    let row = tool_row(tool, kind, "all", 0, 0, tokens, dropped)?;
+    let row = tool_row(&tool, kind, "all", 0, 0, tokens, dropped)?;
     Some(SessionTool {
         label: row.label,
         server_label: row.server,

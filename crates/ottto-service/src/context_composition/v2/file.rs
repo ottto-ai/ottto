@@ -227,7 +227,7 @@ pub(super) fn tool_list<'a>(
 /// The name a loaded definition shares with the rows of its calls.
 pub(super) fn loaded_name(raw: &str, labels: bool) -> Box<str> {
     match kinds::split_mcp_name(raw) {
-        Some((s, t)) if crate::hex::is_uuid(s) => {
+        Some((s, t)) if kinds::names::named_by_id(s) => {
             kinds::names::visible(&kinds::names::connector_name(t, t), labels)
         }
         _ => kinds::names::visible(raw, labels),
@@ -330,7 +330,7 @@ pub(super) fn result_key(
     let tool = class.tool.as_str();
     let mut key = Key::part(class.part.as_str());
     if let Some((server, name)) = tool.split_once('/')
-        && crate::hex::is_uuid(server)
+        && kinds::names::named_by_id(server)
     {
         key.0 = "connector".into();
         key.1 = Some(kinds::names::visible(
