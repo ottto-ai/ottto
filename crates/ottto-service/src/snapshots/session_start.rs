@@ -4,11 +4,12 @@
 //!
 //! Computed inline from transcript lines the snapshot parser already decodes:
 //! zero extra reads, no job, no cache. The window freezes at request 3; after
-//! that each line costs one branch. The value is a pure function of the
-//! transcript bytes (plus the device salt and the tenant attribution key), so
-//! it is computed for any session the daemon parses and a reparse reproduces
-//! it. It stays outside content, fingerprint and witness identity, so no bump
-//! forces a republish.
+//! that each line costs one branch. The saved facts are a pure function of the
+//! transcript bytes, so a reparse reproduces them. The value sent also takes
+//! the device salt, the tenant attribution key and, for the opening files a
+//! command named, whether a file or folder is there when the item is built
+//! (`finish_in`). It stays outside content, fingerprint and witness identity,
+//! so no bump, and no file that comes or goes, forces a republish.
 //!
 //! Units: every `chars` field counts UTF-16 code units, the unit of the
 //! instruction-file counts (`context_file_counts`). The backend owns the
@@ -347,6 +348,14 @@ fn is_client_version(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// Whether `key`, a full path or one under `cwd`, is a file or folder now.
+/// Any error counts as no.
+fn is_on_disk(cwd: Option<&Path>, key: &str) -> bool {
+    let path = cwd.unwrap_or(Path::new("")).join(key);
+    path.is_absolute()
+        && std::fs::metadata(path).is_ok_and(|found| found.is_file() || found.is_dir())
 }
 
 /// Raw client tool name; MCP tools collapse to `mcp` (their server and tool
@@ -2007,8 +2016,12 @@ impl SessionStartState {
     /// observed: a file, truncation or tool call staged for a request the
     /// transcript has not reached yet is not sent (nor counted as overflow).
     /// `counted_sizes` are the sizes at counted positions 10, 20 and 50.
-    pub(in crate::snapshots) fn finish(
+    /// `cwd` is the session's folder, where a command's relative paths are
+    /// looked for.
+    #[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
+    pub(in crate::snapshots) fn finish_in(
         mut self,
+        cwd: Option<&Path>,
         fresh_start: bool,
         first_turn_context_tokens: Option<u64>,
         method: &'static str,
@@ -2113,9 +2126,20 @@ impl SessionStartState {
                     })
                     .collect::<Vec<_>>();
                 files.sort_by_key(|(_, _, file)| file.ordinal);
-                start.files_over_guard = self.files_untracked[..arrived].iter().sum::<u64>()
-                    + files.len().saturating_sub(MAX_OPENING_FILES) as u64;
-                files.truncate(MAX_OPENING_FILES);
+                let mut over = files.split_off(files.len().min(MAX_OPENING_FILES));
+                // A path from a command is listed while a file or folder is
+                // there, on either side of the limit. A file tool's path and
+                // a file the client loaded are not looked for.
+                let listed = |(key, _, file): &(String, usize, OpeningFileState)| {
+                    let from_command = method == CODEX_PARTS_METHOD || file.tool == "Bash";
+                    !from_command
+                        || file.client_loaded[..arrived].contains(&true)
+                        || is_on_disk(cwd, key)
+                };
+                files.retain(listed);
+                over.retain(listed);
+                start.files_over_guard =
+                    self.files_untracked[..arrived].iter().sum::<u64>() + over.len() as u64;
                 start.file_candidates = files
                     .into_iter()
                     .map(|(key, first, file)| OpeningFileCandidate {
