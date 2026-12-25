@@ -9879,6 +9879,7 @@ fn claude_desktop_pairs_snapshot_sends_only_uncovered_pairs_within_upload_limits
         desktop.duplicate_sessions[0].observation.clone(),
     ];
     for reading in &mut by_account.plan_observations {
+        reading.organization_id = None;
         reading.organization_identifier_hash = None;
     }
     let mut beside = vec![by_account];
