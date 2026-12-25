@@ -1,6 +1,7 @@
 //! An approval withdrawn in another browser reaches this Mac only through the
 //! server's refusal of its next upload.
 
+use super::all_logins::{slot_login, SECOND_WORKSPACE};
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -84,8 +85,49 @@ fn only_a_refusal_that_names_the_withdrawal_ends_the_approval() {
     }
 }
 
-/// [behaviour] An approval given while the refused upload was under way is not
-/// ended by the answer about the older one.
+/// [behaviour] Once this Mac knows, no login is read again, also after a
+/// restart, until the person approves again.
+#[test]
+fn only_a_new_approval_starts_reading_again() {
+    let root = temp_dir("withdrawn-restart");
+    let started = || {
+        Collector::new(
+            GrantStore::new(root.join("grant.json")),
+            StateStore::new(root.join("state.json")),
+            root.join(SENTINEL_FILE),
+        )
+    };
+    let reader = StaticReader::new(poisoned_payload());
+    let tick = |transport: &dyn DailyReferenceTransport, hours: i64| {
+        let collector = started();
+        let logins = vec![login(), slot_login(SECOND_WORKSPACE)];
+        let at = now() + TimeDuration::hours(hours);
+        collector.run_tick(
+            &runtime(),
+            &discovered(&collector, logins),
+            &reader,
+            transport,
+            &move || at,
+        );
+    };
+    enabled(&started());
+
+    let withdrawn = RejectingTransport::new(UploadError::GrantRevoked);
+    tick(&withdrawn, 0);
+    assert_eq!(reader.calls.get(), 1, "the second login is not read");
+    tick(&withdrawn, 7);
+    assert_eq!(reader.calls.get(), 1, "nothing is read after a restart");
+
+    let local = started().grants().enable(&setup(), now()).unwrap();
+    started()
+        .grants()
+        .bind_backend_grant(&grant_response(&local, "enabled", 3), INSTALLATION_ID)
+        .unwrap();
+    tick(&RecordingTransport::default(), 14);
+    assert_eq!(reader.calls.get(), 3, "both logins are read again");
+}
+
+/// [behaviour] The answer about an older approval does not end a newer one.
 #[test]
 fn a_newer_approval_survives_the_answer_about_the_older_one() {
     let collector = collector("withdrawn-then-approved");
