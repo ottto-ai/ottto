@@ -167,7 +167,7 @@ impl Case {
         project_transcripts(&cwds, &[(transcript, now)]);
         let starts = Arc::new(CodexPreludeFeed::default());
         let codex_home = home.join(".codex");
-        codex_prelude_footprint::tests::deliver_start_in(&starts, &codex_home, &workspace);
+        codex_prelude_footprint::tests::deliver_start_in(&starts, &codex_home, &workspace, None);
         Self {
             app,
             fake,
@@ -297,11 +297,11 @@ fn a_pass_leaves_out_the_rows_an_id_names() {
         fixed_folder_fake(&case.fake, &answer);
         let workspace = case.home.parent().unwrap().join(WORKSPACE);
         case.starts = Arc::new(CodexPreludeFeed::default());
-        codex_prelude_footprint::tests::deliver_start_with_skills(
+        codex_prelude_footprint::tests::deliver_start_in(
             &case.starts,
             &case.home.join(".codex"),
             &workspace,
-            &codex,
+            Some(&codex),
         );
         case.pass();
 

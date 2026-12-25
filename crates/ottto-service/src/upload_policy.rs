@@ -578,7 +578,7 @@ fn merge_tool_rows(
 }
 
 /// Leaves out each skill and agent whose name holds an id, and a source that
-/// holds one; answers how many rows it left out. Only where names are sent:
+/// holds one; returns the number of rows left out. Only where names are sent:
 /// the counts sent without names are of the lists as read.
 pub(crate) fn leave_out_ids(
     request: &mut ContextFootprintIngestRequest,
@@ -591,11 +591,11 @@ pub(crate) fn leave_out_ids(
     let mut left_out = 0;
     for rows in [&mut request.skills, &mut request.custom_agents] {
         let read = rows.len();
-        rows.retain(|row| !named_by_id(&row.name));
-        left_out += read - rows.len();
-        for row in rows {
+        rows.retain_mut(|row| {
             row.source.take_if(|source| named_by_id(source));
-        }
+            !named_by_id(&row.name)
+        });
+        left_out += read - rows.len();
     }
     left_out
 }

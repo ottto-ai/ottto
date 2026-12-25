@@ -608,7 +608,7 @@ fn harvest_recent_workspaces(
         pass_workspaces(projection, SystemTime::now(), account, &mut path_scopes);
     if workspaces.is_empty() {
         eprintln!(
-            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 discovery_path_scopes={path_scopes} {} {}",
+            "context_footprint_harvest_metrics discovered=0 uploaded=0 skipped=0 failed=0 rows_left_out=0 discovery_path_scopes={path_scopes} {} {}",
             account.log_fields("footprint", 0, left),
             projection.metrics()
         );

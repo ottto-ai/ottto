@@ -904,26 +904,23 @@ pub(crate) fn folders_taken(
     let folders = chosen.into_iter().map(|candidate| candidate.1).collect();
     (folders, left)
 }
-/// One fresh session start in `workspace`, in the sessions folder of `codex_home`.
-pub(crate) fn deliver_start_in(feed: &Arc<CodexPreludeFeed>, codex_home: &Path, workspace: &Path) {
-    deliver_start_with_skills(feed, codex_home, workspace, SKILLS_BODY);
-}
-/// The same start with this skill list.
-pub(crate) fn deliver_start_with_skills(
+/// One fresh session start in `workspace`, in the sessions folder of `codex_home`,
+/// with this skill list.
+pub(crate) fn deliver_start_in(
     feed: &Arc<CodexPreludeFeed>,
     codex_home: &Path,
     workspace: &Path,
-    skills: &str,
+    skills: Option<&str>,
 ) {
     let sessions = codex_home.join("sessions");
     let started = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
-    let rows = [
-        meta(json!({"cwd": workspace, "timestamp": started})),
+    let mut rows = vec![meta(json!({"cwd": workspace, "timestamp": started}))];
+    rows.extend(skills.map(|body| {
         json!({"type": "world_state", "payload": {"full": true, "state": {
-            "host_skills": {"body": skills},
-        }}}),
-        usage(3),
-    ];
+            "host_skills": {"body": body},
+        }}})
+    }));
+    rows.push(usage(3));
     let roots = [sessions.clone()];
     write_rollout(feed, &roots, &sessions, "rollout-start.jsonl", &rows);
 }
