@@ -1130,49 +1130,48 @@ fn build_tools(
     dropped: &mut Dropped,
 ) -> Vec<ToolRow> {
     let agg = &scope.agg;
-    // Two connectors logged by id can have a tool of one name: one row.
-    let mut period: BTreeMap<Cow<str>, (u64, u64, Option<Kind>)> = BTreeMap::new();
+    let mut period: BTreeMap<RowName, (u64, u64, Option<Kind>)> = BTreeMap::new();
     for ((day, tool), totals) in &agg.day_tools {
         if *day >= window.period_floor && *day <= window.today {
-            let entry = period.entry(call_name(tool)).or_default();
+            let entry = period.entry(row_name(tool)).or_default();
             entry.0 += totals.calls;
             entry.1 += totals.tokens;
             entry.2 = totals.kind.or(entry.2);
         }
     }
-    let mut period_sessions: BTreeMap<Cow<str>, BTreeSet<u64>> = BTreeMap::new();
+    let mut period_sessions: BTreeMap<RowName, BTreeSet<u64>> = BTreeMap::new();
     for ((tool, session), last) in &agg.tool_sessions {
         if *last >= window.period_floor {
-            let sessions = period_sessions.entry(call_name(tool)).or_default();
+            let sessions = period_sessions.entry(row_name(tool)).or_default();
             sessions.insert(*session);
         }
     }
     let mut rows: Vec<ToolRow> = Vec::new();
     let mut period_rows = Vec::new();
-    for (tool, (calls, tokens, kind)) in period {
+    for (name, (calls, tokens, kind)) in period {
         let Some(kind) = kind else { continue };
-        let sessions = period_sessions.get(&tool).map_or(0, |ids| ids.len() as u64);
-        if let Some(row) = tool_row(&tool, kind, period_label, calls, sessions, tokens, dropped) {
+        let sessions = period_sessions.get(&name).map_or(0, |ids| ids.len() as u64);
+        if let Some(row) = tool_row(name, kind, period_label, calls, sessions, tokens, dropped) {
             period_rows.push(row);
         }
     }
     rows.extend(top_tools(period_rows));
-    let mut all: BTreeMap<Cow<str>, (Kind, u64, u64, u64)> = BTreeMap::new();
+    let mut all: BTreeMap<RowName, (Kind, u64, u64, u64)> = BTreeMap::new();
     for (tool, totals) in agg.all_tools.iter().filter(|_| include_all) {
         let Some(kind) = totals.kind else { continue };
         if totals.calls == 0 && totals.tokens == 0 {
             continue;
         }
-        let entry = all.entry(call_name(tool)).or_insert((kind, 0, 0, 0));
+        let entry = all.entry(row_name(tool)).or_insert((kind, 0, 0, 0));
         entry.1 += totals.calls;
         // Only counts are kept this far back, and one session can have used
-        // both connectors: at least the larger count.
+        // two of these tools: at least the larger count.
         entry.2 = entry.2.max(totals.sessions);
         entry.3 += totals.tokens;
     }
     let mut all_rows = Vec::new();
-    for (tool, (kind, calls, sessions, tokens)) in all {
-        let row = tool_row(&tool, kind, "all", calls, sessions, tokens, dropped);
+    for (name, (kind, calls, sessions, tokens)) in all {
+        let row = tool_row(name, kind, "all", calls, sessions, tokens, dropped);
         all_rows.extend(row);
     }
     rows.extend(top_tools(all_rows));
@@ -1185,18 +1184,32 @@ fn top_tools(mut rows: Vec<ToolRow>) -> Vec<ToolRow> {
             .cmp(&a.tokens_entered_est)
             .then_with(|| a.label.cmp(&b.label))
     });
-    // One row per (server, label): truncated or normalized labels may
-    // collide.
-    let mut seen = BTreeSet::new();
-    rows.retain(|row| seen.insert((row.server.clone(), row.label.clone())));
     rows.truncate(UPLOAD_TOP_TOOLS);
     rows
+}
+
+/// The label and server a call's row goes up under, or the tool itself when its
+/// label is not display-safe. Tools that get one label, by a shared name or by
+/// the cut, are one row.
+type RowName<'a> = Result<(String, Option<String>), &'a str>;
+
+fn row_name(tool: &str) -> RowName<'_> {
+    let label = safe_text(&call_name(tool), MAX_TOOL_LABEL_CHARS).ok_or(tool)?;
+    // An add-on tool is `<server>/<tool>`: its server must be safe and fit
+    // whole in the label.
+    let Some((server, _)) = tool.split_once('/') else {
+        return Ok((label, None));
+    };
+    match safe_server(server) {
+        Some(server) if label.starts_with(&format!("{server}/")) => Ok((label, Some(server))),
+        _ => Err(tool),
+    }
 }
 
 /// One tool row, or `None` when its kind is outside kinds_version 2 or its
 /// label is not display-safe (counted).
 fn tool_row(
-    tool: &str,
+    name: RowName,
     kind: Kind,
     period: &'static str,
     calls: u64,
@@ -1208,21 +1221,9 @@ fn tool_row(
         dropped.non_v2 += 1;
         return None;
     }
-    let Some(label) = safe_text(tool, MAX_TOOL_LABEL_CHARS) else {
+    let Ok((label, server)) = name else {
         dropped.unsafe_text += 1;
         return None;
-    };
-    // An add-on tool is `<server>/<tool>`: its server must be safe and fit
-    // whole in the label.
-    let server = match tool.split_once('/') {
-        None => None,
-        Some((raw, _)) => match safe_server(raw) {
-            Some(server) if label.starts_with(&format!("{server}/")) => Some(server),
-            _ => {
-                dropped.unsafe_text += 1;
-                return None;
-            }
-        },
     };
     Some(ToolRow {
         label,
@@ -1547,21 +1548,21 @@ fn session_top_tool(
     if days.any(|day| window.contains(day) && day < names_from) {
         return None;
     }
-    let mut totals: BTreeMap<Cow<str>, (Kind, u64)> = BTreeMap::new();
+    let mut totals: BTreeMap<RowName, (Kind, u64)> = BTreeMap::new();
     for ((day, tool), (kind, tokens)) in tools {
         if window.contains(*day) {
-            let entry = totals.entry(call_name(tool)).or_insert((*kind, 0));
+            let entry = totals.entry(row_name(tool)).or_insert((*kind, 0));
             entry.0 = *kind;
             entry.1 += tokens;
         }
     }
-    let (tool, (kind, tokens)) = totals
+    let (name, (kind, tokens)) = totals
         .into_iter()
         .max_by(|a, b| a.1 .1.cmp(&b.1 .1).then_with(|| b.0.cmp(&a.0)))?;
     if tokens == 0 {
         return None;
     }
-    let row = tool_row(&tool, kind, "all", 0, 0, tokens, dropped)?;
+    let row = tool_row(name, kind, "all", 0, 0, tokens, dropped)?;
     Some(SessionTool {
         label: row.label,
         server_label: row.server,

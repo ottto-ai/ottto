@@ -52,7 +52,7 @@ fn labels_are_checked_before_joining() {
     let id = "12345678-abcd-1234-5678-123456789abc";
     assert_eq!(tool_name(&format!("mcp__prefix_{id}__read")), None);
     assert_eq!(&*connector_name(id, "read"), "other connector/read");
-    // An id is one with any or no separators; a word is not.
+    // An id is one with `-`, `_` or no separators; a word is not.
     for id in [id.replace('-', "_"), id.replace('-', "")] {
         assert_eq!(tool_name(&format!("mcp__{id}__read")), None);
     }

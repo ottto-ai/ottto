@@ -243,8 +243,8 @@ pub(crate) fn refused<T>() -> Option<T> {
     None
 }
 
-/// A UUID anywhere in a name, with any or no separators: an opaque connector
-/// id may also have a namespace prefix.
+/// A UUID anywhere in a name, with `-`, `_` or no separators: an opaque
+/// connector id may also have a namespace prefix.
 fn holds_id(name: &str) -> bool {
     name.len() >= 32
         && name

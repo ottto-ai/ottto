@@ -380,6 +380,66 @@ fn a_connector_logged_by_id_goes_by_one_shared_name() {
     }
 }
 
+/// Names that differ only after the cut are one row with the sum of both, for
+/// two tools of one server and for two servers sent under one name.
+#[test]
+fn tools_whose_names_are_equal_after_the_cut_are_added_up() {
+    let today = day_of(base_now().date());
+    let base = Aggregate::default();
+    let mut scope = scope();
+    let long = "x".repeat(60);
+    let other = ID.replace('1', "2");
+    for (session, server, end, tokens) in [
+        ("both", "demo", "a", 100),
+        ("both", "demo", "b", 20),
+        ("one", "demo", "b", 3),
+        ("both", ID, "a", 40),
+        ("one", other.as_str(), "b", 5),
+    ] {
+        let name = format!("{server}/{long}{end}");
+        add(&mut scope.agg, &base, today, session, &name, tokens);
+    }
+    let body = payload(&scope, true, true);
+    check_server_rules(&body).unwrap();
+    let demo = &format!("demo/{long}")[..64];
+    let shared = &format!("other connector/{long}")[..64];
+    for period in ["7d", "30d", "all"] {
+        let rows: Vec<Value> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["window"] == period)
+            .map(|row| {
+                json!([
+                    row["label"],
+                    row["calls"],
+                    row["distinct_sessions"],
+                    row["tokens_entered_est"]
+                ])
+            })
+            .collect();
+        // For all time each count is one tool's, and the larger one stays.
+        let sessions = if period == "all" { 1 } else { 2 };
+        assert_eq!(
+            rows,
+            [json!([demo, 3, 2, 123]), json!([shared, 2, sessions, 45])],
+            "{period}"
+        );
+    }
+    let sessions = body["sessions_7d"].as_array().unwrap().iter();
+    let top: BTreeMap<_, _> = sessions
+        .map(|row| {
+            let top = &row["top_tool"];
+            (
+                row["source_session_id"].as_str().unwrap(),
+                (&top["label"], &top["tokens_entered_est"]),
+            )
+        })
+        .collect();
+    assert_eq!(top["both"], (&json!(demo), &json!(120)));
+    assert_eq!(top["one"], (&json!(shared), &json!(5)));
+}
+
 /// The saved totals keep the logged name, and they are what decides whether a
 /// folder goes up: the name it is sent under sends nothing by itself.
 #[test]
