@@ -423,7 +423,8 @@ impl LineSink<'_> {
     /// One tool call's result, split into the call's shares (`cells`, from
     /// `codex_cell`). Each share counts under its own kind, part and file;
     /// the tool totals count it under the add-on tool behind it, else the
-    /// call's own tool, once per call for each tool.
+    /// call's own tool, once per call for each tool. Names go only on the day
+    /// `called` that the call is from, by the times on both lines.
     #[expect(
         clippy::too_many_arguments,
         reason = "call and image shares of the same result"
@@ -432,6 +433,7 @@ impl LineSink<'_> {
         &mut self,
         state: &mut ParseState,
         day: Day,
+        called: Option<Day>,
         call: &CallClass,
         cells: Vec<CellShare>,
         ts: Option<i64>,
@@ -439,13 +441,16 @@ impl LineSink<'_> {
         ctx: &LineCtx<'_>,
         images: Images,
     ) {
+        let named = ts.is_some() && called == Some(day);
+        let own_tool = if named { call.tool.as_str() } else { "" };
         // (tool, tokens, the kind of its largest share and that share's tokens)
         let mut tools: Vec<(&str, u64, Kind, u64)> = Vec::new();
         for cell in &cells {
             let tool = cell
                 .tool
                 .as_ref()
-                .map_or(call.tool.as_str(), |tool| tool.as_str());
+                .filter(|_| named)
+                .map_or(own_tool, |tool| tool.as_str());
             let slot = Slot::new(cell.kind, cell.part, tool);
             self.composition(
                 state,
@@ -453,7 +458,7 @@ impl LineSink<'_> {
                 slot,
                 cell.tokens,
                 0,
-                cell.file.as_deref(),
+                cell.file.as_deref().filter(|_| named),
                 ts,
                 copied,
             );
@@ -474,7 +479,7 @@ impl LineSink<'_> {
             && let kinds::Verdict::Count { kind, part } = kinds::image(ctx, Some(call))
         {
             image_tokens = images.tokens;
-            let slot = Slot::new(kind, part, call.tool.as_str());
+            let slot = Slot::new(kind, part, own_tool);
             self.composition(state, day, slot, image_tokens, count, None, ts, copied);
         }
         if copied {
@@ -486,7 +491,7 @@ impl LineSink<'_> {
         if image_tokens > 0 {
             self.tool(
                 day,
-                call.tool.as_str(),
+                own_tool,
                 call.kind,
                 &state.session,
                 image_tokens,

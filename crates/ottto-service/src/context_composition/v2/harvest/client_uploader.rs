@@ -1,6 +1,6 @@
 //! Adapt the snapshot API client to the composition and session-day uploader.
 use super::super::{
-    upload::{UploadReceipt, Uploader},
+    upload::{DailyNames, UploadReceipt, Uploader},
     window_upload,
 };
 use crate::snapshot_client::{ActivityHintResponse, SnapshotApiClient};
@@ -30,6 +30,7 @@ pub(super) struct ClientUploader<'a> {
     pub(super) source: SnapshotSource,
     pub(super) device: Option<&'a ottto_core::LocalDeviceBinding>,
     pub(super) first: Option<Option<ActivityHintResponse>>,
+    pub(super) daily_names: DailyNames,
     pub(super) client: &'a SnapshotApiClient,
     pub(super) relay_token: String,
 }
@@ -57,6 +58,9 @@ impl Uploader for ClientUploader<'_> {
             return Ok(Default::default());
         };
         window_upload::FetchedHint::live(h)
+    }
+    fn daily_names(&self) -> DailyNames {
+        self.daily_names
     }
     fn upload(&mut self, request: &Value) -> Result<UploadReceipt> {
         let body = serde_json::to_vec(request)?;

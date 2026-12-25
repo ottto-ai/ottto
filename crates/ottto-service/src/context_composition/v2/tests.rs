@@ -277,7 +277,7 @@ fn claude_fixture_paths(dir: &Path) -> Vec<PathBuf> {
         .into_iter()
         .map(|(name, records)| {
             let path = dir.join(format!("{name}.jsonl"));
-            write_records(&path, &records);
+            write_records(&path, &fixture_readings::dated(records));
             path
         })
         .collect()
@@ -2640,7 +2640,7 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
         )
     };
     for n in 4096..5000 {
-        state.open_call(format!("c{n:05}").into(), class(), false);
+        state.open_call(format!("c{n:05}").into(), class(), false, None);
     }
     let mut state = StoredParse::from_state(&state).into_state().unwrap();
     assert_eq!((state.open_calls.len(), state.call_seq), (5000, 5000));
@@ -2655,8 +2655,8 @@ fn previous_writer_open_calls_load_and_stay_until_closed() {
 fn codex_turn_end_closes_open_calls() {
     let dir = scratch("composition-v2-codex-turn-end");
     let path = dir.join("rollout.jsonl");
-    let call = json!({"type":"response_item","payload":{"type":"function_call","name":"probe","call_id":"c9","arguments":"{}"}});
-    let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c9","output":"LATE OUTPUT"}});
+    let call = json!({"timestamp":"2026-07-19T00:00:01Z","type":"response_item","payload":{"type":"function_call","name":"probe","call_id":"c9","arguments":"{}"}});
+    let output = json!({"timestamp":"2026-07-19T00:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c9","output":"LATE OUTPUT"}});
     for end in ["task_complete", "turn_aborted"] {
         let end = json!({"type":"event_msg","payload":{"type":end,"turn_id":"t1"}});
         let mut answered = codex_sess();
@@ -3120,7 +3120,7 @@ fn check_server_rules(payload: &Value) -> Result<(), String> {
     }
     for ((window, list), count) in per_period {
         let cap = if list == "parts" { 48 } else { 20 };
-        if count > cap || !["30d", "all"].contains(&window.as_str()) {
+        if count > cap || !["7d", "30d", "all"].contains(&window.as_str()) {
             return Err(format!("{list} in {window}: {count}"));
         }
     }

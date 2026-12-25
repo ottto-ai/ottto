@@ -11,7 +11,9 @@ use super::super::scope::{
     checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
     scope_path, set_aside, shard_id, update_members, verify_commit, Handed, Scope, ScopeInfo,
 };
-use super::super::upload::{upload_checked, UploadOutcome, UploadResult, UploadTarget};
+use super::super::upload::{
+    upload_checked, DailyNames, UploadOutcome, UploadResult, UploadTarget, DAILY_WAITED,
+};
 use super::super::window_upload::{self, Gate};
 use super::super::{COPIED_SLACK_SECS, FORGET_MISSING_DAYS, PARSER_VERSION, STATE_SCHEMA};
 #[cfg(test)]
@@ -280,6 +282,10 @@ pub(super) fn run_source_inner(
     };
     if run.start_verdicts.unreadable() {
         stats.count("verdicts_unreadable", 1);
+    }
+    let daily_waits = |target: &UploadTarget| target.uploader.daily_names() == DailyNames::Wait;
+    if target.as_ref().is_some_and(daily_waits) {
+        stats.count(DAILY_WAITED, 1);
     }
     let today = day_of(run.now.date());
     let window = Window::ending(today);
@@ -871,7 +877,7 @@ pub(super) fn run_source_inner(
         ) else {
             continue;
         };
-        if let Some(target) = target.as_mut() {
+        if let Some(target) = target.as_mut().filter(|target| !daily_waits(target)) {
             crate::start_token_meter::assert_no_meter("composition upload");
             let result = upload_checked(
                 &run.state_dir,
@@ -1770,7 +1776,9 @@ fn upload_other_scopes(
     window: Window,
     stats: &mut SourceStats,
 ) -> bool {
-    if target.start.is_some_and(|first| first > window.today) {
+    if target.start.is_some_and(|first| first > window.today)
+        || target.uploader.daily_names() == DailyNames::Wait
+    {
         return false;
     }
     for (scope_id, generation) in index.scope_generations.clone() {

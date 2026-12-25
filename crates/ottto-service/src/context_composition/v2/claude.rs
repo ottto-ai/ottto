@@ -520,6 +520,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         }
     }
     if let Some(cwd) = view.cwd.str() {
+        state.cwd_day = ts.map(|_| day);
         if state.cwd.as_deref() != Some(cwd.as_ref()) {
             state.cwd = Some(cwd.as_ref().into());
         }
@@ -741,7 +742,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
         if reply {
             state.skill_links.remove(id.as_ref());
         }
-        state.open_call(id.as_ref().into(), class, labels);
+        state.open_call(id.as_ref().into(), class, labels, ts_secs.map(|_| day));
         if reply
             && name == "Skill"
             && let Some(call) = state.open_calls.get_mut(id.as_ref())
@@ -787,18 +788,19 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 // A result whose call is not in the file: the classifier's
                 // class for a call with no name.
                 let id = block.tool_use_id.str();
-                let (call, command, origin_labels, skill) = id
+                let (call, command, origin_labels, skill, called) = id
                     .as_deref()
                     .filter(|id| {
                         window || state.open_calls.get(*id).is_none_or(|c| c.skill.is_none())
                     })
                     .and_then(|id| state.open_calls.remove(id))
-                    .map(|call| (call.class, call.command, call.labels, call.skill))
+                    .map(|call| (call.class, call.command, call.labels, call.skill, call.day))
                     .unwrap_or_else(|| {
                         (
                             kinds::claude_tool(&ctx, "", &Value::Null),
                             None,
                             false,
+                            None,
                             None,
                         )
                     });
@@ -855,7 +857,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         out.files_read(w, &cells, labels && origin_labels && ok);
                     }
                 }
-                out.result(state, day, &call, cells, ts_secs, copied, &ctx, images);
+                out.result(
+                    state, day, called, &call, cells, ts_secs, copied, &ctx, images,
+                );
             }
             "image" => {
                 if let Verdict::Count { kind, part } = kinds::image(&ctx, None) {
