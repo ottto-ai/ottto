@@ -4,11 +4,11 @@
 //!
 //! Computed inline from transcript lines the snapshot parser already decodes:
 //! zero extra reads, no job, no cache. The window freezes at request 3; after
-//! that each line costs one branch. The value is a pure function of the
-//! transcript bytes (plus the device salt and the tenant attribution key), so
-//! it is computed for any session the daemon parses and a reparse reproduces
-//! it. It stays outside content, fingerprint and witness identity, so no bump
-//! forces a republish.
+//! that each line costs one branch. The saved facts are a pure function of the
+//! transcript bytes, so a reparse reproduces them. The value sent also takes
+//! the device salt, the tenant attribution key and which files are there
+//! (`command_files`). It stays outside content, fingerprint and witness
+//! identity, so no bump forces a republish.
 //!
 //! Units: every `chars` field counts UTF-16 code units, the unit of the
 //! instruction-file counts (`context_file_counts`). The backend owns the
@@ -40,8 +40,10 @@ use std::path::Path;
 
 mod catalog_replay;
 pub(crate) mod codex_full_tools;
+mod command_files;
 mod instruction_files;
 mod mcp_roster;
+pub use command_files::OpeningFileCandidate;
 use instruction_files::{instruction_list, InstructionFiles};
 
 pub(crate) use catalog_replay::{file_birth_nanos, replay_claude_opening, CatalogOpening};
@@ -2007,8 +2009,10 @@ impl SessionStartState {
     /// observed: a file, truncation or tool call staged for a request the
     /// transcript has not reached yet is not sent (nor counted as overflow).
     /// `counted_sizes` are the sizes at counted positions 10, 20 and 50.
-    pub(in crate::snapshots) fn finish(
+    #[expect(clippy::too_many_arguments, reason = "8 args; no options struct yet")]
+    pub(in crate::snapshots) fn finish_in(
         mut self,
+        cwd: Option<&Path>,
         fresh_start: bool,
         first_turn_context_tokens: Option<u64>,
         method: &'static str,
@@ -2113,12 +2117,15 @@ impl SessionStartState {
                     })
                     .collect::<Vec<_>>();
                 files.sort_by_key(|(_, _, file)| file.ordinal);
+                let missing = command_files::missing(&files, arrived, method, cwd);
+                start.files_missing = missing.iter().filter(|missing| **missing).count() as u64;
                 start.files_over_guard = self.files_untracked[..arrived].iter().sum::<u64>()
                     + files.len().saturating_sub(MAX_OPENING_FILES) as u64;
                 files.truncate(MAX_OPENING_FILES);
                 start.file_candidates = files
                     .into_iter()
-                    .map(|(key, first, file)| OpeningFileCandidate {
+                    .zip(missing)
+                    .map(|((key, first, file), missing)| OpeningFileCandidate {
                         path_hash: attribution
                             .and_then(|context| context.opaque_id("opening_path", &key)),
                         ext: extension(&key).map(str::to_string),
@@ -2134,6 +2141,7 @@ impl SessionStartState {
                             instruction_segments: file.instruction_segments,
                             client_loaded: file.client_loaded[..arrived].contains(&true),
                             truncated: file.truncated[..arrived].contains(&true),
+                            missing,
                         },
                     })
                     .collect();
@@ -2628,15 +2636,8 @@ pub struct SnapshotOpeningFile {
     pub instruction_segments: u8,
     pub client_loaded: bool,
     pub truncated: bool,
-}
-
-/// Local-only: both identities of an entry until the upload policy picks one.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OpeningFileCandidate {
-    pub(crate) row: SnapshotOpeningFile,
-    pub(crate) repo_path: Option<String>,
-    pub(crate) path_hash: Option<String>,
-    pub(crate) ext: Option<String>,
+    #[serde(skip)]
+    pub(crate) missing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -2754,6 +2755,10 @@ pub struct SnapshotSessionStart {
     pub(crate) file_candidates: Vec<OpeningFileCandidate>,
     #[serde(skip)]
     pub(crate) files_over_guard: u64,
+    #[serde(skip)]
+    pub(crate) files_missing: u64,
+    #[serde(skip)]
+    pub(crate) bytes_left_out: usize,
     /// The candidates were consumed by an upload policy.
     #[serde(skip)]
     pub(crate) policy_applied: bool,
@@ -2762,9 +2767,8 @@ pub struct SnapshotSessionStart {
     pub(crate) opening_files_unknown: bool,
 }
 
-crate::heap_layout_bound::fields!(SnapshotOpeningFile; request, tool, repo_path, path_hash, ext, chars, reads, instruction_segments, client_loaded, truncated);
-crate::heap_layout_bound::fields!(OpeningFileCandidate; row, repo_path, path_hash, ext);
-crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, instruction_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_prompt_media_blocks, start_tokens_method, start_tokens_system, start_tokens_instructions, start_tokens_skills, start_tokens_mcp_names, start_tokens_hooks_env, start_tokens_prompt, start_tokens_other, start_tokens_unavailable, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, policy_applied, opening_files_unknown);
+crate::heap_layout_bound::fields!(SnapshotOpeningFile; request, tool, repo_path, path_hash, ext, chars, reads, instruction_segments, client_loaded, truncated, missing);
+crate::heap_layout_bound::fields!(SnapshotSessionStart; client_version, user_turn_count, first_request_uncached_input_tokens, first_request_cache_read_tokens, first_request_cache_write_5m_tokens, first_request_cache_write_1h_tokens, opening_request_count, request_2_context_tokens, request_3_context_tokens, counted_request_10_context_tokens, counted_request_20_context_tokens, counted_request_50_context_tokens, opening_output_tokens, opening_tool_calls, opening_truncated_outputs, opening_files, instruction_files, opening_file_overflow, instruction_load_cut, start_parts_method, start_chars_tools, start_chars_mcp_schemas, start_chars_system, start_chars_instructions, start_chars_memory, start_chars_skills, start_chars_agents, start_chars_mcp_names, start_chars_mcp_instructions, start_chars_hooks_env, start_chars_prompt, start_chars_other, start_prompt_media_blocks, start_tokens_method, start_tokens_system, start_tokens_instructions, start_tokens_skills, start_tokens_mcp_names, start_tokens_hooks_env, start_tokens_prompt, start_tokens_other, start_tokens_unavailable, start_config_fingerprint, start_mcp_servers_method, start_mcp_servers, mcp_roster_rows, mcp_roster_changed, file_candidates, files_over_guard, files_missing, bytes_left_out, policy_applied, opening_files_unknown);
 
 impl SnapshotSessionStart {
     /// Picks each entry's identity under the current consent: a plain path
@@ -2860,6 +2864,8 @@ pub(crate) fn session_start_verdict(item: &crate::snapshots::SnapshotItem) -> St
         instruction_files: _,
         file_candidates: _,
         files_over_guard: _,
+        files_missing: _,
+        bytes_left_out: _,
         policy_applied: _,
         opening_files_unknown: _,
         // Only ever beside `start_parts_method`.
