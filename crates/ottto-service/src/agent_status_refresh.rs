@@ -640,6 +640,8 @@ fn run(lane: Arc<StatusLane>, source: SourceKind, daemon: LocalDaemon) {
     if !lane.wait_started() {
         return;
     }
+    // Of the last collected status: a retry sends that one again.
+    let left_out = std::cell::Cell::new((0, 0));
     loop {
         // Re-read ordinary device grants and the source pause each pass; a
         // disabled or paused source is not polled automatically, Claude's
@@ -656,6 +658,7 @@ fn run(lane: Arc<StatusLane>, source: SourceKind, daemon: LocalDaemon) {
                     captured.format(&Rfc3339).unwrap_or_default(),
                     (captured + TimeDuration::minutes(15)).format(&Rfc3339).unwrap_or_default(),
                     &mut lane.desktop_metadata.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                left_out.set(crate::agent_status::take_plan_readings_left_out());
                 let _ = daemon.record_agent_status_health(collection.source_health_snapshot.clone());
                 collection
             },
@@ -665,7 +668,9 @@ fn run(lane: Arc<StatusLane>, source: SourceKind, daemon: LocalDaemon) {
                 }
                 let result = crate::snapshot_sync::upload_agent_status_snapshots(&collection.snapshots, account);
                 let (outcome, keeps_time) = crate::snapshot_sync::status_round_outcome(&result);
-                eprintln!("agent status refresh: source={source:?} outcome={outcome} duration_ms={} snapshots={}",
+                let (left_out, with_account) = left_out.get();
+                eprintln!("agent status refresh: source={source:?} outcome={outcome} duration_ms={} snapshots={} \
+                     plan_readings_left_out={left_out} plan_readings_left_out_with_account={with_account}",
                     began.elapsed().as_millis(), collection.snapshots.len());
                 if let (Err(error), false) = (&result, keeps_time) {
                     eprintln!("agent status refresh skipped: {}", crate::snapshot_sync::safe_error(error));
