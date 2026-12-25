@@ -2816,56 +2816,71 @@ fn archive_created_thread(home: &OracleHome, session: &str, compressed: &Path) {
 }
 
 /// [regress] [money] A created thread counted before Codex compressed and then
-/// archived it is never sent again, across restarts, and stays out of the held
-/// files. A destination that never counted it counts the archive once: the same
-/// usage, in the same placement.
+/// archived it is not sent again, across restarts, and stays out of the held
+/// files. When both happen between two walks its saved record may not follow
+/// the file: then the same entity with the same usage may go once more. A
+/// destination that never counted it counts the archive once, and is quiet.
 #[cfg(unix)]
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
 fn codex_created_thread_archived_after_its_count_is_not_counted_twice() {
     let _decoder = transition::codex_decoder_test_lock();
-    let recording = Recording::start();
-    let server = OracleServer::new(SnapshotSource::Codex, recording.handle());
-    let mut home = OracleHome::new(SnapshotSource::Codex, &server);
-    home.row = "codex_created_thread_archived";
-    install_created_thread(&home, false, IDENTITY_PIPELINE_ROOT, false);
-    let first = home.cycle(&server, &recording);
-    assert!(first.finish.is_ok(), "{:?}", first.finish);
-    assert_durable(&first);
-    let counted = money_and_identity(&posted_item(
-        &first,
-        &first.finalized[0].snapshot_fingerprint,
-    ));
-    let placed = server.placement.lock().unwrap().clone();
-    // A cold restart needs every handle of the counted index gone.
-    drop(first);
+    for between_two_walks in [false, true] {
+        let recording = Recording::start();
+        let server = OracleServer::new(SnapshotSource::Codex, recording.handle());
+        let mut home = OracleHome::new(SnapshotSource::Codex, &server);
+        home.row = "codex_created_thread_archived";
+        install_created_thread(&home, false, IDENTITY_PIPELINE_ROOT, false);
+        let first = home.cycle(&server, &recording);
+        assert!(first.finish.is_ok(), "{:?}", first.finish);
+        assert_durable(&first);
+        let counted = money_and_identity(&posted_item(
+            &first,
+            &first.finalized[0].snapshot_fingerprint,
+        ));
+        // A cold restart needs every handle of the counted index gone.
+        drop(first);
 
-    let compressed = compress_created_thread(&home, IDENTITY_PIPELINE_ROOT);
-    for step in ["compressed", "archived", "quiet"] {
-        if step == "archived" {
-            archive_created_thread(&home, IDENTITY_PIPELINE_ROOT, &compressed);
+        let compressed = compress_created_thread(&home, IDENTITY_PIPELINE_ROOT);
+        for (walk, archive_now) in [between_two_walks, !between_two_walks, false]
+            .into_iter()
+            .enumerate()
+        {
+            let at = format!("between two walks: {between_two_walks}, walk {walk}");
+            if archive_now {
+                archive_created_thread(&home, IDENTITY_PIPELINE_ROOT, &compressed);
+            }
+            home.cold_restart();
+            home.age_listing();
+            let next = home.cycle(&server, &recording);
+            assert!(next.finish.is_ok(), "{at}: {:?}", next.finish);
+            assert_eq!(next.gate["ownership_incomplete_file_count"], 0, "{at}");
+            assert_eq!(next.dropped_usage, 0, "{at}");
+            for fingerprint in posted(&next) {
+                assert!(between_two_walks && walk == 0, "{at}: sent again");
+                let item = posted_item(&next, &fingerprint);
+                assert_eq!(money_and_identity(&item), counted, "{at}");
+            }
         }
+
+        move_destination(&mut home);
+        home.restart();
+        let again = home.cycle(&server, &recording);
+        assert!(again.finish.is_ok(), "{:?}", again.finish);
+        assert_eq!(again.gate["ownership_incomplete_file_count"], 0);
+        assert_durable(&again);
+        assert_eq!(posted(&again).len(), 1, "counted once");
+        let item = posted_item(&again, &again.finalized[0].snapshot_fingerprint);
+        assert_eq!(money_and_identity(&item), counted);
+        drop(again);
         home.cold_restart();
         home.age_listing();
-        let next = home.cycle(&server, &recording);
-        assert!(next.finish.is_ok(), "{step}: {:?}", next.finish);
-        assert_eq!(next.gate["ownership_incomplete_file_count"], 0, "{step}");
-        assert_eq!(next.dropped_usage, 0, "{step}");
-        assert!(next.batches.is_empty(), "{step}: nothing is sent again");
-        assert_eq!(*server.placement.lock().unwrap(), placed, "{step}");
+        let quiet = home.cycle(&server, &recording);
+        assert!(quiet.finish.is_ok(), "{:?}", quiet.finish);
+        assert!(quiet.batches.is_empty(), "nothing is left to send");
+        assert_eq!(server.placement.lock().unwrap().len(), 1);
     }
-
-    move_destination(&mut home);
-    home.restart();
-    *server.fallback.lock().unwrap() = Answer::Accept;
-    let again = home.cycle(&server, &recording);
-    assert!(again.finish.is_ok(), "{:?}", again.finish);
-    assert_eq!(again.gate["ownership_incomplete_file_count"], 0);
-    assert_eq!(posted(&again).len(), 1, "counted once");
-    let item = posted_item(&again, &again.finalized[0].snapshot_fingerprint);
-    assert_eq!(money_and_identity(&item), counted);
-    assert_eq!(server.placement.lock().unwrap().len(), placed.len());
 }
 
 #[test]

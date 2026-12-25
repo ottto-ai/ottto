@@ -5416,8 +5416,8 @@ fn copied_created_thread_binds_from_its_header_not_file_birth() {
 
 /// [regress] [money] Codex names a compressed rollout by its plain file, or by
 /// the `.zst` itself once the thread was archived after compression. A created
-/// thread counts the same body under either name; under any other name it stays
-/// held, however close the name is.
+/// thread counts the same body, but for its local file stamp, under either name.
+/// Under any other name it stays held, however close the name is.
 #[test]
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
@@ -5448,8 +5448,8 @@ fn archived_created_thread_counts_under_either_name_of_its_file() {
 }
 
 /// [money] Only a created thread needs its row to name its file. A compressed
-/// subagent counts the same body under the plain name, the `.zst` name and a
-/// name that is not its file.
+/// subagent counts the same body, but for its local file stamp, under the plain
+/// name, the `.zst` name and a name that is not its file.
 #[test]
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),

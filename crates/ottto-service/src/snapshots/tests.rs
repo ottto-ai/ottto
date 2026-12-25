@@ -17430,7 +17430,8 @@ fn codex_sidecar_snapshot_fails_busy_once_the_database_moves() {
 /// homes (a copy of its id in the failing home), its spawned descendants, one
 /// with no own-home row and one inside the failing home stay held, and
 /// nothing is scoped until discovery has walked the failing home's roots
-/// without loss.
+/// without loss. The row must name the opened file as it is: a compressed
+/// rollout is not held under its `.zst` name and stays held under its plain one.
 #[test]
 fn codex_created_thread_census_failure_holds_only_files_of_the_failing_home() {
     let base = temp_dir("codex-created-thread-scoped-failure");
@@ -17494,6 +17495,23 @@ fn codex_created_thread_census_failure_holds_only_files_of_the_failing_home() {
             )
             .expect("insert healthy state row");
     }
+    let [named_archive, plain_named_archive] = [
+        ("01a03e99-49cf-7460-9fd7-f7dbfd2f0a08", true),
+        ("01a03e99-49cf-7460-9fd7-f7dbfd2f0a09", false),
+    ]
+    .map(|(id, names_archive)| {
+        let plain = rollout(&healthy, id);
+        let archive = plain.with_extension("jsonl.zst");
+        fs::rename(&plain, &archive).expect("compress scoped fixture rollout");
+        let named = if names_archive { &archive } else { &plain };
+        state
+            .execute(
+                "INSERT INTO threads VALUES (?1, NULL, 5, 'user', NULL, ?2)",
+                rusqlite::params![id, named.to_string_lossy()],
+            )
+            .expect("insert archived state row");
+        archive
+    });
     drop(state);
     let roots = [failing.join("sessions"), healthy.join("sessions")];
     let walked = json!({
@@ -17559,7 +17577,12 @@ fn codex_created_thread_census_failure_holds_only_files_of_the_failing_home() {
         ambiguous(&metadata, &inside_path),
         "inside the failing home"
     );
-    assert_eq!(metadata.local_diagnostics.created_thread_scoped_rollouts, 2);
+    assert!(!ambiguous(&metadata, &named_archive), "named by its `.zst`");
+    assert!(
+        ambiguous(&metadata, &plain_named_archive),
+        "named by its plain file"
+    );
+    assert_eq!(metadata.local_diagnostics.created_thread_scoped_rollouts, 4);
 
     // Until discovery has fully walked the failing home, nothing is scoped.
     let mut pending = walked.clone();
