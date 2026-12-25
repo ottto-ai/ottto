@@ -2778,6 +2778,94 @@ fn install_created_thread(home: &OracleHome, fork: bool, session: &str, priority
         .unwrap();
 }
 
+/// Codex compresses the created thread's rollout in place, then archives the
+/// thread: the file moves and the state row names its `.zst`.
+fn compress_created_thread(home: &OracleHome, session: &str) -> PathBuf {
+    let plain =
+        home.source.default_roots(&home.fixture.home)[0].join(format!("rollout-{session}.jsonl"));
+    let body = std::fs::read(&plain).unwrap();
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    encoder
+        .set_pledged_src_size(Some(body.len() as u64))
+        .unwrap();
+    encoder.write_all(&body).unwrap();
+    let compressed = plain.with_extension("jsonl.zst");
+    std::fs::write(&compressed, encoder.finish().unwrap()).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&compressed)
+        .unwrap()
+        .set_modified(std::fs::metadata(&plain).unwrap().modified().unwrap())
+        .unwrap();
+    std::fs::remove_file(plain).unwrap();
+    compressed
+}
+
+fn archive_created_thread(home: &OracleHome, session: &str, compressed: &Path) {
+    let archived = home.source.default_roots(&home.fixture.home)[1].clone();
+    std::fs::create_dir_all(&archived).unwrap();
+    let to = archived.join(compressed.file_name().unwrap());
+    std::fs::rename(compressed, &to).unwrap();
+    rusqlite::Connection::open(archived.parent().unwrap().join("state_5.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE threads SET rollout_path=?2 WHERE id=?1",
+            rusqlite::params![session, to.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+}
+
+/// [regress] [money] A created thread counted before Codex compressed and then
+/// archived it is never sent again, across restarts, and stays out of the held
+/// files. A destination that never counted it counts the archive once: the same
+/// usage, in the same placement.
+#[cfg(unix)]
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn codex_created_thread_archived_after_its_count_is_not_counted_twice() {
+    let _decoder = transition::codex_decoder_test_lock();
+    let recording = Recording::start();
+    let server = OracleServer::new(SnapshotSource::Codex, recording.handle());
+    let mut home = OracleHome::new(SnapshotSource::Codex, &server);
+    home.row = "codex_created_thread_archived";
+    install_created_thread(&home, false, IDENTITY_PIPELINE_ROOT, false);
+    let first = home.cycle(&server, &recording);
+    assert!(first.finish.is_ok(), "{:?}", first.finish);
+    assert_durable(&first);
+    let counted = money_and_identity(&posted_item(
+        &first,
+        &first.finalized[0].snapshot_fingerprint,
+    ));
+    let placed = server.placement.lock().unwrap().clone();
+
+    let compressed = compress_created_thread(&home, IDENTITY_PIPELINE_ROOT);
+    for step in ["compressed", "archived", "quiet"] {
+        if step == "archived" {
+            archive_created_thread(&home, IDENTITY_PIPELINE_ROOT, &compressed);
+        }
+        home.cold_restart();
+        home.age_listing();
+        let next = home.cycle(&server, &recording);
+        assert!(next.finish.is_ok(), "{step}: {:?}", next.finish);
+        assert_eq!(next.gate["ownership_incomplete_file_count"], 0, "{step}");
+        assert_eq!(next.dropped_usage, 0, "{step}");
+        assert!(next.batches.is_empty(), "{step}: nothing is sent again");
+        assert_eq!(*server.placement.lock().unwrap(), placed, "{step}");
+    }
+
+    move_destination(&mut home);
+    home.restart();
+    *server.fallback.lock().unwrap() = Answer::Accept;
+    let again = home.cycle(&server, &recording);
+    assert!(again.finish.is_ok(), "{:?}", again.finish);
+    assert_eq!(again.gate["ownership_incomplete_file_count"], 0);
+    assert_eq!(posted(&again).len(), 1, "counted once");
+    let item = posted_item(&again, &again.finalized[0].snapshot_fingerprint);
+    assert_eq!(money_and_identity(&item), counted);
+    assert_eq!(server.placement.lock().unwrap().len(), placed.len());
+}
+
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
