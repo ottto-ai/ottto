@@ -2838,6 +2838,8 @@ fn codex_created_thread_archived_after_its_count_is_not_counted_twice() {
         &first.finalized[0].snapshot_fingerprint,
     ));
     let placed = server.placement.lock().unwrap().clone();
+    // A cold restart needs every handle of the counted index gone.
+    drop(first);
 
     let compressed = compress_created_thread(&home, IDENTITY_PIPELINE_ROOT);
     for step in ["compressed", "archived", "quiet"] {
