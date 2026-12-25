@@ -1795,7 +1795,7 @@ fn walk(
             if history.is_none()
                 && (pin.dev, pin.ino) == identity
                 && metadata.len() == pin.size
-                && stamp(&metadata) == pin.mtime
+                && (stamp(&metadata) == pin.mtime || (pin.unscoped && pin.start == 0))
                 && !pin.waiting
                 && !pin.restart_at_end
                 && (pin.start >= metadata.len() || pin.unscoped || pin.done || pin.quarantined)
