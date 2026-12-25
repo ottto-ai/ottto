@@ -671,7 +671,9 @@ impl OwnedSourceScan {
                         &mut parsed.snapshots,
                         independent_contributions,
                     )?;
-                    codex_file_join::admit_sum(&self.index, &aliases, &parsed.snapshots)?;
+                }
+                if independent_group {
+                    codex_file_join::admit_sum(&self.index, &aliases, parsed.snapshots.first())?;
                 }
                 Ok(parsed)
             }) {

@@ -44,18 +44,18 @@ fn entries<'a>(
         .filter_map(|member| index.files.get(&local_index_key(&member.path)))
 }
 
-/// A finished sum of `members`: refused when it counts less than the last sum
-/// sent for the session, whose body then stays.
+/// A finished sum of `members`, `None` when no file has usage: refused when
+/// it counts less than the last sum sent for the session, whose body then
+/// stays.
 pub(in crate::snapshots) fn admit_sum(
     index: &ScanIndex,
     members: &[CandidateFile],
-    sums: &[SnapshotItem],
+    sum: Option<&SnapshotItem>,
 ) -> Result<()> {
-    let sum = sums.first().context("folded session body missing")?;
-    let counts = SentCounts::of(sum);
+    let counts = sum.map(SentCounts::of);
     let lower = entries(index, members)
         .filter_map(|entry| entry.codex_sent_counts.as_deref())
-        .any(|sent| !counts.covers(sent));
+        .any(|sent| !counts.is_some_and(|counts| counts.covers(sent)));
     let label = if lower {
         "lower_sum_held"
     } else if entries(index, members).any(|entry| entry.codex_joined_member_set.is_some()) {

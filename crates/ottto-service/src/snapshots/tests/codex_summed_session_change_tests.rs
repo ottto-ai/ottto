@@ -924,22 +924,16 @@ fn touched_or_shortened_summed_session_is_not_read() {
     }
 }
 
-/// [money] A larger file that counts less than the sum the server has is read
-/// once and not sent. The saved records stay, the count says so, and the files
-/// are not read again within six hours, also not after a restart.
-#[test]
-fn lower_sum_of_a_continued_session_is_held() {
-    let _lock = DECODER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let c = Corpus::new();
-    let (paths, session, index) = settled_reverted_session(&c);
-    let files = serde_json::to_value(&index.files).unwrap();
-    let body = zstd::stream::decode_all(fs::File::open(&paths[1]).unwrap()).unwrap();
+/// Rewrites the archive at `path` with its first `keep` usage lines only, and
+/// with text that does not compress, so that the archive is larger.
+fn larger_with_less_usage(path: &Path, keep: usize) {
+    let body = zstd::stream::decode_all(fs::File::open(path).unwrap()).unwrap();
     let body = String::from_utf8(body).unwrap();
-    let mut lines = body.lines().map(str::to_owned).collect::<Vec<_>>();
-    lines.pop();
-    // Text that does not compress, so that the archive is larger.
+    let mut lines = body
+        .lines()
+        .take(1 + keep)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     let text = (0..64_u64)
         .map(|n| sha256_hex(&[n.to_string().as_str()]))
         .collect::<String>();
@@ -948,23 +942,63 @@ fn lower_sum_of_a_continued_session_is_held() {
             "payload":{"type":"agent_message", "message":text}})
         .to_string(),
     );
-    let before = fs::metadata(&paths[1]).unwrap().len();
-    write_archive(&paths[1], (lines.join("\n") + "\n").as_bytes());
-    assert!(fs::metadata(&paths[1]).unwrap().len() > before);
-    let _later = Later::read_is_due();
-    let lower = joined_count("lower_sum_held");
-    for walk in 1..=2 {
-        let (next, scan, posts, consumed) =
-            accepted_page(&c.roots(), next_walk(&session), 100, &[]);
-        assert!(posts.is_empty(), "walk {walk}: nothing is sent");
-        assert_eq!(consumed > 0, walk == 1, "walk {walk}: read once");
-        assert_eq!(
-            (scan.census_complete, scan.ownership_incomplete_file_count),
-            (true, 2),
-            "walk {walk}: held and shown"
-        );
-        assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
-        assert_eq!(joined_count("lower_sum_held"), lower + 1, "walk {walk}");
+    let before = fs::metadata(path).unwrap().len();
+    write_archive(path, (lines.join("\n") + "\n").as_bytes());
+    assert!(fs::metadata(path).unwrap().len() > before);
+}
+
+/// [money] Larger files that count less than the last sum sent are read once
+/// and not sent: the last file lost a request, the first file lost all its
+/// usage, every file did, or the sum is above the accepted one and below one
+/// whose answer was lost. The saved records stay, the count says so, and the
+/// files are not read again within six hours, also not after a restart.
+#[test]
+fn lower_sum_of_a_continued_session_is_held() {
+    let _lock = DECODER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for case in ["last file", "first file", "every file", "lost answer"] {
+        let c = Corpus::new();
+        let (paths, session, _) = settled_reverted_session(&c);
+        let _later = Later::read_is_due();
+        match case {
+            "last file" => larger_with_less_usage(&paths[1], 2),
+            "first file" => {
+                larger_with_less_usage(&paths[0], 0);
+                let more = turn(4).replace("T10:00:00Z", "T10:03:00Z");
+                compress_again(&resume_compressed(&paths[1], &more));
+            }
+            "every file" => {
+                larger_with_less_usage(&paths[0], 0);
+                larger_with_less_usage(&paths[1], 0);
+            }
+            _ => {
+                let third = third_file(&c);
+                let (index, first, _, _, _) = page(&c, next_walk(&session), Arc::default());
+                assert_eq!(first.snapshots[0].request_count, 7);
+                let committed = ScanIndex::load(session.path()).unwrap();
+                let (mut captured, _) =
+                    index.stage_codex_recovery_capture(&committed, &first.snapshots);
+                session.save_reload(&mut captured);
+                larger_with_less_usage(&third, 1);
+            }
+        }
+        let _due = Later::read_is_due();
+        let saved = ScanIndex::load(session.path()).unwrap();
+        let files = serde_json::to_value(&saved.files).unwrap();
+        let lower = joined_count("lower_sum_held");
+        for walk in 1..=2 {
+            let (next, scan, posts, consumed) =
+                accepted_page(&c.roots(), next_walk(&session), 100, &[]);
+            assert!(posts.is_empty(), "{case} {walk}: nothing is sent");
+            assert_eq!(consumed > 0, walk == 1, "{case} {walk}: read once");
+            assert!(
+                scan.census_complete && scan.ownership_incomplete_file_count >= 2,
+                "{case} {walk}: held and shown"
+            );
+            assert_eq!(serde_json::to_value(&next.files).unwrap(), files);
+            assert_eq!(joined_count("lower_sum_held"), lower + 1, "{case} {walk}");
+        }
     }
 }
 
@@ -1003,10 +1037,16 @@ fn continued_sum_without_an_answer_is_sent_again() {
             index.stage_codex_recovery_capture(&committed, &first.snapshots);
         assert!(changed.contains(MAIN), "the sum is pending");
         let captured = session.save_reload(&mut captured);
-        assert!(captured
-            .files
-            .values()
-            .all(|entry| entry.codex_sent_counts.is_some()));
+        let counts = Some(Box::new(codex_file_join::SentCounts::of(
+            &first.snapshots[0],
+        )));
+        assert!(
+            captured
+                .files
+                .values()
+                .all(|entry| entry.codex_sent_counts == counts),
+            "the pending sum's counts are saved before it is sent"
+        );
         if case == "shed" {
             index.generation = captured.generation;
             index.retain_persistence_baseline_from(&captured);
