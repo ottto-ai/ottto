@@ -1593,12 +1593,12 @@ fn a_session_with_ordinary_skill_names_is_not_sent_again() {
     }
 }
 
-/// A session whose accepted body has the id: a full read sends it once more,
-/// without the id and with the same usage, and then no more.
+/// A full read sends a changed session once, with the same usage, and then no
+/// more.
 #[test]
 #[serial]
 #[serial(source_cadences, source_manifests, client_report)]
-fn a_session_accepted_with_an_id_in_a_skill_name_goes_up_once_more_without_it() {
+fn a_changed_session_goes_up_once_at_the_next_full_read() {
     let input = serde_json::json!({"file_path": format!("/s/{SKILL_ID}/SKILL.md")});
     let (server, mut home) = labelled_skill_home("Read", input);
     let (preparation, index, mut scan) = home.prepare("first");
