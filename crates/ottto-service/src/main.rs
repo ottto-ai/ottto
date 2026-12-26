@@ -743,15 +743,7 @@ fn start_builtin_relays(daemon: &LocalDaemon) {
         Ok(()) => eprintln!("serving context composition harvest"),
         Err(error) => eprintln!("context composition harvest unavailable: {error}"),
     }
-    match ottto_service::cloud_sessions::spawn_cloud_session_collector() {
-        Ok(ottto_service::cloud_sessions::CloudSessionCollectorStartup::Started) => {
-            eprintln!("serving Codex cloud-session collector")
-        }
-        Ok(ottto_service::cloud_sessions::CloudSessionCollectorStartup::DeferredTransport) => {
-            eprintln!("Codex cloud-session collector deferred")
-        }
-        Err(error) => eprintln!("Codex cloud-session collector unavailable: {error}"),
-    }
+    ottto_service::retired_state::remove_at_startup();
     match ottto_service::provider_daily_reference::spawn_codex_daily_aggregate_collector() {
         Ok(ottto_service::provider_daily_reference::CollectorStartup::Started) => {
             eprintln!("serving Codex daily aggregates collector")

@@ -68,13 +68,6 @@ pub(super) fn cli_error(error: LocalApiError) -> CliError {
         }
         LocalApiError::SetupRunConnectionMissing => CliErrorCode::NeedsUserAction,
         LocalApiError::SetupRunConnectionMismatch => CliErrorCode::InvalidRequest,
-        LocalApiError::CloudSessionCleanupRequired => {
-            details.insert(
-                "reason_code".to_string(),
-                RedactedValue::String("cloud_session_cleanup_required".to_string()),
-            );
-            CliErrorCode::NeedsUserAction
-        }
         LocalApiError::IdentityMutationInProgress => {
             details.insert(
                 "reason_code".to_string(),

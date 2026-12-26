@@ -58,44 +58,6 @@ use crate::control::UNIX_EPOCH;
 use std::cell::OnceCell;
 use toml_edit::ImDocument;
 
-pub(super) fn apply_telemetry_config(
-    daemon: &LocalDaemon,
-    source: &SourceKind,
-) -> Result<ConfigPatchResult, LocalApiError> {
-    if source_patch_disabled(source) {
-        return Ok(ConfigPatchResult::default());
-    }
-    let relay_base_url = local_relay_base_url_for_daemon(daemon);
-    match source {
-        SourceKind::Codex => reconcile_codex_source_off(),
-        SourceKind::ClaudeCode => {
-            let machine = daemon.status_for_trusted_client()?.machine;
-            // Explicit, backend-authorized enable also clears the default
-            // JSON opt-out written by disable. Per-root user opt-outs and
-            // external exporters survive. Telemetry lives in settings.json
-            // only: enable also removes the old shell env file and its
-            // `~/.zshrc` line.
-            let settings =
-                patch_claude_code_settings_with_relay_base(&machine, &relay_base_url, true)?;
-            if let Some(kept) = settings.kept {
-                return Err(LocalApiError::LocalOperationFailed(
-                    claude_settings_kept_reason(kept).1.to_string(),
-                ));
-            }
-            // Cleaning up the old shell line never blocks enabling telemetry.
-            let mut patch = remove_claude_code_env().unwrap_or_else(|_| {
-                eprintln!("old Claude shell telemetry cleanup needs review; telemetry is enabled");
-                ConfigPatchResult::default()
-            });
-            patch.changed |= settings.changed;
-            Ok(patch)
-        }
-        SourceKind::Pi => Err(LocalApiError::InvalidRequest(
-            "telemetry control does not patch Pi local config".to_string(),
-        )),
-    }
-}
-
 pub(super) fn remove_telemetry_config(
     daemon: &LocalDaemon,
     source: &SourceKind,
@@ -298,7 +260,7 @@ pub(super) fn repair_source_config(
         SourceKind::Codex => reconcile_codex_source_off(),
         SourceKind::ClaudeCode => {
             let machine = daemon.status_for_trusted_client()?.machine;
-            patch_claude_code_settings_with_relay_base(&machine, &relay_base_url, false)
+            patch_claude_code_settings_with_relay_base(&machine, &relay_base_url)
         }
         SourceKind::Pi => Err(LocalApiError::InvalidRequest(
             "Pi does not support local config repair".to_string(),
@@ -831,12 +793,10 @@ pub(super) fn render_codex_relay_toml_block_for_base(relay_base_url: &str) -> St
     ottto_codex_relay_lines(relay_base_url).join("\n")
 }
 
-/// `clear_opt_out` only for the explicit source Enable; every other caller
-/// leaves an opt-out or external exporter in place and reports it.
+/// Leaves an opt-out or external exporter in place and reports it.
 pub(super) fn patch_claude_code_settings_with_relay_base(
     machine: &MachineIdentity,
     relay_base_url: &str,
-    clear_opt_out: bool,
 ) -> Result<ConfigPatchResult, LocalApiError> {
     let _settings_guard = lock_managed_claude_settings();
     let backup_root = default_support_dir();
@@ -845,7 +805,6 @@ pub(super) fn patch_claude_code_settings_with_relay_base(
         machine,
         &backup_root,
         relay_base_url,
-        clear_opt_out,
     )?;
     patch.changed |= repair_registered_managed_claude_relay_settings_locked()?;
     Ok(patch)
@@ -860,7 +819,7 @@ pub(super) fn repair_claude_statusline_for_refresh_at(
     if !claude_statusline_refresh_repair_needed(path, support_dir) {
         return Ok(ConfigPatchResult::default());
     }
-    patch_claude_code_settings_at_with_relay_base(path, machine, support_dir, relay_base_url, false)
+    patch_claude_code_settings_at_with_relay_base(path, machine, support_dir, relay_base_url)
 }
 
 pub(super) fn claude_statusline_refresh_repair_needed(path: &Path, support_dir: &Path) -> bool {
@@ -1113,7 +1072,6 @@ pub(super) fn patch_claude_code_settings_at(
         machine,
         backup_root,
         &crate::otlp_relay::default_local_relay_base_url(),
-        false,
     )
 }
 
@@ -1122,7 +1080,6 @@ pub(super) fn patch_claude_code_settings_at_with_relay_base(
     machine: &MachineIdentity,
     backup_root: &Path,
     relay_base_url: &str,
-    clear_opt_out: bool,
 ) -> Result<ConfigPatchResult, LocalApiError> {
     use crate::agent_configs::claude_managed_settings::{reconcile_default, Outcome};
     let created = !path.exists();
@@ -1131,7 +1088,6 @@ pub(super) fn patch_claude_code_settings_at_with_relay_base(
     let (written, kept) = reconcile_default(
         root,
         &claude_code_relay_env_with_base(machine, relay_base_url),
-        clear_opt_out,
         |settings| {
             wrapper_changed = point_claude_statusline_at_wrapper(settings, backup_root)
                 .map_err(io::Error::other)?;

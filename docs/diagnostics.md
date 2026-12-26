@@ -656,7 +656,6 @@ The stable stage names and boundaries are:
 | `offpass_mcp_inventory` | Inventory harvest across granted sources. |
 | `offpass_context_footprint` | Shared Claude/Codex context harvest. |
 | `offpass_context_composition` | Parent composition wake, including worker wait and health report. |
-| `offpass_cloud_sessions` | Cloud session collection cycle. |
 | `offpass_daily_reference` | Provider daily-reference cycle. |
 
 These rows add `counts.count` (completed work units), `counts.cpu_user_us` and
@@ -1562,10 +1561,9 @@ costs at most a brief wait, and the attempt is then missing from the history.
 `history_rows_not_written` in `ottto receipts --json` counts those missing
 attempts since the daemon started; it is omitted while none are missing.
 
-SQLite history (schema version 1) is created on the first live receipt append
-or when Cloud task collection opens its checkpoint store. Until then,
-`ottto receipts` prints “No upload receipts.” Only `ottto receipts --json` shows
-`state_path_present`, which is `false` until SQLite history exists. Any legacy
+SQLite history (schema version 1) is created on the first live receipt append.
+Until then, `ottto receipts` prints “No upload receipts.” Only
+`ottto receipts --json` shows `state_path_present`, which is `false` until SQLite history exists. Any legacy
 JSON receipt file stays on disk and contributes no attempts. An unsupported
 history schema produces `could not read snapshot upload receipts`.
 
@@ -1636,9 +1634,8 @@ evidence is diagnostic and never authorizes delivery or a retry.
 ## Provider Requests
 
 The daemon keeps a local log of every call it makes to OpenAI and Anthropic:
-quota reads, sign-in and login-refresh runs of the provider CLIs, Codex cloud
-task listing, Codex daily usage totals, and Verify smoke prompts. Use it to
-count those calls per day and see why they ran:
+quota reads, sign-in and login-refresh runs of the provider CLIs, Codex daily
+usage totals, and Verify smoke prompts. Use it to count those calls per day and see why they ran:
 
 ```bash
 ottto provider-requests
@@ -2408,7 +2405,7 @@ writer counters in `counts` (all sources; the row's `source` is `unknown`):
 | Field | Measurement |
 | --- | --- |
 | `{claude,codex,pi}_sqlite_pager_wal_page_bytes_cumulative` | Per verified state-store source: SQLite `SQLITE_DBSTATUS_CACHE_WRITE` pages multiplied by the 4096-byte page size already verified at connection setup. In WAL mode these are pager writes to the WAL, not checkpoint writes to the main database. |
-| `upload_history_sqlite_pager_wal_page_bytes_cumulative` | The same pager/WAL page measurement for the upload-history connection, including its cloud ACK cache. |
+| `upload_history_sqlite_pager_wal_page_bytes_cumulative` | The same pager/WAL page measurement for the upload-history connection. |
 | `sqlite_tempbuf_spill_bytes_cumulative` | Remaining SQLite `SQLITE_DBSTATUS_TEMPBUF_SPILL` bytes after resetting `CACHE_WRITE`, across the same verified state-store and upload-history connections. In SQLite 3.54.1 this remainder is external-sort temp-file bytes only; ephemeral intermediate tables and statement journals are in neither counter, so a low value does not rule out other TEMP file writes. |
 | `sqlite_checkpoint_reported_pages_cumulative` | Sum of the checkpointed-frame count each existing state-store WAL checkpoint call returns, including partial/busy results. Each call reports every frame backfilled so far in the current WAL, so a PASSIVE call re-reports frames an earlier call already copied: this is a sum of reported frames, not bytes copied. Successful TRUNCATE can return zero. The sum is neither an upper nor a lower bound on copy-back; upload-history automatic checkpoints are not included. |
 | `sqlite_checkpoint_logical_write_bytes_cumulative` | Process `ri_logical_writes` (`proc_pid_rusage`) delta across each state-store WAL checkpoint call (PASSIVE and idle TRUNCATE), plus the upload-history daily TRUNCATE. Process-wide: other threads writing during the call are included, so it is an upper bound on the checkpoint's own writes. macOS only; zero elsewhere or when either read fails. |

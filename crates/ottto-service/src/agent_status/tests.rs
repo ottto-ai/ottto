@@ -4843,13 +4843,12 @@ fn write_fake_codex_script(dir: &Path, script: &str) {
 }
 
 /// The fake app-server's answers to one probe session, as Python lines run for
-/// each request `line`; the quota answer waits a second while `slow` exists.
+/// each request `line`.
 const FAKE_CODEX_APP_SERVER_ANSWERS: &str = r#"    if '"id":1' in line:
         print('{"id":1,"result":{"userAgent":"fake"}}', flush=True)
     if '"id":"ottto_account"' in line:
         print('{"id":"ottto_account","result":{"account":{"type":"chatgpt","email":"synthetic-user","planType":"pro"},"requiresOpenaiAuth":true}}', flush=True)
     if "account/rateLimits/read" in line:
-        time.sleep(1 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "slow")) else 0)
         print('{"id":"ottto_rate_limits","result":{"rateLimitResetCredits":{"availableCount":2},"rateLimitsByLimitId":{},"rateLimits":{}}}', flush=True)
 "#;
 
@@ -4916,86 +4915,6 @@ fn codex_probe_child_ends_by_drain_then_kill() {
             assert!(elapsed >= drain, "{mode}: SIGKILL only after the drain");
         }
     }
-}
-
-/// [regress] One Codex child per home: a `codex cloud list` page waits out a
-/// limits read of its own home, which may be refreshing that login, and
-/// starts beside a read of another home.
-#[cfg(unix)]
-#[test]
-#[serial]
-fn codex_cloud_page_never_runs_beside_a_read_of_its_home() {
-    use crate::cloud_sessions::CloudSessionRunner;
-    let runner = crate::cloud_sessions::CodexCloudCliRunner {
-        source_on: &|| true,
-    };
-    let dir = crate::test_scratch::ScratchDir::new("codex-one-child-per-home");
-    let events = dir.join("events");
-    write_fake_codex_script(
-        &dir,
-        &format!(
-            "import os, sys, time\nEVENTS = {:?}\n\
-             def event(text):\n    open(EVENTS, 'a').write(text + '\\n')\n\
-             if sys.argv[1:3] == ['cloud', 'list']:\n    event('start cloud')\n    print('{{\"tasks\":[],\"has_more\":false}}', flush=True)\n    sys.exit(0)\n\
-             event('start probe')\n\
-             for line in sys.stdin:\n{answers}\
-             event('end probe')\n",
-            events.display().to_string(),
-            answers = FAKE_CODEX_APP_SERVER_ANSWERS,
-        ),
-    );
-    let _commands =
-        EnvVarGuard::set_os("OTTTO_COMMAND_SEARCH_PATH", dir.as_os_str().to_os_string());
-    std::fs::write(dir.join("slow"), b"").expect("slow quota answers");
-    let cloud_home = crate::test_scratch::ScratchDir::new("codex-one-child-cloud-home");
-    let other_home = crate::test_scratch::ScratchDir::new("codex-one-child-other-home");
-    let _cloud_home = EnvVarGuard::set_os("CODEX_HOME", cloud_home.as_os_str().to_os_string());
-    for (probe_home, same) in [
-        (cloud_home.to_path_buf(), true),
-        (other_home.to_path_buf(), false),
-    ] {
-        let _ = std::fs::remove_file(&events);
-        let reader = std::thread::spawn(move || {
-            codex_saved_quota::read_provider_and_save(
-                &probe_home,
-                CodexHomeTrust::Managed,
-                |_, _| true,
-                &|| true,
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !std::fs::read_to_string(&events)
-            .unwrap_or_default()
-            .contains("start probe")
-        {
-            assert!(Instant::now() < deadline, "the read's child started");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        runner
-            .list_page_bounded(None, 20, Duration::from_secs(10))
-            .expect("cloud page");
-        reader
-            .join()
-            .expect("reader")
-            .expect("admitted")
-            .expect("read");
-        let log = std::fs::read_to_string(&events).expect("events");
-        let at = |event: &str| log.lines().position(|line| line == event).expect(event);
-        assert_eq!(
-            at("start cloud") > at("end probe"),
-            same,
-            "same home {same}: {log}"
-        );
-    }
-    // A page whose home stays busy past its deadline starts nothing.
-    let _ = std::fs::remove_file(&events);
-    let page = crate::agent_status::with_codex_home_read_lock(&cloud_home, || {
-        runner.list_page_bounded(None, 20, Duration::from_millis(300))
-    });
-    assert!(page.is_err(), "a busy home ends the page");
-    assert!(!std::fs::read_to_string(&events)
-        .unwrap_or_default()
-        .contains("start cloud"));
 }
 
 /// [regress] A probe confirms only the login its home named before the read:
