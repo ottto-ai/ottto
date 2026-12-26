@@ -1734,6 +1734,13 @@ impl Pin {
     }
 }
 
+/// Files needing work, compressed files, and the hashed keys of plain files.
+type Walked = (
+    BTreeMap<String, Vec<Found>>,
+    BTreeMap<String, Found>,
+    BTreeSet<u64>,
+);
+
 /// Stream directory entries. Unchanged files update their pin in place;
 /// only files needing work retain a path/metadata row after the visit.
 fn walk(
@@ -1744,11 +1751,7 @@ fn walk(
     today: Day,
     cutoff: Option<Stamp>,
     stats: &mut SourceStats,
-) -> (
-    BTreeMap<String, Vec<Found>>,
-    BTreeMap<String, Found>,
-    BTreeSet<u64>,
-) {
+) -> Walked {
     fn visit(dir: &Path, callback: &mut impl FnMut(PathBuf, Metadata, bool)) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
