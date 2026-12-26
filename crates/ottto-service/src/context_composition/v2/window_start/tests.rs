@@ -95,7 +95,7 @@ fn names_need_readable_labels() {
 /// holds its copy to the same digest, so the list changes on both sides or
 /// on neither.
 const START_PART_NAMES_SHA256: &str =
-    "a8e4796065b3f8c80145f8958acfa1211b4959d1b68e1a169e33c01660a25b00";
+    "647bfaabee991fbdd474bcd60842594e32152bf2b89cbff0bf817d81310bb453";
 
 /// [format] Every name a start part can carry follows the shared list. The
 /// receiver's own name rule is held to the same list, so a name it would
