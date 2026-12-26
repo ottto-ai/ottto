@@ -781,3 +781,196 @@ fn an_advisor_part_omits_the_size_list() {
         }
     });
 }
+
+/// A subagent response: only a sidechain record admits its file's posture.
+fn agent_line(request: &str, at: &str, tokens: u64) -> String {
+    let mut record: serde_json::Value =
+        serde_json::from_str(&line(ROOT, request, at, tokens)).unwrap();
+    record["isSidechain"] = json!(true);
+    format!("{record}\n")
+}
+
+/// How the index holds a family file that is not on the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outside {
+    /// Read on from its saved place.
+    Unverified,
+    Verified,
+    Twin,
+    CopiedPrefix,
+    /// Its census record is of another revision.
+    Stale,
+}
+
+/// The page that reads only `grown`, with the family file `outside` as `case`.
+fn grown_alone(
+    c: &Corpus,
+    prior: &ScanIndex,
+    (session, grown): (&str, &Path),
+    outside: &Path,
+    case: Outside,
+) -> Page {
+    let mut page = c.raw(
+        &E2ScanFixture::capturing_identity(),
+        prior.clone(),
+        100,
+        true,
+        &[grown.to_path_buf()],
+    );
+    assert_eq!(page.modes.0, 0, "same cursor, no Full");
+    let read = page.scan.snapshots.iter().map(|i| &i.source_session_id);
+    assert_eq!(read.collect::<Vec<_>>(), [session], "one file on the page");
+    let key = outside.to_str().unwrap();
+    let census = page.index.claude_request_census_mut_for_test();
+    let record = census.get(key).unwrap().clone();
+    assert!(record.unverified_for_test(), "read on from its saved place");
+    census.insert_for_test(
+        key,
+        record
+            .with_unverified_for_test(case != Outside::Verified)
+            .with_twin_for_test(case == Outside::Twin),
+    );
+    let entry = page.index.files.get_mut(key).unwrap();
+    match case {
+        Outside::CopiedPrefix => {
+            entry.scan_identity_version = Some("semantic_sync:v2+sampled_unverified:v2:0:p".into())
+        }
+        Outside::Stale => entry.source_file_fingerprint = "f".repeat(64),
+        Outside::Unverified | Outside::Verified | Outside::Twin => {}
+    }
+    page.enrich(c);
+    page
+}
+
+/// Read `c` Full, then `outside` on from its saved place after `suffix`.
+fn read_on(c: &Corpus, outside: &Path, suffix: &str) -> ScanIndex {
+    let (session, index) = StateV2ColdSession::publish(
+        Source::Claude,
+        &ScanIndex::default(),
+        &c.base.join("state"),
+    );
+    let prior = commit(&session, page(c, index, 100, true));
+    append(outside, suffix);
+    commit(
+        &session,
+        hinted(c, prior, 100, true, &[outside.to_path_buf()]),
+    )
+}
+
+/// [regress] A subagent file read on from its saved place and outside the page
+/// withholds the root's cache rows, not its pause and size counts. They equal a
+/// cold read's, also once that file is verified. A path twin, a copied prefix or
+/// a record of another revision still withholds them.
+#[test]
+fn a_family_file_outside_the_page_keeps_the_counts() {
+    with_e2(|| {
+        let mut c = corpus("pause-counts-outside");
+        let root = c.root(
+            ROOT,
+            &(line(ROOT, "r1", AT, 10) + &line(ROOT, "r2", "2026-08-02T07:02:00Z", 20)),
+        );
+        let agent = c.agent(0, &agent_line("a1", "2026-08-02T07:02:30Z", 5));
+        let prior = read_on(&c, &agent, &agent_line("a2", "2026-08-02T07:04:00Z", 6));
+        append(&root, &line(ROOT, "r3", "2026-08-02T08:30:00Z", 30));
+        let cold = page(&c, ScanIndex::default(), 100, false);
+        assert!(body(&cold, ROOT).unwrap().cache_observations.is_some());
+        let expected = (counts(&cold, ROOT), sizes(&cold, ROOT));
+        assert_eq!(cell_sums(&expected.0), money_sums(&cold, ROOT));
+        let alone = |case| grown_alone(&c, &prior, (ROOT, &root), &agent, case);
+        for case in [Outside::Unverified, Outside::Verified] {
+            let page = alone(case);
+            assert_eq!((counts(&page, ROOT), sizes(&page, ROOT)), expected);
+            assert_eq!(
+                body(&page, ROOT).unwrap().cache_observations.is_some(),
+                case == Outside::Verified
+            );
+        }
+        for case in [Outside::Twin, Outside::CopiedPrefix, Outside::Stale] {
+            let page = alone(case);
+            let item = body(&page, ROOT).unwrap();
+            assert!(item.cache_pause_counts.is_none(), "{case:?}");
+            assert!(item.context_size_counts.is_none(), "{case:?}");
+        }
+
+        // The lists alone are no reason to send a session again.
+        let page = alone(Outside::Unverified);
+        let item = body(&page, ROOT).unwrap().clone();
+        let mut bare = item.clone();
+        bare.cache_pause_counts = None;
+        bare.context_size_counts = None;
+        assert_eq!(
+            crate::snapshots::snapshot_fingerprint(SOURCE, &bare),
+            crate::snapshots::snapshot_fingerprint(SOURCE, &item)
+        );
+        assert_eq!(
+            snapshot_upload_body_witness(&bare),
+            snapshot_upload_body_witness(&item)
+        );
+        let mut progress = e2_progress();
+        let (status, sent, _) = upload(&[bare], &mut progress, ack);
+        assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
+        assert_eq!(sent.len(), 1);
+        let (status, sent, _) = upload(&[item], &mut progress, ack);
+        assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
+        assert!(sent.is_empty(), "accepted without the lists, not sent again");
+    });
+}
+
+/// [money] A subagent file repeats the root's last response. With the root read
+/// on from its saved place and outside the page, the response still counts once,
+/// at the root, in money and in the counts.
+#[test]
+fn a_root_response_repeated_by_a_subagent_counts_once_with_the_root_outside() {
+    with_e2(|| {
+        let mut c = corpus("pause-counts-outside-root");
+        let fork = "2026-08-02T07:01:00Z";
+        let root = c.root(
+            ROOT,
+            &(line(ROOT, "r1", AT, 10) + &line(ROOT, "fork", fork, 20)),
+        );
+        let agent = c.agent(
+            0,
+            &(agent_line("fork", fork, 20) + &agent_line("a1", "2026-08-02T07:03:00Z", 5)),
+        );
+        let prior = read_on(&c, &root, &line(ROOT, "r2", "2026-08-02T07:04:00Z", 30));
+        append(&agent, &agent_line("a2", "2026-08-02T07:20:00Z", 6));
+        let child = format!("{ROOT}_agent-000");
+        let cold = page(&c, ScanIndex::default(), 100, false);
+        assert_eq!(body(&cold, ROOT).unwrap().request_count, 3);
+        assert_eq!(body(&cold, &child).unwrap().request_count, 2);
+        let expected = (counts(&cold, &child), sizes(&cold, &child));
+        for case in [Outside::Unverified, Outside::Verified] {
+            let page = grown_alone(&c, &prior, (&child, &agent), &root, case);
+            assert_eq!(body(&page, &child).unwrap().request_count, 2, "{case:?}");
+            assert_eq!((counts(&page, &child), sizes(&page, &child)), expected);
+            assert_eq!(cell_sums(&counts(&page, &child)), money_sums(&page, &child));
+        }
+    });
+}
+
+/// [money] Money counts a request that two subagent files hold in both. With the
+/// older file outside the page the counts do the same, whether that file was
+/// read on from its saved place or verified.
+#[test]
+fn a_request_two_subagents_hold_is_counted_as_money_counts_it() {
+    with_e2(|| {
+        let mut c = corpus("pause-counts-outside-subagent");
+        c.root(ROOT, &line(ROOT, "r1", AT, 10));
+        let both = agent_line("both", "2026-08-02T07:01:00Z", 20);
+        let older = c.agent(
+            0,
+            &(both.clone() + &agent_line("a1", "2026-08-02T07:01:30Z", 5)),
+        );
+        let later = c.agent(1, &(both + &agent_line("b1", "2026-08-02T07:04:00Z", 7)));
+        let prior = read_on(&c, &older, &agent_line("a2", "2026-08-02T07:05:00Z", 6));
+        append(&later, &agent_line("b2", "2026-08-02T07:20:00Z", 8));
+        let child = format!("{ROOT}_agent-001");
+        let [unverified, verified] = [Outside::Unverified, Outside::Verified].map(|case| {
+            let page = grown_alone(&c, &prior, (&child, &later), &older, case);
+            assert_eq!(body(&page, &child).unwrap().request_count, 3, "{case:?}");
+            assert_eq!(cell_sums(&counts(&page, &child)), money_sums(&page, &child));
+            (counts(&page, &child), sizes(&page, &child))
+        });
+        assert_eq!(unverified, verified);
+    });
+}
