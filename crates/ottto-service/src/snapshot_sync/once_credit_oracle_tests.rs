@@ -216,7 +216,7 @@ impl OracleServer {
                         "last_data_at":null,"record_count_15m":0,"record_count_24h":0,
                         "local_usage_reconciliation_enabled":true,
                         "backfill_window_days":window_days,
-                        "recommended_scan_after":"2099-01-01T00:00:00Z"});
+                        "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2099-01-01T00:00:00Z"});
                     hint.as_object_mut()
                         .unwrap()
                         .extend(extra.lock().unwrap().clone());
@@ -4751,6 +4751,7 @@ mod finish_outcome_tests {
 
 // Cache contracts, refusal witnesses and the replacement marker, per source.
 mod tests {
+    mod account_start_sessions;
     mod source_cache_contract_tests;
 }
 

@@ -50,7 +50,7 @@ fn pending_telemetry_notice_owes_a_walk() {
     let hint = crate::snapshot_client::decode_activity_hint(json!({
         "source":"claude_code", "server_time":"2026-11-18T00:00:00Z", "record_count_15m":0,
         "record_count_24h":0, "local_usage_reconciliation_enabled":true,
-        "backfill_window_days":30, "recommended_scan_after":"2099-01-01T00:00:00Z",
+        "backfill_window_days":30, "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2099-01-01T00:00:00Z",
         "snapshot_head_cas_enabled":true,
         "claude_otel_only_sessions_contract":CONTRACT,
         "claude_otel_only_pairing_floor":"2026-08-02T06:00:00Z"

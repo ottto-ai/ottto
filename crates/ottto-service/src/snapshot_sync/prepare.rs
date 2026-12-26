@@ -11,8 +11,6 @@ use super::current_historical_replay;
 use super::current_rfc3339;
 use super::current_unix_seconds;
 
-use super::load_backfill_state;
-
 use super::reason_reoffer;
 use super::record_server_scan_directive;
 use super::rfc3339_after_minutes;
@@ -763,6 +761,7 @@ pub(super) fn prepare_sync_source_inner(
     let rpc_status = stage_memory::interval(Stage::RpcStatus);
     let mut scan_started_at = current_rfc3339();
     let relay_token = client.issue_status_relay_token(device, device_secret, source)?;
+    let user = crate::backfill::signed_in_user();
     let hint_issued_at = std::time::SystemTime::now();
     let hint_requested_at = std::time::Instant::now();
     let mut activity_hint = small_source_upload(source, || client.get_activity_hint(&relay_token))?;
@@ -888,17 +887,26 @@ pub(super) fn prepare_sync_source_inner(
     // scan below, which re-reads every changed transcript on this machine.
     let power = continuation::MacPlatformSignals::default().power();
     let upload_destination_namespace = snapshot_upload_destination_namespace(device, device_secret);
+    let owner = crate::backfill::StartOwner {
+        user: user.as_deref(),
+        device,
+        destination_namespace: &upload_destination_namespace,
+    };
+    let start =
+        crate::backfill::PassStart::save(support_dir, &owner, activity_hint.account_start.as_ref());
+    if start.wait.is_some() {
+        // Which sessions are this account's is not known: none goes yet.
+        eprintln!(
+            "local snapshot sync deferred for {}: the account's start is not known",
+            source.api_slug()
+        );
+        return Ok(None);
+    }
     let destination_switch = continuation::request_on_destination_change(
         source,
         &upload_destination_namespace,
         power,
-        || {
-            backfill_replay_pending(
-                source,
-                &load_backfill_state(support_dir),
-                &upload_destination_namespace,
-            )
-        },
+        || backfill_replay_pending(source, &start.state, &upload_destination_namespace),
     );
     let paced_due = source_paced_due(source).is_some_and(|due| due <= crate::scan_clock::now());
     let mut due = crate::local_resource_diagnostics::PrepareDue {
@@ -1007,7 +1015,8 @@ pub(super) fn prepare_sync_source_inner(
     }
     // Every save of this pass, the recovery's first, reconciles copy
     // ownership under the claim cutoff finish applies.
-    let backfill_state = load_backfill_state(support_dir);
+    let backfill_state =
+        crate::backfill::BackfillState::load_with_start(support_dir, start.state.known_start());
     index.backfill_cutoff_nanos = backfill_state.backfill_cutoff_nanos();
     upload_progress.recover_ack_retirement_handoff(
         &mut index,

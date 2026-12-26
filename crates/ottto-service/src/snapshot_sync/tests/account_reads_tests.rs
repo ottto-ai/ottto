@@ -94,7 +94,7 @@ impl ReportServer {
         if !request.contains("/apps/health/") {
             let extra = self.extra.lock().expect("extra");
             return format!(
-                r#"{{"source":"codex","server_time":"2026-01-01T00:00:00Z","record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,"backfill_window_days":183,"recommended_scan_after":"2026-01-01T00:05:00Z"{extra}}}"#
+                r#"{{"source":"codex","server_time":"2026-01-01T00:00:00Z","record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,"backfill_window_days":183,"history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-01-01T00:05:00Z"{extra}}}"#
             );
         }
         let body = request.split("\r\n\r\n").nth(1).expect("body");
@@ -170,7 +170,7 @@ fn a_health_report_carries_account_reads_only_for_a_server_that_accepts_it() {
     ask(off.to_string());
     let late = crate::snapshot_client::decode_activity_hint(
         serde_json::from_str(&format!(
-            r#"{{"source":"codex","server_time":"2026-01-01T00:00:00Z","record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,"backfill_window_days":183,"recommended_scan_after":"2026-01-01T00:05:00Z"{on}{ACCEPTED}}}"#
+            r#"{{"source":"codex","server_time":"2026-01-01T00:00:00Z","record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,"backfill_window_days":183,"history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-01-01T00:05:00Z"{on}{ACCEPTED}}}"#
         ))
         .expect("json"),
     )

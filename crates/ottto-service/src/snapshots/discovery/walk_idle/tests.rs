@@ -40,7 +40,7 @@ impl Fixture {
             "source": self.source.api_slug(), "server_time": "2026-11-18T00:00:00Z",
             "last_data_at": null, "record_count_15m": 0, "record_count_24h": 0,
             "local_usage_reconciliation_enabled": true, "backfill_window_days": days,
-            "recommended_scan_after": "2099-01-01T00:00:00Z"
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2099-01-01T00:00:00Z"
         }))
         .unwrap();
         Pass::new(

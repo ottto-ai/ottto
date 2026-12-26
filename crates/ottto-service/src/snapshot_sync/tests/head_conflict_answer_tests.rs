@@ -1435,7 +1435,7 @@ fn hint(extra: Value) -> crate::snapshot_client::ActivityHintResponse {
     let mut hint = serde_json::json!({"source":"codex","server_time":"2026-11-06T00:00:00Z",
         "last_data_at":null,"record_count_15m":0,"record_count_24h":0,
         "local_usage_reconciliation_enabled":true,"backfill_window_days":30,
-        "recommended_scan_after":"2026-11-06T00:05:00Z"});
+        "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-11-06T00:05:00Z"});
     hint.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());

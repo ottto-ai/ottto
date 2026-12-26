@@ -331,7 +331,7 @@ pub(crate) fn assert_archive_debt_preserves_replay_progress(
         scan_started_at: scan.census_window_end.clone(),
         activity_hint: serde_json::from_value(serde_json::json!({"source":"codex", "server_time":scan.census_window_end, "last_data_at":null,
             "record_count_15m":0,"record_count_24h":0,"local_usage_reconciliation_enabled":true,
-            "backfill_window_days":7,"recommended_scan_after":"2026-10-07T12:00:00Z"})).unwrap(),
+            "backfill_window_days":7,"history_start_state":"none","history_start_at":null,"recommended_scan_after":"2026-10-07T12:00:00Z"})).unwrap(),
         receipt_window_days: 7,
         upload_destination_namespace: destination.clone(),
         receipt_client: client.clone(),

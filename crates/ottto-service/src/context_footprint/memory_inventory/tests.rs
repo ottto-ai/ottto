@@ -9,6 +9,7 @@ use crate::test_scratch;
 use serde_json::{json, Value};
 use std::fs;
 
+mod account_start;
 mod auto_compact;
 mod scheduled_tasks;
 
@@ -650,7 +651,7 @@ fn hint_extra(names: bool, contract: bool, extra: Value) -> ActivityHintResponse
         "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
         "record_count_15m": 0, "record_count_24h": 0,
         "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-        "recommended_scan_after": "2026-12-07T00:05:00Z",
+        "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-12-07T00:05:00Z",
         "session_titles_enabled": names, "workspace_labels_enabled": names,
         "agent_memory_inventory_contract": contract.then_some(SCHEMA),
     });
@@ -712,6 +713,7 @@ fn pass_with(
 struct Hooks<'a> {
     identity: &'a str,
     whole_history: bool,
+    start_known: bool,
     cwds: Box<dyn FnOnce() -> BTreeMap<String, SystemTime> + 'a>,
     verified: &'a dyn Fn() -> BTreeMap<String, OwnerPair>,
     during_mint: &'a dyn Fn(),
@@ -723,6 +725,7 @@ impl Default for Hooks<'_> {
         Self {
             identity: "synthetic-destination",
             whole_history: false,
+            start_known: true,
             cwds: Box::new(no_cwds),
             verified: &no_owners,
             during_mint: &nothing,
@@ -783,6 +786,7 @@ fn pass_hooked(
         hint,
         policy: SnapshotUploadPolicy::from_hint(hint),
         whole_history: hooks.whole_history,
+        start_known: hooks.start_known,
     };
     let outcome = run(
         &pass,
@@ -1009,6 +1013,7 @@ fn a_pause_while_the_token_is_minted_sends_nothing() {
         hint: &on,
         policy: SnapshotUploadPolicy::from_hint(&on),
         whole_history: false,
+        start_known: true,
     };
     let outcome = run(
         &pass,
@@ -1054,7 +1059,7 @@ fn no_contract_in_the_hint_sends_nothing() {
             "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
             "record_count_15m": 0, "record_count_24h": 0,
             "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-            "recommended_scan_after": "2026-12-07T00:05:00Z",
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-12-07T00:05:00Z",
             "session_titles_enabled": true, "workspace_labels_enabled": true,
         });
         decode_activity_hint(value.take()).unwrap()
@@ -1064,7 +1069,7 @@ fn no_contract_in_the_hint_sends_nothing() {
             "source": "claude_code", "server_time": "2026-12-07T00:00:00Z",
             "record_count_15m": 0, "record_count_24h": 0,
             "local_usage_reconciliation_enabled": true, "backfill_window_days": 183,
-            "recommended_scan_after": "2026-12-07T00:05:00Z",
+            "history_start_state":"none","history_start_at":null,"recommended_scan_after": "2026-12-07T00:05:00Z",
             "session_titles_enabled": true, "workspace_labels_enabled": true,
             "agent_memory_inventory_contract": contract,
         }))
@@ -2022,6 +2027,7 @@ fn a_large_scan_is_bounded_and_keeps_nothing() {
         hint: &on,
         policy: SnapshotUploadPolicy::from_hint(&on),
         whole_history: false,
+        start_known: true,
     };
     let managed = tree.base.join("managed.json");
     let (outcome, stats) = crate::retry_allocation_probe::measure(|| {
@@ -2921,6 +2927,7 @@ fn a_roster_change_during_mint_defers_the_whole_inventory() {
         hint: &on,
         policy: SnapshotUploadPolicy::from_hint(&on),
         whole_history: false,
+        start_known: true,
     };
     let outcome = run(
         &pass,

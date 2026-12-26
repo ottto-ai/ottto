@@ -7,6 +7,7 @@
 //! device is no longer the one it began with, or the app is paused. Nothing
 //! kept on the Mac changes.
 
+use crate::backfill::{PassStart, StartAnswer, StartOwner};
 use crate::snapshots::SnapshotSource;
 use ottto_core::LocalDeviceBinding;
 use std::ops::RangeInclusive;
@@ -40,9 +41,8 @@ pub(crate) struct PassAccount {
     /// history: from the first whole UTC day after that start to the day
     /// the pass began on, by this Mac's clock (a use dated later was not
     /// recorded by a clock that agrees with it, and a use made while the
-    /// pass runs waits for the next one). `None`: it takes every day. A start that
-    /// was saved but cannot be read, or was saved for another user, takes no
-    /// day.
+    /// pass runs waits for the next one). `None`: it takes every day. While
+    /// the start is not known it takes no day.
     days: Option<RangeInclusive<UtcDay>>,
     /// The last sign-in brought this Mac's whole history.
     full: bool,
@@ -52,29 +52,46 @@ pub(crate) struct PassAccount {
 }
 
 impl PassAccount {
-    /// Reads the account file and the saved start once, for `device`.
-    pub(crate) fn begin(device: &LocalDeviceBinding, support_dir: &Path) -> Self {
-        Self::begin_at(device, support_dir, OffsetDateTime::now_utc())
+    /// Reads the account file once, for `device`. The pass takes no day until
+    /// [`Self::start`] says which ones are this account's.
+    pub(crate) fn begin(device: &LocalDeviceBinding) -> Self {
+        Self::begin_at(device, OffsetDateTime::now_utc())
     }
 
     /// [`Self::begin`] for a pass that begins at `now`.
-    pub(crate) fn begin_at(
-        device: &LocalDeviceBinding,
-        support_dir: &Path,
-        now: OffsetDateTime,
-    ) -> Self {
-        let signed_in = signed_in();
-        // A start file that is a link to nothing counts as one that cannot
-        // be read, not as "nothing saved".
-        let saved = crate::backfill::load_backfill_state_for_send(support_dir);
-        let first = crate::context_composition::saved_start(&saved, signed_in.1.as_deref());
+    pub(crate) fn begin_at(device: &LocalDeviceBinding, now: OffsetDateTime) -> Self {
         Self {
             device: device.clone(),
-            signed_in,
-            days: first.map(|first| first..=now.date().to_julian_day()),
-            full: saved.claim_backfill_policy_full,
+            signed_in: signed_in(),
+            days: Some(UtcDay::MAX..=now.date().to_julian_day()),
+            full: false,
             left: AtomicBool::new(false),
         }
+    }
+
+    /// Takes the account's start from what is saved and the server's `answer`,
+    /// once the settings were asked for.
+    pub(crate) fn start(
+        mut self,
+        device_secret: &str,
+        support_dir: &Path,
+        answer: Option<&StartAnswer>,
+    ) -> Self {
+        let destination = crate::snapshot_sync::snapshot_upload_destination_namespace(
+            &self.device,
+            device_secret,
+        );
+        let owner = StartOwner {
+            user: self.signed_in.1.as_deref(),
+            device: &self.device,
+            destination_namespace: &destination,
+        };
+        let start = PassStart::save(support_dir, &owner, answer);
+        let began = self.days.take().map(|days| *days.end());
+        let first = start.first_day();
+        self.days = first.zip(began).map(|(first, began)| first..=began);
+        self.full = start.state.claim_backfill_policy_full;
+        self
     }
 
     /// Whether a use on `day` is this account's. A use with no known day is
@@ -84,6 +101,13 @@ impl PassAccount {
             None => true,
             Some(days) => day.is_some_and(|day| days.contains(&day)),
         }
+    }
+
+    /// Whether it is known which days are this account's.
+    pub(crate) fn start_known(&self) -> bool {
+        self.days
+            .as_ref()
+            .is_none_or(|days| *days.start() != UtcDay::MAX)
     }
 
     /// Whether this Mac's whole history is this account's: a known person,

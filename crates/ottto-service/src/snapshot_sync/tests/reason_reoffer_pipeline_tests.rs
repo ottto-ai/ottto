@@ -196,7 +196,7 @@ impl ReofferServer {
                         "session_request_account_source_contract":"session_request_account_source:v1",
                         "last_data_at":null,"record_count_15m":0,"record_count_24h":0,
                         "local_usage_reconciliation_enabled":true,"backfill_window_days":183,
-                        "recommended_scan_after":"2099-01-01T00:00:00Z"});
+                        "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2099-01-01T00:00:00Z"});
                     if *current.lock().unwrap() == Answer::MixedReceivers {
                         hint["entrypoint_inherited_supported"] = true.into();
                     }
@@ -424,6 +424,12 @@ struct ReofferPipeline {
     cadence: IdentityPipelineCadence,
     transport: crate::net_resilience::TransportCycleOutcome,
     _guards: Vec<EnvVarGuard>,
+}
+
+/// The file of a Mac that connected before, with no policy that brings its
+/// whole history.
+fn connected_before(support: &Path) {
+    crate::backfill::save_backfill_state(support, &Default::default()).unwrap();
 }
 
 impl ReofferPipeline {
@@ -1816,6 +1822,8 @@ fn history_held_file_is_not_reoffered_and_its_lease_is_not_delivered() {
     let t0 = current_unix_seconds();
     let mut pipeline =
         ReofferPipeline::new("reoffer-history-held", Answer::Refuse(ORIGINAL_PAIR), t0);
+    // The answer "no start" keeps what an earlier connect left on the Mac.
+    connected_before(&pipeline.support);
     let first = pipeline.cycle(t0);
     assert!(first.result.is_ok(), "{:?}", first.result);
     assert_eq!(pipeline.server.offered().len(), 1);
@@ -2189,6 +2197,8 @@ fn returning_history_obeys_the_move_hold() {
     let root = IDENTITY_PIPELINE_ROOT;
     let t0 = current_unix_seconds();
     let mut pipeline = ReofferPipeline::new("patha-return-history-held", Answer::Accept, t0);
+    // The answer "no start" keeps what an earlier connect left on the Mac.
+    connected_before(&pipeline.support);
     let first = pipeline.cycle(t0);
     assert!(first.result.is_ok(), "{:?}", first.result);
     let root_offers = |offered: &[serde_json::Value]| {

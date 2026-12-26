@@ -412,7 +412,7 @@ fn pi_takes_no_context_suffix_and_no_replacement() {
     let hint = crate::snapshot_client::decode_activity_hint(json!({"source":"pi",
         "server_time":AT,"last_data_at":null,"record_count_15m":0,"record_count_24h":0,
         "local_usage_reconciliation_enabled":true,"backfill_window_days":183,
-        "recommended_scan_after":"2099-01-01T00:00:00Z",
+        "history_start_state":"none","history_start_at":null,"recommended_scan_after":"2099-01-01T00:00:00Z",
         "session_cache_observations_contract":CACHE_V1,
         "cache_full_replacement_contract":REPLACEMENT_V1}))
     .unwrap();
