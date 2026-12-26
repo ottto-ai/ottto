@@ -611,11 +611,8 @@ use pi::collect_pi_status;
 pub(crate) use pi::pi_agent_dir;
 #[cfg(test)]
 use pi::pi_agent_dir_from;
-pub(crate) use pi::pi_identity_hints_for_route;
 use pi::pi_route_classification;
 pub(crate) use pi::pi_sessions_dir;
-pub(crate) use pi::read_pi_agent_auth;
-pub(crate) use pi::read_pi_smoke_routes;
 use redaction::collect_model_names_from_json;
 use redaction::command_diagnostic;
 use redaction::command_output_text;

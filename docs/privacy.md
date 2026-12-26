@@ -643,7 +643,7 @@ Code's default sign-in for each of up to 12 workspaces used in the last 14 days.
 `/context` is a local command that sends no prompt (Claude Code may still
 contact Anthropic while starting). Every read passes `--no-session-persistence`
 (no session is saved), settings that ask Claude Code to turn its OpenTelemetry
-exporters off, and a reserved `--session-id` (the one Verify uses) that
+exporters off, and a reserved `--session-id` that
 Ottto's local telemetry relay drops, so the read never shows up as a session in
 Ottto. An exporter your organization enforces through managed settings
 outranks those settings and stays on, so its own collector can still receive
@@ -874,15 +874,7 @@ is within five minutes of expiring or has expired, the daemon runs
 `claude -p /usage --no-session-persistence --strict-mcp-config` once for that
 login, pinned to that login's Claude configuration folder; it sends no prompt
 and saves no session, Claude Code only refreshes the sign-in and reads plan
-usage, and turning the setting off stops it. Verify (in the Ottto app, during
-setup, or `ottto verify`) runs `claude -p "Reply with exactly: ottto smoke
-test"` on Claude Code's default sign-in, with every tool disallowed and no
-session saved, never from 15 minutes before that login's access expiry until
-it is refreshed, and not at all while that sign-in needs signing in again
-(signed out, without a refresh token, or past its absolute deadline) and no
-API key, Bedrock or Vertex route is configured; while a verification stays failed, the daemon repeats it after
-2, 4, 8 and 16 minutes and then every 30 minutes, and after a sign-in failure
-it waits until the Claude sign-in changes.
+usage, and turning the setting off stops it.
 
 ## Readable Labels
 
@@ -1098,8 +1090,7 @@ endpoint, including older unfenced configurations. External exporters and other
 settings remain. Ambiguous markers or invalid TOML require review. The explicit
 `OTTTO_PATCH_CODEX_DISABLED` override also prevents startup cleanup.
 
-Codex verification reports local-import readiness without running a provider
-smoke or waiting for raw OTLP. It returns `verified: false` and zero observed
+Codex verification reports local-import readiness. It returns `verified: false` and zero observed
 records: readiness is not proof of an accepted usage upload. Existing Codex
 processes must be restarted after cleanup to discard cached exporter settings.
 Local session usage, quota, plan and check-in collection continue independently.

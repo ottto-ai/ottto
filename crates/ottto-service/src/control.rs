@@ -4,11 +4,6 @@
 use crate::agent_configs::codex_toml;
 use crate::agent_configs::detection::detect_agent_installation;
 use crate::agent_configs::fence::AgentConfigError;
-use crate::agent_status::pi_identity_hints_for_route;
-use crate::agent_status::read_pi_agent_auth;
-use crate::agent_status::read_pi_smoke_routes;
-use crate::agent_status::BillingIdentityHints;
-use crate::agent_status::PiModelRoute;
 use crate::current_rfc3339_timestamp;
 use crate::diagnostics_local_only_upload_report;
 use crate::keychain::TelemetryKeyStore;
@@ -121,7 +116,6 @@ use ottto_protocol::SecretString;
 use ottto_protocol::ServiceOwnerState;
 use ottto_protocol::SourceConfigState;
 use ottto_protocol::SourceKind;
-use ottto_protocol::SourceRouteVerificationResult;
 use ottto_protocol::SourceVerificationCheck;
 use ottto_protocol::SourceVerificationMethod;
 use ottto_protocol::SourceVerificationResult;
@@ -146,32 +140,19 @@ use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fs;
 use std::io;
-use std::io::Read;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::net::TcpStream;
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::fd::FromRawFd;
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
-use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::thread;
@@ -268,7 +249,6 @@ use backend_http::api_url_with_base;
 use backend_http::backend_error_from_ureq;
 use backend_http::backend_get_agent_read_json;
 use backend_http::backend_get_json;
-use backend_http::backend_get_json_with_timeout;
 use backend_http::backend_post_json;
 use backend_http::backend_post_json_with_timeout;
 #[cfg(test)]
@@ -329,7 +309,6 @@ use managed_config::codex_source_off_body;
 use managed_config::config_backup_retention_limit;
 #[cfg(test)]
 use managed_config::config_drift;
-use managed_config::empty_source_config;
 use managed_config::executable_exists;
 use managed_config::execute_write_config_repair;
 #[cfg(test)]
@@ -457,163 +436,37 @@ use protocol::SetupRunDetailApiResponse;
 use protocol::SetupRunDisconnectResponse;
 use protocol::SetupRunNextActionResponse;
 use protocol::SetupRunRefreshResponse;
-use protocol::SetupRunVerificationFilters;
-use protocol::SetupRunVerificationResponse;
 use protocol::SetupScanPayload;
 use protocol::SetupScanSource;
-use protocol::SetupVerificationTimeouts;
 use setup::actions::attach_setup_run_by_claim_code;
 #[cfg(test)]
 use setup::actions::install_source_action_result;
 #[cfg(test)]
 use setup::actions::install_source_registration_result;
 use setup::actions::patch_disabled_message;
-use setup::actions::pi_sessions::new_pi_route_session_files;
-#[cfg(unix)]
-#[cfg(test)]
-use setup::actions::pi_sessions::open_or_create_pi_directory_component_with;
-#[cfg(unix)]
-#[cfg(test)]
-use setup::actions::pi_sessions::open_or_create_pi_session_root_from_home_io;
-#[cfg(not(unix))]
-#[cfg(test)]
-use setup::actions::pi_sessions::open_or_create_pi_session_root_from_home_io;
-#[cfg(unix)]
-#[cfg(test)]
-use setup::actions::pi_sessions::open_pi_session_file_beneath_root;
-#[cfg(not(unix))]
-#[cfg(test)]
-use setup::actions::pi_sessions::open_pi_session_file_beneath_root;
-#[cfg(test)]
-use setup::actions::pi_sessions::open_pi_session_root_direct;
-#[cfg(unix)]
-#[cfg(test)]
-use setup::actions::pi_sessions::open_pi_session_root_direct_io;
-#[cfg(not(unix))]
-#[cfg(test)]
-use setup::actions::pi_sessions::open_pi_session_root_direct_io;
-#[cfg(test)]
-use setup::actions::pi_sessions::open_pi_session_root_from_home;
-#[cfg(test)]
-use setup::actions::pi_sessions::pi_session_files_for_root;
-#[cfg(test)]
-use setup::actions::pi_sessions::pi_session_files_in;
-#[cfg(test)]
-use setup::actions::pi_sessions::pi_session_files_modified_since;
-use setup::actions::pi_sessions::prepare_pi_live_session_census;
-use setup::actions::pi_sessions::recent_pi_session_files;
-#[cfg(test)]
-use setup::actions::pi_sessions::OpenPiSessionRoot;
-use setup::actions::pi_sessions::PiSessionCensus;
 #[cfg(test)]
 use setup::actions::process_setup_actions;
 use setup::actions::process_setup_actions_with_status;
-use setup::actions::record_setup_action_event;
 use setup::actions::request_snapshot_sync_after_setup_actions;
 use setup::actions::setup_action;
 use setup::actions::setup_action_execution_error_detail;
 use setup::actions::setup_result_from_detail;
 #[cfg(test)]
 use setup::actions::setup_run_attach_body;
-#[cfg(test)]
-use setup::actions::smoke::classify_source_smoke_failure;
-#[cfg(test)]
-use setup::actions::smoke::claude_default_login_route_result;
-#[cfg(test)]
-use setup::actions::smoke::claude_smoke_command;
-#[cfg(test)]
-use setup::actions::smoke::command_diagnostic_is_usage_limited;
-#[cfg(test)]
-use setup::actions::smoke::command_diagnostic_requires_claude_reauth;
 use setup::actions::smoke::emit_api_key_verification_marker;
-use setup::actions::smoke::no_fresh_telemetry_code;
 use setup::actions::smoke::not_installed_verification_result;
 #[cfg(test)]
 use setup::actions::smoke::otlp_metrics_url;
-use setup::actions::smoke::pi_route_is_unscoped;
-use setup::actions::smoke::pi_route_label;
-use setup::actions::smoke::pi_route_model;
-use setup::actions::smoke::pi_route_provider;
-use setup::actions::smoke::pi_route_summary_metadata;
-use setup::actions::smoke::pi_smoke_command;
-#[cfg(test)]
-use setup::actions::smoke::pi_smoke_command_with_version;
-use setup::actions::smoke::record_smoke_prompt;
-#[cfg(test)]
-use setup::actions::smoke::redact_command_diagnostic;
-use setup::actions::smoke::run_bounded_command;
-#[cfg(test)]
-use setup::actions::smoke::run_claude_smoke_prompt;
-use setup::actions::smoke::run_verification_smoke_prompt;
-use setup::actions::smoke::smoke_failure_verification_result;
-use setup::actions::smoke::smoke_failure_verification_result_with_config;
-use setup::actions::smoke::smoke_result_metadata;
 use setup::actions::smoke::source_binary_present;
-use setup::actions::smoke::telemetry_disabled_by_admin_message;
 use setup::actions::smoke::truncate_diagnostic;
 #[cfg(test)]
-use setup::actions::smoke::usage_limited_smoke_message;
-use setup::actions::smoke::verification_failure_code;
-use setup::actions::smoke::verification_failure_message;
-#[cfg(test)]
 use setup::actions::smoke::verification_marker_body;
-use setup::actions::smoke::SmokeResult;
-#[cfg(test)]
-pub(crate) use setup::actions::smoke::CLAUDE_LOGIN_REFRESH_PENDING_CODE;
-#[cfg(test)]
-use setup::actions::smoke::CLAUDE_NOT_SIGNED_IN_MESSAGE;
-#[cfg(test)]
-use setup::actions::smoke::CLAUDE_SIGN_IN_AGAIN_MESSAGE;
-#[cfg(test)]
-use setup::actions::smoke::CLAUDE_SMOKE_FAILED_MESSAGE;
-pub(crate) use setup::actions::smoke::CLAUDE_SMOKE_TIMEOUT_MESSAGE;
-#[cfg(test)]
-use setup::actions::smoke::NO_LIVE_CHECK_CODE;
 use setup::actions::telemetry_control;
 #[cfg(test)]
 use setup::actions::telemetry_control_with_detector;
-#[cfg(test)]
-use setup::actions::verification::attach_verification_check;
-#[cfg(test)]
-use setup::actions::verification::codex_local_import_verification;
-#[cfg(test)]
-use setup::actions::verification::get_setup_run_verification_with_base_timeout;
-#[cfg(test)]
-use setup::actions::verification::is_telemetry_disabled_by_admin_error;
-use setup::actions::verification::no_fresh_telemetry_message;
-#[cfg(test)]
-use setup::actions::verification::pi_route_aggregate_result;
-#[cfg(test)]
-use setup::actions::verification::pi_route_has_local_verification_evidence;
-#[cfg(test)]
-use setup::actions::verification::pi_route_passive_result;
-#[cfg(test)]
-use setup::actions::verification::pi_route_result_from_backend_error;
-#[cfg(test)]
-use setup::actions::verification::pi_route_result_from_smoke;
-#[cfg(test)]
-use setup::actions::verification::pi_route_result_from_verification;
-#[cfg(test)]
-use setup::actions::verification::run_one_pi_route_verification;
-#[cfg(test)]
-use setup::actions::verification::run_pi_route_pre_smoke;
-#[cfg(test)]
-use setup::actions::verification::run_pi_route_pre_smoke_with;
-#[cfg(test)]
-use setup::actions::verification::run_pi_route_smoke_prompt;
 use setup::actions::verification::run_verify_source_action;
-#[cfg(test)]
-use setup::actions::verification::verification_result;
-#[cfg(test)]
-use setup::actions::verification::verification_result_for_backend_error;
 use setup::actions::verification::verification_result_with_config;
-use setup::actions::verification::verification_status_slug;
 use setup::actions::verification::verify_source;
-use setup::actions::verification::wait_for_setup_run_verification_with_base_timeout;
-#[cfg(test)]
-use setup::actions::verification::PI_LOCAL_ONLY_CODE;
-#[cfg(test)]
-use setup::actions::verification::PI_OAUTH_REAUTH_CODE;
 use setup::claims::auth_claim_is_expired;
 use setup::claims::auth_complete;
 #[cfg(test)]
@@ -646,7 +499,6 @@ use setup::claims::credentials::device_credential_request_authority;
 #[cfg(test)]
 use setup::claims::credentials::device_release_proof;
 use setup::claims::credentials::disconnect_setup_run_with_refresh;
-use setup::claims::credentials::emit_setup_run_fast_verification_marker_with_refresh_mut;
 #[cfg(test)]
 pub(crate) use setup::claims::credentials::idle_credential_answer_from;
 pub(crate) use setup::claims::credentials::idle_device_credential_answer;
@@ -689,8 +541,6 @@ use setup::claims::credentials::telemetry_device_register_body_with_prior;
 use setup::claims::credentials::validate_device_credential_confirmation;
 use setup::claims::credentials::validate_device_credential_preparation;
 use setup::claims::credentials::validate_owner_snapshot_selection;
-use setup::claims::credentials::wait_for_setup_run_verification_with_refresh_mut_timeout;
-use setup::claims::credentials::wait_for_verification_with_refresh_mut;
 pub(crate) use setup::claims::credentials::IdleCredentialAnswer;
 use setup::claims::credentials::PriorDeviceCredential;
 #[cfg(test)]
@@ -849,7 +699,6 @@ use status::upload_agent_status_snapshots_in_background;
 use status::url_with_query_params;
 #[cfg(test)]
 use status::validate_cloud_status_source;
-use status::verification_result_should_refresh_agent_status;
 #[cfg(test)]
 use status::version_tuple;
 use status::TIMEZONE_OVERRIDE_UNSUPPORTED;
@@ -875,38 +724,11 @@ const OWNER_RETURN_CREDENTIAL_SCHEMA_VERSION: u16 = 3;
 // they re-onboard onto the direct api.ottto.net base.
 const LEGACY_API_BASE_URL: &str = "https://ottto.net/backend";
 
-const SMOKE_PROMPT: &str = "Reply with exactly: ottto smoke test";
-
 const BACKEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 const AGENT_READ_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 
 const SETUP_SCAN_RESULT_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
-
-const SETUP_VERIFICATION_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
-
-const SETUP_VERIFICATION_MARKER_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-
-const SMOKE_COMMAND_TIMEOUT: Duration = Duration::from_secs(45);
-
-const PI_SMOKE_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
-
-const PI_VERIFICATION_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
-
-const PI_VERIFICATION_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-
-const PI_SESSION_IMPORT_UNSUPPORTED_PLATFORM_REASON: &str =
-    "race-safe rooted session access is unavailable on this platform";
-
-const PI_SESSION_CENSUS_FAILED_CODE: &str = "pi_session_census_failed";
-
-// Poll long enough for slow-arriving agent telemetry (codex batches + flushes
-// its token records, then the relay forwards them) to reach the backend before
-// we give up — claude/pi still return early on success. Kept under
-// SETUP_VERIFICATION_HTTP_TIMEOUT (120s).
-const VERIFICATION_WAIT_TIMEOUT: Duration = Duration::from_secs(110);
-
-const VERIFICATION_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 const AGENT_STATUS_SNAPSHOT_TTL_MINUTES: u64 = 15;
 
@@ -916,26 +738,10 @@ const VERIFICATION_MARKER_ATTRIBUTE: &str = "ottto.verification";
 
 const VERIFICATION_MARKER_HEADER: &str = "X-Ottto-Verification";
 
-const SMOKE_USAGE_LIMIT_ERROR_CODE: &str = "usage_limited";
-
 const CLAUDE_OAUTH_REAUTH_REQUIRED_CODE: &str =
     crate::CLAUDE_OAUTH_REAUTH_REQUIRED_VERIFICATION_CODE;
 
-/// Verification message/error code for a source whose CLI is genuinely not
-/// installed on this machine. Reported instead of running a doomed smoke that
-/// would surface "not installed or not executable" as a blocking telemetry
-/// failure. Maps to a non-blocking `not_found` source state. Shared with the
-/// crate-root health projection via [`crate::SOURCE_NOT_INSTALLED_VERIFICATION_CODE`].
 const SOURCE_NOT_INSTALLED_CODE: &str = crate::SOURCE_NOT_INSTALLED_VERIFICATION_CODE;
-
-/// Data/config present but the CLI binary can't be found or executed (desktop-
-/// app-only installs). Maps to a visible, non-blocking soft warning. Shared
-/// with the crate-root health projection via
-/// [`crate::AGENT_CLI_UNAVAILABLE_VERIFICATION_CODE`].
-const AGENT_CLI_UNAVAILABLE_CODE: &str = crate::AGENT_CLI_UNAVAILABLE_VERIFICATION_CODE;
-
-const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(750);
-
 const MAX_CONFIG_BACKUPS_PER_SOURCE: usize = 10;
 
 const OTTTO_CONFIG_BACKUP_RETENTION_ENV: &str = "OTTTO_CONFIG_BACKUP_RETENTION";
@@ -1708,21 +1514,7 @@ fn handle_command_with_work(
             api_base_url,
         ),
         LocalControlCommand::Verify { source, repair } => {
-            // A person's Verify (the app or `ottto verify`) is a setup check.
-            let result =
-                crate::provider_calls::with_trigger(crate::provider_calls::Trigger::Setup, || {
-                    verify_source(daemon, &authorization, source, repair)
-                })?;
-            if verification_result_should_refresh_agent_status(&result) {
-                if let Err(error) =
-                    refresh_agent_status_for(daemon, &authorization, Some(result.source.clone()))
-                {
-                    eprintln!(
-                        "post-verify agent status refresh skipped: {}",
-                        cli_error_message(&error)
-                    );
-                }
-            }
+            let result = verify_source(daemon, &authorization, source, repair)?;
             let mut value = to_value(result)?;
             let mut status = status_for(daemon, &authorization)?;
             status.update.install_owner = detect_install_owner();
@@ -1897,7 +1689,3 @@ const SETUP_RECONCILE_REFUSED_RETRY: Duration = Duration::from_secs(24 * 60 * 60
 
 #[cfg(test)]
 pub(crate) mod tests;
-
-#[cfg(all(test, unix))]
-#[path = "control/tests/control_smoke_session_tests.rs"]
-mod smoke_session_tests;

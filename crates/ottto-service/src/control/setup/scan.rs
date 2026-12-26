@@ -610,7 +610,6 @@ pub(in crate::control) fn build_local_scan(
         json!({
             "deeplink": { "registered": true },
             "setup_run": true,
-            "smoke_verification": true,
         }),
     );
 
@@ -639,7 +638,7 @@ pub(in crate::control) fn scan_source(source: &SourceKind) -> SetupScanSource {
             let telemetry_installed = false;
             let local_import_ready =
                 (command_found || config.exists() || home_path(".codex/sessions").exists())
-                    && snapshot_device_credentials_include_source("codex")
+                    && snapshot_device_credentials_include_source("codex", false)
                     && codex_config_state_at(&config, "~/.codex/config.toml", "", false)
                         .drift
                         .is_empty();
@@ -700,7 +699,7 @@ pub(in crate::control) fn scan_source(source: &SourceKind) -> SetupScanSource {
         SourceKind::Pi => {
             let command_found = executable_exists("pi");
             let present = crate::agent_configs::detection::source_present_locally(source);
-            let telemetry_installed = snapshot_device_credentials_include_source("pi");
+            let telemetry_installed = snapshot_device_credentials_include_source("pi", false);
             setup_scan_source(
                 source,
                 "pi",

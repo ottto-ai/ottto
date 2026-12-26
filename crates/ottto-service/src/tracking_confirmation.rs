@@ -61,26 +61,6 @@ impl TrackingEpisodes {
         true
     }
 
-    pub(super) fn confirm_smoke(
-        &mut self,
-        result: &ottto_protocol::SourceVerificationResult,
-        generation: u64,
-        smoke_after: &str,
-    ) -> bool {
-        let since = self
-            .saved(&result.source)
-            .and_then(|saved| parse(&saved.since));
-        let at = result.last_received_at.as_deref();
-        let fresh = since
-            .zip(parse(smoke_after))
-            .zip(at.and_then(parse))
-            .is_some_and(|((since, after), at)| after >= since && at > since);
-        result.verified
-            && result.records_seen > 0
-            && fresh
-            && at.is_some_and(|at| self.confirm(&result.source, generation, at))
-    }
-
     pub(super) fn clear(&mut self, source: &SourceKind) -> bool {
         self.episodes.remove(source_slug(source)).is_some()
     }
@@ -176,11 +156,6 @@ impl LocalDaemon {
         Ok(())
     }
 
-    pub(crate) fn tracking_episode(&self, source: &SourceKind) -> Option<(u64, String)> {
-        self.read_tracking_episode(source).ok().flatten()
-    }
-
-    /// Like `tracking_episode`, but an unreadable state is an error, not "none".
     pub(crate) fn read_tracking_episode(
         &self,
         source: &SourceKind,
@@ -197,22 +172,6 @@ impl LocalDaemon {
         let mut state = self.state()?;
         if state.tracking_confirmation.confirm(source, generation, at) {
             state.persist_source_state(source);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn confirm_tracking_smoke(
-        &self,
-        result: &ottto_protocol::SourceVerificationResult,
-        generation: u64,
-        smoke_after: &str,
-    ) -> Result<(), LocalApiError> {
-        let mut state = self.state()?;
-        if state
-            .tracking_confirmation
-            .confirm_smoke(result, generation, smoke_after)
-        {
-            state.persist_source_state(&result.source);
         }
         Ok(())
     }
@@ -251,7 +210,7 @@ impl LocalDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ottto_protocol::{SourceVerificationResult, TrackingConfirmationState};
+    use ottto_protocol::TrackingConfirmationState;
 
     const SINCE: &str = "2026-11-15T10:00:00Z";
     const AFTER: &str = "2026-11-15T10:01:00Z";
@@ -291,6 +250,7 @@ mod tests {
             );
             episodes.arm(&source, AFTER.into(), true);
             assert_eq!(episodes.pending(&source).unwrap().1, AFTER);
+            assert!(!episodes.confirm(&source, generation, "2026-11-15T10:02:00Z"));
         }
     }
 
@@ -309,39 +269,6 @@ mod tests {
             assert!(episodes.saved(&source).is_none());
             episodes.record_policy(&source, 30, true);
         }
-    }
-
-    fn verification() -> SourceVerificationResult {
-        serde_json::from_value(serde_json::json!({
-            "source": "claude_code", "config": {"discovered": true, "path_hint": null, "fingerprint": null, "drift": []},
-            "status": "verified", "verified": true, "records_seen": 1,
-            "last_record_id": null, "last_received_at": AFTER, "smoke_after": SINCE,
-            "message": {"code": "verified", "text": "Verified"}, "route_results": []
-        })).unwrap()
-    }
-
-    #[test]
-    fn active_smoke_requires_own_fresh_records_and_current_generation() {
-        let source = SourceKind::ClaudeCode;
-        let mut episodes = episodes(&source);
-        let (old_generation, _) = episodes.pending(&source).unwrap();
-        episodes.arm(&source, SINCE.into(), true); // two Repairs in the same second
-        episodes.confirm_smoke(&verification(), old_generation, SINCE);
-        assert!(episodes.saved(&source).unwrap().confirmed_at.is_none());
-        let (generation, _) = episodes.pending(&source).unwrap();
-        let mut quota_warning = verification();
-        quota_warning.verified = false;
-        quota_warning.records_seen = 0;
-        episodes.confirm_smoke(&quota_warning, generation, SINCE);
-        quota_warning.verified = true; // identity-only / local-only warning
-        episodes.confirm_smoke(&quota_warning, generation, SINCE);
-        episodes.confirm_smoke(&verification(), generation, "2026-11-15T09:59:59Z");
-        assert!(episodes.saved(&source).unwrap().confirmed_at.is_none());
-        episodes.confirm_smoke(&verification(), generation, SINCE);
-        assert_eq!(
-            episodes.project(&source, true).unwrap().state,
-            TrackingConfirmationState::Confirmed
-        );
     }
 
     #[test]

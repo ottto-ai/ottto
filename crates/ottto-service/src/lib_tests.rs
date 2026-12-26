@@ -1006,85 +1006,6 @@ mod tests {
     }
 
     #[test]
-    fn cli_unavailable_verify_projects_visible_soft_warning_not_blocking() {
-        // Desktop-app-only install: data/config present, CLI binary not
-        // executable. The source must stay VISIBLE (unlike source_not_installed,
-        // which serving layers suppress) as a soft warning, and must never
-        // produce a blocking verify_failed or degrade the machine.
-        let daemon = daemon().with_account(account("user_1", "ron@example.com"));
-
-        let cli_unavailable = SourceVerificationResult {
-            source: SourceKind::Codex,
-            config: SourceConfigState {
-                discovered: true,
-                path_hint: None,
-                fingerprint: None,
-                drift: Vec::new(),
-            },
-            status: SourceVerificationStatus::Warning,
-            verified: false,
-            records_seen: 0,
-            last_record_id: None,
-            last_received_at: None,
-            smoke_after: None,
-            message: StableMessage {
-                code: AGENT_CLI_UNAVAILABLE_VERIFICATION_CODE.to_string(),
-                text: "Ottto keeps syncing Codex activity from this Mac's local session data, but couldn't find the `codex` command-line tool to run a live check."
-                    .to_string(),
-            },
-            route_results: Vec::new(),
-            check: None,
-        };
-        daemon
-            .record_verification_result(&cli_unavailable)
-            .expect("record cli-unavailable verification");
-
-        let status = daemon.status(TOKEN).expect("status");
-        assert_eq!(status.sources[0].state, SourceState::NeedsConfirmation);
-        assert_eq!(status.sources[0].grade, HealthGrade::Warning);
-        assert_eq!(
-            status.sources[0].problems[0].code,
-            StableProblemCode::AgentCliUnavailable,
-        );
-
-        let health = status
-            .canonical_health
-            .as_ref()
-            .expect("canonical health should be projected");
-        let codex = health
-            .sources
-            .iter()
-            .find(|source| source.app == SourceKind::Codex)
-            .expect("cli-unavailable source stays listed in sources");
-        assert_eq!(
-            codex.state,
-            LocalHealthSourceState::PendingSetup,
-            "soft state, never verify_failed"
-        );
-        assert_eq!(
-            codex.blocking_reason.as_deref(),
-            Some("agent_cli_unavailable")
-        );
-        assert_ne!(
-            health.overall.state,
-            LocalHealthOverallState::Blocked,
-            "a missing CLI for a data-present source must not block"
-        );
-        assert!(
-            health
-                .blockers
-                .iter()
-                .all(|blocker| blocker.owner != "source"),
-            "no blocking source problem when only the CLI is unavailable"
-        );
-        assert_eq!(
-            health.overall.state,
-            LocalHealthOverallState::Healthy,
-            "a cli-unavailable source must not degrade the machine"
-        );
-    }
-
-    #[test]
     fn canonical_health_warns_for_recent_legacy_requests_without_port_text() {
         let daemon = daemon().with_account(account("user_1", "ron@example.com"));
         for (now, recent) in [(1000, true), (4599, true), (4600, false)] {
@@ -2156,7 +2077,7 @@ mod tests {
             last_received_at: None,
             smoke_after: Some("2026-05-05T10:00:00Z".to_string()),
             message: StableMessage {
-                code: PI_ROUTE_SMOKE_FAILED_MESSAGE_CODE.to_string(),
+                code: "pi_route_smoke_failed".to_string(),
                 text: text.to_string(),
             },
             route_results: Vec::new(),
@@ -3404,6 +3325,83 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn ready_clears_failed_check_and_retains_login_and_shell_findings() {
+        let home = crate::test_scratch::private_dir("ready-findings");
+        let _home = TestEnvVar::set("HOME", &home);
+        std::fs::write(home.join(".zshrc"),"export CLAUDE_CODE_ENABLE_TELEMETRY=1\nexport OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318\n").unwrap();
+        let daemon = daemon().with_account(account("user_1", "test@example.com"));
+        let mut snapshot = available_agent_status(SourceKind::ClaudeCode, "2026-05-05T10:00:00Z");
+        snapshot.status = AgentStatusState::Degraded;
+        snapshot
+            .diagnostics
+            .push(ottto_protocol::AgentStatusDiagnostic::source(
+                "claude_registered_slot_needs_attention_current_available",
+                ottto_protocol::AgentDiagnosticSeverity::Warning,
+                "Saved login expired",
+            ));
+        daemon.record_agent_status_health(snapshot).unwrap();
+        let mut result = failed_codex_reconnect();
+        result.source = SourceKind::ClaudeCode;
+        daemon.record_verification_result(&result).unwrap();
+        assert_eq!(daemon.state().unwrap().command_ledger.len(), 1);
+        result.message.code = "setup_ready".into();
+        result.status = SourceVerificationStatus::Warning;
+        result.config.fingerprint = Some("checked".into());
+        daemon.record_verification_result(&result).unwrap();
+        let state = daemon.state().unwrap();
+        assert!(state.command_ledger.is_empty());
+        assert!(!state
+            .local_health_events
+            .iter()
+            .any(|event| event.event_type == "VerifyPassed"));
+        let health = &state.sources[0];
+        assert_eq!(health.config.fingerprint.as_deref(), Some("checked"));
+        assert!(health.last_verified_at.is_none());
+        assert!(health.recommended_actions.is_empty());
+        assert_eq!(health.problems.len(), 2);
+        assert_eq!(health.problems[0].code, StableProblemCode::SecretExpired);
+        assert!(crate::claude_shell_telemetry::is_problem(
+            &health.problems[1]
+        ));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn saved_check_failures_clear_on_first_available_status_after_restart() {
+        let dir = crate::test_scratch::private_dir("saved-check");
+        let open = || {
+            daemon()
+                .with_account(account("user_1", "test@example.com"))
+                .with_source_state_dir(dir.clone())
+        };
+        let mut failure = failed_codex_reconnect();
+        failure.source = SourceKind::ClaudeCode;
+        failure.status = SourceVerificationStatus::Failed;
+        failure.message.text =
+            "The Claude Code test run timed out before Ottto could check it.".into();
+        open().record_verification_result(&failure).unwrap();
+        let restarted = open();
+        assert_eq!(
+            restarted.state().unwrap().sources[0].state,
+            SourceState::Failed
+        );
+        restarted
+            .record_agent_status_health(available_agent_status(
+                SourceKind::ClaudeCode,
+                "2026-05-05T10:20:00Z",
+            ))
+            .unwrap();
+        let state = restarted.state().unwrap();
+        assert_eq!(state.sources[0].state, SourceState::Healthy);
+        assert!(state.sources[0].problems.is_empty());
+        assert!(state.sources[0].recommended_actions.is_empty());
+        assert!(state.sources[0].last_verified_at.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn failed_verification_persists_across_restart_and_registered_seed() {
         let dir = std::env::temp_dir().join(format!(
             "ottto-source-state-test-{}-verify-failed",
@@ -4015,7 +4013,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 
-    fn available_agent_status(source: SourceKind, captured_at: &str) -> AgentStatusSnapshot {
+    pub(super) fn available_agent_status(
+        source: SourceKind,
+        captured_at: &str,
+    ) -> AgentStatusSnapshot {
         AgentStatusSnapshot {
             source,
             status: AgentStatusState::Available,
@@ -4223,7 +4224,7 @@ mod tests {
 
         #[test]
         #[serial]
-        fn passive_verification_cannot_confirm_but_active_smoke_can_and_episode_restarts() {
+        fn only_fresh_activity_confirms_repair_across_restart() {
             let root = crate::test_scratch::private_dir("tracking-episode-restart");
             let _support = TestEnvVar::set("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &root);
             let daemon = daemon().with_source_state_dir(root.join("sources"));
@@ -4238,16 +4239,16 @@ mod tests {
                     .arm(&source, since.into(), true);
                 let mut result = verified_codex("2026-11-15T10:01:00Z");
                 result.source = source.clone();
-                // Same empty config returned by Pi verification, including absent path/fingerprint.
-                result.config = SourceConfigState {
-                    discovered: false,
-                    path_hint: None,
-                    fingerprint: None,
-                    drift: Vec::new(),
-                };
-                result.smoke_after = Some(since.into()); // passive paths also populate this
+                result.status = SourceVerificationStatus::Warning;
+                result.verified = false;
+                result.message.code = if source == SourceKind::Codex {
+                    "codex_local_import"
+                } else {
+                    "setup_ready"
+                }
+                .into();
                 daemon.record_verification_result(&result).unwrap();
-                assert!(daemon.tracking_episode(&source).is_some());
+                assert!(daemon.read_tracking_episode(&source).unwrap().is_some());
                 assert!(daemon
                     .status(TOKEN)
                     .unwrap()
@@ -4258,19 +4259,22 @@ mod tests {
                     .tracking_confirmation
                     .is_some());
                 if source == SourceKind::ClaudeCode {
-                    let (generation, _) = daemon.tracking_episode(&source).unwrap();
+                    let (generation, _) = daemon.read_tracking_episode(&source).unwrap().unwrap();
                     daemon
-                        .record_verification_result_with_tracking(
-                            &result,
-                            Some((generation, since)),
-                        )
+                        .confirm_tracking_activity(&source, generation, "2026-11-15T10:01:00Z")
                         .unwrap();
-                    assert!(daemon.tracking_episode(&source).is_none());
+                    assert!(daemon.read_tracking_episode(&source).unwrap().is_none());
                 }
             }
             let restarted = super::daemon().with_source_state_dir(root.join("sources"));
-            assert!(restarted.tracking_episode(&SourceKind::Pi).is_some());
-            assert!(restarted.tracking_episode(&SourceKind::Codex).is_some());
+            assert!(restarted
+                .read_tracking_episode(&SourceKind::Pi)
+                .unwrap()
+                .is_some());
+            assert!(restarted
+                .read_tracking_episode(&SourceKind::Codex)
+                .unwrap()
+                .is_some());
             let state = restarted.state().unwrap();
             assert_eq!(
                 state
@@ -4287,7 +4291,10 @@ mod tests {
                 .all(|health| health.tracking_confirmation.is_none()));
             drop(state);
             restarted.state().unwrap().clear_source_state();
-            assert!(restarted.tracking_episode(&SourceKind::Pi).is_none());
+            assert!(restarted
+                .read_tracking_episode(&SourceKind::Pi)
+                .unwrap()
+                .is_none());
             std::fs::remove_dir_all(root).unwrap();
         }
     }

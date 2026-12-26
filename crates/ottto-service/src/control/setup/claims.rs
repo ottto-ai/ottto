@@ -2768,7 +2768,6 @@ pub(in crate::control) fn setup_claim_create_body(
             "capabilities": {
                 "deeplink": { "registered": true },
                 "setup_run": true,
-                "smoke_verification": true,
             },
         },
     })

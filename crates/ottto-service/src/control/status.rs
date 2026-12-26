@@ -45,8 +45,6 @@ use crate::control::RequestAuthorization;
 use crate::control::ServiceOwnerState;
 use crate::control::SetupRunReadStart;
 use crate::control::SourceKind;
-use crate::control::SourceVerificationResult;
-use crate::control::SourceVerificationStatus;
 use crate::control::SystemTime;
 use crate::control::TerminalRefreshRejection;
 use crate::control::UpdateGate;
@@ -67,18 +65,6 @@ pub(super) fn status_for(
         }
         RequestAuthorization::Untrusted => Err(LocalApiError::LocalClientNotTrusted),
     }
-}
-
-pub(super) fn verification_result_should_refresh_agent_status(
-    result: &SourceVerificationResult,
-) -> bool {
-    (matches!(result.status, SourceVerificationStatus::NoFreshTelemetry)
-        && result.message.code != "telemetry_disabled_by_admin")
-        || (matches!(result.status, SourceVerificationStatus::Failed)
-            && matches!(
-                result.message.code.as_str(),
-                "smoke_timeout" | "verification_service_unavailable"
-            ))
 }
 
 pub(super) fn account_for(
