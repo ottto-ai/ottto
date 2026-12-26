@@ -25,7 +25,7 @@ use super::tests;
 use super::{
     cancel_grant, find_scope, finish, grant, index_path, larger_copy, opening_verdict_pending,
     retire_install_backlog, scope_retired, thread_cpu_micros, tidy_index, walk, Found, Mode, Run,
-    Scoping, SourceStats,
+    Scoping, SourceStats, ARCHIVE_DAYS,
 };
 use crate::composition_kinds::GitRootCache;
 use anyhow::Result;
@@ -34,9 +34,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-// Only recent archives can start without a checkpoint.
-const ARCHIVE_DAYS: i64 = 30;
 
 struct Work {
     key: String,
@@ -70,6 +67,7 @@ impl Pin {
         self.tail = checkpoint.tail;
         self.waiting = false;
         self.done = checkpoint.status == Status::Done;
+        self.mismatch = false;
     }
 }
 
@@ -181,6 +179,7 @@ fn reconcile_pins(
                         mtime: checkpoint.mtime,
                         waiting: false,
                         done: checkpoint.status == Status::Done,
+                        mismatch: false,
                         last_seen: checkpoint.last_seen,
                         first_seen: checkpoint.created,
                         unscoped: false,
@@ -482,6 +481,9 @@ pub(super) fn run_source_inner(
                     continue;
                 }
                 if pin.settled(&file) {
+                    if pin.mismatch {
+                        stats.count("compressed_mismatch", 1);
+                    }
                     continue;
                 }
             }
@@ -507,17 +509,19 @@ pub(super) fn run_source_inner(
                 file.history = Some(0);
             }
         }
-        let Some(size) = File::open(&file.path)
-            .ok()
-            .and_then(|f| crate::snapshots::compressed_content_length(&f))
-        else {
+        let opened = File::open(&file.path);
+        let length = opened.as_ref().ok();
+        let Some(size) = length.and_then(crate::snapshots::compressed_content_length) else {
             stats.count("compressed_refused", 1);
+            if opened.is_ok() {
+                stats.count("compressed_no_length", 1);
+            }
             continue;
         };
         file.size = size;
         if let Some(pin) = index.files.get_mut(&key) {
             if size < pin.start || (file.history.is_some() && size != pin.start) {
-                stats.count("compressed_held", 1);
+                stats.count("compressed_mismatch", 1);
                 continue;
             }
             if size == pin.start && pin.done {
@@ -632,6 +636,7 @@ pub(super) fn run_source_inner(
                         mtime: file.stamp,
                         waiting: false,
                         done: false,
+                        mismatch: false,
                         last_seen: today,
                         // First seen by the install run when it found it.
                         first_seen: now_secs,
@@ -1220,7 +1225,12 @@ fn process_scope(
                     _ => false,
                 };
                 if !allowed || item.mode != Mode::Forward {
-                    stats.count("compressed_held", 1);
+                    // Without a history offer, a counted session went on here.
+                    let word = match item.found.history {
+                        None => "compressed_mismatch",
+                        Some(_) => "compressed_held",
+                    };
+                    stats.count(word, 1);
                     continue;
                 }
             } else if item.mode != Mode::Forward || saved.is_some() {
@@ -1567,7 +1577,7 @@ fn read_file(
     let history_end = item.found.history;
     let size = if compressed {
         if identity != item.found.identity || file_stamp != item.found.stamp {
-            stats.count("compressed_held", 1);
+            stats.count("compressed_mismatch", 1);
             return Ok(None);
         }
         item.found.size
@@ -1786,9 +1796,9 @@ fn read_file(
         && (reader.position() != checkpoint.offset
             || reader.samples() != Some((checkpoint.head, checkpoint.tail)))
     {
-        stats.count("compressed_held", 1);
+        stats.count("compressed_mismatch", 1);
         if let Some(pin) = index.files.get_mut(&item.key) {
-            pin.settle(&item.found);
+            pin.settle(&item.found, true);
         }
         return Ok(None);
     }
@@ -1877,7 +1887,7 @@ fn read_file(
         if !fs::metadata(&item.found.path).is_ok_and(|m| {
             file_identity(&m) == identity && stamp(&m) == file_stamp && m.len() == metadata.len()
         }) {
-            stats.count("compressed_held", 1);
+            stats.count("compressed_mismatch", 1);
             return Ok(None);
         }
         let head = samples.0;
@@ -1889,7 +1899,7 @@ fn read_file(
         {
             stats.count("compressed_held", 1);
             if let Some(pin) = index.files.get_mut(&item.key) {
-                pin.settle(&item.found);
+                pin.settle(&item.found, false);
             }
             return Ok(None);
         }

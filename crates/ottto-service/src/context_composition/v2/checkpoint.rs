@@ -341,6 +341,9 @@ pub(super) struct Pin {
     /// Only the compressed copy was found.
     #[serde(default)]
     pub(super) done: bool,
+    /// The compressed copy no longer continues the counted file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) mismatch: bool,
     pub(super) last_seen: Day,
     /// When the pins first saw the file (unix seconds).
     #[serde(default)]

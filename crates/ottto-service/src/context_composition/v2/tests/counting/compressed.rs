@@ -143,6 +143,44 @@ fn an_unread_import_closes_after_thirty_days() {
 }
 
 #[test]
+fn an_archive_without_a_length_names_its_cause() {
+    let env = Env::uninstalled("codex-no-length");
+    let at = now();
+    let path = env.root.join("a.jsonl.zst");
+    fs::create_dir_all(&env.root).unwrap();
+    let text = body(&turn(&env, 1));
+    let packed = zstd::stream::encode_all(text.as_bytes(), 1).unwrap();
+    assert!(zstd::zstd_safe::get_frame_content_size(&packed)
+        .unwrap()
+        .is_none());
+    fs::write(&path, packed).unwrap();
+    let stats = env.run(CODEX, at, None);
+    for word in ["compressed_refused", "compressed_no_length"] {
+        assert_eq!(stats.windows[word], 1);
+    }
+    env.cleanup();
+}
+
+#[test]
+fn an_old_archive_beside_its_plain_file_or_a_saved_place_is_not_counted_as_new() {
+    let env = Env::uninstalled("codex-old-siblings");
+    let at = now();
+    for name in ["beside", "alone"] {
+        let path = env.root.join(format!("{name}.jsonl.zst"));
+        archive(&path, &body(&turn(&env, 40)));
+        File::open(&path)
+            .unwrap()
+            .set_modified((at - time::Duration::days(40)).into())
+            .unwrap();
+    }
+    write_records(&env.root.join("beside.jsonl"), &turn(&env, 40));
+    let stats = env.run(CODEX, at, None);
+    assert_eq!(stats.windows["compressed_not_opened"], 1);
+    assert_eq!(stats.archived_unpinned, 1);
+    env.cleanup();
+}
+
+#[test]
 fn an_old_or_future_archive_never_reaches_the_decoder() {
     for (installed, age) in [(40, 31), (5, 6), (5, -1)] {
         let env = Env::uninstalled("codex-archive-age");
@@ -279,20 +317,23 @@ fn a_compressed_tail_must_keep_the_committed_start_and_end() {
     archive(&path, &body(&lines));
     assert_eq!(run().files_read, 0);
     archive(&path, &body(&lines[..1]));
-    assert_eq!(run().windows["compressed_held"], 1);
+    assert_eq!(run().windows["compressed_mismatch"], 1);
     let tail = body(&turn(&env, 1)[1..]);
     for i in [0, lines.len() - 1] {
         let mut changed = lines.clone();
         changed[i]["extra"] = json!(true);
         archive(&path, &(body(&changed) + &tail));
-        assert_eq!(run().windows["compressed_held"], 1);
+        assert_eq!(run().windows["compressed_mismatch"], 1);
         assert_eq!(env.scope(CODEX).files["a.jsonl"].offset, old);
         assert_not_opened_again(run);
+        assert_eq!(run().windows["compressed_mismatch"], 1);
     }
     archive(&path, &(body(&lines) + &tail));
     let read = run();
     assert_eq!((read.bytes_new, read.bytes_repair), (tail.len() as u64, 0));
-    assert_eq!(run().files_read, 0);
+    let quiet = run();
+    assert_eq!(quiet.files_read, 0);
+    assert!(!quiet.windows.contains_key("compressed_mismatch"));
     env.cleanup();
 }
 
@@ -344,7 +385,7 @@ fn an_archive_with_a_saved_position_but_no_checkpoint_never_restarts() {
     archive(&path, &text);
     checkpoint::TRANSCRIPT_BYTES.set(0);
     let held = history(&env, at);
-    assert_eq!(held.windows["compressed_held"], 1);
+    assert_eq!(held.windows["compressed_mismatch"], 1);
     assert_eq!(
         (held.files_read, checkpoint::TRANSCRIPT_BYTES.get()),
         (0, 0)
