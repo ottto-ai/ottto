@@ -199,7 +199,7 @@ fn weighs_text(w: Option<&mut Window>) -> bool {
 
 /// The split weight an item enters with. When it stands for text still to
 /// count, that text comes along for [`Window::hold_text`].
-struct Weight(u64, Option<HeldText>);
+struct Weight(u64, Option<HeldText>, u64);
 
 impl Weight {
     fn new(text: Joined, frame: u64, images: u64, tool_search: bool) -> Self {
@@ -217,7 +217,8 @@ impl Weight {
             }
         };
         let weight = split_weight(length, counted, images, tool_search);
-        Self(weight, held)
+        let overhead = split_weight(0, counted.map(|_| frame), images, false);
+        Self(weight, held, overhead)
     }
 
     fn weigh(held: &HeldText) -> Option<u64> {
@@ -853,18 +854,44 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         (None, status)
                     };
                     if let Some(w) = out.counter(state, copied) {
+                        let allowed = labels
+                            && origin_labels
+                            && !rejected
+                            && block.is_error.bool() != Some(true);
+                        let files: Vec<_> = cells
+                            .iter()
+                            .filter(|c| c.tokens > 0)
+                            .filter_map(|c| {
+                                let name = out.file_share(c.part, c.file.as_deref(), allowed)?;
+                                Some((name, c.tokens, 1))
+                            })
+                            .collect();
+                        let result = crate::context_counter::files::ResultFiles {
+                            weight: weight.0,
+                            overhead: weight.2,
+                            counted_overhead: split_weight(
+                                0,
+                                Some(RESULT_FRAME),
+                                images.tokens,
+                                false,
+                            ),
+                            files,
+                        };
                         w.tool_result_weighted(
                             named,
-                            [(key.clone(), length, weight.0, weight.tokens())],
+                            [(
+                                key.clone(),
+                                length,
+                                weight.0,
+                                weight.tokens(),
+                                (!result.files.is_empty()).then_some(result),
+                            )],
                             status,
                             hidden,
                             false,
                             images.count,
                         );
                         weight.hold(w, &key);
-                        // A refused or failed call may have read none of its files.
-                        let ok = !rejected && block.is_error.bool() != Some(true);
-                        out.files_read(w, &cells, labels && origin_labels && ok);
                     }
                 }
                 out.result(
@@ -1120,7 +1147,7 @@ fn attachment(
                     {
                         let slot = Slot::plain(kind, part);
                         let key = Key::part(part.as_str());
-                        entered(out, state, copied, key, tokens, Weight(weight, None));
+                        entered(out, state, copied, key, tokens, Weight(weight, None, 0));
                         out.composition(state, day, slot, tokens, 0, None, ts, copied);
                     }
                     return;

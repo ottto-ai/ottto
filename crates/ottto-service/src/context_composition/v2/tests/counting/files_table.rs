@@ -117,12 +117,14 @@ fn lists(
     // What a day keeps to send holds no result text, no command line and no
     // folder outside the repository.
     let kept = record["units"].to_string();
-    for text in [TEXT, "cat ", "outside", "linked"] {
+    for text in [TEXT, "cat ", "outside/inner", "linked"] {
         assert!(!kept.contains(text), "{text}");
     }
     let mut rows: Vec<FileRow> = Vec::new();
     for unit in record["units"].as_object().unwrap().values() {
-        rows.extend(serde_json::from_value::<Vec<FileRow>>(unit[1]["files"].clone()).unwrap());
+        let saved: crate::context_counter::DaySums =
+            serde_json::from_value(unit[1].clone()).unwrap();
+        rows.extend(saved.file_costs.unwrap().reads());
     }
     rows.sort();
     (state.session.to_string(), rows, agg)

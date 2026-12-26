@@ -14,6 +14,7 @@ use super::{claude, codex};
 use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
+use crate::context_counter::files::{Name, Place as FilePlace};
 use crate::context_counter::{Key, Window};
 use std::borrow::Cow;
 use std::fs::File;
@@ -116,7 +117,12 @@ impl Names<'_> {
     /// The path of a file inside the scope's repository, in the form the
     /// server takes; anything else has no name.
     pub(super) fn repository_path(&mut self, raw: &str) -> Option<Box<str>> {
-        let path = match self {
+        let path = self.relative_path(raw)?;
+        plain_name(&path).or_else(kinds::names::refused)
+    }
+
+    fn relative_path(&mut self, raw: &str) -> Option<String> {
+        Some(match self {
             Names::Withheld => return None,
             Names::Resolve {
                 cache,
@@ -124,10 +130,72 @@ impl Names<'_> {
             } => cache.path_in_repository(raw, (*repository_hash)?)?,
             #[cfg(test)]
             Names::Raw => raw.strip_prefix("/work/repo/")?.to_string(),
-        };
-        // A file outside the repository has no path to send: not counted.
-        plain_name(&path).or_else(kinds::names::refused)
+        })
     }
+
+    fn file_name(&mut self, raw: &str, labels: bool) -> Name {
+        let mut name = Name(None, None, Some(file_type(Some(raw))));
+        if !labels {
+            return name;
+        }
+        let Some(full) = self.full_path(raw) else {
+            return name;
+        };
+        let path = Path::new(full.as_ref());
+        if !path.is_absolute() {
+            return name;
+        }
+        let home = match self {
+            Self::Resolve { cache, .. } => cache.home.as_deref(),
+            _ => None,
+        };
+        let folder = home.and_then(|h| path.strip_prefix(h).ok());
+        if folder.is_some_and(|p| p.starts_with(".claude") || p.starts_with(".codex")) {
+            name.0 = Some(FilePlace::Agent);
+        } else if folder.is_none()
+            && [
+                "/tmp",
+                "/private/tmp",
+                "/var/tmp",
+                "/private/var/tmp",
+                "/var/folders",
+                "/private/var/folders",
+            ]
+            .iter()
+            .any(|dir| path.starts_with(dir))
+        {
+            name.0 = Some(FilePlace::Temporary);
+        } else if let Some(relative) = self.relative_path(&full) {
+            name.1 = checked_file_path(&relative).or_else(kinds::names::refused);
+        } else {
+            name.0 = Some(FilePlace::Outside);
+        }
+        name
+    }
+}
+
+/// Apply the same check to newly resolved names and to saved names.
+pub(super) fn checked_file_path(path: &str) -> Option<Box<str>> {
+    if crate::key_shapes::holds_key(path) {
+        return None;
+    }
+    if let Ok(home) = crate::snapshot_sync::home_dir() {
+        let lower = path.to_lowercase();
+        let user = home
+            .file_name()
+            .and_then(|v| v.to_str())
+            .map(str::to_lowercase);
+        if user.is_some_and(|user| lower.split('/').any(|part| part == user)) {
+            return None;
+        }
+        if let Some(home) = home.to_str().filter(|v| v.len() > 1) {
+            let home = home.to_lowercase();
+            if lower.contains(&home) || lower.contains(&home.replace('/', "-")) {
+                return None;
+            }
+        }
+    }
+    plain_name(path)
 }
 
 /// The last part of a full path, when a file is there.
@@ -420,20 +488,18 @@ impl LineSink<'_> {
         )
     }
 
-    /// The files a result read, beside the counts and apart from their
-    /// totals. A name needs readable labels on the call and on the result.
-    pub(super) fn files_read(&mut self, w: &mut Window, cells: &[CellShare], labels: bool) {
-        for cell in cells {
-            if !matches!(cell.part, Part::FileTool | Part::ShellRead) || cell.tokens == 0 {
-                continue;
-            }
-            let raw = cell.file.as_deref();
-            let path = raw
-                .filter(|_| labels)
-                .and_then(|raw| self.names.full_path(raw))
-                .and_then(|raw| self.names.repository_path(&raw));
-            w.file_read(path, raw.map(|raw| file_type(Some(raw))), cell.tokens);
-        }
+    /// Preserve the origin even when this share cannot have a name.
+    pub(super) fn file_share(
+        &mut self,
+        part: Part,
+        raw: Option<&str>,
+        labels: bool,
+    ) -> Option<Name> {
+        matches!(part, Part::FileTool | Part::ShellRead).then(|| {
+            raw.map_or(Name(None, None, None), |raw| {
+                self.names.file_name(raw, labels)
+            })
+        })
     }
 
     /// One tool call's result, split into the call's shares (`cells`, from

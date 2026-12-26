@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::mem::{size_of, take};
 
+pub(crate) mod files;
 mod order;
 pub(crate) use order::InputTypes;
 use order::Order;
@@ -269,9 +270,11 @@ pub(crate) struct DaySums {
     /// None when even one interval could not be measured, including old saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wake_ups: Option<Vec<WakeRow>>,
-    /// Files read. None when an earlier build counted part of the day.
+    /// Read-only compatibility with the earlier list. New days save only file_costs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) files: Option<Vec<FileRow>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file_costs: Option<files::Costs>,
     /// Large results, beside the cells in `windows`. None when an earlier
     /// build counted part of the day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,7 +302,8 @@ impl Default for DaySums {
             type_rules: TYPE_RULES,
             starts: Vec::new(),
             wake_ups: Some(Vec::new()),
-            files: Some(Vec::new()),
+            files: None,
+            file_costs: Some(files::Costs::default()),
             large: Some(Vec::new()),
         }
     }
@@ -433,6 +437,7 @@ impl DaySums {
     /// Clears every model `hide` names, in every list, and says how many
     /// ordinary rows it changed. Rows that become one key are added by `renamed`.
     pub(crate) fn hide_models(&mut self, hide: impl Fn(&str) -> bool) -> usize {
+        self.hide_file_models(&hide);
         let hidden = |model: &mut Model| {
             let hit = model.as_deref().is_some_and(&hide);
             if hit {
@@ -545,11 +550,7 @@ impl DaySums {
         } else {
             self.wake_ups = None;
         }
-        if let Some(rows) = &more.files {
-            rows.iter().for_each(|row| self.add_file(row));
-        } else {
-            self.files = None;
-        }
+        self.merge_files(more, &key);
         if let Some(list) = &more.large {
             for (window, rows) in list {
                 for (k, model, cells) in rows {
@@ -659,6 +660,7 @@ impl DaySums {
                         .map(|r| r.1.as_deref().map_or(0, str::len))
                         .sum::<usize>()
             })
+            + self.file_costs.as_ref().map_or(0, files::Costs::heap_bytes)
             + self.files.as_ref().map_or(0, |rows| {
                 let text = |s: &Option<Box<str>>| s.as_deref().map_or(0, str::len);
                 rows.capacity() * size_of::<FileRow>()
@@ -841,6 +843,7 @@ pub(crate) type Weigh = fn(&HeldText) -> Option<u64>;
 #[derive(Clone)]
 struct Held {
     row: usize,
+    item: u64,
     /// Requests started when it entered: an earlier one than now is `INCOMING`.
     requests: u64,
     weight: u64,
@@ -949,6 +952,8 @@ pub(crate) struct Window {
     /// What the prompt holds, in prompt order.
     #[serde(skip_serializing_if = "Order::is_empty")]
     order: Order,
+    #[serde(skip_serializing_if = "files::Marks::empty")]
+    marks: files::Marks,
     /// Set at the first request. A charge can build an order before the
     /// first ordinary prompt size is known. Absent in older checkpoints.
     #[serde(skip_serializing_if = "no_rules")]
@@ -1120,6 +1125,12 @@ impl Window {
             self.head(STARTED, 1);
         }
         self.credit_items(true);
+        self.marks.advance(&self.rows, self.items[INCOMING]);
+        for held in &mut self.held {
+            if held.requests + 1 == self.requests {
+                bump(&mut held.item, self.items[INCOMING]);
+            }
+        }
         for (to, from) in [(INCOMING, WAITING), (PREVIOUS_REPLY, REPLY)] {
             // An empty slot moves nothing: a whole cell already waiting stays whole.
             let moved = take(&mut self.items[from]);
@@ -1192,6 +1203,7 @@ impl Window {
     fn disown_types(&mut self) {
         if !self.typed() {
             self.order = Order::default();
+            self.marks = files::Marks::default();
             self.type_rules = 0;
             self.charge = None;
             self.lost_interval();
@@ -1224,6 +1236,7 @@ impl Window {
                 && self.typed()
                 && self.order.total() == self.last_input.unwrap_or_default();
             let cap = input.saturating_sub(self.last_input.unwrap_or_default());
+            self.marks.begin(self.last_input.unwrap_or_default());
             match self.last_input.replace(input) {
                 None => {
                     self.head(START_INPUT, input);
@@ -1233,6 +1246,7 @@ impl Window {
                 Some(last) => self.growth(input - last),
             }
             self.in_step = false;
+            self.marks.measured();
             self.credit_lengths(cap, &[PREVIOUS_REPLY, INCOMING], false);
             let now = self.requests;
             let bytes = &mut self.held_bytes;
@@ -1291,6 +1305,8 @@ impl Window {
         let opening = self.order.is_empty();
         if self.order.total() > total {
             // Only the cached prefix proves which items survived a shrink.
+            self.credit_types(self.day);
+            self.marks.keep(read);
             self.order.keep_front(read);
         }
         let short = self.order.short_of(total);
@@ -1338,11 +1354,15 @@ impl Window {
             self.credit_types(self.day);
         }
         let rows = &mut self.rows;
-        self.order.walk(charge.types, |row, kind, tokens| {
-            if let Some(row) = rows.get_mut(row) {
-                bump(&mut row.t[kind], tokens);
-            }
-        });
+        {
+            let mut pay = self.marks.walk(day, &self.model);
+            self.order.walk(charge.types, |row, kind, tokens| {
+                if let Some(item) = rows.get_mut(row) {
+                    bump(&mut item.t[kind], tokens);
+                    pay(row, kind, tokens);
+                }
+            });
+        }
         self.start_cuts(day, charge.types);
         if day != self.day {
             self.credit_types(day);
@@ -1410,12 +1430,18 @@ impl Window {
         }
     }
 
-    fn place(&mut self, index: usize, tokens: u64, exact: bool) {
+    fn place(&mut self, index: usize, tokens: u64, exact: bool, slots: &[usize]) {
         if tokens == 0 {
             return;
         }
         if self.in_step {
             self.order.push(index, tokens);
+            let weight = slots
+                .iter()
+                .filter_map(|&slot| self.rows[index].weight(slot))
+                .fold(0, u64::saturating_add);
+            self.marks
+                .place(index, tokens, weight, slots.contains(&INCOMING));
         }
         let row = &mut self.rows[index];
         bump(&mut row.n[PLACED], tokens);
@@ -1429,7 +1455,7 @@ impl Window {
 
     fn place_part(&mut self, part: &str, tokens: u64) {
         let index = self.index(Key::part(part));
-        self.place(index, tokens, true);
+        self.place(index, tokens, true, &[]);
     }
 
     fn growth(&mut self, growth: u64) {
@@ -1456,7 +1482,9 @@ impl Window {
         }
         let entered = |row: &Row| slots.iter().any(|&slot| row.split[slot].is_some());
         let one_row = self.rows.iter().filter(|row| entered(row)).count() == 1;
-        if !one_row {
+        // One result alone needs no exact weight: its files share the whole row.
+        let several = slots.contains(&INCOMING) && self.items[INCOMING] > 1;
+        if !one_row || (several && self.marks.incoming()) {
             self.weigh_held(slots);
         }
         let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
@@ -1476,21 +1504,22 @@ impl Window {
         let exact = one_row || whole;
         if weights.iter().all(|&weight| weight == 0) {
             match slots.iter().find_map(|&slot| self.first[slot]) {
-                Some(index) => self.place(index, total, exact),
+                Some(index) => self.place(index, total, exact, slots),
                 None if reply => self.place_part("reply_text", total),
                 None => self.head(UNPLACED, total),
             }
             return;
         }
         for (index, tokens) in split_tokens(total, &weights).into_iter().enumerate() {
-            self.place(index, tokens, exact);
+            self.place(index, tokens, exact, slots);
         }
     }
 
     /// Text the model wrote: it enters with the next request.
     pub(crate) fn reply_item(&mut self, key: Key, length: u64) {
         self.items[REPLY] += 1;
-        self.hold(key, length, length, REPLY);
+        let index = self.index(key);
+        self.hold(index, length, length, REPLY);
     }
 
     /// Anything else that entered since the last request.
@@ -1500,7 +1529,8 @@ impl Window {
 
     pub(crate) fn entered_weighted(&mut self, key: Key, length: u64, weight: u64) {
         self.items[WAITING] += 1;
-        self.hold(key, length, weight, WAITING);
+        let index = self.index(key);
+        self.hold(index, length, weight, WAITING);
     }
 
     /// Whether what enters now can be divided. Before the first request it
@@ -1518,6 +1548,7 @@ impl Window {
         self.held_bytes += text.bytes();
         self.held.push(Held {
             row,
+            item: self.items[WAITING],
             requests: self.requests,
             weight,
             text,
@@ -1547,6 +1578,8 @@ impl Window {
             }
             self.held_bytes -= held.text.bytes();
             if let Some(weight) = (held.weigh)(&held.text) {
+                self.marks
+                    .reweigh(held.row, slot, held.item, held.weight, weight);
                 let row = &mut self.rows[held.row];
                 let others = row.weight(slot).unwrap_or(0).saturating_sub(held.weight);
                 row.set_weight(slot, others.saturating_add(weight));
@@ -1554,12 +1587,10 @@ impl Window {
         }
     }
 
-    fn hold(&mut self, key: Key, length: u64, weight: u64, slot: usize) -> usize {
+    fn hold(&mut self, index: usize, length: u64, weight: u64, slot: usize) {
         self.whole[slot] = false;
-        let index = self.index(key);
         self.first[slot].get_or_insert(index);
         self.rows[index].merge(slot, length, weight);
-        index
     }
 
     /// Every share contributes length, but only the first carries the call.
@@ -1585,27 +1616,17 @@ impl Window {
         whole: bool,
         images: u64,
     ) {
-        let shares = shares.into_iter().map(|(key, len)| (key, len, len, len));
+        let shares = shares
+            .into_iter()
+            .map(|(key, len)| (key, len, len, len, None));
         self.tool_result_weighted(call, shares, status, hidden, whole, images);
     }
 
-    /// A file a result read, on the current request's day.
-    pub(crate) fn file_read(
-        &mut self,
-        path: Option<Box<str>>,
-        kind: Option<Box<str>>,
-        tokens: u64,
-    ) {
-        if self.requests > 0 {
-            day_sums(&mut self.out, self.day).add_file(&(path, kind, 1, tokens));
-        }
-    }
-
-    /// A share is its key, length, split weight and estimated tokens.
+    /// A share carries its key, length, split weight, estimated tokens and file shares.
     pub(crate) fn tool_result_weighted(
         &mut self,
         call: Option<Key>,
-        shares: impl IntoIterator<Item = (Key, u64, u64, u64)>,
+        shares: impl IntoIterator<Item = (Key, u64, u64, u64, Option<files::ResultFiles>)>,
         status: CallStatus,
         hidden: Option<u64>,
         whole: bool,
@@ -1613,8 +1634,13 @@ impl Window {
     ) {
         self.items[WAITING] += 1;
         let mut first = None;
-        for (key, length, weight, tokens) in shares {
-            let index = self.hold(key, length, weight, WAITING);
+        let mut waiting = Vec::new();
+        for (key, length, weight, tokens, files) in shares {
+            let index = self.index(key);
+            if let Some(files) = files {
+                waiting.extend(self.bind_files(index, files));
+            }
+            self.hold(index, length, weight, WAITING);
             first.get_or_insert(index);
             if tokens > LARGE_OUTPUT {
                 let [count, sum] = &mut self.rows[index].l;
@@ -1622,6 +1648,7 @@ impl Window {
                 bump(sum, tokens);
             }
         }
+        self.marks.admit(waiting);
         if let Some(index) = call.map(|key| self.index(key)).or(first) {
             let counts = [
                 1,
@@ -1667,8 +1694,9 @@ impl Window {
         for (name, ..) in &mut self.tools {
             *name = mask(name);
         }
+        self.marks = files::Marks::default();
         for day in &mut self.out {
-            day.fold_files(0, 0);
+            day.mask_files();
         }
     }
 
@@ -1716,6 +1744,10 @@ impl Window {
 
     fn credit_types(&mut self, day: Day) {
         let typed = self.typed();
+        if typed {
+            self.marks
+                .credit(&mut self.out, &self.rows, day, &self.model);
+        }
         for row in &mut self.rows {
             if !typed {
                 row.t = [0; 4];
@@ -1767,6 +1799,9 @@ impl Window {
         self.measured = true;
         self.land();
         self.credit_items(false);
+        if keep_marks {
+            self.marks.settle(&self.rows);
+        }
         self.credit_lengths(
             u64::MAX,
             &[PREVIOUS_REPLY, INCOMING, WAITING, REPLY],
@@ -1844,6 +1879,7 @@ impl Window {
 
     pub(crate) fn heap_bytes(&self) -> usize {
         size_of::<Self>()
+            + self.marks.bytes()
             + self.held_bytes
             + self.rows.capacity() * size_of::<Row>()
             + self
