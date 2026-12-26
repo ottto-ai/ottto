@@ -2,6 +2,7 @@
 use super::*;
 
 mod busy_server;
+mod deleted_folders;
 mod files_table;
 mod forked_agents;
 mod marker;
