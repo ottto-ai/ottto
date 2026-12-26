@@ -2926,7 +2926,7 @@ const SERVER_KINDS: [&str; 7] = [
     "your_prompts",
 ];
 
-const SERVER_FORBIDDEN_TEXT: [&str; 15] = [
+const SERVER_FORBIDDEN_TEXT: [&str; 14] = [
     "/users/",
     "\\users\\",
     "/home/",
@@ -2940,7 +2940,6 @@ const SERVER_FORBIDDEN_TEXT: [&str; 15] = [
     "otdev_",
     "otsi_",
     "otsr_",
-    "otel_",
     "otrelay_",
 ];
 
@@ -2958,6 +2957,9 @@ fn server_text(field: &str, value: &Value, max: usize) -> Result<String, String>
     let lowered = text.to_lowercase();
     if let Some(fragment) = SERVER_FORBIDDEN_TEXT.iter().find(|f| lowered.contains(**f)) {
         return Err(format!("{field}: contains {fragment:?}"));
+    }
+    if crate::key_shapes::holds_ingest_key_start(&lowered) {
+        return Err(format!("{field}: contains the start of a key"));
     }
     Ok(text.to_string())
 }
@@ -3263,9 +3265,10 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         .collect();
     slots.push((Slot::plain(Kind::ShellOutput, Part::Unsplit), 10));
     let long_server = "s".repeat(70);
+    let named = "otel_4318|otel_collector|two  spaces|two spaces".split('|');
     let servers: Vec<String> = (0..14)
         .map(|n| format!("server{n}"))
-        .chain(["otel_collector", &long_server, "two  spaces", "two spaces"].map(str::to_string))
+        .chain(named.chain([&*long_server]).map(str::to_string))
         .collect();
     for (n, server) in servers.iter().enumerate() {
         let slot = Slot {
@@ -3273,7 +3276,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
             part: Part::Addon,
             server: Some(server.as_str().into()),
         };
-        slots.push((slot, 10_000 - n as u64));
+        slots.push((slot, 10_000 + n as u64));
     }
     for (slot, tokens) in slots {
         agg.day_parts.insert((today, slot.clone()), bucket(tokens));
@@ -3285,7 +3288,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         .map(|n| format!("tool{n}"))
         .chain(
             [
-                "otel_server/tool",
+                "otel_4318/tool",
                 "/Users/me/tool",
                 "bearer abc",
                 long_label.as_str(),
@@ -3370,8 +3373,8 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         .iter()
         .filter_map(|row| row["server"].as_str())
         .collect();
-    assert!(part_servers.contains("two spaces"));
-    assert!(!part_servers.contains("otel_collector"));
+    assert!(part_servers.contains("two spaces") && part_servers.contains("otel_collector"));
+    assert!(!part_servers.contains("otel_4318"));
     assert!(!part_servers.iter().any(|server| server.len() > 64));
     assert!(payload["parts"]
         .as_array()
@@ -3386,7 +3389,7 @@ fn a_maximal_upload_meets_the_server_field_rules() {
         .collect();
     assert!(labels.contains(long_label.chars().take(64).collect::<String>().as_str()));
     assert!(labels.contains(format!("s/{}", "x".repeat(61)).as_str()));
-    for gone in ["otel_server/tool", "/Users/me/tool", "bearer abc", "legacy"] {
+    for gone in ["otel_4318/tool", "/Users/me/tool", "bearer abc", "legacy"] {
         assert!(!labels.contains(gone), "{gone}");
     }
     assert!(!labels.iter().any(|label| label.starts_with(&long_server)));
