@@ -1267,8 +1267,27 @@ pub(crate) struct RefusalExposure {
 }
 crate::heap_layout_bound::fields!(RefusalExposure; owed_entities, held_terminal_entities, known_requests, known_tokens, unknown_request_entities, unknown_token_entities, unknown_age_entities, oldest_age_seconds);
 
+/// Where a collection page reads the heap in use, in page order. The page's
+/// own row holds the value at its end.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HeapPoint {
+    PageStart,
+    SidecarsRead,
+    FilesListed,
+    WorkListBuilt,
+    FilesRead,
+}
+const HEAP_POINT_NAMES: [&str; 5] = [
+    "page_start",
+    "sidecars_read",
+    "files_listed",
+    "work_list_built",
+    "files_read",
+];
+
 #[derive(Debug)]
 pub(crate) struct Probe {
+    heap_points: [Option<u64>; HEAP_POINT_NAMES.len()],
     pub(crate) refusal_exposure: Option<RefusalExposure>,
     pub(crate) page_schedule: BTreeMap<&'static str, bool>,
     withheld_memo: Option<crate::snapshots::withheld_account::Memo>,
@@ -1319,6 +1338,7 @@ impl Probe {
     }
     pub(crate) fn start() -> Self {
         Self {
+            heap_points: Default::default(),
             refusal_exposure: None,
             page_schedule: BTreeMap::new(),
             withheld_memo: None,
@@ -1338,6 +1358,9 @@ impl Probe {
         let mut probe = Self::start();
         probe.footprint = Some(footprint::Stage::begin());
         probe
+    }
+    pub(crate) fn heap_at(&mut self, point: HeapPoint) {
+        self.heap_points[point as usize] = footprint::malloc_in_use();
     }
     fn stage_observation(&self, footprint: Option<&footprint::Stage>) -> Observation {
         let mut observation = self.observation();
@@ -1495,6 +1518,15 @@ impl Probe {
             counts,
         });
         // Own records, so the page line stays under its size bound.
+        let heap_points = HEAP_POINT_NAMES
+            .into_iter()
+            .zip(self.heap_points)
+            .filter_map(|(name, bytes)| Some((name, bytes?)))
+            .collect::<BTreeMap<_, _>>();
+        if !heap_points.is_empty() {
+            let counts = BTreeMap::from([("malloc_in_use_bytes", heap_points)]);
+            traversal_point("native_page_heap", source, &counts);
+        }
         if let Some(change_reasons) = change_reason::drain(source) {
             #[derive(Serialize)]
             struct Counts {
@@ -3566,6 +3598,42 @@ mod tests {
             );
             if cfg!(target_os = "macos") {
                 assert!(records[0]["observation"]["malloc_in_use_bytes"].is_u64());
+            }
+        }
+    }
+
+    /// [behaviour] A page's heap row holds the points it passed and nothing
+    /// else; a page that passed none writes no such row.
+    #[test]
+    fn page_heap_row_carries_the_points_the_page_passed() {
+        for source in ["claude_code", "codex"] {
+            let (_, records) = capture(|| {
+                let mut probe = Probe::page();
+                probe.heap_at(HeapPoint::PageStart);
+                probe.heap_at(HeapPoint::FilesRead);
+                probe.collection(
+                    source,
+                    CollectionCounts {
+                        scanned_files: 0,
+                        semantic_noops: 0,
+                        sampled_acquisition: None,
+                        full_causes: Default::default(),
+                    },
+                );
+            });
+            let rows: Vec<_> = records
+                .iter()
+                .filter(|row| row["stage"] == "native_page_heap")
+                .collect();
+            assert_eq!(rows.len(), usize::from(cfg!(target_os = "macos")));
+            for row in rows {
+                assert_eq!(row["source"], source);
+                let points = row["counts"]["malloc_in_use_bytes"].as_object().unwrap();
+                assert_eq!(
+                    points.keys().collect::<Vec<_>>(),
+                    ["files_read", "page_start"]
+                );
+                assert!(points.values().all(serde_json::Value::is_u64));
             }
         }
     }

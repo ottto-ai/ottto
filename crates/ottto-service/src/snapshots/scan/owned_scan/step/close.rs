@@ -13,6 +13,8 @@ impl OwnedSourceScan {
         active_file: Option<Box<OwnedActiveFile>>,
         _codex_cursor_lease: Option<sampled_scan::codex_cursor::CursorLease>,
     ) -> OwnedSourceScanStep {
+        self.resource_probe
+            .heap_at(crate::local_resource_diagnostics::HeapPoint::FilesRead);
         if self.codex_page.continuation() {
             if let Some(traversal) = self.index.traversal.as_mut() {
                 traversal.counts.caps.drain(self.source.api_slug());

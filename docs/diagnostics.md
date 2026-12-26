@@ -1301,6 +1301,15 @@ keeps the file discoverable, not an age-based drop. A never-binding account
 keeps usage off the server; token/age disclosure is implemented, and
 bounded-lifetime release remains a SOURCE follow-up.
 
+## Heap Points Of A Collection Page
+
+After each source's `native_collection_page` line on macOS, a `native_page_heap`
+line carries `counts.malloc_in_use_bytes`: the heap in use at `page_start`,
+`sidecars_read` (title and state files), `files_listed`, `work_list_built` and
+`files_read`. The page line's own `malloc_in_use_bytes` is the value at the end.
+A page that resumes an earlier one can miss points. Sizes only, local
+diagnostics only; nothing reads them.
+
 ## Change Reason Counters
 
 After each source's `native_collection_page` line, a `native_change_reasons`
