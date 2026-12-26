@@ -522,7 +522,11 @@ fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
             }
             "user clock" => assert_eq!(day.head[8], 1),
             // The last request is smaller and read nothing from the cache.
-            "cold and smaller" => assert_eq!(part("opening"), [200, 0, 0, 400, 0]),
+            "cold and smaller" => {
+                assert_eq!(part("opening"), [200, 0, 0, 400, 0]);
+                let restored = read(&case, true);
+                assert_eq!(restored.units.values().next().unwrap().1.types, day.types);
+            }
             "older" => {
                 assert_eq!(cost.len(), 1);
                 let full = cost.values_mut().next().unwrap();

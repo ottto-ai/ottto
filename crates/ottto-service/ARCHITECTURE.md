@@ -1103,7 +1103,8 @@ item explains. Claude Code's requests after a change of model still hold the
 start, though nothing of it is cached and earlier thinking is gone. For other
 smaller requests this is concluded from their sizes. The start keeps the size
 it was counted at, so thinking that left the conversation kept in it, or a
-tool taken away, stays counted until the next compaction. Output is credited once to its own request:
+tool taken away, stays counted until the next compaction. A request smaller
+than the start cuts it to that request, and it does not grow back. Output is credited once to its own request:
 thinking takes the provider's count and the reply's items share the rest.
 A day also keeps how its requests cut each window's start (`starts`: one
 entry per distinct cut, with the start's length, where each cache type ended

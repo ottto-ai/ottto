@@ -1241,9 +1241,10 @@ impl Window {
         let opening = self.order.is_empty();
         if self.order.total() > total {
             // The cached prefix proves which items survived a shrink. The
-            // start is sent again even when none of it was cached. It keeps
-            // the size it was counted at until the next compaction, also when
-            // it lost a tool or the thinking inside its kept conversation.
+            // start counts as sent again even when none of it was cached. It
+            // keeps its counted size until the next compaction, also when it
+            // lost a tool or the thinking inside its kept conversation. Only a
+            // request smaller than the start cuts it, for the ones after too.
             self.order
                 .keep_front(read.max(self.start_length().unwrap_or(0)));
         }

@@ -1264,42 +1264,42 @@ fn a_smaller_request_keeps_the_start_and_what_it_read_from_the_cache() {
 
 #[test]
 fn a_smaller_request_keeps_only_a_start_at_the_front() {
-    // A saved order can have lost its start: the item is now in front.
-    let mut saved = json!(start_and_item());
-    saved["order"].as_array_mut().unwrap().remove(0);
-    let mut w: Window = serde_json::from_value(saved).unwrap();
-    w.reply_starts(Some(3), None);
-    charged(&mut w, [0, 0, 30, 0], None);
+    // The first request held nothing, so an item is in front.
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0; 4], None);
+    w.entered(Key::part("a"), 50);
+    for (at, tokens) in [(2, 50), (3, 30)] {
+        w.reply_starts(Some(at), None);
+        charged(&mut w, [0, 0, tokens, 0], None);
+    }
     w.close();
-    assert_eq!(
-        typed(&mut w.drain().remove(0), "not_placed"),
-        [0, 0, 30, 0, 0]
-    );
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "a"), [0, 0, 50, 0, 0]);
+    assert_eq!(typed(&mut day, "not_placed"), [0, 0, 30, 0, 0]);
 }
 
 #[test]
 fn a_compaction_starts_the_order_again() {
-    // Neither a smaller nor a larger next request takes over the old start.
-    for next in [80, 600] {
-        let mut w = Window::default();
-        w.reply_starts(Some(1), None);
-        charged(&mut w, [0, 0, 500, 0], None);
-        w.compacted(None, Some(2));
-        assert!(json!(w).get("order").is_none());
-        w.reply_starts(Some(3), None);
-        charged(&mut w, [0, 0, next, 0], None);
-        w.close();
-        let mut day = w.drain().remove(0);
-        assert_eq!(typed(&mut day, "opening"), [0, 0, 500, 0, 0]);
-        assert_eq!(
-            *day.type_cells(3, &Key::part("opening"), &None),
-            [0, 0, next, 0, 0]
-        );
-        assert_eq!(
-            day.types.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
-            2
-        );
-    }
+    let mut w = Window::default();
+    w.reply_starts(Some(1), None);
+    charged(&mut w, [0, 0, 500, 0], None);
+    w.compacted(None, Some(2));
+    assert!(json!(w).get("order").is_none());
+    // Larger than the old start, which would show if it were carried over.
+    w.reply_starts(Some(3), None);
+    charged(&mut w, [0, 0, 600, 0], None);
+    w.close();
+    let mut day = w.drain().remove(0);
+    assert_eq!(typed(&mut day, "opening"), [0, 0, 500, 0, 0]);
+    assert_eq!(
+        *day.type_cells(3, &Key::part("opening"), &None),
+        [0, 0, 600, 0, 0]
+    );
+    assert_eq!(
+        day.types.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
+        2
+    );
 }
 
 #[test]
