@@ -26,6 +26,7 @@ use crate::snapshots::{
     bounded_compaction_events, bounded_compaction_timestamps, LocalContextPoint,
     SnapshotCompactionEvent, SnapshotItem, SnapshotModelUsage, SnapshotSource,
     CLAUDE_ACCOUNT_WITHHELD_MULTIPLE_ACCOUNTS, CLAUDE_ACCOUNT_WITHHELD_TOO_MANY_ACCOUNTS,
+    MAX_COMPACTION_TIMESTAMPS,
 };
 use crate::transcript_acquisition::{SourceStamp, StampedFacts};
 
@@ -1240,7 +1241,21 @@ fn read_cache(path: &Path) -> ActiveSessionCache {
     let Ok(bytes) = std::fs::read(path) else {
         return ActiveSessionCache::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    let mut cache: ActiveSessionCache = serde_json::from_slice(&bytes).unwrap_or_default();
+    // A row can hold more compactions than the list shows: keep the newest.
+    for session in cache
+        .reconciliation
+        .iter_mut()
+        .flat_map(|r| &mut r.sessions)
+    {
+        let (times, events) = (
+            &mut session.compaction_timestamps,
+            &mut session.compaction_events,
+        );
+        times.drain(..times.len().saturating_sub(MAX_COMPACTION_TIMESTAMPS));
+        events.drain(..events.len().saturating_sub(MAX_COMPACTION_TIMESTAMPS));
+    }
+    cache
 }
 
 fn write_cache(path: &Path, cache: &ActiveSessionCache) -> Result<()> {

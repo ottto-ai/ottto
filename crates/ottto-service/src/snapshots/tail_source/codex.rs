@@ -379,6 +379,7 @@ impl TailSource for Codex {
         if let Some(counted) = counted {
             counted.restore(&mut acc)?;
         }
+        acc.codex_compaction_sizes.keep_newest();
         *into = acc;
         Ok(decoded)
     }

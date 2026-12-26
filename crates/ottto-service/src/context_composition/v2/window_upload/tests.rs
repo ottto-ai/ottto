@@ -632,6 +632,46 @@ fn missing_install_recovers_from_counting_index_without_any_scopes() {
     }
 }
 
+/// [behaviour] A lost install record is made again only by an answer that
+/// allows counting. The new epoch counts new work and imports no history.
+#[test]
+fn a_lost_record_is_made_again_and_counts_from_now() {
+    let on = hint("a", 12);
+    let dir = clock_state(on.at);
+    let path = install_path(&dir, SOURCE.label());
+    let before = refresh_at(&dir, SOURCE, on.at, on.clone());
+    fs::remove_file(&path).unwrap();
+
+    let nothing = FetchedHint::default();
+    let closed = refresh_at(&dir, SOURCE, on.at, nothing);
+    assert!(closed.era.is_none() && !closed.counting());
+    refresh_at(&dir, SOURCE, on.at, Hint::default());
+    assert!(!path.exists());
+
+    let mut stats = SourceStats::default();
+    let gate = refresh_with_stats(&dir, SOURCE, on.at, on.clone(), &mut stats);
+    assert_eq!(stats.windows["record_remade"], 1);
+    assert!(gate.counting() && gate.era != before.era);
+    let mut stats = SourceStats::default();
+    let again = refresh_with_stats(&dir, SOURCE, on.at, on.clone(), &mut stats);
+    assert_eq!((again.era, again.epoch), (gate.era, gate.epoch));
+    assert!(!stats.windows.contains_key("record_remade"));
+
+    let (old, new) = (Born(on.at - 1), Born(on.at + 1));
+    for (first, start) in [(FirstRead::Imported, 30), (old, 30), (new, 0)] {
+        let mut index = Index::new(0);
+        index.gate = again.clone();
+        let mut state = ParseState {
+            session: "session".into(),
+            ..Default::default()
+        };
+        index
+            .begin_counts(&mut state, Mode::Forward, 0, 30, Some(first), 1, 100)
+            .unwrap();
+        assert_eq!(state.counts[0].start, start);
+    }
+}
+
 #[test]
 fn missing_install_and_index_recover_when_peer_checkpoints_survive() {
     let mut e = Example::new(|_| {});

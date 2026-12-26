@@ -911,6 +911,53 @@ fn long_scan_keeps_activity_seen_after_scan_start_and_advances_watermark() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// [behaviour] A saved row may hold more compactions than the list shows. It is
+/// read, and carried by a quiet scan, with the newest 64 of both lists.
+#[test]
+fn a_saved_row_with_256_compactions_shows_its_newest_64() {
+    let dir = temp_dir("longer-compactions");
+    let snapshot = test_snapshot("s1", "2026-07-19T10:04:00Z");
+    let scan = |snapshots: &[SnapshotItem]| {
+        reconcile_active_sessions(
+            &dir,
+            SnapshotSource::Codex,
+            snapshots,
+            None,
+            None,
+            "2026-07-19T10:05:00Z",
+            std::time::Duration::from_secs(300),
+        )
+        .expect("reconciliation")
+    };
+    scan(std::slice::from_ref(&snapshot));
+    let path = active_session_cache_path(&dir, SnapshotSource::Codex);
+    let mut cache = read_cache(&path);
+    let row = &mut cache.reconciliation.as_mut().expect("a list").sessions[0];
+    row.compaction_timestamps = (0..256)
+        .map(|n| format!("2026-07-19T0{}:{:02}:00Z", n / 60, n % 60))
+        .collect();
+    row.compaction_events = row
+        .compaction_timestamps
+        .iter()
+        .map(|at| ActiveSessionCompaction {
+            at: at.clone(),
+            before_tokens: Some(100),
+            after_tokens: Some(50),
+            trigger: None,
+        })
+        .collect();
+    let times = row.compaction_timestamps[192..].to_vec();
+    let events = row.compaction_events[192..].to_vec();
+    write_cache(&path, &cache).expect("save the longer row");
+
+    let shown = read_active_session_reconciliation(&dir, SnapshotSource::Codex).expect("a list");
+    for list in [shown, scan(&[])] {
+        assert_eq!(list.sessions[0].compaction_timestamps, times);
+        assert_eq!(list.sessions[0].compaction_events, events);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn requires_advanced_recent_activity_and_preserves_compaction_times() {
     let dir = temp_dir("advanced");

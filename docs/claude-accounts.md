@@ -427,12 +427,11 @@ off), Ottto keeps each registered slot and the default login signed in:
   was blanked, it is not refreshed again and asks to sign in again until a new
   credential appears.
 
-The daemon's other short Claude runs (the `-p /context` footprint read, the
-Verify smoke, and the MCP inventory probe of a server that is Claude Code
+The daemon's other short Claude runs (the `-p /context` footprint read
+and the MCP inventory probe of a server that is Claude Code
 itself, such as `claude mcp serve`) do not start from 15 minutes before a login's access expiry until
 the refresh has advanced it, nor while it is expired or Claude Code holds its
-refresh lock. A skipped `/context` read retries in 30 minutes; a skipped Verify
-returns a warning asking to open Claude Code once (or wait), then Verify. A
+refresh lock. A skipped `/context` read retries in 30 minutes. A
 deferred MCP probe keeps the last uploaded inventory (or, without a fresh one,
 reports that server unreachable). Each of these runs is pinned to the login
 its gate checked (`CLAUDE_CONFIG_DIR` set to it, or unset for the default;
@@ -442,19 +441,9 @@ refresh lock (any age); it is left to finish. If the registered-slot settings
 cannot be read, the saved slot states are kept for at most 6 passes or 1 hour,
 then marked stale.
 
-The Verify smoke runs on the default login only. When that login can only fail
-(Claude Code blanked it, it has no refresh token, or its
-`refreshTokenExpiresAt` has passed) and no API key, auth token, key helper,
-Bedrock or Vertex route is configured for `claude -p`, Verify starts no run and
-makes no provider call: it returns `claude_oauth_reauth_required`, the same
-code a run gets when Claude Code answers with its own "Failed to authenticate"
-error in any wording (including "this login reached its time limit and cannot
-be renewed"). A Verify whose live check fails or is held back on the stored
-default login carries one `route_results` entry with that login's
-`account_identifier_hash` (read from `.claude.json`), so the app can show it on
-that login's row; a passing check, a run that used another configured auth, or
-the skip for an account added in Ottto carries none. The result's text is
-plain; Claude Code's own output, redacted, stays in that entry's `diagnostic`.
+Verify reads local sign-in state. If Claude Code needs a fresh login and no
+other configured sign-in is available, it returns `claude_oauth_reauth_required`.
+A pending token refresh alone does not require signing in again.
 
 `refreshTokenExpiresAt` (about 28 days after a browser sign-in) is an absolute
 login horizon. Three days and one day before it, the slot (and the default

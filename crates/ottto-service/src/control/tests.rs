@@ -251,6 +251,13 @@ fn claude_managed_config_preview_renders_managed_env_keys() {
 
 use super::*;
 
+fn current_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
 #[test]
 #[serial]
 fn codex_check_keeps_provider_login_pending_nonterminal() {
@@ -1440,208 +1447,6 @@ fn cloud_status_accepts_only_known_sources() {
         Err(LocalApiError::InvalidRequest(message)) if message.contains("bedrock or vertex")
     ));
 }
-use crate::agent_status::PiRouteClassification;
-
-fn subscription_oauth_route() -> PiModelRoute {
-    PiModelRoute {
-        provider: "openai-codex".to_string(),
-        model: "gpt-5.5".to_string(),
-        thinking_level: None,
-        classification: PiRouteClassification {
-            model_provider: Some("openai".to_string()),
-            billing_provider: Some("openai".to_string()),
-            billing_channel: Some("subscription".to_string()),
-            auth_mode: Some("oauth".to_string()),
-            gateway_provider: None,
-            subscription_product: Some("chatgpt".to_string()),
-            source_category: Some("chatgpt_openai_subscription".to_string()),
-        },
-    }
-}
-
-fn live_pi_route() -> PiModelRoute {
-    let mut route = subscription_oauth_route();
-    route.classification.auth_mode = Some("api_key".to_string());
-    route.classification.billing_channel = Some("usage".to_string());
-    route.classification.subscription_product = None;
-    route
-}
-
-#[test]
-fn subscription_oauth_local_evidence_accepts_recent_session_or_identity() {
-    let empty_identity = BillingIdentityHints::default();
-    assert!(!pi_route_has_local_verification_evidence(
-        &empty_identity,
-        false
-    ));
-    assert!(pi_route_has_local_verification_evidence(
-        &empty_identity,
-        true
-    ));
-
-    let identity = BillingIdentityHints {
-        account_identifier_hash: Some("acct_hash".to_string()),
-        ..BillingIdentityHints::default()
-    };
-    assert!(pi_route_has_local_verification_evidence(&identity, false));
-}
-
-#[test]
-#[serial]
-fn pi_default_model_not_found_names_the_model() {
-    let _lock = lock_backend_test_env();
-    // The route builder reads Pi's auth file; keep both lookups empty.
-    let root = control_test_root("pi-default-model-not-found");
-    let _home_guard = EnvVarGuard::set_path("HOME", &root);
-    let _pi_dir_guard = EnvVarGuard::set_path("PI_CODING_AGENT_DIR", &root.join("pi-agent"));
-    let failed_smoke = |diagnostic: &str| SmokeResult {
-        command_found: true,
-        succeeded: false,
-        exit_status: Some(1),
-        duration_ms: 9_000,
-        message: "Pi smoke session failed.".to_string(),
-        diagnostic: Some(diagnostic.to_string()),
-        error_code: None,
-        local_session_observed: None,
-    };
-    let route = live_pi_route();
-    let label = format!("{} / {}", route.provider, route.model);
-    let failed =
-        |diagnostic: &str| pi_route_result_from_smoke(&route, &failed_smoke(diagnostic), None);
-    let generic = "No Pi model routes passed smoke verification.";
-
-    let not_found = pi_route_aggregate_result(vec![failed(
-        r#"Error: 404 {"error":{"code":404,"message":"Publisher Model was not found or your project does not have access to it."}}"#,
-    )]);
-    assert_eq!(not_found.status, SourceVerificationStatus::Failed);
-    assert_eq!(not_found.message.code, "pi_route_smoke_failed");
-    assert_eq!(
-        not_found.message.text,
-        format!(
-            "The provider couldn't find Pi's default model, {label}. Choose another default model in Pi, or ignore this; usage collection is not affected."
-        )
-    );
-
-    for other in [
-        "connection reset by peer",
-        "Error: 404 page not found",
-        "404 /v1/models endpoint not found",
-        "model is overloaded",
-    ] {
-        let result = pi_route_aggregate_result(vec![failed(other)]);
-        assert_eq!(result.status, SourceVerificationStatus::Failed, "{other}");
-        assert_eq!(result.message.code, "pi_route_smoke_failed", "{other}");
-        assert_eq!(result.message.text, generic, "{other}");
-    }
-    let not_found_404 = r#"404 model not found"#;
-    let two_routes = pi_route_aggregate_result(vec![failed(not_found_404), failed(not_found_404)]);
-    assert_eq!(two_routes.message.text, generic);
-
-    // A failed Pi check shows as failed until real usage or a Verify clears it.
-    let daemon = daemon().with_account(connected_account());
-    daemon.record_verification_result(&not_found).unwrap();
-    let status = daemon.status("token").unwrap();
-    let health = status
-        .sources
-        .iter()
-        .find(|health| health.source == SourceKind::Pi)
-        .unwrap();
-    assert_eq!(health.state, ottto_protocol::SourceState::Failed);
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn pi_reauth_pending_route_aggregates_to_warning_not_failed() {
-    let route = subscription_oauth_route();
-    let reauth = pi_route_passive_result(
-        &route,
-        SourceVerificationStatus::Warning,
-        false,
-        0,
-        None,
-        None,
-        Some("2026-06-04T00:00:00Z".to_string()),
-        Some(PI_OAUTH_REAUTH_CODE.to_string()),
-        "needs provider re-auth".to_string(),
-        Some(true),
-    );
-
-    let aggregate = pi_route_aggregate_result(vec![reauth]);
-
-    // The old behavior aggregated a single non-verified route to Failed /
-    // pi_route_smoke_failed; an awaiting-re-auth route must be a soft Warning.
-    assert_eq!(aggregate.status, SourceVerificationStatus::Warning);
-    assert_eq!(aggregate.message.code, PI_OAUTH_REAUTH_CODE);
-    assert!(!aggregate.verified);
-}
-
-#[test]
-fn pi_admin_disabled_import_rejection_stays_typed_and_non_blocking() {
-    let error = LocalApiError::Backend(BackendErrorDetails {
-        kind: BackendErrorKind::Rejected,
-        endpoint: "/api/v1/pi/sessions/import".to_string(),
-        status: Some(403),
-        body_excerpt: Some(r#"{"detail":"telemetry_disabled_by_admin"}"#.to_string()),
-        reason_code: None,
-    });
-    assert!(is_telemetry_disabled_by_admin_error(&error));
-    let smoke = SmokeResult {
-        command_found: true,
-        succeeded: true,
-        exit_status: Some(0),
-        duration_ms: 12_000,
-        message: "Pi smoke session completed.".to_string(),
-        diagnostic: None,
-        error_code: None,
-        local_session_observed: Some(true),
-    };
-
-    let route = pi_route_result_from_backend_error(
-        &live_pi_route(),
-        &smoke,
-        Some("2026-09-11T06:55:00Z".to_string()),
-        &error,
-    );
-    assert_eq!(route.status, SourceVerificationStatus::NoFreshTelemetry);
-    assert_eq!(
-        route.error_code.as_deref(),
-        Some("telemetry_disabled_by_admin")
-    );
-    assert!(!route.message.text.contains("Sign in"));
-
-    let aggregate = pi_route_aggregate_result(vec![route]);
-    assert_eq!(aggregate.status, SourceVerificationStatus::NoFreshTelemetry);
-    assert_eq!(aggregate.message.code, "telemetry_disabled_by_admin");
-    assert!(aggregate
-        .message
-        .text
-        .contains("turned off in this workspace"));
-    assert!(!verification_result_should_refresh_agent_status(&aggregate));
-
-    let daemon = daemon().with_account(connected_account());
-    daemon
-        .record_verification_result(&aggregate)
-        .expect("record typed admin-disabled result");
-    let status = daemon.status("token").expect("read projected health");
-    let source = status.sources.first().expect("Pi source health");
-    assert_eq!(source.grade, ottto_protocol::HealthGrade::Warning);
-    assert_eq!(
-        source.problems.first().map(|problem| &problem.code),
-        Some(&ottto_protocol::StableProblemCode::TelemetryDisabledByAdmin)
-    );
-    assert!(source.recommended_actions.is_empty());
-    let canonical_source = status
-        .canonical_health
-        .expect("canonical health")
-        .sources
-        .into_iter()
-        .find(|source| source.app == SourceKind::Pi)
-        .expect("canonical Pi source");
-    assert_eq!(
-        canonical_source.blocking_reason.as_deref(),
-        Some("telemetry_disabled_by_admin")
-    );
-}
 
 use crate::keychain::{TelemetryKeyStore, TelemetryKeychainError, TELEMETRY_KEY_FILE_STORE_ENV};
 use crate::{ControlToken, LocalDaemon};
@@ -1652,7 +1457,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 // The per-file Mutex below serializes tests within control.rs that mutate
 // shared process env vars (HOME, OTTTO_*). The #[serial] markers on each
@@ -1824,12 +1629,6 @@ fn control_test_root(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&root);
     create_control_test_dir(&root);
     root
-}
-
-fn open_pi_test_root(path: &Path) -> OpenPiSessionRoot {
-    open_pi_session_root_direct(path)
-        .expect("open Pi test root")
-        .expect("Pi test root exists")
 }
 
 fn test_pending_device_credential(
@@ -2726,24 +2525,6 @@ fn create_control_test_dir(path: &Path) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .expect("set control test dir permissions");
     }
-}
-
-fn fake_binary_path(root: &Path, name: &str) -> PathBuf {
-    let bin_dir = root.join("bin");
-    fs::create_dir_all(&bin_dir).expect("fake bin dir");
-    let binary = bin_dir.join(name);
-    fs::write(&binary, "#!/bin/sh\n").expect("fake binary");
-    if name == "claude" {
-        // The quiet window reads the keychain before a Claude smoke and
-        // fails closed without `security`. This fake reports "item not
-        // found" (exit 44): no stored login.
-        let security = bin_dir.join("security");
-        fs::write(&security, "#!/bin/sh\nexit 44\n").expect("fake security");
-        #[cfg(unix)]
-        fs::set_permissions(&security, fs::Permissions::from_mode(0o755))
-            .expect("fake security mode");
-    }
-    binary
 }
 
 fn count_backup_files(path: &Path) -> usize {
@@ -9828,1006 +9609,6 @@ fn telemetry_control_rejects_mismatched_action_token() {
 }
 
 #[test]
-#[serial]
-fn smoke_commands_keep_source_specific_flags_and_provider_environment() {
-    for (command, persists) in [
-        (claude_smoke_command(), false),
-        (pi_smoke_command_with_version(None, None), true),
-    ] {
-        assert_eq!(
-            command
-                .args
-                .iter()
-                .any(|arg| arg == "--no-session-persistence"),
-            !persists,
-            "{} smoke persistence flag",
-            command.program
-        );
-    }
-
-    let root = control_test_root("pi-smoke-provider-env");
-    let fake_pi = fake_binary_path(&root, "pi");
-    fs::write(
-        &fake_pi,
-        "#!/bin/sh\n[ \"$GEMINI_API_KEY\" = ottto-test-key ] || { echo missing provider env >&2; exit 42; }\necho ok\n",
-    )
-    .expect("write fake pi");
-    #[cfg(unix)]
-    fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755))
-        .expect("mark fake pi executable");
-    let _search_guard = EnvVarGuard::set_os(
-        "OTTTO_COMMAND_SEARCH_PATH",
-        fake_pi
-            .parent()
-            .expect("fake pi parent")
-            .as_os_str()
-            .to_os_string(),
-    );
-    let _provider_guard = EnvVarGuard::set_str("GEMINI_API_KEY", "ottto-test-key");
-
-    let result = run_bounded_command("pi", &[], Duration::from_secs(5), "Pi");
-
-    assert!(
-        result.succeeded,
-        "message={} diagnostic={:?} exit={:?}",
-        result.message, result.diagnostic, result.exit_status
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn pi_smoke_session_ids_are_version_gated_for_default_and_route_commands() {
-    // The user's own default thinking level never reaches the check.
-    let mut live_route = live_pi_route();
-    live_route.thinking_level = Some("xhigh".to_string());
-    for route in [None, Some(&live_route)] {
-        let mut expected = [
-            "--no-builtin-tools",
-            "--no-context-files",
-            "--print",
-            "--thinking",
-            "off",
-        ]
-        .map(str::to_string)
-        .to_vec();
-        if let Some(route) = route {
-            expected.extend([
-                "--provider".to_string(),
-                route.provider.clone(),
-                "--model".to_string(),
-                route.model.clone(),
-            ]);
-        }
-        expected.push(SMOKE_PROMPT.to_string());
-        for version in [
-            None,
-            Some("0.75.9"),
-            Some("unknown"),
-            Some("0.76.bad"),
-            Some("0.76.0.1"),
-            Some("0.76.0-beta"),
-            Some("0.76.0-beta.1"),
-            Some("0.76"),
-            Some("pi 0.76.0"),
-        ] {
-            assert_eq!(pi_smoke_command_with_version(route, version).args, expected);
-        }
-        for version in ["0.76.0", "0.86.0", "1.0.0"] {
-            let mut previous = String::new();
-            for _ in 0..2 {
-                let mut args = pi_smoke_command_with_version(route, Some(version)).args;
-                let flag = args.iter().position(|arg| arg == "--session-id").unwrap();
-                assert_eq!(flag, args.len() - 3);
-                let id = args.remove(flag + 1);
-                args.remove(flag);
-                assert_eq!(args, expected);
-                assert!(crate::internal_session::is_internal_session_id(&id));
-                assert_ne!(id, previous);
-                previous = id;
-            }
-        }
-    }
-}
-
-#[test]
-#[serial]
-fn pi_verification_refreshes_and_repopulates_shell_cache() {
-    let root = control_test_root("pi-verify-shell-cache");
-    let fake_pi = fake_binary_path(&root, "pi");
-    fs::write(
-        &fake_pi,
-        "#!/bin/sh\n[ \"$GOOGLE_CLOUD_PROJECT\" = refreshed ]\n",
-    )
-    .expect("fake pi");
-    fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
-    let _search = EnvVarGuard::set_path("OTTTO_COMMAND_SEARCH_PATH", fake_pi.parent().unwrap());
-    let _project = EnvVarGuard::remove("GOOGLE_CLOUD_PROJECT");
-    let (_, imports) = crate::command_env::test_shell_env::with_output(
-        Some(b"GOOGLE_CLOUD_PROJECT=old\n"),
-        || {
-            let start = Instant::now();
-            crate::command_env::test_shell_env::set_now(start);
-            assert_eq!(
-                crate::command_env::provider_env()["GOOGLE_CLOUD_PROJECT"],
-                "old"
-            );
-            crate::command_env::test_shell_env::set_now(start + Duration::from_secs(1));
-            crate::command_env::test_shell_env::set_output(Some(
-                b"GOOGLE_CLOUD_PROJECT=refreshed\n",
-            ));
-            assert!(run_bounded_command("pi", &[], Duration::from_secs(5), "Pi").succeeded);
-            crate::command_env::test_shell_env::set_output(None);
-            assert_eq!(
-                crate::command_env::provider_env()["GOOGLE_CLOUD_PROJECT"],
-                "refreshed"
-            );
-        },
-    );
-    assert_eq!(imports, 2);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-#[serial]
-fn pi_smoke_timeout_does_not_wait_on_inherited_pipe() {
-    let root = control_test_root("pi-smoke-held-pipe");
-    let fake_pi = fake_binary_path(&root, "pi");
-    fs::write(&fake_pi, "#!/bin/sh\n(sh -c 'sleep 2') &\nsleep 30\n").expect("write fake pi");
-    #[cfg(unix)]
-    fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755))
-        .expect("mark fake pi executable");
-    let _search_guard = EnvVarGuard::set_os(
-        "OTTTO_COMMAND_SEARCH_PATH",
-        fake_pi
-            .parent()
-            .expect("fake pi parent")
-            .as_os_str()
-            .to_os_string(),
-    );
-
-    let started = Instant::now();
-    let result = run_bounded_command("pi", &[], Duration::from_millis(200), "Pi");
-
-    assert!(
-        !result.succeeded,
-        "message={} diagnostic={:?} exit={:?}",
-        result.message, result.diagnostic, result.exit_status
-    );
-    assert!(
-        matches!(
-            result.error_code.as_deref(),
-            Some("smoke_timeout") | Some("smoke_command_failed")
-        ),
-        "unexpected error_code={:?}",
-        result.error_code
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "timeout path must not block on a descendant-held stdout pipe"
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[cfg(unix)]
-#[test]
-#[serial]
-fn live_pi_first_use_establishes_held_empty_census_before_smoke() {
-    let root = control_test_root("pi-live-first-use");
-    let home = root.join("home");
-    create_control_test_dir(&home);
-    let fake_pi = fake_binary_path(&root, "pi");
-    fs::write(
-        &fake_pi,
-        "#!/bin/sh\nprintf '{}\\n' > \"$HOME/.pi/agent/sessions/first.jsonl\"\n",
-    )
-    .expect("write first-use Pi smoke");
-    fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755))
-        .expect("mark fake Pi executable");
-    let _home_guard = EnvVarGuard::set_path("HOME", &home);
-    let _search_guard = EnvVarGuard::set_os(
-        "OTTTO_COMMAND_SEARCH_PATH",
-        fake_pi
-            .parent()
-            .expect("fake Pi parent")
-            .as_os_str()
-            .to_os_string(),
-    );
-
-    let (before, _, smoke) = match run_pi_route_pre_smoke(&live_pi_route()) {
-        Ok(ready) => ready,
-        Err(failed) => panic!("first-use pre-smoke failed: {}", failed.message.text),
-    };
-
-    assert!(before.files.is_empty(), "baseline must precede the smoke");
-    assert!(smoke.succeeded, "fake Pi smoke failed: {}", smoke.message);
-    let selected = new_pi_route_session_files(&before).expect("select first-use transcript");
-    assert_eq!(selected, vec![home.join(".pi/agent/sessions/first.jsonl")]);
-    for path in [
-        home.join(".pi"),
-        home.join(".pi/agent"),
-        home.join(".pi/agent/sessions"),
-    ] {
-        let mode = fs::metadata(path)
-            .expect("created Pi directory metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700, "new Pi directories must be owner-only");
-    }
-    let _ = fs::remove_dir_all(root);
-}
-
-#[cfg(unix)]
-#[test]
-#[serial]
-fn live_pi_verify_makes_no_retired_import_request_and_settles_local_only() {
-    let root = control_test_root("pi-live-no-retired-import");
-    let home = root.join("home");
-    create_control_test_dir(&home);
-    let fake_pi = fake_binary_path(&root, "pi");
-    fs::write(
-        &fake_pi,
-        "#!/bin/sh\nprintf '{}\\n' > \"$HOME/.pi/agent/sessions/smoke.jsonl\"\n",
-    )
-    .expect("write Pi smoke");
-    fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755))
-        .expect("mark fake Pi executable");
-    let _home_guard = EnvVarGuard::set_path("HOME", &home);
-    let _search_guard = EnvVarGuard::set_os(
-        "OTTTO_COMMAND_SEARCH_PATH",
-        fake_pi
-            .parent()
-            .expect("fake Pi parent")
-            .as_os_str()
-            .to_os_string(),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind Pi verify backend");
-    let api_base_url = format!("http://{}", listener.local_addr().expect("local address"));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&requests);
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let request = read_complete_http_request(&mut stream);
-            let request_line = request.lines().next().unwrap_or_default().to_string();
-            recorded.lock().expect("record request").push(request_line);
-            write_json_response(
-                &mut stream,
-                200,
-                "OK",
-                r#"{"verified":false,"records_seen":0,"last_record_id":null,"last_received_at":null,"smoke_after":"2026-10-18T00:00:00Z"}"#,
-            );
-        }
-    });
-    let mut credentials = SetupRunCredentials {
-        setup_run_token: "otsr_test".to_string(),
-        connection: LocalConnectionBinding {
-            setup_run_id: "setup_pi_verify".to_string(),
-            setup_run_token_expires_at: "2026-05-05T10:30:00Z".to_string(),
-            machine_id: Some("machine_test".to_string()),
-            claim_code: None,
-            api_base_url: api_base_url.clone(),
-        },
-    };
-
-    let route =
-        run_one_pi_route_verification(&api_base_url, &mut credentials, &live_pi_route(), None);
-
-    let requests = requests.lock().expect("read requests").clone();
-    assert!(
-        !requests.is_empty(),
-        "Verify still polls setup verification"
-    );
-    for request in &requests {
-        assert!(
-            request.starts_with("GET ")
-                && request.contains("/api/v1/setup-runs/setup_pi_verify/local-client/verification"),
-            "Verify must only poll setup verification, saw {request}"
-        );
-        assert!(!request.contains("/api/v1/pi/"));
-        assert!(!request.contains("relay-token"));
-    }
-    assert_eq!(route.status, SourceVerificationStatus::Warning);
-    assert!(route.verified);
-    assert_eq!(route.records_seen, 0);
-    assert_eq!(route.error_code.as_deref(), Some(PI_LOCAL_ONLY_CODE));
-    assert_eq!(route.local_session_observed, Some(true));
-    assert!(!route.message.text.contains("Sign in"));
-    let aggregate = pi_route_aggregate_result(vec![route]);
-    assert_eq!(aggregate.message.code, PI_LOCAL_ONLY_CODE);
-    assert!(!aggregate.message.text.contains("Sign in"));
-    let _ = fs::remove_dir_all(root);
-}
-
-#[cfg(unix)]
-#[test]
-#[serial]
-fn live_pi_root_replacement_during_smoke_cannot_verify_from_reopened_count() {
-    let root = control_test_root("pi-live-root-replaced-during-smoke");
-    let home = root.join("home");
-    create_control_test_dir(&home);
-    let sessions = home.join(".pi/agent/sessions");
-    let original = home.join(".pi/agent/sessions-original");
-    let _home_guard = EnvVarGuard::set_path("HOME", &home);
-
-    let result =
-        run_pi_route_pre_smoke_with(&live_pi_route(), prepare_pi_live_session_census, |_| {
-            fs::rename(&sessions, &original).expect("move held pre-smoke root");
-            fs::create_dir(&sessions).expect("create replacement session root");
-            fs::write(sessions.join("preexisting-a.jsonl"), b"{}\n")
-                .expect("write first replacement transcript");
-            fs::write(sessions.join("preexisting-b.jsonl"), b"{}\n")
-                .expect("write second replacement transcript");
-            SmokeResult {
-                command_found: true,
-                succeeded: true,
-                exit_status: Some(0),
-                duration_ms: 1,
-                message: "fake Pi smoke completed".to_string(),
-                diagnostic: None,
-                error_code: None,
-                local_session_observed: Some(true),
-            }
-        });
-    let failed = match result {
-        Ok(_) => panic!("a replaced root must fail before route evidence is accepted"),
-        Err(failed) => *failed,
-    };
-
-    assert_eq!(failed.status, SourceVerificationStatus::Failed);
-    assert!(!failed.verified);
-    assert!(failed.command_found);
-    assert!(failed.command_succeeded);
-    assert_eq!(failed.exit_status, Some(0));
-    assert_eq!(failed.duration_ms, 1);
-    assert!(failed.smoke_after.is_some());
-    assert_eq!(
-        failed.error_code.as_deref(),
-        Some(PI_SESSION_CENSUS_FAILED_CODE)
-    );
-    assert_eq!(failed.local_session_observed, None);
-    assert!(failed.message.text.contains("completed smoke"));
-    assert!(!failed.message.text.contains("could not run a smoke"));
-    let aggregate = pi_route_aggregate_result(vec![failed]);
-    assert_eq!(aggregate.status, SourceVerificationStatus::Failed);
-    assert!(!aggregate.verified);
-    assert_eq!(aggregate.message.code, PI_SESSION_CENSUS_FAILED_CODE);
-    assert!(!aggregate.message.text.contains("stopped before smoke"));
-    assert!(aggregate.message.text.contains("before or after smoke"));
-    let _ = fs::remove_dir_all(root);
-}
-
-#[cfg(unix)]
-#[test]
-fn live_pi_root_establishment_refuses_symlink_without_creating_beyond_it() {
-    use std::os::unix::fs::symlink;
-
-    let home = control_test_root("pi-live-root-symlink");
-    let outside = control_test_root("pi-live-root-symlink-outside");
-    symlink(&outside, home.join(".pi")).expect("symlink .pi outside HOME");
-
-    assert!(
-        open_or_create_pi_session_root_from_home_io(&home, &home.join(".pi/agent/sessions"))
-            .is_err()
-    );
-    assert!(!outside.join("agent").exists());
-    let _ = fs::remove_dir_all(home);
-    let _ = fs::remove_dir_all(outside);
-}
-
-#[cfg(unix)]
-#[test]
-fn live_pi_root_establishment_refuses_a_symlink_eexist_race_winner() {
-    use std::os::unix::fs::symlink;
-
-    let home = control_test_root("pi-live-root-eexist-symlink");
-    let outside = control_test_root("pi-live-root-eexist-symlink-outside");
-    let held_home = open_pi_session_root_direct_io(&home).expect("hold test HOME");
-
-    let result =
-        open_or_create_pi_directory_component_with(&held_home.directory, ".pi".as_ref(), |_, _| {
-            symlink(&outside, home.join(".pi")).expect("race winner creates symlink");
-            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
-        });
-
-    assert!(result.is_err());
-    assert!(!outside.join("agent").exists());
-    let _ = fs::remove_dir_all(home);
-    let _ = fs::remove_dir_all(outside);
-}
-
-#[cfg(unix)]
-#[test]
-fn pi_session_files_include_nested_workspace_sessions() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-pi-session-files-{}-{}",
-        std::process::id(),
-        current_millis()
-    ));
-    let nested = root.join("----");
-    fs::create_dir_all(&nested).expect("create nested session dir");
-    fs::write(nested.join("session.jsonl"), "{}\n").expect("write nested session");
-    fs::write(root.join("ignore.txt"), "ignored").expect("write ignored file");
-
-    let files = pi_session_files_in(&root).expect("discover nested Pi session");
-
-    assert_eq!(files.len(), 1);
-    assert!(files.contains(&nested.join("session.jsonl")));
-    let _ = fs::remove_dir_all(root);
-}
-
-#[cfg(unix)]
-#[test]
-fn pi_session_discovery_skips_symlink_files_and_directories() {
-    use std::os::unix::fs::symlink;
-
-    let root = control_test_root("pi-session-symlinks");
-    let outside = control_test_root("pi-session-symlinks-outside");
-    let real = root.join("real.jsonl");
-    fs::write(&real, b"inside\n").expect("write real session");
-    fs::write(outside.join("outside.jsonl"), b"outside\n").expect("write outside session");
-    symlink(outside.join("outside.jsonl"), root.join("file-link.jsonl"))
-        .expect("create file symlink");
-    symlink(&outside, root.join("directory-link")).expect("create directory symlink");
-
-    let files = pi_session_files_in(&root).expect("bounded symlink-safe discovery");
-
-    assert_eq!(files, BTreeSet::from([real]));
-    let _ = fs::remove_dir_all(root);
-    let _ = fs::remove_dir_all(outside);
-}
-
-#[cfg(unix)]
-#[test]
-fn pi_session_root_walk_rejects_pi_and_agent_symlinks() {
-    use std::os::unix::fs::symlink;
-
-    let home = control_test_root("pi-session-root-symlink-home");
-    let outside = control_test_root("pi-session-root-symlink-outside");
-    fs::create_dir_all(outside.join("agent/sessions")).expect("create outside session tree");
-    fs::write(
-        outside.join("agent/sessions/outside.jsonl"),
-        b"outside-secret\n",
-    )
-    .expect("write outside session");
-
-    symlink(&outside, home.join(".pi")).expect("symlink .pi outside home");
-    assert!(matches!(
-        open_pi_session_root_from_home(&home, &home.join(".pi/agent/sessions")),
-        Err(LocalApiError::LocalOperationFailed(_))
-    ));
-
-    fs::remove_file(home.join(".pi")).expect("remove .pi symlink");
-    fs::create_dir(home.join(".pi")).expect("create real .pi");
-    symlink(outside.join("agent"), home.join(".pi/agent")).expect("symlink agent outside .pi");
-    assert!(matches!(
-        open_pi_session_root_from_home(&home, &home.join(".pi/agent/sessions")),
-        Err(LocalApiError::LocalOperationFailed(_))
-    ));
-
-    let _ = fs::remove_dir_all(home);
-    let _ = fs::remove_dir_all(outside);
-}
-
-/// [behaviour] An overridden Pi agent directory below home is walked from
-/// the trusted home; one outside home, relative or with `..` is refused,
-/// never reported as no root, and nothing is created.
-#[cfg(unix)]
-#[test]
-fn pi_session_root_follows_an_override_below_home_and_refuses_others() {
-    let home = control_test_root("pi-session-root-override");
-    let sessions = home.join("alt/agent/sessions");
-    let opened = open_or_create_pi_session_root_from_home_io(&home, &sessions)
-        .expect("an override below home is created and walked");
-    assert_eq!(opened.path, sessions);
-    assert!(matches!(
-        open_pi_session_root_from_home(&home, &sessions),
-        Ok(Some(_))
-    ));
-    let outside = control_test_root("pi-session-root-override-outside");
-    for refused in [
-        outside.join("agent/sessions"),
-        PathBuf::from("agent/sessions"),
-        home.join("alt/../escape/sessions"),
-    ] {
-        assert!(matches!(
-            open_pi_session_root_from_home(&home, &refused),
-            Err(LocalApiError::LocalOperationFailed(_))
-        ));
-        assert!(open_or_create_pi_session_root_from_home_io(&home, &refused).is_err());
-    }
-    assert!(!outside.join("agent").exists());
-    assert!(!home.join("escape").exists());
-    let _ = fs::remove_dir_all(home);
-    let _ = fs::remove_dir_all(outside);
-}
-
-#[cfg(unix)]
-#[test]
-fn pi_session_discovery_refuses_root_replacement_after_open() {
-    let parent = control_test_root("pi-session-root-replacement");
-    let root = parent.join("sessions");
-    let original = parent.join("sessions-original");
-    fs::create_dir(&root).expect("create session root");
-    fs::write(root.join("inside.jsonl"), b"inside\n").expect("write inside session");
-    let opened_root = open_pi_test_root(&root);
-
-    fs::rename(&root, &original).expect("move opened session root");
-    fs::create_dir(&root).expect("create replacement session root");
-    fs::write(root.join("outside.jsonl"), b"outside-secret\n").expect("write replacement session");
-
-    let error = pi_session_files_for_root(&opened_root)
-        .expect_err("count/selection must refuse a replaced root");
-    assert!(error.to_string().contains("session root changed"));
-    let _ = fs::remove_dir_all(parent);
-}
-
-#[cfg(unix)]
-#[test]
-fn pi_session_open_rejects_file_and_directory_symlink_swaps() {
-    use std::os::unix::fs::symlink;
-
-    let root = control_test_root("pi-session-swap");
-    let outside = control_test_root("pi-session-swap-outside");
-    let nested = root.join("nested");
-    fs::create_dir_all(&nested).expect("create nested session directory");
-    let nested_session = nested.join("session.jsonl");
-    let outside_session = outside.join("session.jsonl");
-    fs::write(&nested_session, b"inside\n").expect("write nested session");
-    fs::write(&outside_session, b"outside-secret\n").expect("write outside session");
-    let opened_root = open_pi_test_root(&root);
-    let discovered = pi_session_files_for_root(&opened_root).expect("discover nested session");
-
-    fs::rename(&nested, root.join("nested-original")).expect("move discovered directory");
-    symlink(&outside, &nested).expect("swap directory for symlink");
-    for path in &discovered {
-        let error = open_pi_session_file_beneath_root(&opened_root, path)
-            .expect_err("component-wise no-follow open must reject directory swap");
-        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
-    }
-
-    fs::remove_file(&nested).expect("remove directory symlink");
-    let final_session = root.join("final.jsonl");
-    fs::write(&final_session, b"inside-final\n").expect("write final session");
-    let discovered = pi_session_files_for_root(&opened_root).expect("discover final session");
-    fs::remove_file(&final_session).expect("remove discovered final session");
-    symlink(&outside_session, &final_session).expect("swap file for symlink");
-    assert!(discovered.contains(&final_session));
-    let error = open_pi_session_file_beneath_root(&opened_root, &final_session)
-        .expect_err("no-follow open must reject final-component swap");
-    assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
-
-    let _ = fs::remove_dir_all(root);
-    let _ = fs::remove_dir_all(outside);
-}
-
-/// [behaviour] The census lists a whole tree, however deep or wide; there
-/// is no size cap.
-#[cfg(unix)]
-#[test]
-fn pi_session_traversal_lists_deep_and_wide_trees() {
-    let root = control_test_root("pi-session-traversal-uncapped");
-    let deep = (0..40).fold(root.clone(), |path, level| path.join(format!("d{level}")));
-    fs::create_dir_all(&deep).expect("create deep tree");
-    fs::write(deep.join("session.jsonl"), b"{}\n").expect("write deep session");
-    for index in 0..3 {
-        fs::write(root.join(format!("{index}.jsonl")), b"{}\n").expect("write wide session");
-    }
-    let files = pi_session_files_in(&root).expect("an uncapped census lists the tree");
-    assert_eq!(files.len(), 4);
-    assert!(files.contains(&deep.join("session.jsonl")));
-    let _ = fs::remove_dir_all(root);
-}
-
-#[cfg(unix)]
-#[test]
-fn pi_session_files_modified_since_filters_on_mtime() {
-    let root = std::env::temp_dir().join(format!(
-        "ottto-pi-recent-{}-{}",
-        std::process::id(),
-        current_millis()
-    ));
-    fs::create_dir_all(&root).expect("create session dir");
-    let session = root.join("session.jsonl");
-    fs::write(&session, "{}\n").expect("write session");
-    let modified = fs::metadata(&session)
-        .and_then(|metadata| metadata.modified())
-        .expect("read session mtime");
-    let opened_root = open_pi_test_root(&root);
-
-    // A boundary just after the file's mtime excludes it...
-    let after = modified + Duration::from_secs(60);
-    assert!(
-        pi_session_files_modified_since(&opened_root, [session.clone()], after)
-            .expect("filter old Pi session")
-            .is_empty(),
-        "file older than `since` must be filtered out"
-    );
-
-    // ...and a boundary before (or equal to) the mtime includes it.
-    let before = modified - Duration::from_secs(60);
-    let included = pi_session_files_modified_since(&opened_root, [session.clone()], before)
-        .expect("include recent Pi session");
-    assert_eq!(included, vec![session.clone()]);
-    let at = pi_session_files_modified_since(&opened_root, [session.clone()], modified)
-        .expect("include Pi session at boundary");
-    assert_eq!(
-        at,
-        vec![session.clone()],
-        "mtime == since must be inclusive"
-    );
-
-    // Unreadable / missing paths are dropped, not panicked on.
-    let missing = root.join("does-not-exist.jsonl");
-    assert!(
-        pi_session_files_modified_since(&opened_root, [missing], before)
-            .expect("drop missing Pi session")
-            .is_empty()
-    );
-
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn pi_route_aggregate_allows_partial_success_as_warning() {
-    let route_results = vec![
-        SourceRouteVerificationResult {
-            provider: Some("openai".to_string()),
-            model: Some("gpt-5.4-mini".to_string()),
-            model_provider: Some("openai".to_string()),
-            billing_provider: Some("openai".to_string()),
-            billing_channel: Some("direct_api".to_string()),
-            auth_mode: Some("api_key".to_string()),
-            gateway_provider: None,
-            subscription_product: None,
-            source_category: Some("openai_api_key".to_string()),
-            account_identifier_hash: None,
-            organization_identifier_hash: None,
-            credential_fingerprint_hash: Some("credential_hash".to_string()),
-            billing_identity_evidence: Some("credential_fingerprint".to_string()),
-            billing_identity_confidence: ottto_protocol::AgentStatusConfidence::High,
-            status: SourceVerificationStatus::Verified,
-            verified: true,
-            records_seen: 1,
-            last_record_id: Some("record_1".to_string()),
-            last_received_at: Some("2026-05-11T10:00:00Z".to_string()),
-            smoke_after: Some("2026-05-11T09:59:00Z".to_string()),
-            command_found: true,
-            command_succeeded: true,
-            exit_status: Some(0),
-            duration_ms: 12,
-            diagnostic: None,
-            error_code: None,
-            local_session_observed: Some(true),
-            message: StableMessage {
-                code: "verified".to_string(),
-                text: "ok".to_string(),
-            },
-            check: None,
-        },
-        SourceRouteVerificationResult {
-            provider: Some("google-vertex".to_string()),
-            model: Some("gemini-2.5-flash-lite".to_string()),
-            model_provider: Some("google".to_string()),
-            billing_provider: Some("google".to_string()),
-            billing_channel: Some("google_vertex".to_string()),
-            auth_mode: Some("service_account".to_string()),
-            gateway_provider: None,
-            subscription_product: None,
-            source_category: Some("google_cloud_vertex".to_string()),
-            account_identifier_hash: None,
-            organization_identifier_hash: None,
-            credential_fingerprint_hash: None,
-            billing_identity_evidence: None,
-            billing_identity_confidence: ottto_protocol::AgentStatusConfidence::Unknown,
-            status: SourceVerificationStatus::NoFreshTelemetry,
-            verified: false,
-            records_seen: 0,
-            last_record_id: None,
-            last_received_at: None,
-            smoke_after: Some("2026-05-11T10:01:00Z".to_string()),
-            command_found: true,
-            command_succeeded: true,
-            exit_status: Some(0),
-            duration_ms: 10,
-            diagnostic: None,
-            error_code: Some("no_fresh_telemetry".to_string()),
-            local_session_observed: Some(false),
-            message: StableMessage {
-                code: "no_fresh_telemetry".to_string(),
-                text: "missing".to_string(),
-            },
-            check: None,
-        },
-    ];
-
-    let result = pi_route_aggregate_result(route_results);
-
-    assert_eq!(result.status, SourceVerificationStatus::Warning);
-    assert!(result.verified);
-    assert_eq!(result.records_seen, 1);
-    assert_eq!(result.message.code, "pi_route_warnings");
-}
-
-#[test]
-fn verification_check_states_what_each_completed_check_established() {
-    fn checked(mut result: SourceVerificationResult) -> SourceVerificationResult {
-        attach_verification_check(&mut result);
-        result
-    }
-    let check = |method, scope| Some(SourceVerificationCheck { method, scope });
-    use SourceVerificationMethod::{ConfigurationCheck, LivePrompt, Mixed, PassiveRecentUsage};
-    use SourceVerificationScope::{
-        Configuration, LocalEvidence, NotEstablished, Partial, UsageReceived,
-    };
-
-    // Codex: configuration only. The legacy fields stay unchanged.
-    let codex = checked(codex_local_import_verification(empty_source_config(
-        &SourceKind::Codex,
-    )));
-    assert_eq!(codex.check, check(Some(ConfigurationCheck), Configuration));
-    assert_eq!(codex.status, SourceVerificationStatus::Warning);
-    assert!(!codex.verified);
-    let mut drifted = empty_source_config(&SourceKind::Codex);
-    drifted
-        .drift
-        .push(config_drift("otel", "managed", "missing"));
-    let codex_drift = checked(codex_local_import_verification(drifted));
-    assert_eq!(
-        codex_drift.check,
-        check(Some(ConfigurationCheck), NotEstablished)
-    );
-
-    // Claude: only fresh usage after the prompt establishes anything;
-    // warnings (not installed, quiet window) do not.
-    let claude = |status: SourceVerificationStatus, verified: bool, code: &str| {
-        checked(verification_result(
-            SourceKind::ClaudeCode,
-            status,
-            verified,
-            u64::from(verified),
-            None,
-            None,
-            None,
-            code,
-            "text",
-        ))
-    };
-    assert_eq!(
-        claude(SourceVerificationStatus::Verified, true, "verified").check,
-        check(Some(LivePrompt), UsageReceived)
-    );
-    for (status, code) in [
-        (
-            SourceVerificationStatus::Warning,
-            CLAUDE_LOGIN_REFRESH_PENDING_CODE,
-        ),
-        (
-            SourceVerificationStatus::Warning,
-            crate::agent_status::CLAUDE_OTTTO_SIGNED_IN,
-        ),
-        (SourceVerificationStatus::Warning, SOURCE_NOT_INSTALLED_CODE),
-        (
-            SourceVerificationStatus::NoFreshTelemetry,
-            "no_fresh_telemetry",
-        ),
-    ] {
-        assert_eq!(
-            claude(status, false, code).check,
-            check(Some(LivePrompt), NotEstablished)
-        );
-    }
-
-    // Pi: per-route method and scope; partial keeps the legacy verified bit.
-    let smoke = SmokeResult {
-        command_found: true,
-        succeeded: true,
-        exit_status: Some(0),
-        duration_ms: 1,
-        message: "ok".to_string(),
-        diagnostic: None,
-        error_code: None,
-        local_session_observed: Some(false),
-    };
-    let live_verified = pi_route_result_from_verification(
-        &live_pi_route(),
-        &smoke,
-        SetupRunVerificationResponse {
-            verified: true,
-            records_seen: 1,
-            last_record_id: Some("record_1".to_string()),
-            last_received_at: Some("2026-10-19T10:00:00Z".to_string()),
-            smoke_after: "2026-10-19T09:59:00Z".to_string(),
-            error_code: None,
-            clear_condition: None,
-        },
-    );
-    let passive = |status, verified, code: Option<&str>| {
-        pi_route_passive_result(
-            &subscription_oauth_route(),
-            status,
-            verified,
-            0,
-            None,
-            None,
-            Some("2026-10-19T04:00:00Z".to_string()),
-            code.map(str::to_string),
-            "text".to_string(),
-            Some(true),
-        )
-    };
-    let reauth = passive(
-        SourceVerificationStatus::Warning,
-        false,
-        Some(PI_OAUTH_REAUTH_CODE),
-    );
-    let local_only = passive(
-        SourceVerificationStatus::Warning,
-        true,
-        Some(PI_LOCAL_ONLY_CODE),
-    );
-
-    let partial = checked(pi_route_aggregate_result(vec![
-        live_verified.clone(),
-        reauth.clone(),
-    ]));
-    assert_eq!(partial.status, SourceVerificationStatus::Warning);
-    assert!(partial.verified);
-    assert_eq!(partial.message.code, "pi_route_warnings");
-    assert_eq!(partial.check, check(Some(Mixed), Partial));
-    assert_eq!(
-        partial.route_results[0].check,
-        check(Some(LivePrompt), UsageReceived)
-    );
-    assert_eq!(
-        partial.route_results[1].check,
-        check(Some(PassiveRecentUsage), NotEstablished)
-    );
-
-    let local = checked(pi_route_aggregate_result(vec![local_only]));
-    assert_eq!(local.message.code, PI_LOCAL_ONLY_CODE);
-    assert_eq!(local.check, check(Some(PassiveRecentUsage), LocalEvidence));
-
-    let reauth_only = checked(pi_route_aggregate_result(vec![reauth]));
-    assert_eq!(
-        reauth_only.check,
-        check(Some(PassiveRecentUsage), NotEstablished)
-    );
-    let live_only = checked(pi_route_aggregate_result(vec![live_verified]));
-    assert_eq!(live_only.check, check(Some(LivePrompt), UsageReceived));
-
-    // Pi stopped before any route ran: the kind is not determined.
-    let unrouted = checked(verification_result(
-        SourceKind::Pi,
-        SourceVerificationStatus::ReconnectRequired,
-        false,
-        0,
-        None,
-        None,
-        None,
-        "reconnect_required",
-        "text",
-    ));
-    assert_eq!(unrouted.check, check(None, NotEstablished));
-}
-
-/// Inside the quiet window the Verify smoke does not start Claude Code
-/// and returns a typed, non-blocking warning; outside it, it runs.
-#[test]
-#[serial]
-fn claude_smoke_waits_inside_the_quiet_window() {
-    use crate::provider_calls::CallKind;
-    let fake = crate::claude_spawn_gate::test_support::FakeClaudeEnv::new("smoke");
-    let account = fake.default_account("smoke-account-uuid");
-    fake.default_login_expires_in(time::Duration::minutes(10));
-    let smoke = run_claude_smoke_prompt();
-    assert!(!smoke.succeeded);
-    assert_eq!(
-        smoke.error_code.as_deref(),
-        Some(CLAUDE_LOGIN_REFRESH_PENDING_CODE)
-    );
-    assert!(fake.spawns().is_empty(), "Claude Code was not started");
-    let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &smoke, None);
-    assert_eq!(result.status, SourceVerificationStatus::Warning);
-
-    assert!(crate::provider_calls::test_lines(CallKind::ClaudeSmokePrompt, &account).is_empty());
-
-    fake.default_login_expires_in(time::Duration::hours(2));
-    let smoke = run_claude_smoke_prompt();
-    assert!(smoke.succeeded, "{}", smoke.message);
-    assert_eq!(fake.spawns().len(), 1);
-    // Only the run that started is a provider call: a prompt sent to
-    // Anthropic, from a person's Verify unless a caller says otherwise.
-    let lines = crate::provider_calls::test_lines(CallKind::ClaudeSmokePrompt, &account);
-    assert_eq!(lines.len(), 1);
-    assert_eq!(
-        (
-            lines[0].provider.as_str(),
-            lines[0].trigger.as_str(),
-            lines[0].result.as_str(),
-            lines[0].basis.as_str(),
-            lines[0].requests_at_least
-        ),
-        ("anthropic", "other", "ok", "subprocess_lower_bound", 1)
-    );
-    assert!(!crate::provider_calls::test_raw_log().contains("fixture-access"));
-}
-
-/// Only Claude Code has a live prompt check: any other source gets an explicit
-/// result and no command runs.
-#[test]
-fn verification_smoke_runs_no_prompt_for_codex_or_pi() {
-    let daemon = daemon().with_account(connected_account());
-    for source in [SourceKind::Codex, SourceKind::Pi] {
-        let smoke = run_verification_smoke_prompt(&daemon, &source).unwrap();
-        assert!(!smoke.succeeded);
-        assert_eq!(smoke.duration_ms, 0);
-        assert_eq!(smoke.error_code.as_deref(), Some(NO_LIVE_CHECK_CODE));
-    }
-}
-
-/// A Pi route whose provider is neither OpenAI nor Anthropic is still a real
-/// model request: one line with provider `unknown`.
-#[cfg(unix)]
-#[test]
-#[serial]
-fn pi_route_smoke_with_other_provider_is_one_unknown_provider_line() {
-    use crate::provider_calls::CallKind;
-    use std::os::unix::fs::PermissionsExt;
-    let root = control_test_root("pi-route-smoke-unknown");
-    let bin = root.join("bin");
-    create_control_test_dir(&bin);
-    let pi = bin.join("pi");
-    fs::write(&pi, "#!/bin/sh\necho ok\n").expect("fake pi");
-    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).expect("executable");
-    let _home = EnvVarGuard::set_path("HOME", &root);
-    let _pi_dir = EnvVarGuard::set_path("PI_CODING_AGENT_DIR", &root.join("pi-agent"));
-    let _search = EnvVarGuard::set_path("OTTTO_COMMAND_SEARCH_PATH", &bin);
-    let _support = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &root.join("support"));
-    let mut route = live_pi_route();
-    route.classification.model_provider = Some("zai".to_string());
-
-    let smoke = run_pi_route_smoke_prompt(&route);
-    assert!(smoke.succeeded, "{}", smoke.message);
-
-    let lines = crate::provider_calls::test_lines(CallKind::PiSmokePrompt, "unknown");
-    assert_eq!(
-        lines
-            .iter()
-            .map(|line| (
-                line.provider.as_str(),
-                line.basis.as_str(),
-                line.requests_at_least
-            ))
-            .collect::<Vec<_>>(),
-        [("unknown", "subprocess_lower_bound", 1)]
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn command_diagnostics_are_redacted_before_display() {
-    let diagnostic = redact_command_diagnostic(
-        "Token sk-secret123 is expired at /Users/example/.aws/sso/cache/file.json account_id=org_123 raw_prompt=show private repo",
-    )
-    .expect("diagnostic");
-
-    assert!(diagnostic.contains("[REDACTED]"));
-    assert!(diagnostic.contains("[path]"));
-    assert!(diagnostic.contains("[account_id]"));
-    assert!(diagnostic.contains("[prompt]"));
-    assert!(!diagnostic.contains("/Users/example"));
-    assert!(!diagnostic.contains("org_123"));
-    assert!(!diagnostic.contains("sk-secret123"));
-    assert!(!diagnostic.contains("show private repo"));
-
-    let login =
-        redact_command_diagnostic("Token is expired. Run /login.").expect("login diagnostic");
-    assert!(login.contains("/login"));
-    assert!(command_diagnostic_requires_claude_reauth(Some(&login)));
-}
-
-#[test]
 fn codex_config_rejects_legacy_direct_ottto_endpoint() {
     let body = r#"
 [otel]
@@ -12186,15 +10967,30 @@ fn setup_pause_filters_probes_and_cancels_claimed_actions_for_all_sources() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        for i in 0..11 {
+        let actions = [
+            ("claude_code", "install_source", "source_paused"),
+            ("codex", "install_source", "source_paused"),
+            ("pi", "install_source", "source_paused"),
+            ("claude_code", "verify_source", "setup_test_removed"),
+            ("codex", "verify_source", "source_paused"),
+            ("pi", "verify_source", "setup_test_removed"),
+        ];
+        for i in 0..actions.len() * 3 + 2 {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_complete_http_request(&mut stream);
-            if request.contains("/complete") {
-                assert!(request.contains("cancelled") && request.contains("source_paused"));
+            let action = actions.get(i / 3);
+            if i % 3 == 2 {
+                assert!(request.contains("/complete"));
+                let reason = action.unwrap().2;
+                let body: serde_json::Value =
+                    serde_json::from_str(http_request_body(&request)).unwrap();
+                assert_eq!(
+                    body,
+                    json!({"status":"cancelled", "message":reason, "result":{"reason":reason}})
+                );
             }
-            let source = ["claude_code", "codex", "pi"].get(i / 3).copied();
             let body = json!({
-                "action": source.map(|source| json!({"id":"action", "action_type":"verify_source", "source":source})),
+                "action": action.map(|(source,kind,_)| json!({"id":"action", "action_type":kind, "source":source})),
                 "run": {"id":"run", "status":"completed", "machine_id":null},
                 "sources":[], "next_action":null, "next_question":null,
             });
@@ -12213,7 +11009,7 @@ fn setup_pause_filters_probes_and_cancels_claimed_actions_for_all_sources() {
     };
     let results =
         process_setup_actions(&daemon(), &base, &mut credentials, &test_machine()).unwrap();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 6);
     assert!(results.iter().all(|action| action.status == "cancelled"));
     server.join().unwrap();
     fs::remove_dir_all(support.join("snapshots")).unwrap();
@@ -12338,30 +11134,15 @@ fn codex_source_off_setup_and_manual_verification_do_not_probe_provider_or_backe
     assert_eq!(result.message.code, "codex_local_import");
     assert!(!result.verified);
     assert_eq!(result.records_seen, 0);
-    assert!(!verification_result_should_refresh_agent_status(&result));
-    let mut credentials = SetupRunCredentials {
-        connection,
-        setup_run_token: "test".into(),
-    };
-    let action = SetupRunActionApiResponse {
-        id: "test".into(),
-        action_type: "verify_source".into(),
-        source: Some("codex".into()),
-    };
-    let (status, _, payload, verification) = run_verify_source_action(
-        &daemon,
-        "http://127.0.0.1:1",
-        &mut credentials,
-        &action,
-        SourceKind::Codex,
-    )
-    .unwrap();
+    let (status, _, payload, verification) = run_verify_source_action(&daemon).unwrap();
     assert_eq!(status, "succeeded");
-    assert_eq!(payload["verified"], false);
-    assert_eq!(payload["records_seen"], 0);
-    assert_eq!(payload["live_telemetry_required"], false);
-    assert!(payload["smoke_after"].is_null());
-    assert!(payload.get("check").is_none());
+    assert_eq!(
+        payload,
+        json!({
+            "status":"warning","verified":false,"records_seen":0,"message_code":"codex_local_import",
+            "local_import_ready":true,"live_telemetry_required":false
+        })
+    );
     // The setup completion says configuration only, never usage or an account.
     assert_eq!(
         verification.and_then(|result| result.check),
@@ -12370,15 +11151,8 @@ fn codex_source_off_setup_and_manual_verification_do_not_probe_provider_or_backe
             scope: SourceVerificationScope::Configuration,
         })
     );
-    let disconnected = self::daemon().with_connection(Some(credentials.connection.clone()));
-    let (status, _, payload, verification) = run_verify_source_action(
-        &disconnected,
-        "http://127.0.0.1:1",
-        &mut credentials,
-        &action,
-        SourceKind::Codex,
-    )
-    .unwrap();
+    let disconnected = self::daemon().with_connection(Some(connection));
+    let (status, _, payload, verification) = run_verify_source_action(&disconnected).unwrap();
     assert_eq!(status, "failed");
     assert_eq!(payload["local_import_ready"], false);
     assert_eq!(payload["error_code"], "account_not_connected");
@@ -12390,14 +11164,7 @@ fn codex_source_off_setup_and_manual_verification_do_not_probe_provider_or_backe
     );
     {
         let _disabled = EnvVarGuard::set_str("OTTTO_PATCH_CODEX_DISABLED", "1");
-        let (status, _, payload, _) = run_verify_source_action(
-            &daemon,
-            "http://127.0.0.1:1",
-            &mut credentials,
-            &action,
-            SourceKind::Codex,
-        )
-        .unwrap();
+        let (status, _, payload, _) = run_verify_source_action(&daemon).unwrap();
         assert_eq!(status, "failed");
         assert_eq!(payload["local_import_ready"], false);
         assert_eq!(payload["error_code"], "patch_disabled");
@@ -12828,16 +11595,16 @@ mod tracking_confirmation_tests {
                 plan.status = status;
                 plan.dry_run = true;
                 daemon.arm_tracking_confirmation(&source, &plan).unwrap();
-                assert!(daemon.tracking_episode(&source).is_none());
+                assert!(daemon.read_tracking_episode(&source).unwrap().is_none());
                 plan.dry_run = false;
                 daemon.arm_tracking_confirmation(&source, &plan).unwrap();
-                assert!(daemon.tracking_episode(&source).is_some());
+                assert!(daemon.read_tracking_episode(&source).unwrap().is_some());
                 daemon.clear_tracking_confirmation(&source).unwrap();
             }
             for status in [RepairPlanStatus::Failed, RepairPlanStatus::Blocked] {
                 plan.status = status;
                 daemon.arm_tracking_confirmation(&source, &plan).unwrap();
-                assert!(daemon.tracking_episode(&source).is_none());
+                assert!(daemon.read_tracking_episode(&source).unwrap().is_none());
             }
         }
         plan.status = RepairPlanStatus::Proposed;
@@ -12846,17 +11613,26 @@ mod tracking_confirmation_tests {
         daemon
             .arm_tracking_confirmation(&SourceKind::Pi, &plan)
             .unwrap();
-        assert!(daemon.tracking_episode(&SourceKind::Pi).is_none());
+        assert!(daemon
+            .read_tracking_episode(&SourceKind::Pi)
+            .unwrap()
+            .is_none());
         FileDeviceStore::default().reset().unwrap();
         daemon
             .arm_tracking_confirmation(&SourceKind::Codex, &plan)
             .unwrap();
-        assert!(daemon.tracking_episode(&SourceKind::Codex).is_none());
+        assert!(daemon
+            .read_tracking_episode(&SourceKind::Codex)
+            .unwrap()
+            .is_none());
         fs::write(ottto_core::default_device_path(), b"{").unwrap();
         daemon
             .arm_tracking_confirmation(&SourceKind::Codex, &plan)
             .expect("observation cannot fail a completed Repair");
-        assert!(daemon.tracking_episode(&SourceKind::Codex).is_none());
+        assert!(daemon
+            .read_tracking_episode(&SourceKind::Codex)
+            .unwrap()
+            .is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -13040,384 +11816,6 @@ fn pi_install_source_registers_device_without_config_patch() {
     );
 }
 
-#[test]
-fn smoke_command_failure_maps_to_failed_verification_result() {
-    let smoke = SmokeResult {
-        command_found: true,
-        succeeded: false,
-        exit_status: Some(1),
-        duration_ms: 12,
-        message: "Pi smoke session failed before verification could complete.".to_string(),
-        diagnostic: Some("Token is expired.".to_string()),
-        error_code: Some("smoke_command_failed".to_string()),
-        local_session_observed: Some(false),
-    };
-
-    let result = smoke_failure_verification_result(
-        SourceKind::Pi,
-        &smoke,
-        Some("2026-05-06T12:00:00Z".to_string()),
-    );
-
-    assert_eq!(result.status, SourceVerificationStatus::Failed);
-    assert!(!result.verified);
-    assert_eq!(result.message.code, "smoke_command_failed");
-    assert_eq!(result.records_seen, 0);
-}
-
-#[test]
-fn claude_expired_oauth_maps_to_source_reconnect_required() {
-    assert!(command_diagnostic_requires_claude_reauth(Some(
-        "Failed to authenticate: OAuth session expired and could not be refreshed"
-    )));
-    assert!(command_diagnostic_requires_claude_reauth(Some(
-        "Token is expired. Run /login to sign in again."
-    )));
-    assert!(!command_diagnostic_requires_claude_reauth(Some(
-        "Unable to fetch usage credits due to network error"
-    )));
-
-    let mut smoke = SmokeResult {
-        command_found: true,
-        succeeded: false,
-        exit_status: Some(1),
-        duration_ms: 12,
-        message: "The Claude Code test run failed before Ottto could check it.".to_string(),
-        diagnostic: Some(
-            "Failed to authenticate: OAuth session expired and could not be refreshed".to_string(),
-        ),
-        error_code: Some("smoke_command_failed".to_string()),
-        local_session_observed: None,
-    };
-    classify_source_smoke_failure(&SourceKind::ClaudeCode, &mut smoke);
-
-    let result = smoke_failure_verification_result(
-        SourceKind::ClaudeCode,
-        &smoke,
-        Some("2026-09-14T12:00:00Z".to_string()),
-    );
-
-    assert_eq!(result.status, SourceVerificationStatus::ReconnectRequired);
-    assert!(!result.verified);
-    assert_eq!(result.message.code, CLAUDE_OAUTH_REAUTH_REQUIRED_CODE);
-    assert_eq!(result.message.text, CLAUDE_SIGN_IN_AGAIN_MESSAGE);
-}
-
-#[test]
-#[serial]
-fn claude_signed_out_smoke_requires_provider_sign_in() {
-    let _lock = lock_backend_test_env();
-    let root = control_test_root("claude-ottto-connected-smoke");
-    let fake_claude = fake_binary_path(&root, "claude");
-    fs::write(
-        &fake_claude,
-        "#!/bin/sh\n: > \"$HOME/spawned\"\necho 'Not logged in · Please run /login' >&2\nexit 1\n",
-    )
-    .unwrap();
-    let fake_security = fake_binary_path(&root, "security");
-    fs::write(&fake_security, "#!/bin/sh\nexit 44\n").unwrap();
-    for path in [&fake_claude, &fake_security] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let _home = EnvVarGuard::set_path("HOME", &root);
-    let _support = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &root);
-    let _search = EnvVarGuard::set_path("OTTTO_COMMAND_SEARCH_PATH", fake_claude.parent().unwrap());
-    for diagnostic in [
-        "Not logged in · Please run /login",
-        "not signed in",
-        "NOT SIGNED IN. Please run /login",
-        "Not logged in\nPlease run /login",
-    ] {
-        let mut smoke = SmokeResult {
-            command_found: true,
-            succeeded: false,
-            exit_status: Some(1),
-            duration_ms: 12,
-            message: "Claude Code smoke session failed.".into(),
-            diagnostic: Some(diagnostic.into()),
-            error_code: Some("smoke_command_failed".into()),
-            local_session_observed: None,
-        };
-        classify_source_smoke_failure(&SourceKind::ClaudeCode, &mut smoke);
-        let result = smoke_failure_verification_result(SourceKind::ClaudeCode, &smoke, None);
-        assert_eq!(
-            result.status,
-            SourceVerificationStatus::ReconnectRequired,
-            "{diagnostic}"
-        );
-        assert_eq!(result.message.code, CLAUDE_OAUTH_REAUTH_REQUIRED_CODE);
-        assert_eq!(result.message.text, CLAUDE_NOT_SIGNED_IN_MESSAGE);
-        let daemon = daemon().with_account(connected_account());
-        daemon.record_verification_result(&result).unwrap();
-        let status = daemon.status("token").unwrap();
-        let health = status
-            .sources
-            .iter()
-            .find(|health| health.source == SourceKind::ClaudeCode)
-            .unwrap();
-        assert_eq!(
-            health.recommended_actions[0].action,
-            RepairActionKind::ReauthProvider
-        );
-        assert_eq!(health.state, ottto_protocol::SourceState::Failed);
-    }
-    let daemon = daemon().with_account(connected_account());
-    let snapshot: AgentStatusSnapshot = serde_json::from_value(json!({
-        "source": "claude_code", "status": "available", "collection_method": "command_probe",
-        "captured_at": "2026-11-13T00:00:00Z", "expires_at": "2026-11-13T00:15:00Z",
-        "account": {"login_state": "signed_out", "confidence": "low"},
-        "diagnostics": [{"code": crate::agent_status::CLAUDE_OTTTO_SIGNED_IN,
-            "severity": "info", "message": "1 Claude account signed in through Ottto"}]
-    }))
-    .unwrap();
-    let mut initial = verification_result(
-        SourceKind::ClaudeCode,
-        SourceVerificationStatus::Failed,
-        false,
-        0,
-        None,
-        None,
-        None,
-        "smoke_command_failed",
-        "old failed check",
-    );
-    for (code, clears) in [
-        ("smoke_command_failed", false),
-        (CLAUDE_OAUTH_REAUTH_REQUIRED_CODE, true),
-    ] {
-        initial.message.code = code.into();
-        daemon.record_verification_result(&initial).unwrap();
-        daemon.record_agent_status_health(snapshot.clone()).unwrap();
-        let status = daemon.status("token").unwrap();
-        assert_eq!(
-            status.sources[0].state,
-            if clears {
-                ottto_protocol::SourceState::NeedsConfirmation
-            } else {
-                ottto_protocol::SourceState::Failed
-            }
-        );
-        if clears {
-            let canonical = status.canonical_health.unwrap();
-            assert_ne!(
-                canonical.overall.next_action.as_deref(),
-                Some("finish_source_setup")
-            );
-        }
-    }
-    assert!(!root.join("spawned").exists());
-    let smoke = run_verification_smoke_prompt(&daemon, &SourceKind::ClaudeCode).unwrap();
-    assert_eq!(smoke.duration_ms, 0);
-    assert_eq!(smoke.exit_status, None);
-    assert!(!root.join("spawned").exists());
-    initial = smoke_failure_verification_result(SourceKind::ClaudeCode, &smoke, None);
-    attach_verification_check(&mut initial);
-    assert_eq!(initial.status, SourceVerificationStatus::Warning);
-    assert!(!initial.verified);
-    assert_eq!(
-        initial.message.code,
-        crate::agent_status::CLAUDE_OTTTO_SIGNED_IN
-    );
-    assert_eq!(
-        initial.check.as_ref().unwrap().scope,
-        SourceVerificationScope::NotEstablished
-    );
-    daemon.record_verification_result(&initial).unwrap();
-    let status = daemon.status("token").unwrap();
-    let health = &status.sources[0];
-    assert_eq!(health.state, ottto_protocol::SourceState::NeedsConfirmation);
-    assert_eq!(health.grade, ottto_protocol::HealthGrade::Warning);
-    assert_eq!(health.problems.len(), 1);
-    assert_eq!(
-        health.problems[0].code,
-        ottto_protocol::StableProblemCode::AgentCliUnavailable
-    );
-    assert!(health.recommended_actions.is_empty());
-    let canonical_health = status.canonical_health.unwrap();
-    assert_ne!(
-        canonical_health.overall.severity,
-        ottto_protocol::LocalHealthSeverity::Blocking
-    );
-    assert_ne!(
-        canonical_health.overall.next_action.as_deref(),
-        Some("finish_source_setup")
-    );
-    let canonical = &canonical_health.sources[0];
-    assert_eq!(
-        canonical.state,
-        ottto_protocol::LocalHealthSourceState::PendingSetup
-    );
-    assert!(canonical.next_action.is_none());
-    for (has_slot, login) in [(false, "signed_out"), (true, "unsupported")] {
-        let mut saved = serde_json::to_value(&snapshot).unwrap();
-        saved["account"]["login_state"] = json!(login);
-        if !has_slot {
-            saved["diagnostics"] = json!([]);
-        }
-        daemon.state().unwrap().sources[0].agent_status =
-            Some(serde_json::from_value(saved).unwrap());
-        let smoke = run_verification_smoke_prompt(&daemon, &SourceKind::ClaudeCode).unwrap();
-        assert!(root.join("spawned").exists());
-        assert_eq!(
-            smoke.error_code.as_deref(),
-            Some(CLAUDE_OAUTH_REAUTH_REQUIRED_CODE)
-        );
-        fs::remove_file(root.join("spawned")).unwrap();
-    }
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn smoke_sign_in_classifier_preserves_other_failures_and_success() {
-    for (source, succeeded, diagnostic, code) in [
-        (
-            SourceKind::ClaudeCode,
-            false,
-            "Network connection failed",
-            "smoke_command_failed",
-        ),
-        (
-            SourceKind::ClaudeCode,
-            false,
-            "You've hit your usage limit",
-            SMOKE_USAGE_LIMIT_ERROR_CODE,
-        ),
-        (
-            SourceKind::ClaudeCode,
-            false,
-            "Help: run /login to manage your account",
-            "smoke_command_failed",
-        ),
-        (
-            SourceKind::ClaudeCode,
-            true,
-            "stdout: Not logged in · Please run /login",
-            "smoke_command_failed",
-        ),
-        (
-            SourceKind::Codex,
-            false,
-            "Not logged in · Please run /login",
-            "smoke_command_failed",
-        ),
-        (
-            SourceKind::Pi,
-            false,
-            "Not signed in",
-            "smoke_command_failed",
-        ),
-    ] {
-        let mut smoke = SmokeResult {
-            command_found: true,
-            succeeded,
-            exit_status: Some(if succeeded { 0 } else { 1 }),
-            duration_ms: 12,
-            message: "Original smoke result".into(),
-            diagnostic: Some(diagnostic.into()),
-            error_code: Some(code.into()),
-            local_session_observed: None,
-        };
-        classify_source_smoke_failure(&source, &mut smoke);
-        assert_eq!(
-            smoke.error_code.as_deref(),
-            Some(code),
-            "{source:?}: {diagnostic}"
-        );
-        assert_eq!(smoke.message, "Original smoke result");
-    }
-}
-
-#[test]
-fn usage_limited_smoke_failure_maps_to_warning_verification_result() {
-    let smoke = SmokeResult {
-        command_found: true,
-        succeeded: false,
-        exit_status: None,
-        duration_ms: 45_000,
-        message: usage_limited_smoke_message("Codex"),
-        diagnostic: Some(
-            "ERROR: You've hit your usage limit. Visit settings to purchase more credits."
-                .to_string(),
-        ),
-        error_code: Some(SMOKE_USAGE_LIMIT_ERROR_CODE.to_string()),
-        local_session_observed: None,
-    };
-
-    assert!(command_diagnostic_is_usage_limited(
-        smoke.diagnostic.as_deref()
-    ));
-    assert!(command_diagnostic_is_usage_limited(Some(&format!(
-        "{} ERROR: You've hit your usage limit. Visit settings to purchase more credits.",
-        "OpenAI Codex startup noise ".repeat(80)
-    ))));
-    assert!(command_diagnostic_is_usage_limited(Some(
-        "Claude Code smoke session failed: You've hit your weekly limit · resets 8am (Asia/Jerusalem)"
-    )));
-    // Anthropic org spend-cap wording (2026): quota exhaustion, not setup
-    // breakage — it must classify as usage-limited so it never renders as
-    // a blocking Critical failure in the companion app.
-    assert!(command_diagnostic_is_usage_limited(Some(
-        "You've hit your org's monthly spend limit · run [path] to raise it, or visit claude.ai/admin-settings/usage"
-    )));
-    assert!(command_diagnostic_is_usage_limited(Some(
-        "Your credit balance is too low to access the Anthropic API."
-    )));
-    assert!(command_diagnostic_is_usage_limited(Some(
-        "You're out of extra usage credits."
-    )));
-    assert!(!command_diagnostic_is_usage_limited(Some(
-        "Token is expired. Run /login to sign in again."
-    )));
-    // Mentioning balances/credits/limits in a transient fetch or auth
-    // error is NOT quota exhaustion and must stay a real failure.
-    assert!(!command_diagnostic_is_usage_limited(Some(
-        "Failed to fetch credit balance: authentication expired"
-    )));
-    assert!(!command_diagnostic_is_usage_limited(Some(
-        "Unable to read usage credits due to network error"
-    )));
-    assert!(!command_diagnostic_is_usage_limited(Some(
-        "Unable to fetch spend limit: authentication expired"
-    )));
-
-    let result = smoke_failure_verification_result(
-        SourceKind::Codex,
-        &smoke,
-        Some("2026-05-06T12:00:00Z".to_string()),
-    );
-
-    assert_eq!(result.status, SourceVerificationStatus::Warning);
-    assert!(!result.verified);
-    assert_eq!(result.message.code, SMOKE_USAGE_LIMIT_ERROR_CODE);
-    assert_eq!(
-        result.message.text,
-        "Codex is signed in, but its usage limit is reached. Wait for quota to reset or update usage, then retry Verify."
-    );
-}
-
-#[test]
-fn expired_setup_run_token_maps_to_reconnect_required_verification() {
-    let error = LocalApiError::Backend(BackendErrorDetails {
-        kind: BackendErrorKind::Rejected,
-        endpoint: "/api/v1/setup-runs/[id]/local-client/verification".to_string(),
-        status: Some(401),
-        body_excerpt: Some("Setup run companion token expired".to_string()),
-        reason_code: None,
-    });
-
-    let result = verification_result_for_backend_error(
-        SourceKind::Codex,
-        Some("2026-05-08T20:00:00Z".to_string()),
-        &error,
-    );
-
-    assert_eq!(result.status, SourceVerificationStatus::ReconnectRequired);
-    assert!(!result.verified);
-    assert_eq!(result.message.code, "setup_run_token_expired");
-}
-
-/// [behaviour] Pi Repair keeps its ordinary plan: the token-authorized CLI
-/// press names the provider re-auth, and a companion dry run only proposes.
 #[test]
 #[serial]
 fn pi_repair_names_provider_reauth_and_a_companion_dry_run_proposes() {
@@ -14972,27 +13370,16 @@ fn setup_action_refreshes_token_across_queue_and_verification() {
     let support_root = root.join("support");
     let secret_root = telemetry_key_store_root("setup-action-token-refresh-secret");
     fs::create_dir_all(&secret_root).expect("secret root");
-    let fake_claude = fake_binary_path(&root, "claude");
-    fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").expect("write fake claude smoke");
-    #[cfg(unix)]
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))
-        .expect("mark fake claude executable");
+    fs::create_dir_all(root.join(".codex")).unwrap();
     let _home_guard = EnvVarGuard::set_path("HOME", &root);
     let _support_guard = EnvVarGuard::set_path("OTTTO_LOCAL_PLATFORM_SUPPORT_DIR", &support_root);
     let _secret_guard = EnvVarGuard::set_path(OTTTO_SECRET_FALLBACK_DIR_ENV, &secret_root);
-    let _path_guard = EnvVarGuard::set_os(
-        "OTTTO_COMMAND_SEARCH_PATH",
-        fake_claude
-            .parent()
-            .expect("fake binary parent")
-            .as_os_str()
-            .to_os_string(),
-    );
+    let _path_guard = EnvVarGuard::set_path("OTTTO_COMMAND_SEARCH_PATH", &root.join("bin"));
     FileDeviceStore::default()
         .save(&LocalDeviceBinding {
             device_id: "device_test".to_string(),
             machine_id: Some("machine_test".to_string()),
-            sources: vec!["claude_code".to_string()],
+            sources: vec!["codex".to_string()],
         })
         .expect("persist relay device binding");
     KeychainSecretStore::new(OTTTO_RELAY_DEVICE_SECRET_ACCOUNT)
@@ -15020,7 +13407,7 @@ fn setup_action_refreshes_token_across_queue_and_verification() {
     let response = setup_action(
         &daemon,
         &RequestAuthorization::Token("token".to_string()),
-        SourceKind::ClaudeCode,
+        SourceKind::Codex,
         "verify_source".to_string(),
         Some(api_base_url.clone()),
     )
@@ -15040,7 +13427,7 @@ fn setup_action_refreshes_token_across_queue_and_verification() {
         response
             .pointer("/actions/0/source")
             .and_then(serde_json::Value::as_str),
-        Some("claude_code")
+        Some("codex")
     );
     assert_eq!(
         response
@@ -15056,11 +13443,11 @@ fn setup_action_refreshes_token_across_queue_and_verification() {
     );
     assert_eq!(
         response.pointer("/actions/0/action_id"),
-        Some(&json!("action_verify_claude"))
+        Some(&json!("action_verify_codex"))
     );
     assert_eq!(
         response.pointer("/actions/0/verification/check"),
-        Some(&json!({"method": "live_prompt", "scope": "usage_received"}))
+        Some(&json!({"method": "configuration_check", "scope": "configuration"}))
     );
     let body_guard = completed_body.lock().expect("completed body lock");
     let body = body_guard.as_ref().expect("complete body observed");
@@ -15070,10 +13457,12 @@ fn setup_action_refreshes_token_across_queue_and_verification() {
     );
     let result = body.get("result").expect("completion result");
     assert_eq!(
-        result.get("verified").and_then(serde_json::Value::as_bool),
-        Some(true)
+        result,
+        &json!({
+            "status":"warning","verified":false,"records_seen":0,"message_code":"codex_local_import",
+            "local_import_ready":true,"live_telemetry_required":false
+        })
     );
-    assert!(result.get("check").is_none());
     assert_eq!(
         KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
             .load()
@@ -15081,33 +13470,6 @@ fn setup_action_refreshes_token_across_queue_and_verification() {
         "otsr_fresh_complete"
     );
     let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn setup_verification_request_honors_custom_timeout() {
-    let api_base_url =
-        delayed_setup_verification_server("setup_slow_verification", Duration::from_millis(250));
-    let connection = LocalConnectionBinding {
-        setup_run_id: "setup_slow_verification".to_string(),
-        setup_run_token_expires_at: "2026-05-05T10:30:00Z".to_string(),
-        machine_id: Some("machine_test".to_string()),
-        claim_code: None,
-        api_base_url: api_base_url.clone(),
-    };
-
-    let started = Instant::now();
-    let result = get_setup_run_verification_with_base_timeout(
-        &api_base_url,
-        &connection,
-        "token_test",
-        &SourceKind::Pi,
-        "2026-05-05T10:00:00Z",
-        None,
-        Duration::from_millis(50),
-    );
-
-    assert!(matches!(result, Err(LocalApiError::TimedOut(_))));
-    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
@@ -15330,7 +13692,6 @@ fn setup_verify_action_token_refresh_server(
         let mut heartbeat_calls = 0_u8;
         let mut next_action_calls = 0_u8;
         let mut event_calls = 0_u8;
-        let mut marker_calls = 0_u8;
         let mut refresh_calls = 0_u8;
         let mut complete_calls = 0_u8;
         for _ in 0..20 {
@@ -15351,7 +13712,7 @@ fn setup_verify_action_token_refresh_server(
                         &mut stream,
                         200,
                         "OK",
-                        r#"{"id":"action_verify_claude","action_type":"verify_source","source":"claude_code"}"#,
+                        r#"{"id":"action_verify_codex","action_type":"verify_source","source":"codex"}"#,
                     );
                 } else {
                     write_json_response(
@@ -15387,7 +13748,7 @@ fn setup_verify_action_token_refresh_server(
                     continue;
                 }
                 let body = if next_action_calls == 0 {
-                    r#"{"action":{"id":"action_verify_claude","action_type":"verify_source","source":"claude_code"}}"#
+                    r#"{"action":{"id":"action_verify_codex","action_type":"verify_source","source":"codex"}}"#
                 } else {
                     r#"{"action":null}"#
                 };
@@ -15396,7 +13757,7 @@ fn setup_verify_action_token_refresh_server(
                 if next_action_calls > 1 {
                     break;
                 }
-            } else if request.contains("/actions/action_verify_claude/events") {
+            } else if request.contains("/actions/action_verify_codex/events") {
                 if event_calls == 0 {
                     event_calls += 1;
                     write_json_response(
@@ -15418,55 +13779,11 @@ fn setup_verify_action_token_refresh_server(
                         r#"{"detail":"event used stale setup token"}"#,
                     );
                 }
-            } else if request.contains("/local-client/verification-marker") {
-                if marker_calls == 0 {
-                    marker_calls += 1;
-                    write_json_response(
-                        &mut stream,
-                        401,
-                        "Unauthorized",
-                        r#"{"detail":"Setup run companion token expired"}"#,
-                    );
-                } else if request.contains("X-Ottto-Setup-Run-Token: otsr_fresh_verify") {
-                    marker_calls += 1;
-                    write_json_response(
-                        &mut stream,
-                        200,
-                        "OK",
-                        r#"{"source":"claude_code","marker_id":"marker_test","received_at":"2026-06-11T18:00:00Z","last_record_id":"verification_marker:1"}"#,
-                    );
-                } else {
-                    write_json_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        r#"{"detail":"marker used stale setup token"}"#,
-                    );
-                }
-            } else if request.contains("/local-client/verification") {
-                if request.contains("X-Ottto-Setup-Run-Token: otsr_fresh_verify")
-                    && marker_calls > 1
-                {
-                    write_json_response(
-                        &mut stream,
-                        200,
-                        "OK",
-                        r#"{"verified":true,"records_seen":1,"last_record_id":"rec_test","last_received_at":"2026-06-11T18:00:00Z","smoke_after":"2026-06-11T17:59:00Z"}"#,
-                    );
-                } else {
-                    write_json_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        r#"{"detail":"verification used stale setup token"}"#,
-                    );
-                }
             } else if request.contains("/local-client/refresh") {
                 let token = match refresh_calls {
                     0 => "otsr_fresh_queue",
                     1 => "otsr_fresh_poll",
                     2 => "otsr_fresh_event",
-                    3 => "otsr_fresh_verify",
                     _ => "otsr_fresh_complete",
                 };
                 refresh_calls += 1;
@@ -15474,7 +13791,7 @@ fn setup_verify_action_token_refresh_server(
                     r#"{{"setup_run_token":"{token}","expires_at":"2026-06-11T18:30:00Z"}}"#
                 );
                 write_json_response(&mut stream, 200, "OK", &body);
-            } else if request.contains("/actions/action_verify_claude/complete") {
+            } else if request.contains("/actions/action_verify_codex/complete") {
                 if complete_calls == 0 {
                     complete_calls += 1;
                     write_json_response(
@@ -15492,7 +13809,7 @@ fn setup_verify_action_token_refresh_server(
                         &mut stream,
                         200,
                         "OK",
-                        r#"{"run":{"id":"setup_token_refresh","status":"complete","machine_id":"machine_test"},"sources":[{"source":"claude_code","detected":true,"readiness_percent":100,"state":"verified","missing_fields":[]}],"next_action":null,"next_question":null}"#,
+                        r#"{"run":{"id":"setup_token_refresh","status":"complete","machine_id":"machine_test"},"sources":[{"source":"codex","detected":true,"readiness_percent":100,"state":"verified","missing_fields":[]}],"next_action":null,"next_question":null}"#,
                     );
                 } else {
                     write_json_response(
@@ -15517,22 +13834,6 @@ fn setup_verify_action_token_refresh_server(
 
 fn setup_run_cancelled_scan_server() -> String {
     setup_run_terminal_scan_server("setup_cancelled", "Setup run cancelled")
-}
-
-fn delayed_setup_verification_server(setup_run_id: &'static str, delay: Duration) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind setup backend");
-    let address = listener.local_addr().expect("local address");
-    thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept setup verification");
-        let request = read_complete_http_request(&mut stream);
-        assert!(request.contains(&format!(
-            "/api/v1/setup-runs/{setup_run_id}/local-client/verification"
-        )));
-        thread::sleep(delay);
-        let body = r#"{"verified":false,"records_seen":0,"last_record_id":null,"last_received_at":null,"smoke_after":"2026-05-05T10:00:00Z"}"#;
-        write_json_response(&mut stream, 200, "OK", body);
-    });
-    format!("http://{address}")
 }
 
 fn setup_run_terminal_scan_server(setup_run_id: &'static str, detail: &'static str) -> String {
