@@ -1734,7 +1734,11 @@ impl Pin {
     }
 }
 
-/// Files needing work, compressed files, and the hashed keys of plain files.
+// Only recent archives can start without a checkpoint.
+const ARCHIVE_DAYS: i64 = 30;
+
+/// Files needing work, compressed files a pass may open, and the hashed keys
+/// of plain files.
 type Walked = (
     BTreeMap<String, Vec<Found>>,
     BTreeMap<String, Found>,
@@ -1784,6 +1788,11 @@ fn walk(
     let stored_keys = stored_keys_by_copy_key(index);
     let mut found: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     let mut archived = BTreeMap::new();
+    // Archives no pass opens keep only their hashed key, not their path. Of the
+    // archives under one key the last visited stands, whatever its age.
+    let mut old = BTreeSet::new();
+    let oldest = aggregate::date_of(today - ARCHIVE_DAYS as i32)
+        .map(|day| day.midnight().assume_utc().unix_timestamp());
     let mut seen = BTreeSet::new();
     // An ordinary pass offers a file this counter never read, so a lost wake
     // or a restart leaves no gap. An older index keeps the forward-only rule.
@@ -1800,11 +1809,18 @@ fn walk(
         }
         let key = transcript_copy_key(&path);
         let key = stored_keys.get(&key).cloned().unwrap_or(key);
+        let hash = super::aggregate::stable_hash(key.as_bytes());
         if compressed {
-            archived.insert(key, Found::new(path.with_extension("jsonl.zst"), &metadata));
+            if oldest.is_some_and(|day| stamp(&metadata).0 < day) && !index.files.contains_key(&key)
+            {
+                archived.remove(&key);
+                old.insert(hash);
+            } else {
+                old.remove(&hash);
+                archived.insert(key, Found::new(path.with_extension("jsonl.zst"), &metadata));
+            }
             return;
         }
-        let hash = super::aggregate::stable_hash(key.as_bytes());
         if !seen.insert(hash) {
             stats.duplicates += 1;
         }
@@ -1867,6 +1883,11 @@ fn walk(
     };
     for root in roots {
         visit(root, &mut callback);
+    }
+    let old = old.difference(&seen).count();
+    if old > 0 {
+        stats.archived_unpinned += old as u64;
+        stats.count("compressed_not_opened", old);
     }
     (found, archived, seen)
 }
