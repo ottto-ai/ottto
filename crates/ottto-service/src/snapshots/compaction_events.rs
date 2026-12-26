@@ -357,8 +357,8 @@ pub(in crate::snapshots) struct ClaudeIdLessNeighbours {
 /// The newest `MAX_COMPACTION_TIMESTAMPS` distinct `at` values seen so far,
 /// sorted by the string order of `bounded_compaction_timestamps`, each with
 /// the first entry in input order that carried it. Equal to collecting every
-/// entry, stable-sorting by `at`, deduplicating and keeping the newest 64,
-/// but length and capacity never pass 64: once full, the cutoff (the oldest
+/// entry, stable-sorting by `at`, deduplicating and keeping the newest,
+/// but length and capacity never pass that limit: once full, the cutoff (the oldest
 /// kept `at`) only rises, so a rejected or evicted `at` can never come back
 /// and a kept one has been kept since its first entry. The 5a Codex sizes use
 /// the same rule.
@@ -459,7 +459,7 @@ crate::durable_tail_codec::durable_struct!(CodexCompactionSizes {
 
 impl CodexCompactionSizes {
     /// Keep the first marker at each timestamp. Once a timestamp falls below
-    /// the newest-64 cutoff it can never return: that cutoff only increases.
+    /// the cutoff of the newest kept ones it can never return: that cutoff only increases.
     pub(in crate::snapshots) fn note_marker(
         &mut self,
         at: &str,
@@ -501,7 +501,7 @@ impl CodexCompactionSizes {
 
     /// Every retained marker still waiting takes the next counted non-zero
     /// request. Timestamp order need not be parse order, so check every entry
-    /// (at most 64), only when a marker has been admitted since the last fill.
+    /// (at most `MAX_COMPACTION_TIMESTAMPS`), only when a marker has been admitted since the last fill.
     pub(in crate::snapshots) fn note_counted_request(&mut self, context_tokens: u64) {
         if !self.pending_after {
             return;
@@ -613,7 +613,7 @@ mod tests {
     }
 
     /// Collect every candidate, stable-sort by `at`, dedup and keep the newest
-    /// 64. Scan the counted requests directly for each event's latest time.
+    /// ones. Scan the counted requests directly for each event's latest time.
     fn round_two_claude_compaction_events<'a>(
         owned_observations: &[ClaudeCompactionObservation],
         own_requests: impl Iterator<Item = &'a ClaudeTranscriptUsageOccurrence>,
@@ -791,7 +791,7 @@ mod tests {
             .zip(occurrences.values().skip(1))
             .any(|(left, right)| left.sequence > right.sequence));
 
-        // The streaming selection never holds more than 64 entries.
+        // The streaming selection never passes the limit.
         let paired = paired_claude_legacy_compactions(&observations);
         let mut selection = NewestDistinctAt::default();
         for (index, observation) in observations.iter().enumerate() {

@@ -911,12 +911,26 @@ fn long_scan_keeps_activity_seen_after_scan_start_and_advances_watermark() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// [behaviour] A saved row may hold more compactions than the list shows. It is
-/// read, and carried by a quiet scan, with the newest 64 of both lists.
+/// [behaviour] A session or a saved row may hold more compactions than the list
+/// shows. Built, read, and carried by a quiet scan, a row has the newest 64.
 #[test]
-fn a_saved_row_with_256_compactions_shows_its_newest_64() {
+fn a_row_with_256_compactions_shows_its_newest_64() {
     let dir = temp_dir("longer-compactions");
-    let snapshot = test_snapshot("s1", "2026-07-19T10:04:00Z");
+    let mut snapshot = test_snapshot("s1", "2026-07-19T10:04:00Z");
+    snapshot.compaction_timestamps = (0..256)
+        .map(|n| format!("2026-07-19T0{}:{:02}:00Z", n / 60, n % 60))
+        .collect();
+    snapshot.compaction_events = snapshot
+        .compaction_timestamps
+        .iter()
+        .map(|at| crate::snapshots::SnapshotCompactionEvent {
+            at: at.clone(),
+            before: Some(100),
+            after: Some(50),
+            request_index: None,
+            trigger: None,
+        })
+        .collect();
     let scan = |snapshots: &[SnapshotItem]| {
         reconcile_active_sessions(
             &dir,
@@ -929,13 +943,11 @@ fn a_saved_row_with_256_compactions_shows_its_newest_64() {
         )
         .expect("reconciliation")
     };
-    scan(std::slice::from_ref(&snapshot));
+    let built = scan(std::slice::from_ref(&snapshot));
     let path = active_session_cache_path(&dir, SnapshotSource::Codex);
     let mut cache = read_cache(&path);
     let row = &mut cache.reconciliation.as_mut().expect("a list").sessions[0];
-    row.compaction_timestamps = (0..256)
-        .map(|n| format!("2026-07-19T0{}:{:02}:00Z", n / 60, n % 60))
-        .collect();
+    row.compaction_timestamps = snapshot.compaction_timestamps.clone();
     row.compaction_events = row
         .compaction_timestamps
         .iter()
@@ -951,7 +963,7 @@ fn a_saved_row_with_256_compactions_shows_its_newest_64() {
     write_cache(&path, &cache).expect("save the longer row");
 
     let shown = read_active_session_reconciliation(&dir, SnapshotSource::Codex).expect("a list");
-    for list in [shown, scan(&[])] {
+    for list in [built, shown, scan(&[])] {
         assert_eq!(list.sessions[0].compaction_timestamps, times);
         assert_eq!(list.sessions[0].compaction_events, events);
     }

@@ -356,6 +356,16 @@ duration. These fields survive Tail reads. Two genuine boundaries with identical
 values count once. Untimed boundaries count separately. Pairing, event positions
 and cache observations still use every marker.
 
+**Compaction lists.** A session item carries the newest 256 compactions with their sizes, for Claude
+Code and Codex, and `compaction_count` counts all of them. The saved Codex state holds the same 256
+sizes. A state saved by a version before this limit holds the newest 64 sizes: that session's older
+compactions go out with their time and no sizes, which means unknown, never zero. The local Sessions
+list shows the newest 64.
+
+Rollback floor for a saved Codex state with more than 64 sizes: 0.1.319. Don't downgrade below
+0.1.319: an earlier version does not send such a session, and its scan fails at the session's next
+compaction, which can stop the sync of other sessions too.
+
 **Cache pause counts.** For an owned Claude Code transcript file, the session item carries an
 optional `cache_pause_counts` list (`snapshots/usage/cache_pause_counts.rs`). It is computed each
 time the item is built, from the requests the cache detector already reads, less those the money
