@@ -961,7 +961,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
 fn arrival(w: &mut Window, part: Part, item: &Value, content: &Value) {
     let origin = &item["origin"];
     match origin["kind"].as_str() {
-        Some("peer") => w.arrived(WakeReason::OtherSession),
+        Some(kinds::CLAUDE_FROM_SESSION) => w.arrived(WakeReason::OtherSession),
         Some("task-notification") if origin["producer"] == "session-task" => {
             let text = kinds::message_texts(content).next();
             if part == Part::BackgroundReports && text.is_some_and(command_notice) {
