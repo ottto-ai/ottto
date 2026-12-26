@@ -75,6 +75,8 @@ pub(super) struct LineStats {
 /// read, so a file removed before then has none. No list keeps an absolute
 /// path.
 pub(super) enum Names<'a> {
+    /// The shared scope keeps tokens without file names.
+    Withheld,
     Resolve {
         /// One per scan, shared by every scope.
         cache: &'a mut GitRootCache,
@@ -89,6 +91,7 @@ impl Names<'_> {
     /// `GitRootCache::full_path`.
     fn full_path<'a>(&self, raw: &'a str) -> Option<Cow<'a, str>> {
         match self {
+            Names::Withheld => None,
             Names::Resolve { cache, .. } => cache.full_path(raw),
             #[cfg(test)]
             Names::Raw => Some(raw.into()),
@@ -97,6 +100,7 @@ impl Names<'_> {
 
     fn name(&mut self, raw: &str) -> Option<String> {
         match self {
+            Names::Withheld => None,
             Names::Resolve {
                 cache,
                 repository_hash,
@@ -113,6 +117,7 @@ impl Names<'_> {
     /// server takes; anything else has no name.
     pub(super) fn repository_path(&mut self, raw: &str) -> Option<Box<str>> {
         let path = match self {
+            Names::Withheld => return None,
             Names::Resolve {
                 cache,
                 repository_hash,
