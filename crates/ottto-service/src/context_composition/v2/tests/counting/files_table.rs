@@ -156,6 +156,16 @@ fn the_own_repository_keeps_its_paths_inside_an_agent_folder() {
         assert!(name.0 == place, "{file}");
         assert_eq!(name.1.as_deref(), path, "{file}");
     }
+    // Four paths looked up in a repository, two of them also for being there.
+    assert_eq!(cache.checked(), 6);
+    let mut names = Names::Resolve {
+        cache: &mut cache,
+        repository_hash: Some(&hash),
+    };
+    for file in ["outside/inner/src/a.rs", "outside/inner/src/gone.rs"] {
+        names.file_name(root.join(file).to_str().unwrap(), true);
+    }
+    assert_eq!(cache.checked(), 6, "a path is asked once a scan");
 }
 
 fn claude(root: &Path, calls: &[(&str, Value)]) -> Vec<FileRow> {

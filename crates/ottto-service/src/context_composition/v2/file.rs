@@ -162,7 +162,10 @@ impl Names<'_> {
         } else if folder.is_none() && temporary(path) {
             Some(FilePlace::Temporary)
         } else {
-            let there = path.symlink_metadata().is_ok();
+            let there = match self {
+                Self::Resolve { cache, .. } => cache.is_present(&full),
+                _ => false,
+            };
             if !there {
                 count(Limit::Gone);
             }

@@ -1596,8 +1596,8 @@ pub(super) struct SourceStats {
     /// reported written for them.
     pub(super) upload_payload_bytes: u64,
     pub(super) upload_rows_written: u64,
-    /// File paths looked up on disk for their repository (a path met again
-    /// is not, while the cache holds it).
+    /// File paths looked up on disk: for their repository, and outside it for
+    /// being there (a path met again is not, while the cache holds it).
     pub(super) name_paths_checked: u64,
     /// Lookups of a file's checkout not made because the scan was at its
     /// limit of checkouts (such a file keeps at most its bare name, for good).

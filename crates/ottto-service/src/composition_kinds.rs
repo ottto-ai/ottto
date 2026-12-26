@@ -754,6 +754,8 @@ pub(crate) struct GitRootCache {
     /// Files already checked, by the path as logged: the hash of
     /// the repository and the path in it, when that path is plain.
     plain_paths: std::collections::HashMap<String, Option<(String, String)>>,
+    /// Whether something is at a full path outside the repository.
+    present: std::collections::HashMap<String, bool>,
 }
 
 /// Largest `.git` or `commondir` file read.
@@ -820,6 +822,7 @@ impl GitRootCache {
             checked: 0,
             repository_hash,
             plain_paths: Default::default(),
+            present: Default::default(),
         }
     }
 
@@ -884,6 +887,21 @@ impl GitRootCache {
         }
         let (repository, relative) = self.plain_paths.get(raw)?.as_ref()?;
         (repository == hash).then(|| relative.clone())
+    }
+
+    /// Whether something is at this full path. The disk is asked once a scan,
+    /// however often the file is read.
+    pub(crate) fn is_present(&mut self, full: &str) -> bool {
+        if let Some(present) = self.present.get(full) {
+            return *present;
+        }
+        if self.present.len() >= MAX_CACHED_FOLDERS {
+            self.present.clear();
+        }
+        self.checked += 1;
+        let present = Path::new(full).symlink_metadata().is_ok();
+        self.present.insert(full.to_string(), present);
+        present
     }
 }
 
