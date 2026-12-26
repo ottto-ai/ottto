@@ -465,6 +465,8 @@ impl OwnedSourceScan {
                 }
             }
             self.codex_join_prepared = true;
+            self.resource_probe
+                .heap_at(crate::local_resource_diagnostics::HeapPoint::CodexFilesPlanned);
             return true;
         }
         false
