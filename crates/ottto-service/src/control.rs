@@ -307,8 +307,6 @@ use managed_config::codex_managed_config_preview;
 use managed_config::codex_source_off_body;
 #[cfg(test)]
 use managed_config::config_backup_retention_limit;
-#[cfg(test)]
-use managed_config::config_drift;
 use managed_config::executable_exists;
 use managed_config::execute_write_config_repair;
 #[cfg(test)]

@@ -85,12 +85,12 @@ fn verify_repair_and_queued_checks_never_start_claude_or_pi() {
     fs::create_dir_all(&pi).unwrap();
     fs::write(
         pi.join("settings.json"),
-        r#"{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5"}"#,
+        r#"{"defaultProvider":"google","defaultModel":"gemini-2.5-pro"}"#,
     )
     .unwrap();
     fs::write(
         pi.join("auth.json"),
-        r#"{"anthropic":{"type":"api_key","key":"fixture"}}"#,
+        r#"{"google":{"type":"api_key","key":"fixture"}}"#,
     )
     .unwrap();
     for source in [SourceKind::ClaudeCode, SourceKind::Pi] {
@@ -142,6 +142,12 @@ fn verify_repair_and_queued_checks_never_start_claude_or_pi() {
     assert!(jobs
         .iter()
         .all(|job| job.status == "cancelled" && job.verification.is_none()));
+    fs::write(
+        pi.join("settings.json"),
+        r#"{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5"}"#,
+    )
+    .unwrap();
+    assert_ready(check(&daemon, SourceKind::Pi, false));
     assert!(!fake.root.join("claude-spawns.log").exists());
     assert!(!pi_log.exists());
     assert!(!pi.join("sessions").exists());
@@ -220,7 +226,10 @@ fn claude_sign_in_takes_priority_over_drift_unless_another_login_works() {
                 "scopes": ["user:inference"],
             }),
         ),
-        (serde_json::json!({"accessToken": "", "refreshToken": "", "expiresAt": 0}),),
+        (
+            "signed_out_by_cli",
+            serde_json::json!({"accessToken": "", "refreshToken": "", "expiresAt": 0}),
+        ),
     ];
     for (name, oauth) in cases {
         fake.write_default_login(oauth);
@@ -235,6 +244,17 @@ fn claude_sign_in_takes_priority_over_drift_unless_another_login_works() {
     }
     fake.default_login_expires_in(-time::Duration::hours(1));
     assert_ready(check(&daemon, SourceKind::ClaudeCode, true));
+    let login = crate::agent_status::read_claude_live_login_for_slot(
+        &ottto_core::ClaudeConfigDirSlot::Default,
+    );
+    let expiry = login.metadata.unwrap().access_expires_at.unwrap();
+    fs::write(fake.root.join("support/claude-login-refresh-state.json"), json!({"failed":{"default":{
+        "access_expires_at":expiry,"failed_at":"2026-05-05T10:00:00Z","outcome":"expiry_unchanged","retry_allowed":false
+    }}}).to_string()).unwrap();
+    assert_eq!(
+        check(&daemon, SourceKind::ClaudeCode, false).message.code,
+        CLAUDE_OAUTH_REAUTH_REQUIRED_CODE
+    );
     fake.write_default_login(json!({"accessToken":"","refreshToken":"","expiresAt":0}));
     {
         let _bedrock = EnvVarGuard::set_str("CLAUDE_CODE_USE_BEDROCK", "1");

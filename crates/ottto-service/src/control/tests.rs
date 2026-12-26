@@ -1668,12 +1668,6 @@ fn control_test_root(name: &str) -> PathBuf {
     root
 }
 
-fn open_pi_test_root(path: &Path) -> OpenPiSessionRoot {
-    open_pi_session_root_direct(path)
-        .expect("open Pi test root")
-        .expect("Pi test root exists")
-}
-
 fn test_pending_device_credential(
     preparation_id: &str,
     confirmation_authorized: bool,
@@ -11801,16 +11795,16 @@ mod tracking_confirmation_tests {
                 plan.status = status;
                 plan.dry_run = true;
                 daemon.arm_tracking_confirmation(&source, &plan).unwrap();
-                assert!(daemon.tracking_episode(&source).is_none());
+                assert!(daemon.read_tracking_episode(&source).unwrap().is_none());
                 plan.dry_run = false;
                 daemon.arm_tracking_confirmation(&source, &plan).unwrap();
-                assert!(daemon.tracking_episode(&source).is_some());
+                assert!(daemon.read_tracking_episode(&source).unwrap().is_some());
                 daemon.clear_tracking_confirmation(&source).unwrap();
             }
             for status in [RepairPlanStatus::Failed, RepairPlanStatus::Blocked] {
                 plan.status = status;
                 daemon.arm_tracking_confirmation(&source, &plan).unwrap();
-                assert!(daemon.tracking_episode(&source).is_none());
+                assert!(daemon.read_tracking_episode(&source).unwrap().is_none());
             }
         }
         plan.status = RepairPlanStatus::Proposed;
@@ -11819,17 +11813,26 @@ mod tracking_confirmation_tests {
         daemon
             .arm_tracking_confirmation(&SourceKind::Pi, &plan)
             .unwrap();
-        assert!(daemon.tracking_episode(&SourceKind::Pi).is_none());
+        assert!(daemon
+            .read_tracking_episode(&SourceKind::Pi)
+            .unwrap()
+            .is_none());
         FileDeviceStore::default().reset().unwrap();
         daemon
             .arm_tracking_confirmation(&SourceKind::Codex, &plan)
             .unwrap();
-        assert!(daemon.tracking_episode(&SourceKind::Codex).is_none());
+        assert!(daemon
+            .read_tracking_episode(&SourceKind::Codex)
+            .unwrap()
+            .is_none());
         fs::write(ottto_core::default_device_path(), b"{").unwrap();
         daemon
             .arm_tracking_confirmation(&SourceKind::Codex, &plan)
             .expect("observation cannot fail a completed Repair");
-        assert!(daemon.tracking_episode(&SourceKind::Codex).is_none());
+        assert!(daemon
+            .read_tracking_episode(&SourceKind::Codex)
+            .unwrap()
+            .is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }

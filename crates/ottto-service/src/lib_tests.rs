@@ -2301,6 +2301,26 @@ mod tests {
     }
 
     #[test]
+    fn saved_limits_are_distinct_from_credential_and_network_errors() {
+        for detail in [
+            "You've hit your usage limit. Visit settings to purchase more credits.",
+            "You've hit your weekly limit",
+            "Your credit balance is too low to access the Anthropic API.",
+            "You're out of extra usage credits.",
+        ] {
+            assert!(problem_detail_is_usage_limited(detail), "{detail}");
+        }
+        for detail in [
+            "Token is expired. Run /login to sign in again.",
+            "Failed to fetch credit balance: authentication expired",
+            "Unable to read usage credits due to network error",
+            "Unable to fetch spend limit: authentication expired",
+        ] {
+            assert!(!problem_detail_is_usage_limited(detail), "{detail}");
+        }
+    }
+
+    #[test]
     fn available_agent_status_clears_stale_spend_limit_failed_verification() {
         // Regression for the 2026-07 incident shape: a smoke failure carrying
         // Anthropic's "monthly spend limit" wording was recorded as a hard
