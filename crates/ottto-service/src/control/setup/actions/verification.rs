@@ -90,10 +90,16 @@ pub(in crate::control) fn verify_source(
         daemon.record_verification_result(&result)?;
     }
     if result.message.code == "setup_ready" {
-        result.last_received_at = crate::upload_receipts::last_accepted_upload(
-            &ottto_core::default_support_dir(),
-            result.source.clone(),
-        );
+        // The connected account's own uploads only, never an earlier account's.
+        result.last_received_at = crate::snapshot_client::load_snapshot_device_credentials()
+            .ok()
+            .and_then(|(device, secret)| {
+                crate::upload_receipts::last_accepted_upload(
+                    &ottto_core::default_support_dir(),
+                    &result.source,
+                    &crate::snapshot_sync::snapshot_upload_destination_namespace(&device, &secret),
+                )
+            });
     }
     let scope = match result.message.code.as_str() {
         "codex_local_import" | "setup_ready" => SourceVerificationScope::Configuration,
