@@ -431,20 +431,14 @@ const SKILL_MD: &str = "SKILL.md";
 
 /// Calls `on_name` with the immediate parent directory of every `…/<name>/SKILL.md`
 /// path token in `material` (any root: `.agents/skills`, plugin caches,
-/// `skills/.system`, synced buckets, relative paths). Returns false when a
+/// `skills/.system`, synced buckets, relative paths), and with each folder of
+/// `…/{<name>,<name>}/SKILL.md`. Returns false when a
 /// SKILL.md reference could not be named (`cat SKILL.md`, `skills/*/SKILL.md`,
 /// `"$D/SKILL.md"`). A delimiter scan, not a shell parser; no file is read.
 pub(in crate::snapshots) fn for_each_skill_md_reference(
     material: &str,
     mut on_name: impl FnMut(String),
 ) -> bool {
-    let is_delimiter = |ch: char| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | ',' | '`'
-            )
-    };
     let mut named_all = true;
     for (index, _) in material.match_indices(SKILL_MD) {
         let after = &material[index + SKILL_MD.len()..];
@@ -457,7 +451,7 @@ pub(in crate::snapshots) fn for_each_skill_md_reference(
         }
         let before = &material[..index];
         let Some(directory) = before.strip_suffix('/') else {
-            if before.chars().next_back().map_or(true, is_delimiter) {
+            if before.chars().next_back().map_or(true, is_path_delimiter) {
                 named_all = false; // bare SKILL.md: a reference to an unknown skill
             }
             continue; // MY_SKILL.md and similar are other files
@@ -467,15 +461,48 @@ pub(in crate::snapshots) fn for_each_skill_md_reference(
         let parent_start = directory
             .char_indices()
             .rev()
-            .find(|&(_, ch)| ch == '/' || is_delimiter(ch))
+            .find(|&(_, ch)| ch == '/' || is_path_delimiter(ch))
             .map_or(0, |(at, ch)| at + ch.len_utf8());
         let parent = &directory[parent_start..];
-        match bounded_activity_label(parent).filter(|name| name != "." && name != "..") {
-            Some(name) => on_name(name),
+        match listed_skills(directory).or_else(|| Some(vec![skill_folder(parent)?])) {
+            Some(names) => names.into_iter().for_each(&mut on_name),
             None => named_all = false,
         }
     }
     named_all
+}
+
+fn is_path_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | ',' | '`'
+        )
+}
+
+fn skill_folder(name: &str) -> Option<String> {
+    bounded_activity_label(name).filter(|name| name != "." && name != "..")
+}
+
+/// The folders of a `{one,two}` list that is a whole path segment at the end
+/// of `directory`. `None` unless every one is a plain name: a shell expands no
+/// list without a comma, and a prefix, a variable or a nested list is not read.
+fn listed_skills(directory: &str) -> Option<Vec<String>> {
+    let list = directory.strip_suffix('}')?;
+    let in_name = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':');
+    let (open, _) = list
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| ch != ',' && !in_name(ch))?;
+    let names = list[open..].strip_prefix('{')?;
+    let whole_segment = list[..open]
+        .chars()
+        .next_back()
+        .map_or(true, |ch| ch == '/' || (ch != ',' && is_path_delimiter(ch)));
+    if !whole_segment || !names.contains(',') {
+        return None;
+    }
+    names.split(',').map(skill_folder).collect()
 }
 
 pub(in crate::snapshots) fn bounded_activity_counts(
@@ -551,3 +578,6 @@ pub(in crate::snapshots) fn bounded_tool_usage_name(value: &str) -> Option<Strin
     }
     Some(value.chars().take(MAX_TOOL_USAGE_NAME_LENGTH).collect())
 }
+
+#[cfg(test)]
+mod tests;
