@@ -1614,6 +1614,7 @@ impl Gate {
                 caught_up && r.window.as_ref().is_none_or(|w| w.current_reply_settled());
             let latest = r.units.keys().next_back().copied();
             let today = self.day(&r.destination);
+            let floor = r.floor;
             r.units.retain(|&day, (revision, _)| {
                 let key = format!("{}/{}/{day}", r.destination, r.generation);
                 let confirmed = ack
@@ -1631,6 +1632,11 @@ impl Gate {
                 }
                 true
             });
+            if r.floor > floor
+                && let Some(w) = r.window.as_deref_mut()
+            {
+                w.restart_file_shares();
+            }
             r.starts.retain(r.window.as_deref(), &r.units);
         }
         unsent
@@ -2124,10 +2130,6 @@ impl SourceStats {
     pub(super) fn count(&mut self, key: &str, n: usize) {
         *self.windows.entry(key.to_owned()).or_default() += n;
     }
-}
-
-pub(super) fn file_limits() -> [usize; 5] {
-    file_costs::take_limits()
 }
 
 pub(super) fn save_receipts(ack: &UploadAck, file: &Path) -> io::Result<super::upload::AckWrite> {

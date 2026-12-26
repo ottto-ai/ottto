@@ -115,7 +115,6 @@ fn a_result_without_a_request_sends_its_day_again() {
             let result = ResultFiles {
                 weight: 10,
                 overhead: 0,
-                counted_overhead: 0,
                 files: vec![(
                     Name(None, Some("src/a.rs".into()), Some("rs".into())),
                     10,

@@ -479,19 +479,6 @@ impl DaySums {
         }
     }
 
-    fn add_file(&mut self, (path, kind, reads, tokens): &FileRow) {
-        let Some(rows) = &mut self.files else {
-            return;
-        };
-        let found = |row: &FileRow| row.0 == *path && row.1 == *kind;
-        let row = slot(rows, found, || (path.clone(), kind.clone(), 0, 0));
-        bump(&mut row.2, *reads);
-        bump(&mut row.3, *tokens);
-        if rows.len() > 2 * NAMED_FILES {
-            self.fold_files(NAMED_FILES, 0);
-        }
-    }
-
     /// Keeps the paths of the `named` files with the most tokens, each with at
     /// least `tokens`. The others count under their type.
     pub(crate) fn fold_files(&mut self, named: usize, tokens: u64) {
@@ -504,7 +491,10 @@ impl DaySums {
         let kept = |row: &&FileRow| row.0.is_some() && row.3 >= tokens;
         let kept = rows.iter().take(named).take_while(kept).count();
         for (_, kind, reads, tokens) in rows.split_off(kept) {
-            self.add_file(&(None, kind, reads, tokens));
+            let same = |row: &FileRow| row.0.is_none() && row.1 == kind;
+            let row = slot(rows, same, || (None, kind.clone(), 0, 0));
+            bump(&mut row.2, reads);
+            bump(&mut row.3, tokens);
         }
     }
 
@@ -1310,7 +1300,8 @@ impl Window {
             // lost a tool or the thinking inside its kept conversation. Only a
             // request smaller than the start cuts it, for the ones after too.
             let kept = read.max(self.start_length().unwrap_or(0));
-            self.credit_types(self.day);
+            self.marks
+                .credit(&mut self.out, &self.rows, self.day, &self.model);
             self.marks.keep(kept);
             self.order.keep_front(kept);
         }
@@ -1434,18 +1425,13 @@ impl Window {
         }
     }
 
-    fn place(&mut self, index: usize, tokens: u64, exact: bool, slots: &[usize]) {
+    fn place(&mut self, index: usize, tokens: u64, exact: bool, entered: Option<u64>) {
         if tokens == 0 {
             return;
         }
         if self.in_step {
             self.order.push(index, tokens);
-            let weight = slots
-                .iter()
-                .filter_map(|&slot| self.rows[index].weight(slot))
-                .fold(0, u64::saturating_add);
-            self.marks
-                .place(index, tokens, weight, slots.contains(&INCOMING));
+            self.marks.place(index, tokens, entered);
         }
         let row = &mut self.rows[index];
         bump(&mut row.n[PLACED], tokens);
@@ -1459,7 +1445,7 @@ impl Window {
 
     fn place_part(&mut self, part: &str, tokens: u64) {
         let index = self.index(Key::part(part));
-        self.place(index, tokens, true, &[]);
+        self.place(index, tokens, true, None);
     }
 
     fn growth(&mut self, growth: u64) {
@@ -1486,9 +1472,8 @@ impl Window {
         }
         let entered = |row: &Row| slots.iter().any(|&slot| row.split[slot].is_some());
         let one_row = self.rows.iter().filter(|row| entered(row)).count() == 1;
-        // One result alone needs no exact weight: its files share the whole row.
-        let several = slots.contains(&INCOMING) && self.items[INCOMING] > 1;
-        if !one_row || (several && self.marks.incoming()) {
+        let marked = !reply && self.in_step;
+        if !one_row || (marked && self.marks.need_weights(self.items[INCOMING] > 1)) {
             self.weigh_held(slots);
         }
         let items: u64 = slots.iter().map(|&slot| self.items[slot]).sum();
@@ -1508,14 +1493,15 @@ impl Window {
         let exact = one_row || whole;
         if weights.iter().all(|&weight| weight == 0) {
             match slots.iter().find_map(|&slot| self.first[slot]) {
-                Some(index) => self.place(index, total, exact, slots),
+                Some(index) => self.place(index, total, exact, marked.then_some(0)),
                 None if reply => self.place_part("reply_text", total),
                 None => self.head(UNPLACED, total),
             }
             return;
         }
         for (index, tokens) in split_tokens(total, &weights).into_iter().enumerate() {
-            self.place(index, tokens, exact, slots);
+            let entered = if items == 0 { 0 } else { weights[index] };
+            self.place(index, tokens, exact, marked.then_some(entered));
         }
     }
 

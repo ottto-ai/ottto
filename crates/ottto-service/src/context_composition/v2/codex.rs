@@ -486,11 +486,9 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 }
             });
             if let Some(w) = window {
-                let (hidden, whole, weight, within, frame) =
-                    inspect_output(payload.output, &items, chars);
+                let (hidden, whole, weight, within) = inspect_output(payload.output, &items, chars);
                 let lengths = kinds::codex_item_tokens(&inner, tokens);
-                let measured_parts = within.iter().any(|&n| n > 0);
-                let weights = if measured_parts {
+                let weights = if within.iter().any(|&n| n > 0) {
                     kinds::split_tokens(weight, &within)
                 } else if weight == tokens {
                     lengths.clone()
@@ -502,7 +500,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 let has_files = files.iter().any(|list| !list.is_empty());
                 let mut status = CallStatus::Unknown;
                 let parts = lengths.into_iter().zip(weights);
-                let total = weight;
                 for (i, ((item, part), (length, weight))) in
                     items.iter().zip(&inner).zip(parts).enumerate()
                 {
@@ -545,13 +542,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                     }
                     // Bind the original item before image producers move to the front.
                     if has_files {
-                        let overhead = if files[i].is_empty() {
-                            weight
-                        } else if measured_parts {
-                            weight.saturating_sub(within[i])
-                        } else {
-                            (weight * frame + total / 2) / total.max(1)
-                        };
+                        let overhead = if files[i].is_empty() { weight } else { 0 };
                         let row = results.entry(key.clone()).or_insert((0, 0, Vec::new()));
                         row.0 += weight;
                         row.1 += overhead;
@@ -589,7 +580,7 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 if items.is_empty() && has_files {
                     results.insert(
                         shares[0].0.clone(),
-                        (weight, frame, std::mem::take(&mut files[0])),
+                        (weight, 0, std::mem::take(&mut files[0])),
                     );
                 }
                 if let Some((size, overhead, _)) = results.get_mut(&shares[0].0) {
@@ -606,7 +597,6 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                         .map(|(weight, overhead, files)| ResultFiles {
                             weight,
                             overhead,
-                            counted_overhead: overhead,
                             files,
                         });
                     (key, len, w, w, files)
@@ -924,7 +914,7 @@ fn inspect_output(
     output: Raw,
     items: &[SavedItem],
     chars: usize,
-) -> (Option<u64>, bool, u64, Vec<u64>, u64) {
+) -> (Option<u64>, bool, u64, Vec<u64>) {
     let mut hidden = None;
     let mut scan_cut = |text: &str| {
         let head = &text[..text.floor_char_boundary(CUT_MARKER_WITHIN)];
@@ -1021,9 +1011,8 @@ fn inspect_output(
     } else {
         None
     };
-    let frame = if counted.is_some() { 10 } else { 0 };
     let (weight, within) = counted.unwrap_or_else(|| (tokens_for_chars(chars), Vec::new()));
-    (hidden, whole, weight, within, frame)
+    (hidden, whole, weight, within)
 }
 
 /// Match a complete output across a checkpoint without keeping its text.

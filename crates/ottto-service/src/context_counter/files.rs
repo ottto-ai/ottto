@@ -11,20 +11,46 @@ use std::mem::{size_of, take};
 const SAVED_ROWS: usize = 2000;
 const LIVE_BYTES: usize = 256 * 1024;
 
-thread_local! {
-    static LIMITS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+/// What a file lost its name or its table to, counted for the pass's log line.
+#[derive(Clone, Copy)]
+pub(crate) enum Limit {
+    Result,
+    SavedFold,
+    SavedByType,
+    Names,
+    Rows,
+    Space,
+    Legacy,
+    Omitted,
+    Gone,
 }
 
-fn count(index: usize) {
-    LIMITS.with(|counts| {
+const LIMIT_KEYS: [&str; 9] = [
+    "file_result_limit",
+    "file_saved_fold",
+    "file_saved_by_type",
+    "file_name_limit",
+    "file_row_limit",
+    "file_space_limit",
+    "file_legacy_fallback",
+    "file_table_omitted",
+    "file_gone",
+];
+
+thread_local! {
+    static COUNTED: Cell<[usize; 9]> = const { Cell::new([0; 9]) };
+}
+
+pub(crate) fn count(limit: Limit) {
+    COUNTED.with(|counts| {
         let mut values = counts.get();
-        values[index] += 1;
+        values[limit as usize] += 1;
         counts.set(values);
     });
 }
 
-pub(crate) fn take_limits() -> [usize; 3] {
-    LIMITS.with(Cell::take)
+pub(crate) fn take_limits() -> impl Iterator<Item = (&'static str, usize)> {
+    LIMIT_KEYS.into_iter().zip(COUNTED.with(Cell::take))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -171,7 +197,7 @@ impl Costs {
     }
 
     fn reduce(&mut self) {
-        count(1);
+        count(Limit::SavedFold);
         let mut names: Vec<_> = self
             .entries
             .iter()
@@ -194,7 +220,7 @@ impl Costs {
             }
         }
         if self.rows > SAVED_ROWS {
-            count(2);
+            count(Limit::SavedByType);
             self.mask();
         }
     }
@@ -305,7 +331,6 @@ impl DaySums {
 pub(crate) struct ResultFiles {
     pub(crate) weight: u64,
     pub(crate) overhead: u64,
-    pub(crate) counted_overhead: u64,
     pub(crate) files: Vec<(Name, u64, u64)>,
 }
 
@@ -335,7 +360,6 @@ pub(super) struct Waiting {
     before: u64,
     weight: u64,
     overhead: u64,
-    counted_overhead: u64,
     settled: u64,
 }
 
@@ -374,64 +398,62 @@ impl Marks {
         self.live.is_empty() && self.waiting.is_empty()
     }
 
+    fn share_bytes(&self) -> usize {
+        // Computed from the links themselves after a restore or a removal.
+        self.used.unwrap_or_else(|| {
+            let waiting = self.waiting.iter().map(|w| &w.shares);
+            let live = self.live.iter().map(|m| &m.shares);
+            waiting.chain(live).map(Shares::bytes).sum()
+        })
+    }
+
     pub(super) fn bytes(&self) -> usize {
-        // Computed from the links themselves, including after a restore.
         if self.empty() {
             return 0;
         }
-        let shares = self.used.unwrap_or_else(|| {
-            self.waiting.iter().map(|w| w.shares.bytes()).sum::<usize>()
-                + self.live.iter().map(|m| m.shares.bytes()).sum::<usize>()
-        });
-        self.reserved() + shares
-    }
-
-    fn reserved(&self) -> usize {
-        512 + self
-            .paying
-            .as_ref()
-            .and_then(|p| p.1.as_deref())
-            .map_or(0, str::len)
+        let model = self.paying.as_ref().and_then(|p| p.1.as_deref());
+        512 + model.map_or(0, str::len) + self.share_bytes()
     }
 
     pub(super) fn admit(&mut self, waiting: Vec<Waiting>) {
         if waiting.is_empty() {
             return;
         }
-        let added = waiting.iter().map(|w| w.shares.bytes()).sum::<usize>();
-        let used = self.bytes().saturating_sub(self.reserved());
-        if used + self.reserved() + added > LIVE_BYTES {
-            count(0);
+        let used = self.share_bytes() + waiting.iter().map(|w| w.shares.bytes()).sum::<usize>();
+        if 512 + used > LIVE_BYTES {
+            count(Limit::Result);
         } else {
-            self.used = Some(used + added);
+            self.used = Some(used);
             self.waiting.extend(waiting);
         }
     }
 
     pub(super) fn advance(&mut self, rows: &[Row], prior: u64) {
         // Idle settlement cleared the row weights but preserved their places.
-        let mut settled = BTreeMap::new();
-        for w in self.waiting.iter().filter(|w| w.settled != 0) {
-            let pair = settled.entry(w.shares.row).or_insert([0, 0]);
-            pair[usize::from(w.slot == WAITING)] = w.settled;
-        }
-        for w in &mut self.waiting {
-            let row = w.shares.row;
-            let [prior_weight, next_weight] = settled.get(&row).copied().unwrap_or_default();
-            if w.slot == WAITING {
-                w.slot = INCOMING;
-                if w.item > 0 {
-                    bump(&mut w.item, prior);
-                }
-                bump(&mut w.before, prior_weight);
-                bump(&mut w.before, rows[row].weight(INCOMING).unwrap_or(0));
+        let settled: BTreeMap<usize, u64> = self
+            .waiting
+            .iter()
+            .filter(|w| w.settled != 0)
+            .map(|w| (w.shares.row, w.settled))
+            .collect();
+        for w in self.waiting.iter_mut().filter(|w| w.slot == WAITING) {
+            w.slot = INCOMING;
+            if w.item > 0 {
+                bump(&mut w.item, prior);
             }
-            w.settled = prior_weight.saturating_add(next_weight);
+            w.settled = settled.get(&w.shares.row).copied().unwrap_or(0);
+            bump(&mut w.before, w.settled);
+            bump(&mut w.before, weight_in(rows, w.shares.row, INCOMING));
         }
     }
 
-    pub(super) fn incoming(&self) -> bool {
-        self.waiting.iter().any(|w| w.slot == INCOMING)
+    /// Whether files need the exact weights of a step that lands on one row.
+    /// One result without an image does not: its files share the whole row.
+    pub(super) fn need_weights(&self, several: bool) -> bool {
+        self.waiting
+            .iter()
+            .filter(|w| w.slot == INCOMING && !w.shares.names.is_empty())
+            .any(|w| several || w.overhead > 0)
     }
 
     pub(super) fn reweigh(&mut self, row: usize, slot: usize, item: u64, old: u64, new: u64) {
@@ -439,7 +461,6 @@ impl Marks {
             if w.shares.row == row && w.slot == slot {
                 if w.item == item {
                     w.weight = new;
-                    w.overhead = w.counted_overhead;
                 } else if w.item > item {
                     w.before = w.before.saturating_sub(old).saturating_add(new);
                 }
@@ -450,10 +471,31 @@ impl Marks {
     pub(super) fn settle(&mut self, rows: &[Row]) {
         // Both slots will enter the next growth, even if only one has names.
         self.advance(rows, 0);
+        for row in 0..rows.len() {
+            let weight =
+                weight_in(rows, row, INCOMING).saturating_add(weight_in(rows, row, WAITING));
+            if weight > 0 && !self.waiting.iter().any(|w| w.shares.row == row) {
+                // Without a name it still keeps its part of the row.
+                self.waiting.push(Waiting {
+                    shares: Shares {
+                        row,
+                        total: 0,
+                        names: Box::default(),
+                    },
+                    slot: INCOMING,
+                    item: 0,
+                    before: 0,
+                    weight: 0,
+                    overhead: 0,
+                    settled: 0,
+                });
+                self.used = None;
+            }
+        }
         for w in &mut self.waiting {
             w.item = 0;
             for slot in [INCOMING, WAITING] {
-                bump(&mut w.settled, rows[w.shares.row].weight(slot).unwrap_or(0));
+                bump(&mut w.settled, weight_in(rows, w.shares.row, slot));
             }
         }
     }
@@ -471,12 +513,11 @@ impl Marks {
         self.position = start;
     }
 
-    pub(super) fn place(&mut self, row: usize, tokens: u64, weight: u64, incoming: bool) {
+    /// `weight` is what entered the row since the last request, if anything did.
+    pub(super) fn place(&mut self, row: usize, tokens: u64, weight: Option<u64>) {
         let base = self.position;
         bump(&mut self.position, tokens);
-        if !incoming || self.waiting.is_empty() {
-            return;
-        }
+        let Some(weight) = weight else { return };
         let mut i = 0;
         while i < self.waiting.len() {
             let w = &self.waiting[i];
@@ -520,6 +561,14 @@ impl Marks {
         }
     }
 
+    /// The sums paid so far belong to a day that takes no more.
+    fn restart(&mut self) {
+        for mark in &mut self.live {
+            mark.paid = [0; 4];
+        }
+        self.paying = None;
+    }
+
     /// Move a cursor with the existing walk. No names are visited here.
     pub(super) fn walk(&mut self, day: Day, model: &Model) -> impl FnMut(usize, usize, u64) + '_ {
         if !self.live.is_empty()
@@ -528,21 +577,15 @@ impl Marks {
                 .as_ref()
                 .is_some_and(|(d, m)| *d == day && m == model)
         {
-            for mark in &mut self.live {
-                mark.paid = [0; 4];
-            }
-            self.paying = None;
-            if self.bytes() + model.as_deref().map_or(0, str::len) > LIVE_BYTES {
-                count(0);
-                self.live = Vec::new();
-                self.used = None;
-            } else {
-                self.paying = Some((day, model.clone()));
-            }
+            self.restart();
+            self.paying = Some((day, model.clone()));
         }
         let mut position = 0u64;
         let mut i = 0;
         move |row, kind, tokens| {
+            if i == self.live.len() {
+                return;
+            }
             let end = position.saturating_add(tokens);
             while let Some(mark) = self.live.get_mut(i) {
                 if mark.start >= end {
@@ -574,6 +617,9 @@ impl Marks {
             if total == 0 {
                 continue;
             }
+            let Some(row) = rows.get(mark.shares.row) else {
+                continue;
+            };
             for (name, w) in &mark.shares.names {
                 let mut counts = [0; 6];
                 for i in 0..4 {
@@ -583,15 +629,15 @@ impl Marks {
                     continue;
                 }
                 if let Some(costs) = day_sums(out, day).costs() {
-                    costs.add(
-                        name.clone(),
-                        parent(&rows[mark.shares.row].k, model),
-                        counts,
-                    );
+                    costs.add(name.clone(), parent(&row.k, model), counts);
                 }
             }
         }
     }
+}
+
+fn weight_in(rows: &[Row], row: usize, slot: usize) -> u64 {
+    rows.get(row).and_then(|r| r.weight(slot)).unwrap_or(0)
 }
 
 fn floor(tokens: u64, weight: u64, total: u64) -> u64 {
@@ -599,6 +645,11 @@ fn floor(tokens: u64, weight: u64, total: u64) -> u64 {
 }
 
 impl Window {
+    /// Its current day was sent and cleared: what it pays later counts apart.
+    pub(crate) fn restart_file_shares(&mut self) {
+        self.marks.restart();
+    }
+
     /// Reads belong to this day even if the result never enters the prompt.
     pub(super) fn bind_files(&mut self, row: usize, result: ResultFiles) -> Option<Waiting> {
         if self.requests == 0 {
@@ -627,22 +678,14 @@ impl Window {
             total,
             names: names.into_iter().collect(),
         };
-        let before = self.rows[row].weight(WAITING).unwrap_or(0);
-        let settled = self
-            .marks
-            .waiting
-            .iter()
-            .find(|w| w.shares.row == row && w.slot == WAITING)
-            .map_or(0, |w| w.settled);
         Some(Waiting {
             shares,
             slot: WAITING,
             item: self.items[WAITING],
-            before: before.saturating_add(settled),
+            before: weight_in(&self.rows, row, WAITING),
             weight: result.weight,
             overhead: result.overhead,
-            counted_overhead: result.counted_overhead,
-            settled,
+            settled: 0,
         })
     }
 }

@@ -14,7 +14,7 @@ use super::{claude, codex};
 use crate::composition_kinds::{
     self as kinds, Author, CallClass, CellShare, GitRootCache, Kind, LineCtx, Part, Request1,
 };
-use crate::context_counter::files::{Name, Place as FilePlace};
+use crate::context_counter::files::{count, Limit, Name, Place as FilePlace};
 use crate::context_counter::{Key, Window};
 use std::borrow::Cow;
 use std::fs::File;
@@ -134,7 +134,8 @@ impl Names<'_> {
     }
 
     /// A file of the scope's repository has its path, wherever the repository
-    /// lies. Another file goes by the group it is in, a missing one by neither.
+    /// lies. Another file goes by the group it is in. A missing one can only be
+    /// told from its folder: outside the agent and temporary ones it has none.
     pub(super) fn file_name(&mut self, raw: &str, labels: bool) -> Name {
         let mut name = Name(None, None, Some(file_type(Some(raw))));
         if !labels {
@@ -161,7 +162,11 @@ impl Names<'_> {
         } else if folder.is_none() && TEMPORARY.iter().any(|dir| path.starts_with(dir)) {
             Some(FilePlace::Temporary)
         } else {
-            path.symlink_metadata().ok().map(|_| FilePlace::Outside)
+            let there = path.symlink_metadata().is_ok();
+            if !there {
+                count(Limit::Gone);
+            }
+            there.then_some(FilePlace::Outside)
         };
         name
     }

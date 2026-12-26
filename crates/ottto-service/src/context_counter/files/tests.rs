@@ -20,7 +20,6 @@ fn result(w: &mut Window, names: &[&str], weight: u64, enabled: bool) {
     let result = enabled.then(|| ResultFiles {
         weight,
         overhead: 0,
-        counted_overhead: 0,
         files: names
             .iter()
             .map(|s| {
@@ -103,16 +102,19 @@ fn same_items(days: &[DaySums], reference: &[DaySums]) {
         assert_eq!(day.starts, plain.starts);
         assert_eq!(day.types, plain.types);
         assert_eq!(day.large, plain.large);
+        assert_eq!(day.tools, plain.tools);
+        assert_eq!(day.wake_ups, plain.wake_ups);
     }
 }
 
 #[test]
 fn running_floors_survive_passes_and_restart_on_real_payment_changes() {
     for (models, late, expected) in [
-        ("AA", false, vec![2]),
-        ("ABA", false, vec![0]),
-        ("AABBAA", false, vec![6]),
-        ("AAAA", true, vec![2, 2]),
+        ("AA", 9, vec![2]),
+        ("ABA", 9, vec![0]),
+        ("AABBAA", 9, vec![6]),
+        ("AAAA", 2, vec![2, 2]),
+        ("AA", 1, vec![0, 0]),
     ] {
         let run = |enabled, cuts| {
             let mut w = Window::default();
@@ -127,7 +129,7 @@ fn running_floors_survive_passes_and_restart_on_real_payment_changes() {
                     &mut w,
                     if *model == b'A' { "A" } else { "B" },
                     [1, 0, 0, 1],
-                    late && i >= 2,
+                    i >= late,
                 );
                 if cuts {
                     collect(&mut w, &mut days);
@@ -150,9 +152,51 @@ fn running_floors_survive_passes_and_restart_on_real_payment_changes() {
             once.iter().map(|d| paid(d)[3]).collect::<Vec<_>>(),
             expected
         );
-        if late {
+        if late < 9 {
             assert!(once[1].file_costs.as_ref().unwrap().reads().is_empty());
         }
+    }
+}
+
+#[test]
+fn a_cleared_day_starts_its_shares_again() {
+    for (cleared, expected) in [(false, 2), (true, 0)] {
+        let mut w = Window::default();
+        let mut days = Vec::new();
+        charge(&mut w, "A", [0, 0, 0, 1], false);
+        result(&mut w, &["a.rs", "b.rs"], 2, true);
+        charge(&mut w, "A", [1, 0, 0, 1], false);
+        collect(&mut w, &mut days);
+        if cleared {
+            w.restart_file_shares();
+        }
+        charge(&mut w, "A", [1, 0, 0, 1], false);
+        collect(&mut w, &mut days);
+        assert_eq!(paid(&days[0])[3], expected);
+    }
+}
+
+#[test]
+fn an_unnamed_result_keeps_its_part_of_the_row_through_idle() {
+    let run = |enabled, idle| {
+        let mut w = Window::default();
+        let mut days = Vec::new();
+        charge(&mut w, "A", [1, 0, 0, 0], false);
+        result(&mut w, &[""], 4, enabled);
+        w.reply_starts(Some(2), None);
+        if idle {
+            w.settle_idle();
+            collect(&mut w, &mut days);
+        }
+        result(&mut w, &["a.rs"], 4, enabled);
+        charge(&mut w, "A", [1, 0, 0, 8], false);
+        collect(&mut w, &mut days);
+        days
+    };
+    for idle in [false, true] {
+        let days = run(true, idle);
+        same_items(&days, &run(false, idle));
+        assert_eq!(paid(&days[0]), [0, 0, 0, 4], "idle: {idle}");
     }
 }
 
@@ -201,9 +245,9 @@ fn unnamed_weights_and_an_oversize_result_stay_in_the_row() {
         collect(&mut w, &mut days);
         days
     };
-    take_limits();
+    let _ = take_limits();
     let days = run(true);
-    assert_eq!(take_limits()[0], 1);
+    assert!(take_limits().any(|limit| limit == ("file_result_limit", 1)));
     same_items(&days, &run(false));
     assert_eq!(paid(&days[0]), [0, 0, 0, 2]);
     assert_eq!(

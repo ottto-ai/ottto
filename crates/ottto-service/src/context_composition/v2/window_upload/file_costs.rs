@@ -4,10 +4,9 @@ use super::{
     columns, Piece, Receipt, EXPANDED_BYTES, NAMED_FILES, NAMED_FILE_TOKENS, PIECE_BYTES,
     POST_BYTES,
 };
-use crate::context_counter::files::{weight, Costs, Counts, Name, Parent, Place};
+use crate::context_counter::files::{count, weight, Costs, Counts, Limit, Name, Parent, Place};
 use crate::context_counter::DaySums;
 use serde_json::{json, Value};
-use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
@@ -15,28 +14,10 @@ const SHARE: u128 = 80;
 const SENT_ROWS: usize = 1000;
 const FIELD: usize = ",\"file_reads\":".len();
 
-thread_local! {
-    static LIMITS: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
-}
-
-fn limit(index: usize) {
-    LIMITS.with(|cell| {
-        let mut values = cell.get();
-        values[index] += 1;
-        cell.set(values);
-    });
-}
-
-pub(super) fn take_limits() -> [usize; 5] {
-    LIMITS.with(Cell::take)
-}
-
-fn safe(name: &Name) -> bool {
-    name.1.as_deref().is_none_or(|path| {
-        checked_file_path(path)
-            .or_else(crate::composition_kinds::names::refused)
-            .is_some()
-    })
+fn sendable(path: &str) -> bool {
+    checked_file_path(path)
+        .or_else(crate::composition_kinds::names::refused)
+        .is_some()
 }
 
 impl Receipt {
@@ -45,30 +26,29 @@ impl Receipt {
         let named = !self.hides_names() && self.instruction_paths;
         let space = PIECE_BYTES.saturating_sub(piece.bytes() + piece.growth + FIELD);
         let expanded = EXPANDED_BYTES.saturating_sub(POST_BYTES + piece.expanded + FIELD);
-        if self.file_costs && named && !costs.by_type && day.sends_types() {
+        let wide = self.file_costs && named && !costs.by_type && day.sends_types();
+        if wide {
             if let Some(table) = cut(costs, repository, space, expanded, SHARE) {
                 piece.expanded += FIELD + columns::expanded(&table);
                 piece.envelope["file_reads"] = table;
                 return;
             }
-            limit(3);
         }
         if !self.file_reads {
+            if wide {
+                count(Limit::Omitted);
+            }
             return;
+        }
+        if wide {
+            count(Limit::Legacy);
         }
         // Derive the older list from all reads, including those below the cut.
         day.files = Some(
             costs
                 .reads()
                 .into_iter()
-                .map(|(path, kind, reads, size)| {
-                    let path = path.filter(|s| {
-                        checked_file_path(s)
-                            .or_else(crate::composition_kinds::names::refused)
-                            .is_some()
-                    });
-                    (path, kind, reads, size)
-                })
+                .map(|(path, kind, reads, size)| (path.filter(|s| sendable(s)), kind, reads, size))
                 .collect(),
         );
         day.fold_files(if named { NAMED_FILES } else { 0 }, NAMED_FILE_TOKENS);
@@ -83,7 +63,7 @@ impl Receipt {
             piece.expanded += FIELD + columns::expanded(&table);
             piece.envelope["file_reads"] = table;
         } else {
-            limit(4);
+            count(Limit::Omitted);
         }
     }
 }
@@ -164,6 +144,28 @@ impl Size {
     }
 }
 
+/// Moves one name's rows to the row of smaller files with the same parent.
+fn fold(rows: &mut BTreeMap<Key, Counts>, name: &Name, costs: &Costs, mut size: Option<&mut Size>) {
+    for (parent, counts) in &costs.entries[name] {
+        rows.remove(&(name.clone(), parent.clone()));
+        let smaller = Name(Some(Place::Smaller), None, name.2.clone());
+        let smaller = (smaller, parent.clone());
+        let old = rows.get(&smaller).copied();
+        let mut sum = old.unwrap_or_default();
+        for (cell, n) in sum.iter_mut().zip(counts) {
+            *cell = cell.saturating_add(*n);
+        }
+        if let Some(size) = &mut size {
+            size.change(&(name.clone(), parent.clone()), counts, false);
+            if let Some(old) = &old {
+                size.change(&smaller, old, false);
+            }
+            size.change(&smaller, &sum, true);
+        }
+        rows.insert(smaller, sum);
+    }
+}
+
 pub(super) fn cut(
     costs: &Costs,
     repository: bool,
@@ -177,7 +179,7 @@ pub(super) fn cut(
     let mut names = Vec::new();
     let mut rows = BTreeMap::<Key, Counts>::new();
     for (name, parents) in &costs.entries {
-        if !name.listed() || !safe(name) {
+        if !name.listed() || !name.1.as_deref().is_none_or(sendable) {
             continue;
         }
         let amount = weight(parents);
@@ -204,13 +206,16 @@ pub(super) fn cut(
             break;
         }
         if keep == NAMED_FILES {
-            limit(0);
+            count(Limit::Names);
             break;
         }
         covered += *w;
         keep += 1;
     }
 
+    for (_, name) in names.drain(keep..) {
+        fold(&mut rows, name, costs, None);
+    }
     let mut size = Size::default();
     for (key, counts) in &rows {
         size.change(key, counts, true);
@@ -218,38 +223,20 @@ pub(super) fn cut(
     let fits = |size: &Size, n| size.bytes(n) <= space && size.expanded + 2 <= expanded;
     let mut row_limit = false;
     let mut byte_limit = false;
-    while names.len() > keep || rows.len() > SENT_ROWS || !fits(&size, rows.len()) {
-        if names.len() <= keep {
-            if rows.len() > SENT_ROWS {
-                row_limit = true;
-            } else {
-                byte_limit = true;
-            }
+    while rows.len() > SENT_ROWS || !fits(&size, rows.len()) {
+        if rows.len() > SENT_ROWS {
+            row_limit = true;
+        } else {
+            byte_limit = true;
         }
         let Some((_, name)) = names.pop() else { break };
-        for (parent, _) in &costs.entries[name] {
-            let key = (name.clone(), parent.clone());
-            let counts = rows.remove(&key)?;
-            size.change(&key, &counts, false);
-            let smaller = (
-                Name(Some(Place::Smaller), None, name.2.clone()),
-                parent.clone(),
-            );
-            if let Some(old) = rows.get(&smaller) {
-                size.change(&smaller, old, false);
-            }
-            let sum = rows.entry(smaller.clone()).or_default();
-            for (cell, n) in sum.iter_mut().zip(counts) {
-                *cell = cell.saturating_add(n);
-            }
-            size.change(&smaller, sum, true);
-        }
+        fold(&mut rows, name, costs, Some(&mut size));
     }
     if row_limit {
-        limit(1);
+        count(Limit::Rows);
     }
     if byte_limit {
-        limit(2);
+        count(Limit::Space);
     }
     if rows.len() > SENT_ROWS || !fits(&size, rows.len()) {
         return None;

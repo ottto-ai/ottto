@@ -61,7 +61,6 @@ fn read(w: &mut Window, path: &str) {
     let result = ResultFiles {
         weight: 400,
         overhead: 0,
-        counted_overhead: 0,
         files: vec![(named(path), 400, 1)],
     };
     w.tool_result_weighted(

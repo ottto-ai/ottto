@@ -1219,12 +1219,13 @@ The separate daily list (`top_files`) can still use a bare file name outside it.
 With `session_days_file_costs_ok`, labels and path permission, a typed day
 can send 16 columns. Each row identifies a file or group, its type and
 its parent model, part, tool and command. The two repository cells stay
-empty. Reads and size belong to the request before the result. Its four
-input counts follow the charge through the prompt walk, even across days.
-A result keeps its file weights and the weight with no name. On each
-settlement a file receives the increase in its rounded-down share since
-the last settlement under this day and model. A change of payment day or
-model starts fresh sums. Shrink retains only the surviving spans.
+empty. A file of the session's own repository has its path inside it. Others
+go as `agent`, `temporary` or `outside`; one that is gone when its line is
+first read has neither, except in the agent and temporary folders. Reads
+and size belong to the request before the result. The input counts follow
+the charge through the prompt: a result's text earns each of its files the
+increase in a rounded-down share per paying day and model. An image, or a
+file with no name, keeps its weight and earns nothing here.
 Turning labels off removes waiting and live names and keeps reads by type.
 
 A window allows 256 KiB of file detail. Results beyond it keep their

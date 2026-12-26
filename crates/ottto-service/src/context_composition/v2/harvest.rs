@@ -944,23 +944,9 @@ pub(super) fn run_for_device(
         let cutoff = history.and(ready);
         // Refusals from before this source's pass belong to no pass.
         crate::composition_kinds::names::take_refused();
-        crate::context_counter::files::take_limits();
-        window_upload::file_limits();
+        let _ = crate::context_counter::files::take_limits();
         let mut stats = run_with_import(&mut run, source, &roots, target, cutoff, ready);
-        let limits = [
-            "file_result_limit",
-            "file_saved_fold",
-            "file_saved_by_type",
-            "file_name_limit",
-            "file_row_limit",
-            "file_space_limit",
-            "file_legacy_fallback",
-            "file_table_omitted",
-        ];
-        let counts = crate::context_counter::files::take_limits()
-            .into_iter()
-            .chain(window_upload::file_limits());
-        for (key, n) in limits.into_iter().zip(counts) {
+        for (key, n) in crate::context_counter::files::take_limits() {
             if n > 0 {
                 stats.count(key, n);
             }

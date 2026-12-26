@@ -1,5 +1,6 @@
 //! Both readers bind a file to its tool result before the prompt is measured.
 use super::*;
+use crate::start_token_meter::with_test_lend;
 
 const TEXT: &str = "an output long enough to have several tokens for each share";
 
@@ -14,9 +15,8 @@ fn check(source: Source, lines: Vec<String>, commands: usize) {
             checkpoint,
         )
     };
-    let day = run(true, false);
-    let restored = run(true, true);
-    let plain = run(false, true);
+    let (day, restored, plain) =
+        with_test_lend(|| (run(true, false), run(true, true), run(false, true)));
     assert_eq!(day.file_costs, restored.file_costs);
     assert_eq!(restored.windows, plain.windows);
     assert_eq!(restored.types, plain.types);
