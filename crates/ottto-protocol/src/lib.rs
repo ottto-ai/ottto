@@ -882,7 +882,7 @@ pub struct ActiveSession {
     pub compaction_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compaction_timestamps: Vec<Rfc3339Timestamp>,
-    /// Context sizes around each compaction: the same newest-64 list as
+    /// Context sizes around each compaction: the newest 64, the same list as
     /// `compaction_timestamps`, `at` byte-identical to an entry of it. Sizes
     /// use the measure of the first/latest context fields below. Empty when
     /// the source states no sizes.

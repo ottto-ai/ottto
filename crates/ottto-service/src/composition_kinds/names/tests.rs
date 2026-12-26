@@ -189,6 +189,35 @@ fn a_connector_takes_only_the_name_the_app_wrote_for_its_id() {
     assert_eq!(connector_server("demo", &block("demo", &slack)), None);
 }
 
+/// [privacy] The rule holds for each part of a name, with labels on.
+#[test]
+fn an_ordinary_open_telemetry_name_is_a_name() {
+    for (raw, sent) in [
+        ("hotel_booking", "hotel_booking"),
+        ("mcp__hotel_booking__find", "hotel_booking/find"),
+        ("OTEL_Exporter", "OTEL_Exporter"),
+    ] {
+        assert_eq!(tool_name(raw).as_deref(), Some(sent));
+        assert_eq!(&*visible(raw, true), sent);
+        assert_eq!(&*visible(raw, false), "other", "{raw}");
+    }
+    assert_eq!(
+        skill_name("hotel_booking", true).as_deref(),
+        Some("Skill/hotel_booking")
+    );
+    assert_eq!(skill_name("hotel_booking", false), None);
+    let key = format!("otel_{}", "a1b2".repeat(4));
+    for hidden in ["otel_4318", "hotel_", "otel_feed", &key] {
+        for raw in [hidden.to_string(), hidden.to_uppercase()] {
+            assert_eq!(skill_name(&raw, true), None, "{raw}");
+            for raw in [format!("{raw}/find"), format!("demo/{raw}"), raw] {
+                assert_eq!(tool_name(&raw), None, "{raw}");
+                assert_eq!(&*visible(&raw, true), "other", "{raw}");
+            }
+        }
+    }
+}
+
 /// A refused name is counted once per use, a server part with a double
 /// underscore apart from the rest. A name that passes is not counted, and
 /// neither is a skill held back because labels are off.
@@ -210,7 +239,7 @@ fn refused_names_are_counted() {
         "bell\u{7}name",
         "mcp__codex_apps__github/search",
         long.as_str(),
-        "otel_collector",
+        "otel_4318",
     ] {
         assert_eq!(tool_name(name), None, "{name}");
     }
