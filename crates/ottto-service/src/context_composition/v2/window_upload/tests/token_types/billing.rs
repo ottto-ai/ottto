@@ -147,6 +147,8 @@ fn codex_cases() -> Vec<Case> {
     for line in [&mut compact, &mut last] {
         line["payload"]["thread_token_usage"]["cached_input_tokens"] = json!(225408);
     }
+    let mut cold = native("c", 250, 0, 0, 0, 750, 0, 0);
+    cold["payload"]["thread_token_usage"]["cached_input_tokens"] = json!(200);
     let mut other = one.clone();
     other["payload"]["thread_id"] = json!("other");
     let mut missing = one.clone();
@@ -191,6 +193,14 @@ fn codex_cases() -> Vec<Case> {
             ],
         ),
         inside,
+        codex(
+            "cold and smaller",
+            vec![
+                native("a", 200, 0, 0, 0, 200, 0, 0),
+                native("b", 300, 200, 0, 0, 500, 0, 0),
+                cold,
+            ],
+        ),
     ]
 }
 
@@ -283,12 +293,13 @@ fn ordinary_unit_bytes_include_growth_at_compaction() {
 }
 
 // Cases added after the bytes below were pinned. The cost comparison covers them.
-const UNPINNED: [&str; 5] = [
+const UNPINNED: [&str; 6] = [
     "rewritten",
     "rewritten early",
     "rewritten later",
     "rewritten open",
     "disagree",
+    "cold and smaller",
 ];
 
 #[test]
@@ -510,6 +521,12 @@ fn billed_requests_match_cost_per_day_model_and_type_across_restores() {
                 assert_eq!(part("not_placed"), [0, 0, 10, 0, 0]);
             }
             "user clock" => assert_eq!(day.head[8], 1),
+            // The last request is smaller and read nothing from the cache.
+            "cold and smaller" => {
+                assert_eq!(part("opening"), [200, 0, 0, 400, 0]);
+                let restored = read(&case, true);
+                assert_eq!(restored.units.values().next().unwrap().1.types, day.types);
+            }
             "older" => {
                 assert_eq!(cost.len(), 1);
                 let full = cost.values_mut().next().unwrap();
