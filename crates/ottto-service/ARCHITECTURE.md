@@ -1336,7 +1336,10 @@ group (`start_*` for a file's first window, `restart_*` after a compaction)
 and `by_you` for a first typed message, and the parts of a group add up to
 its row for each token type. A start whose request is not in the file, that
 holds a block with no known weight, or whose parts miss the measured size by
-10% or more keeps its one `opening` row and sends no parts.
+10% or more keeps its one `opening` row and sends no parts. After a
+compaction, a request can keep the first messages of another one logged
+since. The reader takes them from there when that one is whole and has the
+same system text and tools; it follows one such step and no more.
 
 A Claude Code part takes a name only from a line whose own time allows it. A
 body has no time in the log and goes by the last line with one. A line that
