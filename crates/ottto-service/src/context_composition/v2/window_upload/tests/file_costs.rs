@@ -301,6 +301,45 @@ fn a_saved_path_that_may_not_go_out_leaves_only_its_reads_by_type() {
 }
 
 #[test]
+fn files_under_a_tool_with_a_key_shape_add_up_under_its_hidden_row() {
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+    let word = crate::composition_kinds::names::masked(&shaped);
+    let tool = |name: &str| {
+        Key(
+            "file_tool".into(),
+            Some(name.into()),
+            None,
+            Some("rs".into()),
+        )
+    };
+    let mut day = rows(3, 1);
+    let mut costs = Costs::default();
+    for (i, (name, paid)) in [(&*shaped, 30), (&*word, 12), ("Read", 5)]
+        .into_iter()
+        .enumerate()
+    {
+        day.windows[0].1[i].0 = tool(name);
+        let parent = Some((None, "file_tool".into(), Some(name.into()), None));
+        costs.add(named("a.rs"), parent, [1, 400, 0, 0, 0, paid]);
+    }
+    day.file_costs = Some(costs);
+    let (_, state) = counted();
+    let body = send(&state.counts[0], &day, true, true, false);
+    assert!(!body.to_string().contains(&shaped));
+    let under = |table: &str, cell: usize| {
+        let rows = body[0][table].as_array().unwrap().iter();
+        rows.filter(|row| row[cell] == *word).collect::<Vec<_>>()
+    };
+    // One item row, and its file with the reads and the payment of both names.
+    assert_eq!(under("rows", 1).len(), 1);
+    let files = under("file_reads", 8);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0][4], "a.rs");
+    assert_eq!([&files[0][10], &files[0][11], &files[0][15]], [2, 800, 42]);
+}
+
+#[test]
 fn cut_is_per_send_and_group_weight_can_fill_it() {
     let mut costs = Costs::default();
     for (name, n) in [
