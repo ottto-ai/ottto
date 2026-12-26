@@ -802,24 +802,35 @@ enum Outside {
     Stale,
 }
 
-/// The page that reads only `grown`, with the family file `outside` as `case`.
+/// Read `c` Full, `outside` on from its saved place after `suffix`, then only
+/// `grown` after its own. The page is not enriched yet.
 fn grown_alone(
     c: &Corpus,
-    prior: &ScanIndex,
-    (session, grown): (&str, &Path),
-    outside: &Path,
-    case: Outside,
+    (outside, suffix): (&Path, &str),
+    (session_id, grown, own_suffix): (&str, &Path, &str),
 ) -> Page {
-    let mut page = c.raw(
-        &E2ScanFixture::capturing_identity(),
-        prior.clone(),
-        100,
-        true,
-        &[grown.to_path_buf()],
+    // The saved places live as long as the session.
+    let (session, index) = StateV2ColdSession::publish(
+        Source::Claude,
+        &ScanIndex::default(),
+        &c.base.join("state"),
     );
+    let prior = commit(&session, page(c, index, 100, true));
+    append(outside, suffix);
+    let hint = [outside.to_path_buf()];
+    let prior = commit(&session, hinted(c, prior, 100, true, &hint));
+    append(grown, own_suffix);
+    let scanner = E2ScanFixture::capturing_identity();
+    let page = c.raw(&scanner, prior, 100, true, &[grown.to_path_buf()]);
     assert_eq!(page.modes.0, 0, "same cursor, no Full");
     let read = page.scan.snapshots.iter().map(|i| &i.source_session_id);
-    assert_eq!(read.collect::<Vec<_>>(), [session], "one file on the page");
+    assert_eq!(read.collect::<Vec<_>>(), [session_id], "one file on the page");
+    page
+}
+
+/// `page` enriched with the family file `outside` held as `case`.
+fn enriched(c: &Corpus, page: &Page, outside: &Path, case: Outside) -> Page {
+    let mut page = twin(page);
     let key = outside.to_str().unwrap();
     let census = page.index.claude_request_census_mut_for_test();
     let record = census.get(key).unwrap().clone();
@@ -842,21 +853,6 @@ fn grown_alone(
     page
 }
 
-/// Read `c` Full, then `outside` on from its saved place after `suffix`.
-fn read_on(c: &Corpus, outside: &Path, suffix: &str) -> ScanIndex {
-    let (session, index) = StateV2ColdSession::publish(
-        Source::Claude,
-        &ScanIndex::default(),
-        &c.base.join("state"),
-    );
-    let prior = commit(&session, page(c, index, 100, true));
-    append(outside, suffix);
-    commit(
-        &session,
-        hinted(c, prior, 100, true, &[outside.to_path_buf()]),
-    )
-}
-
 /// [regress] A subagent file read on from its saved place and outside the page
 /// withholds the root's cache rows, not its pause and size counts. They equal a
 /// cold read's, also once that file is verified. A path twin, a copied prefix or
@@ -870,13 +866,16 @@ fn a_family_file_outside_the_page_keeps_the_counts() {
             &(line(ROOT, "r1", AT, 10) + &line(ROOT, "r2", "2026-08-02T07:02:00Z", 20)),
         );
         let agent = c.agent(0, &agent_line("a1", "2026-08-02T07:02:30Z", 5));
-        let prior = read_on(&c, &agent, &agent_line("a2", "2026-08-02T07:04:00Z", 6));
-        append(&root, &line(ROOT, "r3", "2026-08-02T08:30:00Z", 30));
+        let read = grown_alone(
+            &c,
+            (&agent, &agent_line("a2", "2026-08-02T07:04:00Z", 6)),
+            (ROOT, &root, &line(ROOT, "r3", "2026-08-02T08:30:00Z", 30)),
+        );
         let cold = page(&c, ScanIndex::default(), 100, false);
         assert!(body(&cold, ROOT).unwrap().cache_observations.is_some());
         let expected = (counts(&cold, ROOT), sizes(&cold, ROOT));
         assert_eq!(cell_sums(&expected.0), money_sums(&cold, ROOT));
-        let alone = |case| grown_alone(&c, &prior, (ROOT, &root), &agent, case);
+        let alone = |case| enriched(&c, &read, &agent, case);
         for case in [Outside::Unverified, Outside::Verified] {
             let page = alone(case);
             assert_eq!((counts(&page, ROOT), sizes(&page, ROOT)), expected);
@@ -932,15 +931,18 @@ fn a_root_response_repeated_by_a_subagent_counts_once_with_the_root_outside() {
             0,
             &(agent_line("fork", fork, 20) + &agent_line("a1", "2026-08-02T07:03:00Z", 5)),
         );
-        let prior = read_on(&c, &root, &line(ROOT, "r2", "2026-08-02T07:04:00Z", 30));
-        append(&agent, &agent_line("a2", "2026-08-02T07:20:00Z", 6));
         let child = format!("{ROOT}_agent-000");
+        let read = grown_alone(
+            &c,
+            (&root, &line(ROOT, "r2", "2026-08-02T07:04:00Z", 30)),
+            (&child, &agent, &agent_line("a2", "2026-08-02T07:20:00Z", 6)),
+        );
         let cold = page(&c, ScanIndex::default(), 100, false);
         assert_eq!(body(&cold, ROOT).unwrap().request_count, 3);
         assert_eq!(body(&cold, &child).unwrap().request_count, 2);
         let expected = (counts(&cold, &child), sizes(&cold, &child));
         for case in [Outside::Unverified, Outside::Verified] {
-            let page = grown_alone(&c, &prior, (&child, &agent), &root, case);
+            let page = enriched(&c, &read, &root, case);
             assert_eq!(body(&page, &child).unwrap().request_count, 2, "{case:?}");
             assert_eq!((counts(&page, &child), sizes(&page, &child)), expected);
             assert_eq!(cell_sums(&counts(&page, &child)), money_sums(&page, &child));
@@ -962,11 +964,14 @@ fn a_request_two_subagents_hold_is_counted_as_money_counts_it() {
             &(both.clone() + &agent_line("a1", "2026-08-02T07:01:30Z", 5)),
         );
         let later = c.agent(1, &(both + &agent_line("b1", "2026-08-02T07:04:00Z", 7)));
-        let prior = read_on(&c, &older, &agent_line("a2", "2026-08-02T07:05:00Z", 6));
-        append(&later, &agent_line("b2", "2026-08-02T07:20:00Z", 8));
         let child = format!("{ROOT}_agent-001");
+        let read = grown_alone(
+            &c,
+            (&older, &agent_line("a2", "2026-08-02T07:05:00Z", 6)),
+            (&child, &later, &agent_line("b2", "2026-08-02T07:20:00Z", 8)),
+        );
         let [unverified, verified] = [Outside::Unverified, Outside::Verified].map(|case| {
-            let page = grown_alone(&c, &prior, (&child, &later), &older, case);
+            let page = enriched(&c, &read, &older, case);
             assert_eq!(body(&page, &child).unwrap().request_count, 3, "{case:?}");
             assert_eq!(cell_sums(&counts(&page, &child)), money_sums(&page, &child));
             (counts(&page, &child), sizes(&page, &child))

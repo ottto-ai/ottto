@@ -1163,10 +1163,10 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                 money_oracle::entity_differences(&cold, &final_route, &mut differences);
                 assert!(differences.is_empty(), "{}", differences.join("\n"));
 
-                // The retry now carries admitted context posture. Only cache
-                // observations, pauses and sizes remain a pinned gap behind
-                // the strict money gate; every other field and every sibling
-                // must equal the cold body.
+                // The retry now carries admitted context posture, pauses and
+                // sizes. Only cache observations remain a pinned gap behind
+                // the in-batch rule; every other field and every sibling must
+                // equal the cold body.
                 let (entity, _, _) = retried.as_ref().expect("refused entity retried");
                 assert_eq!(entity, ROOT);
                 let mut expected = cold.snapshots.clone();
@@ -1200,11 +1200,7 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
                 .collect::<Vec<_>>();
                 assert_eq!(
                     omitted,
-                    [
-                        "/cache_observations",
-                        "/cache_pause_counts",
-                        "/context_size_counts"
-                    ],
+                    ["/cache_observations"],
                     "remaining retry omissions"
                 );
                 for path in omitted {
