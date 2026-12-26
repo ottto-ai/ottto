@@ -578,7 +578,13 @@ fn a_sent_title_with_a_key_shape_is_left_out_from_the_next_read_on() {
 
     let posts = f.uploader.posts.len();
     f.rearm_for_read();
-    f.adopt();
+    // The settings are the same, so the file owes no new receipt; its new
+    // body goes up as an ordinary page.
+    let previous = f.index.clone();
+    let (scan, _) = f.walk(true);
+    f.uploader
+        .send(source, &mut f.index, &previous, &scan.snapshots)
+        .unwrap();
     assert_eq!(f.uploader.posts.len(), posts + 1, "one upload");
     let sent = f.uploader.posts.last().unwrap();
     assert_eq!(sent.len(), 1, "one body");
