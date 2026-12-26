@@ -26,9 +26,13 @@ impl Receipt {
         let named = !self.hides_names() && self.instruction_paths;
         let space = PIECE_BYTES.saturating_sub(piece.bytes() + piece.growth + FIELD);
         let expanded = EXPANDED_BYTES.saturating_sub(POST_BYTES + piece.expanded + FIELD);
+        let fits = |table: &Value| {
+            table.to_string().len() + columns::position_growth(table) <= space
+                && columns::expanded(table) <= expanded
+        };
         let wide = self.file_costs && named && !costs.by_type && day.sends_types();
         if wide {
-            if let Some(table) = cut(costs, repository, space, expanded, SHARE) {
+            if let Some(table) = cut(costs, repository, SHARE, fits) {
                 piece.expanded += FIELD + columns::expanded(&table);
                 piece.envelope["file_reads"] = table;
                 return;
@@ -56,10 +60,7 @@ impl Receipt {
             .files
             .as_deref()
             .and_then(|rows| columns::table(rows).ok());
-        if let Some(table) = table.filter(|t| {
-            t.to_string().len() + columns::position_growth(t) <= space
-                && columns::expanded(t) <= expanded
-        }) {
+        if let Some(table) = table.filter(fits) {
             piece.expanded += FIELD + columns::expanded(&table);
             piece.envelope["file_reads"] = table;
         } else {
@@ -97,87 +98,23 @@ fn cells((name, parent): &Key, counts: &Counts) -> [Value; 16] {
     ]
 }
 
-/// Track constant columns as rows move. Repacking after each name would
-/// repeatedly serialize the entire table near the byte limit.
-#[derive(Default)]
-struct Size {
-    values: [BTreeMap<String, usize>; 16],
-    lengths: [usize; 16],
-    expanded: usize,
-}
-
-impl Size {
-    fn change(&mut self, key: &Key, counts: &Counts, add: bool) {
-        let adjust = |n: &mut usize, by| if add { *n += by } else { *n -= by };
-        adjust(&mut self.expanded, 2);
-        for (i, cell) in cells(key, counts).into_iter().enumerate() {
-            let encoded = cell.to_string();
-            adjust(&mut self.expanded, encoded.len() + 1);
-            adjust(
-                &mut self.lengths[i],
-                encoded.len() + 1 + columns::position_growth(&cell),
-            );
-            let values = &mut self.values[i];
-            if add {
-                *values.entry(encoded).or_default() += 1;
-            } else if let Some(n) = values.get_mut(&encoded) {
-                *n -= 1;
-                if *n == 0 {
-                    values.remove(&encoded);
-                }
-            }
-        }
-    }
-
-    fn bytes(&self, n: usize) -> usize {
-        if n == 0 {
-            return 3;
-        }
-        let columns = self.values.iter().zip(self.lengths).map(|(values, bytes)| {
-            if values.len() == 1 {
-                bytes / n
-            } else {
-                bytes + 2
-            }
-        });
-        2 + n.to_string().len() + columns.sum::<usize>()
-    }
-}
-
-/// Moves one name's rows to the row of smaller files with the same parent.
-fn fold(rows: &mut BTreeMap<Key, Counts>, name: &Name, costs: &Costs, mut size: Option<&mut Size>) {
-    for (parent, counts) in &costs.entries[name] {
-        rows.remove(&(name.clone(), parent.clone()));
-        let smaller = Name(Some(Place::Smaller), None, name.2.clone());
-        let smaller = (smaller, parent.clone());
-        let old = rows.get(&smaller).copied();
-        let mut sum = old.unwrap_or_default();
-        for (cell, n) in sum.iter_mut().zip(counts) {
-            *cell = cell.saturating_add(*n);
-        }
-        if let Some(size) = &mut size {
-            size.change(&(name.clone(), parent.clone()), counts, false);
-            if let Some(old) = &old {
-                size.change(&smaller, old, false);
-            }
-            size.change(&smaller, &sum, true);
-        }
-        rows.insert(smaller, sum);
+fn add(rows: &mut BTreeMap<Key, Counts>, key: Key, counts: &Counts) {
+    for (sum, n) in rows.entry(key).or_default().iter_mut().zip(counts) {
+        *sum = sum.saturating_add(*n);
     }
 }
 
 pub(super) fn cut(
     costs: &Costs,
     repository: bool,
-    space: usize,
-    expanded: usize,
     share: u128,
+    fits: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
     const COUNT_GROUPS: bool = true;
     let mut groups = 0;
     let mut smaller = 0;
     let mut names = Vec::new();
-    let mut rows = BTreeMap::<Key, Counts>::new();
+    let mut fixed = BTreeMap::<Key, Counts>::new();
     for (name, parents) in &costs.entries {
         let named = |path: &str| repository && sendable(path);
         if !name.listed() || !name.1.as_deref().is_none_or(named) {
@@ -185,9 +122,8 @@ pub(super) fn cut(
             let unknown = Name(Some(Place::Unknown), None, name.2.clone());
             for (_, [reads, size, ..]) in parents {
                 if *reads > 0 || *size > 0 {
-                    let row = rows.entry((unknown.clone(), None)).or_default();
-                    row[0] = row[0].saturating_add(*reads);
-                    row[1] = row[1].saturating_add(*size);
+                    let counts = [*reads, *size, 0, 0, 0, 0];
+                    add(&mut fixed, (unknown.clone(), None), &counts);
                 }
             }
             continue;
@@ -195,59 +131,71 @@ pub(super) fn cut(
         let amount = weight(parents);
         if name.1.is_some() {
             names.push((Reverse(amount), name));
-        } else if name.0 == Some(Place::Smaller) {
+            continue;
+        }
+        if name.0 == Some(Place::Smaller) {
             smaller += amount;
         } else if COUNT_GROUPS {
             groups += amount;
         }
         for (parent, counts) in parents {
-            rows.insert((name.clone(), parent.clone()), *counts);
+            add(&mut fixed, (name.clone(), parent.clone()), counts);
         }
     }
     names.sort_unstable();
     let total = groups + smaller + names.iter().map(|(Reverse(w), _)| *w).sum::<u128>();
     let mut covered = groups;
     let mut keep = 0;
+    let mut limited = false;
     for (Reverse(w), _) in &names {
         if covered * 100 >= total * share {
             break;
         }
         if keep == NAMED_FILES {
-            count(Limit::Names);
+            limited = true;
             break;
         }
         covered += *w;
         keep += 1;
     }
 
-    for (_, name) in names.drain(keep..) {
-        fold(&mut rows, name, costs, None);
-    }
-    let mut size = Size::default();
-    for (key, counts) in &rows {
-        size.change(key, counts, true);
-    }
-    let fits = |size: &Size, n| size.bytes(n) <= space && size.expanded + 2 <= expanded;
-    let mut row_limit = false;
-    let mut byte_limit = false;
-    while rows.len() > SENT_ROWS || !fits(&size, rows.len()) {
-        if rows.len() > SENT_ROWS {
-            row_limit = true;
-        } else {
-            byte_limit = true;
+    // The table with the first names. The others join the smaller files of
+    // their type and parent.
+    let build = |keep: usize| {
+        let mut rows = fixed.clone();
+        for (i, (_, name)) in names.iter().enumerate() {
+            let sent = if i < keep {
+                (*name).clone()
+            } else {
+                Name(Some(Place::Smaller), None, name.2.clone())
+            };
+            for (parent, counts) in &costs.entries[*name] {
+                add(&mut rows, (sent.clone(), parent.clone()), counts);
+            }
         }
-        let Some((_, name)) = names.pop() else { break };
-        fold(&mut rows, name, costs, Some(&mut size));
+        if rows.len() > SENT_ROWS {
+            return None;
+        }
+        let rows: Vec<_> = rows.iter().map(|(k, c)| cells(k, c)).collect();
+        columns::table(&rows).ok().filter(&fits)
+    };
+    let mut table = build(keep);
+    if table.is_none() {
+        // Search for the most names that fit.
+        limited = true;
+        let mut low = 0;
+        while low < keep {
+            let middle = (low + keep) / 2;
+            if let Some(found) = build(middle) {
+                table = Some(found);
+                low = middle + 1;
+            } else {
+                keep = middle;
+            }
+        }
     }
-    if row_limit {
-        count(Limit::Rows);
+    if limited {
+        count(Limit::Names);
     }
-    if byte_limit {
-        count(Limit::Space);
-    }
-    if rows.len() > SENT_ROWS || !fits(&size, rows.len()) {
-        return None;
-    }
-    let rows: Vec<_> = rows.iter().map(|(k, c)| cells(k, c)).collect();
-    columns::table(&rows).ok()
+    table
 }

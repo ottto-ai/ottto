@@ -329,82 +329,12 @@ fn saved_limit_folds_on_merge_and_falls_back_for_distinct_parents() {
     }
 }
 
-use crate::context_counter::{
-    no_rules, CacheRow, LargeCells, Order, StartCuts, ToolHash, TypeCells, WakeClock, WakeRow,
-    WindowRows, Windows,
-};
-
-// The previous checkpoint reader. Fields skipped in both directions are omitted.
-#[derive(Serialize, Deserialize)]
-struct PreviousDay {
-    day: Day,
-    head: [u64; 9],
-    windows: Vec<(i64, WindowRows)>,
-    tools: Vec<(Box<str>, u64, u64)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    cache: Vec<CacheRow>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    after_compaction: Vec<CacheRow>,
-    #[serde(default)]
-    cache_counted: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    types: Windows<TypeCells>,
-    #[serde(default)]
-    type_rules: u8,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    starts: Vec<StartCuts>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    wake_ups: Option<Vec<WakeRow>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    files: Option<Vec<FileRow>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    large: Option<Windows<LargeCells>>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct PreviousWindow {
-    start: i64,
-    latest: Option<i64>,
-    day: Day,
-    model: Model,
-    requests: u64,
-    measured: bool,
-    last_input: Option<u64>,
-    output: Option<u64>,
-    thinking: Option<u64>,
-    previous_output: Option<u64>,
-    previous_thinking: Option<u64>,
-    rows: Vec<Row>,
-    tools: Vec<(Box<str>, u64, bool)>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    tool_hashes: Vec<ToolHash>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    legacy_loads: Option<(Box<str>, u64)>,
-    tools_changed: bool,
-    items: [u64; 4],
-    whole: [bool; 4],
-    first: [Option<usize>; 4],
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    out: Vec<PreviousDay>,
-    #[serde(skip_serializing_if = "Order::is_empty")]
-    order: Order,
-    #[serde(skip_serializing_if = "no_rules")]
-    type_rules: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    charge: Option<Charge>,
-    wake: WakeClock,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    may_repeat: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    after_compaction: bool,
-}
-
+/// What the version before the file table keeps of a saved state: it skips the
+/// two fields it does not know, and saves without them.
 pub(crate) fn previous(day: &DaySums, window: &Window) -> (DaySums, Window) {
-    let pair: (PreviousDay, PreviousWindow) = serde_json::from_value(json!([day, window])).unwrap();
-    assert!(pair.0.files.is_none());
-    let stored = json!(pair);
-    assert!(stored[0].get("file_costs").is_none());
-    assert!(stored[1].get("marks").is_none());
-    serde_json::from_value(stored).unwrap()
+    let mut saved = json!([day, window]);
+    for (i, field) in ["file_costs", "marks"].into_iter().enumerate() {
+        assert!(saved[i].as_object_mut().unwrap().remove(field).is_some());
+    }
+    serde_json::from_value(saved).unwrap()
 }

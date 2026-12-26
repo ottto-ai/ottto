@@ -242,8 +242,7 @@ fn both_forms_hold_every_read_and_its_size_by_type() {
     assert!(!wide.to_string().contains("refused"));
 
     // Without a repository no path can go out: its reads go by type too.
-    let bare =
-        super::super::file_costs::cut(&costs, false, PIECE_BYTES, EXPANDED_BYTES, 80).unwrap();
+    let bare = super::super::file_costs::cut(&costs, false, 80, |_| true).unwrap();
     assert!(!bare.to_string().contains("told.rs"));
     assert_eq!(bare[0], 4);
 }
@@ -312,9 +311,7 @@ fn cut_is_per_send_and_group_weight_can_fill_it() {
         costs.add(name, parent(), [1, 3, n, 0, 0, 0]);
     }
     let bytes = serde_json::to_vec(&costs).unwrap();
-    let cut = |percent| {
-        super::super::file_costs::cut(&costs, true, PIECE_BYTES, EXPANDED_BYTES, percent).unwrap()
-    };
+    let cut = |percent| super::super::file_costs::cut(&costs, true, percent, |_| true).unwrap();
     let groups = cut(80);
     assert_eq!(groups[0], 2);
     assert_eq!(groups[2], json!(["agent", "smaller"]));
@@ -364,41 +361,4 @@ fn a_table_that_does_not_fit_never_changes_pieces_or_start_parts() {
     }
     .fit_files(&mut piece, &mut day, true);
     assert!(piece.envelope.get("file_reads").is_none());
-}
-
-#[test]
-fn previous_reader_ignores_full_file_table_and_large_marks() {
-    let (_, mut state) = enabled();
-    let record = &mut state.counts[0];
-    let window = record.window.as_mut().unwrap();
-    request_with_input(window, 1);
-    for i in 0..100 {
-        read(window, &format!("{i:0512}"));
-    }
-    request_with_input(window, 40001);
-    for i in 100..200 {
-        read(window, &format!("{i:0512}"));
-    }
-    finish(std::slice::from_mut(record), 7, false);
-    let mut day = record.units[&10].1.clone();
-    let costs = day.file_costs.as_mut().unwrap();
-    for place in [
-        Place::Agent,
-        Place::Outside,
-        Place::Temporary,
-        Place::Smaller,
-    ] {
-        costs.add(
-            Name(Some(place), None, Some("rs".into())),
-            parent(),
-            [u64::MAX; 6],
-        );
-    }
-    for i in costs.entries.len()..2000 {
-        costs.add(named(&format!("file{i}.rs")), parent(), [u64::MAX; 6]);
-    }
-    let (prior, _) = previous(&day, record.window.as_ref().unwrap());
-    let older = send(record, &prior, false, true, false);
-    assert!(older[0].get("file_reads").is_none());
-    assert_eq!(older, send(record, &day, false, false, false));
 }

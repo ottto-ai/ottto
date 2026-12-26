@@ -18,27 +18,23 @@ pub(crate) enum Limit {
     SavedFold,
     SavedByType,
     Names,
-    Rows,
-    Space,
     Legacy,
     Omitted,
     Gone,
 }
 
-const LIMIT_KEYS: [&str; 9] = [
+const LIMIT_KEYS: [&str; 7] = [
     "file_result_limit",
     "file_saved_fold",
     "file_saved_by_type",
     "file_name_limit",
-    "file_row_limit",
-    "file_space_limit",
     "file_legacy_fallback",
     "file_table_omitted",
     "file_gone",
 ];
 
 thread_local! {
-    static COUNTED: Cell<[usize; 9]> = const { Cell::new([0; 9]) };
+    static COUNTED: Cell<[usize; 7]> = const { Cell::new([0; 7]) };
 }
 
 pub(crate) fn count(limit: Limit) {
@@ -385,8 +381,6 @@ pub(super) struct Marks {
     paying: Option<(Day, Model)>,
     #[serde(skip)]
     position: u64,
-    #[serde(skip)]
-    used: Option<usize>,
 }
 
 impl std::fmt::Debug for Marks {
@@ -403,12 +397,10 @@ impl Marks {
     }
 
     fn share_bytes(&self) -> usize {
-        // Computed from the links themselves after a restore or a removal.
-        self.used.unwrap_or_else(|| {
-            let waiting = self.waiting.iter().map(|w| &w.shares);
-            let live = self.live.iter().map(|m| &m.shares);
-            waiting.chain(live).map(Shares::bytes).sum()
-        })
+        // At most 511 results fit in the limit.
+        let waiting = self.waiting.iter().map(|w| &w.shares);
+        let live = self.live.iter().map(|m| &m.shares);
+        waiting.chain(live).map(Shares::bytes).sum()
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -427,7 +419,6 @@ impl Marks {
         if 512 + used > LIVE_BYTES {
             count(Limit::Result);
         } else {
-            self.used = Some(used);
             self.waiting.extend(waiting);
         }
     }
@@ -494,7 +485,6 @@ impl Marks {
                     overhead: 0,
                     settled: 0,
                 });
-                self.used = None;
             }
         }
         for w in &mut self.waiting {
@@ -506,11 +496,7 @@ impl Marks {
     }
 
     pub(super) fn measured(&mut self) {
-        let previous = self.waiting.len();
         self.waiting.retain(|w| w.slot != INCOMING);
-        if previous != self.waiting.len() {
-            self.used = None;
-        }
         self.waiting.shrink_to_fit();
     }
 
@@ -534,15 +520,12 @@ impl Marks {
             let total = weight.saturating_add(w.settled);
             let end = w.before.saturating_add(w.weight.saturating_sub(w.overhead));
             if total == 0 || end > total {
-                self.used = None;
                 continue;
             }
             let position = |n| base.saturating_add(floor(tokens, n, total));
             let start = position(w.before);
             let end = position(end);
-            if start >= end || self.live.last().is_some_and(|m| m.end > start) {
-                self.used = None;
-            } else {
+            if start < end && self.live.last().is_none_or(|m| m.end <= start) {
                 self.live.push(Live {
                     shares: w.shares,
                     start,
@@ -559,7 +542,6 @@ impl Marks {
             m.end = m.end.min(end);
             m.start < m.end
         });
-        self.used = None;
         self.live.shrink_to_fit();
         if self.live.is_empty() {
             self.paying = None;
