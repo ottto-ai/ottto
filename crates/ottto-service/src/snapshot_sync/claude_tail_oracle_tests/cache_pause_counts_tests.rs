@@ -2,6 +2,7 @@
 //! against the money rows, coverage, copies, the subagent flag and the
 //! cold Full, Tail and restart routes. Synthetic transcripts, made-up sizes.
 use super::*;
+use crate::snapshots::claude_request_census::CLAUDE_REQUEST_CENSUS_DERIVATION;
 
 const HAIKU_5_5: &str = "claude-haiku-5-5";
 
@@ -801,6 +802,8 @@ enum Outside {
     SealedPrefix,
     /// Its census record is of another revision.
     Stale,
+    /// Its census record was made by an older reading of the transcript.
+    OlderReading,
 }
 
 /// Read `c` Full, `outside` on from its saved place after `suffix`, then only
@@ -839,8 +842,16 @@ fn enriched(c: &Corpus, page: &Page, outside: &Path, case: Outside) -> Page {
     census.insert_for_test(
         key,
         record
-            .with_unverified_for_test(case != Outside::Verified)
-            .with_twin_for_test(case == Outside::Twin),
+            .with_unverified_for_test(!matches!(
+                case,
+                Outside::Verified | Outside::OlderReading
+            ))
+            .with_twin_for_test(case == Outside::Twin)
+            .with_derivation_for_test(if case == Outside::OlderReading {
+                CLAUDE_REQUEST_CENSUS_DERIVATION + 1
+            } else {
+                CLAUDE_REQUEST_CENSUS_DERIVATION
+            }),
     );
     let entry = page.index.files.get_mut(key).unwrap();
     match case {
@@ -848,7 +859,7 @@ fn enriched(c: &Corpus, page: &Page, outside: &Path, case: Outside) -> Page {
             entry.scan_identity_version = Some("semantic_sync:v2+sampled_unverified:v2:0:p".into())
         }
         Outside::Stale => entry.source_file_fingerprint = "f".repeat(64),
-        Outside::Unverified | Outside::Verified | Outside::Twin => {}
+        Outside::Unverified | Outside::Verified | Outside::Twin | Outside::OlderReading => {}
     }
     page.enrich(c);
     page
@@ -917,7 +928,7 @@ fn a_family_file_outside_the_page_keeps_the_rows_and_counts() {
             assert!(item.cache_observations.is_none(), "{case:?}");
         }
 
-        // The lists alone are no reason to send a session again.
+        // The pause and size counts alone are no reason to send a session again.
         let page = alone(Outside::Unverified);
         let item = body(&page, ROOT).unwrap().clone();
         let mut bare = item.clone();
@@ -937,7 +948,7 @@ fn a_family_file_outside_the_page_keeps_the_rows_and_counts() {
         assert_eq!(sent.len(), 1);
         let (status, sent, _) = upload(&[item], &mut progress, ack);
         assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
-        assert!(sent.is_empty(), "accepted without the lists, not sent again");
+        assert!(sent.is_empty(), "accepted without the counts, not sent again");
     });
 }
 
@@ -983,6 +994,15 @@ fn a_root_response_repeated_by_a_subagent_counts_once_with_the_root_outside() {
             assert_eq!(list.coverage, "complete");
         }
         assert_eq!(cache_list(&cold, ROOT).1, ["fork"]);
+        assert_eq!(cache_list(&cold, &child).1, ["a2"]);
+        // A record the money fold does not take as proof decides nothing here
+        // either: the request counts at the subagent and the list is partial.
+        let page = enriched(&c, &read, &root, Outside::OlderReading);
+        assert_eq!(body(&page, &child).unwrap().request_count, 3);
+        let (list, rows) = cache_list(&page, &child);
+        assert_eq!(rows, ["a2"]);
+        assert_eq!(list.coverage, "partial");
+        assert!(list.omitted_observation_count.is_none());
     });
 }
 

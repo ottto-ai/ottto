@@ -520,7 +520,8 @@ pub(in crate::snapshots) fn cache_content_births(items: &[SnapshotItem]) -> Vec<
 }
 
 /// The requests that family files outside the page hold, by family root, for
-/// the families with a subagent file on it; true when the root's file does.
+/// the families with a subagent file on it; true when the root's file does
+/// and its record proves that scan, the money fold's own condition.
 pub(in crate::snapshots) struct OutsideFamilyRequests(
     BTreeMap<String, std::collections::HashMap<u64, bool>>,
 );
@@ -545,8 +546,9 @@ impl OutsideFamilyRequests {
             };
             if !here.contains(member.as_str()) {
                 if let Some(requests) = families.get_mut(&root) {
+                    let root_holds = member == root && record.proves_scan();
                     for hash in record.request_hashes() {
-                        *requests.entry(*hash).or_default() |= member == root;
+                        *requests.entry(*hash).or_default() |= root_holds;
                     }
                 }
             }
@@ -555,10 +557,10 @@ impl OutsideFamilyRequests {
     }
 
     /// Whether another file of the family, outside the page, holds a request
-    /// of the subagent file `item`: `Some(true)` when the root does, whose
-    /// request it then is, `Some(false)` when only another subagent file
-    /// does. A record does not say which of two subagent files was first. The
-    /// root's file is never a copy of its subagents'.
+    /// of the subagent file `item`: `Some(true)` when the root does, which
+    /// is preferred, `Some(false)` when only another subagent file or an
+    /// older root record does. A record does not say which of two subagent
+    /// files was first.
     pub(in crate::snapshots) fn holder(&self, item: &SnapshotItem, request: &str) -> Option<bool> {
         let root = claude_snapshot_family_root_ref(item);
         if root == item.source_session_id {

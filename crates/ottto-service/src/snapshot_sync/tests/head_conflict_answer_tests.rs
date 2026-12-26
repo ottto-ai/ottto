@@ -1574,8 +1574,8 @@ fn negotiated_answer_without_cache_state_marks_a_full_replacement() {
     assert_eq!(restored.accepted_cache_states.len(), 1);
 }
 
-/// [behaviour] Only an owed answer with no local cache state that fits the
-/// patch bound is marked; every other body keeps today's unmarked wire.
+/// [behaviour] Only an owed answer with a complete list and no local cache
+/// state that fits the patch bound is marked; every other body keeps today's unmarked wire.
 #[test]
 fn full_replacement_marks_only_the_owed_empty_state_answer() {
     let item = item();
@@ -1939,6 +1939,47 @@ fn echoed_cache_state_settles_a_stored_state_divergence_and_converges() {
     assert_eq!(usage(&wires[0]), old_server_usage, "usage and accounts");
     assert_eq!(*stored.borrow(), server_state);
     assert_eq!(restored.accepted_cache_states[&key], server_state);
+}
+
+/// [money] An owed answer with no local cache state and a partial list is not
+/// marked: the server merges the list onto its own rows and echoes the result.
+/// The row only the server holds stays, the ledger adopts the echoed state and
+/// the challenge is settled.
+#[test]
+fn a_partial_answer_without_cache_state_keeps_the_server_rows() {
+    let mut item = item();
+    let patch = item.cache_observations.as_mut().unwrap();
+    (patch.coverage, patch.omitted_observation_count) = ("partial".into(), None);
+    crate::snapshots::prepare_cache_observations(&mut item, None);
+    let key = cache_session_key(&item.source_session_id);
+    let own =
+        crate::snapshots::cache_state_from_patch(None, item.cache_observations.as_ref().unwrap())
+            .unwrap();
+    let mut kept = with_stray_cache_row(&own);
+    let stored = std::cell::RefCell::new(kept.clone());
+    stored.borrow_mut()["coverage"] = "complete".into();
+    kept["coverage"] = "partial".into();
+    let mut progress = owed(&item);
+    let (result, wires) = selected_page(
+        &mut progress,
+        std::slice::from_ref(&item),
+        1_001,
+        |_| 0,
+        |_| true,
+        |request, wire| storing_server(&stored, true, request, wire),
+        true,
+        None,
+    );
+    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+    assert_eq!(wires.len(), 1);
+    assert!(marker(&wires[0]).is_none(), "a partial list never replaces");
+    assert_eq!(
+        envelope(&wires[0])["conflict_head_challenge"],
+        challenge(0xc)
+    );
+    assert_eq!(*stored.borrow(), kept);
+    assert_eq!(progress.accepted_cache_states[&key], kept);
+    assert!(progress.head_conflict_challenges.is_empty());
 }
 
 /// A validated exact repeat, with or without a head.

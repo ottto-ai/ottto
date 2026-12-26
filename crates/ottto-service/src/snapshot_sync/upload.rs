@@ -468,7 +468,8 @@ pub(super) fn snapshot_upload_batch_class(snapshot: &SnapshotItem) -> u8 {
 /// body itself, its fingerprint and its witness are unchanged.
 /// `replacement_owed` (negotiated, real-Full session) may also mark the patch
 /// a full replacement when no local cache state exists: that patch already
-/// completes from empty, so only the receiver's predecessor changes.
+/// completes from empty, so only the receiver's predecessor changes. Only a
+/// complete list replaces; a partial one merges onto the receiver's rows.
 pub(super) fn attach_head_conflict_answers(
     snapshots: &mut [SnapshotItem],
     progress: &SnapshotUploadProgress,
@@ -505,6 +506,7 @@ pub(super) fn attach_head_conflict_answers(
         ));
         if let Some(patch) = snapshot.cache_observations.as_mut().filter(|patch| {
             replacement_owed(&key)
+                && patch.coverage == "complete"
                 && !progress.accepted_cache_states.contains_key(&key)
                 && patch.operations.iter().all(|operation| {
                     matches!(operation, crate::snapshots::cache_observations::Operation::Upsert { observation }

@@ -53,7 +53,8 @@ replacement whose ID is still accepted is not counted as omitted. Accepted IDs
 outside the selected
 prefix make omission coverage unknown (partial with a null count). If even a
 metadata-only update cannot fit, the cache member is withheld and accepted
-evidence remains intact. Withholding sends no cache metadata, so the server can
+evidence remains intact. Withholding sends no cache metadata. For Claude Code
+the server then changes a stored `complete` to `partial`; for Codex it can
 retain stale `coverage: "complete"` and its old omitted count until a later
 natural upload can send a fitting cache patch. The existing Claude reread
 diagnostic carrier does not count these cache-upload refusals. Existing finished
@@ -70,13 +71,16 @@ alone keeps the count exact when the accepted IDs remain within the prefix and
 the addition fits. A refused cache member sends no count at all.
 
 A Claude session's files need not be in one scan page. A family file outside
-the page is known by its request census record, which must match its own index
-entry; otherwise the family sends no cache patch. A request of a subagent file
-that the root's file outside the page holds too is the root's, and the subagent
-file does not list it. When only another subagent file outside the page holds
-it, the record does not say which file was first: the file on the page leaves
-the request out and sends its other rows with `coverage: "partial"` and a null
-omitted count.
+the page is known by its request census record. An unverified record must be
+complete and match its own index entry, otherwise the family sends no cache
+patch; a path twin or a sealed prefix withholds it too. A subagent file leaves
+out a request that a family file outside the page holds as well. When the
+root's file holds it, by a record the money fold accepts as proof of that scan,
+the root is preferred and the subagent's coverage is unchanged. Otherwise the
+file on the page sends its other rows with `coverage: "partial"` and a null
+omitted count. Requests are left out before detection, so the rows are those of
+the remaining requests. `complete` describes this list of the session's own
+requests; it does not say that another file's upload has arrived.
 
 Every cache patch declares `snapshot_head_etag:v1` and uses the accepted
 predecessor etag for existing entities. A collector without that token first
@@ -91,10 +95,12 @@ restarts. Legacy count-only responses cannot acknowledge cache evidence.
 
 When the hint also advertises `cache_full_replacement:v1` through
 `cache_full_replacement_contract`, a conflict answer for a session with no
-accepted local cache state marks its patch `full_replacement: true`. That patch
-already completes from empty, so the receiver replaces the session's cache state
-rather than merging onto a predecessor this collector never acknowledged. The
-marker is transport-only (outside the body witness and semantic revision),
+accepted local cache state marks its patch `full_replacement: true` when the
+patch says `coverage: "complete"`. A partial patch stays unmarked: the receiver
+merges it onto its own rows and returns the result (`cache_state_ack:v1`). A
+marked patch already completes from empty, so the receiver replaces the
+session's cache state rather than merging onto a predecessor this collector
+never acknowledged. The marker is transport-only (outside the body witness and semantic revision),
 omitted when false, and dropped when it would exceed the patch bound. Only the
 exact stored ACK of a marked answer records cache state, from empty. A session
 with accepted local cache state, an ordinary upload and Pi stay unmarked.

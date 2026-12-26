@@ -121,10 +121,10 @@ fn apply_claude_reported_usage_with_index_and_rows(
         .map(|entry| entry.source_file_fingerprint.as_str())
         .filter(|revision| !revision.is_empty())
         .collect::<BTreeSet<_>>();
-    // A record outside this batch binds to its own index entry at the record's
-    // revision, including an ordinary unverified Tail read, so an idle member
-    // keeps its family's posture, counts and cache rows. The record must still
-    // be complete and current, and its fingerprint must match.
+    // An unverified record outside this batch (an ordinary Tail read) binds to
+    // its own index entry at the record's revision, so an idle member keeps its
+    // family's posture, counts and cache rows. It must be complete and current,
+    // and its fingerprint must match. A verified record needs no binding here.
     let mut posture_uncertified_roots = {
         index
             .claude_request_census
@@ -240,8 +240,8 @@ fn apply_claude_reported_usage_with_index_and_rows(
             .map(|(pauses, sizes)| (Some(pauses), sizes))
             .unwrap_or_default();
         // A request a family file outside the page holds too would be listed
-        // under both. It is the root's when the root holds it; between two
-        // subagent files neither lists it and the list says partial.
+        // under both. The root is preferred when it holds it; between two
+        // subagent files this one leaves it out and the list says partial.
         item.cache_observations = owned_birth.map(|birth| {
             let mut undecided = false;
             let mut wire = cache_wire(
