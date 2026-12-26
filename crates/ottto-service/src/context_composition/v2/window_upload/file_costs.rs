@@ -110,7 +110,6 @@ pub(super) fn cut(
     share: u128,
     fits: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
-    let mut groups = 0;
     let mut smaller = 0;
     let mut names = Vec::new();
     let mut fixed = BTreeMap::<Key, Counts>::new();
@@ -134,16 +133,15 @@ pub(super) fn cut(
         }
         if name.0 == Some(Place::Smaller) {
             smaller += amount;
-        } else {
-            groups += amount;
         }
         for (parent, counts) in parents {
             add(&mut fixed, (name.clone(), parent.clone()), counts);
         }
     }
     names.sort_unstable();
-    let total = groups + smaller + names.iter().map(|(Reverse(w), _)| *w).sum::<u128>();
-    let mut covered = groups;
+    // The groups have their own rows and take no part in the share.
+    let total = smaller + names.iter().map(|(Reverse(w), _)| *w).sum::<u128>();
+    let mut covered = 0;
     let mut keep = 0;
     let mut limited = false;
     for (Reverse(w), _) in &names {

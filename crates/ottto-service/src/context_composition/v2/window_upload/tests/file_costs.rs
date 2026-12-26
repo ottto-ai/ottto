@@ -340,22 +340,23 @@ fn files_under_a_tool_with_a_key_shape_add_up_under_its_hidden_row() {
 }
 
 #[test]
-fn cut_is_per_send_and_group_weight_can_fill_it() {
+fn cut_is_per_send_and_group_weight_takes_no_part() {
     let mut costs = Costs::default();
     for (name, n) in [
-        (named("b.rs"), 1),
-        (named("a.rs"), 1),
-        (Name(Some(Place::Agent), None, Some("rs".into())), 8),
+        (named("c.rs"), 1),
+        (named("b.rs"), 2),
+        (named("a.rs"), 7),
+        (Name(Some(Place::Agent), None, Some("rs".into())), 1000),
     ] {
         costs.add(name, parent(), [1, 3, n, 0, 0, 0]);
     }
     let bytes = serde_json::to_vec(&costs).unwrap();
     let cut = |percent| super::super::file_costs::cut(&costs, true, percent, |_| true).unwrap();
-    let groups = cut(80);
-    assert_eq!(groups[0], 2);
-    assert_eq!(groups[2], json!(["agent", "smaller"]));
-    assert_eq!(groups[5], Value::Null);
-    assert_eq!(cut(90)[5], json!(["a.rs", null, null]));
+    // The group's weight neither fills the share nor makes it larger.
+    assert_eq!(cut(70)[5], json!(["a.rs", null, null]));
+    assert_eq!(cut(80)[5], json!(["a.rs", "b.rs", null, null]));
+    assert_eq!(cut(80)[2], json!([null, null, "agent", "smaller"]));
+    assert_eq!(cut(91)[5], json!(["a.rs", "b.rs", "c.rs", null]));
     assert_eq!(serde_json::to_vec(&costs).unwrap(), bytes);
 }
 

@@ -1251,11 +1251,12 @@ remain, or all names have joined. A day still above 2,000 keeps reads
 by type. A previous list contributes reads without a parent or payment.
 A previous reader ignores the new fields and loses that day's list on save.
 
-At send time the groups `agent`, `temporary` and `outside` count first.
-Paths follow in descending weight up to 80 percent of known weight or
-200 names. Cache reads weigh one and the other input types ten. Remaining
-names join `smaller` by type and parent. The sender folds further to fit
-1,000 rows and the space left in piece zero after starts and items.
+At send time the groups `agent`, `temporary` and `outside` keep their rows and
+take no part in the cut. Paths follow in descending weight until at least 80
+percent of the weight of all paths, `smaller` included, is covered, or 200
+names. Cache reads weigh one and the other input types ten. Remaining names
+join `smaller` by type and parent. The sender folds further to fit 1,000 rows
+and the space left in piece zero after starts and items.
 Every other read, without a name or a group or with a path that may not go
 out, is in one `unknown` row per file type: reads and size, no parent, no
 payment. So reads and size by type equal those of the shorter form. These
