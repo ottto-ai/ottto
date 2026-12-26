@@ -924,3 +924,21 @@ fn both_contracts_run_the_task_part_before_the_memory_salt() {
     );
     assert!(salt.exists());
 }
+
+/// [privacy] A task name with the shape of a key is left out. The task stays.
+#[test]
+fn a_task_name_with_a_key_shape_is_left_out() {
+    let tree = Tree::new("tasks-name-shape");
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("pass{}=horse7x", "wd");
+    write_list(
+        &list_dir(&tree, "Claude", "claude-code-sessions"),
+        json!([{"id": "example-ping", "displayName": shaped, "cwd": format!("/Users/example/{shaped}")}]),
+    );
+    let read = || wire(&read_body(&tree, true, Some(&KEY)).unwrap());
+    let mut expected = crate::key_shapes::without_the_rule(read);
+    assert_eq!(expected["tasks"][0]["display_name"], shaped.as_str());
+    expected["tasks"][0]["display_name"] = Value::Null;
+    expected["tasks"][0]["workspace_label"] = Value::Null;
+    assert_eq!(read(), expected);
+}
