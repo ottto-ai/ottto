@@ -1492,12 +1492,35 @@ struct HoldAttempt {
     /// Its read finished and was judged: verified, counted unverifiable, or
     /// superseded by a file change.
     judged: bool,
+    /// Its read has started, whatever became of it.
+    started: bool,
 }
 
 // The verifying re-reads this process queued, by index key. RAM only, so a
 // restart may attempt each held file once more.
 crate::local_resource_diagnostics::process_static!(fn with_hold_attempts:
     std::sync::Mutex<BTreeMap<String, HoldAttempt>> = std::sync::Mutex::new(BTreeMap::new()));
+
+fn open_attempt<T>(key: &str, then: impl FnOnce(&mut HoldAttempt) -> T) -> Option<T> {
+    with_hold_attempts(|attempts| {
+        attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(key)
+            .filter(|attempt| !attempt.judged && !attempt.started)
+            .map(then)
+    })
+}
+
+/// Whether `key` has a queued verifying re-read that has not started.
+pub(super) fn verifying_attempt_open(key: &str) -> bool {
+    open_attempt(key, |_| ()).is_some()
+}
+
+/// Start `key`'s queued verifying re-read; false when it has none left.
+pub(super) fn start_verifying_attempt(key: &str) -> bool {
+    open_attempt(key, |attempt| attempt.started = true).is_some()
+}
 
 /// The `census_hold_release_full` outcomes of the verifying re-reads, as
 /// process totals on the existing local census line. Diagnostics only.
@@ -1664,6 +1687,7 @@ pub(super) fn take_hold_rereads(index: &ScanIndex, now: u64) -> HoldRereads {
                     stamp,
                     at: now,
                     judged: false,
+                    started: false,
                 },
             );
             out.queued.push(key.clone());

@@ -1292,6 +1292,12 @@ fn growth_claim_recent(state: &GrowthRetention, now: u64) -> bool {
         .is_some_and(|last| now < last.saturating_add(GROWTH_FULL_INTERVAL))
 }
 
+/// When `key`'s last growth Full was claimed.
+#[cfg(test)]
+pub(super) fn growth_claimed_at_for_test(index: &ScanIndex, key: &str) -> Option<u64> {
+    index.v2().growth_retention.get(key)?.last_growth_full_unix
+}
+
 /// Owed growth whose Full `claim_growth_full` would refuse now: selecting it
 /// only defers it again (`defer_growth_read`), so it must not pull a family.
 pub(super) fn growth_full_paced(index: &ScanIndex, key: &str, now: u64) -> bool {
@@ -1424,10 +1430,48 @@ pub(super) fn group_read_admitted(index: &mut ScanIndex, members: &[CandidateFil
     })
 }
 
+/// A queued verifying Full is paced by its own attempt, so it takes no growth
+/// claim: a Full the same file needs for growth is never late because of it.
+/// Without an attempt left it is admitted like any other Full.
+pub(super) fn verifying_read_admitted(
+    index: &mut ScanIndex,
+    candidate: &CandidateFile,
+    mode: crate::transcript_acquisition::ReadMode,
+) -> bool {
+    growth_lineage_current(index, mode)
+        && claude_request_census::start_verifying_attempt(&local_index_key(&candidate.path))
+        || growth_read_admitted(index, candidate, mode)
+}
+
+/// A stale graph must not erase committed growth debt and bypass pacing.
+/// Authenticate even rewrite Fulls before consulting working-page debt.
+fn growth_lineage_current(
+    index: &ScanIndex,
+    mode: crate::transcript_acquisition::ReadMode,
+) -> bool {
+    if !growth_active(index)
+        || index.v2().persistence_v2.is_none()
+        || !matches!(mode, crate::transcript_acquisition::ReadMode::Full(_))
+    {
+        return true;
+    }
+    (|| -> Result<()> {
+        let path = &index
+            .v2()
+            .growth_claim_context
+            .as_ref()
+            .context("growth claim context missing")?
+            .path;
+        let _lock = CheckpointLock::acquire(path)?;
+        authenticate_growth_generation(index, path)
+    })()
+    .is_ok()
+}
+
 /// Identity has already been checked by open_and_identify and ReadPlan.
 /// Rewrites/shrinks keep their own counted cause; a missing reusable checkpoint
-/// (or a census-verify read, which declines one) takes the existing Full only
-/// after a durable six-hour claim.
+/// (or a census-verify read without a queued attempt, which declines one) takes
+/// the existing Full only after a durable six-hour claim.
 pub(super) fn growth_read_admitted(
     index: &mut ScanIndex,
     candidate: &CandidateFile,
@@ -1449,23 +1493,9 @@ pub(super) fn growth_read_admitted_at(
         return true;
     }
     let key = local_index_key(&candidate.path);
-    // A stale graph must not erase committed growth debt and bypass pacing.
-    // Authenticate even rewrite Fulls before consulting working-page debt.
-    if index.v2().persistence_v2.is_some() && matches!(mode, ReadMode::Full(_)) {
-        let valid = (|| -> Result<()> {
-            let path = &index
-                .v2()
-                .growth_claim_context
-                .as_ref()
-                .context("growth claim context missing")?
-                .path;
-            let _lock = CheckpointLock::acquire(path)?;
-            authenticate_growth_generation(index, path)
-        })();
-        if valid.is_err() {
-            state_v2::growth_claim_refused("lineage");
-            return false;
-        }
+    if !growth_lineage_current(index, mode) {
+        state_v2::growth_claim_refused("lineage");
+        return false;
     }
     let held = index.decode_holds.contains("growth_retention", &key);
     if !held

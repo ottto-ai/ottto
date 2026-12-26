@@ -430,21 +430,20 @@ fn a_held_file_that_keeps_growing_reads_full_once_per_six_hours() {
     sampled_scan::set_test_now(None);
 }
 
-/// [money] While the growth pace would refuse the verifying Full, a queued
-/// held file that has grown reads its appended bytes as usual instead of
-/// waiting out the pace, and the file is not marked for another try.
+/// [money] The queued verifying Full of a grown file leaves the file's growth
+/// claim unused. Once started it is spent: the same state offered again, as a
+/// refused save leaves it, reads the growth by Tail with all usage.
 #[test]
-fn a_paced_verifying_read_tails_the_growth_instead_of_deferring_it() {
+fn a_verifying_read_leaves_the_growth_claim_and_starts_once() {
     if !crate::heap_layout_bound::layout_supported() {
         return;
     }
     let source = SnapshotSource::ClaudeCode;
     let fixture = ScanFixture::new(source);
     let cache = Arc::new(sampled_scan::SharedCache::default());
-    let start = sampled_scan::now_seconds();
-    sampled_scan::set_test_now(Some(start));
+    let roots = [fixture.root.clone()];
     fixture.file.append(&usage(source, 100, 0, "fixture-model"));
-    let (mut index, _, _) = production_scan(
+    let (mut queued, first, _) = production_scan(
         &fixture,
         source,
         ScanIndex::default(),
@@ -452,39 +451,26 @@ fn a_paced_verifying_read_tails_the_growth_instead_of_deferring_it() {
         "account-a",
     );
     let key = local_index_key(&fixture.file.0);
-    for (step, (after, expected)) in [(0, (1, 0, 0)), (60, (0, 1, 0))].into_iter().enumerate() {
-        sampled_scan::set_test_now(Some(start + after));
-        seed_identity_incomplete_hold(&mut index, &fixture.file.0);
-        // The explicit-reparse witness, as a released account hold leaves it.
-        index
-            .files
-            .get_mut(&key)
-            .unwrap()
-            .source_file_fingerprint
-            .clear();
-        fixture
-            .file
-            .append(&usage(source, 130 + after, step + 1, "fixture-model"));
+    seed_identity_incomplete_hold(&mut queued, &fixture.file.0);
+    first.queue_identity_hold_rereads(&mut queued, &roots, BACKFILL_WINDOW_DAYS);
+    assert!(queued.files[&key].source_file_fingerprint.is_empty());
+    fixture.file.append(&usage(source, 130, 1, "fixture-model"));
+    let (_, cold, _) = production_scan(&fixture, source, ScanIndex::default(), None, "account-a");
+    let cold = production_body(source, cold);
+    for expected in [(1, 0, 0), (0, 1, 0)] {
         let (next, scan, modes) = production_scan_hinted(
             &fixture,
             source,
-            index,
+            queued.clone(),
             Some(cache.clone()),
             "account-a",
             std::slice::from_ref(&fixture.file.0),
         );
-        assert_eq!(modes, expected, "step {step}");
-        let (_, cold, _) =
-            production_scan(&fixture, source, ScanIndex::default(), None, "account-a");
-        assert_eq!(
-            production_body(source, scan),
-            production_body(source, cold),
-            "step {step}: the page carries all usage"
-        );
+        assert_eq!(modes, expected);
+        assert_eq!(production_body(source, scan), cold, "{expected:?}");
         assert!(!next.files[&key].source_file_fingerprint.is_empty());
-        index = next;
+        assert_eq!(sampled_audit::growth_claimed_at_for_test(&next, &key), None);
     }
-    sampled_scan::set_test_now(None);
 }
 
 /// [behaviour] Hold-only removal requires stable rooted absence twice.

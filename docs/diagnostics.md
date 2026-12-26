@@ -1183,11 +1183,12 @@ of these): one attempt per unchanged file per process, and a changed file is
 attempted again no sooner than six hours after its last attempt. Attempts are
 remembered in RAM only, for at most 4,096 files, so a restart allows one more
 attempt per file. The re-read reads Full as `census_verify`, also when the file
-has grown since it was queued, and a loss-free one releases the root. A grown
-file whose growth Full the six-hour pace would refuse reads its appended bytes
-as usual instead. When an attempt's read finishes on the same file state and
-leaves the record unverified (a parse that is never loss-free), the root stays
-held and the file is not read again until it changes.
+has grown since it was queued, and a loss-free one releases the root. It takes
+no growth claim, so another Full of the same file keeps its own six-hour pace.
+A re-read that has started is not repeated for a file that grew: the next page
+reads its appended bytes as usual. When an attempt's read finishes on the same
+file state and leaves the record unverified (a parse that is never loss-free),
+the root stays held and the file is not read again until it changes.
 `census_hold_release_full{outcome}` counts these attempts as process totals on
 the existing `local snapshot census claude parse reasons` stderr line, after
 `identity_incomplete_holds_cleared_process_total`, one
