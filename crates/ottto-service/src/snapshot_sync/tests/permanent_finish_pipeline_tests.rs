@@ -1437,6 +1437,216 @@ impl AckFinishHome {
     }
 }
 
+const SKILL_ID: &str = "0a1b2c3d-1111-4222-8333-444455556666";
+
+/// A server with Readable labels on, and a home whose session uses one skill.
+/// The transcript is written again with `end` after each line.
+fn labelled_skill_home(tool: &str, input: serde_json::Value) -> (AckScriptedServer, AckFinishHome) {
+    use base64::Engine as _;
+    let server = AckScriptedServer::new();
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]);
+    let hint = serde_json::json!({
+        "session_titles_enabled": true,
+        "session_attribution_enabled": true,
+        "session_attribution_labels_enabled": true,
+        "session_attribution_hmac_key": key,
+        "session_attribution_hmac_key_version":
+            crate::session_attribution::SESSION_ATTRIBUTION_HMAC_KEY_VERSION,
+    });
+    *server.observer.lock().unwrap() = Some(AckBatchObserver {
+        hint_fields: hint.as_object().unwrap().clone(),
+        ..Default::default()
+    });
+    let home = AckFinishHome::new(&server);
+    let content = serde_json::json!([
+        {"type": "tool_use", "id": "toolu_1", "name": tool, "input": input},
+        {"type": "tool_use", "id": "toolu_2", "name": "Read",
+            "input": {"file_path": "/s/pdf/SKILL.md"}},
+    ]);
+    rewrite_transcript(&home, "\n", |line, value| {
+        if line == 2 {
+            value["message"]["role"] = "assistant".into();
+            value["message"]["content"] = content.clone();
+        }
+    });
+    (server, home)
+}
+
+fn rewrite_transcript(
+    home: &AckFinishHome,
+    end: &str,
+    edit: impl Fn(usize, &mut serde_json::Value),
+) {
+    let project = home.fixture.home.join(".claude/projects/-synthetic-repo");
+    let path = project.join(format!("{IDENTITY_PIPELINE_ROOT}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines = text.lines().enumerate().map(|(index, line)| {
+        let mut value = serde_json::from_str(line).unwrap();
+        edit(index, &mut value);
+        format!("{value}{end}")
+    });
+    let text: String = lines.collect();
+    std::fs::write(&path, text).unwrap();
+}
+
+/// One whole pass. Returns the one body it posted, after a second pass over
+/// the same session, read in full again, posted none.
+fn posted_once(server: &AckScriptedServer, home: &mut AckFinishHome) -> serde_json::Value {
+    let (preparation, index, scan) = home.prepare("first");
+    home.finish(preparation, index, scan).unwrap();
+    assert_eq!(server.offered.lock().unwrap().len(), 1);
+    let offered = read_again(server, home);
+    assert_eq!(offered.len(), 1);
+    offered[0].clone()
+}
+
+fn skill_labels(body: &serde_json::Value) -> Vec<Option<&str>> {
+    let facts = body["attribution_facts"].as_array().unwrap().iter();
+    facts
+        .filter(|fact| fact["field"] == "skill_id")
+        .map(|fact| fact.get("display_label").and_then(|label| label.as_str()))
+        .collect()
+}
+
+/// A skill whose name holds an id goes up without a label, and still counts.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn an_invoked_skill_with_an_id_in_its_name_goes_up_without_a_label() {
+    let input = serde_json::json!({"skill": format!("{SKILL_ID}:weekly-report")});
+    let (server, mut home) = labelled_skill_home("Skill", input);
+    let body = posted_once(&server, &mut home);
+    assert!(!body.to_string().contains(SKILL_ID));
+    assert_eq!(skill_labels(&body), [None, Some("pdf")]);
+    assert_eq!(
+        body["activity_summary"]["skills"],
+        serde_json::json!(["pdf"])
+    );
+}
+
+/// A skill folder named like an id is not in the session's list of skills,
+/// and the session then does not say that it names every skill it saw.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_skill_folder_named_like_an_id_is_not_in_the_list_of_skills() {
+    let input = serde_json::json!({"file_path": format!("/s/{SKILL_ID}/SKILL.md")});
+    let (server, mut home) = labelled_skill_home("Read", input);
+    let body = posted_once(&server, &mut home);
+    assert!(!body.to_string().contains(SKILL_ID));
+    assert_eq!(skill_labels(&body), [None, Some("pdf")]);
+    let summary = &body["activity_summary"];
+    assert_eq!(summary["skills"], serde_json::json!(["pdf"]));
+    assert_eq!(
+        summary["capability_collection_version"],
+        "agent_capability_usage:v1"
+    );
+}
+
+/// Reads the session in full again and finishes the pass. Returns every body
+/// posted so far; the index knows exactly the last one.
+fn read_again(server: &AckScriptedServer, home: &mut AckFinishHome) -> Vec<serde_json::Value> {
+    let project = home.fixture.home.join(".claude/projects/-synthetic-repo");
+    let path = project.join(format!("{IDENTITY_PIPELINE_ROOT}.jsonl"));
+    let text = std::fs::read_to_string(path).unwrap();
+    let line = text.lines().next().unwrap();
+    let spaces = line.len() - line.trim_end().len() + 1;
+    rewrite_transcript(home, &format!("{:spaces$}\n", ""), |_, _| {});
+    let (preparation, index, scan) = home.prepare_raw();
+    assert_eq!(scan.snapshots.len(), 1, "the session is read again");
+    let index_path = preparation.index_path.clone();
+    home.finish(preparation, index, scan).unwrap();
+    let offered = server.offered.lock().unwrap().clone();
+    let last = offered.last().unwrap()["snapshot_fingerprint"].as_str();
+    let saved = ScanIndex::load(&index_path).unwrap();
+    let known = saved.accepted_snapshot_fingerprints_for_test().iter();
+    assert_eq!(
+        known.map(|name| Some(name.as_str())).collect::<Vec<_>>(),
+        [last]
+    );
+    offered
+}
+
+/// Ordinary skill names go up as they are, and the session is sent once.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_session_with_ordinary_skill_names_is_not_sent_again() {
+    let input = serde_json::json!({"skill": "weekly-report"});
+    let (server, mut home) = labelled_skill_home("Skill", input);
+    let (preparation, index, scan) = home.prepare("first");
+    home.finish(preparation, index, scan).unwrap();
+    assert_eq!(server.offered.lock().unwrap().len(), 1);
+    for _ in 0..2 {
+        let offered = read_again(&server, &mut home);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(
+            skill_labels(&offered[0]),
+            [Some("weekly-report"), Some("pdf")]
+        );
+        let summary = &offered[0]["activity_summary"];
+        assert_eq!(summary["skills"], serde_json::json!(["pdf"]));
+        assert_eq!(
+            summary["capability_collection_version"],
+            "agent_capability_usage:v2"
+        );
+    }
+}
+
+/// A full read sends a changed session once, with the same usage, and then no
+/// more.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_changed_session_goes_up_once_at_the_next_full_read() {
+    let input = serde_json::json!({"file_path": format!("/s/{SKILL_ID}/SKILL.md")});
+    let (server, mut home) = labelled_skill_home("Read", input);
+    let (preparation, index, mut scan) = home.prepare("first");
+    let item = &mut scan.snapshots[0];
+    let facts = item.attribution_facts.iter_mut();
+    let mut unnamed = facts.filter(|f| f.field == "skill_id" && f.display_label.is_none());
+    let fact = unnamed.next().unwrap();
+    fact.display_label = Some(SKILL_ID.into());
+    fact.display_label_source = Some("skill_name".into());
+    let summary = item.activity_summary.as_mut().unwrap();
+    summary.skills.insert(0, SKILL_ID.into());
+    summary.capability_collection_version = Some("agent_capability_usage:v2".into());
+    home.finish(preparation, index, scan).unwrap();
+    assert!(server.offered.lock().unwrap()[0]
+        .to_string()
+        .contains(SKILL_ID));
+
+    for _ in 0..2 {
+        let offered = read_again(&server, &mut home);
+        assert_eq!(offered.len(), 2);
+        assert!(!offered[1].to_string().contains(SKILL_ID));
+        assert_eq!(skill_labels(&offered[1]), [None, Some("pdf")]);
+        assert_eq!(
+            offered[1]["source_session_id"],
+            offered[0]["source_session_id"]
+        );
+        // Only the two components with skill names differ.
+        let components = |body: &serde_json::Value| {
+            let mut hashes = body["semantic_envelope"]["component_hashes"].clone();
+            let hashes = hashes.as_object_mut().unwrap();
+            assert!(hashes.remove("attribution").is_some());
+            assert!(hashes.remove("activity_summary").is_some());
+            assert!(!hashes.is_empty());
+            hashes.clone()
+        };
+        assert_eq!(components(&offered[1]), components(&offered[0]));
+        for key in [
+            "usage_buckets",
+            "request_count",
+            "input_tokens",
+            "output_tokens",
+        ] {
+            assert!(!offered[0][key].is_null(), "{key}");
+            assert_eq!(offered[1][key], offered[0][key], "{key}");
+        }
+    }
+}
+
 /// [behaviour] The real finish posts one body with the chart count cleared
 /// only when its wire form would cross the item cap.
 #[test]
