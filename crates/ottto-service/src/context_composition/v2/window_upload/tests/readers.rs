@@ -20,7 +20,7 @@ fn read(
     labels: bool,
     copied: CopiedMode,
 ) -> DaySums {
-    read_since(source, lines, labels, copied, 0, 1, true)
+    read_since(source, lines, labels, copied, (1, 0, 1), true)
 }
 
 fn read_since(
@@ -28,8 +28,7 @@ fn read_since(
     lines: impl IntoIterator<Item = String>,
     labels: bool,
     copied: CopiedMode,
-    since: i128,
-    confirmed: i64,
+    (began, since, confirmed): (i64, i128, i64),
     checkpoint: bool,
 ) -> DaySums {
     let (mut index, mut state) = enabled();
@@ -37,6 +36,8 @@ fn read_since(
     state.counts[0].labels_on_since = Some(since);
     index.gate.labels_confirmed_at = Some(confirmed);
     state.counts[0].labels_confirmed_at = Some(confirmed);
+    index.gate.since_nanos = began;
+    state.counts[0].names_since = index.gate.names_since();
     state.copied = copied;
     state.counts[0].withheld = !labels;
     with_sink(|out| {
@@ -394,8 +395,7 @@ fn image_weights_conserve_each_window_and_session_across_checkpoint_and_model_ch
             lines.iter().map(Value::to_string),
             true,
             CopiedMode::Own,
-            0,
-            1,
+            (1, 0, 1),
             false,
         );
         // A checkpoint can credit reads sooner. Compare all rows in upload order.
@@ -511,8 +511,7 @@ fn image_weights_share_growth_with_text_and_keep_full_lengths_after_resume() {
         lines.iter().map(Value::to_string),
         true,
         CopiedMode::Own,
-        0,
-        1,
+        (1, 0, 1),
         false,
     );
     let sums = finish_claude(lines);
@@ -802,8 +801,7 @@ fn rendered_weights_conserve_both_windows_and_session_across_resume() {
             lines.iter().map(Value::to_string),
             false,
             CopiedMode::Own,
-            0,
-            1,
+            (1, 0, 1),
             checkpoint,
         )
     };
@@ -850,8 +848,7 @@ fn cancellation_only_growth_stays_measured_without_crediting_a_later_hook_read()
             lines.iter().map(Value::to_string),
             true,
             CopiedMode::Own,
-            0,
-            1,
+            (1, 0, 1),
             false,
         );
         assert_eq!(finish_claude(lines), whole);
@@ -1019,13 +1016,15 @@ fn nameless_results_cannot_reveal_calls_or_inner_items_from_before_opt_in() {
     let boundary = OffsetDateTime::parse(&at(3), &Rfc3339)
         .unwrap()
         .unix_timestamp_nanos();
-    check_origin_permissions(boundary, 1, &at(1), &at(2));
-    check_origin_permissions(
-        boundary - 300_000_000_000,
-        boundary.try_into().unwrap(),
-        &at(1),
-        &at(2),
-    );
+    let counted: i64 = boundary.try_into().unwrap();
+    // When counting began is not known, then known.
+    for from in [
+        (0, boundary, 1),
+        (0, boundary - 300_000_000_000, counted),
+        (counted, 0, 1),
+    ] {
+        check_origin_permissions(from, &at(1), &at(2));
+    }
 }
 
 #[test]
@@ -1033,10 +1032,12 @@ fn future_dated_calls_and_inner_items_stay_masked_after_restore() {
     let future = (OffsetDateTime::now_utc() + time::Duration::days(1))
         .format(&Rfc3339)
         .unwrap();
-    check_origin_permissions(0, 1, &future, &future);
+    for began in [0, 1] {
+        check_origin_permissions((began, 0, 1), &future, &future);
+    }
 }
 
-fn check_origin_permissions(since: i128, confirmed: i64, call_at: &str, inner_at: &str) {
+fn check_origin_permissions(from: (i64, i128, i64), call_at: &str, inner_at: &str) {
     let mut first = bash();
     first["timestamp"] = json!(call_at);
     first["message"]["content"]
@@ -1090,8 +1091,7 @@ fn check_origin_permissions(since: i128, confirmed: i64, call_at: &str, inner_at
                 lines.iter().cloned(),
                 true,
                 CopiedMode::Own,
-                since,
-                confirmed,
+                from,
                 checkpoint,
             );
             assert_eq!(sums.head[0], 2);

@@ -1,6 +1,8 @@
 //! move snapshot upload calls into upload.
 
 use super::anyhow;
+use crate::snapshot_client::{settled_cache_state_echo, SnapshotBatchResponse};
+use crate::snapshots::snapshot_upload_body_witness_with_cache_state;
 
 use super::conflict_probe_after;
 use super::current_unix_seconds;
@@ -1300,6 +1302,57 @@ pub(crate) fn snapshot_packing_json_length<T: Serialize + ?Sized>(
     Ok(length.bytes)
 }
 
+/// Every session upload goes through here (`finish_sync_source`). A session
+/// goes up with one shared server name for each connector that its log knows
+/// only by an id. Only the sent copy changes: the session as read, its
+/// fingerprint and what this Mac keeps about it have the logged name, so a
+/// settled session is not sent again for the name it goes up under. If an
+/// update renames tools between a session's two head probes, the second can
+/// conflict; a successful retry then sends both probes once more. A session
+/// whose last answer was lost before the update can need one more full send.
+///
+/// The server answers with the digest of the body it stored. For a renamed
+/// session the answer returns with the digest which that body has under the
+/// logged name: the caller compares and keeps digests of the session as read.
+pub(super) fn send_named(
+    request: &SnapshotBatchRequest<&SnapshotItem>,
+    send: impl FnOnce(&SnapshotBatchRequest<&SnapshotItem>) -> Result<SnapshotBatchResponse>,
+) -> Result<SnapshotBatchResponse> {
+    let source = SnapshotSource::from_api_slug(&request.source);
+    if !source.is_some_and(SnapshotSource::names_connectors_by_id) {
+        return send(request);
+    }
+    let named = crate::upload_policy::name_connectors;
+    let sent: Vec<(usize, SnapshotItem)> = request
+        .snapshots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| Some((index, named(item)?)))
+        .collect();
+    if sent.is_empty() {
+        return send(request);
+    }
+    let mut response = send(&request_with_replacements(request, &sent))?;
+    let stored = response.accepted_entities.iter_mut();
+    for reference in stored.chain(&mut response.unchanged_entities) {
+        let Some((index, copy)) = sent.iter().find(|(_, copy)| {
+            copy.source_session_id == reference.source_session_id
+                && copy.snapshot_fingerprint == reference.snapshot_fingerprint
+        }) else {
+            continue;
+        };
+        if reference.body_witness_digest.is_none() {
+            continue;
+        }
+        let item = request.snapshots[*index];
+        let digest = settled_cache_state_echo(reference, copy)
+            .and_then(|state| snapshot_upload_body_witness_with_cache_state(item, &state))
+            .unwrap_or_else(|| snapshot_upload_body_witness(item));
+        reference.body_witness_digest = Some(digest);
+    }
+    Ok(response)
+}
+
 /// Size preflight before each POST. A body the preflight refuses sheds, in
 /// this order and only while still refused: the whole instruction list,
 /// then the MCP roster, then counted request positions. These are display
@@ -2035,3 +2088,6 @@ where
         Ok(ResumableUploadResult::Completed)
     }
 }
+
+#[cfg(test)]
+mod tests;

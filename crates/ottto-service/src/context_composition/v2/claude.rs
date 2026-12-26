@@ -398,6 +398,8 @@ fn start_reply(
 ) {
     let cwd = state.cwd.as_deref().map(Path::new);
     let ctx = out.ctx(state, cwd, state.has_rendered, author);
+    let since = (state.counts.last()).and_then(|r| Some(r.names_since?.max(r.names_first)));
+    let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
     let Some((starts, Some(window))) = out.start_counter(&mut state.counts, false) else {
         return;
     };
@@ -411,6 +413,7 @@ fn start_reply(
         ctx,
         images: ImageRule::claude(window.model()),
         labels,
+        names: since.unwrap_or(i128::MAX)..=now,
     };
     if let Some(place) = &mut out.place {
         // A request's lines are earlier in the file, each read at most twice:
