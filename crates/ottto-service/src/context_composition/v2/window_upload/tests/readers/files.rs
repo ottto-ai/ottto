@@ -133,7 +133,7 @@ fn groups_and_refusals_never_keep_the_original_path() {
         ("/work/.claude/plans/a.rs", Place::Agent),
         ("/work/.codex/notes/a.rs", Place::Agent),
         ("/tmp/a.rs", Place::Temporary),
-        ("/work/elsewhere/a.rs", Place::Outside),
+        ("/etc/hosts", Place::Outside),
     ] {
         let name = out.file_share(Part::FileTool, Some(raw), true).unwrap();
         assert!(name.0 == Some(place) && name.1.is_none());

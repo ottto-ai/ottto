@@ -133,7 +133,9 @@ impl Names<'_> {
         })
     }
 
-    fn file_name(&mut self, raw: &str, labels: bool) -> Name {
+    /// A file of the scope's repository has its path, wherever the repository
+    /// lies. Another file goes by the group it is in, a missing one by neither.
+    pub(super) fn file_name(&mut self, raw: &str, labels: bool) -> Name {
         let mut name = Name(None, None, Some(file_type(Some(raw))));
         if !labels {
             return name;
@@ -141,38 +143,38 @@ impl Names<'_> {
         let Some(full) = self.full_path(raw) else {
             return name;
         };
-        let path = Path::new(full.as_ref());
-        if !path.is_absolute() {
+        if let Some(relative) = self.relative_path(&full) {
+            name.1 = checked_file_path(&relative).or_else(kinds::names::refused);
             return name;
         }
+        let path = Path::new(full.as_ref());
         let home = match self {
             Self::Resolve { cache, .. } => cache.home.as_deref(),
             _ => None,
         };
         let folder = home.and_then(|h| path.strip_prefix(h).ok());
-        if folder.is_some_and(|p| p.starts_with(".claude") || p.starts_with(".codex")) {
-            name.0 = Some(FilePlace::Agent);
-        } else if folder.is_none()
-            && [
-                "/tmp",
-                "/private/tmp",
-                "/var/tmp",
-                "/private/var/tmp",
-                "/var/folders",
-                "/private/var/folders",
-            ]
-            .iter()
-            .any(|dir| path.starts_with(dir))
-        {
-            name.0 = Some(FilePlace::Temporary);
-        } else if let Some(relative) = self.relative_path(&full) {
-            name.1 = checked_file_path(&relative).or_else(kinds::names::refused);
+        let agent = |p: &Path| p.starts_with(".claude") || p.starts_with(".codex");
+        name.0 = if !path.is_absolute() {
+            None
+        } else if folder.is_some_and(agent) {
+            Some(FilePlace::Agent)
+        } else if folder.is_none() && TEMPORARY.iter().any(|dir| path.starts_with(dir)) {
+            Some(FilePlace::Temporary)
         } else {
-            name.0 = Some(FilePlace::Outside);
-        }
+            path.symlink_metadata().ok().map(|_| FilePlace::Outside)
+        };
         name
     }
 }
+
+const TEMPORARY: [&str; 6] = [
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+];
 
 /// Apply the same check to newly resolved names and to saved names.
 pub(super) fn checked_file_path(path: &str) -> Option<Box<str>> {

@@ -130,6 +130,34 @@ fn lists(
     (state.session.to_string(), rows, agg)
 }
 
+#[test]
+fn the_own_repository_keeps_its_paths_inside_an_agent_folder() {
+    use crate::context_counter::files::Place;
+    let root = folders();
+    fs::create_dir_all(root.join(".claude/other/.git/objects")).unwrap();
+    fs::create_dir_all(root.join(".claude/other/.git/refs")).unwrap();
+    fs::write(root.join(".claude/other/.git/HEAD"), "x").unwrap();
+    fs::write(root.join(".claude/other/a.rs"), "x").unwrap();
+    fs::rename(root.join("repo"), root.join(".claude/repo")).unwrap();
+    let hash = repository_hash(&root.join(".claude/repo")).unwrap();
+    let mut cache = GitRootCache::v2();
+    cache.home = Some(root.clone());
+    let mut names = Names::Resolve {
+        cache: &mut cache,
+        repository_hash: Some(&hash),
+    };
+    for (file, place, path) in [
+        (".claude/repo/src/a.rs", None, Some("src/a.rs")),
+        (".claude/other/a.rs", Some(Place::Agent), None),
+        ("outside/inner/src/a.rs", Some(Place::Outside), None),
+        ("outside/inner/src/gone.rs", None, None),
+    ] {
+        let name = names.file_name(root.join(file).to_str().unwrap(), true);
+        assert!(name.0 == place, "{file}");
+        assert_eq!(name.1.as_deref(), path, "{file}");
+    }
+}
+
 fn claude(root: &Path, calls: &[(&str, Value)]) -> Vec<FileRow> {
     let lines = [asks(root, calls), answers(calls.len())];
     files(root, Source::Claude, "s.jsonl", &lines).1
