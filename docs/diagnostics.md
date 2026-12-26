@@ -1182,18 +1182,20 @@ records it (length, modification time and birth; the re-arm itself changes none
 of these): one attempt per unchanged file per process, and a changed file is
 attempted again no sooner than six hours after its last attempt. Attempts are
 remembered in RAM only, for at most 4,096 files, so a restart allows one more
-attempt per file. The re-read reads Full as `census_verify`, and a loss-free one
-releases the root. When an attempt's read finishes on the same file state and
-leaves the record unverified (a parse that is never loss-free), the root stays
-held and the file is not read again until it changes.
+attempt per file. The re-read reads Full as `census_verify`, also when the file
+has grown since it was queued, and a loss-free one releases the root. A grown
+file whose growth Full is paced reads its appended bytes as usual instead. When
+an attempt's read finishes on the same file state and leaves the record
+unverified (a parse that is never loss-free), the root stays held and the file
+is not read again until it changes.
 `census_hold_release_full{outcome}` counts these attempts as process totals on
 the existing `local snapshot census claude parse reasons` stderr line, after
 `identity_incomplete_holds_cleared_process_total`, one
 ` census_hold_release_full{outcome="<name>"}=<count>` field per nonzero
-outcome: `attempted` (a re-read was queued), `verified` (its read finished on
-the same file state with the record verified, so the root is released),
-`unverifiable` (it finished with the record still unverified; counted once per
-file state) and `waiting` (owed, but the attempt memory was full of files it
+outcome: `attempted` (a re-read was queued), `verified` (its read finished with
+the record verified, so the root is released), `unverifiable` (it finished on
+the same file state with the record still unverified; counted once per file
+state) and `waiting` (owed, but the attempt memory was full of files it
 must remember, so it waits for a later page). A read's outcome is counted at
 the next pre-save step, so it shows on a later line; the line prints only on a
 page with one of its other reasons. Counts only, no path or id. A

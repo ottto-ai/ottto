@@ -321,6 +321,172 @@ fn an_unverifiable_identity_hold_reads_full_once_per_file_state() {
     sampled_scan::set_test_now(None);
 }
 
+/// A second session's file beside the fixture's, and one response line of it.
+fn second_session(fixture: &ScanFixture) -> Fixture {
+    let other = Fixture(fixture.root.join("second-session.jsonl"));
+    fs::write(&other.0, "").unwrap();
+    other
+}
+
+fn second_usage(n: u64, id: usize) -> Value {
+    let mut line = usage(SnapshotSource::ClaudeCode, n, id, "fixture-model");
+    line["sessionId"] = json!("second-session");
+    line["requestId"] = json!(format!("second-req-{id}"));
+    line["message"]["id"] = json!(format!("second-response-{id}"));
+    line
+}
+
+/// Bodies in session order: a hinted page and a listing meet files differently.
+fn bodies_by_session(scan: SourceScanResult) -> Vec<Value> {
+    let mut bodies = production_body(SnapshotSource::ClaudeCode, scan)
+        .as_array()
+        .unwrap()
+        .clone();
+    bodies.sort_by_key(|body| body["source_session_id"].as_str().unwrap().to_owned());
+    bodies
+}
+
+/// [money] A held file that grows between every two pages gets its queued
+/// verifying Full on the next page, then only Tails until six hours after
+/// that attempt, when one more is allowed. Another session that grows on the
+/// same pages is read on each of them. Every page's bodies equal the cold
+/// Full's.
+#[test]
+fn a_held_file_that_keeps_growing_reads_full_once_per_six_hours() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let source = SnapshotSource::ClaudeCode;
+    let fixture = ScanFixture::new(source);
+    let other = second_session(&fixture);
+    let cache = Arc::new(sampled_scan::SharedCache::default());
+    let roots = [fixture.root.clone()];
+    let start = sampled_scan::now_seconds();
+    sampled_scan::set_test_now(Some(start));
+    fixture.file.append(&usage(source, 100, 0, "fixture-model"));
+    other.append(&second_usage(90, 0));
+    let (mut index, first, modes) = production_scan(
+        &fixture,
+        source,
+        ScanIndex::default(),
+        Some(cache.clone()),
+        "account-a",
+    );
+    assert_eq!(modes, (2, 0, 0), "first reads");
+    let key = local_index_key(&fixture.file.0);
+    let pace = crate::snapshots::LISTING_OWED_PACE_SECONDS;
+    let (mut attempts, mut verified) = (0, 0);
+    for (step, (after, attempted)) in [(0, true), (1, false), (pace - 1, false), (pace, true)]
+        .into_iter()
+        .enumerate()
+    {
+        sampled_scan::set_test_now(Some(start + after));
+        seed_identity_incomplete_hold(&mut index, &fixture.file.0);
+        first.queue_identity_hold_rereads(&mut index, &roots, BACKFILL_WINDOW_DAYS);
+        attempts += u64::from(attempted);
+        assert_eq!(
+            claude_request_census::census_hold_release_full_totals(),
+            hold_release_full(attempts, verified, 0),
+            "step {step}: queued at most once per six hours"
+        );
+        let (n, id) = (130 + step as u64 * 30, step + 1);
+        fixture.file.append(&usage(source, n, id, "fixture-model"));
+        other.append(&second_usage(n, id));
+        let ((next, scan, modes), records) = crate::local_resource_diagnostics::capture(|| {
+            production_scan_hinted(
+                &fixture,
+                source,
+                index,
+                Some(cache.clone()),
+                "account-a",
+                &[fixture.file.0.clone(), other.0.clone()],
+            )
+        });
+        if attempted {
+            assert_eq!(modes, (1, 1, 0), "step {step}: one Full, the other Tails");
+            assert_eq!(page_full_reasons(&records), json!({"census_verify": 1}));
+            assert!(
+                !claude_request_census::holds_for_verifying_read(&next, &key),
+                "step {step}: the loss-free Full releases the root"
+            );
+        } else {
+            assert_eq!(modes, (0, 2, 0), "step {step}: both files Tail");
+        }
+        let (_, cold, _) =
+            production_scan(&fixture, source, ScanIndex::default(), None, "account-a");
+        let read = bodies_by_session(scan);
+        assert_eq!(read.len(), 2, "step {step}: both sessions on this page");
+        assert_eq!(read, bodies_by_session(cold), "step {step}");
+        // The page's own pre-save step judges its finished attempt.
+        index = next;
+        first.queue_identity_hold_rereads(&mut index, &roots, BACKFILL_WINDOW_DAYS);
+        verified += u64::from(attempted);
+        assert_eq!(
+            claude_request_census::census_hold_release_full_totals(),
+            hold_release_full(attempts, verified, 0),
+            "step {step}: the grown file's verifying read is counted"
+        );
+    }
+    sampled_scan::set_test_now(None);
+}
+
+/// [money] While the growth pace would refuse the verifying Full, a queued
+/// held file that has grown reads its appended bytes as usual instead of
+/// waiting out the pace, and the file is not marked for another try.
+#[test]
+fn a_paced_verifying_read_tails_the_growth_instead_of_deferring_it() {
+    if !crate::heap_layout_bound::layout_supported() {
+        return;
+    }
+    let source = SnapshotSource::ClaudeCode;
+    let fixture = ScanFixture::new(source);
+    let cache = Arc::new(sampled_scan::SharedCache::default());
+    let start = sampled_scan::now_seconds();
+    sampled_scan::set_test_now(Some(start));
+    fixture.file.append(&usage(source, 100, 0, "fixture-model"));
+    let (mut index, _, _) = production_scan(
+        &fixture,
+        source,
+        ScanIndex::default(),
+        Some(cache.clone()),
+        "account-a",
+    );
+    let key = local_index_key(&fixture.file.0);
+    for (step, (after, expected)) in [(0, (1, 0, 0)), (60, (0, 1, 0))].into_iter().enumerate() {
+        sampled_scan::set_test_now(Some(start + after));
+        seed_identity_incomplete_hold(&mut index, &fixture.file.0);
+        // The explicit-reparse witness, as a released account hold leaves it.
+        index
+            .files
+            .get_mut(&key)
+            .unwrap()
+            .source_file_fingerprint
+            .clear();
+        fixture
+            .file
+            .append(&usage(source, 130 + after, step + 1, "fixture-model"));
+        let (next, scan, modes) = production_scan_hinted(
+            &fixture,
+            source,
+            index,
+            Some(cache.clone()),
+            "account-a",
+            std::slice::from_ref(&fixture.file.0),
+        );
+        assert_eq!(modes, expected, "step {step}");
+        let (_, cold, _) =
+            production_scan(&fixture, source, ScanIndex::default(), None, "account-a");
+        assert_eq!(
+            production_body(source, scan),
+            production_body(source, cold),
+            "step {step}: the page carries all usage"
+        );
+        assert!(!next.files[&key].source_file_fingerprint.is_empty());
+        index = next;
+    }
+    sampled_scan::set_test_now(None);
+}
+
 /// [behaviour] Hold-only removal requires stable rooted absence twice.
 #[test]
 fn hold_only_inventory_requires_two_secure_absence_observations() {

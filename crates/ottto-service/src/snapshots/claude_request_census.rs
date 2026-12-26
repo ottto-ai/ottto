@@ -1505,8 +1505,8 @@ crate::local_resource_diagnostics::process_static!(fn with_hold_attempts:
 pub(super) struct HoldReleaseFull {
     /// Re-reads queued, one per held file state.
     pub(super) attempted: u64,
-    /// Attempts whose read finished on the same file state with the record
-    /// verified: the root is no longer held.
+    /// Attempts whose read finished with the record verified, also when the
+    /// file grew before it: the root is no longer held.
     pub(super) verified: u64,
     /// Attempts whose read finished on the same file state and left the
     /// record unverified: counted once, kept held, and not retried until the
@@ -1601,26 +1601,26 @@ pub(super) fn take_hold_rereads(index: &ScanIndex, now: u64) -> HoldRereads {
             let Some(entry) = index.files.get(key.as_str()) else {
                 continue;
             };
-            if FileStamp::of(entry) != attempt.stamp {
-                attempt.judged = true;
-                continue;
-            }
+            let changed = FileStamp::of(entry) != attempt.stamp;
             // The read finished once a parse wrote the entry and its record
             // at one revision again.
-            let Some(record) = index
+            let record = index
                 .claude_request_census
                 .get(key.as_str())
-                .filter(|record| fingerprint_matches(record, &entry.source_file_fingerprint))
+                .filter(|record| fingerprint_matches(record, &entry.source_file_fingerprint));
+            if !changed && record.is_none() {
+                continue;
+            }
+            attempt.judged = true;
+            let Some(record) =
+                record.filter(|record| record.current_derivation() && record.not_twin_or_retired())
             else {
                 continue;
             };
-            attempt.judged = true;
-            if record.current_derivation() && record.not_twin_or_retired() {
-                if record.unverified {
-                    out.counts.unverifiable += 1;
-                } else {
-                    out.counts.verified += 1;
-                }
+            if !record.unverified {
+                out.counts.verified += 1;
+            } else if !changed {
+                out.counts.unverifiable += 1;
             }
         }
         for (key, record) in index.claude_request_census.records() {
