@@ -367,8 +367,9 @@ before the first write or when it wrote both buckets), pause since the previous 
 the detector's boundary rule) and lifetime switch. A pause of 5 minutes or more also carries the
 previous request's size in 100K-token bands. Subagent files add the provider's built-in flag.
 The list follows the admission of the file's context numbers: a family file outside the batch,
-read on from its saved place, does not withhold it. A request that two subagent files hold is
-counted as the money fold counts it. Nothing is stored. The list sits outside the session fingerprint and the body witness, so it
+read on from its saved place, does not withhold it. A request the money fold sets aside is left
+out, also when its owner is outside the batch. Nothing is stored. The list sits outside the
+session fingerprint and the body witness, so it
 travels with the session's next upload that changes usage. Coverage is complete or partial, never
 silent, and the schema version changes with any counting rule.
 
