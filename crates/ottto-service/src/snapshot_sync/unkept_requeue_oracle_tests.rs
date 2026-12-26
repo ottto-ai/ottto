@@ -1158,59 +1158,10 @@ fn ack_failure_boundaries_preserve_file_debt_and_accepted_placement() {
             }
             let final_route = result(&final_page, Mode::Restart);
             if fault == "malformed_ack" {
-                money_oracle::assert_placement_equivalent(&cold, &final_route);
-                let mut differences = Vec::new();
-                money_oracle::entity_differences(&cold, &final_route, &mut differences);
-                assert!(differences.is_empty(), "{}", differences.join("\n"));
-
-                // The retry now carries admitted context posture, pauses and
-                // sizes. Only cache observations remain a pinned gap behind
-                // the in-batch rule; every other field and every sibling must
-                // equal the cold body.
                 let (entity, _, _) = retried.as_ref().expect("refused entity retried");
                 assert_eq!(entity, ROOT);
-                let mut expected = cold.snapshots.clone();
-                let body = expected.get_mut(entity).unwrap();
-                let actual = &final_route.snapshots[entity];
-                // Name every remaining omission in one failure so the native CI
-                // fixture verifies the shrinking gap without hiding restored fields.
-                let omitted = [
-                    "/cache_observations",
-                    "/cache_pause_counts",
-                    "/context_size_counts",
-                    "/compaction_count",
-                    "/first_own_request_at",
-                    "/first_turn_context_tokens",
-                    "/last_turn_context_tokens",
-                    "/peak_context_fill_tokens",
-                    "/session_start/first_request_cache_read_tokens",
-                    "/session_start/first_request_cache_write_1h_tokens",
-                    "/session_start/first_request_cache_write_5m_tokens",
-                    "/session_start/first_request_uncached_input_tokens",
-                    "/session_start/opening_file_overflow",
-                    "/session_start/opening_output_tokens",
-                    "/session_start/opening_request_count",
-                    "/session_start/opening_tool_calls",
-                    "/session_start/opening_truncated_outputs",
-                    "/session_start/request_2_context_tokens",
-                    "/session_start/request_3_context_tokens",
-                ]
-                .into_iter()
-                .filter(|path| actual.pointer(path).is_none())
-                .collect::<Vec<_>>();
-                assert_eq!(
-                    omitted,
-                    ["/cache_observations"],
-                    "remaining retry omissions"
-                );
-                for path in omitted {
-                    let key = path.strip_prefix('/').unwrap();
-                    assert!(body.as_object_mut().unwrap().remove(key).is_some());
-                }
-                assert_eq!(expected, final_route.snapshots, "only the pinned omissions");
-            } else {
-                money_oracle::assert_equivalent(&cold, &final_route);
             }
+            money_oracle::assert_equivalent(&cold, &final_route);
         }
     });
 }

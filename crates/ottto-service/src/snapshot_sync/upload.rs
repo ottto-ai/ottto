@@ -414,6 +414,18 @@ pub(super) fn prepare_snapshot_cache_for_upload(
         snapshot,
         progress.accepted_cache_states.get(&key),
     );
+    // An owed answer without a saved state cannot tell which rows the receiver
+    // holds. A partial list merges onto them, so it could pass the state bounds
+    // there and refuse the whole body. It goes without rows: the receiver keeps
+    // its own and returns them, and the next upload is prepared against them.
+    if let Some(patch) = snapshot.cache_observations.as_mut().filter(|patch| {
+        patch.coverage == "partial"
+            && progress.head_conflict_challenges.contains_key(&key)
+            && !progress.accepted_cache_states.contains_key(&key)
+    }) {
+        *patch = crate::snapshots::cache_observations::CacheObservations::partial(None);
+        snapshot.cache_observations_state = crate::snapshots::cache_state_from_patch(None, patch);
+    }
 }
 
 /// Reserve growth from the ACKed cache predecessor without changing the local
@@ -468,7 +480,8 @@ pub(super) fn snapshot_upload_batch_class(snapshot: &SnapshotItem) -> u8 {
 /// body itself, its fingerprint and its witness are unchanged.
 /// `replacement_owed` (negotiated, real-Full session) may also mark the patch
 /// a full replacement when no local cache state exists: that patch already
-/// completes from empty, so only the receiver's predecessor changes.
+/// completes from empty, so only the receiver's predecessor changes. Only a
+/// complete list replaces; a partial one merges onto the receiver's rows.
 pub(super) fn attach_head_conflict_answers(
     snapshots: &mut [SnapshotItem],
     progress: &SnapshotUploadProgress,
@@ -505,6 +518,7 @@ pub(super) fn attach_head_conflict_answers(
         ));
         if let Some(patch) = snapshot.cache_observations.as_mut().filter(|patch| {
             replacement_owed(&key)
+                && patch.coverage == "complete"
                 && !progress.accepted_cache_states.contains_key(&key)
                 && patch.operations.iter().all(|operation| {
                     matches!(operation, crate::snapshots::cache_observations::Operation::Upsert { observation }

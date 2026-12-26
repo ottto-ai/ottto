@@ -217,11 +217,7 @@ pub(in crate::snapshots) fn cache_state_within_limits(state: &Value) -> bool {
     }) && crate::canonical_json::canonicalize(state)
         .is_ok_and(|bytes| bytes.len() <= cache_observations::MAX_STATE_BYTES)
 }
-/// One session's cache wire, shared by every source. A replayed request is
-/// one request; a conflicting replay or an unparseable time cannot certify
-/// an omitted count, nor can an incomplete request book: those ship
-/// `partial` with no rows. Rows stay in session order, so an upload that
-/// must trim drops the latest first.
+#[cfg(test)]
 pub(in crate::snapshots) fn cache_wire<'a>(
     session: &str,
     requests: impl IntoIterator<Item = &'a OwnedRequest>,
@@ -231,6 +227,11 @@ pub(in crate::snapshots) fn cache_wire<'a>(
     cache_wire_from_unique(session, unique.as_deref().filter(|_| complete))
 }
 
+/// One session's cache wire, shared by every source. A replayed request is
+/// one request; a conflicting replay or an unparseable time cannot certify
+/// an omitted count, nor can an incomplete request book: those pass no list
+/// and ship `partial` with no rows. Rows stay in session order, so an upload
+/// that must trim drops the latest first.
 pub(in crate::snapshots) fn cache_wire_from_unique(
     session: &str,
     unique: Option<&[OwnedRequest]>,

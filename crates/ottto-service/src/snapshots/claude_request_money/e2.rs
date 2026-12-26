@@ -43,8 +43,7 @@ pub(crate) use self::copies::{
     reconcile_carrier_images_for_test,
 };
 pub(in crate::snapshots) use self::copies::{
-    copied_file_holders, earlier_holders, first_own_turn_at, selected_twin_roots, Carriers,
-    CopyOwnership,
+    copied_file_holders, first_own_turn_at, selected_twin_roots, Carriers, CopyOwnership,
 };
 pub(crate) use self::copies::{decide_page_copies_planned, page_content_holds};
 #[cfg(test)]

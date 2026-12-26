@@ -2,6 +2,7 @@
 //! evidence pass, the reported-usage entry points over the index and the
 //! local API rows, and the family-root helpers they key by.
 
+use crate::snapshots::usage::cache_observations::upload::{cache_wire_from_unique, unique_owned};
 use crate::snapshots::usage::cache_pause_counts::{CachePauseCounts, PauseRow};
 use crate::snapshots::usage::context_size_counts::{bust, ContextSizeCounts};
 use crate::snapshots::*;
@@ -121,13 +122,11 @@ fn apply_claude_reported_usage_with_index_and_rows(
         .map(|entry| entry.source_file_fingerprint.as_str())
         .filter(|revision| !revision.is_empty())
         .collect::<BTreeSet<_>>();
-    // `own_entry` gates context posture and, through its verdict, the pause and
-    // size counts: a record also binds to its own index entry at the record's
-    // revision, including an ordinary unverified Tail read, so an idle member
-    // outside this batch keeps its family's posture and counts. The record must
-    // still be complete and current, and its fingerprint must match. Cache rows
-    // keep the in-batch rule.
-    let census_roots = |own_entry: bool| {
+    // An unverified record outside this batch (an ordinary Tail read) binds to
+    // its own index entry at the record's revision, so an idle member keeps its
+    // family's posture, counts and cache rows. It must be complete and current,
+    // and its fingerprint must match. A verified record needs no binding here.
+    let mut posture_uncertified_roots = {
         index
             .claude_request_census
             .records()
@@ -140,10 +139,10 @@ fn apply_claude_reported_usage_with_index_and_rows(
                     && !(record.can_bind_recomposed_body()
                         && (snapshots.iter().any(|item| {
                             item.source_file_fingerprint.as_deref().is_some_and(bound)
-                        }) || own_entry
-                            && index.files.get(key.as_str()).is_some_and(|entry| {
-                                bound(entry.source_file_fingerprint.as_str())
-                            })))
+                        }) || index
+                            .files
+                            .get(key.as_str())
+                            .is_some_and(|entry| bound(entry.source_file_fingerprint.as_str()))))
             })
             .map(|(key, _)| key)
             .chain(
@@ -157,8 +156,6 @@ fn apply_claude_reported_usage_with_index_and_rows(
             .map(|(root, _)| root)
             .collect::<BTreeSet<_>>()
     };
-    let mut uncertified_roots = census_roots(false);
-    let mut posture_uncertified_roots = census_roots(true);
     let mut prefix_excluded_bodies = 0u64;
     let prefix_roots = snapshots
         .iter()
@@ -172,8 +169,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
         })
         .map(claude_snapshot_family_root)
         .collect::<Vec<_>>();
-    posture_uncertified_roots.extend(prefix_roots.iter().cloned());
-    uncertified_roots.extend(prefix_roots);
+    posture_uncertified_roots.extend(prefix_roots);
     crate::local_resource_diagnostics::cache_lifecycle::add(
         crate::local_resource_diagnostics::cache_lifecycle::Event::PrefixExcludedBody,
         prefix_excluded_bodies,
@@ -207,8 +203,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
     let mut context_file_birth = ClaudeContextFileBirthCounts::default();
     #[cfg(test)]
     let mut posture_admissions = BTreeMap::new();
-    let cache_births = sources::claude::context_file_birth::cache_content_births(snapshots);
-    for (item, cache_birth) in snapshots.iter_mut().zip(cache_births) {
+    for item in snapshots.iter_mut() {
         let root_session_id = claude_snapshot_family_root(item);
         if posture_uncertified_roots.contains(&root_session_id) {
             clear_claude_context_posture(item);
@@ -231,30 +226,36 @@ fn apply_claude_reported_usage_with_index_and_rows(
             #[cfg(not(test))]
             let _ = verdict;
         }
-        // Cache rows ship only for an owned file (an Admitted file birth),
-        // and only its own requests: those not more than the copy slack
-        // before its content birth. No content birth (no timed own response)
-        // ships nothing. The pause and size counts read the same requests; the
-        // money fold has already set copies aside, also those of a file outside
-        // this batch, so they need only the Admitted verdict.
-        let owned_birth = cache_birth
-            .filter(|_| item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted));
-        (item.cache_pause_counts, item.context_size_counts) = owned_birth
-            .and_then(|birth| claude_request_counts(item, birth))
-            .map(|(pauses, sizes)| (Some(pauses), sizes))
-            .unwrap_or_default();
-        let cache_birth = owned_birth.filter(|_| !uncertified_roots.contains(&root_session_id));
-        item.cache_observations = cache_birth.map(|birth| {
-            cache_wire(
-                &item.source_session_id,
-                item.cache_requests.iter().filter(|request| {
+        // Cache rows and the pause and size counts ship only for an owned
+        // file (an Admitted file birth) and read one list: its own requests,
+        // those not more than the copy slack before its content birth. No
+        // content birth (no timed own response) ships nothing. A repeated id
+        // with a different request leaves no list, before the money fold's
+        // decision is read. A copy that fold has set aside is left out of
+        // both, also when the billing file is outside this batch.
+        let owned = (item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted))
+            .then(|| sources::claude::context_file_birth::cache_content_birth(item))
+            .flatten()
+            .map(|birth| {
+                unique_owned(item.cache_requests.iter().filter(|request| {
                     sources::claude::context_file_birth::cache_owns(
                         birth,
                         &request.slot.occurred_at,
                     )
-                }),
-                item.cache_requests_complete,
-            )
+                }))
+                .filter(|_| item.cache_requests_complete)
+            });
+        (item.cache_pause_counts, item.context_size_counts) = owned
+            .as_ref()
+            .and_then(|owned| claude_request_counts(item, owned.as_deref()))
+            .map(|(pauses, sizes)| (Some(pauses), sizes))
+            .unwrap_or_default();
+        item.cache_observations = owned.map(|owned| {
+            let billed = owned.map(|mut owned| {
+                owned.retain(|request| !money_set_aside(item, &request.slot.request_ref));
+                owned
+            });
+            cache_wire_from_unique(&item.source_session_id, billed.as_deref())
         });
         // Context posture participates in semantic identity. Recompute after
         // the ownership fold.
@@ -277,6 +278,18 @@ fn apply_claude_reported_usage_with_index_and_rows(
     disposition
 }
 
+/// The money fold set this request aside as a copy: another file bills it. An
+/// id with several responses here can have one set aside and one billed, so it
+/// stays.
+fn money_set_aside(item: &SnapshotItem, request: &str) -> bool {
+    item.claude_money
+        .as_deref()
+        .zip(item.claude_usage_occurrences.get(request))
+        .is_some_and(|(fold, occurrence)| {
+            fold.is_skipped(occurrence.sequence) && !fold.is_ambiguous(request)
+        })
+}
+
 /// One owned file's pause and context size counts (`usage/cache_pause_counts.rs`): the
 /// requests its cache rows read, less those the money fold does not count (a
 /// set-aside copy, zero usage), keyed by each one's money hour, model and
@@ -284,14 +297,11 @@ fn apply_claude_reported_usage_with_index_and_rows(
 /// out and makes the list partial. None without a money fold.
 fn claude_request_counts(
     item: &SnapshotItem,
-    birth: i128,
+    owned: Option<&[OwnedRequest]>,
 ) -> Option<(CachePauseCounts, Option<ContextSizeCounts>)> {
-    use crate::snapshots::usage::cache_observations::{comparable, upload::unique_owned};
+    use crate::snapshots::usage::cache_observations::comparable;
     let fold = item.claude_money.as_deref()?;
-    let owned = unique_owned(item.cache_requests.iter().filter(|request| {
-        sources::claude::context_file_birth::cache_owns(birth, &request.slot.occurred_at)
-    }));
-    let Some(owned) = owned.filter(|_| item.cache_requests_complete) else {
+    let Some(owned) = owned else {
         return Some((
             CachePauseCounts::new(false, item.claude_subagent_builtin, &[]),
             None,
@@ -306,7 +316,7 @@ fn claude_request_counts(
         .claude_context_curve_request_index_complete
         .then_some(0u64);
     let markers = &item.claude_context_curve_boundaries;
-    for request in &owned {
+    for request in owned {
         let Some(occurrence) = item.claude_usage_occurrences.get(&request.slot.request_ref) else {
             complete = false;
             continue;

@@ -173,9 +173,9 @@ fn a_held_growing_session_gets_its_full_read_and_every_row_back() {
 
 /// [money] A session that ended while held still gets its verifying read,
 /// without any new line in the file, and is offered again with the cold
-/// Full's money rows and context numbers. That read is of the held file only.
-/// Its cache rows come back with it unless another family file, read on from
-/// its saved place, is outside the page: the cache rows' in-batch rule.
+/// Full's money rows, cache rows and context numbers. That read is of the held
+/// file only, also when a family file read on from its saved place is outside
+/// the page.
 #[test]
 fn a_session_that_ended_while_held_is_read_full_and_offered_again() {
     for subagent_grew in [false, true] {
@@ -221,12 +221,8 @@ fn a_session_that_ended_while_held_is_read_full_and_offered_again() {
             for field in money_oracle::FIELDS.iter().chain(&context) {
                 assert_eq!(read[*field], cold[*field], "{field}");
             }
-            if subagent_grew {
-                assert!(read["cache_observations"].is_null());
-            } else {
-                for field in ["cache_observations", "cache_pause_counts"] {
-                    assert_eq!(read[field], cold[field], "{field}");
-                }
+            for field in ["cache_observations", "cache_pause_counts"] {
+                assert_eq!(read[field], cold[field], "{field}");
             }
         });
     }

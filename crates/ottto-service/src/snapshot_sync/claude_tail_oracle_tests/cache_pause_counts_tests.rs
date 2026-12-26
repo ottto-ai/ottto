@@ -2,6 +2,7 @@
 //! against the money rows, coverage, copies, the subagent flag and the
 //! cold Full, Tail and restart routes. Synthetic transcripts, made-up sizes.
 use super::*;
+use crate::snapshots::claude_request_census::CLAUDE_REQUEST_CENSUS_DERIVATION;
 
 const HAIKU_5_5: &str = "claude-haiku-5-5";
 
@@ -694,6 +695,14 @@ fn compaction_and_bust_pairs_survive_tail_restart_and_upgrade() {
             );
             let full = page(&c, ScanIndex::default(), 100, false);
             assert_eq!(sizes(&full, ROOT)["bust_requests"], 1);
+            // The response without usage carries the compaction mark, so it
+            // stays between the two and the rebuild is no unexpected loss.
+            let list = body(&full, ROOT).unwrap().cache_observations.as_ref();
+            let rebuilt = serde_json::to_value(&list.unwrap().operations[0]).unwrap();
+            assert_eq!(rebuilt["observation"]["affected_request_ref"], "b");
+            assert_eq!(rebuilt["observation"]["previous"]["request_ref"], "zero");
+            assert!(rebuilt["observation"]["baseline_request_ref"].is_null());
+            assert_eq!(rebuilt["observation"]["observation_kind"], "cold_start");
             let mut grown = if mode == Mode::Ram {
                 c.raw(&scanner, prior, 100, true, &[path])
             } else {
@@ -801,6 +810,8 @@ enum Outside {
     SealedPrefix,
     /// Its census record is of another revision.
     Stale,
+    /// Its census record was made by an older reading of the transcript.
+    OlderReading,
 }
 
 /// Read `c` Full, `outside` on from its saved place after `suffix`, then only
@@ -839,8 +850,16 @@ fn enriched(c: &Corpus, page: &Page, outside: &Path, case: Outside) -> Page {
     census.insert_for_test(
         key,
         record
-            .with_unverified_for_test(case != Outside::Verified)
-            .with_twin_for_test(case == Outside::Twin),
+            .with_unverified_for_test(!matches!(
+                case,
+                Outside::Verified | Outside::OlderReading
+            ))
+            .with_twin_for_test(case == Outside::Twin)
+            .with_derivation_for_test(if case == Outside::OlderReading {
+                CLAUDE_REQUEST_CENSUS_DERIVATION + 1
+            } else {
+                CLAUDE_REQUEST_CENSUS_DERIVATION
+            }),
     );
     let entry = page.index.files.get_mut(key).unwrap();
     match case {
@@ -848,51 +867,76 @@ fn enriched(c: &Corpus, page: &Page, outside: &Path, case: Outside) -> Page {
             entry.scan_identity_version = Some("semantic_sync:v2+sampled_unverified:v2:0:p".into())
         }
         Outside::Stale => entry.source_file_fingerprint = "f".repeat(64),
-        Outside::Unverified | Outside::Verified | Outside::Twin => {}
+        Outside::Unverified | Outside::Verified | Outside::Twin | Outside::OlderReading => {}
     }
     page.enrich(c);
     page
 }
 
+/// The session's cache list, and its rows' affected requests in order.
+fn cache_list<'a>(
+    page: &'a Page,
+    session: &str,
+) -> (
+    &'a crate::snapshots::cache_observations::CacheObservations,
+    Vec<&'a str>,
+) {
+    use crate::snapshots::cache_observations::Operation;
+    let list = body(page, session).unwrap().cache_observations.as_ref();
+    let list = list.expect("a cache list");
+    let rows = list.operations.iter().map(|operation| match operation {
+        Operation::Upsert { observation } => observation.affected_request_ref.as_str(),
+        Operation::Retract { event_id } => panic!("a scan never retracts: {event_id}"),
+    });
+    (list, rows.collect())
+}
+
+/// Rereads `kept` tokens from cache, or rebuilds the whole prompt with 0.
+fn cached_line(request: &str, at: &str, kept: u64) -> String {
+    usage_line(ROOT, request, at, HAIKU_5_5, [1, kept, 100_000 - kept, 0, 3])
+}
+
+fn cached_agent_line(request: &str, at: &str, kept: u64) -> String {
+    cached_line(request, at, kept).replacen('{', "{\"isSidechain\":true,", 1)
+}
+
 /// [regress] A subagent file read on from its saved place and outside the page
-/// withholds the root's cache rows, not its pause and size counts. They equal a
-/// cold read's, also once that file is verified. A path twin, a sealed prefix or
-/// a record of another revision still withholds them.
+/// keeps the root's cache rows, pause and size counts. They equal a cold
+/// read's, also once that file is verified. A path twin, a sealed prefix or a
+/// record of another revision still withholds them.
 #[test]
-fn a_family_file_outside_the_page_keeps_the_counts() {
+fn a_family_file_outside_the_page_keeps_the_rows_and_counts() {
     with_e2(|| {
         let mut c = corpus("pause-counts-outside");
         let root = c.root(
             ROOT,
-            &(line(ROOT, "r1", AT, 10) + &line(ROOT, "r2", "2026-08-02T07:02:00Z", 20)),
+            &(cached_line("r1", AT, 90_000) + &cached_line("r2", "2026-08-02T07:02:00Z", 0)),
         );
         let agent = c.agent(0, &agent_line("a1", "2026-08-02T07:02:30Z", 5));
         let read = grown_alone(
             &c,
             (&agent, &agent_line("a2", "2026-08-02T07:04:00Z", 6)),
-            (ROOT, &root, &line(ROOT, "r3", "2026-08-02T08:30:00Z", 30)),
+            (ROOT, &root, &cached_line("r3", "2026-08-02T08:30:00Z", 0)),
         );
         let cold = page(&c, ScanIndex::default(), 100, false);
-        assert!(body(&cold, ROOT).unwrap().cache_observations.is_some());
+        assert_eq!(cache_list(&cold, ROOT).1, ["r2", "r3"]);
         let expected = (counts(&cold, ROOT), sizes(&cold, ROOT));
         assert_eq!(cell_sums(&expected.0), money_sums(&cold, ROOT));
         let alone = |case| enriched(&c, &read, &agent, case);
         for case in [Outside::Unverified, Outside::Verified] {
             let page = alone(case);
             assert_eq!((counts(&page, ROOT), sizes(&page, ROOT)), expected);
-            assert_eq!(
-                body(&page, ROOT).unwrap().cache_observations.is_some(),
-                case == Outside::Verified
-            );
+            assert_eq!(cache_list(&page, ROOT), cache_list(&cold, ROOT), "{case:?}");
         }
         for case in [Outside::Twin, Outside::SealedPrefix, Outside::Stale] {
             let page = alone(case);
             let item = body(&page, ROOT).unwrap();
             assert!(item.cache_pause_counts.is_none(), "{case:?}");
             assert!(item.context_size_counts.is_none(), "{case:?}");
+            assert!(item.cache_observations.is_none(), "{case:?}");
         }
 
-        // The lists alone are no reason to send a session again.
+        // The pause and size counts alone are no reason to send a session again.
         let page = alone(Outside::Unverified);
         let item = body(&page, ROOT).unwrap().clone();
         let mut bare = item.clone();
@@ -912,71 +956,219 @@ fn a_family_file_outside_the_page_keeps_the_counts() {
         assert_eq!(sent.len(), 1);
         let (status, sent, _) = upload(&[item], &mut progress, ack);
         assert_eq!(status.unwrap(), ResumableUploadResult::Completed);
-        assert!(sent.is_empty(), "accepted without the lists, not sent again");
+        assert!(sent.is_empty(), "accepted without the counts, not sent again");
     });
 }
 
 /// [money] A subagent file repeats the root's last response. With the root read
-/// on from its saved place and outside the page, the subagent's money and counts
-/// both leave the response out.
+/// on from its saved place and outside the page, the response counts at the
+/// root: the subagent's money, counts and cache rows leave it out, as when
+/// both are on one page. A root record that is no proof for the money fold
+/// decides nothing: the subagent bills the response and lists its row.
 #[test]
 fn a_root_response_repeated_by_a_subagent_counts_once_with_the_root_outside() {
-    with_e2(|| {
-        let mut c = corpus("pause-counts-outside-root");
-        let fork = "2026-08-02T07:01:00Z";
-        let root = c.root(
-            ROOT,
-            &(line(ROOT, "r1", AT, 10) + &line(ROOT, "fork", fork, 20)),
-        );
-        let agent = c.agent(
-            0,
-            &(agent_line("fork", fork, 20) + &agent_line("a1", "2026-08-02T07:03:00Z", 5)),
-        );
-        let child = format!("{ROOT}_agent-000");
-        let read = grown_alone(
-            &c,
-            (&root, &line(ROOT, "r2", "2026-08-02T07:04:00Z", 30)),
-            (&child, &agent, &agent_line("a2", "2026-08-02T07:20:00Z", 6)),
-        );
-        let cold = page(&c, ScanIndex::default(), 100, false);
-        assert_eq!(body(&cold, ROOT).unwrap().request_count, 3);
-        assert_eq!(body(&cold, &child).unwrap().request_count, 2);
-        let expected = (counts(&cold, &child), sizes(&cold, &child));
-        for case in [Outside::Unverified, Outside::Verified] {
-            let page = enriched(&c, &read, &root, case);
-            assert_eq!(body(&page, &child).unwrap().request_count, 2, "{case:?}");
-            assert_eq!((counts(&page, &child), sizes(&page, &child)), expected);
-            assert_eq!(cell_sums(&counts(&page, &child)), money_sums(&page, &child));
-        }
-    });
+    // The fork's kept tokens, then the agent's first own response: within the
+    // copy slack of a cold fork, or after it and lower than a warm fork.
+    for (kept, own_at, own_kept, root_rows, billed_rows) in [
+        (0, "2026-08-02T07:01:30Z", 90_000, &["fork"][..], ["fork", "a2"]),
+        (90_000, "2026-08-02T07:02:30Z", 30_000, &[], ["a1", "a2"]),
+    ] {
+        with_e2(|| {
+            let mut c = corpus("pause-counts-outside-root");
+            let fork = "2026-08-02T07:01:00Z";
+            let root = c.root(
+                ROOT,
+                &(cached_line("r1", AT, 90_000) + &cached_line("fork", fork, kept)),
+            );
+            let agent = c.agent(
+                0,
+                &(cached_agent_line("fork", fork, kept)
+                    + &cached_agent_line("a1", own_at, own_kept)),
+            );
+            let child = format!("{ROOT}_agent-000");
+            let read = grown_alone(
+                &c,
+                (&root, &line(ROOT, "r2", "2026-08-02T07:04:00Z", 30)),
+                (
+                    &child,
+                    &agent,
+                    &cached_agent_line("a2", "2026-08-02T07:20:00Z", 0),
+                ),
+            );
+            let cold = page(&c, ScanIndex::default(), 100, false);
+            assert_eq!(body(&cold, ROOT).unwrap().request_count, 3);
+            assert_eq!(body(&cold, &child).unwrap().request_count, 2);
+            assert_eq!(cache_list(&cold, ROOT).1, root_rows);
+            assert_eq!(cache_list(&cold, &child).1, ["a2"]);
+            assert_eq!(cache_list(&cold, &child).0.coverage, "complete");
+            let expected = (counts(&cold, &child), sizes(&cold, &child));
+            for case in [Outside::Unverified, Outside::Verified] {
+                let page = enriched(&c, &read, &root, case);
+                assert_eq!(body(&page, &child).unwrap().request_count, 2, "{case:?}");
+                assert_eq!((counts(&page, &child), sizes(&page, &child)), expected);
+                assert_eq!(cell_sums(&counts(&page, &child)), money_sums(&page, &child));
+                assert_eq!(cache_list(&page, &child), cache_list(&cold, &child));
+            }
+            let page = enriched(&c, &read, &root, Outside::OlderReading);
+            assert_eq!(body(&page, &child).unwrap().request_count, 3);
+            assert_eq!(cache_list(&page, &child).1, billed_rows);
+        });
+    }
 }
 
 /// [money] A subagent file shares a request with an older one outside the page.
 /// Its counts equal its own money, whether the older file was read on from its
-/// saved place or verified.
+/// saved place or verified. The money fold bills the request in both files, so
+/// the later file, alone on its page, lists the request's row too.
 #[test]
 fn a_request_two_subagents_hold_is_counted_as_money_counts_it() {
     with_e2(|| {
         let mut c = corpus("pause-counts-outside-subagent");
         c.root(ROOT, &line(ROOT, "r1", AT, 10));
-        let both = agent_line("both", "2026-08-02T07:01:00Z", 20);
+        let both = cached_agent_line("both", "2026-08-02T07:01:00Z", 0);
         let older = c.agent(
             0,
-            &(both.clone() + &agent_line("a1", "2026-08-02T07:01:30Z", 5)),
+            &(both.clone() + &cached_agent_line("a1", "2026-08-02T07:01:30Z", 90_000)),
         );
-        let later = c.agent(1, &(both + &agent_line("b1", "2026-08-02T07:04:00Z", 7)));
+        let later = c.agent(
+            1,
+            &(both + &cached_agent_line("b1", "2026-08-02T07:04:00Z", 90_000)),
+        );
         let child = format!("{ROOT}_agent-001");
         let read = grown_alone(
             &c,
             (&older, &agent_line("a2", "2026-08-02T07:05:00Z", 6)),
-            (&child, &later, &agent_line("b2", "2026-08-02T07:20:00Z", 8)),
+            (
+                &child,
+                &later,
+                &cached_agent_line("b2", "2026-08-02T07:20:00Z", 0),
+            ),
         );
         let [unverified, verified] = [Outside::Unverified, Outside::Verified].map(|case| {
             let page = enriched(&c, &read, &older, case);
             assert_eq!(body(&page, &child).unwrap().request_count, 3, "{case:?}");
             assert_eq!(cell_sums(&counts(&page, &child)), money_sums(&page, &child));
-            (counts(&page, &child), sizes(&page, &child))
+            let (list, rows) = cache_list(&page, &child);
+            assert_eq!(rows, ["both", "b2"], "{case:?}");
+            assert_eq!(list.coverage, "complete");
+            (counts(&page, &child), sizes(&page, &child), list.clone())
         });
         assert_eq!(unverified, verified);
+    });
+}
+
+/// [money] Three subagent files start with the root's last response and share a
+/// second one the root does not hold. Every file lists exactly the cold
+/// requests its own money bills, the same read together and read alone: the
+/// root's response at the root, the other one in each file.
+#[test]
+fn a_family_lists_the_rows_of_the_requests_each_file_bills() {
+    // Each file's own response is within the copy slack of the shared one, or
+    // after it.
+    for (at, own_at) in (0..3).flat_map(|at| {
+        ["2026-08-02T07:01:15Z", "2026-08-02T07:03:30Z"].map(move |own_at| (at, own_at))
+    }) {
+        with_e2(|| {
+            let mut c = corpus("cache-rows-three-subagents");
+            let fork = "2026-08-02T07:01:00Z";
+            let root = c.root(
+                ROOT,
+                &(cached_line("r1", AT, 90_000) + &cached_line("fork", fork, 0)),
+            );
+            let agents = ["a", "b", "c"].map(|own| {
+                cached_agent_line("fork", fork, 0)
+                    + &cached_agent_line("shared", "2026-08-02T07:01:05Z", 0)
+                    + &cached_agent_line(own, own_at, 90_000)
+            });
+            let mut paths = Vec::new();
+            for (index, lines) in agents.iter().enumerate() {
+                paths.push(c.agent(index, lines));
+            }
+            let child = format!("{ROOT}_agent-00{at}");
+            let read = grown_alone(
+                &c,
+                (&root, &line(ROOT, "r2", "2026-08-02T07:04:00Z", 30)),
+                (
+                    &child,
+                    &paths[at],
+                    &cached_agent_line("late", "2026-08-02T07:20:00Z", 0),
+                ),
+            );
+            let together = page(&c, ScanIndex::default(), 100, false);
+            assert_eq!(cache_list(&together, ROOT).1, ["fork"]);
+            assert_eq!(body(&together, ROOT).unwrap().request_count, 3);
+            for index in 0..3 {
+                let session = format!("{ROOT}_agent-00{index}");
+                let (billed, rows) = if index == at {
+                    (3, &["shared", "late"][..])
+                } else {
+                    (2, &["shared"][..])
+                };
+                assert_eq!(body(&together, &session).unwrap().request_count, billed);
+                assert_eq!(cache_list(&together, &session).1, rows);
+                assert_eq!(cache_list(&together, &session).0.coverage, "complete");
+                assert_eq!(
+                    cell_sums(&counts(&together, &session)),
+                    money_sums(&together, &session)
+                );
+            }
+            for case in [Outside::Unverified, Outside::Verified] {
+                let alone = enriched(&c, &read, &root, case);
+                assert_eq!(body(&alone, &child).unwrap().request_count, 3);
+                assert_eq!(cache_list(&alone, &child), cache_list(&together, &child));
+                let read = (counts(&alone, &child), sizes(&alone, &child));
+                assert_eq!(cell_sums(&read.0), money_sums(&alone, &child));
+                assert_eq!(read, (counts(&together, &child), sizes(&together, &child)));
+            }
+        });
+    }
+}
+
+/// [money] A subagent file repeats the root's response and holds the same
+/// request id once more with other cache counters. The id names no one request, so the
+/// file sends a partial list with no rows: it neither lists nor retracts one.
+#[test]
+fn a_request_id_with_two_different_responses_sends_no_rows() {
+    with_e2(|| {
+        let mut c = corpus("cache-rows-conflicting-id");
+        let fork = cached_line("fork", AT, 0);
+        c.root(ROOT, &fork);
+        let again = cached_agent_line("fork", "2026-08-02T07:01:00Z", 90_000)
+            .replace("msg-fork", "msg-fork-again");
+        c.agent(
+            0,
+            &(cached_agent_line("fork", AT, 0)
+                + &again
+                + &cached_agent_line("a1", "2026-08-02T07:01:10Z", 90_000)),
+        );
+        let cold = page(&c, ScanIndex::default(), 100, false);
+        let (list, rows) = cache_list(&cold, &format!("{ROOT}_agent-000"));
+        assert_eq!((list.coverage.as_str(), rows.len()), ("partial", 0));
+        assert_eq!(cache_list(&cold, ROOT).1, ["fork"]);
+    });
+}
+
+/// [money] A subagent file holds the root's request id twice, with the same
+/// cache counters and different billed writes. The money fold sets one of the
+/// two aside and bills the other here, so the file lists the request's row.
+#[test]
+fn a_request_id_billed_once_and_set_aside_once_keeps_its_row() {
+    with_e2(|| {
+        let mut c = corpus("cache-rows-repeated-id");
+        let fork = cached_line("fork", AT, 0);
+        c.root(ROOT, &fork);
+        let copy = |line: String| line.replacen('{', "{\"isSidechain\":true,", 1);
+        let again = usage_line(ROOT, "fork", AT, HAIKU_5_5, [1, 0, 0, 100_000, 3])
+            .replace("msg-fork", "msg-fork-again");
+        c.agent(
+            0,
+            &(copy(fork)
+                + &copy(again)
+                + &cached_agent_line("a1", "2026-08-02T07:01:10Z", 90_000)),
+        );
+        let cold = page(&c, ScanIndex::default(), 100, false);
+        let child = format!("{ROOT}_agent-000");
+        assert_eq!(body(&cold, &child).unwrap().request_count, 2);
+        assert_eq!(cache_list(&cold, &child).1, ["fork"]);
     });
 }
