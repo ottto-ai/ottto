@@ -78,7 +78,7 @@ pub(crate) struct WireRow<'a>(i64, &'a Key, &'a Model, &'a Cells, RowEnd<'a>);
 enum RowEnd<'a> {
     OptionalImages,
     Images,
-    Typed(&'a TypeCells),
+    Typed(&'a TypeCells, Option<&'a LargeCells>),
 }
 
 impl Serialize for WireRow<'_> {
@@ -87,7 +87,7 @@ impl Serialize for WireRow<'_> {
         let width = match end {
             RowEnd::OptionalImages => 16 + usize::from(cells[IMAGES] != 0),
             RowEnd::Images => 17,
-            RowEnd::Typed(_) => 22,
+            RowEnd::Typed(_, large) => 22 + large.map_or(0, |cells| cells.len()),
         };
         let mut row = serializer.serialize_tuple(width)?;
         row.serialize_element(part)?;
@@ -103,11 +103,11 @@ impl Serialize for WireRow<'_> {
         if width >= 17 {
             row.serialize_element(&cells[IMAGES])?;
         }
-        if let RowEnd::Typed(types) = end {
-            for &tokens in types {
+        if let RowEnd::Typed(types, large) = end {
+            for &count in types.iter().chain(large.into_iter().flatten()) {
                 // The receiver stores signed counts. Never truncate a measured total.
-                let tokens = i64::try_from(tokens).map_err(serde::ser::Error::custom)?;
-                row.serialize_element(&tokens)?;
+                let count = i64::try_from(count).map_err(serde::ser::Error::custom)?;
+                row.serialize_element(&count)?;
             }
         }
         row.end()
@@ -119,6 +119,12 @@ impl Serialize for WireRow<'_> {
 /// rows of a type add up to the provider's number for it.
 pub(crate) type TypeCells = [u64; 5];
 const OUTPUT: usize = 4;
+
+/// Of a row's results: how many are larger than [`LARGE_OUTPUT`], and their
+/// tokens. Sizes are estimates made when a result arrives.
+pub(crate) type LargeCells = [u64; 2];
+/// Tokens above which one result, or one command's share of it, is large.
+const LARGE_OUTPUT: u64 = 5000;
 
 /// The rules tokens are counted by type under. Raise it when numbers counted
 /// under both rules would be wrong together, not for a change of names only:
@@ -266,6 +272,10 @@ pub(crate) struct DaySums {
     /// Files read. None when an earlier build counted part of the day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) files: Option<Vec<FileRow>>,
+    /// Large results, beside the cells in `windows`. None when an earlier
+    /// build counted part of the day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) large: Option<Windows<LargeCells>>,
 }
 
 /// Path in the repository, file type, reads and estimated tokens. Without a
@@ -290,6 +300,7 @@ impl Default for DaySums {
             starts: Vec::new(),
             wake_ups: Some(Vec::new()),
             files: Some(Vec::new()),
+            large: Some(Vec::new()),
         }
     }
 }
@@ -419,8 +430,8 @@ impl DaySums {
         keyed(&mut self.types, window, key, model)
     }
 
-    /// Clears every model `hide` names, in both lists, and says how many
-    /// rows it changed. Rows that become one key are added by `renamed`.
+    /// Clears every model `hide` names, in every list, and says how many
+    /// ordinary rows it changed. Rows that become one key are added by `renamed`.
     pub(crate) fn hide_models(&mut self, hide: impl Fn(&str) -> bool) -> usize {
         let hidden = |model: &mut Model| {
             let hit = model.as_deref().is_some_and(&hide);
@@ -430,6 +441,11 @@ impl DaySums {
             hit
         };
         for (_, rows) in &mut self.types {
+            for (_, model, _) in rows {
+                hidden(model);
+            }
+        }
+        for (_, rows) in self.large.iter_mut().flatten() {
             for (_, model, _) in rows {
                 hidden(model);
             }
@@ -447,6 +463,15 @@ impl DaySums {
             }
         }
         changed
+    }
+
+    fn add_large(&mut self, window: i64, key: &Key, model: &Model, more: &LargeCells) {
+        if let Some(list) = &mut self.large {
+            let mine = keyed(list, window, key, model);
+            for (sum, by) in mine.iter_mut().zip(more) {
+                bump(sum, *by);
+            }
+        }
     }
 
     fn add_file(&mut self, (path, kind, reads, tokens): &FileRow) {
@@ -525,6 +550,15 @@ impl DaySums {
         } else {
             self.files = None;
         }
+        if let Some(list) = &more.large {
+            for (window, rows) in list {
+                for (k, model, cells) in rows {
+                    self.add_large(*window, &key(k), model, cells);
+                }
+            }
+        } else {
+            self.large = None;
+        }
         // Days counted under two rule numbers are counted under neither.
         if self.type_rules != more.type_rules {
             self.type_rules = 0;
@@ -581,30 +615,37 @@ impl DaySums {
 
     /// Join the projected lists in wire order. A reply can have only output,
     /// and a call can have no charged tokens. Both belong to their own window.
-    pub(crate) fn column_rows(&self) -> Vec<WireRow<'_>> {
+    /// `large`: with the large results, when the whole day counted them.
+    pub(crate) fn column_rows(&self, large: bool) -> Vec<WireRow<'_>> {
         if !self.sends_types() {
             return self.ordinary_rows(RowEnd::Images);
         }
-        let mut rows: BTreeMap<_, (&Cells, &TypeCells)> = BTreeMap::new();
+        const NONE: (&Cells, &TypeCells, &LargeCells) = (&[0; 11], &[0; 5], &[0; 2]);
+        let large = self.large.as_ref().filter(|_| large);
+        let mut rows = BTreeMap::new();
         for (window, items) in &self.windows {
             for (key, model, cells) in items {
                 if *cells != [0; 11] {
-                    rows.insert((*window, key, model), (cells, &[0; 5]));
+                    rows.entry((*window, key, model)).or_insert(NONE).0 = cells;
                 }
             }
         }
         for (window, items) in &self.types {
             for (key, model, types) in items {
                 if *types != [0; 5] {
-                    rows.entry((*window, key, model))
-                        .or_insert((&[0; 11], &[0; 5]))
-                        .1 = types;
+                    rows.entry((*window, key, model)).or_insert(NONE).1 = types;
                 }
             }
         }
+        for (window, items) in large.into_iter().flatten() {
+            for (key, model, cells) in items {
+                rows.entry((*window, key, model)).or_insert(NONE).2 = cells;
+            }
+        }
         rows.into_iter()
-            .map(|((window, key, model), (cells, types))| {
-                WireRow(window, key, model, cells, RowEnd::Typed(types))
+            .map(|((window, key, model), (cells, types, pair))| {
+                let end = RowEnd::Typed(types, large.map(|_| pair));
+                WireRow(window, key, model, cells, end)
             })
             .collect()
     }
@@ -625,6 +666,7 @@ impl DaySums {
             })
             + rows_heap(&self.windows)
             + rows_heap(&self.types)
+            + self.large.as_ref().map_or(0, rows_heap)
             + self.starts.capacity() * size_of::<StartCuts>()
             + (self.starts.iter())
                 .map(|start| start.1.as_deref().map_or(0, str::len))
@@ -712,6 +754,13 @@ struct Row {
     /// Input tokens by type walked onto this key and not yet credited to a day.
     #[serde(default, skip_serializing_if = "no_types")]
     t: InputTypes,
+    /// Large results, credited to the request that carries them.
+    #[serde(default, skip_serializing_if = "no_large")]
+    l: LargeCells,
+}
+
+fn no_large(l: &LargeCells) -> bool {
+    *l == [0; 2]
 }
 
 fn no_types(t: &InputTypes) -> bool {
@@ -1005,6 +1054,7 @@ impl Window {
             split: [None; 4],
             w: [0; 2],
             t: [0; 4],
+            l: [0; 2],
         });
         self.rows.len() - 1
     }
@@ -1535,7 +1585,7 @@ impl Window {
         whole: bool,
         images: u64,
     ) {
-        let shares = shares.into_iter().map(|(key, len)| (key, len, len));
+        let shares = shares.into_iter().map(|(key, len)| (key, len, len, len));
         self.tool_result_weighted(call, shares, status, hidden, whole, images);
     }
 
@@ -1551,10 +1601,11 @@ impl Window {
         }
     }
 
+    /// A share is its key, length, split weight and estimated tokens.
     pub(crate) fn tool_result_weighted(
         &mut self,
         call: Option<Key>,
-        shares: impl IntoIterator<Item = (Key, u64, u64)>,
+        shares: impl IntoIterator<Item = (Key, u64, u64, u64)>,
         status: CallStatus,
         hidden: Option<u64>,
         whole: bool,
@@ -1562,9 +1613,14 @@ impl Window {
     ) {
         self.items[WAITING] += 1;
         let mut first = None;
-        for (key, length, weight) in shares {
+        for (key, length, weight, tokens) in shares {
             let index = self.hold(key, length, weight, WAITING);
             first.get_or_insert(index);
+            if tokens > LARGE_OUTPUT {
+                let [count, sum] = &mut self.rows[index].l;
+                bump(count, 1);
+                bump(sum, tokens);
+            }
         }
         if let Some(index) = call.map(|key| self.index(key)).or(first) {
             let counts = [
@@ -1591,7 +1647,7 @@ impl Window {
             .tool_hashes
             .iter()
             .zip(&self.tools)
-            .position(|(id, t)| (id.0 == hash || id.0 == 0) && t.0 == name);
+            .position(|(id, t)| id.0 == hash || (id.0 == 0 && t.0 == name));
         if let Some(i) = index {
             self.tool_hashes[i] = ToolHash(hash);
             self.tools_changed |= self.tools[i].1 != size;
@@ -1620,6 +1676,11 @@ impl Window {
     /// the window's end, to the last one, which never carried it).
     fn credit_items(&mut self, carried: bool) {
         for row in &mut self.rows {
+            // Without a request that carries it a result costs nothing.
+            if carried && !no_large(&row.l) {
+                let today = day_sums(&mut self.out, self.day);
+                today.add_large(self.start, &row.k, &self.model, &take(&mut row.l));
+            }
             if row.held == [0; 6] {
                 continue;
             }

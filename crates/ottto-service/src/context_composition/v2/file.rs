@@ -75,6 +75,8 @@ pub(super) struct LineStats {
 /// read, so a file removed before then has none. No list keeps an absolute
 /// path.
 pub(super) enum Names<'a> {
+    /// The shared scope keeps tokens without file names.
+    Withheld,
     Resolve {
         /// One per scan, shared by every scope.
         cache: &'a mut GitRootCache,
@@ -89,6 +91,7 @@ impl Names<'_> {
     /// `GitRootCache::full_path`.
     fn full_path<'a>(&self, raw: &'a str) -> Option<Cow<'a, str>> {
         match self {
+            Names::Withheld => None,
             Names::Resolve { cache, .. } => cache.full_path(raw),
             #[cfg(test)]
             Names::Raw => Some(raw.into()),
@@ -97,6 +100,7 @@ impl Names<'_> {
 
     fn name(&mut self, raw: &str) -> Option<String> {
         match self {
+            Names::Withheld => None,
             Names::Resolve {
                 cache,
                 repository_hash,
@@ -113,6 +117,7 @@ impl Names<'_> {
     /// server takes; anything else has no name.
     pub(super) fn repository_path(&mut self, raw: &str) -> Option<Box<str>> {
         let path = match self {
+            Names::Withheld => return None,
             Names::Resolve {
                 cache,
                 repository_hash,
@@ -606,6 +611,7 @@ pub(super) struct ReadEnd {
 #[derive(Debug)]
 pub(super) struct ReadError {
     pub(super) bytes: u64,
+    pub(super) error: std::io::Error,
 }
 
 #[cfg(test)]
@@ -614,6 +620,7 @@ thread_local! {
 }
 
 /// Read complete lines from `offset` to `end` (the length at open).
+#[cfg(test)]
 pub(super) fn read_lines(
     file: File,
     offset: u64,
@@ -623,6 +630,20 @@ pub(super) fn read_lines(
     out: &mut LineSink,
     deadline: Instant,
 ) -> Result<ReadEnd, ReadError> {
+    let mut reader = LineReader::open(file.try_clone().unwrap(), offset, end).unwrap();
+    read_from(&file, &mut reader, end, source, state, out, deadline)
+}
+
+pub(super) fn read_from(
+    file: &File,
+    reader: &mut LineReader,
+    end: u64,
+    source: Source,
+    state: &mut ParseState,
+    out: &mut LineSink,
+    deadline: Instant,
+) -> Result<ReadEnd, ReadError> {
+    let offset = reader.position();
     let again = (source == Source::Claude && !state.counts.is_empty())
         .then(|| file.try_clone().ok())
         .flatten();
@@ -631,7 +652,6 @@ pub(super) fn read_lines(
         at: At::default(),
         bytes: 0,
     });
-    let mut reader = LineReader::open(file, offset, end).map_err(|_| ReadError { bytes: 0 })?;
     // A compaction can activate the window partway through this page.
     let _meter = if state.counts.is_empty() {
         None
@@ -656,9 +676,10 @@ pub(super) fn read_lines(
         let from = reader.position();
         let event = match reader.next_event() {
             Ok(event) => event,
-            Err(_) => {
+            Err(error) => {
                 out.settle_text(state);
                 return Err(ReadError {
+                    error,
                     bytes: reader.position() - offset,
                 });
             }
@@ -692,9 +713,28 @@ pub(super) fn read_lines(
     Ok(ReadEnd {
         offset: reader.position(),
         bytes: reader.position() - offset + again,
-        cut: cut && reader.position() < end,
+        cut: cut && (reader.position() < end || reader.samples().is_some()),
         buffer_bytes,
     })
+}
+
+fn probe(path: &Path, mut limit: u64) -> std::io::Result<LineReader> {
+    let file = File::open(path)?;
+    let compressed = path.extension().is_some_and(|e| e == "zst");
+    if !compressed {
+        limit = limit.min(file.metadata()?.len());
+    }
+    LineReader::with_buffer(file, 0, limit, compressed, true)
+}
+
+pub(super) fn first_time(path: &Path) -> std::io::Result<Option<time::OffsetDateTime>> {
+    let mut reader = probe(path, HEAD_BYTES)?;
+    let Some(LineEvent::Line(line)) = reader.next_event()? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<super::decode::CodexLine>(line)
+        .ok()
+        .and_then(|row| super::decode::line_timestamp(row.timestamp, row.ts)))
 }
 
 const HEAD_LINES: usize = 64;
@@ -716,9 +756,7 @@ fn head_scan(
             "run wall cap reached",
         ));
     }
-    let file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut reader = LineReader::with_buffer(file, 0, len.min(HEAD_BYTES).min(byte_limit), 8192)?;
+    let mut reader = probe(path, HEAD_BYTES.min(byte_limit))?;
     let mut lines = 0usize;
     while lines < HEAD_LINES {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {

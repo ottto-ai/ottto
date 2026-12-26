@@ -2,6 +2,8 @@
 use super::*;
 
 mod busy_server;
+mod compressed;
+mod deleted_folders;
 mod files_table;
 mod forked_agents;
 mod marker;
@@ -32,7 +34,7 @@ impl Uploader for Flip {
         Ok(window_upload::FetchedHint::from(
             serde_json::from_value::<window_upload::Hint>(json!({
                 "destination":"a", "at":at.unix_timestamp_nanos() as i64,
-                "labels_on_since":stamp, "folders":false
+                "labels_on_since":stamp, "names_first_day":i32::MIN, "folders":false
             }))
             .unwrap(),
         ))

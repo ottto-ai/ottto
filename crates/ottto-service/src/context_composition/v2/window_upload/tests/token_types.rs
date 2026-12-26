@@ -244,7 +244,7 @@ fn same_key_keeps_its_window_and_model_and_omits_all_zero_rows() {
             ],
         ),
     ];
-    let rows = json!(sums.column_rows());
+    let rows = json!(sums.column_rows(false));
     let actual: Vec<_> = rows
         .as_array()
         .unwrap()
@@ -263,7 +263,7 @@ fn same_key_keeps_its_window_and_model_and_omits_all_zero_rows() {
 
 #[test]
 fn a_day_whose_measured_requests_credited_no_tokens_goes_out_without_types() {
-    let width = |sums: &DaySums| json!(sums.column_rows())[0].as_array().unwrap().len();
+    let width = |sums: &DaySums| json!(sums.column_rows(false))[0].as_array().unwrap().len();
     let mut sums = rows(1, 1);
     let key = sums.windows[0].1[0].0.clone();
     // Two requests, both measured, and no token of any type credited.
@@ -672,6 +672,7 @@ fn restarted(e: Example) -> Example {
         dir,
         handed: Handed::default(),
         now: instant(12 * DAY * 1_000_000),
+        start: e.start,
         relay: Relay {
             live: Some(Hint {
                 token_types: true,

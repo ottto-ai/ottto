@@ -443,6 +443,17 @@ fn a_claude_body_goes_by_the_last_dated_line() {
     let named = tools(&lines, 0);
     assert_eq!(named.len(), 2);
     assert!(named.iter().all(Option::is_some));
+    let check = |lines: &[Vec<u8>], count: usize, case: &str| {
+        for split in [0, 2, 3, 4] {
+            let tools = tools(lines, split);
+            let n = tools.iter().flatten().count();
+            assert_eq!(tools.len(), 2, "{case} saved after {split}");
+            assert_eq!(n, count, "{case} saved after {split}");
+            if count == 1 {
+                assert!(tools.iter().flatten().all(|name| !name.contains("red")));
+            }
+        }
+    };
     // Read but not indexed, skipped before decoding, not readable, and a
     // body that is not text.
     for skipped in [
@@ -454,17 +465,33 @@ fn a_claude_body_goes_by_the_last_dated_line() {
         let mut lines = lines.clone();
         lines.insert(2, skipped.to_vec());
         let skipped = String::from_utf8_lossy(skipped);
-        for split in [0, 2, 3, 4] {
-            let tools = tools(&lines, split);
-            assert_eq!(tools.len(), 2, "{skipped} saved after {split}");
-            assert_eq!(
-                tools.iter().flatten().count(),
-                1,
-                "{skipped} saved after {split}"
-            );
-            assert!(tools.iter().flatten().all(|name| !name.contains("red")));
-        }
+        check(&lines, 1, &skipped);
     }
+    // A time of its own must allow the name too: from the first named line
+    // on, readable, and not ahead of the clock. The request's time counts
+    // for the whole start.
+    let message = serde_json::from_slice::<Value>(&lines[2]).unwrap()["message"].take();
+    for (time, count) in [
+        (json!("1970-01-11T23:59:02Z"), 2),
+        (json!("1970-01-11T23:59:00Z"), 1),
+        (json!("1969-12-31T23:59:02Z"), 1),
+        (json!("2999-01-01T00:00:00Z"), 1),
+        (json!("9999-12-31T23:59:59-01:00"), 1),
+        (json!("soon"), 1),
+        (Value::Null, 1),
+    ] {
+        let mut lines = lines.clone();
+        lines[2] = format!(
+            r#"{{"type":"api-request-blob","timestamp":{time},"hash":"ask","message":{message}}}"#
+        )
+        .into_bytes();
+        check(&lines, count, &time.to_string());
+    }
+    let mut lines = lines;
+    let request = String::from_utf8(lines[3].clone()).unwrap();
+    lines[3] = request.replace("1970-01-11", "1969-12-31").into_bytes();
+    // Tools without a name share one row.
+    assert_eq!(tools(&lines, 0), [None]);
 }
 
 /// [format] A cut inside either start or before the compaction preserves both
