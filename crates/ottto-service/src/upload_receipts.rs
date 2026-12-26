@@ -811,6 +811,36 @@ pub fn read_page(
     })
 }
 
+/// When the account behind `destination` last accepted sessions from `source`
+/// on this Mac, looking back over the newest attempts. `None` when it is not
+/// known. Only a reply that passed validation counts.
+pub(crate) fn last_accepted_upload(
+    state_dir: &Path,
+    source: &SourceKind,
+    destination: &str,
+) -> Option<String> {
+    let page = with_history(state_dir, false, |store| {
+        store.page(&Filter {
+            before: None,
+            source: Some(crate::source_slug(source)),
+            since_ns: None,
+            limit: 100,
+        })
+    })
+    .ok()??;
+    page.rows
+        .into_iter()
+        .filter_map(|(_, json)| serde_json::from_slice::<PersistedReceipt>(&json).ok())
+        .find(|receipt| {
+            receipt.public.accepted_count > 0
+                && receipt
+                    .validated_evidence
+                    .as_ref()
+                    .is_some_and(|proof| proof.destination_namespace_hash == destination)
+        })
+        .map(|receipt| receipt.public.uploaded_at)
+}
+
 fn empty_receipt(
     source: SourceKind,
     batch_item_count: usize,
@@ -1194,6 +1224,44 @@ mod tests {
         assert!(accepted_upload_after(&SourceKind::Pi, before));
         assert!(!accepted_upload_after(&SourceKind::Codex, before));
         assert!(!accepted_upload_after(&SourceKind::Pi, "not a time"));
+    }
+
+    /// The time a check shows belongs to the connected account: another
+    /// destination's upload, an invalid reply or a failed attempt never set it.
+    #[test]
+    fn last_accepted_upload_belongs_to_one_destination() {
+        let dir = temp_dir();
+        let (ours, other) = ("a".repeat(64), "b".repeat(64));
+        let request = proof_request("pi", true);
+        let good = proof_response(&request, true);
+        let mut foreign = good.clone();
+        foreign.accepted_entities[0].source_session_id = "unrequested".into();
+        let upload = |response: &SnapshotBatchResponse, destination: Option<&str>| {
+            append_success_with_evidence_context(
+                &dir,
+                SourceKind::Pi,
+                1,
+                200,
+                None,
+                response,
+                &UploadReceiptContext::default(),
+                destination.map(|to| (&request, to, "c".repeat(64).leak() as &str, true)),
+            )
+            .unwrap();
+        };
+        // The client passes no evidence for a reply that failed validation.
+        upload(&foreign, None);
+        upload(&good, Some(&other));
+        assert_eq!(last_accepted_upload(&dir, &SourceKind::Pi, &ours), None);
+
+        upload(&good, Some(&ours));
+        let accepted = read(&dir, 1, None, None).unwrap().receipts.remove(0);
+        append_transport_error(&dir, SourceKind::Pi, 1).unwrap();
+        assert_eq!(
+            last_accepted_upload(&dir, &SourceKind::Pi, &ours),
+            Some(accepted.uploaded_at)
+        );
+        assert_eq!(last_accepted_upload(&dir, &SourceKind::Codex, &ours), None);
     }
 
     #[test]

@@ -122,7 +122,6 @@ use daemon::health::runtime_heartbeat_for_status;
 #[cfg(test)]
 use daemon::health::runtime_identity_for_status_with_installed_app_version;
 use daemon::health::setup_run_read_revision;
-pub(crate) use daemon::health::text_indicates_usage_limited;
 #[cfg(test)]
 use daemon::health::LatestLocalHealthUpload;
 pub use daemon::health::LocalHealthUploadFailureKind;
@@ -153,7 +152,6 @@ use daemon::status::projected_scan_index_refusal;
 use daemon::status::status_from_state_with_relay_finding;
 #[cfg(test)]
 pub(crate) use daemon::status::ACCOUNT_RECONNECT_REQUIRED_MESSAGE_CODE;
-use daemon::verification::claude_connected_health;
 use daemon::verification::has_verification_failure_problem;
 use daemon::verification::is_codex_usage_read_retrying_problem;
 use daemon::verification::is_usage_checks_paused_problem;
@@ -161,13 +159,9 @@ use daemon::verification::preserve_blocking_verification_state;
 use daemon::verification::usage_checks_paused_problem;
 #[cfg(test)]
 use daemon::verification::verification_result_records_success;
-pub(crate) use daemon::verification::AGENT_CLI_UNAVAILABLE_VERIFICATION_CODE;
 pub(crate) use daemon::verification::CLAUDE_OAUTH_REAUTH_REQUIRED_VERIFICATION_CODE;
 use daemon::verification::CODEX_USAGE_CHECK_RETRYING_REASON;
 use daemon::verification::CODEX_USAGE_READ_RETRYING_TITLE;
-pub(crate) use daemon::verification::PI_DEFAULT_MODEL_TEXT;
-#[cfg(test)]
-use daemon::verification::PI_ROUTE_SMOKE_FAILED_MESSAGE_CODE;
 pub(crate) use daemon::verification::SOURCE_NOT_INSTALLED_VERIFICATION_CODE;
 use daemon::verification::USAGE_CHECKS_PAUSED_REASON;
 use source_health::bound_user;
@@ -180,7 +174,6 @@ use source_health::prune_detected_uses_for_health;
 use source_health::seed_registered_sources;
 use source_health::source_descriptor;
 use source_health::source_display_name;
-#[cfg(test)]
 use source_health::source_health_from_agent_status;
 use source_health::source_slug;
 use source_health::telemetry_configured_for_source;

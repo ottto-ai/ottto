@@ -113,8 +113,7 @@ base URLs. This repository has four parts:
   never signs in for you. Each can be turned off.
 - **Runs short agent commands.** To keep your Claude logins signed in, it runs `claude -p /usage`
   near token expiry; this sends no prompt and uses no plan limits, and **Keep my Claude accounts
-  signed in** turns it off. When you set up an app or press Verify, it sends one short test prompt,
-  and retries it in the background while a check is failing. These runs don't count as your usage.
+  signed in** turns it off.
 - **Collects Claude Code's telemetry on your Mac** for a complete picture of your usage. Setup
   points Claude Code's telemetry to a receiver on 127.0.0.1 (in `~/.claude/settings.json` only)
   and adds Ottto's status line, which shows how full the context window

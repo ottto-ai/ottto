@@ -1,7 +1,6 @@
 //! Reserved IDs for internal verification sessions across sources.
 //! Claude internal sessions are dropped locally by the relay. Pi internal
-//! sessions upload because Verify needs the accepted upload; the server excludes
-//! them. Scanners must not reuse the relay exclusion.
+//! sessions are excluded on the server. Scanners must not reuse the relay exclusion.
 
 const INTERNAL_SESSION_PREFIX: &str = "6f747474-6f00-4f00-8f00-";
 
