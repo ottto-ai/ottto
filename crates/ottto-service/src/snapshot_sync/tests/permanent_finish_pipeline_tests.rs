@@ -1690,6 +1690,52 @@ fn finish_trims_counted_request_positions_only_at_the_item_cap() {
     }
 }
 
+/// A whole pass over HTTP: no body carries the id a connector was logged by,
+/// and a second pass over the same transcript, read in full again, posts none.
+#[test]
+#[serial]
+#[serial(source_cadences, source_manifests, client_report)]
+fn a_finished_session_goes_up_without_a_connectors_id() {
+    const ID: &str = "12345678-abcd-4234-8234-123456789abc";
+    let server = AckScriptedServer::new();
+    let mut home = AckFinishHome::new(&server);
+    let transcript = home
+        .fixture
+        .home
+        .join(".claude/projects/-synthetic-repo")
+        .join(format!("{IDENTITY_PIPELINE_ROOT}.jsonl"));
+    let logged = std::fs::read_to_string(&transcript).unwrap();
+    let mut lines: Vec<serde_json::Value> = logged
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    lines[2]["message"]["role"] = "assistant".into();
+    lines[2]["message"]["content"] = serde_json::json!([{"type": "tool_use", "id": "toolu_1",
+        "name": format!("mcp__{ID}__search"), "input": {}}]);
+    let write = |end: &str| {
+        let text: String = lines.iter().map(|line| format!("{line}{end}")).collect();
+        std::fs::write(&transcript, text).unwrap();
+    };
+    write("\n");
+    let (preparation, index, scan) = home.prepare("first");
+    let read = serde_json::to_string(&scan.snapshots[0].tool_usage).unwrap();
+    assert!(read.contains(ID), "{read}");
+    home.finish(preparation, index, scan).unwrap();
+    {
+        let offered = server.offered.lock().unwrap();
+        assert_eq!(offered.len(), 1);
+        assert!(!offered[0].to_string().contains(ID));
+        assert_eq!(
+            offered[0]["tool_usage"],
+            serde_json::json!([{"name": "mcp__other-connectors__search", "count": 1}])
+        );
+    }
+    write(" \n");
+    let (preparation, index, scan) = home.prepare_raw();
+    home.finish(preparation, index, scan).unwrap();
+    assert_eq!(server.offered.lock().unwrap().len(), 1);
+}
+
 fn ack_followup_debt(entities: usize) -> Vec<String> {
     (0..entities)
         .map(|entity| format!("{entity:064x}"))
