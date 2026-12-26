@@ -251,6 +251,13 @@ fn claude_managed_config_preview_renders_managed_env_keys() {
 
 use super::*;
 
+fn current_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
 #[test]
 #[serial]
 fn codex_check_keeps_provider_login_pending_nonterminal() {

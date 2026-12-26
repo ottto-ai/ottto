@@ -45,14 +45,12 @@ use crate::control::RequestAuthorization;
 use crate::control::ServiceOwnerState;
 use crate::control::SetupRunReadStart;
 use crate::control::SourceKind;
-use crate::control::SystemTime;
 use crate::control::TerminalRefreshRejection;
 use crate::control::UpdateGate;
 use crate::control::UpdateState;
 use crate::control::UpdateStatus;
 use crate::control::AGENT_STATUS_SNAPSHOT_TTL_MINUTES;
 use crate::control::PROTOCOL_VERSION;
-use crate::control::UNIX_EPOCH;
 
 pub(super) fn status_for(
     daemon: &LocalDaemon,
@@ -1189,13 +1187,6 @@ pub(super) fn current_rfc3339() -> String {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
-}
-
-pub(super) fn current_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0)
 }
 
 pub(super) fn rfc3339_after_minutes(minutes: u64) -> Option<String> {

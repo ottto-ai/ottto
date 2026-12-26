@@ -450,13 +450,13 @@ use setup::actions::setup_action_execution_error_detail;
 use setup::actions::setup_result_from_detail;
 #[cfg(test)]
 use setup::actions::setup_run_attach_body;
-use setup::actions::verification::not_installed_verification_result;
-use setup::actions::verification::source_binary_present;
-use setup::actions::verification::truncate_diagnostic;
 use setup::actions::telemetry_control;
 #[cfg(test)]
 use setup::actions::telemetry_control_with_detector;
+use setup::actions::verification::not_installed_verification_result;
 use setup::actions::verification::run_verify_source_action;
+use setup::actions::verification::source_binary_present;
+use setup::actions::verification::truncate_diagnostic;
 use setup::actions::verification::verification_result_with_config;
 use setup::actions::verification::verify_source;
 use setup::claims::auth_claim_is_expired;
@@ -662,7 +662,6 @@ use status::client_owner_conflict;
 use status::cloud_status;
 #[cfg(test)]
 use status::commits_equivalent;
-use status::current_millis;
 use status::current_rfc3339;
 use status::detect_install_owner;
 use status::inject_machine_icon;
@@ -722,7 +721,6 @@ const AGENT_READ_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 const SETUP_SCAN_RESULT_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 
 const AGENT_STATUS_SNAPSHOT_TTL_MINUTES: u64 = 15;
-
 
 const CLAUDE_OAUTH_REAUTH_REQUIRED_CODE: &str =
     crate::CLAUDE_OAUTH_REAUTH_REQUIRED_VERIFICATION_CODE;
