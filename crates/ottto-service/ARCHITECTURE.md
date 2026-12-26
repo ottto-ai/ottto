@@ -983,6 +983,17 @@ the current 8-hour UTC slot. Unless a first-install follow-up is pending,
 a different or missing build on the last run in that slot allows one more
 run with the day's remaining full-read budget.
 
+For Codex, the plain rollout wins over its compressed copy. On the first
+pass, the reader pins archives written in the last 30 days at their decoded
+length. Import steps read those files after the opening answer arrives.
+A later archive without a pin needs a first line dated within 30 days and
+after installation or reset, plus the opening answer. A longer archive
+resumes only when its decoded prefix matches the checkpoint. Both encodings
+share the plain name, the last complete line offset and its samples.
+A compressed read must reach the end of the frame on the same unchanged
+file before any counts commit. An interrupted read retries from the start
+of the frame without a repair grant.
+
 Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
 A later verification failure leaves those writes counted. For each ordinary
@@ -1209,6 +1220,13 @@ earlier build goes without the table. The daily list of files read
 (`top_files`) uses the same check, and there a file outside the repository goes
 by its file name.
 
+When the activity hint's `session_days_large_outputs_ok` is true, the rows of a
+22-column day carry two more columns, the last: how many of the row's tool
+results were above 5,000 tokens, and their tokens. A result divided over
+several commands is tested per command. A size is the reader's estimate when
+the result arrives, and it is credited to the request that carries the result.
+A day partly counted by an earlier build goes without the two columns.
+
 For `git show <version>:<path>` the path is checked below the root of the
 checkout that holds the folder git ran in, and `~/` is the home folder. The
 version never goes into a name. There is no name when that folder is not known,
@@ -1320,6 +1338,10 @@ plain: real folders from the checkout root down, no link at any step, no
 is counted without a name. A checked path is kept for the scan, up to 4,096
 of them before the cache starts again, and nothing is saved. A checkout that
 appears while a scan runs can be seen only by the next one.
+
+A tool result kept after a compaction takes the tool name of the call with
+its id in the same request, when both lines allow names. The walk holds the
+ids only until it ends.
 
 The Claude app logs a claude.ai connector by id. Its listed tools, its
 instructions and its loaded tools take the server name a terminal session
@@ -1668,7 +1690,7 @@ placement and the three flat lists; it does not measure visibility or imports.
   `collection_health`, `source_health`, `tracking_confirmation`, `snapshot_audit`.
 - **Local session views**: `active_sessions`, `detected_uses`, `claude_desktop`,
   `claude_session_registrations`, `internal_session`.
-- **Small shared code**: `hex`, `canonical_json`.
+- **Small shared code**: `hex`, `canonical_json`, `key_shapes`.
 - **Test support** (compiled only for tests): `test_effects`, `test_isolation`, `test_scratch`,
   `retry_allocation_probe`, `retry_integrated_driver`, and the `*_tests.rs` files.
 
@@ -1817,7 +1839,7 @@ text, paths or raw identifiers; types holding local-only text don't derive `Debu
 never inferred across sessions, folders, machines, parent and child sessions, profiles or copies.
 What a privacy setting removes from an upload is decided in `upload_policy.rs`, or by the builders
 that read its settings; it never refuses a body, and hashes are computed afterwards from what is
-sent.
+sent. The same step leaves out a session title or label with the shape of a key (`key_shapes`).
 The Companion session list uses local titles and workspace labels before upload filtering.
 Erasure (retirement, uninstall) reaches every store and is counted when it fails.
 Print mode skips Claude Code's folder-trust prompt, so the daemon starts Claude Code inside a

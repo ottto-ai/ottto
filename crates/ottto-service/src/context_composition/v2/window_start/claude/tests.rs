@@ -258,7 +258,7 @@ fn first_then_compacted() {
             .add(SYSTEM, BLOCK_TOKENS)
             .text(KEPT_MESSAGES, r#"Read{"file_path":"a.rs"}"#)
             .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS)
-            .text(KEPT_RESULTS, "ok")
+            .text(named(ConversationKept, Kind::KeptToolResults, "Read"), "ok")
             .add(SYSTEM, BLOCK_TOKENS)
             .text(
                 Key::Start(ConversationKept, Kind::KeptFiles, None),
@@ -290,6 +290,67 @@ fn first_then_compacted() {
         }
         let read = measured / 2;
         assert_eq!(sums, [3 * read, 0, 3 * (measured - 2 - read), 6, 0]);
+    });
+}
+
+/// [behaviour] A kept result takes the tool of the call with its id, when
+/// both lines allow names. The sizes are the same either way.
+#[test]
+fn a_kept_result_goes_by_its_call() {
+    start_token_meter::with_test_lend(|| {
+        let connector = "mcp__0a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f__search";
+        // Two calls share the last id.
+        let calls = [
+            ("t1", "Bash"),
+            ("t2", connector),
+            ("t3", "Bash"),
+            ("t3", "Read"),
+        ];
+        let results = [
+            ("t2", "one two", Some("other connector/search")),
+            ("t1", "three", Some("Bash")),
+            ("t1", "four five", None),
+            ("t3", "six", None),
+        ];
+        let uses = calls
+            .iter()
+            .map(|(id, name)| json!({"type":"tool_use","id":id,"name":name,"input":{}}));
+        let answers = results
+            .iter()
+            .map(|(id, text, _)| json!({"type":"tool_result","tool_use_id":id,"content":text}));
+        let lines = [
+            shape("s1", "Fixed.", json!([])),
+            body("b1", "assistant", uses.collect()),
+            body("b2", "user", answers.collect()),
+            request("r1", "s1", &["b1", "b2"]),
+        ];
+        for (call_labels, result_labels) in [(true, true), (false, true), (true, false)] {
+            let mut file = File::default();
+            file.starts.open(true);
+            for (line, labels) in lines.iter().zip([true, call_labels, result_labels, true]) {
+                file.feed_as(&line.to_string(), Some(labels));
+            }
+            let mut expected = Expected::default()
+                .text(SYSTEM, "Fixed.")
+                .add(SYSTEM, BLOCK_TOKENS + MESSAGE_TOKENS);
+            for (_, name) in calls {
+                expected = expected
+                    .text(KEPT_MESSAGES, &format!("{name}{{}}"))
+                    .add(SYSTEM, BLOCK_TOKENS);
+            }
+            expected = expected.add(SYSTEM, MESSAGE_TOKENS);
+            for (_, text, tool) in results {
+                let tool = tool.filter(|_| call_labels && result_labels);
+                let key = Key::Start(
+                    ConversationKept,
+                    Kind::KeptToolResults,
+                    tool.map(Into::into),
+                );
+                expected = expected.text(key, text).add(SYSTEM, BLOCK_TOKENS);
+            }
+            let places = file.reply("r1", expected.total(), true).unwrap();
+            assert_eq!(sizes(&places), expected.sizes());
+        }
     });
 }
 

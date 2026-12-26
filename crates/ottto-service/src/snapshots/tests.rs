@@ -9421,6 +9421,9 @@ fn claude_subagent_first_prompt_never_becomes_title() {
 
 #[test]
 fn codex_agent_path_labels_replay_anonymous_production_subagents() {
+    // A task name is asked for the shape of a key as written, with its underscores.
+    let shaped = format!("/root/otel_{}", "a1b2".repeat(4));
+    assert_eq!(safe_codex_agent_display_label(shaped), None);
     for (agent_path, expected) in [
         ("/root/repair_baseline_test", "repair baseline test"),
         (
