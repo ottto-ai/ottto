@@ -430,8 +430,8 @@ impl DaySums {
         keyed(&mut self.types, window, key, model)
     }
 
-    /// Clears every model `hide` names, in both lists, and says how many
-    /// rows it changed. Rows that become one key are added by `renamed`.
+    /// Clears every model `hide` names, in every list, and says how many
+    /// ordinary rows it changed. Rows that become one key are added by `renamed`.
     pub(crate) fn hide_models(&mut self, hide: impl Fn(&str) -> bool) -> usize {
         let hidden = |model: &mut Model| {
             let hit = model.as_deref().is_some_and(&hide);
@@ -754,7 +754,7 @@ struct Row {
     /// Input tokens by type walked onto this key and not yet credited to a day.
     #[serde(default, skip_serializing_if = "no_types")]
     t: InputTypes,
-    /// Large results, credited to the next request like `held`.
+    /// Large results, credited to the request that carries them.
     #[serde(default, skip_serializing_if = "no_large")]
     l: LargeCells,
 }
@@ -1676,7 +1676,8 @@ impl Window {
     /// the window's end, to the last one, which never carried it).
     fn credit_items(&mut self, carried: bool) {
         for row in &mut self.rows {
-            if !no_large(&row.l) {
+            // Without a request that carries it a result costs nothing.
+            if carried && !no_large(&row.l) {
                 let today = day_sums(&mut self.out, self.day);
                 today.add_large(self.start, &row.k, &self.model, &take(&mut row.l));
             }

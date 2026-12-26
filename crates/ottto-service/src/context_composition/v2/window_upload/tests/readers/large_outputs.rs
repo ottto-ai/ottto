@@ -60,14 +60,18 @@ fn large_results_land_with_the_next_request() {
     let shares = [("a", 5001), ("b", 5000), ("a", 7000)];
     let shares = shares.map(|(name, tokens)| (key(name), 1, 1, tokens));
     window.tool_result_weighted(None, shares, CallStatus::Ok, None, false, 0);
-    assert!(large(&window.drain()[0]).is_empty());
+    // An idle window is settled more than once and then goes on.
+    for _ in 0..2 {
+        window.settle_idle();
+        assert!(window.drain().iter().all(|day| large(day).is_empty()));
+    }
     let mut window: Window = serde_json::from_value(json!(window)).unwrap();
     window.reply_starts(Some(DAY + 1), Some("model-b"));
     let days = window.drain();
     let day = days.iter().find(|day| day.day == 1).unwrap();
     assert_eq!(large(day), [(Some("a"), Some("model-b"), [2, 12_001])]);
 
-    let hidden = day.renamed(|_| Key::part("other"), Into::into);
+    let hidden = day.renamed(|_| Key::part("other"), |name| name.into());
     assert_eq!(large(&hidden), [(None, Some("model-b"), [2, 12_001])]);
     // A day an earlier build counted in part does not know.
     let mut old = json!(day);
@@ -104,11 +108,8 @@ fn rows_by_type_end_with_the_large_results() {
             .map(|row| row.as_array().unwrap()[20..].to_vec())
             .collect::<Vec<_>>()
     };
-    let sent = [vec![json!(0), json!(0)], vec![json!(9), json!(0)]];
-    assert_eq!(ends(false, true), sent);
-    assert_eq!(ends(true, false), sent);
-    let [mut first, mut second] = sent;
-    first.extend([json!(2), json!(12_001)]);
-    second.extend([json!(0), json!(0)]);
-    assert_eq!(ends(true, true), [first, second]);
+    let without = [[0, 0], [9, 0]];
+    assert_eq!(ends(false, true), without);
+    assert_eq!(ends(true, false), without);
+    assert_eq!(ends(true, true), [[0, 0, 2, 12_001], [9, 0, 0, 0]]);
 }
