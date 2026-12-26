@@ -75,6 +75,7 @@ fn names_need_readable_labels() {
         for kind in [
             Kind::ToolFull,
             Kind::ToolListed,
+            Kind::KeptToolResults,
             Kind::Skill,
             Kind::ServerListed,
             Kind::ServerInstructions,
