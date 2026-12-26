@@ -557,6 +557,8 @@ pub(super) fn handle_line(out: &mut LineSink, state: &mut ParseState, line: &[u8
                 }
                 shares[0].1 = shares[0].1.saturating_add(images.tokens);
                 shares[0].2 = shares[0].2.saturating_add(images.tokens);
+                // A share's weight is its tokens.
+                let shares = shares.into_iter().map(|(key, len, w)| (key, len, w, w));
                 w.tool_result_weighted(None, shares, status, hidden, whole, images.count);
                 // The parts of one output are merged by file: names need them all.
                 let labels = labels && items.iter().all(SavedItem::labels);
