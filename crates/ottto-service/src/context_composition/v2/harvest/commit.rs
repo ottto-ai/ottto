@@ -1,12 +1,14 @@
 //! Recover scope commits, read and publish each scope, and finish the source pass with uploads.
 use super::super::aggregate::{day_of, Aggregate, Day, StoredContribution, Window};
 use super::super::checkpoint::{
-    file_identity, fingerprints, fingerprints_match, install_path, read_json, stamp, write_json,
-    Checkpoint, Index, Pin, Stamp, Status, StoredParse, COLD_AFTER_SECS,
+    file_identity, fingerprint, fingerprints, fingerprints_match, install_path, read_json, stamp,
+    write_json, Checkpoint, Index, InstallRecord, Pin, Stamp, Status, StoredParse, COLD_AFTER_SECS,
+    FINGERPRINT_BYTES,
 };
 use super::super::file::{
-    head_cwds, head_folders, new_parse_state, read_lines, LineSink, Names, Source,
+    first_time, head_cwds, head_folders, new_parse_state, read_from, LineSink, Names, Source,
 };
+use super::super::reader::LineReader;
 use super::super::scope::{
     checkpoint_members, highest_generation, load_scope, save_scope, scope_file_stem, scope_files,
     scope_path, set_aside, shard_id, update_members, verify_commit, Handed, Scope, ScopeInfo,
@@ -33,6 +35,9 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+// Only recent archives can start without a checkpoint.
+const ARCHIVE_DAYS: i64 = 30;
+
 struct Work {
     key: String,
     found: Found,
@@ -50,6 +55,21 @@ impl Work {
             mode,
             reserved: None,
         }
+    }
+}
+
+impl Pin {
+    fn resume_from(&mut self, checkpoint: &Checkpoint) {
+        self.dev = checkpoint.dev;
+        self.ino = checkpoint.ino;
+        self.path = checkpoint.path.clone();
+        self.start = checkpoint.offset;
+        self.size = checkpoint.size;
+        self.mtime = checkpoint.mtime;
+        self.head = checkpoint.head;
+        self.tail = checkpoint.tail;
+        self.waiting = false;
+        self.done = checkpoint.status == Status::Done;
     }
 }
 
@@ -181,15 +201,8 @@ fn reconcile_pins(
             if pin.restart_at_end {
                 continue;
             }
-            pin.dev = checkpoint.dev;
-            pin.ino = checkpoint.ino;
-            pin.path = checkpoint.path.clone();
-            pin.start = checkpoint.offset;
-            pin.size = checkpoint.size;
-            pin.mtime = checkpoint.mtime;
-            pin.head = checkpoint.head;
-            pin.tail = checkpoint.tail;
-            pin.waiting = false;
+            pin.resume_from(&checkpoint);
+            pin.last_seen = pin.last_seen.max(checkpoint.last_seen);
             rebuilt += 1;
         }
         if !scope.info.workspace_path.is_empty() {
@@ -275,6 +288,7 @@ pub(super) fn run_source_inner(
     roots: &[PathBuf],
     mut target: Option<UploadTarget>,
     cutoff: Option<Stamp>,
+    ready: Option<Stamp>,
 ) -> SourceStats {
     let started = Instant::now();
     let cpu_started = thread_cpu_micros();
@@ -422,6 +436,109 @@ pub(super) fn run_source_inner(
         // Duplicate entries were counted while streaming the walk.
         present.insert(key, chosen);
     }
+    let installed = std::cell::LazyCell::new(|| {
+        let record = read_json::<InstallRecord>(&install_file).ok().flatten();
+        source == Source::Codex && record.is_some_and(|r| r.cutoff > 0 && r.cutoff == index.created)
+    });
+    let can_read = source == Source::Codex && !agent_reset && !incomplete;
+    let since = run.now - time::Duration::days(ARCHIVE_DAYS);
+    let earliest = if first_run {
+        since.unix_timestamp()
+    } else {
+        since.unix_timestamp().max(index.created)
+    };
+    for (key, mut file) in archived {
+        if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
+            continue;
+        }
+        // Installation only notes its archives. Later passes read them, however many.
+        let available = can_read && (first_run || Instant::now() < run.deadline);
+        if let Some(pin) = index.files.get_mut(&key) {
+            if pin.unread_install(index.created, file.identity)
+                && file.stamp.0 >= since.unix_timestamp()
+                && *installed
+            {
+                pin.last_seen = today;
+                if !available
+                    || ready.is_none_or(|since| file.stamp < since)
+                    || run
+                        .roster
+                        .as_ref()
+                        .is_some_and(|r| !r.admits_pin(roots, Path::new(&pin.path)))
+                {
+                    stats.count("compressed_waiting", 1);
+                    continue;
+                }
+                file.history = Some(pin.start);
+            } else {
+                stats.archived += u64::from(!pin.done);
+                pin.done = true;
+                if !available
+                    || pin.head.len == 0
+                    || pin.blocked()
+                    || file.stamp.0 < since.unix_timestamp()
+                {
+                    stats.count("compressed_held", 1);
+                    continue;
+                }
+                if pin.settled(&file) {
+                    continue;
+                }
+            }
+        } else {
+            stats.archived_unpinned += 1;
+            if !available || !(earliest..=now_secs).contains(&file.stamp.0) || !*installed {
+                stats.count("compressed_not_opened", 1);
+                continue;
+            }
+            if !first_run {
+                let time = first_time(&file.path)
+                    .inspect_err(|e| file.read_error(&mut stats, e))
+                    .ok()
+                    .flatten();
+                let Some(time) = time
+                    .filter(|t| *t >= since && *t <= run.now && t.unix_timestamp() > index.created)
+                else {
+                    stats.count("compressed_not_opened", 1);
+                    continue;
+                };
+                file.birth = time.unix_timestamp();
+                file.born = Some(file.birth);
+                file.history = Some(0);
+            }
+        }
+        let Some(size) = File::open(&file.path)
+            .ok()
+            .and_then(|f| crate::snapshots::compressed_content_length(&f))
+        else {
+            stats.count("compressed_refused", 1);
+            continue;
+        };
+        file.size = size;
+        if let Some(pin) = index.files.get_mut(&key) {
+            if size < pin.start || (file.history.is_some() && size != pin.start) {
+                stats.count("compressed_held", 1);
+                continue;
+            }
+            if size == pin.start && pin.done {
+                continue;
+            }
+            pin.last_seen = today;
+        }
+        if first_run {
+            stats.count("compressed_noted", 1);
+        }
+        present.insert(key, file);
+    }
+    if !first_run && present.values().any(Found::compressed) {
+        for f in present.values().filter(|f| !f.compressed()) {
+            if let Ok(head) =
+                File::open(&f.path).and_then(|file| fingerprint(&file, 0, FINGERPRINT_BYTES))
+            {
+                index.starts.push(head);
+            }
+        }
+    }
     retire_install_backlog(&mut index, &present, &mut stats);
     // An import step offers only its own days; older files may still wait.
     let mut pending_openings = incomplete || cutoff.is_some();
@@ -449,11 +566,12 @@ pub(super) fn run_source_inner(
                 // An unknown birth time is never taken as new. An install or
                 // reset has no saved scan, so it starts every file it finds at
                 // its current end, however recently it was written.
-                let new = file
-                    .born
-                    .zip(previous_scan)
-                    .is_some_and(|(born, last)| born >= last);
-                if new && !agent_reset {
+                let new = file.history == Some(0)
+                    || file
+                        .born
+                        .zip(previous_scan)
+                        .is_some_and(|(born, last)| born >= last);
+                if new && file.history.is_none() {
                     let pending = opening_verdict_pending(run, source, file, &mut stats);
                     if pending != Some(false) {
                         // No pin or checkpoint is created. Preserve new-byte
@@ -505,7 +623,7 @@ pub(super) fn run_source_inner(
                 index.files.insert(
                     key.clone(),
                     Pin {
-                        path: file.path.to_string_lossy().into_owned(),
+                        path: file.plain(),
                         dev: file.identity.0,
                         ino: file.identity.1,
                         scope: None,
@@ -527,6 +645,7 @@ pub(super) fn run_source_inner(
                 );
                 start < file.size || agent_reset
             }
+            Some(_) if file.compressed() => true,
             Some(pin) => {
                 pin.last_seen = today;
                 // The plain file is back. Check for new bytes as usual.
@@ -571,6 +690,9 @@ pub(super) fn run_source_inner(
             let answer = super::probe_opening(run, source, file, &mut stats);
             history = answer == Some(true);
             if !history {
+                if file.compressed() {
+                    stats.count("compressed_waiting", 1);
+                }
                 // Its folder can go while it waits: keep what maps it.
                 pending_openings = true;
                 match head_folders(&file.path, run.deadline, true) {
@@ -604,20 +726,6 @@ pub(super) fn run_source_inner(
             work.push(Work::new(key.clone(), file.clone(), mode));
         }
     }
-    for key in &archived {
-        if seen.contains(&super::aggregate::stable_hash(key.as_bytes())) {
-            continue;
-        }
-        if let Some(pin) = index.files.get_mut(key) {
-            if !pin.done {
-                // Only the compressed copy is present.
-                pin.done = true;
-                stats.archived += 1;
-            }
-        } else {
-            stats.archived_unpinned += 1;
-        }
-    }
     index.files.retain(|_, pin| {
         let days = if pin.done {
             KEEP_DAYS
@@ -642,7 +750,8 @@ pub(super) fn run_source_inner(
                 stats.bytes_head += bytes;
                 cwds
             }
-            Err(_) => {
+            Err(error) => {
+                item.found.read_error(&mut stats, &error);
                 if item.found.history.is_some() {
                     stats.count("history_files_skipped", 1);
                 }
@@ -768,7 +877,7 @@ pub(super) fn run_source_inner(
             pin.waiting = false;
             pin.quarantined = false;
             pin.failures = 0;
-            if let Some(file) = present.get(key) {
+            if let Some(file) = present.get(key).filter(|f| !f.compressed()) {
                 work.push(Work::new(key.clone(), file.clone(), Mode::RestartAtEnd));
             } else if run
                 .roster
@@ -907,6 +1016,10 @@ pub(super) fn run_source_inner(
     }
     stats.name_lookups_skipped = names.skipped();
     stats.name_paths_checked = names.checked();
+    // A new archive without an answer or a finished read keeps no pin.
+    index.files.retain(|k, p| {
+        p.done || p.head.len != 0 || present.get(k).is_none_or(|f| f.history != Some(0))
+    });
     tidy_index(&mut index, today, pending_openings);
     for (key, pin) in index
         .files
@@ -1095,9 +1208,23 @@ fn process_scope(
             else {
                 continue;
             };
-            // A shard can have committed before the pins were saved. Always
-            // resume its checkpoint, even when the index still looks untouched.
-            if item.mode != Mode::Forward || scope.files.contains_key(&item.key) {
+            let saved = scope.files.get(&item.key);
+            if item.found.compressed() {
+                let allowed = match (item.found.history, saved) {
+                    (None, Some(cp)) => cp.ids_known() && cp.offset == start,
+                    (Some(end), None) => scope.history_reset_at.is_none_or(|day| {
+                        end == 0
+                            && time::OffsetDateTime::from_unix_timestamp(item.found.birth)
+                                .is_ok_and(|t| day_of(t.date()) > day)
+                    }),
+                    _ => false,
+                };
+                if !allowed || item.mode != Mode::Forward {
+                    stats.count("compressed_held", 1);
+                    continue;
+                }
+            } else if item.mode != Mode::Forward || saved.is_some() {
+                // A shard can have committed before its pin was saved.
                 item.found.history = None;
             }
             match read_file(
@@ -1115,6 +1242,9 @@ fn process_scope(
                     if let Some(pin) = index.files.get_mut(&item.key) {
                         pin.waiting = true;
                     }
+                }
+                _ if item.found.compressed() => {
+                    failed_reads.insert(item.key);
                 }
                 // A missed optional prefix must never quarantine the file.
                 Ok(None | Some(Outcome::OpenFailed)) | Err(ReadFailed)
@@ -1224,15 +1354,7 @@ fn process_scope(
         for key in read_keys {
             if let (Some(checkpoint), Some(old)) = (scope.files.get(&key), index.files.get(&key)) {
                 let mut pin = old.clone();
-                pin.start = checkpoint.offset;
-                pin.size = checkpoint.size;
-                pin.mtime = checkpoint.mtime;
-                pin.dev = checkpoint.dev;
-                pin.ino = checkpoint.ino;
-                pin.path = checkpoint.path.clone();
-                pin.head = checkpoint.head;
-                pin.tail = checkpoint.tail;
-                pin.waiting = false;
+                pin.resume_from(checkpoint);
                 pin.restart_at_end = false;
                 pin.failures = 0;
                 updates.push((key, pin));
@@ -1439,13 +1561,22 @@ fn read_file(
         stats.scan_errors += 1;
         return Ok(Some(Outcome::OpenFailed));
     };
-    let size = metadata.len();
+    let compressed = item.found.compressed();
     let identity = file_identity(&metadata);
     let file_stamp = stamp(&metadata);
     let history_end = item.found.history;
-    if history_end.is_some_and(|end| identity != item.found.identity || size < end) {
-        return Ok(None);
-    }
+    let size = if compressed {
+        if identity != item.found.identity || file_stamp != item.found.stamp {
+            stats.count("compressed_held", 1);
+            return Ok(None);
+        }
+        item.found.size
+    } else {
+        if history_end.is_some_and(|end| identity != item.found.identity || metadata.len() < end) {
+            return Ok(None);
+        }
+        metadata.len()
+    };
     // The scope keeps this checkpoint until the read succeeds.
     let mut existing = scope.files.get(&item.key).cloned();
     let mut mode = item.mode;
@@ -1472,7 +1603,7 @@ fn read_file(
         }
         mode = Mode::RestartAtEnd;
     }
-    if mode == Mode::Forward {
+    if !compressed && mode == Mode::Forward {
         if let Some(checkpoint) = &existing {
             let rewritten = size < checkpoint.offset || !fingerprints_match(&file, checkpoint);
             if rewritten && checkpoint.cold.is_some() {
@@ -1519,8 +1650,13 @@ fn read_file(
     let cold = existing
         .as_ref()
         .and_then(|checkpoint| checkpoint.cold.clone());
-    let first_read =
-        window_upload::first_read(&metadata, history_end.is_some()).filter(|_| existing.is_none());
+    let first_read = if history_end == Some(0) {
+        Some(window_upload::FirstRead::Born(
+            item.found.birth * 1_000_000_000,
+        ))
+    } else {
+        window_upload::first_read(&metadata, history_end.is_some()).filter(|_| existing.is_none())
+    };
     let (mut checkpoint, mut state) = match (mode, existing) {
         (Mode::Forward, Some(checkpoint)) => {
             // Checked above: a checkpoint whose state does not load is
@@ -1626,6 +1762,36 @@ fn read_file(
         .unwrap_or_default();
     let mut delta = Aggregate::default();
     let before = stats.lines;
+    let deadline = run.deadline;
+    #[cfg(test)]
+    let deadline = tests::read_deadline(&item.found.path, deadline);
+    let mut failed = |error| {
+        item.found.read_error(stats, &error);
+        ReadFailed
+    };
+    let mut reader =
+        LineReader::with_buffer(reader_file, checkpoint.offset, end_at, compressed, false)
+            .map_err(&mut failed)?;
+    while reader.position() < checkpoint.offset {
+        if Instant::now() >= deadline {
+            stats.count("compressed_cut", 1);
+            return Ok(None);
+        }
+        if reader.next_event().map_err(&mut failed)?.is_none() {
+            break;
+        }
+    }
+    if compressed
+        && checkpoint.offset > 0
+        && (reader.position() != checkpoint.offset
+            || reader.samples() != Some((checkpoint.head, checkpoint.tail)))
+    {
+        stats.count("compressed_held", 1);
+        if let Some(pin) = index.files.get_mut(&item.key) {
+            pin.settle(&item.found);
+        }
+        return Ok(None);
+    }
     let mut out = LineSink {
         replay: Default::default(),
         place: None,
@@ -1637,7 +1803,12 @@ fn read_file(
             contribution: &mut contribution,
             // A first read keeps daily totals inside the import window.
             window: history_end.map_or(window, |_| {
-                window.starting(window.today + 1 - crate::snapshots::FIRST_READ_WINDOW_DAYS as i32)
+                let days = if compressed {
+                    ARCHIVE_DAYS as i32
+                } else {
+                    crate::snapshots::FIRST_READ_WINDOW_DAYS as i32
+                };
+                window.starting(window.today + 1 - days)
             }),
             generation,
         },
@@ -1654,12 +1825,9 @@ fn read_file(
             }
         },
     };
-    let deadline = run.deadline;
-    #[cfg(test)]
-    let deadline = tests::read_deadline(&item.found.path, deadline);
-    let end = match read_lines(
-        reader_file,
-        checkpoint.offset,
+    let end = match read_from(
+        &file,
+        &mut reader,
         end_at,
         source,
         &mut state,
@@ -1668,6 +1836,7 @@ fn read_file(
     ) {
         Ok(end) => end,
         Err(failed) => {
+            item.found.read_error(stats, &failed.error);
             // The retry reads these lines again and counts them then.
             stats.lines.replay_suspect_requests = before.replay_suspect_requests;
             stats.scan_errors += 1;
@@ -1675,7 +1844,7 @@ fn read_file(
             return Err(ReadFailed);
         }
     };
-    if let Some(required) = history_end {
+    if let Some(required) = history_end.filter(|_| !compressed) {
         // Only a complete prefix can hand off to forward reading. A partial
         // line beyond the original boundary can wait for the next pass.
         if end.cut
@@ -1697,7 +1866,40 @@ fn read_file(
         stats.bytes_failed += end.bytes;
         return Err(ReadFailed);
     }
-    let Ok((head, tail)) = fingerprints(&file, end.offset) else {
+    checkpoint.status = Status::Live;
+    let (head, tail) = if let Some(samples) = reader.samples() {
+        let unpacked = if end.cut { end.offset } else { size };
+        stats.count("compressed_bytes", unpacked as usize);
+        if end.cut || Instant::now() >= deadline {
+            stats.count("compressed_cut", 1);
+            return Ok(None);
+        }
+        if !fs::metadata(&item.found.path).is_ok_and(|m| {
+            file_identity(&m) == identity && stamp(&m) == file_stamp && m.len() == metadata.len()
+        }) {
+            stats.count("compressed_held", 1);
+            return Ok(None);
+        }
+        let head = samples.0;
+        let other = |key: &String, saved| key != &item.key && saved == head;
+        if head.len == 0
+            || index.starts.contains(&head)
+            || index.files.iter().any(|(k, p)| other(k, p.head))
+            || scope.files.iter().any(|(k, c)| other(k, c.head))
+        {
+            stats.count("compressed_held", 1);
+            if let Some(pin) = index.files.get_mut(&item.key) {
+                pin.settle(&item.found);
+            }
+            return Ok(None);
+        }
+        index.starts.push(head);
+        checkpoint.status = Status::Done;
+        stats.count("compressed_read", 1);
+        samples
+    } else if let Ok(pair) = fingerprints(&file, end.offset) {
+        pair
+    } else {
         stats.scan_errors += 1;
         stats.bytes_failed += end.bytes;
         return Err(ReadFailed);
@@ -1729,7 +1931,6 @@ fn read_file(
     if let Some(r) = state.counts.last_mut() {
         r.through = r.through.max(end.offset);
     }
-    checkpoint.status = Status::Live;
     checkpoint.offset = end.offset;
     checkpoint.head = head;
     checkpoint.tail = tail;
@@ -1737,7 +1938,7 @@ fn read_file(
     checkpoint.mtime = file_stamp;
     checkpoint.dev = identity.0;
     checkpoint.ino = identity.1;
-    checkpoint.path = item.found.path.to_string_lossy().into_owned();
+    checkpoint.path = item.found.plain();
     checkpoint.last_seen = window.today;
     checkpoint.parse = StoredParse::from_state(&state);
     checkpoint.contribution = StoredContribution::from_share(&contribution);

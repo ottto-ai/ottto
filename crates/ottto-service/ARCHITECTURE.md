@@ -981,6 +981,17 @@ the current 8-hour UTC slot. Unless a first-install follow-up is pending,
 a different or missing build on the last run in that slot allows one more
 run with the day's remaining full-read budget.
 
+For Codex, the plain rollout wins over its compressed copy. On the first
+pass, the reader pins archives written in the last 30 days at their decoded
+length. Import steps read those files after the opening answer arrives.
+A later archive without a pin needs a first line dated within 30 days and
+after installation or reset, plus the opening answer. A longer archive
+resumes only when its decoded prefix matches the checkpoint. Both encodings
+share the plain name, the last complete line offset and its samples.
+A compressed read must reach the end of the frame on the same unchanged
+file before any counts commit. An interrupted read retries from the start
+of the frame without a repair grant.
+
 Each source pass logs one `session_days` line. Compare `feature_bytes` with
 `state_bytes`, the bytes from successful tracked state saves for that source.
 A later verification failure leaves those writes counted. For each ordinary
