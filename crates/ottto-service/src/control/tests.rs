@@ -11164,15 +11164,30 @@ fn setup_pause_filters_probes_and_cancels_claimed_actions_for_all_sources() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        for i in 0..11 {
+        let actions = [
+            ("claude_code", "install_source", "source_paused"),
+            ("codex", "install_source", "source_paused"),
+            ("pi", "install_source", "source_paused"),
+            ("claude_code", "verify_source", "setup_test_removed"),
+            ("codex", "verify_source", "source_paused"),
+            ("pi", "verify_source", "setup_test_removed"),
+        ];
+        for i in 0..actions.len() * 3 + 2 {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_complete_http_request(&mut stream);
-            if request.contains("/complete") {
-                assert!(request.contains("cancelled") && request.contains("source_paused"));
+            let action = actions.get(i / 3);
+            if i % 3 == 2 {
+                assert!(request.contains("/complete"));
+                let reason = action.unwrap().2;
+                let body: serde_json::Value =
+                    serde_json::from_str(http_request_body(&request)).unwrap();
+                assert_eq!(
+                    body,
+                    json!({"status":"cancelled", "message":reason, "result":{"reason":reason}})
+                );
             }
-            let source = ["claude_code", "codex", "pi"].get(i / 3).copied();
             let body = json!({
-                "action": source.map(|source| json!({"id":"action", "action_type":"verify_source", "source":source})),
+                "action": action.map(|(source,kind,_)| json!({"id":"action", "action_type":kind, "source":source})),
                 "run": {"id":"run", "status":"completed", "machine_id":null},
                 "sources":[], "next_action":null, "next_question":null,
             });
@@ -11191,7 +11206,7 @@ fn setup_pause_filters_probes_and_cancels_claimed_actions_for_all_sources() {
     };
     let results =
         process_setup_actions(&daemon(), &base, &mut credentials, &test_machine()).unwrap();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 6);
     assert!(results.iter().all(|action| action.status == "cancelled"));
     server.join().unwrap();
     fs::remove_dir_all(support.join("snapshots")).unwrap();

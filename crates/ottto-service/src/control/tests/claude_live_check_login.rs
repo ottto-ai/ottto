@@ -2,6 +2,13 @@
 use super::*;
 use crate::claude_spawn_gate::test_support::FakeClaudeEnv;
 
+fn verify_env(label: &str) -> FakeClaudeEnv {
+    // Managed settings require a HOME without symlinked ancestors.
+    let tmp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let _tmp = EnvVarGuard::set_path("TMPDIR", &tmp);
+    FakeClaudeEnv::new(label)
+}
+
 fn registered_daemon(fake: &FakeClaudeEnv) -> (LocalDaemon, EnvVarGuard) {
     let secrets = fake.root.join("secrets");
     fs::create_dir_all(&secrets).unwrap();
@@ -54,7 +61,7 @@ fn assert_ready(result: SourceVerificationResult) {
 #[serial]
 fn verify_repair_and_queued_checks_never_start_claude_or_pi() {
     let _lock = lock_backend_test_env();
-    let fake = FakeClaudeEnv::new("verify");
+    let fake = verify_env("verify");
     let (daemon, _secrets) = registered_daemon(&fake);
     let home = fake.root.join("home");
     let bin = fake.root.join("bin");
@@ -157,14 +164,16 @@ fn verify_repair_and_queued_checks_never_start_claude_or_pi() {
 #[serial]
 fn paused_repair_leaves_config_and_health_untouched() {
     let _lock = lock_backend_test_env();
-    let fake = FakeClaudeEnv::new("verify-paused");
+    let fake = verify_env("verify-paused");
     let (daemon, _secrets) = registered_daemon(&fake);
     crate::snapshot_sync::disable_snapshot_source(
         &fake.root.join("support"),
         crate::snapshots::SnapshotSource::ClaudeCode,
     )
     .unwrap();
+    let events = daemon.state().unwrap().local_health_events.clone();
     let result = check(&daemon, SourceKind::ClaudeCode, true);
+    assert_eq!(daemon.state().unwrap().local_health_events, events);
     assert_eq!(result.message.code, "source_paused");
     assert_eq!(result.status, SourceVerificationStatus::Warning);
     assert!(!fake.root.join("home/.claude/settings.json").exists());
@@ -176,7 +185,7 @@ fn paused_repair_leaves_config_and_health_untouched() {
 #[serial]
 fn connected_offline_check_requires_the_app_grant() {
     let _lock = lock_backend_test_env();
-    let fake = FakeClaudeEnv::new("verify-offline");
+    let fake = verify_env("verify-offline");
     let (daemon, _secrets) = registered_daemon(&fake);
     fs::create_dir_all(fake.root.join("home/.claude")).unwrap();
     KeychainSecretStore::new(OTTTO_SETUP_RUN_TOKEN_ACCOUNT)
@@ -202,7 +211,7 @@ fn connected_offline_check_requires_the_app_grant() {
 #[serial]
 fn claude_sign_in_takes_priority_over_drift_unless_another_login_works() {
     let _lock = lock_backend_test_env();
-    let fake = FakeClaudeEnv::new("verify-login");
+    let fake = verify_env("verify-login");
     let (daemon, _secrets) = registered_daemon(&fake);
     let account = fake.default_account("fixture");
     let now = time::OffsetDateTime::now_utc();

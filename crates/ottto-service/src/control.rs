@@ -1513,12 +1513,14 @@ fn handle_command_with_work(
         ),
         LocalControlCommand::Verify { source, repair } => {
             let result = verify_source(daemon, &authorization, source, repair)?;
-            let mut value = to_value(result)?;
+            let mut value = to_value(&result)?;
             let mut status = status_for(daemon, &authorization)?;
             status.update.install_owner = detect_install_owner();
             status.service_owner = service_owner_state(client_install_owner);
             crate::refresh_canonical_local_health(&mut status);
-            if let Err(error) = crate::snapshot_sync::upload_local_health_projection_now(daemon) {
+            if result.message.code != "source_paused"
+                && let Err(error) = crate::snapshot_sync::upload_local_health_projection_now(daemon)
+            {
                 eprintln!(
                     "manual local health projection upload skipped: {}",
                     crate::snapshot_sync::safe_error(&error)
