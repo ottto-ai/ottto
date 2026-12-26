@@ -418,7 +418,10 @@ impl SessionAttributionContext {
                 && !emitted_skills.contains(&skill.to_ascii_lowercase())
             {
                 if let Some(value) = opaque_hmac_id(&self.key, "skill", &skill) {
-                    let display_label = skill_name_display_label(&skill);
+                    // Checked as typed: small letters can end the shape of a key.
+                    let typed = input.first_prompt.and_then(|p| p.split_whitespace().next());
+                    let display_label = skill_name_display_label(&skill)
+                        .filter(|_| !typed.is_some_and(crate::key_shapes::holds_key));
                     push_labeled_fact(
                         &mut facts,
                         "skill_id",
@@ -2063,6 +2066,32 @@ mod tests {
         assert_eq!(namespace, changed_inventory.checkpoint_namespace());
     }
 
+    #[test]
+    fn a_slash_command_with_a_key_shape_keeps_its_id_without_a_label() {
+        // Made here, so that the repository holds no such text.
+        let shaped = format!("{}IA{}", "AK", "7Q2M".repeat(4));
+        let context = launch_context(Vec::new());
+        for (command, label) in [("Release", Some("release")), (shaped.as_str(), None)] {
+            let facts = context.grouping_facts(SessionAttributionGroupingInput {
+                source: SnapshotSource::ClaudeCode,
+                origin: None,
+                source_session_id: "session-opaque",
+                observed_at: "2026-07-19T00:00:00Z",
+                source_version: "claude_jsonl:v1",
+                first_prompt: Some(&format!("/{command} now")),
+                provider_skills: &BTreeSet::new(),
+                activity_skills: &BTreeSet::new(),
+                repository_hash: None,
+                source_started_at: None,
+                transcript_path: Path::new("/missing"),
+            });
+            let fact = facts.iter().find(|fact| fact.field == "skill_id").unwrap();
+            let id = opaque_hmac_id(&context.key, "skill", &command.to_ascii_lowercase());
+            assert_eq!(Some(&fact.value), id.as_ref());
+            assert_eq!(fact.display_label.as_deref(), label);
+        }
+    }
+
     fn launch_context(events: Vec<crate::launch_events::LaunchEvent>) -> SessionAttributionContext {
         SessionAttributionContext {
             key: Zeroizing::new(vec![7_u8; 32]),
@@ -2258,6 +2287,17 @@ mod tests {
         assert!(!label.contains("private"));
         assert!(!label.contains('\n'));
         assert!(label.len() <= MAX_SESSION_ATTRIBUTION_DISPLAY_LABEL_BYTES);
+    }
+
+    /// [behaviour] The label is made of whole words: a word that does not fit
+    /// is left off entirely.
+    #[test]
+    fn prompt_prefix_label_never_ends_inside_a_word() {
+        let long_word = "a1b2".repeat(10);
+        let prompt = format!("{}{long_word} and more", "word ".repeat(15));
+        let label = prompt_prefix_display_label(&prompt).expect("display label");
+        assert!(label.starts_with("word word"), "{label}");
+        assert!(!label.contains("a1b2"), "{label}");
     }
 
     /// [behaviour] Unsupported scheduler labels leave the opaque fact intact.

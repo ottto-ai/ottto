@@ -17,7 +17,8 @@ pub(in crate::snapshots) const MAX_CLAUDE_AGENT_LABEL_CHARS: usize = 80;
 /// attribution tokens use.
 pub(in crate::snapshots) fn safe_claude_agent_display_label(value: String) -> Option<String> {
     let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
+    // Asked for the whole label, then cut.
+    if normalized.is_empty() || crate::key_shapes::holds_key(&normalized) {
         return None;
     }
     if !normalized.chars().all(|character| {
@@ -56,4 +57,21 @@ pub(in crate::snapshots) fn safe_claude_agent_display_label(value: String) -> Op
         return None;
     }
     Some(truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [behaviour] The whole label is checked for the shape of a key before the cut.
+    #[test]
+    fn a_label_is_checked_whole_before_it_is_cut() {
+        let words = "word ".repeat(14);
+        let plain = format!("{words}and a tail that runs past the limit");
+        let cut = safe_claude_agent_display_label(plain).expect("a plain label");
+        assert_eq!(cut.chars().count(), MAX_CLAUDE_AGENT_LABEL_CHARS);
+        // Starts before the limit and ends after it.
+        let shaped = format!("{words}api_key:{}", "a1b2".repeat(3));
+        assert_eq!(safe_claude_agent_display_label(shaped), None);
+    }
 }
