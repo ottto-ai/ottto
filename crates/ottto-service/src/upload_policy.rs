@@ -365,6 +365,7 @@ pub(crate) fn apply_upload_policy_with_capabilities(
             host_dispatch_supported,
             entrypoint_inherited_supported,
         );
+        fingerprint_needs_refresh |= leave_out_key_shapes(item);
         let links = item.session_artifacts.len();
         item.session_artifacts
             .retain(|link| link.value.chars().count() <= MAX_SESSION_ARTIFACT_VALUE_CHARS);
@@ -492,6 +493,26 @@ fn apply_released_rules(
         // Outside the fingerprint: consent changes only which identity an
         // opening file carries, never the session's content.
         start.apply_upload_policy(policy.workspace(), policy.session_attribution_enabled);
+    }
+    changed
+}
+
+/// Leaves out a title or a label that holds the shape of a key. The fact and
+/// its id stay, so the session keeps its group.
+fn leave_out_key_shapes(item: &mut SnapshotItem) -> bool {
+    let holds = |text: &Option<String>| text.as_deref().is_some_and(crate::key_shapes::holds_key);
+    let mut changed = false;
+    if holds(&item.session_display_name) {
+        item.session_display_name = None;
+        item.session_display_name_source = None;
+        changed = true;
+    }
+    for fact in &mut item.attribution_facts {
+        if holds(&fact.display_label) {
+            fact.display_label = None;
+            fact.display_label_source = None;
+            changed = true;
+        }
     }
     changed
 }

@@ -335,6 +335,64 @@ fn scheduler_label_wire_matches_the_shared_fixture() {
     }
 }
 
+/// [money] A title or a label that holds the shape of a key is left out, one
+/// at a time and all together. The fact and its id, the requests and the usage
+/// are as in the same body without that text, and the fingerprint names it.
+#[test]
+fn a_title_or_label_with_a_key_shape_is_left_out_and_the_rest_is_unchanged() {
+    const LABELS: [(&str, &str); 4] = [
+        ("agent_kind", "agent_label"),
+        ("template_group_id", "prompt_prefix"),
+        ("skill_id", "skill_name"),
+        ("schedule_definition_id", "scheduler_label"),
+    ];
+    // Made here, so that the repository holds no such text.
+    let shaped = format!("Rotate api_key: {}", "a1b2".repeat(3));
+    let policy = every_policy().last().expect("every switch on");
+    let sent = |mut item: SnapshotItem| {
+        item.snapshot_fingerprint = snapshot_fingerprint(SnapshotSource::ClaudeCode, &item);
+        crate::upload_policy::apply_upload_policy_with_scheduler_labels(
+            SnapshotSource::ClaudeCode,
+            std::slice::from_mut(&mut item),
+            policy,
+            true,
+            false,
+        );
+        crate::session_attribution::validate_fact_limits(&item.attribution_facts).unwrap();
+        (wire(&item, policy), item.snapshot_fingerprint)
+    };
+    // Places 0 to 3 are the labels, 4 is the title, 5 is all of them.
+    for place in 0..=5 {
+        let mut item = seeded();
+        let fact = item.attribution_facts.remove(0);
+        item.attribution_facts = LABELS
+            .iter()
+            .map(|(field, source)| {
+                let mut fact = fact.clone();
+                fact.field = field.to_string();
+                fact.display_label_source = Some(source.to_string());
+                fact
+            })
+            .collect();
+        let mut without = item.clone();
+        for (at, fact) in item.attribution_facts.iter_mut().enumerate() {
+            if place == at || place == 5 {
+                fact.display_label = Some(shaped.clone());
+                without.attribution_facts[at].display_label = None;
+                without.attribution_facts[at].display_label_source = None;
+            }
+        }
+        if place >= 4 {
+            item.session_display_name = Some(shaped.clone());
+            without.session_display_name = None;
+            without.session_display_name_source = None;
+        }
+        let (body, fingerprint) = sent(item);
+        assert!(!body.contains("api_key"), "place {place}");
+        assert_eq!((body, fingerprint), sent(without), "place {place}");
+    }
+}
+
 #[test]
 fn names_on_body_is_byte_identical_to_the_released_filter() {
     for policy in every_policy().filter(|policy| policy.names()) {
