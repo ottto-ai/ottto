@@ -448,12 +448,13 @@ impl Marks {
     }
 
     /// Whether files need the exact weights of a step that lands on one row.
-    /// One result without an image does not: its files share the whole row.
+    /// One result without an image does not: its files share the whole row,
+    /// unless a settled result already has an exact part of it.
     pub(super) fn need_weights(&self, several: bool) -> bool {
         self.waiting
             .iter()
             .filter(|w| w.slot == INCOMING && !w.shares.names.is_empty())
-            .any(|w| several || w.overhead > 0)
+            .any(|w| several || w.overhead > 0 || w.settled > 0)
     }
 
     pub(super) fn reweigh(&mut self, row: usize, slot: usize, item: u64, old: u64, new: u64) {

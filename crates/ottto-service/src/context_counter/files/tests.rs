@@ -1,6 +1,6 @@
 //! Shares of a real result follow its row through settlement and restore.
 use super::*;
-use crate::context_counter::{CallStatus, Charge, Usage, DAY_MS};
+use crate::context_counter::{CallStatus, Charge, HeldText, Usage, DAY_MS};
 use serde_json::json;
 
 fn named(path: &str) -> Name {
@@ -197,6 +197,37 @@ fn an_unnamed_result_keeps_its_part_of_the_row_through_idle() {
         let days = run(true, idle);
         same_items(&days, &run(false, idle));
         assert_eq!(paid(&days[0]), [0, 0, 0, 4], "idle: {idle}");
+    }
+}
+
+#[test]
+fn a_result_beside_a_settled_one_has_its_exact_weight_wherever_runs_end() {
+    let run = |saved: bool| {
+        let mut w = Window::default();
+        let mut days = Vec::new();
+        charge(&mut w, "A", [1, 0, 0, 0], false);
+        result(&mut w, &["a.rs"], 4, true);
+        w.reply_starts(Some(2), None);
+        w.settle_idle();
+        collect(&mut w, &mut days);
+        result(&mut w, &["b.rs"], 8, true);
+        w.hold_text(&key(), 8, HeldText::default(), |_| Some(4));
+        if saved {
+            w.settle();
+            collect(&mut w, &mut days);
+        }
+        charge(&mut w, "A", [1, 0, 0, 8], false);
+        collect(&mut w, &mut days);
+        days
+    };
+    let days = run(false);
+    same_items(&days, &run(true));
+    for days in [days, run(true)] {
+        let costs = days[0].file_costs.as_ref().unwrap();
+        for path in ["a.rs", "b.rs"] {
+            let sent: u64 = costs.entries[&named(path)].values().map(|n| n[5]).sum();
+            assert_eq!(sent, 4, "{path}");
+        }
     }
 }
 

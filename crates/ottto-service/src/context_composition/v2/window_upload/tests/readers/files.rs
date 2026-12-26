@@ -4,7 +4,8 @@ use crate::start_token_meter::with_test_lend;
 
 const TEXT: &str = "an output long enough to have several tokens for each share";
 
-fn check(source: Source, lines: Vec<String>, commands: usize) {
+/// `all`: the files have the whole paid row, whatever else the command did.
+fn check(source: Source, lines: Vec<String>, commands: usize, all: bool) {
     let run = |labels, checkpoint| {
         read_since(
             source,
@@ -46,6 +47,7 @@ fn check(source: Source, lines: Vec<String>, commands: usize) {
             }
         }
         assert!(counts[2..].iter().zip(row).all(|(&a, b)| a <= b));
+        assert!(!all || counts[2..] == row);
     }
     assert_eq!(paid, commands);
 }
@@ -67,6 +69,7 @@ fn mixed_shell_output_keeps_the_parent_command() {
         Source::Claude,
         vec![first.to_string(), answer.to_string(), second.to_string()],
         1,
+        true,
     );
 }
 
@@ -95,6 +98,7 @@ fn two_commands_read_the_same_file_once_with_two_paid_parents() {
             native(7, 500, 600),
         ],
         2,
+        false,
     );
 }
 

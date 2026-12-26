@@ -1226,6 +1226,8 @@ and size belong to the request before the result. The input counts follow
 the charge through the prompt: a result's text earns each of its files the
 increase in a rounded-down share per paying day and model. An image, or a
 file with no name, keeps its weight and earns nothing here.
+In a command that also does something else, the files earn the whole output.
+The reader of the table applies the command's file part once.
 Turning labels off removes waiting and live names and keeps reads by type.
 
 A window allows 256 KiB of file detail. Results beyond it keep their
