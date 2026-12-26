@@ -1941,45 +1941,65 @@ fn echoed_cache_state_settles_a_stored_state_divergence_and_converges() {
     assert_eq!(restored.accepted_cache_states[&key], server_state);
 }
 
-/// [money] An owed answer with no local cache state and a partial list is not
-/// marked: the server merges the list onto its own rows and echoes the result.
-/// The row only the server holds stays, the ledger adopts the echoed state and
-/// the challenge is settled.
+/// [money] An owed answer with no local cache state and a partial list goes
+/// without rows and without the marker. The rows only the server holds stay,
+/// the ledger adopts the echoed state and the challenge is settled. The next
+/// upload adds the file's own rows to them.
 #[test]
 fn a_partial_answer_without_cache_state_keeps_the_server_rows() {
-    let mut item = item();
-    let patch = item.cache_observations.as_mut().unwrap();
+    let mut raw = item();
+    let patch = raw.cache_observations.as_mut().unwrap();
     (patch.coverage, patch.omitted_observation_count) = ("partial".into(), None);
-    crate::snapshots::prepare_cache_observations(&mut item, None);
-    let key = cache_session_key(&item.source_session_id);
-    let own =
-        crate::snapshots::cache_state_from_patch(None, item.cache_observations.as_ref().unwrap())
-            .unwrap();
-    let mut kept = with_stray_cache_row(&own);
-    let stored = std::cell::RefCell::new(kept.clone());
-    stored.borrow_mut()["coverage"] = "complete".into();
-    kept["coverage"] = "partial".into();
-    let mut progress = owed(&item);
-    let (result, wires) = selected_page(
-        &mut progress,
-        std::slice::from_ref(&item),
-        1_001,
-        |_| 0,
-        |_| true,
-        |request, wire| storing_server(&stored, true, request, wire),
-        true,
-        None,
-    );
-    assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
-    assert_eq!(wires.len(), 1);
-    assert!(marker(&wires[0]).is_none(), "a partial list never replaces");
-    assert_eq!(
-        envelope(&wires[0])["conflict_head_challenge"],
-        challenge(0xc)
-    );
+    let own = patch.operations.len();
+    let key = cache_session_key(&raw.source_session_id);
+    let with_coverage = |coverage: &str| {
+        with_stray_cache_row(&serde_json::json!({"schema_version":1,"observations":[],
+            "coverage":coverage,"omitted_observation_count":null}))
+    };
+    let stored = std::cell::RefCell::new(with_coverage("complete"));
+    let kept = with_coverage("partial");
+    let mut progress = owed(&raw);
+    let upload = |progress: &mut SnapshotUploadProgress, raw: &SnapshotItem, now: u64| {
+        let mut sent = raw.clone();
+        prepare_snapshot_cache_for_upload(&mut sent, progress, true);
+        progress
+            .active_quarantine_retries
+            .insert(sent.snapshot_fingerprint.clone());
+        let (result, mut wires) = selected_page(
+            progress,
+            std::slice::from_ref(&sent),
+            now,
+            |_| 0,
+            |_| true,
+            |request, wire| storing_server(&stored, true, request, wire),
+            true,
+            None,
+        );
+        progress.active_quarantine_retries.clear();
+        assert_eq!(result.unwrap(), ResumableUploadResult::Completed);
+        assert_eq!(wires.len(), 1);
+        wires.remove(0)
+    };
+    let operations = |wire: &Value| {
+        let patch = &wire["snapshots"][0]["cache_observations"];
+        assert_eq!(patch["coverage"], "partial");
+        patch["operations"].as_array().unwrap().len()
+    };
+
+    let answer = upload(&mut progress, &raw, 1_001);
+    assert!(marker(&answer).is_none(), "a partial list never replaces");
+    assert_eq!(operations(&answer), 0);
+    assert_eq!(envelope(&answer)["conflict_head_challenge"], challenge(0xc));
     assert_eq!(*stored.borrow(), kept);
     assert_eq!(progress.accepted_cache_states[&key], kept);
     assert!(progress.head_conflict_challenges.is_empty());
+
+    let mut grown = raw.clone();
+    grown.snapshot_fingerprint = "c".repeat(64);
+    assert_eq!(operations(&upload(&mut progress, &grown, 1_002)), own);
+    let state = stored.borrow();
+    assert_eq!(state["observations"].as_array().unwrap().len(), own + 1);
+    assert_eq!(progress.accepted_cache_states[&key], *state);
 }
 
 /// A validated exact repeat, with or without a head.

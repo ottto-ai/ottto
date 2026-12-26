@@ -414,6 +414,18 @@ pub(super) fn prepare_snapshot_cache_for_upload(
         snapshot,
         progress.accepted_cache_states.get(&key),
     );
+    // An owed answer without a saved state cannot tell which rows the receiver
+    // holds. A partial list merges onto them, so it could pass the state bounds
+    // there and refuse the whole body. It goes without rows: the receiver keeps
+    // its own and returns them, and the next upload is prepared against them.
+    if let Some(patch) = snapshot.cache_observations.as_mut().filter(|patch| {
+        patch.coverage == "partial"
+            && progress.head_conflict_challenges.contains_key(&key)
+            && !progress.accepted_cache_states.contains_key(&key)
+    }) {
+        *patch = crate::snapshots::cache_observations::CacheObservations::partial(None);
+        snapshot.cache_observations_state = crate::snapshots::cache_state_from_patch(None, patch);
+    }
 }
 
 /// Reserve growth from the ACKed cache predecessor without changing the local

@@ -1048,3 +1048,91 @@ fn a_request_two_subagents_hold_is_counted_as_money_counts_it() {
         assert_eq!(unverified, verified);
     });
 }
+
+/// [money] Three subagent files start with the root's last response and share a
+/// second one the root does not hold. Every file lists exactly the cold
+/// requests its own money bills, the same read together and read alone: the
+/// root's response at the root, the other one in each file.
+#[test]
+fn a_family_lists_the_rows_of_the_requests_each_file_bills() {
+    // Each file's own response is within the copy slack of the shared one, or
+    // after it.
+    for (at, own_at) in (0..3).flat_map(|at| {
+        ["2026-08-02T07:01:15Z", "2026-08-02T07:03:30Z"].map(move |own_at| (at, own_at))
+    }) {
+        with_e2(|| {
+            let mut c = corpus("cache-rows-three-subagents");
+            let fork = "2026-08-02T07:01:00Z";
+            let root = c.root(
+                ROOT,
+                &(cached_line("r1", AT, 90_000) + &cached_line("fork", fork, 0)),
+            );
+            let agents = ["a", "b", "c"].map(|own| {
+                cached_agent_line("fork", fork, 0)
+                    + &cached_agent_line("shared", "2026-08-02T07:01:05Z", 0)
+                    + &cached_agent_line(own, own_at, 90_000)
+            });
+            let mut paths = Vec::new();
+            for (index, lines) in agents.iter().enumerate() {
+                paths.push(c.agent(index, lines));
+            }
+            let child = format!("{ROOT}_agent-00{at}");
+            let read = grown_alone(
+                &c,
+                (&root, &line(ROOT, "r2", "2026-08-02T07:04:00Z", 30)),
+                (
+                    &child,
+                    &paths[at],
+                    &cached_agent_line("late", "2026-08-02T07:20:00Z", 0),
+                ),
+            );
+            let together = page(&c, ScanIndex::default(), 100, false);
+            assert_eq!(cache_list(&together, ROOT).1, ["fork"]);
+            assert_eq!(body(&together, ROOT).unwrap().request_count, 3);
+            for index in 0..3 {
+                let session = format!("{ROOT}_agent-00{index}");
+                let (billed, rows) = if index == at {
+                    (3, &["shared", "late"][..])
+                } else {
+                    (2, &["shared"][..])
+                };
+                assert_eq!(body(&together, &session).unwrap().request_count, billed);
+                assert_eq!(cache_list(&together, &session).1, rows);
+                assert_eq!(cache_list(&together, &session).0.coverage, "complete");
+                assert_eq!(
+                    cell_sums(&counts(&together, &session)),
+                    money_sums(&together, &session)
+                );
+            }
+            for case in [Outside::Unverified, Outside::Verified] {
+                let alone = enriched(&c, &read, &root, case);
+                assert_eq!(body(&alone, &child).unwrap().request_count, 3);
+                assert_eq!(cache_list(&alone, &child), cache_list(&together, &child));
+            }
+        });
+    }
+}
+
+/// [money] A subagent file repeats the root's response and holds the same
+/// request id once more with other usage. The id names no one request, so the
+/// file sends a partial list with no rows: it neither lists nor retracts one.
+#[test]
+fn a_request_id_with_two_different_responses_sends_no_rows() {
+    with_e2(|| {
+        let mut c = corpus("cache-rows-conflicting-id");
+        let fork = cached_line("fork", AT, 0);
+        c.root(ROOT, &fork);
+        let again = cached_agent_line("fork", "2026-08-02T07:01:00Z", 90_000)
+            .replace("msg-fork", "msg-fork-again");
+        c.agent(
+            0,
+            &(cached_agent_line("fork", AT, 0)
+                + &again
+                + &cached_agent_line("a1", "2026-08-02T07:01:10Z", 90_000)),
+        );
+        let cold = page(&c, ScanIndex::default(), 100, false);
+        let (list, rows) = cache_list(&cold, &format!("{ROOT}_agent-000"));
+        assert_eq!((list.coverage.as_str(), rows.len()), ("partial", 0));
+        assert_eq!(cache_list(&cold, ROOT).1, ["fork"]);
+    });
+}

@@ -73,11 +73,13 @@ the addition fits. A refused cache member sends no count at all.
 A Claude session's files need not be in one scan page. A family file outside
 the page is known by its request census record. An unverified record must be
 complete and match its own index entry, otherwise the family sends no cache
-patch; a path twin or a sealed prefix withholds it too. A request that the
-money fold has set aside as a copy is left out before detection, so a row is
-listed where its request is billed. A subagent file that repeats the root's
-last response therefore does not list it, also when the root is outside the
-page.
+patch; a path twin or a sealed prefix withholds it too. The detector reads the
+file's own requests that the money fold bills in this file: a copy it has set
+aside and a response without usage are left out before detection. The result
+does not depend on which family files are read together. A main file's
+responses from before the file was created are not its own here, also when the
+money fold bills them. A request ID with two different responses sends an
+empty partial patch.
 
 Every cache patch declares `snapshot_head_etag:v1` and uses the accepted
 predecessor etag for existing entities. A collector without that token first
@@ -93,8 +95,9 @@ restarts. Legacy count-only responses cannot acknowledge cache evidence.
 When the hint also advertises `cache_full_replacement:v1` through
 `cache_full_replacement_contract`, a conflict answer for a session with no
 accepted local cache state marks its patch `full_replacement: true` when the
-patch says `coverage: "complete"`. A partial patch stays unmarked: the receiver
-merges it onto its own rows and returns the result (`cache_state_ack:v1`). A
+patch says `coverage: "complete"`. A partial patch stays unmarked and goes
+without rows: the receiver keeps its own and returns them when it holds any
+(`cache_state_ack:v1`), and the next upload adds the missing rows to them. A
 marked patch already completes from empty, so the receiver replaces the
 session's cache state rather than merging onto a predecessor this collector
 never acknowledged. The marker is transport-only (outside the body witness and semantic revision),

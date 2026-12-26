@@ -2,6 +2,7 @@
 //! evidence pass, the reported-usage entry points over the index and the
 //! local API rows, and the family-root helpers they key by.
 
+use crate::snapshots::usage::cache_observations::upload::{cache_wire_from_unique, unique_owned};
 use crate::snapshots::usage::cache_pause_counts::{CachePauseCounts, PauseRow};
 use crate::snapshots::usage::context_size_counts::{bust, ContextSizeCounts};
 use crate::snapshots::*;
@@ -202,8 +203,7 @@ fn apply_claude_reported_usage_with_index_and_rows(
     let mut context_file_birth = ClaudeContextFileBirthCounts::default();
     #[cfg(test)]
     let mut posture_admissions = BTreeMap::new();
-    let cache_births = sources::claude::context_file_birth::cache_content_births(snapshots);
-    for (item, cache_birth) in snapshots.iter_mut().zip(cache_births) {
+    for item in snapshots.iter_mut() {
         let root_session_id = claude_snapshot_family_root(item);
         if posture_uncertified_roots.contains(&root_session_id) {
             clear_claude_context_posture(item);
@@ -226,30 +226,36 @@ fn apply_claude_reported_usage_with_index_and_rows(
             #[cfg(not(test))]
             let _ = verdict;
         }
-        // Cache rows ship only for an owned file (an Admitted file birth),
-        // and only its own requests: those not more than the copy slack
-        // before its content birth, less those the money fold has set aside
-        // as copies, also of a file outside this batch. A row is so listed
-        // where its request is billed. No content birth (no timed own
-        // response) ships nothing. The pause and size counts read the same
-        // requests.
-        let owned_birth = cache_birth
-            .filter(|_| item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted));
-        (item.cache_pause_counts, item.context_size_counts) = owned_birth
-            .and_then(|birth| claude_request_counts(item, birth))
-            .map(|(pauses, sizes)| (Some(pauses), sizes))
-            .unwrap_or_default();
-        item.cache_observations = owned_birth.map(|birth| {
-            cache_wire(
-                &item.source_session_id,
-                item.cache_requests.iter().filter(|request| {
+        // Cache rows and the pause and size counts ship only for an owned
+        // file (an Admitted file birth) and read one list: its own requests,
+        // those not more than the copy slack before its content birth. No
+        // content birth (no timed own response) ships nothing. A repeated id
+        // with a different request leaves no list, before the money fold's
+        // decision is read. What that fold does not bill in this file is left
+        // out of both, also when the billing file is outside this batch.
+        let owned = (item.claude_file_birth_verdict == Some(ClaudeFileBirthVerdict::Admitted))
+            .then(|| sources::claude::context_file_birth::cache_content_birth(item))
+            .flatten()
+            .map(|birth| {
+                unique_owned(item.cache_requests.iter().filter(|request| {
                     sources::claude::context_file_birth::cache_owns(
                         birth,
                         &request.slot.occurred_at,
-                    ) && !money_set_aside(item, &request.slot.request_ref)
-                }),
-                item.cache_requests_complete,
-            )
+                    )
+                }))
+                .filter(|_| item.cache_requests_complete)
+            });
+        (item.cache_pause_counts, item.context_size_counts) = owned
+            .as_ref()
+            .and_then(|owned| claude_request_counts(item, owned.as_deref()))
+            .map(|(pauses, sizes)| (Some(pauses), sizes))
+            .unwrap_or_default();
+        item.cache_observations = owned.map(|owned| {
+            let billed = owned.map(|mut owned| {
+                owned.retain(|request| !unbilled(item, &request.slot.request_ref));
+                owned
+            });
+            cache_wire_from_unique(&item.source_session_id, billed.as_deref())
         });
         // Context posture participates in semantic identity. Recompute after
         // the ownership fold.
@@ -272,29 +278,28 @@ fn apply_claude_reported_usage_with_index_and_rows(
     disposition
 }
 
-/// The money fold set this request aside as a copy: another file bills it.
-fn money_set_aside(item: &SnapshotItem, request: &str) -> bool {
+/// The money fold does not bill this response in this file: it set it aside as
+/// a copy, or the response has no usage.
+fn unbilled(item: &SnapshotItem, request: &str) -> bool {
     item.claude_money
         .as_deref()
         .zip(item.claude_usage_occurrences.get(request))
-        .is_some_and(|(fold, occurrence)| fold.is_skipped(occurrence.sequence))
+        .is_some_and(|(fold, occurrence)| {
+            fold.is_skipped(occurrence.sequence) || occurrence.usage.is_zero()
+        })
 }
 
 /// One owned file's pause and context size counts (`usage/cache_pause_counts.rs`): the
-/// requests its cache rows read, less those the money fold does not count (a
-/// set-aside copy, zero usage), keyed by each one's money hour, model and
+/// requests its cache rows read, keyed by each one's money hour, model and
 /// context bucket. A request whose money key the cells cannot take is left
 /// out and makes the list partial. None without a money fold.
 fn claude_request_counts(
     item: &SnapshotItem,
-    birth: i128,
+    owned: Option<&[OwnedRequest]>,
 ) -> Option<(CachePauseCounts, Option<ContextSizeCounts>)> {
-    use crate::snapshots::usage::cache_observations::{comparable, upload::unique_owned};
+    use crate::snapshots::usage::cache_observations::comparable;
     let fold = item.claude_money.as_deref()?;
-    let owned = unique_owned(item.cache_requests.iter().filter(|request| {
-        sources::claude::context_file_birth::cache_owns(birth, &request.slot.occurred_at)
-    }));
-    let Some(owned) = owned.filter(|_| item.cache_requests_complete) else {
+    let Some(owned) = owned else {
         return Some((
             CachePauseCounts::new(false, item.claude_subagent_builtin, &[]),
             None,
@@ -309,12 +314,12 @@ fn claude_request_counts(
         .claude_context_curve_request_index_complete
         .then_some(0u64);
     let markers = &item.claude_context_curve_boundaries;
-    for request in &owned {
+    for request in owned {
         let Some(occurrence) = item.claude_usage_occurrences.get(&request.slot.request_ref) else {
             complete = false;
             continue;
         };
-        if fold.is_skipped(occurrence.sequence) || occurrence.usage.is_zero() {
+        if unbilled(item, &request.slot.request_ref) {
             continue;
         }
         // An attached telemetry row may supply the money row's model; the
