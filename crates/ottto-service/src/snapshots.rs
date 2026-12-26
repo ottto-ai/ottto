@@ -156,6 +156,13 @@ pub(crate) mod state_v2;
 pub(crate) use tests::claude_request_account_mixed_fixture;
 mod codex_compressed_input;
 mod codex_rollout_carry;
+pub(crate) fn compressed_rollout(file: File, end: u64) -> std::io::Result<(Box<dyn Read>, usize)> {
+    let credit = codex_compressed_input::compressed_input_credit()?;
+    let input = OpenedInput::compressed(file, end, credit)?;
+    Ok((Box::new(input), credit))
+}
+pub(crate) use codex_file_join::shadowed_compressed_path;
+pub(crate) use codex_rollout_carry::compressed_content_length;
 pub(crate) use sources::codex::sqlite_read as codex_sqlite_read;
 #[cfg(test)]
 mod codex_zst_refusal_tests;

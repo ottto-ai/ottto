@@ -61,7 +61,7 @@ use super::{
     KEEP_DAYS, MIN_UPTIME, PERIOD_DAYS, REPAIR_BYTES_PER_DAY, RUN_SLOT_SECS, RUN_WALL_CAP,
     STATE_DIR, STATE_SCHEMA, UPLOAD_STALENESS_SECS, WAKE_INTERVAL,
 };
-use crate::local_resource_diagnostics::StageWindow;
+use crate::local_resource_diagnostics::{CodexZstCause, StageWindow};
 use crate::snapshot_client::{load_snapshot_device_credentials, SnapshotApiClient};
 use crate::snapshots::SnapshotSource;
 use crate::upload_policy::{harvest_allowed, saved_harvest_setting, FootprintRules};
@@ -940,10 +940,11 @@ pub(super) fn run_for_device(
         });
         let agent = agent_source_label(snapshot_source);
         health.set(HealthEntry::started(agent, OffsetDateTime::now_utc()));
-        let cutoff = history.and_then(|state| history_cutoff(state, &namespace, snapshot_source));
+        let ready = history_cutoff(&backfill, &namespace, snapshot_source);
+        let cutoff = history.and(ready);
         // Refusals from before this source's pass belong to no pass.
         crate::composition_kinds::names::take_refused();
-        let mut stats = run_source(&mut run, source, &roots, target, cutoff);
+        let mut stats = run_with_import(&mut run, source, &roots, target, cutoff, ready);
         (stats.server_names_ambiguous, stats.names_refused) =
             crate::composition_kinds::names::take_refused();
         if no_target {
@@ -1636,11 +1637,32 @@ struct Found {
     /// Birth time where the file system records one: decides whether a
     /// file with no pin is new.
     born: Option<i64>,
-    // Original installation boundary, before discovery can adopt a replacement.
+    // Installation boundary, or zero for a new archive requiring an answer.
     history: Option<u64>,
 }
 
 impl Found {
+    fn compressed(&self) -> bool {
+        self.path.extension().is_some_and(|e| e == "zst")
+    }
+
+    fn plain(&self) -> String {
+        let path = self.path.to_string_lossy();
+        path.trim_end_matches(".zst").to_owned()
+    }
+
+    fn read_error(&self, stats: &mut SourceStats, error: &std::io::Error) {
+        if self.compressed() {
+            stats.count("compressed_refused", 1);
+            let cause = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<CodexZstCause>());
+            if let Some(cause) = cause {
+                stats.count(&format!("compressed_{cause}"), 1);
+            }
+        }
+    }
+
     fn new(path: PathBuf, metadata: &Metadata) -> Self {
         Self {
             path,
@@ -1685,6 +1707,33 @@ fn stored_keys_by_copy_key(index: &Index) -> BTreeMap<String, String> {
         .collect()
 }
 
+impl Pin {
+    /// This archive was already read or turned down. Only a changed one is opened again.
+    fn settled(&self, file: &Found) -> bool {
+        self.done && (self.dev, self.ino) == file.identity && self.mtime == file.stamp
+    }
+
+    fn settle(&mut self, file: &Found) {
+        (self.dev, self.ino) = file.identity;
+        self.mtime = file.stamp;
+        self.done = true;
+    }
+
+    fn blocked(&self) -> bool {
+        self.unscoped || self.waiting || self.restart_at_end || self.quarantined
+    }
+
+    fn unread_install(&self, created: i64, identity: (u64, u64)) -> bool {
+        !self.done
+            && !self.blocked()
+            && self.head.len == 0
+            && self.first_seen == created
+            && self.start > 0
+            && self.start == self.size
+            && (self.dev, self.ino) == identity
+    }
+}
+
 /// Stream directory entries. Unchanged files update their pin in place;
 /// only files needing work retain a path/metadata row after the visit.
 fn walk(
@@ -1697,7 +1746,7 @@ fn walk(
     stats: &mut SourceStats,
 ) -> (
     BTreeMap<String, Vec<Found>>,
-    BTreeSet<String>,
+    BTreeMap<String, Found>,
     BTreeSet<u64>,
 ) {
     fn visit(dir: &Path, callback: &mut impl FnMut(PathBuf, Metadata, bool)) {
@@ -1731,7 +1780,8 @@ fn walk(
     }
     let stored_keys = stored_keys_by_copy_key(index);
     let mut found: BTreeMap<String, Vec<Found>> = BTreeMap::new();
-    let mut archived = BTreeSet::new();
+    let mut archived = BTreeMap::new();
+    let mut plain = BTreeSet::new();
     let mut seen = BTreeSet::new();
     // An ordinary pass offers a file this counter never read, so a lost wake
     // or a restart leaves no gap. An older index keeps the forward-only rule.
@@ -1749,8 +1799,11 @@ fn walk(
         let key = transcript_copy_key(&path);
         let key = stored_keys.get(&key).cloned().unwrap_or(key);
         if compressed {
-            archived.insert(key);
+            archived.insert(key, Found::new(path.with_extension("jsonl.zst"), &metadata));
             return;
+        }
+        if source == Source::Codex {
+            plain.insert(path.to_string_lossy().into_owned());
         }
         let hash = super::aggregate::stable_hash(key.as_bytes());
         if !seen.insert(hash) {
@@ -1778,17 +1831,8 @@ fn walk(
             }
             if let Some(since) = cutoff.or(recent.filter(|_| admitted))
                 && stamp(&metadata) >= since
-                && (pin.dev, pin.ino) == identity
-                && pin.first_seen == index.created
-                && pin.start > 0
-                && pin.start == pin.size
+                && pin.unread_install(index.created, identity)
                 && metadata.len() >= pin.start
-                && pin.head.len == 0
-                && !pin.unscoped
-                && !pin.waiting
-                && !pin.restart_at_end
-                && !pin.quarantined
-                && !pin.done
             {
                 history = Some(pin.start);
             }
@@ -1825,6 +1869,7 @@ fn walk(
     for root in roots {
         visit(root, &mut callback);
     }
+    archived.retain(|_, f| !crate::snapshots::shadowed_compressed_path(&f.path, &plain));
     (found, archived, seen)
 }
 
@@ -1859,14 +1904,26 @@ fn retire_install_backlog(
     }
 }
 
-/// Every index, shard, name cache and upload buffer belongs to this source
-/// invocation. Allocator relief runs once after the worker process has exited.
+#[cfg(test)]
 pub(super) fn run_source(
     run: &mut Run,
     source: Source,
     roots: &[PathBuf],
     target: Option<UploadTarget>,
     cutoff: Option<Stamp>,
+) -> SourceStats {
+    run_with_import(run, source, roots, target, cutoff, cutoff.or(Some((0, 0))))
+}
+
+/// Every index, shard, name cache and upload buffer belongs to this source
+/// invocation. Allocator relief runs once after the worker process has exited.
+fn run_with_import(
+    run: &mut Run,
+    source: Source,
+    roots: &[PathBuf],
+    target: Option<UploadTarget>,
+    cutoff: Option<Stamp>,
+    ready: Option<Stamp>,
 ) -> SourceStats {
     let _read_window = crate::local_resource_diagnostics::StageWindow::begin_jsonl(
         match source {
@@ -1879,7 +1936,7 @@ pub(super) fn run_source(
     let cpu_started = thread_cpu_micros();
     // One counter for the whole pass, dropped before its report.
     let meter = crate::start_token_meter::PassMeter::open();
-    let mut stats = run_source_inner(run, source, roots, target, cutoff);
+    let mut stats = run_source_inner(run, source, roots, target, cutoff, ready);
     drop(meter);
     finish(&mut stats, started, cpu_started);
     stats
@@ -2087,6 +2144,7 @@ fn probe_opening(run: &Run, source: Source, file: &Found, stats: &mut SourceStat
     let (state, bytes) = match new_parse_state_before(source, &file.path, run.deadline) {
         Ok(head) => head,
         Err(error) => {
+            file.read_error(stats, &error);
             if error.kind() == std::io::ErrorKind::TimedOut {
                 stats.cut = true;
             } else {

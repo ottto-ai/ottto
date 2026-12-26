@@ -547,7 +547,7 @@ fn group_key(home: &Path, owner: &str) -> String {
 
 /// Exact plaintext siblings own the ordinary roster before either header opens.
 /// Selection uses this same predicate with the complete discovered path set.
-pub(super) fn shadowed_compressed_path(path: &Path, paths: &BTreeSet<String>) -> bool {
+pub(crate) fn shadowed_compressed_path(path: &Path, paths: &BTreeSet<String>) -> bool {
     is_compressed_codex_rollout(Some(path), None)
         && paths.contains(&local_index_key(&path.with_extension("")))
 }
