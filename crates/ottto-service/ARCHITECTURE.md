@@ -1107,10 +1107,17 @@ session that then stays idle, is counted as a request. It is marked as
 unmeasured only if a later pass saves its shard after the file has been idle
 for more than two days.
 A compaction size can add ordinary unplaced growth without a type charge.
-When a prompt gets smaller and nothing says what left, the part the request
-read from the cache keeps its keys and the rest goes to the key `not_placed`,
-as does growth no item explains. Output is credited once to its own request:
-thinking takes the provider's count and the reply's items share the rest.
+When a prompt gets smaller and nothing says what left, two parts keep their
+keys: what the request read from the cache, and the window's start, up to the
+size of the request. The rest goes to the key `not_placed`, as does growth no
+item explains. Claude Code's requests after a change of model still hold the
+start, though nothing of it is cached and earlier thinking is gone. For other
+smaller requests this is concluded from their sizes. The start keeps the size
+it was counted at, so thinking that left the conversation kept in it, or a
+tool taken away, stays counted until the next compaction. A request smaller
+than the start cuts it to that request, and it does not grow back.
+Output is credited once to its own request: thinking takes the provider's
+count and the reply's items share the rest.
 A day also keeps how its requests cut each window's start (`starts`: one
 entry per distinct cut, with the start's length, where each cache type ended
 inside it and a request count), which is what dividing a start into parts
