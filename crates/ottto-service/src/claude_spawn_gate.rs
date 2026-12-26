@@ -177,11 +177,12 @@ fn gate_credential(slot: &ClaudeConfigDirSlot) -> ClaudeGateCredential {
     crate::agent_status::read_claude_spawn_gate_credential(slot)
 }
 
-/// The one way a timed-out Claude Code process of `slot` is stopped. It is
+/// Stop a timed-out Claude Code process outside the Unix probe. It is
 /// killed only when that cannot cut a token refresh short; otherwise it is
 /// left to finish (its output drained) and killed only once the login is out
 /// of the refresh window and the lock is gone. Returns whether it was left
 /// running.
+#[cfg(any(not(unix), test))]
 pub(crate) fn stop_claude_child(
     mut child: std::process::Child,
     slot: &ClaudeConfigDirSlot,

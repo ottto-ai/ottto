@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ottto_core::account_store::LocalTrackingConfirmation;
 use ottto_protocol::{SourceKind, TrackingConfirmation, TrackingConfirmationState};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::OffsetDateTime;
 
 use crate::{source_slug, LocalApiError, LocalDaemon};
 
@@ -108,10 +108,6 @@ impl TrackingEpisodes {
     }
 }
 
-fn parse(at: &str) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(at, &Rfc3339).ok()
-}
-
 /// Reuse reconciliation's parsed values; a changed value need not advance its watermark.
 pub(crate) fn parsed_activity_witness(
     since: Option<OffsetDateTime>,
@@ -211,6 +207,12 @@ impl LocalDaemon {
 mod tests {
     use super::*;
     use ottto_protocol::TrackingConfirmationState;
+
+    use time::format_description::well_known::Rfc3339;
+
+    fn parse(at: &str) -> Option<OffsetDateTime> {
+        OffsetDateTime::parse(at, &Rfc3339).ok()
+    }
 
     const SINCE: &str = "2026-11-15T10:00:00Z";
     const AFTER: &str = "2026-11-15T10:01:00Z";

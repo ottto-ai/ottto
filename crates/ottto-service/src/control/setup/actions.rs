@@ -1092,7 +1092,7 @@ fn run_install_source_action(
         if let Some(cleanup) = codex_cleanup {
             result["live_telemetry_required"] = json!(false);
             result["local_import_ready"] = json!(
-                snapshot_device_credentials_include_source("codex", false)
+                snapshot_device_credentials_include_source("codex", true)
                     && codex_config_state_at(
                         &home_path(".codex/config.toml"),
                         "~/.codex/config.toml",

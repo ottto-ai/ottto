@@ -638,7 +638,7 @@ pub(in crate::control) fn scan_source(source: &SourceKind) -> SetupScanSource {
             let telemetry_installed = false;
             let local_import_ready =
                 (command_found || config.exists() || home_path(".codex/sessions").exists())
-                    && snapshot_device_credentials_include_source("codex", false)
+                    && snapshot_device_credentials_include_source("codex", true)
                     && codex_config_state_at(&config, "~/.codex/config.toml", "", false)
                         .drift
                         .is_empty();

@@ -28,7 +28,6 @@ Review tier: `official`
 - Local route observations must omit provider credentials and raw endpoint secrets.
 - Verify checks local presence and registration. Only accepted uploads establish usage.
 
-
 ## Upload Boundaries
 
 - Do not upload raw prompts, responses, local paths, provider credentials, or API keys.

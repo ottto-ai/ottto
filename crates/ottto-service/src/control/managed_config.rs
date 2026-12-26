@@ -2581,8 +2581,7 @@ pub(super) fn snapshot_device_credentials_include_source(
     crate::snapshot_client::load_snapshot_device_credentials()
         .ok()
         .is_some_and(|(device, secret)| {
-            if (require_nonempty || source == "codex")
-                && (device.device_id.trim().is_empty() || secret.trim().is_empty())
+            if require_nonempty && (device.device_id.trim().is_empty() || secret.trim().is_empty())
             {
                 return false;
             }

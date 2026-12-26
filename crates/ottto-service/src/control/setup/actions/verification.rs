@@ -85,14 +85,9 @@ pub(in crate::control) fn verify_source(
     if result.message.code != "source_paused" {
         daemon.record_verification_result(&result)?;
     }
-    let scope = if matches!(
-        result.message.code.as_str(),
-        "codex_local_import" | "setup_ready"
-    ) && result.config.drift.is_empty()
-    {
-        SourceVerificationScope::Configuration
-    } else {
-        SourceVerificationScope::NotEstablished
+    let scope = match result.message.code.as_str() {
+        "codex_local_import" | "setup_ready" => SourceVerificationScope::Configuration,
+        _ => SourceVerificationScope::NotEstablished,
     };
     result.check = Some(SourceVerificationCheck {
         method: Some(SourceVerificationMethod::ConfigurationCheck),
@@ -204,7 +199,7 @@ fn verify_source_unchecked(
         }
     }
 
-    let result = if !source_binary_present(&source) {
+    Ok(if !source_binary_present(&source) {
         not_installed_verification_result(source, config)
     } else if !snapshot_device_credentials_include_source(source_slug(&source), true) {
         let text = if source == SourceKind::Codex {
@@ -243,8 +238,7 @@ fn verify_source_unchecked(
             "setup_ready",
             &text,
         )
-    };
-    Ok(result)
+    })
 }
 
 fn claude_needs_sign_in(daemon: &LocalDaemon) -> Result<bool, LocalApiError> {

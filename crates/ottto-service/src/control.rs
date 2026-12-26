@@ -258,6 +258,7 @@ use backend_http::backend_send_raw_json;
 use backend_http::backend_success;
 use backend_http::bounded_display_text;
 use backend_http::cli_error;
+#[cfg(test)]
 use backend_http::cli_error_message;
 use backend_http::control_token_validation_base_url;
 use backend_http::form_url_encode;
@@ -694,7 +695,6 @@ use status::trusted_release_url;
 use status::update_state_from_manifest;
 #[cfg(test)]
 use status::upload_agent_status_snapshots_in_background;
-use status::url_with_query_params;
 #[cfg(test)]
 use status::validate_cloud_status_source;
 #[cfg(test)]
