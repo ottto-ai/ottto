@@ -1602,6 +1602,7 @@ pub(super) fn take_hold_rereads(index: &ScanIndex, now: u64) -> HoldRereads {
                 continue;
             };
             let changed = FileStamp::of(entry) != attempt.stamp;
+            let grown = entry.size_bytes > attempt.stamp.size;
             // The read finished once a parse wrote the entry and its record
             // at one revision again.
             let record = index
@@ -1617,7 +1618,7 @@ pub(super) fn take_hold_rereads(index: &ScanIndex, now: u64) -> HoldRereads {
             else {
                 continue;
             };
-            if !record.unverified {
+            if !record.unverified && (!changed || grown) {
                 out.counts.verified += 1;
             } else if !changed {
                 out.counts.unverifiable += 1;

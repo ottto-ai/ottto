@@ -71,8 +71,8 @@ fn held_first_read(c: &Corpus, session: &StateV2ColdSession, index: ScanIndex, k
     prior
 }
 
-/// `commit`, with the held files' re-reads queued between the exact ACKs and
-/// the save, as the service's finish does.
+/// `commit`, with the held files' re-reads queued where the service's finish
+/// queues them: after the accepted fingerprints, before the context ACKs.
 fn commit_queued(c: &Corpus, session: &StateV2ColdSession, mut page: Page) -> ScanIndex {
     page.finish();
     let mut progress = e2_progress();
@@ -82,13 +82,13 @@ fn commit_queued(c: &Corpus, session: &StateV2ColdSession, mut page: Page) -> Sc
     );
     page.index
         .record_accepted_snapshot_fingerprints(&progress.accepted_fingerprints);
+    page.scan
+        .queue_identity_hold_rereads(&mut page.index, &c.roots(), 183);
     accept_upload_context_acks_for_test(
         &mut page.index,
         &page.scan.snapshots,
         &progress.fresh_context_body_acks,
     );
-    page.scan
-        .queue_identity_hold_rereads(&mut page.index, &c.roots(), 183);
     session.save_reload(&mut page.index)
 }
 
@@ -172,49 +172,62 @@ fn a_held_growing_session_gets_its_full_read_and_every_row_back() {
 }
 
 /// [money] A session that ended while held still gets its verifying read,
-/// without any new line in the file, and its body is offered again with the
-/// cold Full's cache rows and money rows. That read is of the held file only:
-/// the family's other files are not read for it.
+/// without any new line in the file, and is offered again with the cold
+/// Full's money rows and context numbers. That read is of the held file only.
+/// Its cache rows come back with it unless another family file, read on from
+/// its saved place, is outside the page: the cache rows' in-batch rule.
 #[test]
 fn a_session_that_ended_while_held_is_read_full_and_offered_again() {
-    with_e2(|| {
-        let (c, root, agent) = held_family("held-ended");
-        let key = root.to_string_lossy().into_owned();
-        let (session, index) = StateV2ColdSession::publish(
-            Source::Claude,
-            &ScanIndex::default(),
-            &c.base.join("state"),
-        );
-        let prior = held_first_read(&c, &session, index, &key);
+    for subagent_grew in [false, true] {
+        with_e2(|| {
+            let (c, root, agent) = held_family(&format!("held-ended-{subagent_grew}"));
+            let key = root.to_string_lossy().into_owned();
+            let (session, index) = StateV2ColdSession::publish(
+                Source::Claude,
+                &ScanIndex::default(),
+                &c.base.join("state"),
+            );
+            let prior = held_first_read(&c, &session, index, &key);
 
-        append(&root, &rebuild_line("last", LATER));
-        append(&agent, &side_line("agent-last", LATER, 3));
-        let held = hinted(&c, prior, 100, true, &[root.clone(), agent]);
-        assert_held_page(&c, &held);
-        let prior = commit_queued(&c, &session, held);
+            append(&root, &rebuild_line("last", LATER));
+            if subagent_grew {
+                append(&agent, &side_line("agent-last", LATER, 3));
+            }
+            let held = hinted(&c, prior, 100, true, &[root.clone(), agent]);
+            assert_eq!(held.modes.0, 0, "the growth is read by Tail");
+            let withheld = result(&held, Mode::Restart).snapshots[ROOT].clone();
+            assert_eq!(withheld["context_posture_withheld"], "unknown_birth");
+            assert!(withheld["cache_observations"].is_null());
+            let prior = commit_queued(&c, &session, held);
 
-        // No append and no watcher hint: the queue alone selects the file.
-        let read = page(&c, prior, 100, true);
-        assert_eq!(read.modes, (1, 0, 0), "one Full: the held file");
-        assert!(!holds(&read.index, &key), "the Full verifies the record");
-        assert!(body(&read, &child()).is_none(), "the held file only");
-        let mut offered = twin(&read);
-        offered.finish();
-        assert!(
-            body(&offered, ROOT).is_some(),
-            "the released body differs from the accepted one, so it goes up"
-        );
-        let (cold, read) = (cold_result(&c), result(&read, Mode::Restart));
-        let (cold, read) = (&cold.snapshots[ROOT], &read.snapshots[ROOT]);
-        for field in money_oracle::FIELDS.iter().chain(&[
-            "cache_observations",
-            "cache_pause_counts",
-            "context_size_counts",
-            "context_posture_withheld",
-            "peak_context_fill_tokens",
-            "context_request_count",
-        ]) {
-            assert_eq!(read[*field], cold[*field], "{field}");
-        }
-    });
+            // No append and no watcher hint: the queue alone selects the file.
+            let read = page(&c, prior, 100, true);
+            assert_eq!(read.modes, (1, 0, 0), "one Full: the held file");
+            assert!(!holds(&read.index, &key), "the Full verifies the record");
+            assert!(body(&read, &child()).is_none(), "the held file only");
+            let mut offered = twin(&read);
+            offered.finish();
+            assert!(
+                body(&offered, ROOT).is_some(),
+                "the released body differs from the accepted one, so it goes up"
+            );
+            let (cold, read) = (cold_result(&c), result(&read, Mode::Restart));
+            let (cold, read) = (&cold.snapshots[ROOT], &read.snapshots[ROOT]);
+            let context = [
+                "context_posture_withheld",
+                "peak_context_fill_tokens",
+                "context_request_count",
+            ];
+            for field in money_oracle::FIELDS.iter().chain(&context) {
+                assert_eq!(read[*field], cold[*field], "{field}");
+            }
+            if subagent_grew {
+                assert!(read["cache_observations"].is_null());
+            } else {
+                for field in ["cache_observations", "cache_pause_counts"] {
+                    assert_eq!(read[field], cold[field], "{field}");
+                }
+            }
+        });
+    }
 }
