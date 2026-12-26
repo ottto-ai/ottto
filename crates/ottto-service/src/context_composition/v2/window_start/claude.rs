@@ -751,14 +751,16 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             "redacted_thinking" => Some(()),
             "tool_use" => {
                 let name = block.name.str()?;
+                let named = self.labels && !name.is_empty();
+                let tool = named.then(|| loaded_name(&name, true));
                 if let Some(id) = block.id.str() {
-                    let named = self.labels && !name.is_empty();
-                    let tool = named.then(|| loaded_name(&name, true));
                     let known = self.calls.entry(id.into());
-                    known.and_modify(|tool| *tool = None).or_insert(tool);
+                    let known = known.and_modify(|tool| *tool = None);
+                    known.or_insert_with(|| tool.clone());
                 }
                 let call = format!("{name}{}", block.input.text().unwrap_or(""));
-                self.weigh(KEPT_MESSAGES, &call)
+                let key = Key::Start(ConversationKept, Kind::KeptMessages, tool);
+                self.weigh(key, &call)
             }
             "tool_result" => {
                 let id = block.tool_use_id.str();
