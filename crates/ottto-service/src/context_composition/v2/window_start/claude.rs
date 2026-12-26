@@ -21,7 +21,7 @@
 //! walk ends, where each takes the name the app wrote beside that id in an
 //! instruction update this request shows, or none (`Walk::name_parts`).
 
-use super::super::decode::{decode_view, Raw, ToolView};
+use super::super::decode::{decode_view, line_timestamp, Raw, ToolView};
 use super::super::file::loaded_name;
 use super::memory::Cut;
 use super::saved::Origin;
@@ -175,6 +175,8 @@ pub(in super::super) struct Reply<'a> {
     pub(in super::super) ctx: LineCtx<'a>,
     pub(in super::super) images: ImageRule,
     pub(in super::super) labels: bool,
+    /// When a body with a time of its own may give a name.
+    pub(in super::super) names: std::ops::RangeInclusive<i128>,
 }
 
 /// The request a reply answers. Read apart from the ordinary line view, so
@@ -220,6 +222,8 @@ struct LogLine<'a> {
     is_compact_summary: Raw<'a>,
     #[serde(borrow)]
     version: Raw<'a>,
+    #[serde(borrow)]
+    timestamp: Raw<'a>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -565,7 +569,9 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 return None;
             }
             let labels = self.labels;
-            self.labels &= named;
+            let own = line_timestamp(body.timestamp, Raw::default());
+            let dated = own.is_some_and(|at| self.reply.names.contains(&at.unix_timestamp_nanos()));
+            self.labels &= named && (dated || !body.timestamp.is_present());
             self.message(body.message)?;
             self.labels = labels;
         }
