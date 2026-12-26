@@ -708,7 +708,7 @@ model listings remain uncached because their output depends on Pi config/auth.
 The allowlisted zsh login-shell provider environment is shared in process memory
 for 30 minutes per effective HOME, including failed imports. Concurrent callers
 share one bounded import; current process values are merged afresh and win.
-Pi verification and explicit status refresh re-import and repopulate it.
+Explicit status refresh re-imports and repopulates it.
 Environment values are never logged or persisted.
 
 The status read of each source's active-session reconciliation uses the same
@@ -1336,7 +1336,10 @@ group (`start_*` for a file's first window, `restart_*` after a compaction)
 and `by_you` for a first typed message, and the parts of a group add up to
 its row for each token type. A start whose request is not in the file, that
 holds a block with no known weight, or whose parts miss the measured size by
-10% or more keeps its one `opening` row and sends no parts.
+10% or more keeps its one `opening` row and sends no parts. After a
+compaction, a request can keep the first messages of another one logged
+since. The reader takes them from there when that one is whole and has the
+same system text and tools; it follows one such step and no more.
 
 A Claude Code part takes a name only from a line whose own time allows it. A
 body has no time in the log and goes by the last line with one. A line that
@@ -1893,7 +1896,7 @@ plugin's MCP server), turns hooks off with `--settings`, and sets
 (`counter_source` `claude_code_context_add_dir_v1`). Its instruction inventory records
 `started_at_root: false`. Both reads ask for the OpenTelemetry
 exporters off with `--settings` (managed settings can still enforce one), pass
-`--no-session-persistence`, and reuse Verify's reserved `--session-id` (`internal_session`,
+`--no-session-persistence`, and use a reserved `--session-id` (`internal_session`,
 dropped by the local relay). A refused folder shows as `probe_folder`, and the trust files and
 routes as `trust_files_*`, `trusted_workspaces` and `empty_folder_workspaces`, in the cycle's
 metrics line.
@@ -2118,7 +2121,9 @@ never sees a key.
 
 ## Local health diagnostics
 
-Verification authorizes before source reads or result writes; setup authorizes
+Verify checks local configuration and registration. Readiness reports no usage
+and leaves Repair waiting for parsed activity. Verify authorizes before source
+reads or result writes. Setup authorizes
 before acquiring the process-wide scan lock. Telemetry controls require the
 validated user and organization to match the connected local account, under the
 identity lifecycle lock, and refuse work while an identity change is reserved.

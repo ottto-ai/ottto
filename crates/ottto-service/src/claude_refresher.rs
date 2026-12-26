@@ -190,6 +190,21 @@ pub(crate) fn judge_refresh(
     }
 }
 
+/// Read the decision for the current credential without starting a refresh.
+pub(crate) fn default_refresh_requires_sign_in(live: &ClaudeLiveLogin) -> bool {
+    let _guard = state_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = load_state(&default_support_dir());
+    decide_refresh(
+        live,
+        false,
+        false,
+        state.failed.get("default"),
+        OffsetDateTime::now_utc(),
+    ) == RefreshDecision::FailedWaitingForSignIn
+}
+
 /// Decide for one login and, when due, start its refresher. `slot_id` is the
 /// daemon's opaque slot id (`default` for the default login).
 pub(crate) fn maybe_refresh(

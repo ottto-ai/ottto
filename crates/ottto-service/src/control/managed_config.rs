@@ -178,7 +178,7 @@ fn build_pi_reauth_repair_plan(mut plan: RepairPlan) -> RepairPlan {
     plan.status = RepairPlanStatus::Proposed;
     plan.authority.message = StableMessage {
         code: "pi_provider_reauth_required".to_string(),
-        text: "Pi reported an expired provider sign-in. Re-sign in to the failing provider in Pi, then start a session so Ottto can confirm tracking. Test tracking is optional.".to_string(),
+        text: "If Pi asks you to sign in, reconnect the provider in Pi. Start a session so Ottto can confirm tracking.".to_string(),
     };
     let approval = RepairActionApproval {
         surface: RepairApprovalSurface::None,
@@ -200,8 +200,8 @@ fn build_pi_reauth_repair_plan(mut plan: RepairPlan) -> RepairPlan {
         },
         RepairAction {
             action: RepairActionKind::VerifyTelemetry,
-            title: "Test Pi tracking (optional)".to_string(),
-            detail: "Ottto confirms tracking after it collects your next session. You can also run Test tracking; this optional check may use recent activity.".to_string(),
+            title: "Check Pi setup (optional)".to_string(),
+            detail: "Ottto confirms tracking after it collects your next session. Verify checks local setup.".to_string(),
             requires_approval: false,
             destructive: false,
             approval,
@@ -2524,14 +2524,20 @@ pub(super) fn claude_code_telemetry_config_installed(body: &str) -> bool {
         && claude_code_settings_has_statusline_helper(body)
         && claude_statusline_wrapper_ready(&default_support_dir())
         && relay_port.is_some_and(loopback_listener_available)
-        && snapshot_device_credentials_include_source(crate::otlp_relay::CLAUDE_CODE_RELAY_SOURCE)
+        && snapshot_device_credentials_include_source(
+            crate::otlp_relay::CLAUDE_CODE_RELAY_SOURCE,
+            false,
+        )
 }
 
-pub(super) fn snapshot_device_credentials_include_source(source: &str) -> bool {
+pub(super) fn snapshot_device_credentials_include_source(
+    source: &str,
+    require_nonempty: bool,
+) -> bool {
     crate::snapshot_client::load_snapshot_device_credentials()
         .ok()
         .is_some_and(|(device, secret)| {
-            if source == "codex" && (device.device_id.trim().is_empty() || secret.trim().is_empty())
+            if require_nonempty && (device.device_id.trim().is_empty() || secret.trim().is_empty())
             {
                 return false;
             }

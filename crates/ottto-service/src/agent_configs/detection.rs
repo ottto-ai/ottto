@@ -22,16 +22,6 @@ struct DetectionSpec {
     install_docs_url: Option<&'static str>,
 }
 
-/// The CLI binary name a source is detected and smoked with, from the same
-/// spec that drives presence — so user-facing copy can name the exact command.
-pub fn source_binary_name(source: &SourceKind) -> &'static str {
-    match source {
-        SourceKind::Codex => "codex",
-        SourceKind::ClaudeCode => "claude",
-        SourceKind::Pi => "pi",
-    }
-}
-
 pub fn detect_agent_installation(source: &SourceKind) -> AgentInstallationDetection {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -149,8 +139,7 @@ fn detection_spec(source: &SourceKind, home: &Path) -> DetectionSpec {
         SourceKind::Pi => {
             // Pi creates `auth.json` in its agent directory every time it
             // starts its runtime, before any login, and Ottto never writes it.
-            // The agent and sessions directories are no evidence: Ottto's own
-            // Verify creates them. `--version` writes nothing.
+            // Directories alone are insufficient. `--version` writes nothing.
             let agent = crate::agent_status::pi_agent_dir(home);
             DetectionSpec {
                 binary_name: "pi",
@@ -349,8 +338,7 @@ mod tests {
     }
 
     /// [regress] Pi is present only by its binary or a file Pi itself writes
-    /// (`auth.json`, created on every runtime start); the directories Ottto's
-    /// own Verify creates, and the home directory, are no evidence.
+    /// (`auth.json`, created on every runtime start).
     #[test]
     fn presence_pi_needs_its_own_auth_file_not_ottto_created_dirs() {
         let home = test_home("presence-pi");
