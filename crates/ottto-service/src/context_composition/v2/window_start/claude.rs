@@ -49,7 +49,6 @@ const HOOKS: Key = Key::Start(YourSetup, Kind::Hooks, None);
 const MEMORY: Key = Key::Start(YourSetup, Kind::Memory, None);
 const SUMMARY: Key = Key::Start(Summary, Kind::Summary, None);
 const KEPT_MESSAGES: Key = Key::Start(ConversationKept, Kind::KeptMessages, None);
-const KEPT_RESULTS: Key = Key::Start(ConversationKept, Kind::KeptToolResults, None);
 
 /// Each starts a section at the start of its first line, in any order.
 const SECTIONS: [(&str, Section); 7] = [
@@ -245,6 +244,10 @@ struct BodyView<'a> {
 struct ItemView<'a> {
     #[serde(rename = "type", borrow)]
     kind: Raw<'a>,
+    #[serde(borrow)]
+    id: Raw<'a>,
+    #[serde(borrow)]
+    tool_use_id: Raw<'a>,
     #[serde(borrow)]
     text: Raw<'a>,
     #[serde(borrow)]
@@ -444,6 +447,7 @@ impl Starts {
             parts: Parts::default(),
             labels: false,
             servers: BTreeMap::new(),
+            calls: BTreeMap::new(),
         };
         walk.request(&self.shapes)?;
         walk.name_parts();
@@ -522,6 +526,9 @@ struct Walk<'w, R, P> {
     /// The names the instruction updates this request shows give the ids of
     /// claude.ai connectors. Two names for one id are none.
     servers: BTreeMap<Box<str>, Option<Box<str>>>,
+    /// The tool of each call by the call's id, until its first result. A call
+    /// that may not be named has none, and so has an id two calls share.
+    calls: BTreeMap<Box<str>, Option<Box<str>>>,
 }
 
 impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_, R, P> {
@@ -737,10 +744,21 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
             "thinking" => self.weigh(KEPT_MESSAGES, &block.thinking.str().unwrap_or_default()),
             "redacted_thinking" => Some(()),
             "tool_use" => {
-                let call = format!("{}{}", block.name.str()?, block.input.text().unwrap_or(""));
+                let name = block.name.str()?;
+                if let Some(id) = block.id.str() {
+                    let named = self.labels && !name.is_empty();
+                    let tool = named.then(|| loaded_name(&name, true));
+                    let known = self.calls.entry(id.into());
+                    known.and_modify(|tool| *tool = None).or_insert(tool);
+                }
+                let call = format!("{name}{}", block.input.text().unwrap_or(""));
                 self.weigh(KEPT_MESSAGES, &call)
             }
-            "tool_result" => self.result(block.content),
+            "tool_result" => {
+                let id = block.tool_use_id.str();
+                let tool = id.and_then(|id| self.calls.remove(id.as_ref()).flatten());
+                self.result(tool.filter(|_| self.labels), block.content)
+            }
             "tool_addition" => {
                 let owned: Option<String>;
                 let tool = decode_view!(block.tool.text()?, owned, ItemView)?;
@@ -764,9 +782,10 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
         }
     }
 
-    fn result(&mut self, content: Raw) -> Option<()> {
+    fn result(&mut self, tool: Option<Box<str>>, content: Raw) -> Option<()> {
+        let key = Key::Start(ConversationKept, Kind::KeptToolResults, tool);
         if let Some(text) = content.str() {
-            return self.weigh(KEPT_RESULTS, &text);
+            return self.weigh(key, &text);
         }
         if !content.is_present() || content.is_null() {
             return Some(());
@@ -778,8 +797,8 @@ impl<R: FnMut(At) -> Option<String>, P: FnMut(&str) -> Option<Box<str>>> Walk<'_
                 Some("image") => self.image(child)?,
                 Some("document") => return None,
                 _ => match view.text.str() {
-                    Some(text) if !text.is_empty() => self.weigh(KEPT_RESULTS, &text)?,
-                    _ => self.weigh(KEPT_RESULTS, child.text()?)?,
+                    Some(text) if !text.is_empty() => self.weigh(key.clone(), &text)?,
+                    _ => self.weigh(key.clone(), child.text()?)?,
                 },
             }
         }
